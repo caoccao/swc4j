@@ -18,15 +18,15 @@
 package com.caoccao.javet.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.expr.*;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstBlockStmtOrExpr;
+import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstObjectPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.javet.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.javet.swc4j.compiler.asm.CodeBuilder;
@@ -110,7 +110,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
     private IIFETypeInfo analyzeIIFEType(Swc4jAstArrowExpr arrowExpr)
             throws Swc4jByteCodeCompilerException {
         List<ISwc4jAstPat> params = arrowExpr.getParams();
-        ISwc4jAstBlockStmtOrExpr body = arrowExpr.getBody();
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
 
         // Build parameter types
         List<String> paramTypes = new ArrayList<>();
@@ -130,7 +130,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
         }
 
         // Determine return type
-        ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, body);
+        ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, arrowFunctionBody);
 
         // Pop the parameter types scope
         context.popInferredTypesScope();
@@ -357,15 +357,15 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
             }
         }
 
-        ISwc4jAstBlockStmtOrExpr body = arrowExpr.getBody();
-        if (body instanceof Swc4jAstBlockStmt blockStmt) {
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
+        if (arrowFunctionBody instanceof Swc4jAstFunctionBody functionBody) {
             // Block body - generate statements
-            compiler.getVariableAnalyzer().analyzeVariableDeclarations(blockStmt);
-            for (ISwc4jAstStmt stmt : blockStmt.getStmts()) {
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
+            for (ISwc4jAstStmt stmt : functionBody.getStmts()) {
                 compiler.getStatementProcessor().generate(code, classWriter, stmt, typeInfo.returnTypeInfo());
             }
             CodeGeneratorUtils.addReturnIfNeeded(code, typeInfo.returnTypeInfo());
-        } else if (body instanceof ISwc4jAstExpr expr) {
+        } else if (arrowFunctionBody instanceof ISwc4jAstExpr expr) {
             // Expression body - implicit return
             compiler.getExpressionProcessor().generate(code, classWriter, expr, typeInfo.returnTypeInfo());
             CodeGeneratorUtils.generateReturn(code, typeInfo.returnTypeInfo());

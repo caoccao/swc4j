@@ -70,7 +70,7 @@ import com.caoccao.javet.swc4j.jni2rust.Jni2RustEnumMapping;
         }
 )
 public interface ISwc4jAstExpr
-        extends ISwc4jAstVarDeclOrExpr, ISwc4jAstPat, ISwc4jAstJsxExpr, ISwc4jAstCallee, ISwc4jAstBlockStmtOrExpr,
+        extends ISwc4jAstVarDeclOrExpr, ISwc4jAstPat, ISwc4jAstJsxExpr, ISwc4jAstCallee, ISwc4jAstArrowFunctionBody,
         ISwc4jAstAssignTarget {
     /**
      * Unwraps parenthesized and sequence expressions to get the inner expression.

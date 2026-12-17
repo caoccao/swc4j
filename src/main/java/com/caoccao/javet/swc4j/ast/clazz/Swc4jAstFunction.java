@@ -19,7 +19,7 @@ package com.caoccao.javet.swc4j.ast.clazz;
 import com.caoccao.javet.swc4j.ast.Swc4jAst;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsThisParam;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeAnn;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeParamDecl;
 import com.caoccao.javet.swc4j.ast.visitors.ISwc4jAstVisitor;
@@ -54,7 +54,7 @@ public class Swc4jAstFunction
     /**
      * The Body.
      */
-    protected Optional<Swc4jAstBlockStmt> body;
+    protected Optional<Swc4jAstFunctionBody> body;
     /**
      * The Ctxt.
      */
@@ -71,6 +71,11 @@ public class Swc4jAstFunction
     @Jni2RustField(componentBox = true)
     protected Optional<Swc4jAstTsTypeAnn> returnType;
     /**
+     * The This param.
+     */
+    @Jni2RustField(componentBox = true)
+    protected Optional<Swc4jAstTsThisParam> thisParam;
+    /**
      * The Type params.
      */
     @Jni2RustField(componentBox = true)
@@ -80,6 +85,7 @@ public class Swc4jAstFunction
      * Instantiates a new swc4j ast function.
      *
      * @param ctxt       the ctxt
+     * @param thisParam  the this param
      * @param params     the params
      * @param decorators the decorators
      * @param body       the body
@@ -92,9 +98,10 @@ public class Swc4jAstFunction
     @Jni2RustMethod
     public Swc4jAstFunction(
             @Jni2RustParam(syntaxContext = true) int ctxt,
+            @Jni2RustParam(optional = true) Swc4jAstTsThisParam thisParam,
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            @Jni2RustParam(optional = true) Swc4jAstBlockStmt body,
+            @Jni2RustParam(optional = true) Swc4jAstFunctionBody body,
             @Jni2RustParam(name = "is_generator") boolean generator,
             @Jni2RustParam(name = "is_async") boolean _async,
             @Jni2RustParam(optional = true) Swc4jAstTsTypeParamDecl typeParams,
@@ -106,6 +113,7 @@ public class Swc4jAstFunction
         setCtxt(ctxt);
         setGenerator(generator);
         setReturnType(returnType);
+        setThisParam(thisParam);
         setTypeParams(typeParams);
         this.decorators = AssertionUtils.notNull(decorators, "Decorators");
         this.decorators.forEach(node -> node.setParent(this));
@@ -154,7 +162,7 @@ public class Swc4jAstFunction
     public static Swc4jAstFunction create(
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body) {
+            Swc4jAstFunctionBody body) {
         return create(params, decorators, body, false);
     }
 
@@ -170,7 +178,7 @@ public class Swc4jAstFunction
     public static Swc4jAstFunction create(
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             boolean generator) {
         return create(params, decorators, body, generator, false, null, null);
     }
@@ -189,7 +197,7 @@ public class Swc4jAstFunction
     public static Swc4jAstFunction create(
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             boolean generator,
             boolean _async,
             Swc4jAstTsTypeParamDecl typeParams) {
@@ -210,7 +218,7 @@ public class Swc4jAstFunction
     public static Swc4jAstFunction create(
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             boolean generator,
             boolean _async,
             Swc4jAstTsTypeAnn returnType) {
@@ -232,7 +240,7 @@ public class Swc4jAstFunction
     public static Swc4jAstFunction create(
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             boolean generator,
             boolean _async,
             Swc4jAstTsTypeParamDecl typeParams,
@@ -257,13 +265,40 @@ public class Swc4jAstFunction
             int ctxt,
             List<Swc4jAstParam> params,
             List<Swc4jAstDecorator> decorators,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
+            boolean generator,
+            boolean _async,
+            Swc4jAstTsTypeParamDecl typeParams,
+            Swc4jAstTsTypeAnn returnType) {
+        return create(ctxt, null, params, decorators, body, generator, _async, typeParams, returnType);
+    }
+
+    /**
+     * Create swc4j ast function.
+     *
+     * @param ctxt       the ctxt
+     * @param thisParam  the this param
+     * @param params     the params
+     * @param decorators the decorators
+     * @param body       the body
+     * @param generator  the generator
+     * @param _async     the async
+     * @param typeParams the type params
+     * @param returnType the return type
+     * @return the swc4j ast function
+     */
+    public static Swc4jAstFunction create(
+            int ctxt,
+            Swc4jAstTsThisParam thisParam,
+            List<Swc4jAstParam> params,
+            List<Swc4jAstDecorator> decorators,
+            Swc4jAstFunctionBody body,
             boolean generator,
             boolean _async,
             Swc4jAstTsTypeParamDecl typeParams,
             Swc4jAstTsTypeAnn returnType) {
         return new Swc4jAstFunction(
-                ctxt, params, decorators, body, generator,
+                ctxt, thisParam, params, decorators, body, generator,
                 _async, typeParams, returnType, Swc4jSpan.DUMMY);
     }
 
@@ -273,13 +308,14 @@ public class Swc4jAstFunction
      * @return the body
      */
     @Jni2RustMethod
-    public Optional<Swc4jAstBlockStmt> getBody() {
+    public Optional<Swc4jAstFunctionBody> getBody() {
         return body;
     }
 
     @Override
     public List<ISwc4jAst> getChildNodes() {
         List<ISwc4jAst> childNodes = SimpleList.copyOf(decorators);
+        thisParam.ifPresent(childNodes::add);
         childNodes.addAll(params);
         body.ifPresent(childNodes::add);
         typeParams.ifPresent(childNodes::add);
@@ -327,6 +363,16 @@ public class Swc4jAstFunction
         return returnType;
     }
 
+    /**
+     * Gets this param.
+     *
+     * @return the this param
+     */
+    @Jni2RustMethod
+    public Optional<Swc4jAstTsThisParam> getThisParam() {
+        return thisParam;
+    }
+
     @Override
     public Swc4jAstType getType() {
         return Swc4jAstType.Function;
@@ -365,8 +411,8 @@ public class Swc4jAstFunction
     @Override
     public boolean replaceNode(ISwc4jAst oldNode, ISwc4jAst newNode) {
         if (body.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof Swc4jAstBlockStmt)) {
-            setBody((Swc4jAstBlockStmt) newNode);
+                && (newNode == null || newNode instanceof Swc4jAstFunctionBody)) {
+            setBody((Swc4jAstFunctionBody) newNode);
             return true;
         }
         if (!decorators.isEmpty() && newNode instanceof Swc4jAstDecorator newDecorator) {
@@ -394,6 +440,11 @@ public class Swc4jAstFunction
             setReturnType((Swc4jAstTsTypeAnn) newNode);
             return true;
         }
+        if (thisParam.map(node -> node == oldNode).orElse(oldNode == null)
+                && (newNode == null || newNode instanceof Swc4jAstTsThisParam)) {
+            setThisParam((Swc4jAstTsThisParam) newNode);
+            return true;
+        }
         if (typeParams.map(node -> node == oldNode).orElse(oldNode == null)
                 && (newNode == null || newNode instanceof Swc4jAstTsTypeParamDecl)) {
             setTypeParams((Swc4jAstTsTypeParamDecl) newNode);
@@ -419,7 +470,7 @@ public class Swc4jAstFunction
      * @param body the body
      * @return the body
      */
-    public Swc4jAstFunction setBody(Swc4jAstBlockStmt body) {
+    public Swc4jAstFunction setBody(Swc4jAstFunctionBody body) {
         this.body = Optional.ofNullable(body);
         this.body.ifPresent(node -> node.setParent(this));
         return this;
@@ -456,6 +507,18 @@ public class Swc4jAstFunction
     public Swc4jAstFunction setReturnType(Swc4jAstTsTypeAnn returnType) {
         this.returnType = Optional.ofNullable(returnType);
         this.returnType.ifPresent(node -> node.setParent(this));
+        return this;
+    }
+
+    /**
+     * Sets this param.
+     *
+     * @param thisParam the this param
+     * @return the this param
+     */
+    public Swc4jAstFunction setThisParam(Swc4jAstTsThisParam thisParam) {
+        this.thisParam = Optional.ofNullable(thisParam);
+        this.thisParam.ifPresent(node -> node.setParent(this));
         return this;
     }
 

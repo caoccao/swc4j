@@ -68,7 +68,8 @@ The following AST nodes are supported.
 | ForOfStmt                | Super              | TsQualifiedName          |               |
 | ForStmt                  | SuperPropExpr      | TsRestType               |               |
 | Function                 | SwitchCase         | TsSatisfiesExpr          |               |
-| GetterProp               | SwitchStmt         | TsSetterSignature        |               |
+| FunctionBody             | SwitchStmt         | TsSetterSignature        |               |
+| GetterProp               |                    | TsThisParam              |               |
 | Ident                    |                    | TsThisType               |               |
 | IfStmt                   |                    | TsTplLitType             |               |
 | Import                   |                    | TsTupleElement           |               |

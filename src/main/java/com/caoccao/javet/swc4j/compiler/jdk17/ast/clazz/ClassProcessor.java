@@ -521,8 +521,8 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         int startStmtIndex = 0;
 
         if (constructor.getBody().isPresent()) {
-            Swc4jAstBlockStmt body = constructor.getBody().get();
-            stmts = body.getStmts();
+            Swc4jAstFunctionBody functionBody = constructor.getBody().get();
+            stmts = functionBody.getStmts();
 
             // Check if first statement is a super() or this() call
             if (!stmts.isEmpty()) {
@@ -540,7 +540,7 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
             }
 
             // Analyze variable declarations in the body
-            compiler.getVariableAnalyzer().analyzeVariableDeclarations(body);
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
         } else {
             firstConstructorCallType = ConstructorCallType.None;
         }

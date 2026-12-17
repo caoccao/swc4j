@@ -19,7 +19,7 @@ package com.caoccao.javet.swc4j.ast.expr;
 import com.caoccao.javet.swc4j.ast.Swc4jAst;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstBlockStmtOrExpr;
+import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeAnn;
@@ -54,7 +54,7 @@ public class Swc4jAstArrowExpr
      * The Body.
      */
     @Jni2RustField(box = true)
-    protected ISwc4jAstBlockStmtOrExpr body;
+    protected ISwc4jAstArrowFunctionBody body;
     /**
      * The Ctxt.
      */
@@ -92,7 +92,7 @@ public class Swc4jAstArrowExpr
     public Swc4jAstArrowExpr(
             @Jni2RustParam(syntaxContext = true) int ctxt,
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             @Jni2RustParam(name = "is_async") boolean _async,
             boolean generator,
             @Jni2RustParam(optional = true) Swc4jAstTsTypeParamDecl typeParams,
@@ -115,7 +115,7 @@ public class Swc4jAstArrowExpr
      * @param body the body
      * @return the swc4j ast arrow expr
      */
-    public static Swc4jAstArrowExpr create(ISwc4jAstBlockStmtOrExpr body) {
+    public static Swc4jAstArrowExpr create(ISwc4jAstArrowFunctionBody body) {
         return create(SimpleList.of(), body);
     }
 
@@ -126,7 +126,7 @@ public class Swc4jAstArrowExpr
      * @param body   the body
      * @return the swc4j ast arrow expr
      */
-    public static Swc4jAstArrowExpr create(List<ISwc4jAstPat> params, ISwc4jAstBlockStmtOrExpr body) {
+    public static Swc4jAstArrowExpr create(List<ISwc4jAstPat> params, ISwc4jAstArrowFunctionBody body) {
         return create(params, body, false);
     }
 
@@ -140,7 +140,7 @@ public class Swc4jAstArrowExpr
      */
     public static Swc4jAstArrowExpr create(
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             boolean _async) {
         return create(params, body, _async, false);
     }
@@ -156,7 +156,7 @@ public class Swc4jAstArrowExpr
      */
     public static Swc4jAstArrowExpr create(
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             boolean _async,
             boolean generator) {
         return create(params, body, _async, generator, null);
@@ -174,7 +174,7 @@ public class Swc4jAstArrowExpr
      */
     public static Swc4jAstArrowExpr create(
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             boolean _async,
             boolean generator,
             Swc4jAstTsTypeParamDecl typeParams) {
@@ -194,7 +194,7 @@ public class Swc4jAstArrowExpr
      */
     public static Swc4jAstArrowExpr create(
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             boolean _async,
             boolean generator,
             Swc4jAstTsTypeParamDecl typeParams,
@@ -217,7 +217,7 @@ public class Swc4jAstArrowExpr
     public static Swc4jAstArrowExpr create(
             int ctxt,
             List<ISwc4jAstPat> params,
-            ISwc4jAstBlockStmtOrExpr body,
+            ISwc4jAstArrowFunctionBody body,
             boolean _async,
             boolean generator,
             Swc4jAstTsTypeParamDecl typeParams,
@@ -231,7 +231,7 @@ public class Swc4jAstArrowExpr
      * @return the body
      */
     @Jni2RustMethod
-    public ISwc4jAstBlockStmtOrExpr getBody() {
+    public ISwc4jAstArrowFunctionBody getBody() {
         return body;
     }
 
@@ -311,7 +311,7 @@ public class Swc4jAstArrowExpr
 
     @Override
     public boolean replaceNode(ISwc4jAst oldNode, ISwc4jAst newNode) {
-        if (body == oldNode && newNode instanceof ISwc4jAstBlockStmtOrExpr newBody) {
+        if (body == oldNode && newNode instanceof ISwc4jAstArrowFunctionBody newBody) {
             setBody(newBody);
             return true;
         }
@@ -355,7 +355,7 @@ public class Swc4jAstArrowExpr
      * @param body the body
      * @return the body
      */
-    public Swc4jAstArrowExpr setBody(ISwc4jAstBlockStmtOrExpr body) {
+    public Swc4jAstArrowExpr setBody(ISwc4jAstArrowFunctionBody body) {
         this.body = AssertionUtils.notNull(body, "Body");
         this.body.setParent(this);
         return this;

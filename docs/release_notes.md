@@ -1,5 +1,17 @@
 # Release Notes
 
+## 2.4.0
+
+* Upgraded deno_ast to v0.54.0
+* Added `Swc4jAstFunctionBody` as the body of `Swc4jAstFunction`, `Swc4jAstConstructor` and `Swc4jAstArrowExpr`
+* Added `Swc4jAstTsThisParam` and `thisParam` to `Swc4jAstFunction` for the TypeScript `this` parameter, which is no longer in `params`
+* Added `bodyCtxt` to `Swc4jAstSwitchStmt`
+* Added `visitFunctionBody()` and `visitTsThisParam()` to `ISwc4jAstVisitor`
+* Changed `ISwc4jAstBlockStmtOrExpr` to `ISwc4jAstArrowFunctionBody`
+* Changed `Swc4jAstGetterProp` and `Swc4jAstSetterProp` to hold a `Swc4jAstFunction`
+* Changed minified `NaN`, `Infinity` and `-Infinity` number literals to `0/0`, `1/0` and `-1/0`
+* Changed top-level `await` in a script to be a syntax error
+
 ## 2.3.0
 
 * Fixed bytecode compiler errors

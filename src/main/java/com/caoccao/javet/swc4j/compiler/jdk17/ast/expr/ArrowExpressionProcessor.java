@@ -17,8 +17,9 @@
 
 package com.caoccao.javet.swc4j.compiler.jdk17.ast.expr;
 
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstArrowExpr;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstBlockStmtOrExpr;
+import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstStmt;
@@ -26,7 +27,6 @@ import com.caoccao.javet.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstObjectPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.javet.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.javet.swc4j.compiler.asm.CodeBuilder;
@@ -78,7 +78,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
     private ArrowTypeInfo analyzeArrowType(Swc4jAstArrowExpr arrowExpr, ReturnTypeInfo targetTypeInfo)
             throws Swc4jByteCodeCompilerException {
         List<ISwc4jAstPat> params = arrowExpr.getParams();
-        ISwc4jAstBlockStmtOrExpr body = arrowExpr.getBody();
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
         CompilationContext context = compiler.getMemory().getCompilationContext();
 
         // Register type parameters from the arrow expression (e.g., <T>(x: T): T => x)
@@ -122,7 +122,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             }
 
             // Determine return type
-            ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, body);
+            ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, arrowFunctionBody);
 
             // Pop the parameter types scope
             context.popInferredTypesScope();
@@ -612,16 +612,16 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             }
         }
 
-        ISwc4jAstBlockStmtOrExpr body = arrowExpr.getBody();
-        if (body instanceof Swc4jAstBlockStmt blockStmt) {
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
+        if (arrowFunctionBody instanceof Swc4jAstFunctionBody functionBody) {
             // Block body - generate statements
-            compiler.getVariableAnalyzer().analyzeVariableDeclarations(blockStmt);
-            for (ISwc4jAstStmt stmt : blockStmt.getStmts()) {
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
+            for (ISwc4jAstStmt stmt : functionBody.getStmts()) {
                 compiler.getStatementProcessor().generate(code, classWriter, stmt, typeInfo.returnTypeInfo());
             }
             // Add return if needed
             CodeGeneratorUtils.addReturnIfNeeded(code, typeInfo.returnTypeInfo());
-        } else if (body instanceof ISwc4jAstExpr expr) {
+        } else if (arrowFunctionBody instanceof ISwc4jAstExpr expr) {
             // Expression body - implicit return
             compiler.getExpressionProcessor().generate(code, classWriter, expr, typeInfo.returnTypeInfo());
             CodeGeneratorUtils.generateReturn(code, typeInfo.returnTypeInfo());

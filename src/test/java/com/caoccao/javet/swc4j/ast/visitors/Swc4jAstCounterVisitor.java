@@ -329,6 +329,12 @@ public class Swc4jAstCounterVisitor extends Swc4jAstVisitor {
     }
 
     @Override
+    public Swc4jAstVisitorResponse visitFunctionBody(Swc4jAstFunctionBody node) {
+        incrementAndGet(Swc4jAstType.FunctionBody);
+        return super.visitFunctionBody(node);
+    }
+
+    @Override
     public Swc4jAstVisitorResponse visitGetterProp(Swc4jAstGetterProp node) {
         incrementAndGet(Swc4jAstType.GetterProp);
         return super.visitGetterProp(node);
@@ -938,6 +944,12 @@ public class Swc4jAstCounterVisitor extends Swc4jAstVisitor {
     public Swc4jAstVisitorResponse visitTsSetterSignature(Swc4jAstTsSetterSignature node) {
         incrementAndGet(Swc4jAstType.TsSetterSignature);
         return super.visitTsSetterSignature(node);
+    }
+
+    @Override
+    public Swc4jAstVisitorResponse visitTsThisParam(Swc4jAstTsThisParam node) {
+        incrementAndGet(Swc4jAstType.TsThisParam);
+        return super.visitTsThisParam(node);
     }
 
     @Override

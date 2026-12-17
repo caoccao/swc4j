@@ -18,12 +18,12 @@
 package com.caoccao.javet.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.interfaces.*;
 import com.caoccao.javet.swc4j.ast.module.Swc4jAstExportDecl;
 import com.caoccao.javet.swc4j.ast.module.Swc4jAstTsModuleBlock;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstFnDecl;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstTsModuleDecl;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
@@ -266,7 +266,7 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
         }
 
         try {
-            Swc4jAstBlockStmt body = bodyOpt.get();
+            Swc4jAstFunctionBody functionBody = bodyOpt.get();
             validateDefaultParameterOrder(function.getParams(), fnDecl);
 
             // Reset compilation context for this method (static = true)
@@ -274,7 +274,7 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             CompilationContext context = compiler.getMemory().getCompilationContext();
 
             // Analyze return type
-            ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, body);
+            ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
 
             // Build parameter descriptors and allocate parameter slots
             StringBuilder paramDescriptors = new StringBuilder();
@@ -294,13 +294,13 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             String descriptor = "(" + paramDescriptors + ")" + returnDescriptor;
 
             // Analyze variable declarations in the body
-            compiler.getVariableAnalyzer().analyzeVariableDeclarations(body);
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
             // Analyze mutable captures in function body (same behavior as class methods)
-            compiler.getMutableCaptureAnalyzer().analyze(body);
+            compiler.getMutableCaptureAnalyzer().analyze(functionBody);
 
             // Generate method body
             CodeBuilder code = new CodeBuilder();
-            compiler.getStatementProcessor().generate(code, classWriter, body.getStmts(), returnTypeInfo);
+            compiler.getStatementProcessor().generate(code, classWriter, functionBody.getStmts(), returnTypeInfo);
 
             // Add return if needed
             CodeGeneratorUtils.addReturnIfNeeded(code, returnTypeInfo);

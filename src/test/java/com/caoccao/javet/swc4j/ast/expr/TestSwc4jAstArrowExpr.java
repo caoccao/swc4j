@@ -17,11 +17,11 @@
 package com.caoccao.javet.swc4j.ast.expr;
 
 import com.caoccao.javet.swc4j.ast.BaseTestSuiteSwc4jAst;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.javet.swc4j.ast.program.Swc4jAstScript;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstReturnStmt;
 import com.caoccao.javet.swc4j.exceptions.Swc4jCoreException;
@@ -44,9 +44,9 @@ public class TestSwc4jAstArrowExpr extends BaseTestSuiteSwc4jAst {
         assertThat(arrowExpr.isGenerator()).isFalse();
         assertThat(arrowExpr.getReturnType().isPresent()).isFalse();
         assertThat(arrowExpr.getTypeParams().isPresent()).isFalse();
-        Swc4jAstBlockStmt blockStmt = assertAst(
-                arrowExpr, arrowExpr.getBody().as(Swc4jAstBlockStmt.class), Swc4jAstType.BlockStmt, 4, 6);
-        assertThat(blockStmt.getStmts()).isEmpty();
+        Swc4jAstFunctionBody functionBody = assertAst(
+                arrowExpr, arrowExpr.getBody().as(Swc4jAstFunctionBody.class), Swc4jAstType.FunctionBody, 4, 6);
+        assertThat(functionBody.getStmts()).isEmpty();
         assertSpan(code, script);
     }
 
@@ -63,11 +63,11 @@ public class TestSwc4jAstArrowExpr extends BaseTestSuiteSwc4jAst {
         assertThat(arrowExpr.isGenerator()).isFalse();
         assertThat(arrowExpr.getReturnType().isPresent()).isFalse();
         assertThat(arrowExpr.getTypeParams().isPresent()).isFalse();
-        Swc4jAstBlockStmt blockStmt = assertAst(
-                arrowExpr, arrowExpr.getBody().as(Swc4jAstBlockStmt.class), Swc4jAstType.BlockStmt, 7, 22);
-        assertThat(blockStmt.getStmts().size()).isEqualTo(1);
+        Swc4jAstFunctionBody functionBody = assertAst(
+                arrowExpr, arrowExpr.getBody().as(Swc4jAstFunctionBody.class), Swc4jAstType.FunctionBody, 7, 22);
+        assertThat(functionBody.getStmts().size()).isEqualTo(1);
         Swc4jAstReturnStmt returnStmt = assertAst(
-                blockStmt, blockStmt.getStmts().get(0).as(Swc4jAstReturnStmt.class), Swc4jAstType.ReturnStmt, 9, 20);
+                functionBody, functionBody.getStmts().get(0).as(Swc4jAstReturnStmt.class), Swc4jAstType.ReturnStmt, 9, 20);
         assertThat(returnStmt.getArg().isPresent()).isTrue();
         Swc4jAstBinExpr binExpr = assertAst(
                 returnStmt, returnStmt.getArg().get().as(Swc4jAstBinExpr.class), Swc4jAstType.BinExpr, 16, 19);

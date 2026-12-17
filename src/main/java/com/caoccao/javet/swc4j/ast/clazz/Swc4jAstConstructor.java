@@ -23,7 +23,6 @@ import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstClassMember;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstParamOrTsParamProp;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPropName;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.visitors.ISwc4jAstVisitor;
 import com.caoccao.javet.swc4j.ast.visitors.Swc4jAstVisitorResponse;
 import com.caoccao.javet.swc4j.jni2rust.*;
@@ -52,7 +51,7 @@ public class Swc4jAstConstructor
     /**
      * The Body.
      */
-    protected Optional<Swc4jAstBlockStmt> body;
+    protected Optional<Swc4jAstFunctionBody> body;
     /**
      * The Ctxt.
      */
@@ -84,7 +83,7 @@ public class Swc4jAstConstructor
             @Jni2RustParam(syntaxContext = true) int ctxt,
             ISwc4jAstPropName key,
             List<ISwc4jAstParamOrTsParamProp> params,
-            @Jni2RustParam(optional = true) Swc4jAstBlockStmt body,
+            @Jni2RustParam(optional = true) Swc4jAstFunctionBody body,
             @Jni2RustParam(optional = true) Swc4jAstAccessibility accessibility,
             boolean optional,
             Swc4jSpan span) {
@@ -132,7 +131,7 @@ public class Swc4jAstConstructor
     public static Swc4jAstConstructor create(
             ISwc4jAstPropName key,
             List<ISwc4jAstParamOrTsParamProp> params,
-            Swc4jAstBlockStmt body) {
+            Swc4jAstFunctionBody body) {
         return create(key, params, body, null);
     }
 
@@ -148,7 +147,7 @@ public class Swc4jAstConstructor
     public static Swc4jAstConstructor create(
             ISwc4jAstPropName key,
             List<ISwc4jAstParamOrTsParamProp> params,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             Swc4jAstAccessibility accessibility) {
         return create(key, params, body, accessibility, false);
     }
@@ -166,7 +165,7 @@ public class Swc4jAstConstructor
     public static Swc4jAstConstructor create(
             ISwc4jAstPropName key,
             List<ISwc4jAstParamOrTsParamProp> params,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             Swc4jAstAccessibility accessibility,
             boolean optional) {
         return create(0, key, params, body, accessibility, optional);
@@ -187,7 +186,7 @@ public class Swc4jAstConstructor
             int ctxt,
             ISwc4jAstPropName key,
             List<ISwc4jAstParamOrTsParamProp> params,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody body,
             Swc4jAstAccessibility accessibility,
             boolean optional) {
         return new Swc4jAstConstructor(ctxt, key, params, body, accessibility, optional, Swc4jSpan.DUMMY);
@@ -209,7 +208,7 @@ public class Swc4jAstConstructor
      * @return the body
      */
     @Jni2RustMethod
-    public Optional<Swc4jAstBlockStmt> getBody() {
+    public Optional<Swc4jAstFunctionBody> getBody() {
         return body;
     }
 
@@ -269,8 +268,8 @@ public class Swc4jAstConstructor
     @Override
     public boolean replaceNode(ISwc4jAst oldNode, ISwc4jAst newNode) {
         if (body.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof Swc4jAstBlockStmt)) {
-            setBody((Swc4jAstBlockStmt) newNode);
+                && (newNode == null || newNode instanceof Swc4jAstFunctionBody)) {
+            setBody((Swc4jAstFunctionBody) newNode);
             return true;
         }
         if (key == oldNode && newNode instanceof ISwc4jAstPropName newKey) {
@@ -307,7 +306,7 @@ public class Swc4jAstConstructor
      * @param body the body
      * @return the body
      */
-    public Swc4jAstConstructor setBody(Swc4jAstBlockStmt body) {
+    public Swc4jAstConstructor setBody(Swc4jAstFunctionBody body) {
         this.body = Optional.ofNullable(body);
         this.body.ifPresent(node -> node.setParent(this));
         return this;

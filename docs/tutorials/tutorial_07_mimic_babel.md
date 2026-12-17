@@ -58,9 +58,11 @@ public Swc4jAstFnExpr(
 
 ```java
 public Swc4jAstFunction(
+        @Jni2RustParam(syntaxContext = true) int ctxt,
+        @Jni2RustParam(optional = true) Swc4jAstTsThisParam thisParam,
         List<Swc4jAstParam> params,
         List<Swc4jAstDecorator> decorators,
-        @Jni2RustParam(optional = true) Swc4jAstBlockStmt body,
+        @Jni2RustParam(optional = true) Swc4jAstFunctionBody body,
         @Jni2RustParam(name = "is_generator") boolean generator,
         @Jni2RustParam(name = "is_async") boolean _async,
         @Jni2RustParam(optional = true) Swc4jAstTsTypeParamDecl typeParams,
@@ -86,35 +88,36 @@ List<Swc4jAstParam> params = node.getParams().stream()
         .collect(Collectors.toCollection(ArrayList::new));
 ```
 
-* The function `body` has to be a `Swc4jAstBlockStmt` whereas the arrow expression `body` is an interface `ISwc4jAstBlockStmtOrExpr` whose definition is as follows.
+* `ctxt` is the syntax context that can be ignored. `thisParam` is the TypeScript `this` parameter that arrow functions never have.
+* The function `body` has to be a `Swc4jAstFunctionBody` whereas the arrow expression `body` is an interface `ISwc4jAstArrowFunctionBody` whose definition is as follows.
 
 ```java
 @Jni2RustClass(
         mappings = {
-                @Jni2RustEnumMapping(name = "BlockStmt", type = Swc4jAstBlockStmt.class),
+                @Jni2RustEnumMapping(name = "FunctionBody", type = Swc4jAstFunctionBody.class),
                 @Jni2RustEnumMapping(name = "Expr", type = ISwc4jAstExpr.class, box = true),
         }
 )
-public interface ISwc4jAstBlockStmtOrExpr extends ISwc4jAst {
+public interface ISwc4jAstArrowFunctionBody extends ISwc4jAst {
 }
 ```
 
-* So, it can be either a block statement or an expression. The conversion is as follows.
+* So, it can be either a function body or an expression. The conversion is as follows.
 
 ```java
-// Transform the block statement.
-Swc4jAstBlockStmt blockStmt;
-ISwc4jAstBlockStmtOrExpr body = node.getBody();
-if (body instanceof Swc4jAstBlockStmt) {
-    // If the body is a block statement, convert the body directly.
-    blockStmt = body.as(Swc4jAstBlockStmt.class);
+// Transform the function body.
+Swc4jAstFunctionBody functionBody;
+ISwc4jAstArrowFunctionBody arrowFunctionBody = node.getBody();
+if (arrowFunctionBody instanceof Swc4jAstFunctionBody) {
+    // If the body is a function body, convert the body directly.
+    functionBody = arrowFunctionBody.as(Swc4jAstFunctionBody.class);
 } else {
     // If the body is an expression, put that expression in a return statement
-    // and add that return statement to the block statement.
+    // and add that return statement to the function body.
     List<ISwc4jAstStmt> stmts = new ArrayList<>();
-    Swc4jAstReturnStmt returnStmt = new Swc4jAstReturnStmt(body.as(ISwc4jAstExpr.class), Swc4jSpan.DUMMY);
+    Swc4jAstReturnStmt returnStmt = new Swc4jAstReturnStmt(arrowFunctionBody.as(ISwc4jAstExpr.class), Swc4jSpan.DUMMY);
     stmts.add(returnStmt);
-    blockStmt = new Swc4jAstBlockStmt(stmts, Swc4jSpan.DUMMY);
+    functionBody = new Swc4jAstFunctionBody(stmts, Swc4jSpan.DUMMY);
 }
 ```
 
@@ -123,9 +126,11 @@ if (body instanceof Swc4jAstBlockStmt) {
 ```java
 // Create the function.
 Swc4jAstFunction fn = new Swc4jAstFunction(
+        0,
+        null,
         params,
         new ArrayList<>(),
-        blockStmt,
+        functionBody,
         node.isGenerator(),
         node.isAsync(),
         node.getTypeParams().orElse(null),
@@ -151,24 +156,24 @@ public Swc4jAstVisitorResponse visitArrowExpr(Swc4jAstArrowExpr node) {
     List<Swc4jAstParam> params = node.getParams().stream()
             .map(Swc4jAstParam::create)
             .collect(Collectors.toCollection(ArrayList::new));
-    // Transform the block statement.
-    Swc4jAstBlockStmt blockStmt;
-    ISwc4jAstBlockStmtOrExpr body = node.getBody();
-    if (body instanceof Swc4jAstBlockStmt) {
-        // If the body is a block statement, convert the body directly.
-        blockStmt = body.as(Swc4jAstBlockStmt.class);
+    // Transform the function body.
+    Swc4jAstFunctionBody functionBody;
+    ISwc4jAstArrowFunctionBody arrowFunctionBody = node.getBody();
+    if (arrowFunctionBody instanceof Swc4jAstFunctionBody) {
+        // If the body is a function body, convert the body directly.
+        functionBody = arrowFunctionBody.as(Swc4jAstFunctionBody.class);
     } else {
         // If the body is an expression, put that expression in a return statement
-        // and add that return statement to the block statement.
+        // and add that return statement to the function body.
         List<ISwc4jAstStmt> stmts = new ArrayList<>();
-        stmts.add(Swc4jAstReturnStmt.create(body.as(ISwc4jAstExpr.class)));
-        blockStmt = Swc4jAstBlockStmt.create(stmts);
+        stmts.add(Swc4jAstReturnStmt.create(arrowFunctionBody.as(ISwc4jAstExpr.class)));
+        functionBody = Swc4jAstFunctionBody.create(stmts);
     }
     // Create the function.
     Swc4jAstFunction fn = Swc4jAstFunction.create(
             params,
             new ArrayList<>(),
-            blockStmt,
+            functionBody,
             node.isGenerator(),
             node.isAsync(),
             node.getTypeParams().orElse(null),

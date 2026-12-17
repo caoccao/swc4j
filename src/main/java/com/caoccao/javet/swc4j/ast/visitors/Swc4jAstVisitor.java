@@ -263,6 +263,11 @@ public abstract class Swc4jAstVisitor implements ISwc4jAstVisitor {
     }
 
     @Override
+    public Swc4jAstVisitorResponse visitFunctionBody(Swc4jAstFunctionBody node) {
+        return Swc4jAstVisitorResponse.OkAndContinue;
+    }
+
+    @Override
     public Swc4jAstVisitorResponse visitGetterProp(Swc4jAstGetterProp node) {
         return Swc4jAstVisitorResponse.OkAndContinue;
     }
@@ -774,6 +779,11 @@ public abstract class Swc4jAstVisitor implements ISwc4jAstVisitor {
 
     @Override
     public Swc4jAstVisitorResponse visitTsSetterSignature(Swc4jAstTsSetterSignature node) {
+        return Swc4jAstVisitorResponse.OkAndContinue;
+    }
+
+    @Override
+    public Swc4jAstVisitorResponse visitTsThisParam(Swc4jAstTsThisParam node) {
         return Swc4jAstVisitorResponse.OkAndContinue;
     }
 

@@ -404,6 +404,14 @@ public interface ISwc4jAstVisitor {
     Swc4jAstVisitorResponse visitFunction(Swc4jAstFunction node);
 
     /**
+     * Visits a function body node.
+     *
+     * @param node the AST node
+     * @return the visitor response
+     */
+    Swc4jAstVisitorResponse visitFunctionBody(Swc4jAstFunctionBody node);
+
+    /**
      * Visits a getter property node.
      *
      * @param node the AST node
@@ -1298,6 +1306,14 @@ public interface ISwc4jAstVisitor {
      * @return the visitor response
      */
     Swc4jAstVisitorResponse visitTsSetterSignature(Swc4jAstTsSetterSignature node);
+
+    /**
+     * Visits a TypeScript this parameter node.
+     *
+     * @param node the AST node
+     * @return the visitor response
+     */
+    Swc4jAstVisitorResponse visitTsThisParam(Swc4jAstTsThisParam node);
 
     /**
      * Visits a TypeScript this type node.

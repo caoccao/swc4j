@@ -21,17 +21,17 @@ import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstProp;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPropName;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
-import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeAnn;
 import com.caoccao.javet.swc4j.ast.visitors.ISwc4jAstVisitor;
 import com.caoccao.javet.swc4j.ast.visitors.Swc4jAstVisitorResponse;
-import com.caoccao.javet.swc4j.jni2rust.*;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustClass;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustField;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustFilePath;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustMethod;
 import com.caoccao.javet.swc4j.span.Swc4jSpan;
 import com.caoccao.javet.swc4j.utils.AssertionUtils;
 import com.caoccao.javet.swc4j.utils.SimpleList;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * The type swc4j ast getter prop.
@@ -41,91 +41,56 @@ public class Swc4jAstGetterProp
         extends Swc4jAst
         implements ISwc4jAstProp {
     /**
-     * The Body.
+     * The Function.
      */
-    protected Optional<Swc4jAstBlockStmt> body;
+    @Jni2RustField(box = true)
+    protected Swc4jAstFunction function;
     /**
      * The Key.
      */
     protected ISwc4jAstPropName key;
-    /**
-     * The Type ann.
-     */
-    @Jni2RustField(componentBox = true)
-    protected Optional<Swc4jAstTsTypeAnn> typeAnn;
 
     /**
      * Instantiates a new swc4j ast getter prop.
      *
-     * @param key     the key
-     * @param typeAnn the type ann
-     * @param body    the body
-     * @param span    the span
+     * @param key      the key
+     * @param function the function
+     * @param span     the span
      */
     @Jni2RustMethod
     public Swc4jAstGetterProp(
             ISwc4jAstPropName key,
-            @Jni2RustParam(optional = true) Swc4jAstTsTypeAnn typeAnn,
-            @Jni2RustParam(optional = true) Swc4jAstBlockStmt body,
+            Swc4jAstFunction function,
             Swc4jSpan span) {
         super(span);
-        setBody(body);
+        setFunction(function);
         setKey(key);
-        setTypeAnn(typeAnn);
     }
 
     /**
      * Create swc4j ast getter prop.
      *
-     * @param key the key
+     * @param key      the key
+     * @param function the function
      * @return the swc4j ast getter prop
      */
-    public static Swc4jAstGetterProp create(ISwc4jAstPropName key) {
-        return create(key, null);
-    }
-
-    /**
-     * Create swc4j ast getter prop.
-     *
-     * @param key  the key
-     * @param body the body
-     * @return the swc4j ast getter prop
-     */
-    public static Swc4jAstGetterProp create(ISwc4jAstPropName key, Swc4jAstBlockStmt body) {
-        return create(key, null, body);
-    }
-
-    /**
-     * Create swc4j ast getter prop.
-     *
-     * @param key     the key
-     * @param typeAnn the type ann
-     * @param body    the body
-     * @return the swc4j ast getter prop
-     */
-    public static Swc4jAstGetterProp create(
-            ISwc4jAstPropName key,
-            Swc4jAstTsTypeAnn typeAnn,
-            Swc4jAstBlockStmt body) {
-        return new Swc4jAstGetterProp(key, typeAnn, body, Swc4jSpan.DUMMY);
-    }
-
-    /**
-     * Gets body.
-     *
-     * @return the body
-     */
-    @Jni2RustMethod
-    public Optional<Swc4jAstBlockStmt> getBody() {
-        return body;
+    public static Swc4jAstGetterProp create(ISwc4jAstPropName key, Swc4jAstFunction function) {
+        return new Swc4jAstGetterProp(key, function, Swc4jSpan.DUMMY);
     }
 
     @Override
     public List<ISwc4jAst> getChildNodes() {
-        List<ISwc4jAst> childNodes = SimpleList.of(key);
-        body.ifPresent(childNodes::add);
-        typeAnn.ifPresent(childNodes::add);
-        return childNodes;
+        return SimpleList.of(key, function);
+    }
+
+    /**
+     * Gets function.
+     *
+     * @return the function
+     */
+    @Jni2RustMethod
+    public Swc4jAstFunction getFunction() {
+        return function;
     }
 
     /**
@@ -143,44 +108,28 @@ public class Swc4jAstGetterProp
         return Swc4jAstType.GetterProp;
     }
 
-    /**
-     * Gets type ann.
-     *
-     * @return the type ann
-     */
-    @Jni2RustMethod
-    public Optional<Swc4jAstTsTypeAnn> getTypeAnn() {
-        return typeAnn;
-    }
-
     @Override
     public boolean replaceNode(ISwc4jAst oldNode, ISwc4jAst newNode) {
-        if (body.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof Swc4jAstBlockStmt)) {
-            setBody((Swc4jAstBlockStmt) newNode);
+        if (function == oldNode && newNode instanceof Swc4jAstFunction newFunction) {
+            setFunction(newFunction);
             return true;
         }
         if (key == oldNode && newNode instanceof ISwc4jAstPropName newKey) {
             setKey(newKey);
             return true;
         }
-        if (typeAnn.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof Swc4jAstTsTypeAnn)) {
-            setTypeAnn((Swc4jAstTsTypeAnn) newNode);
-            return true;
-        }
         return false;
     }
 
     /**
-     * Sets body.
+     * Sets function.
      *
-     * @param body the body
-     * @return the body
+     * @param function the function
+     * @return the function
      */
-    public Swc4jAstGetterProp setBody(Swc4jAstBlockStmt body) {
-        this.body = Optional.ofNullable(body);
-        this.body.ifPresent(node -> node.setParent(this));
+    public Swc4jAstGetterProp setFunction(Swc4jAstFunction function) {
+        this.function = AssertionUtils.notNull(function, "Function");
+        this.function.setParent(this);
         return this;
     }
 
@@ -193,18 +142,6 @@ public class Swc4jAstGetterProp
     public Swc4jAstGetterProp setKey(ISwc4jAstPropName key) {
         this.key = AssertionUtils.notNull(key, "Key");
         this.key.setParent(this);
-        return this;
-    }
-
-    /**
-     * Sets type ann.
-     *
-     * @param typeAnn the type ann
-     * @return the type ann
-     */
-    public Swc4jAstGetterProp setTypeAnn(Swc4jAstTsTypeAnn typeAnn) {
-        this.typeAnn = Optional.ofNullable(typeAnn);
-        this.typeAnn.ifPresent(node -> node.setParent(this));
         return this;
     }
 

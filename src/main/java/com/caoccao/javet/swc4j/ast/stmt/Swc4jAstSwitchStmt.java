@@ -28,6 +28,7 @@ import com.caoccao.javet.swc4j.jni2rust.Jni2RustClass;
 import com.caoccao.javet.swc4j.jni2rust.Jni2RustField;
 import com.caoccao.javet.swc4j.jni2rust.Jni2RustFilePath;
 import com.caoccao.javet.swc4j.jni2rust.Jni2RustMethod;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustParam;
 import com.caoccao.javet.swc4j.span.Swc4jSpan;
 import com.caoccao.javet.swc4j.utils.AssertionUtils;
 import com.caoccao.javet.swc4j.utils.SimpleList;
@@ -46,6 +47,11 @@ public class Swc4jAstSwitchStmt
      */
     protected final List<Swc4jAstSwitchCase> cases;
     /**
+     * The Body ctxt.
+     */
+    @Jni2RustField(syntaxContext = true)
+    protected int bodyCtxt;
+    /**
      * The Discriminant.
      */
     @Jni2RustField(box = true)
@@ -54,16 +60,19 @@ public class Swc4jAstSwitchStmt
     /**
      * Instantiates a new swc4j ast switch stmt.
      *
+     * @param bodyCtxt     the body ctxt
      * @param discriminant the discriminant
      * @param cases        the cases
      * @param span         the span
      */
     @Jni2RustMethod
     public Swc4jAstSwitchStmt(
+            @Jni2RustParam(syntaxContext = true) int bodyCtxt,
             ISwc4jAstExpr discriminant,
             List<Swc4jAstSwitchCase> cases,
             Swc4jSpan span) {
         super(span);
+        setBodyCtxt(bodyCtxt);
         setDiscriminant(discriminant);
         this.cases = AssertionUtils.notNull(cases, "Cases");
         this.cases.forEach(node -> node.setParent(this));
@@ -87,7 +96,29 @@ public class Swc4jAstSwitchStmt
      * @return the swc4j ast switch stmt
      */
     public static Swc4jAstSwitchStmt create(ISwc4jAstExpr discriminant, List<Swc4jAstSwitchCase> cases) {
-        return new Swc4jAstSwitchStmt(discriminant, cases, Swc4jSpan.DUMMY);
+        return create(0, discriminant, cases);
+    }
+
+    /**
+     * Create swc4j ast switch stmt.
+     *
+     * @param bodyCtxt     the body ctxt
+     * @param discriminant the discriminant
+     * @param cases        the cases
+     * @return the swc4j ast switch stmt
+     */
+    public static Swc4jAstSwitchStmt create(int bodyCtxt, ISwc4jAstExpr discriminant, List<Swc4jAstSwitchCase> cases) {
+        return new Swc4jAstSwitchStmt(bodyCtxt, discriminant, cases, Swc4jSpan.DUMMY);
+    }
+
+    /**
+     * Gets body ctxt.
+     *
+     * @return the body ctxt
+     */
+    @Jni2RustMethod
+    public int getBodyCtxt() {
+        return bodyCtxt;
     }
 
     /**
@@ -139,6 +170,17 @@ public class Swc4jAstSwitchStmt
             return true;
         }
         return false;
+    }
+
+    /**
+     * Sets body ctxt.
+     *
+     * @param bodyCtxt the body ctxt
+     * @return the body ctxt
+     */
+    public Swc4jAstSwitchStmt setBodyCtxt(int bodyCtxt) {
+        this.bodyCtxt = bodyCtxt;
+        return this;
     }
 
     /**

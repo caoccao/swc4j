@@ -24,7 +24,6 @@ import com.caoccao.javet.swc4j.ast.module.Swc4jAstTsModuleBlock;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstClassDecl;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstTsModuleDecl;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
@@ -226,8 +225,8 @@ public final class ClassCollector {
                     var function = method.getFunction();
                     var bodyOpt = function.getBody();
                     if (bodyOpt.isPresent()) {
-                        Swc4jAstBlockStmt blockStmt = bodyOpt.get();
-                        ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, blockStmt);
+                        Swc4jAstFunctionBody functionBody = bodyOpt.get();
+                        ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
 
                         registerMethodSignatures(qualifiedName, methodName, function, returnTypeInfo, typeInfo, method.isStatic());
                     }
@@ -244,8 +243,8 @@ public final class ClassCollector {
                     var function = privateMethod.getFunction();
                     var bodyOpt = function.getBody();
                     if (bodyOpt.isPresent()) {
-                        Swc4jAstBlockStmt blockStmt = bodyOpt.get();
-                        ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, blockStmt);
+                        Swc4jAstFunctionBody functionBody = bodyOpt.get();
+                        ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
 
                         registerMethodSignatures(
                                 qualifiedName, methodName, function, returnTypeInfo, typeInfo, privateMethod.isStatic());

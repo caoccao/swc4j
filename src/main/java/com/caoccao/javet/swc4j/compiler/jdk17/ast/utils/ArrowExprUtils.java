@@ -16,11 +16,12 @@
 
 package com.caoccao.javet.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstThisExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstBlockStmtOrExpr;
+import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
@@ -46,22 +47,22 @@ public final class ArrowExprUtils {
     }
 
     /**
-     * Analyzes the return type of a block statement by collecting variable types
+     * Analyzes the return type of a function body by collecting variable types
      * and searching for return statements.
      *
-     * @param compiler  the bytecode compiler instance
-     * @param blockStmt the block statement to analyze
+     * @param compiler     the bytecode compiler instance
+     * @param functionBody the function body to analyze
      * @return the resolved {@link ReturnTypeInfo}
      * @throws Swc4jByteCodeCompilerException if type analysis fails
      */
-    private static ReturnTypeInfo analyzeBlockReturnType(ByteCodeCompiler compiler, Swc4jAstBlockStmt blockStmt)
+    private static ReturnTypeInfo analyzeBlockReturnType(ByteCodeCompiler compiler, Swc4jAstFunctionBody functionBody)
             throws Swc4jByteCodeCompilerException {
         // Build a map of variable names to their declared types
         Map<String, String> varTypes = new HashMap<>();
-        AstUtils.collectVariableTypes(compiler, blockStmt.getStmts(), varTypes);
+        AstUtils.collectVariableTypes(compiler, functionBody.getStmts(), varTypes);
 
         // Find return statement and infer type
-        for (ISwc4jAstStmt stmt : blockStmt.getStmts()) {
+        for (ISwc4jAstStmt stmt : functionBody.getStmts()) {
             ReturnTypeInfo result = findReturnType(compiler, stmt, varTypes);
             if (result != null) {
                 return result;
@@ -75,13 +76,13 @@ public final class ArrowExprUtils {
      * Analyzes the return type of an arrow expression by first checking for an
      * explicit return type annotation, then inferring from the body.
      *
-     * @param compiler  the bytecode compiler instance
-     * @param arrowExpr the arrow expression
-     * @param body      the body of the arrow expression
+     * @param compiler          the bytecode compiler instance
+     * @param arrowExpr         the arrow expression
+     * @param arrowFunctionBody the body of the arrow expression
      * @return the resolved {@link ReturnTypeInfo}
      * @throws Swc4jByteCodeCompilerException if type analysis fails
      */
-    public static ReturnTypeInfo analyzeReturnType(ByteCodeCompiler compiler, Swc4jAstArrowExpr arrowExpr, ISwc4jAstBlockStmtOrExpr body)
+    public static ReturnTypeInfo analyzeReturnType(ByteCodeCompiler compiler, Swc4jAstArrowExpr arrowExpr, ISwc4jAstArrowFunctionBody arrowFunctionBody)
             throws Swc4jByteCodeCompilerException {
         // Check explicit return type annotation
         if (arrowExpr.getReturnType().isPresent()) {
@@ -89,13 +90,13 @@ public final class ArrowExprUtils {
         }
 
         // Infer from body
-        if (body instanceof ISwc4jAstExpr expr) {
+        if (arrowFunctionBody instanceof ISwc4jAstExpr expr) {
             // Expression body - infer from expression type
             String exprType = compiler.getTypeResolver().inferTypeFromExpr(expr);
             return compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(exprType);
-        } else if (body instanceof Swc4jAstBlockStmt blockStmt) {
+        } else if (arrowFunctionBody instanceof Swc4jAstFunctionBody functionBody) {
             // Block body - analyze return statements with variable type context
-            return analyzeBlockReturnType(compiler, blockStmt);
+            return analyzeBlockReturnType(compiler, functionBody);
         }
 
         // Default to void
@@ -177,19 +178,19 @@ public final class ArrowExprUtils {
     /**
      * Checks whether the body of an arrow/function expression references {@code this}.
      *
-     * @param body the block statement or expression body
+     * @param arrowFunctionBody the function body or expression body
      * @return {@code true} if a {@code this} expression is referenced
      */
-    public static boolean referencesThis(ISwc4jAstBlockStmtOrExpr body) {
-        if (body instanceof Swc4jAstThisExpr) {
+    public static boolean referencesThis(ISwc4jAstArrowFunctionBody arrowFunctionBody) {
+        if (arrowFunctionBody instanceof Swc4jAstThisExpr) {
             return true;
         }
-        for (var child : body.getChildNodes()) {
+        for (var child : arrowFunctionBody.getChildNodes()) {
             if (child instanceof Swc4jAstThisExpr) {
                 return true;
             }
-            if (child instanceof ISwc4jAstBlockStmtOrExpr childBody) {
-                if (referencesThis(childBody)) {
+            if (child instanceof ISwc4jAstArrowFunctionBody childArrowFunctionBody) {
+                if (referencesThis(childArrowFunctionBody)) {
                     return true;
                 }
             } else {

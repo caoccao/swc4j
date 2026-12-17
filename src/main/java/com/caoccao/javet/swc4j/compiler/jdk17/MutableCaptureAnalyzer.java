@@ -16,6 +16,7 @@
 
 package com.caoccao.javet.swc4j.compiler.jdk17;
 
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstAssignExpr;
@@ -24,7 +25,6 @@ import com.caoccao.javet.swc4j.ast.expr.Swc4jAstUpdateExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstBindingIdent;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
@@ -56,12 +56,12 @@ public final class MutableCaptureAnalyzer {
      * Analyze a method body to find variables that need holder objects.
      * Call this before generating bytecode for the method.
      *
-     * @param body the method body
+     * @param functionBody the method body
      */
-    public void analyze(Swc4jAstBlockStmt body) {
+    public void analyze(Swc4jAstFunctionBody functionBody) {
         // Find all mutable variables declared in the method
         Set<String> mutableVars = new HashSet<>();
-        collectMutableVariables(body, mutableVars);
+        collectMutableVariables(functionBody, mutableVars);
 
         if (mutableVars.isEmpty()) {
             return;
@@ -69,7 +69,7 @@ public final class MutableCaptureAnalyzer {
 
         // Find all arrow expressions and their captured variables
         Set<String> capturedMutableVars = new HashSet<>();
-        analyzeArrowCaptures(body, mutableVars, capturedMutableVars);
+        analyzeArrowCaptures(functionBody, mutableVars, capturedMutableVars);
 
         if (capturedMutableVars.isEmpty()) {
             return;
@@ -77,7 +77,7 @@ public final class MutableCaptureAnalyzer {
 
         // Find all variables that are modified
         Set<String> modifiedVars = new HashSet<>();
-        collectModifiedVariables(body, modifiedVars);
+        collectModifiedVariables(functionBody, modifiedVars);
 
         // Allocate holders for variables that are both captured and modified
         CompilationContext context = compiler.getMemory().getCompilationContext();

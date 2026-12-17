@@ -220,513 +220,521 @@ public enum Swc4jAstType implements ISwc4jEnumId {
      */
     Function(44, Swc4jAstFunction.class),
     /**
+     * Function body swc4j ast type.
+     */
+    FunctionBody(45, Swc4jAstFunctionBody.class),
+    /**
      * Getter prop swc4j ast type.
      */
-    GetterProp(45, Swc4jAstGetterProp.class),
+    GetterProp(46, Swc4jAstGetterProp.class),
     /**
      * Ident swc4j ast type.
      */
-    Ident(46, Swc4jAstIdent.class),
+    Ident(47, Swc4jAstIdent.class),
     /**
      * Ident name swc4j ast type.
      */
-    IdentName(47, Swc4jAstIdentName.class),
+    IdentName(48, Swc4jAstIdentName.class),
     /**
      * If stmt swc4j ast type.
      */
-    IfStmt(48, Swc4jAstIfStmt.class),
+    IfStmt(49, Swc4jAstIfStmt.class),
     /**
      * Import swc4j ast type.
      */
-    Import(49, Swc4jAstImport.class),
+    Import(50, Swc4jAstImport.class),
     /**
      * Import decl swc4j ast type.
      */
-    ImportDecl(50, Swc4jAstImportDecl.class),
+    ImportDecl(51, Swc4jAstImportDecl.class),
     /**
      * Import default specifier swc4j ast type.
      */
-    ImportDefaultSpecifier(51, Swc4jAstImportDefaultSpecifier.class),
+    ImportDefaultSpecifier(52, Swc4jAstImportDefaultSpecifier.class),
     /**
      * Import named specifier swc4j ast type.
      */
-    ImportNamedSpecifier(52, Swc4jAstImportNamedSpecifier.class),
+    ImportNamedSpecifier(53, Swc4jAstImportNamedSpecifier.class),
     /**
      * Import star as specifier swc4j ast type.
      */
-    ImportStarAsSpecifier(53, Swc4jAstImportStarAsSpecifier.class),
+    ImportStarAsSpecifier(54, Swc4jAstImportStarAsSpecifier.class),
     /**
      * Invalid swc4j ast type.
      */
-    Invalid(54, Swc4jAstInvalid.class),
+    Invalid(55, Swc4jAstInvalid.class),
     /**
      * Jsx attr swc4j ast type.
      */
-    JsxAttr(55, Swc4jAstJsxAttr.class),
+    JsxAttr(56, Swc4jAstJsxAttr.class),
     /**
      * Jsx closing element swc4j ast type.
      */
-    JsxClosingElement(56, Swc4jAstJsxClosingElement.class),
+    JsxClosingElement(57, Swc4jAstJsxClosingElement.class),
     /**
      * Jsx closing fragment swc4j ast type.
      */
-    JsxClosingFragment(57, Swc4jAstJsxClosingFragment.class),
+    JsxClosingFragment(58, Swc4jAstJsxClosingFragment.class),
     /**
      * Jsx element swc4j ast type.
      */
-    JsxElement(58, Swc4jAstJsxElement.class),
+    JsxElement(59, Swc4jAstJsxElement.class),
     /**
      * Jsx empty expr swc4j ast type.
      */
-    JsxEmptyExpr(59, Swc4jAstJsxEmptyExpr.class),
+    JsxEmptyExpr(60, Swc4jAstJsxEmptyExpr.class),
     /**
      * Jsx expr container swc4j ast type.
      */
-    JsxExprContainer(60, Swc4jAstJsxExprContainer.class),
+    JsxExprContainer(61, Swc4jAstJsxExprContainer.class),
     /**
      * Jsx fragment swc4j ast type.
      */
-    JsxFragment(61, Swc4jAstJsxFragment.class),
+    JsxFragment(62, Swc4jAstJsxFragment.class),
     /**
      * Jsx member expr swc4j ast type.
      */
-    JsxMemberExpr(62, Swc4jAstJsxMemberExpr.class),
+    JsxMemberExpr(63, Swc4jAstJsxMemberExpr.class),
     /**
      * Jsx namespaced name swc4j ast type.
      */
-    JsxNamespacedName(63, Swc4jAstJsxNamespacedName.class),
+    JsxNamespacedName(64, Swc4jAstJsxNamespacedName.class),
     /**
      * Jsx opening element swc4j ast type.
      */
-    JsxOpeningElement(64, Swc4jAstJsxOpeningElement.class),
+    JsxOpeningElement(65, Swc4jAstJsxOpeningElement.class),
     /**
      * Jsx opening fragment swc4j ast type.
      */
-    JsxOpeningFragment(65, Swc4jAstJsxOpeningFragment.class),
+    JsxOpeningFragment(66, Swc4jAstJsxOpeningFragment.class),
     /**
      * Jsx spread child swc4j ast type.
      */
-    JsxSpreadChild(66, Swc4jAstJsxSpreadChild.class),
+    JsxSpreadChild(67, Swc4jAstJsxSpreadChild.class),
     /**
      * Jsx text swc4j ast type.
      */
-    JsxText(67, Swc4jAstJsxText.class),
+    JsxText(68, Swc4jAstJsxText.class),
     /**
      * Key value pat prop swc4j ast type.
      */
-    KeyValuePatProp(68, Swc4jAstKeyValuePatProp.class),
+    KeyValuePatProp(69, Swc4jAstKeyValuePatProp.class),
     /**
      * Key value prop swc4j ast type.
      */
-    KeyValueProp(69, Swc4jAstKeyValueProp.class),
+    KeyValueProp(70, Swc4jAstKeyValueProp.class),
     /**
      * Labeled stmt swc4j ast type.
      */
-    LabeledStmt(70, Swc4jAstLabeledStmt.class),
+    LabeledStmt(71, Swc4jAstLabeledStmt.class),
     /**
      * Member expr swc4j ast type.
      */
-    MemberExpr(71, Swc4jAstMemberExpr.class),
+    MemberExpr(72, Swc4jAstMemberExpr.class),
     /**
      * Meta prop expr swc4j ast type.
      */
-    MetaPropExpr(72, Swc4jAstMetaPropExpr.class),
+    MetaPropExpr(73, Swc4jAstMetaPropExpr.class),
     /**
      * Method prop swc4j ast type.
      */
-    MethodProp(73, Swc4jAstMethodProp.class),
+    MethodProp(74, Swc4jAstMethodProp.class),
     /**
      * Module swc4j ast type.
      */
-    Module(74, Swc4jAstModule.class),
+    Module(75, Swc4jAstModule.class),
     /**
      * Named export swc4j ast type.
      */
-    NamedExport(75, Swc4jAstNamedExport.class),
+    NamedExport(76, Swc4jAstNamedExport.class),
     /**
      * New expr swc4j ast type.
      */
-    NewExpr(76, Swc4jAstNewExpr.class),
+    NewExpr(77, Swc4jAstNewExpr.class),
     /**
      * Null swc4j ast type.
      */
-    Null(77, Swc4jAstNull.class),
+    Null(78, Swc4jAstNull.class),
     /**
      * Number swc4j ast type.
      */
-    Number(78, Swc4jAstNumber.class),
+    Number(79, Swc4jAstNumber.class),
     /**
      * Object lit swc4j ast type.
      */
-    ObjectLit(79, Swc4jAstObjectLit.class),
+    ObjectLit(80, Swc4jAstObjectLit.class),
     /**
      * Object pat swc4j ast type.
      */
-    ObjectPat(80, Swc4jAstObjectPat.class),
+    ObjectPat(81, Swc4jAstObjectPat.class),
     /**
      * Opt call swc4j ast type.
      */
-    OptCall(81, Swc4jAstOptCall.class),
+    OptCall(82, Swc4jAstOptCall.class),
     /**
      * Opt chain expr swc4j ast type.
      */
-    OptChainExpr(82, Swc4jAstOptChainExpr.class),
+    OptChainExpr(83, Swc4jAstOptChainExpr.class),
     /**
      * Param swc4j ast type.
      */
-    Param(83, Swc4jAstParam.class),
+    Param(84, Swc4jAstParam.class),
     /**
      * Paren expr swc4j ast type.
      */
-    ParenExpr(84, Swc4jAstParenExpr.class),
+    ParenExpr(85, Swc4jAstParenExpr.class),
     /**
      * Private method swc4j ast type.
      */
-    PrivateMethod(85, Swc4jAstPrivateMethod.class),
+    PrivateMethod(86, Swc4jAstPrivateMethod.class),
     /**
      * Private name swc4j ast type.
      */
-    PrivateName(86, Swc4jAstPrivateName.class),
+    PrivateName(87, Swc4jAstPrivateName.class),
     /**
      * Private prop swc4j ast type.
      */
-    PrivateProp(87, Swc4jAstPrivateProp.class),
+    PrivateProp(88, Swc4jAstPrivateProp.class),
     /**
      * Regex swc4j ast type.
      */
-    Regex(88, Swc4jAstRegex.class),
+    Regex(89, Swc4jAstRegex.class),
     /**
      * Rest pat swc4j ast type.
      */
-    RestPat(89, Swc4jAstRestPat.class),
+    RestPat(90, Swc4jAstRestPat.class),
     /**
      * Return stmt swc4j ast type.
      */
-    ReturnStmt(90, Swc4jAstReturnStmt.class),
+    ReturnStmt(91, Swc4jAstReturnStmt.class),
     /**
      * Script swc4j ast type.
      */
-    Script(91, Swc4jAstScript.class),
+    Script(92, Swc4jAstScript.class),
     /**
      * Seq expr swc4j ast type.
      */
-    SeqExpr(92, Swc4jAstSeqExpr.class),
+    SeqExpr(93, Swc4jAstSeqExpr.class),
     /**
      * Setter prop swc4j ast type.
      */
-    SetterProp(93, Swc4jAstSetterProp.class),
+    SetterProp(94, Swc4jAstSetterProp.class),
     /**
      * Spread element swc4j ast type.
      */
-    SpreadElement(94, Swc4jAstSpreadElement.class),
+    SpreadElement(95, Swc4jAstSpreadElement.class),
     /**
      * Static block swc4j ast type.
      */
-    StaticBlock(95, Swc4jAstStaticBlock.class),
+    StaticBlock(96, Swc4jAstStaticBlock.class),
     /**
      * Str swc4j ast type.
      */
-    Str(96, Swc4jAstStr.class),
+    Str(97, Swc4jAstStr.class),
     /**
      * Super swc4j ast type.
      */
-    Super(97, Swc4jAstSuper.class),
+    Super(98, Swc4jAstSuper.class),
     /**
      * Super prop expr swc4j ast type.
      */
-    SuperPropExpr(98, Swc4jAstSuperPropExpr.class),
+    SuperPropExpr(99, Swc4jAstSuperPropExpr.class),
     /**
      * Switch case swc4j ast type.
      */
-    SwitchCase(99, Swc4jAstSwitchCase.class),
+    SwitchCase(100, Swc4jAstSwitchCase.class),
     /**
      * Switch stmt swc4j ast type.
      */
-    SwitchStmt(100, Swc4jAstSwitchStmt.class),
+    SwitchStmt(101, Swc4jAstSwitchStmt.class),
     /**
      * Tagged tpl swc4j ast type.
      */
-    TaggedTpl(101, Swc4jAstTaggedTpl.class),
+    TaggedTpl(102, Swc4jAstTaggedTpl.class),
     /**
      * This expr swc4j ast type.
      */
-    ThisExpr(102, Swc4jAstThisExpr.class),
+    ThisExpr(103, Swc4jAstThisExpr.class),
     /**
      * Throw stmt swc4j ast type.
      */
-    ThrowStmt(103, Swc4jAstThrowStmt.class),
+    ThrowStmt(104, Swc4jAstThrowStmt.class),
     /**
      * Tpl swc4j ast type.
      */
-    Tpl(104, Swc4jAstTpl.class),
+    Tpl(105, Swc4jAstTpl.class),
     /**
      * Tpl element swc4j ast type.
      */
-    TplElement(105, Swc4jAstTplElement.class),
+    TplElement(106, Swc4jAstTplElement.class),
     /**
      * Try stmt swc4j ast type.
      */
-    TryStmt(106, Swc4jAstTryStmt.class),
+    TryStmt(107, Swc4jAstTryStmt.class),
     /**
      * Ts array type swc4j ast type.
      */
-    TsArrayType(107, Swc4jAstTsArrayType.class),
+    TsArrayType(108, Swc4jAstTsArrayType.class),
     /**
      * Ts as expr swc4j ast type.
      */
-    TsAsExpr(108, Swc4jAstTsAsExpr.class),
+    TsAsExpr(109, Swc4jAstTsAsExpr.class),
     /**
      * Ts call signature decl swc4j ast type.
      */
-    TsCallSignatureDecl(109, Swc4jAstTsCallSignatureDecl.class),
+    TsCallSignatureDecl(110, Swc4jAstTsCallSignatureDecl.class),
     /**
      * Ts conditional type swc4j ast type.
      */
-    TsConditionalType(110, Swc4jAstTsConditionalType.class),
+    TsConditionalType(111, Swc4jAstTsConditionalType.class),
     /**
      * Ts const assertion swc4j ast type.
      */
-    TsConstAssertion(111, Swc4jAstTsConstAssertion.class),
+    TsConstAssertion(112, Swc4jAstTsConstAssertion.class),
     /**
      * Ts constructor type swc4j ast type.
      */
-    TsConstructorType(112, Swc4jAstTsConstructorType.class),
+    TsConstructorType(113, Swc4jAstTsConstructorType.class),
     /**
      * Ts construct signature decl swc4j ast type.
      */
-    TsConstructSignatureDecl(113, Swc4jAstTsConstructSignatureDecl.class),
+    TsConstructSignatureDecl(114, Swc4jAstTsConstructSignatureDecl.class),
     /**
      * Ts enum decl swc4j ast type.
      */
-    TsEnumDecl(114, Swc4jAstTsEnumDecl.class),
+    TsEnumDecl(115, Swc4jAstTsEnumDecl.class),
     /**
      * Ts enum member swc4j ast type.
      */
-    TsEnumMember(115, Swc4jAstTsEnumMember.class),
+    TsEnumMember(116, Swc4jAstTsEnumMember.class),
     /**
      * Ts export assignment swc4j ast type.
      */
-    TsExportAssignment(116, Swc4jAstTsExportAssignment.class),
+    TsExportAssignment(117, Swc4jAstTsExportAssignment.class),
     /**
      * Ts expr with type args swc4j ast type.
      */
-    TsExprWithTypeArgs(117, Swc4jAstTsExprWithTypeArgs.class),
+    TsExprWithTypeArgs(118, Swc4jAstTsExprWithTypeArgs.class),
     /**
      * Ts external module ref swc4j ast type.
      */
-    TsExternalModuleRef(118, Swc4jAstTsExternalModuleRef.class),
+    TsExternalModuleRef(119, Swc4jAstTsExternalModuleRef.class),
     /**
      * Ts fn type swc4j ast type.
      */
-    TsFnType(119, Swc4jAstTsFnType.class),
+    TsFnType(120, Swc4jAstTsFnType.class),
     /**
      * Ts getter signature swc4j ast type.
      */
-    TsGetterSignature(120, Swc4jAstTsGetterSignature.class),
+    TsGetterSignature(121, Swc4jAstTsGetterSignature.class),
     /**
      * Ts import call options swc4j ast type.
      */
-    TsImportCallOptions(121, Swc4jAstTsImportCallOptions.class),
+    TsImportCallOptions(122, Swc4jAstTsImportCallOptions.class),
     /**
      * Ts import equals decl swc4j ast type.
      */
-    TsImportEqualsDecl(122, Swc4jAstTsImportEqualsDecl.class),
+    TsImportEqualsDecl(123, Swc4jAstTsImportEqualsDecl.class),
     /**
      * Ts import type swc4j ast type.
      */
-    TsImportType(123, Swc4jAstTsImportType.class),
+    TsImportType(124, Swc4jAstTsImportType.class),
     /**
      * Ts indexed access type swc4j ast type.
      */
-    TsIndexedAccessType(124, Swc4jAstTsIndexedAccessType.class),
+    TsIndexedAccessType(125, Swc4jAstTsIndexedAccessType.class),
     /**
      * Ts index signature swc4j ast type.
      */
-    TsIndexSignature(125, Swc4jAstTsIndexSignature.class),
+    TsIndexSignature(126, Swc4jAstTsIndexSignature.class),
     /**
      * Ts infer type swc4j ast type.
      */
-    TsInferType(126, Swc4jAstTsInferType.class),
+    TsInferType(127, Swc4jAstTsInferType.class),
     /**
      * Ts instantiation swc4j ast type.
      */
-    TsInstantiation(127, Swc4jAstTsInstantiation.class),
+    TsInstantiation(128, Swc4jAstTsInstantiation.class),
     /**
      * Ts interface body swc4j ast type.
      */
-    TsInterfaceBody(128, Swc4jAstTsInterfaceBody.class),
+    TsInterfaceBody(129, Swc4jAstTsInterfaceBody.class),
     /**
      * Ts interface decl swc4j ast type.
      */
-    TsInterfaceDecl(129, Swc4jAstTsInterfaceDecl.class),
+    TsInterfaceDecl(130, Swc4jAstTsInterfaceDecl.class),
     /**
      * Ts intersection type swc4j ast type.
      */
-    TsIntersectionType(130, Swc4jAstTsIntersectionType.class),
+    TsIntersectionType(131, Swc4jAstTsIntersectionType.class),
     /**
      * Ts keyword type swc4j ast type.
      */
-    TsKeywordType(131, Swc4jAstTsKeywordType.class),
+    TsKeywordType(132, Swc4jAstTsKeywordType.class),
     /**
      * Ts lit type swc4j ast type.
      */
-    TsLitType(132, Swc4jAstTsLitType.class),
+    TsLitType(133, Swc4jAstTsLitType.class),
     /**
      * Ts mapped type swc4j ast type.
      */
-    TsMappedType(133, Swc4jAstTsMappedType.class),
+    TsMappedType(134, Swc4jAstTsMappedType.class),
     /**
      * Ts method signature swc4j ast type.
      */
-    TsMethodSignature(134, Swc4jAstTsMethodSignature.class),
+    TsMethodSignature(135, Swc4jAstTsMethodSignature.class),
     /**
      * Ts module block swc4j ast type.
      */
-    TsModuleBlock(135, Swc4jAstTsModuleBlock.class),
+    TsModuleBlock(136, Swc4jAstTsModuleBlock.class),
     /**
      * Ts module decl swc4j ast type.
      */
-    TsModuleDecl(136, Swc4jAstTsModuleDecl.class),
+    TsModuleDecl(137, Swc4jAstTsModuleDecl.class),
     /**
      * Ts namespace decl swc4j ast type.
      */
-    TsNamespaceDecl(137, Swc4jAstTsNamespaceDecl.class),
+    TsNamespaceDecl(138, Swc4jAstTsNamespaceDecl.class),
     /**
      * Ts namespace export decl swc4j ast type.
      */
-    TsNamespaceExportDecl(138, Swc4jAstTsNamespaceExportDecl.class),
+    TsNamespaceExportDecl(139, Swc4jAstTsNamespaceExportDecl.class),
     /**
      * Ts non null expr swc4j ast type.
      */
-    TsNonNullExpr(139, Swc4jAstTsNonNullExpr.class),
+    TsNonNullExpr(140, Swc4jAstTsNonNullExpr.class),
     /**
      * Ts optional type swc4j ast type.
      */
-    TsOptionalType(140, Swc4jAstTsOptionalType.class),
+    TsOptionalType(141, Swc4jAstTsOptionalType.class),
     /**
      * Ts param prop swc4j ast type.
      */
-    TsParamProp(141, Swc4jAstTsParamProp.class),
+    TsParamProp(142, Swc4jAstTsParamProp.class),
     /**
      * Ts parenthesized type swc4j ast type.
      */
-    TsParenthesizedType(142, Swc4jAstTsParenthesizedType.class),
+    TsParenthesizedType(143, Swc4jAstTsParenthesizedType.class),
     /**
      * Ts property signature swc4j ast type.
      */
-    TsPropertySignature(143, Swc4jAstTsPropertySignature.class),
+    TsPropertySignature(144, Swc4jAstTsPropertySignature.class),
     /**
      * Ts qualified name swc4j ast type.
      */
-    TsQualifiedName(144, Swc4jAstTsQualifiedName.class),
+    TsQualifiedName(145, Swc4jAstTsQualifiedName.class),
     /**
      * Ts rest type swc4j ast type.
      */
-    TsRestType(145, Swc4jAstTsRestType.class),
+    TsRestType(146, Swc4jAstTsRestType.class),
     /**
      * Ts satisfies expr swc4j ast type.
      */
-    TsSatisfiesExpr(146, Swc4jAstTsSatisfiesExpr.class),
+    TsSatisfiesExpr(147, Swc4jAstTsSatisfiesExpr.class),
     /**
      * Ts setter signature swc4j ast type.
      */
-    TsSetterSignature(147, Swc4jAstTsSetterSignature.class),
+    TsSetterSignature(148, Swc4jAstTsSetterSignature.class),
+    /**
+     * Ts this param swc4j ast type.
+     */
+    TsThisParam(149, Swc4jAstTsThisParam.class),
     /**
      * Ts this type swc4j ast type.
      */
-    TsThisType(148, Swc4jAstTsThisType.class),
+    TsThisType(150, Swc4jAstTsThisType.class),
     /**
      * Ts tpl lit type swc4j ast type.
      */
-    TsTplLitType(149, Swc4jAstTsTplLitType.class),
+    TsTplLitType(151, Swc4jAstTsTplLitType.class),
     /**
      * Ts tuple element swc4j ast type.
      */
-    TsTupleElement(150, Swc4jAstTsTupleElement.class),
+    TsTupleElement(152, Swc4jAstTsTupleElement.class),
     /**
      * Ts tuple type swc4j ast type.
      */
-    TsTupleType(151, Swc4jAstTsTupleType.class),
+    TsTupleType(153, Swc4jAstTsTupleType.class),
     /**
      * Ts type alias decl swc4j ast type.
      */
-    TsTypeAliasDecl(152, Swc4jAstTsTypeAliasDecl.class),
+    TsTypeAliasDecl(154, Swc4jAstTsTypeAliasDecl.class),
     /**
      * Ts type ann swc4j ast type.
      */
-    TsTypeAnn(153, Swc4jAstTsTypeAnn.class),
+    TsTypeAnn(155, Swc4jAstTsTypeAnn.class),
     /**
      * Ts type assertion swc4j ast type.
      */
-    TsTypeAssertion(154, Swc4jAstTsTypeAssertion.class),
+    TsTypeAssertion(156, Swc4jAstTsTypeAssertion.class),
     /**
      * Ts type lit swc4j ast type.
      */
-    TsTypeLit(155, Swc4jAstTsTypeLit.class),
+    TsTypeLit(157, Swc4jAstTsTypeLit.class),
     /**
      * Ts type operator swc4j ast type.
      */
-    TsTypeOperator(156, Swc4jAstTsTypeOperator.class),
+    TsTypeOperator(158, Swc4jAstTsTypeOperator.class),
     /**
      * Ts type param swc4j ast type.
      */
-    TsTypeParam(157, Swc4jAstTsTypeParam.class),
+    TsTypeParam(159, Swc4jAstTsTypeParam.class),
     /**
      * Ts type param decl swc4j ast type.
      */
-    TsTypeParamDecl(158, Swc4jAstTsTypeParamDecl.class),
+    TsTypeParamDecl(160, Swc4jAstTsTypeParamDecl.class),
     /**
      * Ts type param instantiation swc4j ast type.
      */
-    TsTypeParamInstantiation(159, Swc4jAstTsTypeParamInstantiation.class),
+    TsTypeParamInstantiation(161, Swc4jAstTsTypeParamInstantiation.class),
     /**
      * Ts type predicate swc4j ast type.
      */
-    TsTypePredicate(160, Swc4jAstTsTypePredicate.class),
+    TsTypePredicate(162, Swc4jAstTsTypePredicate.class),
     /**
      * Ts type query swc4j ast type.
      */
-    TsTypeQuery(161, Swc4jAstTsTypeQuery.class),
+    TsTypeQuery(163, Swc4jAstTsTypeQuery.class),
     /**
      * Ts type ref swc4j ast type.
      */
-    TsTypeRef(162, Swc4jAstTsTypeRef.class),
+    TsTypeRef(164, Swc4jAstTsTypeRef.class),
     /**
      * Ts union type swc4j ast type.
      */
-    TsUnionType(163, Swc4jAstTsUnionType.class),
+    TsUnionType(165, Swc4jAstTsUnionType.class),
     /**
      * Unary expr swc4j ast type.
      */
-    UnaryExpr(164, Swc4jAstUnaryExpr.class),
+    UnaryExpr(166, Swc4jAstUnaryExpr.class),
     /**
      * Update expr swc4j ast type.
      */
-    UpdateExpr(165, Swc4jAstUpdateExpr.class),
+    UpdateExpr(167, Swc4jAstUpdateExpr.class),
     /**
      * Using decl swc4j ast type.
      */
-    UsingDecl(166, Swc4jAstUsingDecl.class),
+    UsingDecl(168, Swc4jAstUsingDecl.class),
     /**
      * Var decl swc4j ast type.
      */
-    VarDecl(167, Swc4jAstVarDecl.class),
+    VarDecl(169, Swc4jAstVarDecl.class),
     /**
      * Var declarator swc4j ast type.
      */
-    VarDeclarator(168, Swc4jAstVarDeclarator.class),
+    VarDeclarator(170, Swc4jAstVarDeclarator.class),
     /**
      * While stmt swc4j ast type.
      */
-    WhileStmt(169, Swc4jAstWhileStmt.class),
+    WhileStmt(171, Swc4jAstWhileStmt.class),
     /**
      * With stmt swc4j ast type.
      */
-    WithStmt(170, Swc4jAstWithStmt.class),
+    WithStmt(172, Swc4jAstWithStmt.class),
     /**
      * Yield expr swc4j ast type.
      */
-    YieldExpr(171, Swc4jAstYieldExpr.class),
+    YieldExpr(173, Swc4jAstYieldExpr.class),
     ;
 
     private static final int LENGTH = values().length;
@@ -736,9 +744,9 @@ public enum Swc4jAstType implements ISwc4jEnumId {
     static {
         Stream.of(values()).forEach(v -> TYPES[v.getId()] = v);
         // Enums
+        TYPE_NAME_MAP.put(ISwc4jAstArrowFunctionBody.class, "Arrow Function Body");
         TYPE_NAME_MAP.put(ISwc4jAstAssignTarget.class, "Assign Target");
         TYPE_NAME_MAP.put(ISwc4jAstAssignTargetPat.class, "Assign Target Pattern");
-        TYPE_NAME_MAP.put(ISwc4jAstBlockStmtOrExpr.class, "Block Statement Or Expression");
         TYPE_NAME_MAP.put(ISwc4jAstCallee.class, "Callee");
         TYPE_NAME_MAP.put(ISwc4jAstClassMember.class, "Class Member");
         TYPE_NAME_MAP.put(ISwc4jAstDecl.class, "Declaration");
@@ -832,6 +840,7 @@ public enum Swc4jAstType implements ISwc4jEnumId {
         TYPE_NAME_MAP.put(Swc4jAstForOfStmt.class, "For-of Statement");
         TYPE_NAME_MAP.put(Swc4jAstForStmt.class, "For Statement");
         TYPE_NAME_MAP.put(Swc4jAstFunction.class, "Function");
+        TYPE_NAME_MAP.put(Swc4jAstFunctionBody.class, "Function Body");
         TYPE_NAME_MAP.put(Swc4jAstGetterProp.class, "Getter Property");
         TYPE_NAME_MAP.put(Swc4jAstIdent.class, "Identifier");
         TYPE_NAME_MAP.put(Swc4jAstIdentName.class, "Identifier Name");
@@ -935,6 +944,7 @@ public enum Swc4jAstType implements ISwc4jEnumId {
         TYPE_NAME_MAP.put(Swc4jAstTsRestType.class, "TS Rest Type");
         TYPE_NAME_MAP.put(Swc4jAstTsSatisfiesExpr.class, "TS Satisfies Expression");
         TYPE_NAME_MAP.put(Swc4jAstTsSetterSignature.class, "TS Setter Signature");
+        TYPE_NAME_MAP.put(Swc4jAstTsThisParam.class, "TS This Parameter");
         TYPE_NAME_MAP.put(Swc4jAstTsThisType.class, "TS This Type");
         TYPE_NAME_MAP.put(Swc4jAstTsTplLitType.class, "TS Template Literal Type");
         TYPE_NAME_MAP.put(Swc4jAstTsTupleElement.class, "TS Tuple Element");

@@ -18,7 +18,7 @@ package com.caoccao.javet.swc4j.ast.expr;
 
 import com.caoccao.javet.swc4j.ast.BaseTestSuiteSwc4jAst;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
-import com.caoccao.javet.swc4j.ast.program.Swc4jAstScript;
+import com.caoccao.javet.swc4j.ast.program.Swc4jAstModule;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.javet.swc4j.exceptions.Swc4jCoreException;
 import com.caoccao.javet.swc4j.outputs.Swc4jParseOutput;
@@ -29,11 +29,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestSwc4jAstAwaitExpr extends BaseTestSuiteSwc4jAst {
     @Test
     public void test() throws Swc4jCoreException {
+        // Top-level await is only allowed in modules.
         String code = "await a;";
-        Swc4jParseOutput output = swc4j.parse(code, jsScriptParseOptions);
-        Swc4jAstScript script = output.getProgram().as(Swc4jAstScript.class);
+        Swc4jParseOutput output = swc4j.parse(code, jsModuleParseOptions);
+        Swc4jAstModule module = output.getProgram().as(Swc4jAstModule.class);
         Swc4jAstExprStmt exprStmt = assertAst(
-                script, script.getBody().get(0).as(Swc4jAstExprStmt.class), Swc4jAstType.ExprStmt, 0, 8);
+                module, module.getBody().get(0).as(Swc4jAstExprStmt.class), Swc4jAstType.ExprStmt, 0, 8);
         Swc4jAstAwaitExpr awaitExpr = assertAst(
                 exprStmt, exprStmt.getExpr().as(Swc4jAstAwaitExpr.class), Swc4jAstType.AwaitExpr, 0, 7);
         Swc4jAstIdent ident = assertAst(

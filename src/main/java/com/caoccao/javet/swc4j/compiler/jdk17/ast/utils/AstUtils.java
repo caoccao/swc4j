@@ -62,14 +62,14 @@ public final class AstUtils {
     }
 
     /**
-     * Collects all referenced identifiers from an expression or block statement.
+     * Collects all referenced identifiers from an expression or function body.
      *
-     * @param body the block statement or expression to collect identifiers from
+     * @param arrowFunctionBody the function body or expression to collect identifiers from
      * @return the set of referenced identifier names
      */
-    public static Set<String> collectReferencedIdentifiers(ISwc4jAstBlockStmtOrExpr body) {
+    public static Set<String> collectReferencedIdentifiers(ISwc4jAstArrowFunctionBody arrowFunctionBody) {
         Set<String> identifiers = new HashSet<>();
-        collectIdentifiers(body, identifiers);
+        collectIdentifiers(arrowFunctionBody, identifiers);
         return identifiers;
     }
 

@@ -1,11 +1,11 @@
 digraph {
   rankdir="LR"
+  ArrowFunctionBody -> { FunctionBody Expr }
+  Expr -> { ArrayLit ArrowExpr AssignExpr AwaitExpr BinExpr CallExpr ClassExpr CondExpr FnExpr Ident Invalid JSXElement JSXEmptyExpr JSXFragment JSXMemberExpr JSXNamespacedName Lit MemberExpr MetaPropExpr NewExpr ObjectLit OptChainExpr ParenExpr PrivateName SeqExpr SuperPropExpr TaggedTpl ThisExpr Tpl TsAsExpr TsConstAssertion TsInstantiation TsNonNullExpr TsSatisfiesExpr TsTypeAssertion UnaryExpr UpdateExpr YieldExpr }
+  Lit -> { BigInt Bool JSXText Null Number Regex Str }
   AssignTarget -> { SimpleAssignTarget AssignTargetPat }
   SimpleAssignTarget -> { BindingIdent Invalid MemberExpr OptChainExpr ParenExpr SuperPropExpr TsAsExpr TsInstantiation TsNonNullExpr TsSatisfiesExpr TsTypeAssertion }
   AssignTargetPat -> { ArrayPat Invalid ObjectPat }
-  BlockStmtOrExpr -> { BlockStmt Expr }
-  Expr -> { ArrayLit ArrowExpr AssignExpr AwaitExpr BinExpr CallExpr ClassExpr CondExpr FnExpr Ident Invalid JSXElement JSXEmptyExpr JSXFragment JSXMemberExpr JSXNamespacedName Lit MemberExpr MetaPropExpr NewExpr ObjectLit OptChainExpr ParenExpr PrivateName SeqExpr SuperPropExpr TaggedTpl ThisExpr Tpl TsAsExpr TsConstAssertion TsInstantiation TsNonNullExpr TsSatisfiesExpr TsTypeAssertion UnaryExpr UpdateExpr YieldExpr }
-  Lit -> { BigInt Bool JSXText Null Number Regex Str }
   Callee -> { Expr Import Super }
   ClassMember -> { AutoAccessor ClassProp Constructor EmptyStmt ClassMethod PrivateMethod PrivateProp StaticBlock TsIndexSignature }
   Decl -> { ClassDecl FnDecl TsEnumDecl TsInterfaceDecl TsModuleDecl TsTypeAliasDecl UsingDecl VarDecl }

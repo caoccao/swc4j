@@ -18,6 +18,7 @@
 package com.caoccao.javet.swc4j.compiler.jdk17;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.javet.swc4j.ast.expr.lit.Swc4jAstArrayLit;
@@ -34,6 +35,8 @@ import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.javet.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.javet.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.javet.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * The type Variable analyzer.
@@ -261,11 +264,25 @@ public final class VariableAnalyzer {
     /**
      * Analyze variable declarations.
      *
-     * @param body the body
+     * @param blockStmt the block stmt
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public void analyzeVariableDeclarations(Swc4jAstBlockStmt body) throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstStmt stmt : body.getStmts()) {
+    public void analyzeVariableDeclarations(Swc4jAstBlockStmt blockStmt) throws Swc4jByteCodeCompilerException {
+        analyzeVariableDeclarations(blockStmt.getStmts());
+    }
+
+    /**
+     * Analyze variable declarations.
+     *
+     * @param functionBody the function body
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public void analyzeVariableDeclarations(Swc4jAstFunctionBody functionBody) throws Swc4jByteCodeCompilerException {
+        analyzeVariableDeclarations(functionBody.getStmts());
+    }
+
+    private void analyzeVariableDeclarations(List<ISwc4jAstStmt> stmts) throws Swc4jByteCodeCompilerException {
+        for (ISwc4jAstStmt stmt : stmts) {
             analyzeStatement(stmt);
         }
     }

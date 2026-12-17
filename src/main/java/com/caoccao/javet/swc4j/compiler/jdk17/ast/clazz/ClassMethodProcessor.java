@@ -19,12 +19,12 @@ package com.caoccao.javet.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstClassMethod;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstAccessibility;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPropName;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.javet.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.javet.swc4j.compiler.asm.CodeBuilder;
@@ -78,7 +78,7 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
             }
 
             try {
-                Swc4jAstBlockStmt body = bodyOpt.get();
+                Swc4jAstFunctionBody functionBody = bodyOpt.get();
 
                 // Reset compilation context for this method
                 // Pass isStatic so that static methods use slot 0 for first parameter (no 'this')
@@ -89,15 +89,15 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
                 compiler.getVariableAnalyzer().analyzeParameters(function);
 
                 // Analyze variable declarations and infer types
-                compiler.getVariableAnalyzer().analyzeVariableDeclarations(body);
+                compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
 
                 // Analyze mutable captures to determine which variables need holder objects
-                compiler.getMutableCaptureAnalyzer().analyze(body);
+                compiler.getMutableCaptureAnalyzer().analyze(functionBody);
 
                 // Determine return type from method body or explicit annotation
-                returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, body);
+                returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
                 String descriptor = generateDescriptor(function, returnTypeInfo);
-                code = generateCode(classWriter, body, returnTypeInfo);
+                code = generateCode(classWriter, functionBody, returnTypeInfo);
 
                 int accessFlags = getAccessFlags(classMethod.getAccessibility());
                 if (classMethod.isStatic()) {
@@ -205,12 +205,12 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
 
     private CodeBuilder generateCode(
             ClassWriter classWriter,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody functionBody,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CodeBuilder code = new CodeBuilder();
 
         // Process statements in the method body
-        compiler.getStatementProcessor().generate(code, classWriter, body.getStmts(), returnTypeInfo);
+        compiler.getStatementProcessor().generate(code, classWriter, functionBody.getStmts(), returnTypeInfo);
 
         // Add implicit return for void methods if not already present
         if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.VOID) {

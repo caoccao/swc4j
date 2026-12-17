@@ -801,7 +801,7 @@ where
             java_token_factory.create_jsx_tag_name(env, name, &java_span_ex, line_break_ahead)
           }
           Token::JSXText { value, raw } => {
-            java_token_factory.create_jsx_tag_text(env, value, raw, &java_span_ex, line_break_ahead)
+            java_token_factory.create_jsx_tag_text(env, &value.to_string_lossy(), raw, &java_span_ex, line_break_ahead)
           }
           token => match &TokenType::parse_by_generic_operator(token) {
             TokenType::Unknown => {

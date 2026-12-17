@@ -56,7 +56,7 @@ cargo build --release          # Release build
 cargo test                     # Run Rust tests
 ```
 
-The Rust library uses `deno_ast` v0.50.0 for the core SWC functionality and exposes JNI bindings to Java.
+The Rust library uses `deno_ast` v0.54.0 for the core SWC functionality and exposes JNI bindings to Java.
 
 ## Architecture
 

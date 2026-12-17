@@ -19,19 +19,19 @@ package com.caoccao.javet.swc4j.ast.clazz;
 import com.caoccao.javet.swc4j.ast.Swc4jAst;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstType;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstProp;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstPropName;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.visitors.ISwc4jAstVisitor;
 import com.caoccao.javet.swc4j.ast.visitors.Swc4jAstVisitorResponse;
-import com.caoccao.javet.swc4j.jni2rust.*;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustClass;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustField;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustFilePath;
+import com.caoccao.javet.swc4j.jni2rust.Jni2RustMethod;
 import com.caoccao.javet.swc4j.span.Swc4jSpan;
 import com.caoccao.javet.swc4j.utils.AssertionUtils;
 import com.caoccao.javet.swc4j.utils.SimpleList;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * The type swc4j ast setter prop.
@@ -41,105 +41,56 @@ public class Swc4jAstSetterProp
         extends Swc4jAst
         implements ISwc4jAstProp {
     /**
-     * The Body.
+     * The Function.
      */
-    protected Optional<Swc4jAstBlockStmt> body;
+    @Jni2RustField(box = true)
+    protected Swc4jAstFunction function;
     /**
      * The Key.
      */
     protected ISwc4jAstPropName key;
-    /**
-     * The Param.
-     */
-    @Jni2RustField(box = true)
-    protected ISwc4jAstPat param;
-    /**
-     * The This param.
-     */
-    protected Optional<ISwc4jAstPat> thisParam;
 
     /**
      * Instantiates a new swc4j ast setter prop.
      *
-     * @param key       the key
-     * @param thisParam the this param
-     * @param param     the param
-     * @param body      the body
-     * @param span      the span
+     * @param key      the key
+     * @param function the function
+     * @param span     the span
      */
     @Jni2RustMethod
     public Swc4jAstSetterProp(
             ISwc4jAstPropName key,
-            @Jni2RustParam(optional = true) ISwc4jAstPat thisParam,
-            ISwc4jAstPat param,
-            @Jni2RustParam(optional = true) Swc4jAstBlockStmt body,
+            Swc4jAstFunction function,
             Swc4jSpan span) {
         super(span);
-        setBody(body);
+        setFunction(function);
         setKey(key);
-        setParam(param);
-        setThisParam(thisParam);
     }
 
     /**
      * Create swc4j ast setter prop.
      *
-     * @param key   the key
-     * @param param the param
+     * @param key      the key
+     * @param function the function
      * @return the swc4j ast setter prop
      */
-    public static Swc4jAstSetterProp create(ISwc4jAstPropName key, ISwc4jAstPat param) {
-        return create(key, null, param);
-    }
-
-    /**
-     * Create swc4j ast setter prop.
-     *
-     * @param key       the key
-     * @param thisParam the this param
-     * @param param     the param
-     * @return the swc4j ast setter prop
-     */
-    public static Swc4jAstSetterProp create(
-            ISwc4jAstPropName key,
-            ISwc4jAstPat thisParam,
-            ISwc4jAstPat param) {
-        return create(key, thisParam, param, null);
-    }
-
-    /**
-     * Create swc4j ast setter prop.
-     *
-     * @param key       the key
-     * @param thisParam the this param
-     * @param param     the param
-     * @param body      the body
-     * @return the swc4j ast setter prop
-     */
-    public static Swc4jAstSetterProp create(
-            ISwc4jAstPropName key,
-            ISwc4jAstPat thisParam,
-            ISwc4jAstPat param,
-            Swc4jAstBlockStmt body) {
-        return new Swc4jAstSetterProp(key, thisParam, param, body, Swc4jSpan.DUMMY);
-    }
-
-    /**
-     * Gets body.
-     *
-     * @return the body
-     */
-    @Jni2RustMethod
-    public Optional<Swc4jAstBlockStmt> getBody() {
-        return body;
+    public static Swc4jAstSetterProp create(ISwc4jAstPropName key, Swc4jAstFunction function) {
+        return new Swc4jAstSetterProp(key, function, Swc4jSpan.DUMMY);
     }
 
     @Override
     public List<ISwc4jAst> getChildNodes() {
-        List<ISwc4jAst> childNodes = SimpleList.of(key, param);
-        body.ifPresent(childNodes::add);
-        thisParam.ifPresent(childNodes::add);
-        return childNodes;
+        return SimpleList.of(key, function);
+    }
+
+    /**
+     * Gets function.
+     *
+     * @return the function
+     */
+    @Jni2RustMethod
+    public Swc4jAstFunction getFunction() {
+        return function;
     }
 
     /**
@@ -152,26 +103,6 @@ public class Swc4jAstSetterProp
         return key;
     }
 
-    /**
-     * Gets param.
-     *
-     * @return the param
-     */
-    @Jni2RustMethod
-    public ISwc4jAstPat getParam() {
-        return param;
-    }
-
-    /**
-     * Gets this param.
-     *
-     * @return the this param
-     */
-    @Jni2RustMethod
-    public Optional<ISwc4jAstPat> getThisParam() {
-        return thisParam;
-    }
-
     @Override
     public Swc4jAstType getType() {
         return Swc4jAstType.SetterProp;
@@ -179,36 +110,26 @@ public class Swc4jAstSetterProp
 
     @Override
     public boolean replaceNode(ISwc4jAst oldNode, ISwc4jAst newNode) {
-        if (body.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof Swc4jAstBlockStmt)) {
-            setBody((Swc4jAstBlockStmt) newNode);
+        if (function == oldNode && newNode instanceof Swc4jAstFunction newFunction) {
+            setFunction(newFunction);
             return true;
         }
         if (key == oldNode && newNode instanceof ISwc4jAstPropName newKey) {
             setKey(newKey);
             return true;
         }
-        if (param == oldNode && newNode instanceof ISwc4jAstPat newParam) {
-            setParam(newParam);
-            return true;
-        }
-        if (thisParam.map(node -> node == oldNode).orElse(oldNode == null)
-                && (newNode == null || newNode instanceof ISwc4jAstPat)) {
-            setThisParam((ISwc4jAstPat) newNode);
-            return true;
-        }
         return false;
     }
 
     /**
-     * Sets body.
+     * Sets function.
      *
-     * @param body the body
-     * @return the body
+     * @param function the function
+     * @return the function
      */
-    public Swc4jAstSetterProp setBody(Swc4jAstBlockStmt body) {
-        this.body = Optional.ofNullable(body);
-        this.body.ifPresent(node -> node.setParent(this));
+    public Swc4jAstSetterProp setFunction(Swc4jAstFunction function) {
+        this.function = AssertionUtils.notNull(function, "Function");
+        this.function.setParent(this);
         return this;
     }
 
@@ -221,30 +142,6 @@ public class Swc4jAstSetterProp
     public Swc4jAstSetterProp setKey(ISwc4jAstPropName key) {
         this.key = AssertionUtils.notNull(key, "Key");
         this.key.setParent(this);
-        return this;
-    }
-
-    /**
-     * Sets param.
-     *
-     * @param param the param
-     * @return the param
-     */
-    public Swc4jAstSetterProp setParam(ISwc4jAstPat param) {
-        this.param = AssertionUtils.notNull(param, "Param");
-        this.param.setParent(this);
-        return this;
-    }
-
-    /**
-     * Sets this param.
-     *
-     * @param thisParam the this param
-     * @return the this param
-     */
-    public Swc4jAstSetterProp setThisParam(ISwc4jAstPat thisParam) {
-        this.thisParam = Optional.ofNullable(thisParam);
-        this.thisParam.ifPresent(node -> node.setParent(this));
         return this;
     }
 

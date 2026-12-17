@@ -176,6 +176,53 @@ impl JavaISwc4jAst {
 }
 
 #[allow(dead_code)]
+struct JavaISwc4jAstArrowFunctionBody {
+  class: Global<JClass<'static>>,
+  method_get_type: JMethodID,
+}
+
+#[allow(dead_code)]
+impl JavaISwc4jAstArrowFunctionBody {
+  pub fn new<'local>(env: &mut Env<'local>) -> Self {
+    let class = env
+      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody"))
+      .expect("Couldn't find class ISwc4jAstArrowFunctionBody");
+    let class = env
+      .new_global_ref(class)
+      .expect("Couldn't globalize class ISwc4jAstArrowFunctionBody");
+    let method_get_type = env
+      .get_method_id(
+        &class,
+        JNIString::from("getType"),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method ISwc4jAstArrowFunctionBody.getType");
+    JavaISwc4jAstArrowFunctionBody {
+      class,
+      method_get_type,
+    }
+  }
+
+  pub fn get_type<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let return_value = call_as_object!(
+        env,
+        obj,
+        self.method_get_type,
+        &[],
+        "Swc4jAstType get_type()"
+      )?;
+    Ok(return_value)
+  }
+}
+
+#[allow(dead_code)]
 struct JavaISwc4jAstAssignTarget {
   class: Global<JClass<'static>>,
   method_get_type: JMethodID,
@@ -245,53 +292,6 @@ impl JavaISwc4jAstAssignTargetPat {
       )
       .expect("Couldn't find method ISwc4jAstAssignTargetPat.getType");
     JavaISwc4jAstAssignTargetPat {
-      class,
-      method_get_type,
-    }
-  }
-
-  pub fn get_type<'local, 'a>(
-    &self,
-    env: &mut Env<'local>,
-    obj: &JObject<'_>,
-  ) -> Result<JObject<'a>>
-  where
-    'local: 'a,
-  {
-    let return_value = call_as_object!(
-        env,
-        obj,
-        self.method_get_type,
-        &[],
-        "Swc4jAstType get_type()"
-      )?;
-    Ok(return_value)
-  }
-}
-
-#[allow(dead_code)]
-struct JavaISwc4jAstBlockStmtOrExpr {
-  class: Global<JClass<'static>>,
-  method_get_type: JMethodID,
-}
-
-#[allow(dead_code)]
-impl JavaISwc4jAstBlockStmtOrExpr {
-  pub fn new<'local>(env: &mut Env<'local>) -> Self {
-    let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstBlockStmtOrExpr"))
-      .expect("Couldn't find class ISwc4jAstBlockStmtOrExpr");
-    let class = env
-      .new_global_ref(class)
-      .expect("Couldn't globalize class ISwc4jAstBlockStmtOrExpr");
-    let method_get_type = env
-      .get_method_id(
-        &class,
-        JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
-      )
-      .expect("Couldn't find method ISwc4jAstBlockStmtOrExpr.getType");
-    JavaISwc4jAstBlockStmtOrExpr {
       class,
       method_get_type,
     }
@@ -2761,14 +2761,14 @@ impl JavaSwc4jAstArrowExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstBlockStmtOrExpr;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrowExpr::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstBlockStmtOrExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrowExpr.getBody");
     let method_get_ctxt = env
@@ -2873,7 +2873,7 @@ impl JavaSwc4jAstArrowExpr {
         obj,
         self.method_get_body,
         &[],
-        "ISwc4jAstBlockStmtOrExpr get_body()"
+        "ISwc4jAstArrowFunctionBody get_body()"
       )?;
     Ok(return_value)
   }
@@ -6121,7 +6121,7 @@ impl JavaSwc4jAstConstructor {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstConstructor::new");
     let method_get_accessibility = env
@@ -8214,6 +8214,7 @@ struct JavaSwc4jAstFunction {
   method_get_decorators: JMethodID,
   method_get_params: JMethodID,
   method_get_return_type: JMethodID,
+  method_get_this_param: JMethodID,
   method_get_type_params: JMethodID,
   method_is_async: JMethodID,
   method_is_generator: JMethodID,
@@ -8232,7 +8233,7 @@ impl JavaSwc4jAstFunction {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsThisParam;Ljava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFunction::new");
     let method_get_body = env
@@ -8270,6 +8271,13 @@ impl JavaSwc4jAstFunction {
         RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFunction.getReturnType");
+    let method_get_this_param = env
+      .get_method_id(
+        &class,
+        JNIString::from("getThisParam"),
+        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstFunction.getThisParam");
     let method_get_type_params = env
       .get_method_id(
         &class,
@@ -8299,6 +8307,7 @@ impl JavaSwc4jAstFunction {
       method_get_decorators,
       method_get_params,
       method_get_return_type,
+      method_get_this_param,
       method_get_type_params,
       method_is_async,
       method_is_generator,
@@ -8309,6 +8318,7 @@ impl JavaSwc4jAstFunction {
     &self,
     env: &mut Env<'local>,
     ctxt: SyntaxContext,
+    this_param: &Option<JObject>,
     params: &JObject<'_>,
     decorators: &JObject<'_>,
     body: &Option<JObject>,
@@ -8323,6 +8333,7 @@ impl JavaSwc4jAstFunction {
   {
     let ctxt = ctxt.as_u32() as i32;
     let ctxt = int_to_jvalue!(ctxt);
+    let this_param = optional_object_to_jvalue!(this_param);
     let params = object_to_jvalue!(params);
     let decorators = object_to_jvalue!(decorators);
     let body = optional_object_to_jvalue!(body);
@@ -8335,7 +8346,7 @@ impl JavaSwc4jAstFunction {
         env,
         &self.class,
         self.method_construct,
-        &[ctxt, params, decorators, body, is_generator, is_async, type_params, return_type, span],
+        &[ctxt, this_param, params, decorators, body, is_generator, is_async, type_params, return_type, span],
         "Swc4jAstFunction construct()"
       )?;
     Ok(return_value)
@@ -8429,6 +8440,24 @@ impl JavaSwc4jAstFunction {
     Ok(return_value)
   }
 
+  pub fn get_this_param<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let return_value = call_as_object!(
+        env,
+        obj,
+        self.method_get_this_param,
+        &[],
+        "Optional get_this_param()"
+      )?;
+    Ok(return_value)
+  }
+
   pub fn get_type_params<'local, 'a>(
     &self,
     env: &mut Env<'local>,
@@ -8481,12 +8510,88 @@ impl JavaSwc4jAstFunction {
 }
 
 #[allow(dead_code)]
+struct JavaSwc4jAstFunctionBody {
+  class: Global<JClass<'static>>,
+  method_construct: JMethodID,
+  method_get_stmts: JMethodID,
+}
+
+#[allow(dead_code)]
+impl JavaSwc4jAstFunctionBody {
+  pub fn new<'local>(env: &mut Env<'local>) -> Self {
+    let class = env
+      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody"))
+      .expect("Couldn't find class Swc4jAstFunctionBody");
+    let class = env
+      .new_global_ref(class)
+      .expect("Couldn't globalize class Swc4jAstFunctionBody");
+    let method_construct = env
+      .get_method_id(
+        &class,
+        JNIString::from("<init>"),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstFunctionBody::new");
+    let method_get_stmts = env
+      .get_method_id(
+        &class,
+        JNIString::from("getStmts"),
+        RuntimeMethodSignature::from_str("()Ljava/util/List;").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstFunctionBody.getStmts");
+    JavaSwc4jAstFunctionBody {
+      class,
+      method_construct,
+      method_get_stmts,
+    }
+  }
+
+  pub fn construct<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    stmts: &JObject<'_>,
+    span: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let stmts = object_to_jvalue!(stmts);
+    let span = object_to_jvalue!(span);
+    let return_value = call_as_construct!(
+        env,
+        &self.class,
+        self.method_construct,
+        &[stmts, span],
+        "Swc4jAstFunctionBody construct()"
+      )?;
+    Ok(return_value)
+  }
+
+  pub fn get_stmts<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let return_value = call_as_object!(
+        env,
+        obj,
+        self.method_get_stmts,
+        &[],
+        "List get_stmts()"
+      )?;
+    Ok(return_value)
+  }
+}
+
+#[allow(dead_code)]
 struct JavaSwc4jAstGetterProp {
   class: Global<JClass<'static>>,
   method_construct: JMethodID,
-  method_get_body: JMethodID,
+  method_get_function: JMethodID,
   method_get_key: JMethodID,
-  method_get_type_ann: JMethodID,
 }
 
 #[allow(dead_code)]
@@ -8502,16 +8607,16 @@ impl JavaSwc4jAstGetterProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstGetterProp::new");
-    let method_get_body = env
+    let method_get_function = env
       .get_method_id(
         &class,
-        JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
+        JNIString::from("getFunction"),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
-      .expect("Couldn't find method Swc4jAstGetterProp.getBody");
+      .expect("Couldn't find method Swc4jAstGetterProp.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
@@ -8519,19 +8624,11 @@ impl JavaSwc4jAstGetterProp {
         RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstGetterProp.getKey");
-    let method_get_type_ann = env
-      .get_method_id(
-        &class,
-        JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
-      )
-      .expect("Couldn't find method Swc4jAstGetterProp.getTypeAnn");
     JavaSwc4jAstGetterProp {
       class,
       method_construct,
-      method_get_body,
+      method_get_function,
       method_get_key,
-      method_get_type_ann,
     }
   }
 
@@ -8539,28 +8636,26 @@ impl JavaSwc4jAstGetterProp {
     &self,
     env: &mut Env<'local>,
     key: &JObject<'_>,
-    type_ann: &Option<JObject>,
-    body: &Option<JObject>,
+    function: &JObject<'_>,
     span: &JObject<'_>,
   ) -> Result<JObject<'a>>
   where
     'local: 'a,
   {
     let key = object_to_jvalue!(key);
-    let type_ann = optional_object_to_jvalue!(type_ann);
-    let body = optional_object_to_jvalue!(body);
+    let function = object_to_jvalue!(function);
     let span = object_to_jvalue!(span);
     let return_value = call_as_construct!(
         env,
         &self.class,
         self.method_construct,
-        &[key, type_ann, body, span],
+        &[key, function, span],
         "Swc4jAstGetterProp construct()"
       )?;
     Ok(return_value)
   }
 
-  pub fn get_body<'local, 'a>(
+  pub fn get_function<'local, 'a>(
     &self,
     env: &mut Env<'local>,
     obj: &JObject<'_>,
@@ -8571,9 +8666,9 @@ impl JavaSwc4jAstGetterProp {
     let return_value = call_as_object!(
         env,
         obj,
-        self.method_get_body,
+        self.method_get_function,
         &[],
-        "Optional get_body()"
+        "Swc4jAstFunction get_function()"
       )?;
     Ok(return_value)
   }
@@ -8592,24 +8687,6 @@ impl JavaSwc4jAstGetterProp {
         self.method_get_key,
         &[],
         "ISwc4jAstPropName get_key()"
-      )?;
-    Ok(return_value)
-  }
-
-  pub fn get_type_ann<'local, 'a>(
-    &self,
-    env: &mut Env<'local>,
-    obj: &JObject<'_>,
-  ) -> Result<JObject<'a>>
-  where
-    'local: 'a,
-  {
-    let return_value = call_as_object!(
-        env,
-        obj,
-        self.method_get_type_ann,
-        &[],
-        "Optional get_type_ann()"
       )?;
     Ok(return_value)
   }
@@ -13887,10 +13964,8 @@ impl JavaSwc4jAstSeqExpr {
 struct JavaSwc4jAstSetterProp {
   class: Global<JClass<'static>>,
   method_construct: JMethodID,
-  method_get_body: JMethodID,
+  method_get_function: JMethodID,
   method_get_key: JMethodID,
-  method_get_param: JMethodID,
-  method_get_this_param: JMethodID,
 }
 
 #[allow(dead_code)]
@@ -13906,16 +13981,16 @@ impl JavaSwc4jAstSetterProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSetterProp::new");
-    let method_get_body = env
+    let method_get_function = env
       .get_method_id(
         &class,
-        JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
+        JNIString::from("getFunction"),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
-      .expect("Couldn't find method Swc4jAstSetterProp.getBody");
+      .expect("Couldn't find method Swc4jAstSetterProp.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
@@ -13923,27 +13998,11 @@ impl JavaSwc4jAstSetterProp {
         RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSetterProp.getKey");
-    let method_get_param = env
-      .get_method_id(
-        &class,
-        JNIString::from("getParam"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
-      )
-      .expect("Couldn't find method Swc4jAstSetterProp.getParam");
-    let method_get_this_param = env
-      .get_method_id(
-        &class,
-        JNIString::from("getThisParam"),
-        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
-      )
-      .expect("Couldn't find method Swc4jAstSetterProp.getThisParam");
     JavaSwc4jAstSetterProp {
       class,
       method_construct,
-      method_get_body,
+      method_get_function,
       method_get_key,
-      method_get_param,
-      method_get_this_param,
     }
   }
 
@@ -13951,30 +14010,26 @@ impl JavaSwc4jAstSetterProp {
     &self,
     env: &mut Env<'local>,
     key: &JObject<'_>,
-    this_param: &Option<JObject>,
-    param: &JObject<'_>,
-    body: &Option<JObject>,
+    function: &JObject<'_>,
     span: &JObject<'_>,
   ) -> Result<JObject<'a>>
   where
     'local: 'a,
   {
     let key = object_to_jvalue!(key);
-    let this_param = optional_object_to_jvalue!(this_param);
-    let param = object_to_jvalue!(param);
-    let body = optional_object_to_jvalue!(body);
+    let function = object_to_jvalue!(function);
     let span = object_to_jvalue!(span);
     let return_value = call_as_construct!(
         env,
         &self.class,
         self.method_construct,
-        &[key, this_param, param, body, span],
+        &[key, function, span],
         "Swc4jAstSetterProp construct()"
       )?;
     Ok(return_value)
   }
 
-  pub fn get_body<'local, 'a>(
+  pub fn get_function<'local, 'a>(
     &self,
     env: &mut Env<'local>,
     obj: &JObject<'_>,
@@ -13985,9 +14040,9 @@ impl JavaSwc4jAstSetterProp {
     let return_value = call_as_object!(
         env,
         obj,
-        self.method_get_body,
+        self.method_get_function,
         &[],
-        "Optional get_body()"
+        "Swc4jAstFunction get_function()"
       )?;
     Ok(return_value)
   }
@@ -14006,42 +14061,6 @@ impl JavaSwc4jAstSetterProp {
         self.method_get_key,
         &[],
         "ISwc4jAstPropName get_key()"
-      )?;
-    Ok(return_value)
-  }
-
-  pub fn get_param<'local, 'a>(
-    &self,
-    env: &mut Env<'local>,
-    obj: &JObject<'_>,
-  ) -> Result<JObject<'a>>
-  where
-    'local: 'a,
-  {
-    let return_value = call_as_object!(
-        env,
-        obj,
-        self.method_get_param,
-        &[],
-        "ISwc4jAstPat get_param()"
-      )?;
-    Ok(return_value)
-  }
-
-  pub fn get_this_param<'local, 'a>(
-    &self,
-    env: &mut Env<'local>,
-    obj: &JObject<'_>,
-  ) -> Result<JObject<'a>>
-  where
-    'local: 'a,
-  {
-    let return_value = call_as_object!(
-        env,
-        obj,
-        self.method_get_this_param,
-        &[],
-        "Optional get_this_param()"
       )?;
     Ok(return_value)
   }
@@ -14606,6 +14625,7 @@ impl JavaSwc4jAstSwitchCase {
 struct JavaSwc4jAstSwitchStmt {
   class: Global<JClass<'static>>,
   method_construct: JMethodID,
+  method_get_body_ctxt: JMethodID,
   method_get_cases: JMethodID,
   method_get_discriminant: JMethodID,
 }
@@ -14623,9 +14643,16 @@ impl JavaSwc4jAstSwitchStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSwitchStmt::new");
+    let method_get_body_ctxt = env
+      .get_method_id(
+        &class,
+        JNIString::from("getBodyCtxt"),
+        RuntimeMethodSignature::from_str("()I").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstSwitchStmt.getBodyCtxt");
     let method_get_cases = env
       .get_method_id(
         &class,
@@ -14643,6 +14670,7 @@ impl JavaSwc4jAstSwitchStmt {
     JavaSwc4jAstSwitchStmt {
       class,
       method_construct,
+      method_get_body_ctxt,
       method_get_cases,
       method_get_discriminant,
     }
@@ -14651,6 +14679,7 @@ impl JavaSwc4jAstSwitchStmt {
   pub fn construct<'local, 'a>(
     &self,
     env: &mut Env<'local>,
+    body_ctxt: SyntaxContext,
     discriminant: &JObject<'_>,
     cases: &JObject<'_>,
     span: &JObject<'_>,
@@ -14658,6 +14687,8 @@ impl JavaSwc4jAstSwitchStmt {
   where
     'local: 'a,
   {
+    let body_ctxt = body_ctxt.as_u32() as i32;
+    let body_ctxt = int_to_jvalue!(body_ctxt);
     let discriminant = object_to_jvalue!(discriminant);
     let cases = object_to_jvalue!(cases);
     let span = object_to_jvalue!(span);
@@ -14665,8 +14696,24 @@ impl JavaSwc4jAstSwitchStmt {
         env,
         &self.class,
         self.method_construct,
-        &[discriminant, cases, span],
+        &[body_ctxt, discriminant, cases, span],
         "Swc4jAstSwitchStmt construct()"
+      )?;
+    Ok(return_value)
+  }
+
+  pub fn get_body_ctxt<'local>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<i32>
+  {
+    let return_value = call_as_int!(
+        env,
+        obj,
+        self.method_get_body_ctxt,
+        &[],
+        "int get_body_ctxt()"
       )?;
     Ok(return_value)
   }
@@ -20344,6 +20391,112 @@ impl JavaSwc4jAstTsSetterSignature {
 }
 
 #[allow(dead_code)]
+struct JavaSwc4jAstTsThisParam {
+  class: Global<JClass<'static>>,
+  method_construct: JMethodID,
+  method_get_this_span: JMethodID,
+  method_get_type_ann: JMethodID,
+}
+
+#[allow(dead_code)]
+impl JavaSwc4jAstTsThisParam {
+  pub fn new<'local>(env: &mut Env<'local>) -> Self {
+    let class = env
+      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsThisParam"))
+      .expect("Couldn't find class Swc4jAstTsThisParam");
+    let class = env
+      .new_global_ref(class)
+      .expect("Couldn't globalize class Swc4jAstTsThisParam");
+    let method_construct = env
+      .get_method_id(
+        &class,
+        JNIString::from("<init>"),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstTsThisParam::new");
+    let method_get_this_span = env
+      .get_method_id(
+        &class,
+        JNIString::from("getThisSpan"),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstTsThisParam.getThisSpan");
+    let method_get_type_ann = env
+      .get_method_id(
+        &class,
+        JNIString::from("getTypeAnn"),
+        RuntimeMethodSignature::from_str("()Ljava/util/Optional;").unwrap().method_signature(),
+      )
+      .expect("Couldn't find method Swc4jAstTsThisParam.getTypeAnn");
+    JavaSwc4jAstTsThisParam {
+      class,
+      method_construct,
+      method_get_this_span,
+      method_get_type_ann,
+    }
+  }
+
+  pub fn construct<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    this_span: &JObject<'_>,
+    type_ann: &Option<JObject>,
+    span: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let this_span = object_to_jvalue!(this_span);
+    let type_ann = optional_object_to_jvalue!(type_ann);
+    let span = object_to_jvalue!(span);
+    let return_value = call_as_construct!(
+        env,
+        &self.class,
+        self.method_construct,
+        &[this_span, type_ann, span],
+        "Swc4jAstTsThisParam construct()"
+      )?;
+    Ok(return_value)
+  }
+
+  pub fn get_this_span<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let return_value = call_as_object!(
+        env,
+        obj,
+        self.method_get_this_span,
+        &[],
+        "Swc4jSpan get_this_span()"
+      )?;
+    Ok(return_value)
+  }
+
+  pub fn get_type_ann<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    obj: &JObject<'_>,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let return_value = call_as_object!(
+        env,
+        obj,
+        self.method_get_type_ann,
+        &[],
+        "Optional get_type_ann()"
+      )?;
+    Ok(return_value)
+  }
+}
+
+#[allow(dead_code)]
 struct JavaSwc4jAstTsThisType {
   class: Global<JClass<'static>>,
   method_construct: JMethodID,
@@ -22954,9 +23107,9 @@ impl JavaSwc4jAstYieldExpr {
 }
 
 static JAVA_CLASS_: OnceLock<JavaISwc4jAst> = OnceLock::new();
+static JAVA_CLASS_ARROW_FUNCTION_BODY: OnceLock<JavaISwc4jAstArrowFunctionBody> = OnceLock::new();
 static JAVA_CLASS_ASSIGN_TARGET: OnceLock<JavaISwc4jAstAssignTarget> = OnceLock::new();
 static JAVA_CLASS_ASSIGN_TARGET_PAT: OnceLock<JavaISwc4jAstAssignTargetPat> = OnceLock::new();
-static JAVA_CLASS_BLOCK_STMT_OR_EXPR: OnceLock<JavaISwc4jAstBlockStmtOrExpr> = OnceLock::new();
 static JAVA_CLASS_CALLEE: OnceLock<JavaISwc4jAstCallee> = OnceLock::new();
 static JAVA_CLASS_CLASS_MEMBER: OnceLock<JavaISwc4jAstClassMember> = OnceLock::new();
 static JAVA_CLASS_DECL: OnceLock<JavaISwc4jAstDecl> = OnceLock::new();
@@ -23049,6 +23202,7 @@ static JAVA_CLASS_FOR_IN_STMT: OnceLock<JavaSwc4jAstForInStmt> = OnceLock::new()
 static JAVA_CLASS_FOR_OF_STMT: OnceLock<JavaSwc4jAstForOfStmt> = OnceLock::new();
 static JAVA_CLASS_FOR_STMT: OnceLock<JavaSwc4jAstForStmt> = OnceLock::new();
 static JAVA_CLASS_FUNCTION: OnceLock<JavaSwc4jAstFunction> = OnceLock::new();
+static JAVA_CLASS_FUNCTION_BODY: OnceLock<JavaSwc4jAstFunctionBody> = OnceLock::new();
 static JAVA_CLASS_GETTER_PROP: OnceLock<JavaSwc4jAstGetterProp> = OnceLock::new();
 static JAVA_CLASS_IDENT: OnceLock<JavaSwc4jAstIdent> = OnceLock::new();
 static JAVA_CLASS_IDENT_NAME: OnceLock<JavaSwc4jAstIdentName> = OnceLock::new();
@@ -23152,6 +23306,7 @@ static JAVA_CLASS_TS_QUALIFIED_NAME: OnceLock<JavaSwc4jAstTsQualifiedName> = Onc
 static JAVA_CLASS_TS_REST_TYPE: OnceLock<JavaSwc4jAstTsRestType> = OnceLock::new();
 static JAVA_CLASS_TS_SATISFIES_EXPR: OnceLock<JavaSwc4jAstTsSatisfiesExpr> = OnceLock::new();
 static JAVA_CLASS_TS_SETTER_SIGNATURE: OnceLock<JavaSwc4jAstTsSetterSignature> = OnceLock::new();
+static JAVA_CLASS_TS_THIS_PARAM: OnceLock<JavaSwc4jAstTsThisParam> = OnceLock::new();
 static JAVA_CLASS_TS_THIS_TYPE: OnceLock<JavaSwc4jAstTsThisType> = OnceLock::new();
 static JAVA_CLASS_TS_TPL_LIT_TYPE: OnceLock<JavaSwc4jAstTsTplLitType> = OnceLock::new();
 static JAVA_CLASS_TS_TUPLE_ELEMENT: OnceLock<JavaSwc4jAstTsTupleElement> = OnceLock::new();
@@ -23181,9 +23336,9 @@ pub fn init<'local>(env: &mut Env<'local>) {
   log::debug!("init()");
   unsafe {
     JAVA_CLASS_.set(JavaISwc4jAst::new(env)).unwrap_unchecked();
+    JAVA_CLASS_ARROW_FUNCTION_BODY.set(JavaISwc4jAstArrowFunctionBody::new(env)).unwrap_unchecked();
     JAVA_CLASS_ASSIGN_TARGET.set(JavaISwc4jAstAssignTarget::new(env)).unwrap_unchecked();
     JAVA_CLASS_ASSIGN_TARGET_PAT.set(JavaISwc4jAstAssignTargetPat::new(env)).unwrap_unchecked();
-    JAVA_CLASS_BLOCK_STMT_OR_EXPR.set(JavaISwc4jAstBlockStmtOrExpr::new(env)).unwrap_unchecked();
     JAVA_CLASS_CALLEE.set(JavaISwc4jAstCallee::new(env)).unwrap_unchecked();
     JAVA_CLASS_CLASS_MEMBER.set(JavaISwc4jAstClassMember::new(env)).unwrap_unchecked();
     JAVA_CLASS_DECL.set(JavaISwc4jAstDecl::new(env)).unwrap_unchecked();
@@ -23276,6 +23431,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
     JAVA_CLASS_FOR_OF_STMT.set(JavaSwc4jAstForOfStmt::new(env)).unwrap_unchecked();
     JAVA_CLASS_FOR_STMT.set(JavaSwc4jAstForStmt::new(env)).unwrap_unchecked();
     JAVA_CLASS_FUNCTION.set(JavaSwc4jAstFunction::new(env)).unwrap_unchecked();
+    JAVA_CLASS_FUNCTION_BODY.set(JavaSwc4jAstFunctionBody::new(env)).unwrap_unchecked();
     JAVA_CLASS_GETTER_PROP.set(JavaSwc4jAstGetterProp::new(env)).unwrap_unchecked();
     JAVA_CLASS_IDENT.set(JavaSwc4jAstIdent::new(env)).unwrap_unchecked();
     JAVA_CLASS_IDENT_NAME.set(JavaSwc4jAstIdentName::new(env)).unwrap_unchecked();
@@ -23379,6 +23535,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
     JAVA_CLASS_TS_REST_TYPE.set(JavaSwc4jAstTsRestType::new(env)).unwrap_unchecked();
     JAVA_CLASS_TS_SATISFIES_EXPR.set(JavaSwc4jAstTsSatisfiesExpr::new(env)).unwrap_unchecked();
     JAVA_CLASS_TS_SETTER_SIGNATURE.set(JavaSwc4jAstTsSetterSignature::new(env)).unwrap_unchecked();
+    JAVA_CLASS_TS_THIS_PARAM.set(JavaSwc4jAstTsThisParam::new(env)).unwrap_unchecked();
     JAVA_CLASS_TS_THIS_TYPE.set(JavaSwc4jAstTsThisType::new(env)).unwrap_unchecked();
     JAVA_CLASS_TS_TPL_LIT_TYPE.set(JavaSwc4jAstTsTplLitType::new(env)).unwrap_unchecked();
     JAVA_CLASS_TS_TUPLE_ELEMENT.set(JavaSwc4jAstTsTupleElement::new(env)).unwrap_unchecked();
@@ -23408,6 +23565,45 @@ pub fn init<'local>(env: &mut Env<'local>) {
 /* JNI End */
 
 /* Enum Begin */
+impl RegisterWithMap<ByteToIndexMap> for ArrowFunctionBody {
+  fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
+    match self {
+      ArrowFunctionBody::Expr(node) => node.register_with_map(map),
+      ArrowFunctionBody::FunctionBody(node) => node.register_with_map(map),
+    }
+  }
+}
+
+impl ToJavaWithMap<ByteToIndexMap> for ArrowFunctionBody {
+  fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    match self {
+      ArrowFunctionBody::Expr(node) => node.to_java_with_map(env, map),
+      ArrowFunctionBody::FunctionBody(node) => node.to_java_with_map(env, map),
+    }
+  }
+}
+
+impl<'local> FromJava<'local> for ArrowFunctionBody {
+  #[allow(unused_variables)]
+  fn from_java(env: &mut Env<'local>, jobj: &JObject<'_>) -> Result<Box<Self>> {
+    let return_value = 
+      if env.is_instance_of(jobj, &(JAVA_CLASS_EXPR.get().unwrap().class)).unwrap_or(false) {
+        ArrowFunctionBody::Expr(Expr::from_java(env, jobj)?)
+      } else if env.is_instance_of(jobj, &(JAVA_CLASS_FUNCTION_BODY.get().unwrap().class)).unwrap_or(false) {
+        ArrowFunctionBody::FunctionBody(*FunctionBody::from_java(env, jobj)?)
+      } else {
+        let java_ast_type = JAVA_CLASS_.get().unwrap().get_type(env, jobj)?;
+        let ast_type = AstType::from_java(env, &java_ast_type);
+        delete_local_ref!(env, java_ast_type);
+        panic!("Type {:?} is not supported by ArrowFunctionBody", ast_type);
+      };
+    Ok(Box::new(return_value))
+  }
+}
+
 impl RegisterWithMap<ByteToIndexMap> for AssignTarget {
   fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
     match self {
@@ -23485,45 +23681,6 @@ impl<'local> FromJava<'local> for AssignTargetPat {
         let ast_type = AstType::from_java(env, &java_ast_type);
         delete_local_ref!(env, java_ast_type);
         panic!("Type {:?} is not supported by AssignTargetPat", ast_type);
-      };
-    Ok(Box::new(return_value))
-  }
-}
-
-impl RegisterWithMap<ByteToIndexMap> for BlockStmtOrExpr {
-  fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
-    match self {
-      BlockStmtOrExpr::BlockStmt(node) => node.register_with_map(map),
-      BlockStmtOrExpr::Expr(node) => node.register_with_map(map),
-    }
-  }
-}
-
-impl ToJavaWithMap<ByteToIndexMap> for BlockStmtOrExpr {
-  fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
-  where
-    'local: 'a,
-  {
-    match self {
-      BlockStmtOrExpr::BlockStmt(node) => node.to_java_with_map(env, map),
-      BlockStmtOrExpr::Expr(node) => node.to_java_with_map(env, map),
-    }
-  }
-}
-
-impl<'local> FromJava<'local> for BlockStmtOrExpr {
-  #[allow(unused_variables)]
-  fn from_java(env: &mut Env<'local>, jobj: &JObject<'_>) -> Result<Box<Self>> {
-    let return_value = 
-      if env.is_instance_of(jobj, &(JAVA_CLASS_BLOCK_STMT.get().unwrap().class)).unwrap_or(false) {
-        BlockStmtOrExpr::BlockStmt(*BlockStmt::from_java(env, jobj)?)
-      } else if env.is_instance_of(jobj, &(JAVA_CLASS_EXPR.get().unwrap().class)).unwrap_or(false) {
-        BlockStmtOrExpr::Expr(Expr::from_java(env, jobj)?)
-      } else {
-        let java_ast_type = JAVA_CLASS_.get().unwrap().get_type(env, jobj)?;
-        let ast_type = AstType::from_java(env, &java_ast_type);
-        delete_local_ref!(env, java_ast_type);
-        panic!("Type {:?} is not supported by BlockStmtOrExpr", ast_type);
       };
     Ok(Box::new(return_value))
   }
@@ -26129,7 +26286,7 @@ impl<'local> FromJava<'local> for ArrowExpr {
       params.push(element)
     }
     let java_body = java_class.get_body(env, jobj)?;
-    let body = *BlockStmtOrExpr::from_java(env, &java_body)?;
+    let body = *ArrowFunctionBody::from_java(env, &java_body)?;
     delete_local_ref!(env, java_body);
     let body = Box::new(body);
     let is_async = java_class.is_async(env, jobj)?;
@@ -27501,7 +27658,7 @@ impl<'local> FromJava<'local> for Constructor {
     let java_optional_body = java_class.get_body(env, jobj)?;
     let body = if optional_is_present(env, &java_optional_body)? {
       let java_body = optional_get(env, &java_optional_body)?;
-      let body = *BlockStmt::from_java(env, &java_body)?;
+      let body = *FunctionBody::from_java(env, &java_body)?;
       delete_local_ref!(env, java_body);
       Some(body)
     } else {
@@ -28410,6 +28567,7 @@ impl<'local> FromJava<'local> for ForStmt {
 impl RegisterWithMap<ByteToIndexMap> for Function {
   fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
     map.register_by_span(&self.span);
+    if let Some(node) = self.this_param.as_ref() { node.register_with_map(map) }
     for node in self.params.iter() {
       node.register_with_map(map);
     }
@@ -28429,6 +28587,10 @@ impl ToJavaWithMap<ByteToIndexMap> for Function {
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
     let ctxt = self.ctxt;
+    let java_optional_this_param = match self.this_param.as_ref() {
+      Some(node) => Some(node.to_java_with_map(env, map)?),
+      None => None,
+    };
     let java_params = list_new(env, self.params.len())?;
     for node in self.params.iter() {
       let java_node = node.to_java_with_map(env, map)?;
@@ -28456,7 +28618,8 @@ impl ToJavaWithMap<ByteToIndexMap> for Function {
       None => None,
     };
     let return_value = JAVA_CLASS_FUNCTION.get().unwrap()
-      .construct(env, ctxt, &java_params, &java_decorators, &java_optional_body, is_generator, is_async, &java_optional_type_params, &java_optional_return_type, &java_span_ex)?;
+      .construct(env, ctxt, &java_optional_this_param, &java_params, &java_decorators, &java_optional_body, is_generator, is_async, &java_optional_type_params, &java_optional_return_type, &java_span_ex)?;
+    delete_local_optional_ref!(env, java_optional_this_param);
     delete_local_optional_ref!(env, java_optional_body);
     delete_local_optional_ref!(env, java_optional_type_params);
     delete_local_optional_ref!(env, java_optional_return_type);
@@ -28474,6 +28637,17 @@ impl<'local> FromJava<'local> for Function {
     let span = DUMMY_SP;
     let ctxt = java_class.get_ctxt(env, jobj)?;
     let ctxt = SyntaxContext::from_u32(ctxt as u32);
+    let java_optional_this_param = java_class.get_this_param(env, jobj)?;
+    let this_param = if optional_is_present(env, &java_optional_this_param)? {
+      let java_this_param = optional_get(env, &java_optional_this_param)?;
+      let this_param = *TsThisParam::from_java(env, &java_this_param)?;
+      delete_local_ref!(env, java_this_param);
+      Some(this_param)
+    } else {
+      None
+    };
+    delete_local_ref!(env, java_optional_this_param);
+    let this_param = this_param.map(Box::new);
     let java_params = java_class.get_params(env, jobj)?;
     let length = list_size(env, &java_params)?;
     let mut params: Vec<Param> = Vec::with_capacity(length);
@@ -28495,7 +28669,7 @@ impl<'local> FromJava<'local> for Function {
     let java_optional_body = java_class.get_body(env, jobj)?;
     let body = if optional_is_present(env, &java_optional_body)? {
       let java_body = optional_get(env, &java_optional_body)?;
-      let body = *BlockStmt::from_java(env, &java_body)?;
+      let body = *FunctionBody::from_java(env, &java_body)?;
       delete_local_ref!(env, java_body);
       Some(body)
     } else {
@@ -28529,6 +28703,7 @@ impl<'local> FromJava<'local> for Function {
     Ok(Box::new(Function {
       span,
       ctxt,
+      this_param,
       params,
       decorators,
       body,
@@ -28540,12 +28715,61 @@ impl<'local> FromJava<'local> for Function {
   }
 }
 
+impl RegisterWithMap<ByteToIndexMap> for FunctionBody {
+  fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
+    map.register_by_span(&self.span);
+    for node in self.stmts.iter() {
+      node.register_with_map(map);
+    }
+  }
+}
+
+impl ToJavaWithMap<ByteToIndexMap> for FunctionBody {
+  fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
+    let java_stmts = list_new(env, self.stmts.len())?;
+    for node in self.stmts.iter() {
+      let java_node = node.to_java_with_map(env, map)?;
+      list_add(env, &java_stmts, &java_node)?;
+      delete_local_ref!(env, java_node);
+    }
+    let return_value = JAVA_CLASS_FUNCTION_BODY.get().unwrap()
+      .construct(env, &java_stmts, &java_span_ex)?;
+    delete_local_ref!(env, java_stmts);
+    delete_local_ref!(env, java_span_ex);
+    Ok(return_value)
+  }
+}
+
+impl<'local> FromJava<'local> for FunctionBody {
+  #[allow(unused_variables)]
+  fn from_java(env: &mut Env<'local>, jobj: &JObject<'_>) -> Result<Box<Self>> {
+    let java_class = JAVA_CLASS_FUNCTION_BODY.get().unwrap();
+    let span = DUMMY_SP;
+    let java_stmts = java_class.get_stmts(env, jobj)?;
+    let length = list_size(env, &java_stmts)?;
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(length);
+    for i in 0..length {
+      let java_item = list_get(env, &java_stmts, i)?;
+      let element = *Stmt::from_java(env, &java_item)?;
+      delete_local_ref!(env, java_item);
+      stmts.push(element)
+    }
+    Ok(Box::new(FunctionBody {
+      span,
+      stmts,
+    }))
+  }
+}
+
 impl RegisterWithMap<ByteToIndexMap> for GetterProp {
   fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
     map.register_by_span(&self.span);
     self.key.register_with_map(map);
-    if let Some(node) = self.type_ann.as_ref() { node.register_with_map(map) }
-    if let Some(node) = self.body.as_ref() { node.register_with_map(map) }
+    self.function.register_with_map(map);
   }
 }
 
@@ -28556,19 +28780,11 @@ impl ToJavaWithMap<ByteToIndexMap> for GetterProp {
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
     let java_key = self.key.to_java_with_map(env, map)?;
-    let java_optional_type_ann = match self.type_ann.as_ref() {
-      Some(node) => Some(node.to_java_with_map(env, map)?),
-      None => None,
-    };
-    let java_optional_body = match self.body.as_ref() {
-      Some(node) => Some(node.to_java_with_map(env, map)?),
-      None => None,
-    };
+    let java_function = self.function.to_java_with_map(env, map)?;
     let return_value = JAVA_CLASS_GETTER_PROP.get().unwrap()
-      .construct(env, &java_key, &java_optional_type_ann, &java_optional_body, &java_span_ex)?;
-    delete_local_optional_ref!(env, java_optional_type_ann);
-    delete_local_optional_ref!(env, java_optional_body);
+      .construct(env, &java_key, &java_function, &java_span_ex)?;
     delete_local_ref!(env, java_key);
+    delete_local_ref!(env, java_function);
     delete_local_ref!(env, java_span_ex);
     Ok(return_value)
   }
@@ -28582,32 +28798,14 @@ impl<'local> FromJava<'local> for GetterProp {
     let java_key = java_class.get_key(env, jobj)?;
     let key = *PropName::from_java(env, &java_key)?;
     delete_local_ref!(env, java_key);
-    let java_optional_type_ann = java_class.get_type_ann(env, jobj)?;
-    let type_ann = if optional_is_present(env, &java_optional_type_ann)? {
-      let java_type_ann = optional_get(env, &java_optional_type_ann)?;
-      let type_ann = *TsTypeAnn::from_java(env, &java_type_ann)?;
-      delete_local_ref!(env, java_type_ann);
-      Some(type_ann)
-    } else {
-      None
-    };
-    delete_local_ref!(env, java_optional_type_ann);
-    let type_ann = type_ann.map(Box::new);
-    let java_optional_body = java_class.get_body(env, jobj)?;
-    let body = if optional_is_present(env, &java_optional_body)? {
-      let java_body = optional_get(env, &java_optional_body)?;
-      let body = *BlockStmt::from_java(env, &java_body)?;
-      delete_local_ref!(env, java_body);
-      Some(body)
-    } else {
-      None
-    };
-    delete_local_ref!(env, java_optional_body);
+    let java_function = java_class.get_function(env, jobj)?;
+    let function = *Function::from_java(env, &java_function)?;
+    delete_local_ref!(env, java_function);
+    let function = Box::new(function);
     Ok(Box::new(GetterProp {
       span,
       key,
-      type_ann,
-      body,
+      function,
     }))
   }
 }
@@ -29601,10 +29799,10 @@ impl ToJavaWithMap<ByteToIndexMap> for JSXText {
     'local: 'a,
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
-    let value = self.value.as_str();
+    let value = self.value.to_string_lossy();
     let raw = self.raw.as_str();
     let return_value = JAVA_CLASS_JSX_TEXT.get().unwrap()
-      .construct(env, value, raw, &java_span_ex)?;
+      .construct(env, &value, raw, &java_span_ex)?;
     delete_local_ref!(env, java_span_ex);
     Ok(return_value)
   }
@@ -29616,7 +29814,7 @@ impl<'local> FromJava<'local> for JSXText {
     let java_class = JAVA_CLASS_JSX_TEXT.get().unwrap();
     let span = DUMMY_SP;
     let value = java_class.get_value(env, jobj)?;
-    let value = value.into();
+    let value = Wtf8Atom::new(value);
     let raw = java_class.get_raw(env, jobj)?;
     let raw = raw.into();
     Ok(Box::new(JSXText {
@@ -31046,9 +31244,7 @@ impl RegisterWithMap<ByteToIndexMap> for SetterProp {
   fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
     map.register_by_span(&self.span);
     self.key.register_with_map(map);
-    if let Some(node) = self.this_param.as_ref() { node.register_with_map(map) }
-    self.param.register_with_map(map);
-    if let Some(node) = self.body.as_ref() { node.register_with_map(map) }
+    self.function.register_with_map(map);
   }
 }
 
@@ -31059,21 +31255,11 @@ impl ToJavaWithMap<ByteToIndexMap> for SetterProp {
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
     let java_key = self.key.to_java_with_map(env, map)?;
-    let java_optional_this_param = match self.this_param.as_ref() {
-      Some(node) => Some(node.to_java_with_map(env, map)?),
-      None => None,
-    };
-    let java_param = self.param.to_java_with_map(env, map)?;
-    let java_optional_body = match self.body.as_ref() {
-      Some(node) => Some(node.to_java_with_map(env, map)?),
-      None => None,
-    };
+    let java_function = self.function.to_java_with_map(env, map)?;
     let return_value = JAVA_CLASS_SETTER_PROP.get().unwrap()
-      .construct(env, &java_key, &java_optional_this_param, &java_param, &java_optional_body, &java_span_ex)?;
-    delete_local_optional_ref!(env, java_optional_this_param);
-    delete_local_optional_ref!(env, java_optional_body);
+      .construct(env, &java_key, &java_function, &java_span_ex)?;
     delete_local_ref!(env, java_key);
-    delete_local_ref!(env, java_param);
+    delete_local_ref!(env, java_function);
     delete_local_ref!(env, java_span_ex);
     Ok(return_value)
   }
@@ -31087,36 +31273,14 @@ impl<'local> FromJava<'local> for SetterProp {
     let java_key = java_class.get_key(env, jobj)?;
     let key = *PropName::from_java(env, &java_key)?;
     delete_local_ref!(env, java_key);
-    let java_optional_this_param = java_class.get_this_param(env, jobj)?;
-    let this_param = if optional_is_present(env, &java_optional_this_param)? {
-      let java_this_param = optional_get(env, &java_optional_this_param)?;
-      let this_param = *Pat::from_java(env, &java_this_param)?;
-      delete_local_ref!(env, java_this_param);
-      Some(this_param)
-    } else {
-      None
-    };
-    delete_local_ref!(env, java_optional_this_param);
-    let java_param = java_class.get_param(env, jobj)?;
-    let param = *Pat::from_java(env, &java_param)?;
-    delete_local_ref!(env, java_param);
-    let param = Box::new(param);
-    let java_optional_body = java_class.get_body(env, jobj)?;
-    let body = if optional_is_present(env, &java_optional_body)? {
-      let java_body = optional_get(env, &java_optional_body)?;
-      let body = *BlockStmt::from_java(env, &java_body)?;
-      delete_local_ref!(env, java_body);
-      Some(body)
-    } else {
-      None
-    };
-    delete_local_ref!(env, java_optional_body);
+    let java_function = java_class.get_function(env, jobj)?;
+    let function = *Function::from_java(env, &java_function)?;
+    delete_local_ref!(env, java_function);
+    let function = Box::new(function);
     Ok(Box::new(SetterProp {
       span,
       key,
-      this_param,
-      param,
-      body,
+      function,
     }))
   }
 }
@@ -31404,6 +31568,7 @@ impl ToJavaWithMap<ByteToIndexMap> for SwitchStmt {
     'local: 'a,
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
+    let body_ctxt = self.body_ctxt;
     let java_discriminant = self.discriminant.to_java_with_map(env, map)?;
     let java_cases = list_new(env, self.cases.len())?;
     for node in self.cases.iter() {
@@ -31412,7 +31577,7 @@ impl ToJavaWithMap<ByteToIndexMap> for SwitchStmt {
       delete_local_ref!(env, java_node);
     }
     let return_value = JAVA_CLASS_SWITCH_STMT.get().unwrap()
-      .construct(env, &java_discriminant, &java_cases, &java_span_ex)?;
+      .construct(env, body_ctxt, &java_discriminant, &java_cases, &java_span_ex)?;
     delete_local_ref!(env, java_discriminant);
     delete_local_ref!(env, java_cases);
     delete_local_ref!(env, java_span_ex);
@@ -31425,6 +31590,8 @@ impl<'local> FromJava<'local> for SwitchStmt {
   fn from_java(env: &mut Env<'local>, jobj: &JObject<'_>) -> Result<Box<Self>> {
     let java_class = JAVA_CLASS_SWITCH_STMT.get().unwrap();
     let span = DUMMY_SP;
+    let body_ctxt = java_class.get_body_ctxt(env, jobj)?;
+    let body_ctxt = SyntaxContext::from_u32(body_ctxt as u32);
     let java_discriminant = java_class.get_discriminant(env, jobj)?;
     let discriminant = *Expr::from_java(env, &java_discriminant)?;
     delete_local_ref!(env, java_discriminant);
@@ -31440,6 +31607,7 @@ impl<'local> FromJava<'local> for SwitchStmt {
     }
     Ok(Box::new(SwitchStmt {
       span,
+      body_ctxt,
       discriminant,
       cases,
     }))
@@ -34071,6 +34239,59 @@ impl<'local> FromJava<'local> for TsSetterSignature {
       key,
       computed,
       param,
+    }))
+  }
+}
+
+impl RegisterWithMap<ByteToIndexMap> for TsThisParam {
+  fn register_with_map(&self, map: &'_ mut ByteToIndexMap) {
+    map.register_by_span(&self.span);
+    map.register_by_span(&self.this_span);
+    if let Some(node) = self.type_ann.as_ref() { node.register_with_map(map) }
+  }
+}
+
+impl ToJavaWithMap<ByteToIndexMap> for TsThisParam {
+  fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
+    let java_this_span = map.get_span_ex_by_span(&self.this_span).to_java(env)?;
+    let java_optional_type_ann = match self.type_ann.as_ref() {
+      Some(node) => Some(node.to_java_with_map(env, map)?),
+      None => None,
+    };
+    let return_value = JAVA_CLASS_TS_THIS_PARAM.get().unwrap()
+      .construct(env, &java_this_span, &java_optional_type_ann, &java_span_ex)?;
+    delete_local_optional_ref!(env, java_optional_type_ann);
+    delete_local_ref!(env, java_this_span);
+    delete_local_ref!(env, java_span_ex);
+    Ok(return_value)
+  }
+}
+
+impl<'local> FromJava<'local> for TsThisParam {
+  #[allow(unused_variables)]
+  fn from_java(env: &mut Env<'local>, jobj: &JObject<'_>) -> Result<Box<Self>> {
+    let java_class = JAVA_CLASS_TS_THIS_PARAM.get().unwrap();
+    let span = DUMMY_SP;
+    let this_span = DUMMY_SP;
+    let java_optional_type_ann = java_class.get_type_ann(env, jobj)?;
+    let type_ann = if optional_is_present(env, &java_optional_type_ann)? {
+      let java_type_ann = optional_get(env, &java_optional_type_ann)?;
+      let type_ann = *TsTypeAnn::from_java(env, &java_type_ann)?;
+      delete_local_ref!(env, java_type_ann);
+      Some(type_ann)
+    } else {
+      None
+    };
+    delete_local_ref!(env, java_optional_type_ann);
+    let type_ann = type_ann.map(Box::new);
+    Ok(Box::new(TsThisParam {
+      span,
+      this_span,
+      type_ann,
     }))
   }
 }

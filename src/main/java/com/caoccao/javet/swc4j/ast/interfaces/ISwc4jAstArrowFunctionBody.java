@@ -16,18 +16,18 @@
 
 package com.caoccao.javet.swc4j.ast.interfaces;
 
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.jni2rust.Jni2RustClass;
 import com.caoccao.javet.swc4j.jni2rust.Jni2RustEnumMapping;
 
 /**
- * The interface swc4j ast block stmt or expr.
+ * The interface swc4j ast arrow function body.
  */
 @Jni2RustClass(
         mappings = {
-                @Jni2RustEnumMapping(name = "BlockStmt", type = Swc4jAstBlockStmt.class),
+                @Jni2RustEnumMapping(name = "FunctionBody", type = Swc4jAstFunctionBody.class),
                 @Jni2RustEnumMapping(name = "Expr", type = ISwc4jAstExpr.class, box = true),
         }
 )
-public interface ISwc4jAstBlockStmtOrExpr extends ISwc4jAst {
+public interface ISwc4jAstArrowFunctionBody extends ISwc4jAst {
 }

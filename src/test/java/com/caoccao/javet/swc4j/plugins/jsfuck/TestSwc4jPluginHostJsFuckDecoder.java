@@ -34,11 +34,11 @@ public class TestSwc4jPluginHostJsFuckDecoder extends BaseTestSuiteSwc4jPlugin {
         testCaseMap.put("(![]+[])[+!+[]]", "\"a\"");
         testCaseMap.put("+'.0000001'", "1e-7");
         testCaseMap.put("+((11e20+[])[1]+[\"0000001\"])", "1e-7");
-        testCaseMap.put("+(\"1e309\")", "Infinity");
+        testCaseMap.put("+(\"1e309\")", "1/0");
         testCaseMap.put("020", "16");
         testCaseMap.put("0x20", "32");
         testCaseMap.put("!![]", "true");
-        testCaseMap.put("+[![]]", "NaN");
+        testCaseMap.put("+[![]]", "0/0");
         testCaseMap.put("false+'a'", "\"falsea\"");
         testCaseMap.put("'a'+true", "\"atrue\"");
         testCaseMap.put("[][[]]", "undefined");

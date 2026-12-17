@@ -18,13 +18,13 @@ package com.caoccao.javet.swc4j.tutorials;
 
 import com.caoccao.javet.swc4j.Swc4j;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstFnExpr;
-import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstBlockStmtOrExpr;
+import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstStmt;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstReturnStmt;
 import com.caoccao.javet.swc4j.ast.visitors.Swc4jAstVisitor;
 import com.caoccao.javet.swc4j.ast.visitors.Swc4jAstVisitorResponse;
@@ -59,24 +59,24 @@ public class Tutorial07MimicBabel {
                 List<Swc4jAstParam> params = node.getParams().stream()
                         .map(Swc4jAstParam::create)
                         .collect(Collectors.toCollection(ArrayList::new));
-                // Transform the block statement.
-                Swc4jAstBlockStmt blockStmt;
-                ISwc4jAstBlockStmtOrExpr body = node.getBody();
-                if (body instanceof Swc4jAstBlockStmt) {
-                    // If the body is a block statement, convert the body directly.
-                    blockStmt = body.as(Swc4jAstBlockStmt.class);
+                // Transform the function body.
+                Swc4jAstFunctionBody functionBody;
+                ISwc4jAstArrowFunctionBody arrowFunctionBody = node.getBody();
+                if (arrowFunctionBody instanceof Swc4jAstFunctionBody) {
+                    // If the body is a function body, convert the body directly.
+                    functionBody = arrowFunctionBody.as(Swc4jAstFunctionBody.class);
                 } else {
                     // If the body is an expression, put that expression in a return statement
-                    // and add that return statement to the block statement.
+                    // and add that return statement to the function body.
                     List<ISwc4jAstStmt> stmts = new ArrayList<>();
-                    stmts.add(Swc4jAstReturnStmt.create(body.as(ISwc4jAstExpr.class)));
-                    blockStmt = Swc4jAstBlockStmt.create(stmts);
+                    stmts.add(Swc4jAstReturnStmt.create(arrowFunctionBody.as(ISwc4jAstExpr.class)));
+                    functionBody = Swc4jAstFunctionBody.create(stmts);
                 }
                 // Create the function.
                 Swc4jAstFunction fn = Swc4jAstFunction.create(
                         params,
                         new ArrayList<>(),
-                        blockStmt,
+                        functionBody,
                         node.isGenerator(),
                         node.isAsync(),
                         node.getTypeParams().orElse(null),

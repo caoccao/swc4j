@@ -18,11 +18,11 @@
 package com.caoccao.javet.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstPrivateMethod;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.javet.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.javet.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.javet.swc4j.compiler.asm.CodeBuilder;
@@ -75,7 +75,7 @@ public final class PrivateMethodProcessor extends BaseAstProcessor<Swc4jAstPriva
             }
 
             try {
-                Swc4jAstBlockStmt body = bodyOpt.get();
+                Swc4jAstFunctionBody functionBody = bodyOpt.get();
 
                 // Reset compilation context for this method
                 compiler.getMemory().resetCompilationContext(privateMethod.isStatic());
@@ -85,15 +85,15 @@ public final class PrivateMethodProcessor extends BaseAstProcessor<Swc4jAstPriva
                 compiler.getVariableAnalyzer().analyzeParameters(function);
 
                 // Analyze variable declarations and infer types
-                compiler.getVariableAnalyzer().analyzeVariableDeclarations(body);
+                compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
 
                 // Analyze mutable captures to determine which variables need holder objects
-                compiler.getMutableCaptureAnalyzer().analyze(body);
+                compiler.getMutableCaptureAnalyzer().analyze(functionBody);
 
                 // Determine return type from method body or explicit annotation
-                returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, body);
+                returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
                 String descriptor = generateDescriptor(function, returnTypeInfo);
-                code = generateCode(classWriter, body, returnTypeInfo);
+                code = generateCode(classWriter, functionBody, returnTypeInfo);
 
                 // Private methods are always ACC_PRIVATE (0x0002)
                 int accessFlags = 0x0002; // ACC_PRIVATE
@@ -187,12 +187,12 @@ public final class PrivateMethodProcessor extends BaseAstProcessor<Swc4jAstPriva
 
     private CodeBuilder generateCode(
             ClassWriter classWriter,
-            Swc4jAstBlockStmt body,
+            Swc4jAstFunctionBody functionBody,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CodeBuilder code = new CodeBuilder();
 
         // Process statements in the method body
-        compiler.getStatementProcessor().generate(code, classWriter, body.getStmts(), returnTypeInfo);
+        compiler.getStatementProcessor().generate(code, classWriter, functionBody.getStmts(), returnTypeInfo);
 
         // Add implicit return for void methods if not already present
         if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.VOID) {

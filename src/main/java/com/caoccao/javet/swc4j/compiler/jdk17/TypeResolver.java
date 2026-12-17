@@ -19,6 +19,7 @@ package com.caoccao.javet.swc4j.compiler.jdk17;
 
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstPrivateName;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstSuper;
 import com.caoccao.javet.swc4j.ast.expr.*;
@@ -332,14 +333,14 @@ public final class TypeResolver {
     /**
      * Analyze return type return type info.
      *
-     * @param function the function
-     * @param body     the body
+     * @param function     the function
+     * @param functionBody the function body
      * @return the return type info
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public ReturnTypeInfo analyzeReturnType(
             Swc4jAstFunction function,
-            Swc4jAstBlockStmt body) throws Swc4jByteCodeCompilerException {
+            Swc4jAstFunctionBody functionBody) throws Swc4jByteCodeCompilerException {
         // Check for explicit return type annotation first
         if (function != null) {
             var returnTypeOpt = function.getReturnType();
@@ -349,12 +350,12 @@ public final class TypeResolver {
         }
 
         // If no body (e.g., abstract method), default to void
-        if (body == null) {
+        if (functionBody == null) {
             return new ReturnTypeInfo(ReturnType.VOID, 0, null, null);
         }
 
         // Fall back to type inference from return statements (including nested ones)
-        String returnType = inferReturnTypeFromBlock(body);
+        String returnType = inferReturnTypeFromBlock(functionBody);
         if (returnType != null) {
             // If type is ConstantJavaType.ABBR_VOID (void), return void type info
             if (ConstantJavaType.ABBR_VOID.equals(returnType)) {
@@ -875,19 +876,19 @@ public final class TypeResolver {
     }
 
     /**
-     * Infers the return type from a block statement by analyzing return statements.
+     * Infers the return type from a block statement or a function body by analyzing return statements.
      *
-     * @param blockStmt the block statement to analyze
+     * @param ast the block statement or the function body to analyze
      * @return the inferred return type descriptor, or null if no return found
      */
-    private String inferReturnTypeFromBlock(Swc4jAstBlockStmt blockStmt)
+    private String inferReturnTypeFromBlock(ISwc4jAst ast)
             throws Swc4jByteCodeCompilerException {
         // Every return statement of the block counts, wherever it sits: inside a loop, a switch, a
         // try or a labeled statement. Their types are unified, so a method that returns an int on
         // one path and a double on another is inferred as double rather than as whatever the first
         // return happens to be.
         List<Swc4jAstReturnStmt> returnStmts = new ArrayList<>();
-        collectReturnStmts(blockStmt, returnStmts);
+        collectReturnStmts(ast, returnStmts);
         String returnType = null;
         boolean hasValueReturn = false;
         for (Swc4jAstReturnStmt returnStmt : returnStmts) {
@@ -1729,9 +1730,9 @@ public final class TypeResolver {
                     if (body instanceof ISwc4jAstExpr bodyExpr) {
                         // Expression body - infer from expression
                         return inferTypeFromExpr(bodyExpr);
-                    } else if (body instanceof Swc4jAstBlockStmt blockStmt) {
+                    } else if (body instanceof Swc4jAstFunctionBody functionBody) {
                         // Block body - analyze return statements
-                        String returnType = inferReturnTypeFromBlock(blockStmt);
+                        String returnType = inferReturnTypeFromBlock(functionBody);
                         if (returnType != null) {
                             return returnType;
                         }
