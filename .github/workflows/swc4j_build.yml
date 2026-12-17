@@ -16,7 +16,7 @@ on:
 
 env:
   GRADLE_VERSION: 9.9.2
-  SWC4J_VERSION: 2.3.0
+  SWC4J_VERSION: 2.4.0
 
 jobs:
   build_native:
