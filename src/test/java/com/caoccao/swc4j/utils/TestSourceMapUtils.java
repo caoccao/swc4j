@@ -21,16 +21,35 @@ import com.caoccao.swc4j.enums.Swc4jMediaType;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
+import com.caoccao.swc4j.options.Swc4jTransformOptions;
+import com.caoccao.swc4j.options.Swc4jTranspileOptions;
 import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSourceMapUtils extends BaseTestSuite {
+    @Test
+    public void testEmptyMaps() throws Swc4jCoreException {
+        for (var mediaType : List.of(Swc4jMediaType.TypeScript, Swc4jMediaType.Dts)) {
+            var options = new Swc4jTranspileOptions().setMediaType(mediaType).setSourceMap(Swc4jSourceMapOption.Separate);
+            var map = SourceMapUtils.of(swc4j.transpile("interface T {}", options).getSourceMap());
+            assertThat(map.getSourceFilePaths()).isEmpty();
+            assertThat(map.getSourceContents()).isEmpty();
+            assertThat(map.getNode(0, 0)).isNull();
+        }
+        var empty = SourceMapUtils.of("""
+                {"version":3,"sources":[],"sourcesContent":[],"names":[],"mappings":"A;AAAA"}
+                """);
+        assertThat(empty.getNode(0, 0)).isNull();
+        assertThatThrownBy(() -> empty.getNode(1, 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     public void testEmptySegments() {
         // Test that empty segments (between commas) are properly skipped
@@ -50,16 +69,14 @@ public class TestSourceMapUtils extends BaseTestSuite {
 
     @Test
     public void testFiveFieldSegmentsWithNameIndex() {
-        // Test segments with 5 fields (including name index)
-        // Mappings format: AAAAC = [0,0,0,0,1] where the last field is name index delta
-        // Starting from nameIndex=-1, delta=1 makes it 0 (pointing to "myName")
+        // A zero delta denotes the first name.
         String sourceMapJson = """
                 {
                   "version": 3,
                   "sources": ["test.js"],
                   "sourcesContent": ["original"],
                   "names": ["myName"],
-                  "mappings": "AAAAC"
+                  "mappings": "AAAAA"
                 }
                 """;
         SourceMapUtils sourceMapUtils = SourceMapUtils.of(sourceMapJson);
@@ -86,10 +103,33 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testInvalidMappings() {
+        for (String encoded : List.of("g", "AAAAg", "AA", "AAA", "AAAAAA", "Ā", "!", "gggggggA", "ggggggE", "D", "ADAA", "AADA", "AAAD", "AAAAD", "AAAAA")) {
+            var map = new SourceMapUtils(List.of("a"), List.of("x"), List.of(), "AAAA;AAAA," + encoded);
+            assertThat(map.getNode(0, 0)).isNotNull();
+            for (int i = 0; i < 2; ++i) {
+                assertThatThrownBy(() -> map.getNode(1, 0)).as(encoded).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("generated line 1, segment 2");
+            }
+        }
+        var overflow = new SourceMapUtils(List.of("a"), List.of("x"), List.of(), "+/////D,C");
+        assertThatThrownBy(() -> overflow.getNode(0, 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testNameDeltas() {
+        var map = new SourceMapUtils(List.of("a"), List.of("x"), List.of("foo", "bar"), "AAAAA;;AAAA;AAAAC,CAAA;AAAAD");
+        assertThat(map.getNode(0, 0).nameIndex).isZero();
+        assertThat(map.getNode(2, 0).nameIndex).isEqualTo(-1);
+        assertThat(map.getNode(3, 0).nameIndex).isOne();
+        assertThat(map.getNode(3, 1).nameIndex).isEqualTo(-1);
+        assertThat(map.getNode(4, 0).nameIndex).isZero();
+    }
+
+    @Test
     public void testNameIndexOutOfBounds() {
         // Test that invalid nameIndex throws exception
         // Mappings: "AAAAE" = [0, 0, 0, 0, 2] where field 4 is name index delta
-        // Starting from nameIndex=-1, delta=2 makes it 1, which is out of bounds (only have name at index 0)
         String sourceMapJson = """
                 {
                   "version": 3,
@@ -103,7 +143,7 @@ public class TestSourceMapUtils extends BaseTestSuite {
         assertThatThrownBy(() -> {
             SourceMapUtils sourceMapUtils = SourceMapUtils.of(sourceMapJson);
             sourceMapUtils.getNode(0, 0); // This should trigger parsing and validation
-        }).isInstanceOf(IllegalArgumentException.class);;
+        }).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -138,6 +178,33 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testOmittedSourceContents() throws Swc4jCoreException {
+        String code = "let x=1;";
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.Separate);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (boolean direct : new boolean[]{true, false}) {
+            SourceMapUtils previous = null;
+            for (boolean inline : new boolean[]{true, false}) {
+                var map = SourceMapUtils.of(direct
+                        ? swc4j.transform(code, transform.setInlineSources(inline)).getSourceMap()
+                        : swc4j.transpile(code, transpile.setInlineSources(inline)).getSourceMap());
+                assertThat(map.getSourceContents()).containsExactly(inline ? code : null);
+                assertThat(map.getNode(0, 0)).isNotNull();
+                if (previous != null) {
+                    assertThat(map.getMappings()).isEqualTo(previous.getMappings());
+                    assertThat(map.getNode(0, 4)).isEqualTo(previous.getNode(0, 4));
+                }
+                previous = map;
+            }
+        }
+        for (String invalid : List.of("false", "[1]")) {
+            assertThatThrownBy(() -> SourceMapUtils.of("""
+                    {"version":3,"sources":["a"],"sourcesContent":%s,"names":[],"mappings":"AAAA"}
+                    """.formatted(invalid))).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     public void testOneFieldSegments() {
         // Test that 1-field segments are handled (they update column but don't create mappings)
         // "A" = [0] (1 field), "C" = [1] (1 field)
@@ -157,6 +224,17 @@ public class TestSourceMapUtils extends BaseTestSuite {
         SourceMapUtils.SourceNode node = sourceMapUtils.getNode(0, 2);
         assertThat(node).isNotNull();
         assertThat(node.sourceFileIndex).isEqualTo(0);
+    }
+
+    @Test
+    public void testOneFieldUnmappedRanges() {
+        var map = new SourceMapUtils(List.of("a"), List.of("abcdef"), List.of(), "AAAA,E,EAAE,E;;AAAA");
+        assertThat(map.getNode(0, 0).originalPosition.column).isZero();
+        assertThat(map.getNode(0, 2)).isNull();
+        assertThat(map.getNode(0, 3)).isNull();
+        assertThat(map.getNode(0, 4).originalPosition.column).isEqualTo(2);
+        assertThat(map.getNode(0, 8)).isNull();
+        assertThat(map.getNode(2, 0).originalPosition.column).isEqualTo(2);
     }
 
     @Test
@@ -199,7 +277,7 @@ public class TestSourceMapUtils extends BaseTestSuite {
         assertThatThrownBy(() -> {
             SourceMapUtils sourceMapUtils = SourceMapUtils.of(sourceMapJson);
             sourceMapUtils.getNode(0, 0); // This should trigger parsing and validation
-        }).isInstanceOf(IllegalArgumentException.class);;
+        }).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

@@ -1,0 +1,128 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+use std::fmt::Write;
+
+use swc_ecma_ast::*;
+use swc_ecma_utils::number::ToJsString;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
+
+/// Prepare an emission tree without changing the AST returned to Java.
+/// JSX strings and signed numbers have different grammars from JS literals.
+pub(crate) fn prepare_for_emit(program: &mut Program, minify: bool, ascii_only: bool, target: EsVersion) {
+  program.visit_mut_with(&mut EmitLiterals {
+    minify,
+    ascii_only,
+    target,
+  });
+}
+
+struct EmitLiterals {
+  minify: bool,
+  ascii_only: bool,
+  target: EsVersion,
+}
+
+impl VisitMut for EmitLiterals {
+  fn visit_mut_jsx_attr_value(&mut self, value: &mut JSXAttrValue) {
+    let JSXAttrValue::Str(string) = value else {
+      return value.visit_mut_children_with(self);
+    };
+    // Preserve an original quoted spelling when the emitter will use it.
+    if !self.minify
+      && let Some(raw) = &string.raw
+      && (!self.ascii_only || raw.is_ascii())
+      && (self.target >= EsVersion::Es2015 || !raw.contains("\\u{"))
+    {
+      return;
+    }
+    // A JS backslash escape is literal text in a JSX attribute. Give the
+    // string printer an entity spelling it can quote without JS escapes.
+    let mut encoded = String::new();
+    for point in string.value.code_points() {
+      match point.to_char() {
+        Some(c @ ' '..='~') if !matches!(c, '&' | '"' | '\'' | '\\') => encoded.push(c),
+        _ => write!(encoded, "&#{};", point.to_u32()).unwrap(),
+      }
+    }
+    string.value = encoded.into();
+    string.raw = None;
+  }
+
+  fn visit_mut_jsx_text(&mut self, text: &mut JSXText) {
+    if self.ascii_only && !text.raw.is_ascii() {
+      let mut encoded = String::new();
+      for c in text.raw.chars() {
+        if c.is_ascii() {
+          encoded.push(c);
+        } else {
+          write!(encoded, "&#{};", c as u32).unwrap();
+        }
+      }
+      text.raw = encoded.into();
+    }
+  }
+
+  fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
+    // A standalone number has no enclosing operator. Preserve its spelling,
+    // including the minifier's compact forms for non-finite values.
+    stmt.expr.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    if let Expr::Lit(Lit::Num(number)) = expr
+      && number.value.is_sign_negative()
+      && !number.value.is_nan()
+    {
+      // A plugin can supply a signed double, including -0. Parentheses
+      // keep the unary expression legal on the left of ** and in members.
+      let mut magnitude = number.clone();
+      let span = magnitude.span;
+      magnitude.value = -magnitude.value;
+      magnitude.raw = magnitude.raw.and_then(|raw| raw.strip_prefix('-').map(Into::into));
+      if magnitude.value.is_infinite() && magnitude.raw.is_none() {
+        magnitude.raw = Some("1e999".into());
+      }
+      *expr = Expr::Paren(ParenExpr {
+        span,
+        expr: Box::new(Expr::Unary(UnaryExpr {
+          span,
+          op: UnaryOp::Minus,
+          arg: magnitude.into(),
+        })),
+      });
+    } else {
+      expr.visit_mut_children_with(self);
+    }
+  }
+
+  fn visit_mut_prop_name(&mut self, key: &mut PropName) {
+    if let PropName::Num(number) = key
+      && number.value.is_sign_negative()
+      && !number.value.is_nan()
+    {
+      // JS property keys use ToString, including "0" for negative zero.
+      *key = PropName::Str(Str {
+        span: number.span,
+        value: number.value.to_js_string().into(),
+        raw: None,
+      });
+    } else {
+      key.visit_mut_children_with(self);
+    }
+  }
+}

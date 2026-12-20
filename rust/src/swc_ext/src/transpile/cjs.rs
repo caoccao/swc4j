@@ -19,11 +19,12 @@ use std::collections::HashSet;
 use std::mem;
 
 use swc_atoms::Atom;
+use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::find_pat_ids;
-use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::parse::ParsedSourceInner;
@@ -47,7 +48,7 @@ pub(crate) fn filter_assignments(
   module: &mut Module,
   types: &HashSet<Atom>,
   type_uses: &HashSet<Id>,
-  keep_imports: bool,
+  emptied: EmptiedDeclarations,
   source: &ParsedSourceInner,
 ) -> Result<(), ParseDiagnosticsError> {
   // Check duplicates before the first assignment can disappear as a type.
@@ -74,11 +75,14 @@ pub(crate) fn filter_assignments(
       }
       import.is_export
         || !type_uses.contains(&import.id.to_id())
-        || (keep_imports && matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)))
+        || (emptied.keep_imports && matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)))
     }
     ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !refers_to_type_only(&export.expr, types),
     ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !refers_to_type_only(&export.expr, types),
     ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.src.is_none() => {
+      if export.specifiers.is_empty() {
+        return emptied.keep_exports && !export.type_only;
+      }
       export.specifiers.retain(|specifier| !matches!(specifier,
         ExportSpecifier::Named(ExportNamedSpecifier { orig: ModuleExportName::Ident(id), .. }) if types.contains(&id.sym)));
       !export.specifiers.is_empty()
@@ -394,7 +398,15 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
     .into(),
   );
   if import.is_export && id.sym == "__proto__" {
-    body.push(define_proto_export(id, unresolved).into());
+    body.push(
+      define_proto_export(
+        ident("exports", DUMMY_SP, unresolved),
+        Expr::Ident(id),
+        unresolved,
+        DUMMY_SP,
+      )
+      .into(),
+    );
   } else if import.is_export {
     let exports = member(ident("exports", DUMMY_SP, unresolved), id.sym.clone(), id.span);
     let value = Box::new(ident(id.sym.as_str(), id.span, id.ctxt));
@@ -402,8 +414,36 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
   }
 }
 
+/// SWC supplies the namespace receiver, including for dotted namespaces.
+/// Only rewrite statements generated for exported aliases. An explicit
+/// assignment to the prototype setter must retain its original semantics.
+pub(crate) struct NamespaceExports<'a> {
+  pub spans: &'a HashSet<Span>,
+  pub unresolved: SyntaxContext,
+}
+
+impl VisitMut for NamespaceExports<'_> {
+  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
+    if let Stmt::Expr(statement) = stmt
+      && self.spans.contains(&statement.span)
+      && let Expr::Assign(assign) = &mut *statement.expr
+      && let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &mut assign.left
+      && target.prop.is_ident_with("__proto__")
+    {
+      *stmt = define_proto_export(
+        *target.obj.take(),
+        *assign.right.take(),
+        self.unresolved,
+        statement.span,
+      );
+    } else {
+      stmt.visit_mut_children_with(self);
+    }
+  }
+}
+
 /// An assignment to exports.__proto__ would call the inherited setter.
-fn define_proto_export(id: Ident, unresolved: SyntaxContext) -> Stmt {
+fn define_proto_export(receiver: Expr, value: Expr, unresolved: SyntaxContext, span: Span) -> Stmt {
   let property = |name: &str, value: Expr| {
     PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
       key: PropName::Ident(IdentName::new(name.into(), DUMMY_SP)),
@@ -413,7 +453,7 @@ fn define_proto_export(id: Ident, unresolved: SyntaxContext) -> Stmt {
   let descriptor = ObjectLit {
     span: DUMMY_SP,
     props: vec![
-      property("value", Expr::Ident(id)),
+      property("value", value),
       property("enumerable", true.into()),
       property("writable", true.into()),
       property("configurable", true.into()),
@@ -421,11 +461,11 @@ fn define_proto_export(id: Ident, unresolved: SyntaxContext) -> Stmt {
   };
   let define = member(ident("Object", DUMMY_SP, unresolved), "defineProperty".into(), DUMMY_SP);
   Stmt::Expr(ExprStmt {
-    span: DUMMY_SP,
+    span,
     expr: Box::new(Expr::Call(CallExpr {
       callee: Callee::Expr(Box::new(Expr::Member(define))),
       args: vec![
-        ident("exports", DUMMY_SP, unresolved).into(),
+        receiver.into(),
         Expr::Lit(Lit::Str("__proto__".into())).into(),
         Expr::Object(descriptor).into(),
       ],

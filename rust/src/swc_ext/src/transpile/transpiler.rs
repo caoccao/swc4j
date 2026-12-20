@@ -15,13 +15,18 @@
 * limitations under the License.
 */
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::Result;
 use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
-use swc_common::{SourceMap, SyntaxContext};
-use swc_ecma_ast::{Expr, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Pass, Program, TsModuleRef};
+use swc_common::{SourceMap, Span, SyntaxContext};
+use swc_ecma_ast::{
+  Expr, FunctionBody, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Pass, Program, Stmt, TsImportEqualsDecl,
+  TsModuleRef,
+};
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
 use swc_ecma_transforms_base::hygiene::hygiene;
@@ -29,7 +34,8 @@ use swc_ecma_transforms_proposal::decorator_2022_03::decorator_2022_03;
 use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
-use swc_ecma_visit::{VisitWith, visit_mut_pass};
+use swc_ecma_utils::is_maybe_branch_directive;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type, visit_mut_pass};
 use swc_visit::Optional;
 
 use super::{
@@ -38,6 +44,7 @@ use super::{
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
+use crate::emit_literals::prepare_for_emit;
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
 
@@ -164,6 +171,45 @@ fn jsx_roots(jsx: Option<&JsxRuntime>, directives: &react::JsxDirectives) -> Vec
   ]
 }
 
+/// Retain the source locations needed to repair namespace exports before
+/// hygiene and directive boundaries after the fixer.
+#[derive(Default)]
+struct TypeScriptSyntax {
+  directives: HashMap<Span, usize>,
+  proto_exports: HashSet<Span>,
+}
+
+impl Visit for TypeScriptSyntax {
+  noop_visit_type!();
+
+  fn visit_ts_import_equals_decl(&mut self, alias: &TsImportEqualsDecl) {
+    if alias.is_export && alias.id.sym == "__proto__" {
+      self.proto_exports.insert(alias.span);
+    }
+  }
+
+  fn visit_function_body(&mut self, body: &FunctionBody) {
+    let count = body
+      .stmts
+      .iter()
+      .take_while(|stmt| is_maybe_branch_directive(stmt))
+      .count();
+    if body.stmts[count..].iter().any(|stmt| matches!(stmt, Stmt::Expr(_))) {
+      self.directives.insert(body.span, count);
+    }
+    body.visit_children_with(self);
+  }
+}
+
+impl VisitMut for TypeScriptSyntax {
+  fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
+    if let Some(&count) = self.directives.get(&body.span) {
+      var_decl_imports::guard_directive(body.stmts.get_mut(count));
+    }
+    body.visit_mut_children_with(self);
+  }
+}
+
 fn run_passes(
   source: &ParsedSourceInner,
   options: &TranspileOptions,
@@ -194,6 +240,12 @@ fn run_passes(
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
   let jsx_directives = jsx.map(|_| react::JsxDirectives::from_module(source_map, comments, &module, marks.top_level));
+  // Honor the same file override during import analysis and emission.
+  let classic = JsxRuntime::Classic(Default::default());
+  let jsx = match (jsx, jsx_directives.as_ref().and_then(|d| d.runtime)) {
+    (Some(JsxRuntime::Precompile(_)), Some(react::Runtime::Classic)) => Some(&classic),
+    _ => jsx,
+  };
   let legacy_decorators = match options.decorators {
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
@@ -233,14 +285,14 @@ fn run_passes(
   };
   let emptied = options.emptied_declarations();
   if has_assignments {
-    cjs::filter_assignments(module, &types, &type_uses, emptied.keep_imports, source)?;
+    cjs::filter_assignments(module, &types, &type_uses, emptied, source)?;
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
   let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
   // An explicitly empty re-export still evaluates its source. SWC can
   // otherwise erase it along with specifier lists emptied by type removal.
-  let mut phase_imports = std::collections::HashMap::new();
+  let mut phase_imports = HashMap::new();
   for item in &mut module.body {
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if !export.type_only && export.specifiers.is_empty() => {
@@ -273,6 +325,7 @@ fn run_passes(
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
       comments: Some(comments),
       emptied,
+      unresolved,
       type_uses,
       directives,
     }));
@@ -287,9 +340,9 @@ fn run_passes(
   {
     program.mutate(visit_mut_pass(var_decl_imports::RemoveErasedMembers));
   }
-  let mut function_directives = var_decl_imports::FunctionDirectives::default();
+  let mut syntax = TypeScriptSyntax::default();
   if source.media_type.is_typed() {
-    program.visit_with(&mut function_directives);
+    program.visit_with(&mut syntax);
   }
   let typescript_config = options.typescript_config(kind);
   let react_options = react_options(jsx);
@@ -309,6 +362,12 @@ fn run_passes(
       marks.unresolved,
       marks.top_level,
     ));
+  }
+  if !syntax.proto_exports.is_empty() {
+    program.mutate(visit_mut_pass(cjs::NamespaceExports {
+      spans: &syntax.proto_exports,
+      unresolved,
+    }));
   }
   // Neither import defer nor import source has a binding-free ES form.
   if !phase_imports.is_empty() && kind == ModuleKind::Esm {
@@ -370,15 +429,17 @@ fn run_passes(
       program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
         comments: None,
         emptied,
+        unresolved,
         type_uses: Default::default(),
         directives,
       }));
     }
   }
+  prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION);
   program.mutate((fixer(Some(comments)), hygiene()));
   // Apply the guard to the final statements, after stripping and fixing.
-  if !function_directives.is_empty() {
-    program.mutate(visit_mut_pass(function_directives));
+  if !syntax.directives.is_empty() {
+    program.mutate(visit_mut_pass(syntax));
   }
   Ok(program)
 }

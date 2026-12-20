@@ -84,6 +84,7 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     protected Swc4jSourceMapOption sourceMap;
     /**
      * In ES mode, load imports with dynamic import and remove exports for use in a REPL. Keep unused bindings and remove type-only references unless {@code verbatimModuleSyntax} is set. The variables hold the values at load time.
+     * Loads run serially and validate requested names after each dependency evaluates. Use static ES imports for interdependent modules with top-level {@code await}, live bindings or modules that export a callable {@code then}.
      * The script host must support {@code await} for generated loads. A surviving {@code import.meta} is an error. CommonJS always loads retained static dependencies before executable statements. Defaults to {@code false}.
      *
      * @since 0.1.0

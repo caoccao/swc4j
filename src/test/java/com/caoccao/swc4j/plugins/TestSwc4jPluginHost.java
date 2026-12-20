@@ -201,6 +201,28 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testPluginJsxAttributes() throws Swc4jCoreException {
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Jsx).setCaptureAst(true);
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Jsx).setSourceMap(Swc4jSourceMapOption.None);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Jsx).setSourceMap(Swc4jSourceMapOption.None);
+        String code = "<p title=\"old\"/>";
+        for (String value : new String[]{"&amp;", "'\"\\\n", "é😀"}) {
+            for (String raw : new String[]{null, "\"" + value.replace("&", "&amp;").replace("\"", "&quot;") + "\""}) {
+                ISwc4jPluginHost edit = program -> {
+                    program.find(Swc4jAstStr.class).get(0).setValue(value).setRaw(raw);
+                    return true;
+                };
+                for (String output : new String[]{
+                        swc4j.transform(code, transform.setMinify(false).setPluginHost(edit)).getCode(),
+                        swc4j.transform(code, transform.setMinify(true)).getCode(),
+                        swc4j.transpile(code, transpile.setPluginHost(edit)).getCode()}) {
+                    assertThat(swc4j.parse(output, parse).getProgram().find(Swc4jAstStr.class).get(0).getValue()).isEqualTo(value);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testPluginJsxTextUnits() throws Swc4jCoreException {
         String code = "<C>&#xD800;a&#xDC00;&#x1F600;&#xFFFD;</C>";
         String expected = "\ud800a\udc00\ud83d\ude00\ufffd";
@@ -298,6 +320,32 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testPluginNegativeNumbers() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
+        for (double value : new double[]{-2, -0.0, Double.NEGATIVE_INFINITY}) {
+            ISwc4jPluginHost edit = program -> {
+                program.find(Swc4jAstNumber.class).get(0).setValue(value).setRaw(null);
+                return true;
+            };
+            for (String code : new String[]{"2 ** 3;", "let a = { 2: 3 };", "class A { 2() { return 3; } }"}) {
+                for (String output : new String[]{
+                        swc4j.transform(code, transform.setPluginHost(edit).setMinify(false)).getCode(),
+                        swc4j.transform(code, transform.setMinify(true)).getCode(),
+                        swc4j.transpile(code, transpile.setPluginHost(edit)).getCode()}) {
+                    swc4j.parse(output, new Swc4jParseOptions().setMediaType(Swc4jMediaType.JavaScript));
+                    if (code.startsWith("2")) {
+                        assertThat(output).startsWith("(-").contains("**");
+                    } else {
+                        String key = value == 0 ? "0" : value == -2 ? "-2" : "-Infinity";
+                        assertThat(output).contains("\"" + key + "\"");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testPluginStringUnits() throws Swc4jCoreException {
         String literal = "\\ud800a\\udfff\\ud83d\\ude00\\ufffd\\0";
         String code = "['" + literal + "', `" + literal + "`, 0n];";
@@ -344,6 +392,24 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
         String expected = swc4j.transform(code, options).getCode();
         assertThat(expected).contains("255n").contains("5n").contains("63n").contains("1000n").contains("10n");
         assertThat(swc4j.transform(code, options.setPluginHost(program -> true)).getCode()).isEqualTo(expected);
+    }
+
+    @Test
+    public void testTransformJsxStrings() throws Swc4jCoreException {
+        String code = "let x=<p a=\"&apos;&quot;\" b=\"&amp;amp;\" c='a\\b\nc' d=\"é😀\">é😀 &amp;</p>;";
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Jsx).setCaptureAst(true);
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Jsx).setSourceMap(Swc4jSourceMapOption.None);
+        for (boolean minify : new boolean[]{true, false}) {
+            for (boolean ascii : new boolean[]{true, false}) {
+                String output = swc4j.transform(code, transform.setMinify(minify).setAsciiOnly(ascii)).getCode();
+                if (ascii) {
+                    assertThat(output.chars().allMatch(c -> c < 128)).isTrue();
+                }
+                var ast = swc4j.parse(output, parse).getProgram();
+                assertThat(ast.find(Swc4jAstStr.class)).extracting(Swc4jAstStr::getValue).containsExactly("'\"", "&amp;", "a\\b\nc", "é😀");
+                assertThat(ast.find(Swc4jAstJsxText.class).get(0).getValue()).isEqualTo("é😀 &");
+            }
+        }
     }
 
     @Test

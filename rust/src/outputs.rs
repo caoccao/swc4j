@@ -259,11 +259,7 @@ impl ParseOutput {
       None
     };
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     let program = if parse_options.capture_ast {
       Some(parsed_source.program())
     } else {
@@ -353,11 +349,7 @@ pub struct TransformOutput {
 impl TransformOutput {
   pub fn new(parsed_source: &ParsedSource, code: String, source_map: Option<String>) -> Self {
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     TransformOutput {
       code,
       media_type,
@@ -409,11 +401,7 @@ impl TranspileOutput {
     };
     let code = emitted_source.text;
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     let program = if transpile_options.capture_ast {
       Some(parsed_source.program())
     } else {

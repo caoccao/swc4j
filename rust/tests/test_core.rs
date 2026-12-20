@@ -29,6 +29,16 @@ fn test_get_version() {
 }
 
 #[test]
+fn test_parse_mode_java_ids() {
+  assert_eq!(swc_ext::ParseMode::Program, ParseMode::default());
+  for (id, mode) in [(0, ParseMode::Program), (1, ParseMode::Module), (2, ParseMode::Script)] {
+    assert_eq!(id, mode.get_id());
+    assert_eq!(mode, ParseMode::parse_by_id(id));
+  }
+  assert_eq!(ParseMode::Program, ParseMode::parse_by_id(-1));
+}
+
+#[test]
 fn test_parse_jsx_with_default_options() {
   let code = String::from("import React from 'react';\n")
     + "import './App.css';\n"

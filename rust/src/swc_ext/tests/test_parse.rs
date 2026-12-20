@@ -21,11 +21,12 @@ use swc_ext::*;
 fn parse_text(name: &str, media_type: MediaType, code: &str, capture_tokens: bool) -> Result<ParsedSource, String> {
   parse(
     ParseParams {
-      specifier: ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
-      text: code.to_owned(),
-      media_type,
       capture_tokens,
-      scope_analysis: false,
+      ..ParseParams::new(
+        ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
+        code.to_owned(),
+        media_type,
+      )
     },
     ParseMode::Program,
     |program, _| program,
@@ -172,6 +173,65 @@ fn test_byte_order_mark() {
   |           ~
     at file:///a.js:1:11";
   assert_eq!(expected, parse_error("a.js", "\u{FEFF}const a = ;"));
+}
+
+#[test]
+fn test_parse_emission_options() {
+  use swc_ext::swc::{ast::EsVersion, codegen::to_code};
+
+  let code = r#"<p a="&amp;" b="\u{61}">é</p>"#;
+  let emit = |minify, ascii_only, target| {
+    let params = ParseParams {
+      minify,
+      ascii_only,
+      target,
+      ..ParseParams::new(
+        ModuleSpecifier::parse("file:///a.jsx").unwrap(),
+        code.to_owned(),
+        MediaType::Jsx,
+      )
+    };
+    let parsed = parse(params, ParseMode::Program, |program, _| {
+      assert!(to_code(&program).contains(code));
+      program
+    })
+    .unwrap();
+    to_code(&*parsed.program())
+  };
+  assert!(emit(None, None, None).contains(code));
+  assert!(emit(Some(true), None, None).contains("&#38;"));
+  assert!(emit(None, Some(true), None).contains("&#233;"));
+  assert!(emit(None, None, Some(EsVersion::Es5)).contains("&#92;u{61}"));
+  assert!(emit(Some(false), Some(false), Some(EsVersion::Es2015)).contains(code));
+}
+
+#[test]
+fn test_parse_emission_after_plugin() {
+  for minify in [None, Some(false), Some(true)] {
+    let mut params = ParseParams::new(
+      ModuleSpecifier::parse("file:///a.js").unwrap(),
+      "2 ** 3".to_owned(),
+      MediaType::JavaScript,
+    );
+    params.minify = minify;
+    let parsed = parse(params, ParseMode::Script, |mut program, _| {
+      let stmt = program.as_mut_script().unwrap().body[0].as_mut_expr().unwrap();
+      let left = &mut stmt.expr.as_mut_bin().unwrap().left;
+      let number = left.as_mut_lit().unwrap().as_mut_num().unwrap();
+      number.value = -2.0;
+      number.raw = None;
+      program
+    })
+    .unwrap();
+    let program = parsed.program();
+    let stmt = program.as_script().unwrap().body[0].as_expr().unwrap();
+    let left = &stmt.expr.as_bin().unwrap().left;
+    if minify.is_some() {
+      assert!(left.is_paren());
+    } else {
+      assert_eq!(-2.0, left.as_lit().unwrap().as_num().unwrap().value);
+    }
+  }
 }
 
 #[test]

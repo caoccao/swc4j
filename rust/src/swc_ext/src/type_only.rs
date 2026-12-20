@@ -78,55 +78,71 @@ pub(crate) fn re_exports_only_types(export: &NamedExport) -> bool {
 }
 
 /// Whether a namespace has code at runtime, as in TypeScript. It has none if
-/// it is ambient, or if it has only types, ambient declarations, namespaces
-/// without code and aliases that are not exported.
+/// it is ambient or contains only types and private aliases. A declared
+/// value emits no statement itself but still instantiates its container.
 fn is_instantiated_namespace(ts_module: &TsModuleDecl) -> bool {
   !ts_module.declare && ts_module.body.as_ref().is_some_and(is_instantiated_namespace_body)
+}
+
+fn declares_value(decl: &Decl) -> bool {
+  match decl {
+    Decl::TsInterface(_) | Decl::TsTypeAlias(_) => false,
+    Decl::TsModule(namespace) => namespace.body.as_ref().is_some_and(is_instantiated_namespace_body),
+    _ => true,
+  }
 }
 
 fn is_instantiated_namespace_body(body: &TsNamespaceBody) -> bool {
   match body {
     TsNamespaceBody::TsModuleBlock(block) => block.body.iter().any(|item| match item {
       ModuleItem::Stmt(Stmt::Empty(_)) => false,
-      ModuleItem::Stmt(Stmt::Decl(decl)) => !is_type_only_decl(decl),
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => !is_type_only_decl(&export.decl),
+      ModuleItem::Stmt(Stmt::Decl(decl)) => declares_value(decl),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => declares_value(&export.decl),
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => import.is_export && !import.is_type_only,
       _ => true,
     }),
-    TsNamespaceBody::TsNamespaceDecl(namespace) => {
-      !namespace.declare && is_instantiated_namespace_body(&namespace.body)
-    }
+    TsNamespaceBody::TsNamespaceDecl(namespace) => is_instantiated_namespace_body(&namespace.body),
   }
 }
 
-/// Namespace blocks merge by qualified name. Keep aliases separate so a
-/// type declaration cannot hide a value supplied by a later alias.
-#[derive(Default)]
-struct Symbols {
-  types: HashSet<Vec<Atom>>,
-  values: HashSet<Vec<Atom>>,
-  aliases: HashMap<Vec<Atom>, Vec<Atom>>,
+type Key = (usize, Atom);
+
+/// A namespace shares its exported members across declarations. Each block
+/// also has private bindings and its own enclosing lexical scope.
+struct Block {
+  parent: usize,
+  exports: usize,
 }
 
-fn path(scope: &[Atom], name: &Atom) -> Vec<Atom> {
-  let mut result = scope.to_vec();
-  result.push(name.clone());
-  result
+#[derive(Default)]
+struct Symbols {
+  types: HashSet<Key>,
+  values: HashSet<Key>,
+  aliases: HashMap<Key, (usize, Vec<Atom>)>,
+  namespaces: HashMap<Key, usize>,
+  blocks: HashMap<usize, Block>,
+  next_scope: usize,
 }
 
 impl Symbols {
-  fn collect(&mut self, body: &[ModuleItem], scope: &[Atom], ambient: bool) {
+  fn collect(&mut self, body: &[ModuleItem], block: usize, exports: usize, ambient: bool) {
     for item in body {
+      let scope = match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) => exports,
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if import.is_export => exports,
+        _ if ambient => exports,
+        _ => block,
+      };
       let decl = match item {
-        ModuleItem::Stmt(Stmt::Decl(decl)) if ambient || scope.is_empty() => decl,
+        ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
           match &export.decl {
             DefaultDecl::TsInterfaceDecl(interface) => {
-              self.types.insert(path(scope, &interface.id.sym));
+              self.types.insert((scope, interface.id.sym.clone()));
             }
             DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
-              self.values.insert(path(scope, &id.sym));
+              self.values.insert((scope, id.sym.clone()));
             }
             _ => {}
           }
@@ -137,14 +153,12 @@ impl Symbols {
             let type_only =
               import.type_only || matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only);
             let names = if type_only { &mut self.types } else { &mut self.values };
-            names.insert(path(scope, &specifier.local().sym));
+            names.insert((scope, specifier.local().sym.clone()));
           }
           continue;
         }
-        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import))
-          if scope.is_empty() || ambient || import.is_export =>
-        {
-          let key = path(scope, &import.id.sym);
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
+          let key = (scope, import.id.sym.clone());
           if import.is_type_only {
             self.types.insert(key);
           } else if let TsModuleRef::TsEntityName(name) = &import.module_ref {
@@ -156,7 +170,7 @@ impl Symbols {
             }
             target.push(entity_root(name).sym.clone());
             target.reverse();
-            self.aliases.insert(key, target);
+            self.aliases.insert(key, (block, target));
           } else {
             self.values.insert(key);
           }
@@ -166,28 +180,29 @@ impl Symbols {
       };
       match decl {
         Decl::TsInterface(interface) => {
-          self.types.insert(path(scope, &interface.id.sym));
+          self.types.insert((scope, interface.id.sym.clone()));
         }
         Decl::TsTypeAlias(alias) => {
-          self.types.insert(path(scope, &alias.id.sym));
+          self.types.insert((scope, alias.id.sym.clone()));
         }
         Decl::TsModule(namespace) => {
           if let TsModuleName::Ident(id) = &namespace.id {
             self.namespace(
-              path(scope, &id.sym),
+              block,
+              (scope, id.sym.clone()),
               namespace.body.as_ref(),
               ambient || namespace.declare,
             );
           }
         }
         Decl::Class(class) => {
-          self.values.insert(path(scope, &class.ident.sym));
+          self.values.insert((scope, class.ident.sym.clone()));
         }
         Decl::Fn(function) => {
-          self.values.insert(path(scope, &function.ident.sym));
+          self.values.insert((scope, function.ident.sym.clone()));
         }
         Decl::TsEnum(enumeration) => {
-          self.values.insert(path(scope, &enumeration.id.sym));
+          self.values.insert((scope, enumeration.id.sym.clone()));
         }
         Decl::Var(var) => self.bindings(scope, &var.decls),
         Decl::Using(using) => self.bindings(scope, &using.decls),
@@ -195,15 +210,15 @@ impl Symbols {
     }
   }
 
-  fn bindings(&mut self, scope: &[Atom], decls: &[VarDeclarator]) {
+  fn bindings(&mut self, scope: usize, decls: &[VarDeclarator]) {
     for declarator in decls {
       for id in find_pat_ids::<_, Ident>(&declarator.name) {
-        self.values.insert(path(scope, &id.sym));
+        self.values.insert((scope, id.sym));
       }
     }
   }
 
-  fn namespace(&mut self, name: Vec<Atom>, body: Option<&TsNamespaceBody>, ambient: bool) {
+  fn namespace(&mut self, parent: usize, name: Key, body: Option<&TsNamespaceBody>, ambient: bool) {
     // An ambient namespace emits no initializer, but may describe a real
     // external object. Its members are implicitly exported.
     if body.is_some_and(is_instantiated_namespace_body) {
@@ -211,61 +226,81 @@ impl Symbols {
     } else {
       self.types.insert(name.clone());
     }
+    // Scope zero is the program. Allocate one export scope per merged
+    // namespace and a fresh private scope for each declaration.
+    let exports = *self.namespaces.entry(name).or_insert_with(|| {
+      self.next_scope += 1;
+      self.next_scope
+    });
+    self.next_scope += 1;
+    let block = self.next_scope;
+    self.blocks.insert(block, Block { parent, exports });
     match body {
-      Some(TsNamespaceBody::TsModuleBlock(block)) => self.collect(&block.body, &name, ambient),
+      Some(TsNamespaceBody::TsModuleBlock(body)) => self.collect(&body.body, block, exports, ambient),
       Some(TsNamespaceBody::TsNamespaceDecl(child)) => {
-        self.namespace(path(&name, &child.id.sym), Some(&child.body), ambient || child.declare);
+        self.namespace(
+          block,
+          (exports, child.id.sym.clone()),
+          Some(&child.body),
+          ambient || child.declare,
+        );
       }
       None => {}
     }
   }
 
-  /// Follow aliases at any segment, including aliases of whole namespaces.
-  /// Only erase proven types. Unknown external members and cycles are not
-  /// evidence that a name has no value.
-  fn is_type(&self, name: &Atom) -> bool {
-    let mut pending = vec![name.clone()];
-    let mut prefix = vec![];
-    let mut seen = HashSet::new();
-    while let Some(part) = pending.pop() {
-      prefix.push(part);
-      if self.values.contains(&prefix) {
-        continue;
+  /// Only the first name of an alias is a lexical lookup. Subsequent
+  /// segments must be exports of the resolved namespace.
+  fn lookup(&self, mut block: usize, name: &Atom) -> Key {
+    while let Some(scope) = self.blocks.get(&block) {
+      for id in [block, scope.exports] {
+        let key = (id, name.clone());
+        if self.types.contains(&key) || self.values.contains(&key) || self.aliases.contains_key(&key) {
+          return key;
+        }
       }
-      if let Some(target) = self.aliases.get(&prefix) {
-        if !seen.insert(prefix.clone()) {
+      block = scope.parent;
+    }
+    (0, name.clone())
+  }
+
+  /// Follow aliases at any segment. Unknown external members and cycles
+  /// are not evidence that a name has no value.
+  fn is_type(&self, mut key: Key) -> bool {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+      if self.values.contains(&key) {
+        let (Some(exports), Some(member)) = (self.namespaces.get(&key), pending.pop()) else {
+          return false;
+        };
+        key = (*exports, member);
+      } else if let Some((block, target)) = self.aliases.get(&key) {
+        if !seen.insert(key) {
           return false;
         }
-        prefix.pop();
-        while !prefix.is_empty() {
-          let root = path(&prefix, &target[0]);
-          if self.types.contains(&root) || self.values.contains(&root) || self.aliases.contains_key(&root) {
-            break;
-          }
-          prefix.pop();
-        }
-        pending.extend(target.iter().rev().cloned());
+        pending.extend(target[1..].iter().rev().cloned());
+        key = self.lookup(*block, &target[0]);
       } else {
-        return self.types.contains(&prefix);
+        return self.types.contains(&key);
       }
     }
-    false
   }
 }
 
 /// Top-level names that have no runtime representation after merging.
 pub(crate) fn type_only_names(body: &[ModuleItem]) -> HashSet<Atom> {
   let mut symbols = Symbols::default();
-  symbols.collect(body, &[], false);
+  symbols.collect(body, 0, 0, false);
   let mut hoisted = HoistedVars(vec![]);
   body.visit_with(&mut hoisted);
-  symbols.values.extend(hoisted.0.into_iter().map(|id| vec![id.sym]));
+  symbols.values.extend(hoisted.0.into_iter().map(|id| (0, id.sym)));
   symbols
     .types
     .iter()
     .chain(symbols.aliases.keys())
-    .filter(|key| key.len() == 1 && symbols.is_type(&key[0]))
-    .map(|key| key[0].clone())
+    .filter(|key| key.0 == 0 && symbols.is_type((*key).clone()))
+    .map(|key| key.1.clone())
     .collect()
 }
 

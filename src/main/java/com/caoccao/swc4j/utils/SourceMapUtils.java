@@ -45,6 +45,8 @@ public final class SourceMapUtils {
     private final List<List<SourceNode>> nodesInLines;
     private final List<String> sourceContents;
     private final List<String> sourceFilePaths;
+    private SourceNode lastMapping = SourceNode.of();
+    private int lastNameIndex;
     private int segmentOffset;
 
     /**
@@ -104,22 +106,23 @@ public final class SourceMapUtils {
         List<String> sources = sourcesJsonNode.asArray().getNodes().stream()
                 .map(node -> node.isText() ? node.asText().getValue() : null)
                 .toList();
-        if (sources.isEmpty()) {
-            throw new IllegalArgumentException("Invalid JSON string: sources is empty");
-        }
         SimpleJsonUtils.JsonNode sourcesContentJsonNode = jsonObjectNode.getNodeMap().get(SOURCES_CONTENT);
+        List<String> sourcesContent;
         if (sourcesContentJsonNode == null) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: sourcesContent is not found");
-        }
-        if (!sourcesContentJsonNode.isArray()) {
-            throw new IllegalArgumentException("Invalid JSON string: sourcesContent is not an array");
-        }
-        List<String> sourcesContent = sourcesContentJsonNode.asArray().getNodes().stream()
-                .map(node -> node.isText() ? node.asText().getValue() : null)
-                .toList();
-        if (sourcesContent.isEmpty()) {
-            throw new IllegalArgumentException("Invalid JSON string: sourcesContent is empty");
+            sourcesContent = Collections.nCopies(sources.size(), null);
+        } else {
+            if (!sourcesContentJsonNode.isArray()) {
+                throw new IllegalArgumentException("Invalid JSON string: sourcesContent is not an array");
+            }
+            sourcesContent = sourcesContentJsonNode.asArray().getNodes().stream().map(node -> {
+                if (node.isNull()) {
+                    return (String) null;
+                }
+                if (!node.isText()) {
+                    throw new IllegalArgumentException("Invalid JSON string: expected text or null in sourcesContent");
+                }
+                return node.asText().getValue();
+            }).toList();
         }
         SimpleJsonUtils.JsonNode namesJsonNode = jsonObjectNode.getNodeMap().get(NAMES);
         if (namesJsonNode == null) {
@@ -144,80 +147,102 @@ public final class SourceMapUtils {
         return new SourceMapUtils(sources, sourcesContent, names, mappings);
     }
 
-    private void decodeLine(String lineString) {
-        SourceNode lastNode = SourceNode.of();
-        // A generated import or blank line can have no mappings. Original
-        // positions are relative to the preceding mapped segment across lines.
-        for (int i = nodesInLines.size() - 1; !lineString.isEmpty() && i >= 0; --i) {
-            List<SourceNode> previous = nodesInLines.get(i);
-            if (!previous.isEmpty()) {
-                lastNode = SourceNode.of(previous.get(previous.size() - 1));
-                lastNode.generatedPosition.column = 0;
-                break;
+    private static int addDelta(int base, int delta, int line, int segment) {
+        long value = (long) base + delta;
+        if (value < 0 || value > Integer.MAX_VALUE) {
+            throw invalidMapping(line, segment, "Position or index out of range");
+        }
+        return (int) value;
+    }
+
+    private static int decodeFields(String encoded, int[] fields, int line, int segment) {
+        int count = 0;
+        long value = 0;
+        int shift = 0;
+        for (int i = 0; i < encoded.length(); ++i) {
+            char c = encoded.charAt(i);
+            if (c >= BASE64_DECODE_TABLE.length || BASE64_DECODE_TABLE[c] < 0) {
+                throw invalidMapping(line, segment, "Invalid Base64 character");
+            }
+            int digit = BASE64_DECODE_TABLE[c];
+            value |= (long) (digit & VLQ_VALUE_MASK) << shift;
+            if (value > 0xFFFF_FFFFL) {
+                throw invalidMapping(line, segment, "VLQ exceeds 32 bits");
+            }
+            if ((digit & VLQ_CONTINUATION_BIT) != 0) {
+                shift += VLQ_SHIFT;
+                if (shift >= Integer.SIZE) {
+                    throw invalidMapping(line, segment, "VLQ exceeds 32 bits");
+                }
+            } else {
+                if (count == fields.length) {
+                    throw invalidMapping(line, segment, "Too many fields");
+                }
+                int magnitude = (int) (value >>> 1);
+                // The sign bit alone represents the minimum signed 32-bit value.
+                fields[count++] = value == 1 ? Integer.MIN_VALUE : (value & 1) == 0 ? magnitude : -magnitude;
+                value = 0;
+                shift = 0;
             }
         }
-        lastNode.generatedPosition.line = nodesInLines.size();
+        if (shift != 0) {
+            throw invalidMapping(line, segment, "Unterminated VLQ");
+        }
+        if (count != 1 && count != 4 && count != 5) {
+            throw invalidMapping(line, segment, "Expected one, four or five fields");
+        }
+        return count;
+    }
+
+    private static IllegalArgumentException invalidMapping(int line, int segment, String message) {
+        return new IllegalArgumentException("Invalid source map at generated line " + line + ", segment " + segment + ". " + message);
+    }
+
+    private void decodeLine(String lineString) {
+        // Only the generated column resets at a line break. Commit deltas
+        // after a complete line so failed lazy lookups can be retried safely.
+        int line = nodesInLines.size();
+        int column = 0;
+        int nameIndex = lastNameIndex;
+        SourceNode previous = lastMapping;
         List<SourceNode> nodes = new ArrayList<>();
-        List<Integer> fields = new ArrayList<>();
-        for (String segment : lineString.split(",")) {
-            if (segment.isEmpty()) {
+        int[] fields = new int[5];
+        int segment = 0;
+        boolean sorted = true;
+        for (String encoded : lineString.split(",")) {
+            ++segment;
+            if (encoded.isEmpty()) {
                 continue;
             }
-            fields.clear();
-            int value = 0;
-            int shift = 0;
-            boolean negative;
-            final int length = segment.length();
-            for (int i = 0; i < length; ++i) {
-                int index = BASE64_DECODE_TABLE[segment.charAt(i)];
-                if (index == -1) {
-                    throw new IllegalArgumentException("Invalid Base64 character in VLQ sequence: " + segment.charAt(i));
-                }
-                boolean continuation = (index & VLQ_CONTINUATION_BIT) != 0;
-                index &= VLQ_VALUE_MASK;
-                value += index << shift;
-                if (continuation) {
-                    shift += VLQ_SHIFT;
-                } else {
-                    negative = (value & 1) == 1;
-                    value >>= 1;
-                    fields.add(negative ? -value : value);
-                    // reset for next value
-                    value = 0;
-                    shift = 0;
+            int count = decodeFields(encoded, fields, line, segment);
+            sorted &= fields[0] >= 0;
+            column = addDelta(column, fields[0], line, segment);
+            SourcePosition generated = SourcePosition.of(line, column);
+            if (count == 1) {
+                // An unmapped range ends the preceding mapping but contributes no source deltas.
+                nodes.add(SourceNode.of(SourcePosition.of(), generated, -1));
+                continue;
+            }
+            int source = addDelta(previous.sourceFileIndex, fields[1], line, segment);
+            if (source >= sourceFilePaths.size()) {
+                throw invalidMapping(line, segment, "Source index out of bounds");
+            }
+            int originalLine = addDelta(previous.originalPosition.line, fields[2], line, segment);
+            int originalColumn = addDelta(previous.originalPosition.column, fields[3], line, segment);
+            if (count == 5) {
+                nameIndex = addDelta(nameIndex, fields[4], line, segment);
+                if (nameIndex >= names.size()) {
+                    throw invalidMapping(line, segment, "Name index out of bounds");
                 }
             }
-            // Handle different segment field counts:
-            // 1 field: generated column
-            // 4 fields: generated column, source index, original line, original column
-            // 5 fields: generated column, source index, original line, original column, name index
-            if (fields.size() == 1) {
-                // Only update generated column
-                lastNode.generatedPosition.column += fields.get(0);
-                // Don't add to nodes - this is just a position marker without source mapping
-            } else if (fields.size() == 4 || fields.size() == 5) {
-                lastNode.generatedPosition.column += fields.get(0);
-                lastNode.sourceFileIndex += fields.get(1);
-                lastNode.originalPosition.line += fields.get(2);
-                lastNode.originalPosition.column += fields.get(3);
-                if (fields.size() == 5) {
-                    lastNode.nameIndex += fields.get(4);
-                }
-                // Validate indices are within bounds
-                if (lastNode.sourceFileIndex < 0 || lastNode.sourceFileIndex >= sourceFilePaths.size()) {
-                    throw new IllegalArgumentException(
-                            "Invalid source map: sourceFileIndex " + lastNode.sourceFileIndex +
-                            " is out of bounds (sources size: " + sourceFilePaths.size() + ")");
-                }
-                // nameIndex can be -1 (no name), or 0 to names.size()-1
-                if (lastNode.nameIndex < -1 || (lastNode.nameIndex >= 0 && lastNode.nameIndex >= names.size())) {
-                    throw new IllegalArgumentException(
-                            "Invalid source map: nameIndex " + lastNode.nameIndex +
-                            " is out of bounds (names size: " + names.size() + ")");
-                }
-                nodes.add(SourceNode.of(lastNode));
-            }
+            previous = SourceNode.of(SourcePosition.of(originalLine, originalColumn), generated, source, count == 5 ? nameIndex : -1);
+            nodes.add(previous);
         }
+        if (!sorted) {
+            nodes.sort(Comparator.comparingInt(node -> node.generatedPosition.column));
+        }
+        lastMapping = previous;
+        lastNameIndex = nameIndex;
         nodesInLines.add(nodes);
     }
 
@@ -278,7 +303,7 @@ public final class SourceMapUtils {
                         }
                         lastNode = currentNode;
                     }
-                    if (column >= lastNode.generatedPosition.column) {
+                    if (lastNode.sourceFileIndex >= 0 && column >= lastNode.generatedPosition.column) {
                         node = SourceNode.of(lastNode);
                         node.generatedPosition.column = column;
                         node.originalPosition.column += column - lastNode.generatedPosition.column;
@@ -290,7 +315,7 @@ public final class SourceMapUtils {
     }
 
     /**
-     * Gets source contents.
+     * Gets source contents. A null entry indicates that the map omitted that source text.
      *
      * @return the source contents
      */

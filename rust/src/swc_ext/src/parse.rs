@@ -21,14 +21,16 @@ use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
 use swc_common::{BytePos, GLOBALS, Globals, Mark};
 use swc_ecma_ast::{
-  EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
+  Decl, EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
 };
 use swc_ecma_parser::error::{Error, SyntaxError};
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use crate::diagnostics::ParseDiagnostic;
+use crate::emit_literals::prepare_for_emit;
 use crate::skipped_lines::fix_skipped_lines;
 use crate::tokens::{CapturingTokens, TokenAndSpan, finish_tokens};
 use crate::type_only::is_type_only_declaration;
@@ -40,17 +42,37 @@ pub type ModuleSpecifier = url::Url;
 /// The language version that the parser accepts and the code generator writes.
 pub(crate) const ES_VERSION: EsVersion = EsVersion::Es2021;
 
+/// Leave all three emission options unset to preserve the parsed AST. Setting any of them prepares literals for direct emission after plugins run. Omitted options use the code generator's defaults.
 pub struct ParseParams {
   pub specifier: ModuleSpecifier,
   pub text: String,
   pub media_type: MediaType,
   pub capture_tokens: bool,
   pub scope_analysis: bool,
+  pub minify: Option<bool>,
+  pub ascii_only: Option<bool>,
+  pub target: Option<EsVersion>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl ParseParams {
+  pub fn new(specifier: ModuleSpecifier, text: String, media_type: MediaType) -> Self {
+    Self {
+      specifier,
+      text,
+      media_type,
+      capture_tokens: false,
+      scope_analysis: false,
+      minify: None,
+      ascii_only: None,
+      target: None,
+    }
+  }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ParseMode {
   /// A module or a script, depending on the code.
+  #[default]
   Program,
   Module,
   Script,
@@ -69,6 +91,16 @@ impl ParseMode {
   }
 }
 
+impl From<&ParsedSource> for ParseMode {
+  fn from(source: &ParsedSource) -> Self {
+    if source.compute_is_script() {
+      Self::Script
+    } else {
+      Self::Module
+    }
+  }
+}
+
 /// The marks of scope analysis, created once per parsed file.
 pub(crate) struct Marks {
   pub unresolved: Mark,
@@ -79,29 +111,63 @@ impl Marks {
   /// SWC registers import assignments only when it reaches them. Include
   /// their names in its hoisting pass without moving any initializer.
   pub(crate) fn resolve(&self, program: &mut Program) {
-    let mut added = false;
-    if let Program::Module(module) = program {
-      let mut bindings = VarDecl::default();
-      for item in &module.body {
-        if let ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) = item
-          && !import.is_type_only
-        {
-          bindings.decls.push(VarDeclarator {
-            name: import.id.clone().into(),
-            span: import.id.span,
-            init: None,
-            definite: false,
-          });
+    let mut bindings = ImportBindings::default();
+    program.visit_mut_with(&mut bindings);
+    program.mutate(resolver(self.unresolved, self.top_level, true));
+    if bindings.added {
+      bindings.remove = true;
+      program.visit_mut_with(&mut bindings);
+    }
+  }
+}
+
+/// Only modules and namespace blocks can contain import assignments.
+/// The resolver leaves the order and number of items unchanged.
+#[derive(Default)]
+struct ImportBindings {
+  added: bool,
+  remove: bool,
+}
+
+impl VisitMut for ImportBindings {
+  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
+    if let Stmt::Decl(Decl::TsModule(namespace)) = stmt {
+      namespace.visit_mut_with(self);
+    }
+  }
+
+  fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
+    let mut bindings = VarDecl::default();
+    let mut pop = false;
+    for item in &mut *items {
+      match item {
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if !import.is_type_only => {
+          if self.remove {
+            // One synthetic declaration per block with value aliases.
+            pop = true;
+          } else {
+            bindings.decls.push(VarDeclarator {
+              name: import.id.clone().into(),
+              span: import.id.span,
+              init: None,
+              definite: false,
+            });
+          }
         }
-      }
-      if !bindings.decls.is_empty() {
-        module.body.push(Stmt::Decl(bindings.into()).into());
-        added = true;
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+          if let Decl::TsModule(namespace) = &mut export.decl {
+            namespace.visit_mut_with(self);
+          }
+        }
+        ModuleItem::Stmt(stmt) => self.visit_mut_stmt(stmt),
+        _ => {}
       }
     }
-    program.mutate(resolver(self.unresolved, self.top_level, true));
-    if added && let Program::Module(module) = program {
-      module.body.pop();
+    if pop {
+      items.pop();
+    } else if !bindings.decls.is_empty() {
+      items.push(Stmt::Decl(bindings.into()).into());
+      self.added = true;
     }
   }
 }
@@ -255,6 +321,9 @@ pub fn parse(
     media_type,
     capture_tokens,
     scope_analysis,
+    minify,
+    ascii_only,
+    target,
   } = params;
   let text: Arc<str> = text.strip_prefix('\u{FEFF}').unwrap_or(&text).into();
   let parse_mode = parse_mode.for_media_type(media_type);
@@ -288,6 +357,14 @@ pub fn parse(
   let mut program = post_process(program, &text);
   if scope_analysis {
     GLOBALS.set(&globals, || marks.resolve(&mut program));
+  }
+  if minify.is_some() || ascii_only.is_some() || target.is_some() {
+    prepare_for_emit(
+      &mut program,
+      minify.unwrap_or(false),
+      ascii_only.unwrap_or(false),
+      target.unwrap_or_else(EsVersion::latest),
+    );
   }
   Ok(ParsedSource(Arc::new(ParsedSourceInner {
     diagnostics: errors.into_iter().map(to_diagnostic).collect(),

@@ -25,13 +25,11 @@ fn transpile_with(
   emit: EmitOptions,
 ) -> String {
   let parsed = parse(
-    ParseParams {
-      specifier: ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
-      text: code.to_owned(),
+    ParseParams::new(
+      ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
+      code.to_owned(),
       media_type,
-      capture_tokens: false,
-      scope_analysis: false,
-    },
+    ),
     ParseMode::Program,
     |program, _| program,
   )
@@ -89,11 +87,11 @@ fn test_precompile_attributes() {
   let code = r#"const a = <label className="a" htmlFor="b" strokeWidth={2} viewBox="0 0 1 1" tabIndex={-1} checked hidden title={title} data-q='"<&>'>x</label>;"#;
   let expected = r#"import { jsxTemplate as _jsxTemplate, jsxAttr as _jsxAttr } from "react/jsx-runtime";
 const $$_tpl_1 = [
-  '<label class="a" for="b" stroke-width="2" viewBox="0 0 1 1" tabindex="-1" checked ',
-  " ",
+  '<label class="a" for="b" stroke-width="2" viewBox="0 0 1 1" tabindex="-1" checked',
+  "",
   ' data-q="&quot;&lt;&amp;&gt;">x</label>'
 ];
-const a = _jsxTemplate($$_tpl_1, _jsxAttr("hidden", true), _jsxAttr("title", title));
+const a = _jsxTemplate($$_tpl_1, ((attr)=>attr && " " + attr)(_jsxAttr("hidden", true)), ((attr)=>attr && " " + attr)(_jsxAttr("title", title)));
 "#;
   assert_eq!(
     expected,
@@ -181,12 +179,12 @@ fn test_precompile_skip_elements_and_dynamic_props() {
   let code = r#"const a = <main class={cls} hidden><a href="/">home</a></main>;"#;
   let expected = r#"import { jsx as _jsx, jsxTemplate as _jsxTemplate, jsxAttr as _jsxAttr } from "react/jsx-runtime";
 const $$_tpl_1 = [
-  "<main ",
-  " ",
+  "<main",
+  "",
   ">",
   "</main>"
 ];
-const a = _jsxTemplate($$_tpl_1, _jsxAttr("class", cls), _jsxAttr("hidden", true), _jsx("a", {
+const a = _jsxTemplate($$_tpl_1, ((attr)=>attr && " " + attr)(_jsxAttr("class", cls)), ((attr)=>attr && " " + attr)(_jsxAttr("hidden", true)), _jsx("a", {
   href: "/",
   children: "home"
 }));
@@ -345,13 +343,11 @@ const e = _jsx("input", {
 /// Parses generated JavaScript as a module, which must succeed.
 fn assert_javascript(code: &str) {
   let parsed = parse(
-    ParseParams {
-      specifier: ModuleSpecifier::parse("file:///output.mjs").unwrap(),
-      text: code.to_owned(),
-      media_type: MediaType::Mjs,
-      capture_tokens: false,
-      scope_analysis: false,
-    },
+    ParseParams::new(
+      ModuleSpecifier::parse("file:///output.mjs").unwrap(),
+      code.to_owned(),
+      MediaType::Mjs,
+    ),
     ParseMode::Module,
     |program, _| program,
   );
@@ -622,23 +618,19 @@ fn test_jsx_directives_with_each_runtime() {
     transpile("a.tsx", MediaType::Tsx, code, automatic)
       .starts_with("error: pragma cannot be set when runtime is automatic")
   );
-  // The precompile runtime keeps the import of the factory, although the
-  // template does not use it, as 2.4.0 did for a directive before the first
-  // statement.
-  let expected = r#"import { jsxTemplate as _jsxTemplate } from "custom/jsx-runtime";
+  // The directive alone keeps the import. The exported binding must
+  // remain a vnode because another module can inspect it.
+  let expected = r#"import { jsx as _jsx } from "custom/jsx-runtime";
 import "side";
 import { h } from "lib";
-const $$_tpl_1 = [
-  "<b></b>"
-];
-export const el = _jsxTemplate($$_tpl_1);
+export const el = _jsx("b", {});
 "#;
   assert_eq!(
     expected,
     transpile("a.tsx", MediaType::Tsx, code, precompile(&[], &[], Some("custom")))
   );
   // The file directive overrides the configured import source.
-  let code = "/** @jsxImportSource other */\nexport const el = <b/>;\nexport const c = <C/>;";
+  let code = "/** @jsxImportSource other */\nexport default <b/>;\nexport const c = <C/>;";
   let output = transpile("a.tsx", MediaType::Tsx, code, precompile(&[], &[], Some("custom")));
   assert!(
     output.starts_with("import { jsx as _jsx, jsxTemplate as _jsxTemplate } from \"other/jsx-runtime\";\n"),
@@ -658,13 +650,21 @@ export { a };
 export const x: T = { d, a, c, ns, json };
 export default function f() {}"#;
   let expected = r#"await import("./side.ts");
-const { "default": d, a, "b": c } = await import("./m.ts");
+const { "default": d, a, "b": c } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  if (!("a" in ns)) throw new SyntaxError("Missing export 'a'");
+  if (!("b" in ns)) throw new SyntaxError("Missing export 'b'");
+  return ns;
+})(await import("./m.ts"));
 const ns = await import("./ns.ts");
-const { "default": json } = await import("./d.json", {
+const { "default": json } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("./d.json", {
   with: {
     type: "json"
   }
-});
+}));
 await import("./all.ts");
 const x = {
   d,
@@ -694,10 +694,16 @@ console.log(2);
 import "side";
 export { w } from "w";"#;
   let expected = r#""use strict";
-const { v } = await import("m");
+const { v } = ((ns)=>{
+  if (!("v" in ns)) throw new SyntaxError("Missing export 'v'");
+  return ns;
+})(await import("m"));
 await import("a");
 await import("side");
-await import("w");
+((ns)=>{
+  if (!("w" in ns)) throw new SyntaxError("Missing export 'w'");
+  return ns;
+})(await import("w"));
 console.log(v);
 console.log(2);
 "#;
@@ -718,12 +724,18 @@ import d, * as ns from "n";"#;
   // with a default import and a namespace is imported once.
   let expected = r#"const deferred = await import.defer("a");
 const wasm = await import.source("./a.wasm");
-const { "default": json } = await import("./b.json", {
+const { "default": json } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("./b.json", {
   with: {
     type: "json"
   }
-});
-const ns = await import("n"), { "default": d } = ns;
+}));
+const ns = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("n")), { "default": d } = ns;
 "#;
   let options = TranspileOptions {
     var_decl_imports: true,
@@ -804,7 +816,7 @@ fn test_var_decl_imports_with_comments() {
     ..Default::default()
   };
   assert_eq!(
-    "// Copyright\nconst { a } = await import(\"a\"); // trailing\nconsole.log(a);\n",
+    "// Copyright\nconst { a } = ((ns)=>{\n  if (!(\"a\" in ns)) throw new SyntaxError(\"Missing export 'a'\");\n  return ns;\n})(await import(\"a\")); // trailing\nconsole.log(a);\n",
     transpile_with("a.ts", MediaType::TypeScript, code, options, emit)
   );
 }
@@ -851,7 +863,7 @@ fn test_var_decl_imports_with_types() {
   let code =
     "import { Foo, Bar, Baz } from \"types\";\nimport * as ns from \"ns\";\nlet thing: Foo = Bar;\nlet t: ns.T;";
   assert_eq!(
-    "const { Bar, Baz } = await import(\"types\");\nlet thing = Bar;\nlet t;\n",
+    "const { Bar, Baz } = ((ns)=>{\n  if (!(\"Bar\" in ns)) throw new SyntaxError(\"Missing export 'Bar'\");\n  if (!(\"Baz\" in ns)) throw new SyntaxError(\"Missing export 'Baz'\");\n  return ns;\n})(await import(\"types\"));\nlet thing = Bar;\nlet t;\n",
     transpile(
       "a.ts",
       MediaType::TypeScript,
@@ -860,7 +872,7 @@ fn test_var_decl_imports_with_types() {
     )
   );
   assert_eq!(
-    "const { Bar, Baz } = await import(\"types\");\nawait import(\"ns\");\nlet thing = Bar;\nlet t;\n",
+    "const { Bar, Baz } = ((ns)=>{\n  if (!(\"Bar\" in ns)) throw new SyntaxError(\"Missing export 'Bar'\");\n  if (!(\"Baz\" in ns)) throw new SyntaxError(\"Missing export 'Baz'\");\n  return ns;\n})(await import(\"types\"));\nawait import(\"ns\");\nlet thing = Bar;\nlet t;\n",
     transpile(
       "a.ts",
       MediaType::TypeScript,
@@ -869,7 +881,7 @@ fn test_var_decl_imports_with_types() {
     )
   );
   assert_eq!(
-    "const { Foo, Bar, Baz } = await import(\"types\");\nconst ns = await import(\"ns\");\nlet thing = Bar;\nlet t;\n",
+    "const { Foo, Bar, Baz } = ((ns)=>{\n  if (!(\"Foo\" in ns)) throw new SyntaxError(\"Missing export 'Foo'\");\n  if (!(\"Bar\" in ns)) throw new SyntaxError(\"Missing export 'Bar'\");\n  if (!(\"Baz\" in ns)) throw new SyntaxError(\"Missing export 'Baz'\");\n  return ns;\n})(await import(\"types\"));\nconst ns = await import(\"ns\");\nlet thing = Bar;\nlet t;\n",
     transpile(
       "a.ts",
       MediaType::TypeScript,
@@ -896,8 +908,14 @@ console.log(T, a, d);"#;
     ..Default::default()
   };
   // A name that is only a type may be declared again as a value.
-  let expected = r#"const { a } = await import("n");
-const { "default": d } = await import("w");
+  let expected = r#"const { a } = ((ns)=>{
+  if (!("a" in ns)) throw new SyntaxError("Missing export 'a'");
+  return ns;
+})(await import("n"));
+const { "default": d } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("w"));
 const T = 42;
 console.log(T, a, d);
 "#;
@@ -913,8 +931,14 @@ console.log(T, a, d);
   // An import with only types is kept for its side effects, as the
   // TypeScript transform keeps it.
   let expected = r#"await import("m");
-const { a } = await import("n");
-const { "default": d } = await import("w");
+const { a } = ((ns)=>{
+  if (!("a" in ns)) throw new SyntaxError("Missing export 'a'");
+  return ns;
+})(await import("n"));
+const { "default": d } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("w"));
 const T = 42;
 console.log(T, a, d);
 "#;
@@ -929,8 +953,14 @@ console.log(T, a, d);
   );
   // A re-export with only types is kept as well with verbatimModuleSyntax.
   let expected = r#"await import("m");
-const { a } = await import("n");
-const { "default": d } = await import("w");
+const { a } = ((ns)=>{
+  if (!("a" in ns)) throw new SyntaxError("Missing export 'a'");
+  return ns;
+})(await import("n"));
+const { "default": d } = ((ns)=>{
+  if (!("default" in ns)) throw new SyntaxError("Missing export 'default'");
+  return ns;
+})(await import("w"));
 await import("x");
 const T = 42;
 console.log(T, a, d);
@@ -1422,13 +1452,11 @@ fn test_source_maps() {
   );
   assert!(inline.starts_with("const a = 1;\n//# sourceMappingURL=data:application/json;base64,"));
   let parsed = parse(
-    ParseParams {
-      specifier: ModuleSpecifier::parse("file:///a.ts").unwrap(),
-      text: code.to_owned(),
-      media_type: MediaType::TypeScript,
-      capture_tokens: false,
-      scope_analysis: false,
-    },
+    ParseParams::new(
+      ModuleSpecifier::parse("file:///a.ts").unwrap(),
+      code.to_owned(),
+      MediaType::TypeScript,
+    ),
     ParseMode::Program,
     |program, _| program,
   )
@@ -1477,13 +1505,11 @@ fn test_source_maps_of_generated_code() {
     ("a.jsx", MediaType::Jsx, "<>hello</>;", precompile(&[], &[], None)),
   ] {
     let parsed = parse(
-      ParseParams {
-        specifier: ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
-        text: code.to_owned(),
+      ParseParams::new(
+        ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
+        code.to_owned(),
         media_type,
-        capture_tokens: false,
-        scope_analysis: false,
-      },
+      ),
       ParseMode::Program,
       |program, _| program,
     )
@@ -1509,11 +1535,12 @@ fn test_commonjs_hoists_aliases_and_erased_bindings() {
     let run = |text: &str| {
       let source = parse(
         ParseParams {
-          specifier: ModuleSpecifier::parse("file:///a.cts").unwrap(),
-          text: text.to_owned(),
-          media_type: MediaType::Cts,
-          capture_tokens: false,
           scope_analysis,
+          ..ParseParams::new(
+            ModuleSpecifier::parse("file:///a.cts").unwrap(),
+            text.to_owned(),
+            MediaType::Cts,
+          )
         },
         ParseMode::Program,
         |program, _| program,
@@ -1864,7 +1891,7 @@ fn test_variable_imports_after_type_stripping() {
         source_map: SourceMapOption::None,
       },
     );
-    assert!(output.contains("await import(\"a\"); // trailing\n"), "{output}");
+    assert!(output.contains("await import(\"a\")); // trailing\n"), "{output}");
   }
   let output = transpile(
     "a.cts",
@@ -2216,7 +2243,8 @@ fn test_import_comments_and_source_map_directives() {
       "export {a} from 'x.json'",
     ] {
       let output = run(&format!("{decl} with {{type:'json'}} {comment}\nuse(data);"), true);
-      assert!(output.contains(&format!("}}); {comment}")), "{output}");
+      let suffix = if decl.starts_with("export {}") { "});" } else { "}));" };
+      assert!(output.contains(&format!("{suffix} {comment}")), "{output}");
     }
     for semi in ["", ";"] {
       let output = run(
@@ -2234,7 +2262,7 @@ fn test_import_comments_and_source_map_directives() {
     true,
   );
   assert_eq!(
-    "// banner\n/* source */ const { /* local */ a } = await import(\"a\"); // end\ninit();\nf(a);\n",
+    "// banner\n/* source */ const { /* local */ a } = ((ns)=>{\n  if (!(\"a\" in ns)) throw new SyntaxError(\"Missing export 'a'\");\n  return ns;\n})(await import(\"a\")); // end\ninit();\nf(a);\n",
     output
   );
   let output = run(
@@ -2392,6 +2420,7 @@ fn test_precompile_svg_namespace() {
   let run = |code: &str| transpile("a.tsx", MediaType::Tsx, code, precompile(&[], &[], Some("preact")));
   for child in [
     "<path strokeWidth={2} aria-checked={false}/>",
+    "<path tabIndex={-1}/>",
     "<path {...props}/>",
     "<C/>",
     "{path}",
@@ -2406,5 +2435,296 @@ fn test_precompile_svg_namespace() {
   );
   for name in ["xmlns:xlink", "viewBox", "filterRes", "autoReverse", "xlink:href"] {
     assert!(output.contains(&format!(" {name}=")), "{output}");
+  }
+}
+
+#[test]
+fn test_namespace_alias_scopes() {
+  let run = |code: &str| transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default());
+  for private in ["namespace M { export const y=42; }", "import M=V;"] {
+    let source = format!(
+      "namespace V {{ export const y=42; }} namespace M {{ export interface y {{}} }} namespace A {{ {private} export import Z=M.y; }} namespace A {{ export import T=M.y; }}"
+    );
+    let value = run(&format!("{source} import B=A.Z; export = B;"));
+    assert!(
+      value.contains("const B = A.Z;") && value.contains("module.exports = B;"),
+      "{value}"
+    );
+    let ty = run(&format!("{source} import B=A.T; export = B;"));
+    assert!(!ty.contains("module.exports") && !ty.contains("const B"), "{ty}");
+  }
+  for private in ["namespace X { export interface T {} }", "import X=N;"] {
+    let output = run(&format!(
+      "namespace N {{ export interface T {{}} }} namespace A {{ {private} export import Y=X.T; }} import B=A.Y; export = B;"
+    ));
+    assert!(
+      !output.contains("module.exports") && !output.contains("const B"),
+      "{output}"
+    );
+  }
+}
+
+#[test]
+fn test_forward_namespace_imports() {
+  for scope_analysis in [false, true] {
+    for name in ["A", "A.B"] {
+      for (dep, target) in [
+        ("namespace N {export const x=42;}", "N.x"),
+        ("import fs=require('node:fs');", "fs.readFile"),
+      ] {
+        let text = format!(
+          "{dep} namespace {name} {{ export function read() {{return X;}} export function local(X: number) {{return X;}} import X={target}; }} export = {name}.read;"
+        );
+        let params = ParseParams {
+          scope_analysis,
+          ..ParseParams::new(
+            ModuleSpecifier::parse("file:///a.ts").unwrap(),
+            text,
+            MediaType::TypeScript,
+          )
+        };
+        let parsed = parse(params, ParseMode::Program, |program, _| program).unwrap();
+        let code = parsed
+          .transpile(
+            &Default::default(),
+            &EmitOptions {
+              inline_sources: false,
+              remove_comments: true,
+              source_map: SourceMapOption::None,
+            },
+          )
+          .unwrap()
+          .text;
+        assert!(
+          code.contains(&format!("const X = {target};"))
+            && code.contains("function local(X)")
+            && code.contains("return X;"),
+          "{code}"
+        );
+        assert_eq!(target == "fs.readFile", code.contains("require("), "{code}");
+      }
+    }
+  }
+}
+
+#[test]
+fn test_ambient_namespace_members() {
+  let run = |member: &str, usage: &str| {
+    transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("namespace A {{ export {member} }} {usage}"),
+      Default::default(),
+    )
+  };
+  for member in [
+    "declare let n: number;",
+    "declare class X {}",
+    "declare function f(): void;",
+    "declare namespace X {let n: number;}",
+  ] {
+    let code = run(member, "export = A;");
+    assert!(
+      code.contains("function(A)") && code.contains("module.exports = A;"),
+      "{code}"
+    );
+  }
+  assert!(run("declare let n: number;", "A.n=42; import B=A.n; export = B;").contains("module.exports = B;"));
+  assert_eq!("", run("interface X {}", "export = A;"));
+}
+
+#[test]
+fn test_verbatim_local_module_marker() {
+  for binding in [
+    "import type X=require('m');",
+    "import type {X} from 'm';",
+    "namespace A {export const x=1;} import X=A.x;",
+  ] {
+    for var_decl_imports in [false, true] {
+      let output = transpile(
+        "a.ts",
+        MediaType::TypeScript,
+        &format!("{binding} export {{}}; console.log(this);"),
+        TranspileOptions {
+          var_decl_imports,
+          verbatim_module_syntax: true,
+          ..Default::default()
+        },
+      );
+      assert_eq!(!var_decl_imports, output.contains("export { };"), "{output}");
+    }
+  }
+}
+
+#[test]
+fn test_namespace_proto_alias() {
+  for value in ["42", "{}"] {
+    let code = transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!(
+        "namespace A {{export const y={value};}} namespace N.B {{const Object=1; export import __proto__=A.y;}} const o={{}}; o.__proto__=null; export = N.B;"
+      ),
+      Default::default(),
+    );
+    assert!(
+      code.contains("Object.defineProperty(B, \"__proto__\"")
+        && code.contains("value: A.y")
+        && code.contains("o.__proto__ = null;"),
+      "{code}"
+    );
+  }
+}
+
+#[test]
+fn test_variable_import_attributes_and_names() {
+  let options = TranspileOptions {
+    var_decl_imports: true,
+    ..Default::default()
+  };
+  for kind in ["import", "export * from"] {
+    for key in ["__proto__", "'__proto__'"] {
+      let code = transpile(
+        "a.js",
+        MediaType::JavaScript,
+        &format!("{kind} 'm' with {{ {key}: 'foo' }};"),
+        options.clone(),
+      );
+      assert!(code.replace('\'', "\"").contains("[\"__proto__\"]: \"foo\""), "{code}");
+    }
+  }
+  let code = transpile(
+    "a.ts",
+    MediaType::TypeScript,
+    "import d, {'a b' as x, foo as bar, type T} from 'm'; export {x as y, 'a b' as z} from 'n'; const SyntaxError=1; run();",
+    options,
+  );
+  for name in ["default", "a b", "foo", "x"] {
+    assert!(code.contains(&format!("\"{name}\" in ns")), "{code}");
+  }
+  assert!(
+    !code.contains("\"T\" in") && code.contains("throw new SyntaxError("),
+    "{code}"
+  );
+  assert_eq!(2, code.matches("await import(").count());
+  assert!(code.rfind("await import(") < code.find("run();"));
+}
+
+#[test]
+fn test_variable_import_license() {
+  for next in [
+    "export default function() {}\nexport const after=3;",
+    "export namespace N {export const a=1;}",
+    "export default function() {}",
+    "",
+  ] {
+    let code = transpile_with(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("/*! license */\nimport type {{T}} from 'm';\n{next}"),
+      TranspileOptions {
+        var_decl_imports: true,
+        ..Default::default()
+      },
+      EmitOptions {
+        inline_sources: false,
+        remove_comments: false,
+        source_map: SourceMapOption::None,
+      },
+    );
+    assert!(code.trim_start().starts_with("/*! license */"), "{code}");
+    assert_eq!(1, code.matches("license").count());
+  }
+}
+
+#[test]
+fn test_precompile_indirect_values() {
+  let options = precompile(&[], &[], Some("preact"));
+  for (source, expected) in [
+    (
+      "const child=<p title='A'/>; export default <C>{child}</C>;",
+      "title: \"A\"",
+    ),
+    ("const icon=<></>; export default <C icon={icon}/>;", "_jsx(_Fragment,"),
+    ("export default <path strokeDashArray='5 5'/>;", "strokeDashArray:"),
+    (
+      "export default <path externalResourcesRequired='true'/>;",
+      "externalResourcesRequired:",
+    ),
+    ("const item={icon:<b/>}; export default <C {...item}/>;", "_jsx(\"b\""),
+    ("const make=()=> <i/>; export default <C icon={make()}/>;", "_jsx(\"i\""),
+    (
+      "function Stroke(){return <path strokeDashArray='5 5'/>;} export default <svg><Stroke/></svg>;",
+      "strokeDashArray:",
+    ),
+    (
+      "const path=<path externalResourcesRequired='true'/>; export default <svg>{path}</svg>;",
+      "externalResourcesRequired:",
+    ),
+  ] {
+    let code = transpile("a.tsx", MediaType::Tsx, source, options.clone());
+    assert!(code.contains(expected) && !code.contains("jsxTemplate"), "{code}");
+  }
+}
+
+#[test]
+fn test_precompile_classic_override() {
+  let prefix = "/** @jsxRuntime classic */\n/** @jsx h */\n";
+  for (module_kind, var_decl_imports) in [(None, false), (Some(ModuleKind::Cjs), false), (None, true)] {
+    let options = TranspileOptions {
+      module_kind,
+      var_decl_imports,
+      ..precompile(&[], &[], Some("preact"))
+    };
+    for factory in ["function h() {return 'classic';}", "import h=require('factory');"] {
+      let code = transpile(
+        "a.tsx",
+        MediaType::Tsx,
+        &format!("{prefix}{factory} module.exports=<p/>;"),
+        options.clone(),
+      );
+      assert!(
+        code.contains("h(\"p\", null)") && !code.contains("jsx-runtime"),
+        "{code}"
+      );
+      assert_eq!(
+        factory.starts_with("import"),
+        code.contains("require(\"factory\")"),
+        "{code}"
+      );
+    }
+  }
+}
+
+#[test]
+fn test_precompile_deep_static_elements() {
+  for depth in [10, 50, 100] {
+    let markup = format!("{}a{}", "<div>".repeat(depth), "</div>".repeat(depth));
+    let code = transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      &format!("export default {markup}"),
+      precompile(&[], &[], None),
+    );
+    assert_eq!(1, code.matches(&markup).count());
+    assert_eq!(1, code.matches("_jsxTemplate(").count());
+  }
+}
+
+#[test]
+fn test_precompile_optional_attributes() {
+  for attr in ["ref={null}", "ref={callback}", "title={read()}"] {
+    let code = transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      &format!("export default <div id='a' {attr} dir='ltr'/>;"),
+      precompile(&[], &["title"], Some("preact")),
+    );
+    assert!(
+      code.contains("attr && \" \" + attr") && code.contains("id=\"a\"'"),
+      "{code}"
+    );
+    assert_eq!(1, code.matches("_jsxAttr(").count());
+    assert_eq!(attr.matches("read()").count(), code.matches("read()").count());
   }
 }

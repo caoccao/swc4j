@@ -26,6 +26,7 @@
 mod comments;
 mod diagnostics;
 mod emit;
+mod emit_literals;
 mod media_type;
 mod parse;
 mod skipped_lines;

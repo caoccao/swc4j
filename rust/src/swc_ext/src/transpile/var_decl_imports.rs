@@ -23,7 +23,7 @@ use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::is_maybe_branch_directive;
+use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
@@ -91,42 +91,6 @@ pub(crate) fn guard_directive(first: Option<&mut Stmt>) {
   }
 }
 
-/// Preserve each function's original directive boundary across type
-/// erasure. Methods and block-bodied arrows use FunctionBody as well.
-#[derive(Default)]
-pub(crate) struct FunctionDirectives(HashMap<Span, usize>);
-
-impl FunctionDirectives {
-  pub fn is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
-}
-
-impl Visit for FunctionDirectives {
-  noop_visit_type!();
-
-  fn visit_function_body(&mut self, body: &FunctionBody) {
-    let count = body
-      .stmts
-      .iter()
-      .take_while(|stmt| is_maybe_branch_directive(stmt))
-      .count();
-    if body.stmts[count..].iter().any(|stmt| matches!(stmt, Stmt::Expr(_))) {
-      self.0.insert(body.span, count);
-    }
-    body.visit_children_with(self);
-  }
-}
-
-impl VisitMut for FunctionDirectives {
-  fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
-    if let Some(&count) = self.0.get(&body.span) {
-      guard_directive(body.stmts.get_mut(count));
-    }
-    body.visit_mut_children_with(self);
-  }
-}
-
 fn strip_export(declaration: ModuleDecl) -> Option<ModuleItem> {
   let statement = match declaration {
     ModuleDecl::ExportNamed(NamedExport { src: None, .. }) => return None,
@@ -179,13 +143,10 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 /// Turns the imports and re-exports of a module into `await import()`, so
 /// that the code runs as a script. Only the top-level items change:
 ///
-/// - `import "m"`, `export * from "m"` and `export { x } from "m"` become
-///   `await import("m")`.
-/// - `import d, { a, b as c } from "m"` becomes
-///   `const { "default": d, a, "b": c } = await import("m")`.
-/// - `import * as ns from "m"` becomes `const ns = await import("m")`, and
-///   `import d, * as ns from "m"` becomes
-///   `const ns = await import("m"), { "default": d } = ns`.
+/// - Side-effect and star loads await the module once. Named imports and
+///   re-exports validate each requested runtime name on that namespace.
+/// - Namespace bindings keep the whole namespace. Named and default bindings
+///   destructure the validated namespace, including when both forms occur.
 /// - `import defer * as ns from "m"` becomes `const ns = await import.defer("m")`,
 ///   and `import source s from "m"` becomes `const s = await import.source("m")`.
 /// - `import type`, `export type` and the specifiers of types, such as `type T`
@@ -206,6 +167,7 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 pub(crate) struct ImportsToVarDecls<'a> {
   pub comments: Option<&'a SingleThreadedComments>,
   pub emptied: EmptiedDeclarations,
+  pub unresolved: SyntaxContext,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
 }
@@ -242,10 +204,13 @@ impl VisitMut for ImportsToVarDecls<'_> {
           let is_type_only =
             |specifier: &ExportSpecifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only);
           if !type_only && (!is_emptied(&specifiers, is_type_only) || self.emptied.keep_exports) {
-            loads.push(expression_statement(
-              await_import(*src, with, ImportPhase::Evaluation, span),
-              span,
-            ));
+            let names = specifiers.iter().filter_map(|specifier| match specifier {
+              ExportSpecifier::Named(named) if !named.is_type_only => Some(named.orig.atom().into_owned()),
+              ExportSpecifier::Default(_) => Some("default".into()),
+              _ => None,
+            });
+            let value = await_import(*src, with, ImportPhase::Evaluation, span);
+            loads.push(expression_statement(check_exports(value, names, self.unresolved), span));
           }
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) if refers_to_type_only(&export.expr, &types) => {}
@@ -277,6 +242,10 @@ impl ImportsToVarDecls<'_> {
           || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export))
       }
       ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => refers_to_type_only(&export.expr, types),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(ExportDefaultDecl {
+        decl: DefaultDecl::Fn(FnExpr { ident: None, .. }),
+        ..
+      })) => true,
       ModuleItem::ModuleDecl(declaration) => crate::type_only::is_type_only_declaration(declaration),
       _ => false,
     }
@@ -328,9 +297,19 @@ impl ImportsToVarDecls<'_> {
         continue;
       }
       if !pending.is_empty() {
-        pending.extend(comments.take_leading(span.lo).unwrap_or_default());
+        // Namespace and enum initializers inherit the declaration span,
+        // while their synthetic exported var has no source location.
+        let target = match item {
+          ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))
+            if matches!(export.decl, Decl::TsModule(_) | Decl::TsEnum(_)) =>
+          {
+            export.decl.span().lo
+          }
+          _ => span.lo,
+        };
+        pending.extend(comments.take_leading(target).unwrap_or_default());
         pending.sort_by_key(|comment| comment.span.lo);
-        comments.add_leading_comments(span.lo, mem::take(&mut pending));
+        comments.add_leading_comments(target, mem::take(&mut pending));
       }
       last = span;
     }
@@ -345,7 +324,7 @@ impl ImportsToVarDecls<'_> {
       return None;
     }
     import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
-    Some(import_to_statement(import))
+    Some(import_to_statement(import, self.unresolved))
   }
 }
 
@@ -505,7 +484,46 @@ fn is_emptied<T>(specifiers: &[T], is_type_only: impl Fn(&T) -> bool) -> bool {
   !specifiers.is_empty() && specifiers.iter().all(is_type_only)
 }
 
-fn import_to_statement(import: ImportDecl) -> Stmt {
+/// Check membership before destructuring, since a present export can be
+/// undefined. A synchronous arrow keeps the namespace private and evaluates
+/// the load exactly once, including for a default plus namespace import.
+fn check_exports(value: Box<Expr>, names: impl Iterator<Item = Atom>, unresolved: SyntaxContext) -> Box<Expr> {
+  let mut names = names.peekable();
+  if names.peek().is_none() {
+    return value;
+  }
+  let ns = Ident::new_private("ns".into(), DUMMY_SP);
+  let mut stmts = vec![];
+  for name in names {
+    let present = Str::from(name.clone()).make_bin(BinaryOp::In, ns.clone());
+    let error = Ident::new("SyntaxError".into(), DUMMY_SP, unresolved).into_new_expr(
+      DUMMY_SP,
+      Some(vec![Str::from(format!("Missing export '{name}'")).as_arg()]),
+    );
+    stmts.push(Stmt::If(IfStmt {
+      span: DUMMY_SP,
+      test: Box::new(Expr::Unary(UnaryExpr {
+        span: DUMMY_SP,
+        op: UnaryOp::Bang,
+        arg: Box::new(present),
+      })),
+      cons: Box::new(Stmt::Throw(ThrowStmt {
+        span: DUMMY_SP,
+        arg: error.into(),
+      })),
+      alt: None,
+    }));
+  }
+  stmts.push(Stmt::Return(ns.clone().into_return_stmt()));
+  let check = ArrowExpr {
+    params: vec![ns.into()],
+    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+    ..Default::default()
+  };
+  Box::new(check.as_call(DUMMY_SP, vec![value.as_arg()]))
+}
+
+fn import_to_statement(import: ImportDecl, unresolved: SyntaxContext) -> Stmt {
   let span = import.span;
   let value = await_import(*import.src, import.with, import.phase, span);
   if import.specifiers.is_empty() {
@@ -520,6 +538,17 @@ fn import_to_statement(import: ImportDecl) -> Stmt {
       .collect();
     return const_declaration(declarators, span);
   }
+  let names = import.specifiers.iter().filter_map(|specifier| match specifier {
+    ImportSpecifier::Default(_) => Some("default".into()),
+    ImportSpecifier::Named(named) => Some(
+      named
+        .imported
+        .as_ref()
+        .map_or_else(|| named.local.sym.clone(), |name| name.atom().into_owned()),
+    ),
+    ImportSpecifier::Namespace(_) => None,
+  });
+  let value = check_exports(value, names, unresolved);
   let mut properties = Vec::new();
   let mut namespace = None;
   for specifier in &import.specifiers {
@@ -608,6 +637,24 @@ fn await_import(
     }))),
   }];
   if let Some(mut attributes) = attributes {
+    // A colon-form __proto__ would set the prototype instead of passing
+    // an own property to the host's import attribute validation.
+    for property in &mut attributes.props {
+      if let PropOrSpread::Prop(prop) = property
+        && let Prop::KeyValue(pair) = &mut **prop
+      {
+        let span = pair.key.span();
+        let key = match &pair.key {
+          PropName::Ident(id) if id.sym == "__proto__" => Str {
+            span,
+            .."__proto__".into()
+          },
+          PropName::Str(string) if string.value == "__proto__" => string.clone(),
+          _ => continue,
+        };
+        pair.key = PropName::Computed(ComputedPropName { span, expr: key.into() });
+      }
+    }
     if attributes.span.hi == declaration.hi {
       attributes.span = attributes.span.shrink_to_lo();
     }

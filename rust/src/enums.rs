@@ -26,7 +26,7 @@ pub use swc_ext::swc::ast::EsVersion;
 use swc_ext::swc::ast::*;
 pub use swc_ext::swc::common::comments::CommentKind;
 use swc_ext::swc::parser::Token;
-pub use swc_ext::{ImportsNotUsedAsValues, MediaType, SourceMapOption};
+pub use swc_ext::{ImportsNotUsedAsValues, MediaType, ParseMode, SourceMapOption};
 
 use crate::jni_utils::*;
 
@@ -1191,14 +1191,6 @@ impl IdentifiableEnum<ModuleKind> for ModuleKind {
       _ => ModuleKind::Auto,
     }
   }
-}
-
-#[derive(Default, Debug, Copy, Clone)]
-pub enum ParseMode {
-  #[default]
-  Program,
-  Module,
-  Script,
 }
 
 impl IdentifiableEnum<ParseMode> for ParseMode {

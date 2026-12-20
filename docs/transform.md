@@ -23,7 +23,7 @@ The following options are shared with [Parse](parse.md).
 
 ### ASCII Only
 
-Forces the code generator to use only ascii characters. This is useful for environments that do not support unicode.
+Requests ASCII output. The generator uses numeric character references for non-ASCII characters in JSX text and quoted attributes so that reparsing preserves their values.
 
 ### Emit Assert for Import Attributes
 

@@ -24,8 +24,7 @@ use swc_ext::swc::codegen::{
 };
 use swc_ext::swc::common::util::take::Take;
 use swc_ext::{
-  EmitOptions, ModuleSpecifier, ParseParams, ParsedSource, ProgramRef, SourceMapOption, SourceMapSettings,
-  TranspileOptions,
+  EmitOptions, ParseMode, ParseParams, ParsedSource, ProgramRef, SourceMapOption, SourceMapSettings, TranspileOptions,
 };
 
 use crate::{enums, options, outputs, plugin_utils};
@@ -34,28 +33,23 @@ const VERSION: &str = "3.0.0";
 
 fn parse_by_mode(
   parse_params: ParseParams,
-  parse_mode: enums::ParseMode,
+  parse_mode: ParseMode,
   plugin_host: &mut Option<plugin_utils::PluginHost>,
 ) -> Result<ParsedSource> {
   log::debug!("parse_by_mode({:?})", parse_mode);
-  let mode = match parse_mode {
-    enums::ParseMode::Module => swc_ext::ParseMode::Module,
-    enums::ParseMode::Script => swc_ext::ParseMode::Script,
-    _ => swc_ext::ParseMode::Program,
-  };
   let Some(plugin_host) = plugin_host else {
-    return swc_ext::parse(parse_params, mode, |program, _| program).map_err(Error::msg);
+    return swc_ext::parse(parse_params, parse_mode, |program, _| program).map_err(Error::msg);
   };
   let mut error: Option<Error> = None;
   // The plugins receive the spans of the text without a byte order mark, as
   // the output does.
-  let result = swc_ext::parse(parse_params, mode, |program, code| {
+  let result = swc_ext::parse(parse_params, parse_mode, |program, code| {
     let processed = match (parse_mode, program) {
-      (enums::ParseMode::Module, Program::Module(module)) => plugin_host
+      (ParseMode::Module, Program::Module(module)) => plugin_host
         .process_module(code, module)
         .map(Program::Module)
         .map_err(|err| (err, Program::Module(Module::dummy()))),
-      (enums::ParseMode::Script, Program::Script(script)) => plugin_host
+      (ParseMode::Script, Program::Script(script)) => plugin_host
         .process_script(code, script)
         .map(Program::Script)
         .map_err(|err| (err, Program::Script(Script::dummy()))),
@@ -77,33 +71,14 @@ fn parse_by_mode(
   }
 }
 
-fn parse_params(
-  specifier: ModuleSpecifier,
-  code: String,
-  media_type: enums::MediaType,
-  capture_tokens: bool,
-  scope_analysis: bool,
-) -> ParseParams {
-  ParseParams {
-    specifier,
-    text: code,
-    media_type,
-    capture_tokens,
-    scope_analysis,
-  }
-}
-
 pub fn parse(code: String, options: &options::ParseOptions, plugin_host: &mut Option<plugin_utils::PluginHost>) -> Result<outputs::ParseOutput> {
   log::debug!("parse()");
   log::debug!("{:?}", options);
-  let specifier = options.get_specifier()?;
-  let parse_params = parse_params(
-    specifier,
-    code,
-    options.media_type,
-    options.capture_tokens,
-    options.scope_analysis,
-  );
+  let parse_params = ParseParams {
+    capture_tokens: options.capture_tokens,
+    scope_analysis: options.scope_analysis,
+    ..ParseParams::new(options.get_specifier()?, code, options.media_type)
+  };
   let parsed_source = parse_by_mode(parse_params, options.parse_mode, plugin_host)?;
   Ok(outputs::ParseOutput::new(options, &parsed_source))
 }
@@ -111,10 +86,14 @@ pub fn parse(code: String, options: &options::ParseOptions, plugin_host: &mut Op
 pub fn transform(code: String, options: &options::TransformOptions, plugin_host: &mut Option<plugin_utils::PluginHost>) -> Result<outputs::TransformOutput> {
   log::debug!("transform()");
   log::debug!("{:?}", options);
-  let specifier = options.get_specifier()?;
-  let parse_params = parse_params(specifier.clone(), code, options.media_type, false, false);
+  let mut parse_params = ParseParams::new(options.get_specifier()?, code, options.media_type);
+  if plugin_host.is_some() || options.media_type.is_jsx() {
+    parse_params.minify = Some(options.minify);
+    parse_params.ascii_only = Some(options.ascii_only);
+    parse_params.target = Some(options.target);
+  }
   let parsed_source = parse_by_mode(parse_params, options.parse_mode, plugin_host)?;
-  let source_map = swc_ext::source_map_for(&specifier, parsed_source.text());
+  let source_map = swc_ext::source_map_for(parsed_source.specifier(), parsed_source.text());
   let mut buffer = vec![];
   let mut source_map_buffer = vec![];
   let mut writer = Box::new(JsWriter::new(
@@ -176,14 +155,11 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
 pub fn transpile(code: String, options: &options::TranspileOptions, plugin_host: &mut Option<plugin_utils::PluginHost>) -> Result<outputs::TranspileOutput> {
   log::debug!("transpile()");
   log::debug!("{:?}", options);
-  let specifier = options.get_specifier()?;
-  let parse_params = parse_params(
-    specifier,
-    code,
-    options.media_type,
-    options.capture_tokens,
-    options.scope_analysis,
-  );
+  let parse_params = ParseParams {
+    capture_tokens: options.capture_tokens,
+    scope_analysis: options.scope_analysis,
+    ..ParseParams::new(options.get_specifier()?, code, options.media_type)
+  };
   let parsed_source = parse_by_mode(parse_params, options.parse_mode, plugin_host)?;
   let transpile_options = TranspileOptions {
     decorators: options.decorators.clone(),
