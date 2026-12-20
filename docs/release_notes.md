@@ -3,30 +3,11 @@
 ## 3.0.0
 
 * Changed the group ID from `com.caoccao.javet` to `com.caoccao.swc4j`
-  * Changed the package `com.caoccao.javet.swc4j` to `com.caoccao.swc4j`
-  * Changed the package `com.caoccao.javet.sanitizer` to `com.caoccao.swc4j.sanitizer`
-  * Changed the module name `com.caoccao.javet.swc4j` to `com.caoccao.swc4j`
-  * Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`, e.g. `JavetSanitizerOptions` to `SanitizerOptions`
 * Replaced deno_ast with `swc_ext`, swc4j's own crate on top of swc
-  * Removed the 24 swc crates that only deno_ast needed, such as `swc_bundler` and the `swc_ecma_compat_*` crates
 * Upgraded swc to the crates of swc_core v88.0.0, e.g. swc_ecma_parser v48.1.1 and swc_ecma_ast v31.0.1
-  * The automatic JSX runtime removes an unused `React` import, as TypeScript does
-  * JSX directives such as `/** @jsx h */` count before any top-level statement, not only the first one. With the classic runtime, the factory they name is used and its import is kept. With the automatic runtime, `@jsx` and `@jsxFrag` there now fail, as they already did before the first statement
-* Changed token capture to swc's current parser instead of `swc_ecma_lexer`, which is no longer maintained, so that `captureTokens` no longer changes the parse result
-  * The syntax tree, the parse mode and the error messages are the same as without `captureTokens`, e.g. a script with top-level `await` is a module
-  * Some code that failed to parse now parses, e.g. `import defer` with import attributes, or `cl\u0061ss` as a property name, whose token is an identifier
-  * Some code that parsed now fails, e.g. `yield` written with a Unicode escape in a generator
-  * A numeric separator right after `0x`, `0o` or `0b` in a BigInt no longer crashes the parser
-  * `<T,>` in `.tsx` files is no longer a JSX tag, a backslash before a non-ASCII character no longer garbles a string, large hexadecimal numbers have the right value, and a template with line terminators no longer marks the next token as after a line break
-  * An identifier right after an HTML-style comment (`<!--`) has the comment in its name, as it already had without `captureTokens`. This is a bug in swc
-* Fixed `import x = A.B.C` in CommonJS output, which lost its last name
-* Fixed the precompile JSX transform, which crashed on a dynamic property with an expression as its value
-* Migration from 2.x
-  * Change the group ID of `swc4j` and of each platform artifact
-  * Replace `com.caoccao.javet.swc4j` with `com.caoccao.swc4j` and `com.caoccao.javet.sanitizer` with `com.caoccao.swc4j.sanitizer`
-  * Replace `JavetSanitizer` with `Sanitizer` in class names
-  * Update configuration that names the packages or classes, e.g. ProGuard or R8 rules, GraalVM settings and `module-info.java`
-  * Compile the classes produced by the 2.x bytecode compiler again
+* Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`
+* Fixed bugs in token values, spans, syntax error messages, TypeScript CommonJS output, `varDeclImports` and the precompile JSX transform
+* See [Migrate from v2 to v3](migration/migrate_from_v2_to_v3.md) for the migration steps and all changes
 
 ## 2.4.0
 

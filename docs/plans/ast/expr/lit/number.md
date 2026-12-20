@@ -16,7 +16,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 - [TestCompileAstNumberSmallIntegers.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberSmallIntegers.java) - 12 tests
 - [TestCompileAstNumberBoxed.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberBoxed.java) - 12 tests
 
-**Original Test File:** [TestCompileAstNumber.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstNumber.java) (35 tests - preserved)
+**Original Test File:** TestCompileAstNumber.java (35 tests), which was split into the files above
 
 **AST Definition:** [Swc4jAstNumber.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstNumber.java)
 

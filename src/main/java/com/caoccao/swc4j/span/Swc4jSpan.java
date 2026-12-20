@@ -35,24 +35,29 @@ public class Swc4jSpan {
     public static final Swc4jSpan DUMMY = new Swc4jSpan();
     /**
      * The Column.
+     * It is one-based and counts characters, so that a character outside the Basic Multilingual Plane counts once.
      *
      * @since 0.3.0
      */
     protected final int column;
     /**
      * The End.
+     * It is the zero-based index in the Java string after the last character, so that
+     * {@code code.substring(start, end)} is the source text.
      *
      * @since 0.2.0
      */
     protected final int end;
     /**
      * The Line.
+     * It is one-based.
      *
      * @since 0.3.0
      */
     protected final int line;
     /**
      * The Start.
+     * It is the zero-based index in the Java string, which counts UTF-16 code units.
      *
      * @since 0.2.0
      */

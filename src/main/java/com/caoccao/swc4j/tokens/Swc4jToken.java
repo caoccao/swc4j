@@ -35,6 +35,10 @@ public class Swc4jToken {
     /**
      * The span of the token.
      * It is zero-based.
+     * <p>
+     * The parser skips an HTML-style comment ({@code <!--}, or {@code -->} at the start of a line) or a merge
+     * conflict marker while it reads the next token, so the span of that token starts at the comment.
+     * The text of the token is the token alone.
      *
      * @since 0.2.0
      */

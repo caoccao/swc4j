@@ -9,8 +9,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 **Implementation File:** [ArrayLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java) ✅
 
 **Test Files:**
-- [TestCompileAstArrayLit.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstArrayLit.java) ✅ (255 tests passing)
-- [TestCompileAstArrayLitJavaArrayMethods.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrayMethods.java) ✅ (35 tests for .length, getter, setter)
+- [arraylit](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit) ✅ (255 tests passing)
 - [TestCompileAstArrayLitJavaArrays.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrays.java) ✅ (36 tests passing for supported methods)
 
 **AST Definition:** [Swc4jAstArrayLit.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstArrayLit.java)

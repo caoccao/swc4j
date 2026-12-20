@@ -19,6 +19,7 @@ package com.caoccao.swc4j.options;
 import com.caoccao.swc4j.BaseTestSuite;
 import com.caoccao.swc4j.comments.Swc4jComment;
 import com.caoccao.swc4j.comments.Swc4jCommentKind;
+import com.caoccao.swc4j.enums.Swc4jImportsNotUsedAsValues;
 import com.caoccao.swc4j.enums.Swc4jMediaType;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
@@ -40,6 +41,22 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
+    @Test
+    public void testImportsNotUsedAsValues() throws Swc4jCoreException {
+        // swc4j does not check types, so Error removes the import as Remove does, and reports no error.
+        String code = "import { T } from \"types\";\nlet a: T;";
+        tsModuleTranspileOptions.setKeepComments(false).setSourceMap(Swc4jSourceMapOption.None);
+        assertThat(swc4j.transpile(code, tsModuleTranspileOptions
+                .setImportsNotUsedAsValues(Swc4jImportsNotUsedAsValues.Remove)).getCode())
+                .isEqualTo("let a;\n");
+        assertThat(swc4j.transpile(code, tsModuleTranspileOptions
+                .setImportsNotUsedAsValues(Swc4jImportsNotUsedAsValues.Error)).getCode())
+                .isEqualTo("let a;\n");
+        assertThat(swc4j.transpile(code, tsModuleTranspileOptions
+                .setImportsNotUsedAsValues(Swc4jImportsNotUsedAsValues.Preserve)).getCode())
+                .isEqualTo("import \"types\";\nlet a;\n");
+    }
+
     @Test
     public void testJsxWithCustomJsxFactory() throws Swc4jCoreException {
         String code = """

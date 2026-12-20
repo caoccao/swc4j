@@ -39,7 +39,7 @@ Kind of decorators to use. Defaults to `None`. The values are as follows:
 
 ### Imports Not Used As Values
 
-What to do with import statements that only import types i.e. whether to remove them (`Remove`), keep them as side-effect imports (`Preserve`) or error (`Error`). Defaults to `Remove`. The values are as follows:
+What to do with import statements that only import types i.e. whether to remove them (`Remove`), keep them as side-effect imports (`Preserve`) or error (`Error`). Defaults to `Remove`. TypeScript reports the error of `Error` while it checks types. swc4j does not check types, so `Error` removes the imports as `Remove` does, and reports no error. The values are as follows:
 
 * Remove
 * Preserve
@@ -67,6 +67,12 @@ The kind of module being transpiled. Defaults to being derived from the media ty
 ### Var Decl Imports
 
 Should import declarations be transformed to variable declarations using a dynamic import. This is useful for import and export declaration support in script contexts such as a REPL. Defaults to `false`.
+
+* Imports and re-exports such as `export * from "m"` are loaded in their order before the other statements, after the directives, as a module loads them before it runs.
+* `import d, { a } from "m"` becomes `const { "default": d, a } = await import("m")`, so the variables hold the values at the time of loading, not live bindings.
+* `import defer * as ns from "m"` becomes `const ns = await import.defer("m")`, and `import source s from "m"` becomes `const s = await import.source("m")`.
+* Imports and exports of types are removed, the same way as without this option.
+* Exports are removed, and the exported declarations and expressions are kept.
 
 ### Verbatim Module Syntax
 

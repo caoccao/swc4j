@@ -21,9 +21,11 @@ use swc_atoms::Atom;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
+use swc_ecma_utils::find_pat_ids;
 
 use crate::ModuleSpecifier;
-use crate::diagnostics::{ParseDiagnostic, ParseDiagnosticsError, span_to_range};
+use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
+use crate::parse::is_type_only_declaration;
 
 /// Turns a TypeScript module that uses `import x = require()` or `export =`
 /// into a CommonJS script:
@@ -33,13 +35,32 @@ use crate::diagnostics::{ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 /// - `export import x = ...` also assigns `exports.x = x`.
 /// - `export = value` becomes `module.exports = value`.
 ///
-/// Type-only imports and `export as namespace` are dropped. ES imports and
-/// exports are an error, because a script cannot contain them.
+/// Declarations of types, such as `import type`, `export type` or
+/// `export as namespace`, are dropped. ES imports and exports are an error,
+/// because a script cannot contain them. So is a top-level declaration of
+/// `require`, `exports` or `module` that the script would refer to, as in
+/// TypeScript.
 pub(crate) fn to_commonjs_script(
   module: Module,
   specifier: &ModuleSpecifier,
   text: &Arc<str>,
 ) -> Result<Script, ParseDiagnosticsError> {
+  let reserved_names = reserved_names(&module);
+  let collisions: Vec<ParseDiagnostic> = top_level_bindings(&module)
+    .into_iter()
+    .filter(|binding| reserved_names.contains(&binding.sym.as_str()))
+    .map(|binding| {
+      ParseDiagnostic::new(
+        DiagnosticKind::ReservedCommonJsName(binding.sym.clone()),
+        span_to_range(binding.span),
+        specifier,
+        text,
+      )
+    })
+    .collect();
+  if !collisions.is_empty() {
+    return Err(ParseDiagnosticsError(collisions));
+  }
   let mut body = Vec::with_capacity(module.body.len());
   for item in module.body {
     let declaration = match item {
@@ -50,11 +71,8 @@ pub(crate) fn to_commonjs_script(
       ModuleItem::ModuleDecl(declaration) => declaration,
     };
     match declaration {
-      ModuleDecl::TsImportEquals(import) => {
-        if !import.is_type_only {
-          push_import_equals(*import, &mut body);
-        }
-      }
+      declaration if is_type_only_declaration(&declaration) => {}
+      ModuleDecl::TsImportEquals(import) => push_import_equals(*import, &mut body),
       ModuleDecl::TsExportAssignment(export) => {
         let module_exports = member(
           ident("module", DUMMY_SP, SyntaxContext::empty()),
@@ -63,10 +81,9 @@ pub(crate) fn to_commonjs_script(
         );
         body.push(assign(module_exports, export.expr));
       }
-      ModuleDecl::TsNamespaceExport(_) => {}
       declaration => {
         let diagnostic = ParseDiagnostic::new(
-          SyntaxError::ImportExportInScript,
+          DiagnosticKind::Syntax(SyntaxError::ImportExportInScript),
           span_to_range(declaration.span()),
           specifier,
           text,
@@ -80,6 +97,63 @@ pub(crate) fn to_commonjs_script(
     body,
     shebang: module.shebang,
   })
+}
+
+/// The names that the script refers to: `require` for `import x = require()`,
+/// `exports` for `export import x = ...`, and `module` for `export =`.
+fn reserved_names(module: &Module) -> Vec<&'static str> {
+  let mut names = vec![];
+  for declaration in module.body.iter().filter_map(ModuleItem::as_module_decl) {
+    match declaration {
+      ModuleDecl::TsImportEquals(import) if !import.is_type_only => {
+        if matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)) {
+          names.push("require");
+        }
+        if import.is_export {
+          names.push("exports");
+        }
+      }
+      ModuleDecl::TsExportAssignment(_) => names.push("module"),
+      _ => {}
+    }
+  }
+  names
+}
+
+/// The values that a module declares at the top level, in their order.
+/// Declarations with `declare` and of types declare no value.
+fn top_level_bindings(module: &Module) -> Vec<Ident> {
+  let mut bindings = vec![];
+  for item in &module.body {
+    match item {
+      ModuleItem::Stmt(Stmt::Decl(declaration)) => match declaration {
+        Decl::Class(class) if !class.declare => bindings.push(class.ident.clone()),
+        Decl::Fn(function) if !function.declare => bindings.push(function.ident.clone()),
+        Decl::Var(var) if !var.declare => {
+          for declarator in &var.decls {
+            bindings.extend(find_pat_ids::<_, Ident>(&declarator.name));
+          }
+        }
+        Decl::Using(using) => {
+          for declarator in &using.decls {
+            bindings.extend(find_pat_ids::<_, Ident>(&declarator.name));
+          }
+        }
+        Decl::TsEnum(ts_enum) if !ts_enum.declare => bindings.push(ts_enum.id.clone()),
+        Decl::TsModule(ts_module) if !ts_module.declare => {
+          if let TsModuleName::Ident(ident) = &ts_module.id {
+            bindings.push(ident.clone());
+          }
+        }
+        _ => {}
+      },
+      ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if !import.is_type_only => {
+        bindings.push(import.id.clone())
+      }
+      _ => {}
+    }
+  }
+  bindings
 }
 
 fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<Stmt>) {

@@ -33,7 +33,7 @@ mod tokens;
 mod transpile;
 
 pub use comments::ParsedComments;
-pub use diagnostics::{ParseDiagnostic, ParseDiagnosticsError};
+pub use diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError};
 pub use emit::{EmitOptions, EmittedSourceText, SourceMapOption, SourceMapSettings};
 pub use media_type::MediaType;
 pub use parse::{ModuleSpecifier, ParseMode, ParseParams, ParsedSource, ProgramRef, parse};

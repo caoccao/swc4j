@@ -34,9 +34,9 @@ This document outlines the implementation plan for supporting all 25 binary oper
 - ✅ All 22 operations above have BigInt support using BigInteger methods
 - ✅ **All special operations complete**
 
-**Implementation File:** [BinaryExpressionProcessor.java](../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)  
-**Test File:** [TestCompileBinExpr.java](../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/TestCompileBinExpr.java)  
-**Enum Definition:** [Swc4jAstBinaryOp.java](../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
+**Implementation File:** [BinaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)  
+**Test Files:** [binexpr](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr)  
+**Enum Definition:** [Swc4jAstBinaryOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
 
 ---
 
@@ -690,7 +690,7 @@ code.invokestatic(
 
 ## Test Coverage Requirements
 
-Following the pattern in [TestCompileBinExpr.java](../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/TestCompileBinExpr.java), each operation needs:
+Following the pattern in the [binexpr tests](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr), each operation needs:
 
 ### Basic Type Tests (per operation)
 - [ ] All primitive types: byte, short, int, long, float, double, char
@@ -969,12 +969,12 @@ Enhance `CodeBuilder`:
 
 ## References
 
-- **Current Implementation:** [BinaryExpressionProcessor.java](../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)
-- **Test Suite:** [TestCompileBinExpr.java](../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/TestCompileBinExpr.java)
-- **Enum Definition:** [Swc4jAstBinaryOp.java](../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
-- **Type Utilities:** [ByteCodeTypeUtils.java](../../src/main/java/com/caoccao/swc4j/compiler/jdk17/utils/ByteCodeTypeUtils.java)
-- **String Utilities:** [ByteCodeStringUtils.java](../../src/main/java/com/caoccao/swc4j/compiler/jdk17/utils/ByteCodeStringUtils.java)
-- **Main Documentation:** [typescript_to_jvm_bytecode.md](../../typescript_to_jvm_bytecode.md)
+- **Current Implementation:** [BinaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)
+- **Test Suite:** [binexpr](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr)
+- **Enum Definition:** [Swc4jAstBinaryOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
+- **Type Utilities:** [TypeConversionUtils.java](../../../../src/main/java/com/caoccao/swc4j/compiler/utils/TypeConversionUtils.java)
+- **String Utilities:** [StringApiUtils.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java)
+- **Main Documentation:** [typescript_to_jvm_bytecode.md](../../../typescript_to_jvm_bytecode.md)
 - **ECMAScript Spec:** [ECMA-262 Binary Operators](https://tc39.es/ecma262/#sec-binary-operators)
 - **JVM Spec:** [JVM Instruction Set](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html)
 

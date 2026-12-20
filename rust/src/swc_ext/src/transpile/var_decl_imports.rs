@@ -20,37 +20,38 @@ use std::mem;
 use swc_atoms::Wtf8Atom;
 use swc_common::{DUMMY_SP, SyntaxContext};
 use swc_ecma_ast::*;
+use swc_ecma_utils::is_maybe_branch_directive;
 use swc_ecma_visit::VisitMut;
 
-/// Removes the exports of a module, so that its code runs as a script.
+/// Removes the local exports of a module, so that its code runs as a script.
 /// Only the top-level items change:
 ///
-/// - `export * from "m"` and `export { x } from "m"` become `await import("m")`.
-/// - `export { x }` and `export type { T }` are removed.
+/// - `export { x }` is removed.
 /// - `export const x = 1` and named default declarations keep the declaration.
 /// - `export default expression` keeps the expression.
-/// - Anonymous default declarations are removed.
+/// - `export default class {}` keeps the class as an expression, because
+///   evaluating it may have effects, such as static blocks.
+/// - Other anonymous default declarations are removed.
+///
+/// Re-exports from other modules are left to `ImportsToVarDecls`, which loads
+/// them in order with the imports.
 pub(crate) struct StripExports;
 
 impl VisitMut for StripExports {
   fn visit_mut_module(&mut self, module: &mut Module) {
     module.body = mem::take(&mut module.body)
       .into_iter()
-      .map(|item| match item {
+      .filter_map(|item| match item {
         ModuleItem::ModuleDecl(declaration) => strip_export(declaration),
-        item => item,
+        item => Some(item),
       })
       .collect();
   }
 }
 
-fn strip_export(declaration: ModuleDecl) -> ModuleItem {
+fn strip_export(declaration: ModuleDecl) -> Option<ModuleItem> {
   let statement = match declaration {
-    ModuleDecl::ExportAll(export) => expression_statement(await_import(&export.src.value, export.with)),
-    ModuleDecl::ExportNamed(export) => match export.src {
-      Some(src) => expression_statement(await_import(&src.value, export.with)),
-      None => empty_statement(),
-    },
+    ModuleDecl::ExportNamed(NamedExport { src: None, .. }) => return None,
     ModuleDecl::ExportDefaultExpr(export) => expression_statement(export.expr),
     ModuleDecl::ExportDecl(export) => Stmt::Decl(export.decl),
     ModuleDecl::ExportDefaultDecl(export) => match export.decl {
@@ -70,40 +71,119 @@ fn strip_export(declaration: ModuleDecl) -> ModuleItem {
         declare: false,
         class,
       })),
-      _ => empty_statement(),
+      DefaultDecl::Class(class) => expression_statement(Box::new(Expr::Class(class))),
+      DefaultDecl::Fn(_) | DefaultDecl::TsInterfaceDecl(_) => return None,
     },
-    declaration => return ModuleItem::ModuleDecl(declaration),
+    declaration => return Some(ModuleItem::ModuleDecl(declaration)),
   };
-  ModuleItem::Stmt(statement)
+  Some(ModuleItem::Stmt(statement))
 }
 
-/// Turns the imports of a module into variables that hold `await import()`,
-/// so that the code runs as a script. Only the top-level imports change:
+/// Turns the imports and re-exports of a module into `await import()`, so
+/// that the code runs as a script. Only the top-level items change:
 ///
-/// - `import "m"` becomes `await import("m")`.
+/// - `import "m"`, `export * from "m"` and `export { x } from "m"` become
+///   `await import("m")`.
 /// - `import d, { a, b as c } from "m"` becomes
 ///   `const { "default": d, a, "b": c } = await import("m")`.
-/// - `import * as ns from "m"` becomes `const ns = await import("m")`.
-/// - `import type` is removed.
-pub(crate) struct ImportsToVarDecls;
+/// - `import * as ns from "m"` becomes `const ns = await import("m")`, and
+///   `import d, * as ns from "m"` becomes
+///   `const ns = await import("m"), { "default": d } = ns`.
+/// - `import defer * as ns from "m"` becomes `const ns = await import.defer("m")`,
+///   and `import source s from "m"` becomes `const s = await import.source("m")`.
+/// - `import type`, `export type` and the specifiers of types, such as `type T`
+///   in `import { type T, a } from "m"`, are removed.
+/// - An import or re-export with only specifiers of types is removed as well,
+///   unless `keep_emptied_imports` or `keep_emptied_exports` is set, which
+///   keeps `await import("m")` as the TypeScript transform keeps it.
+///
+/// A module loads its imports before it runs, so the loads go before the other
+/// statements, after the directives, in their order. The variables hold the
+/// values at the time of loading, not live bindings.
+pub(crate) struct ImportsToVarDecls {
+  /// Whether to keep imports with only types, as `importsNotUsedAsValues` set
+  /// to preserve and `verbatimModuleSyntax` do.
+  pub keep_emptied_imports: bool,
+  /// Whether to keep re-exports with only types, as `verbatimModuleSyntax` does.
+  pub keep_emptied_exports: bool,
+}
 
 impl VisitMut for ImportsToVarDecls {
   fn visit_mut_module(&mut self, module: &mut Module) {
-    for item in &mut module.body {
-      if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item {
-        *item = ModuleItem::Stmt(import_to_statement(import));
+    let mut loads = vec![];
+    let mut body = Vec::with_capacity(module.body.len());
+    for item in mem::take(&mut module.body) {
+      match item {
+        ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => loads.extend(self.import_to_statement(import)),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => {
+          if !export.type_only {
+            loads.push(expression_statement(await_import(
+              &export.src.value,
+              export.with,
+              ImportPhase::Evaluation,
+            )));
+          }
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(NamedExport {
+          src: Some(src),
+          specifiers,
+          type_only,
+          with,
+          ..
+        })) => {
+          let is_type_only =
+            |specifier: &ExportSpecifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only);
+          if !type_only && (!is_emptied(&specifiers, is_type_only) || self.keep_emptied_exports) {
+            loads.push(expression_statement(await_import(
+              &src.value,
+              with,
+              ImportPhase::Evaluation,
+            )));
+          }
+        }
+        item => body.push(item),
       }
     }
+    let directives = body
+      .iter()
+      .take_while(|item| item.as_stmt().is_some_and(is_maybe_branch_directive))
+      .count();
+    body.splice(directives..directives, loads.into_iter().map(ModuleItem::Stmt));
+    module.body = body;
   }
 }
 
-fn import_to_statement(import: &mut ImportDecl) -> Stmt {
-  if import.type_only {
-    return empty_statement();
+impl ImportsToVarDecls {
+  fn import_to_statement(&self, mut import: ImportDecl) -> Option<Stmt> {
+    let is_type_only =
+      |specifier: &ImportSpecifier| matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only);
+    if import.type_only || (is_emptied(&import.specifiers, is_type_only) && !self.keep_emptied_imports) {
+      return None;
+    }
+    import.specifiers.retain(|specifier| !is_type_only(specifier));
+    Some(import_to_statement(import))
   }
-  let value = await_import(&import.src.value, import.with.take());
+}
+
+/// Whether a list of specifiers has only specifiers of types, which
+/// TypeScript removes.
+fn is_emptied<T>(specifiers: &[T], is_type_only: impl Fn(&T) -> bool) -> bool {
+  !specifiers.is_empty() && specifiers.iter().all(is_type_only)
+}
+
+fn import_to_statement(import: ImportDecl) -> Stmt {
+  let value = await_import(&import.src.value, import.with, import.phase);
   if import.specifiers.is_empty() {
     return expression_statement(value);
+  }
+  if import.phase != ImportPhase::Evaluation {
+    // A deferred namespace or a module source is bound as a whole.
+    let declarators = import
+      .specifiers
+      .iter()
+      .map(|specifier| declarator(Pat::Ident(binding(specifier.local())), value.clone()))
+      .collect();
+    return const_declaration(declarators);
   }
   let mut properties = Vec::new();
   let mut namespace = None;
@@ -130,32 +210,32 @@ fn import_to_statement(import: &mut ImportDecl) -> Stmt {
       }
     }
   }
+  let object = |properties| {
+    Pat::Object(ObjectPat {
+      span: DUMMY_SP,
+      props: properties,
+      optional: false,
+      type_ann: None,
+    })
+  };
   let mut declarators = Vec::new();
-  if !properties.is_empty() {
-    declarators.push(declarator(
-      Pat::Object(ObjectPat {
-        span: DUMMY_SP,
-        props: properties,
-        optional: false,
-        type_ann: None,
-      }),
-      value.clone(),
-    ));
+  match namespace {
+    // The module is imported once, and the default export is read from the namespace.
+    Some(namespace) => {
+      let namespace_value = Box::new(Expr::Ident(namespace.id.clone()));
+      declarators.push(declarator(Pat::Ident(namespace), value));
+      if !properties.is_empty() {
+        declarators.push(declarator(object(properties), namespace_value));
+      }
+    }
+    None => declarators.push(declarator(object(properties), value)),
   }
-  if let Some(namespace) = namespace {
-    declarators.push(declarator(Pat::Ident(namespace), value));
-  }
-  Stmt::Decl(Decl::Var(Box::new(VarDecl {
-    span: DUMMY_SP,
-    ctxt: SyntaxContext::default(),
-    kind: VarDeclKind::Const,
-    declare: false,
-    decls: declarators,
-  })))
+  const_declaration(declarators)
 }
 
 /// `await import("specifier")`, or `await import("specifier", { with: attributes })`.
-fn await_import(specifier: &Wtf8Atom, attributes: Option<Box<ObjectLit>>) -> Box<Expr> {
+/// A phase other than evaluation calls `import.defer()` or `import.source()`.
+fn await_import(specifier: &Wtf8Atom, attributes: Option<Box<ObjectLit>>, phase: ImportPhase) -> Box<Expr> {
   let mut args = vec![ExprOrSpread {
     spread: None,
     expr: Box::new(Expr::Lit(Lit::Str(Str {
@@ -181,11 +261,7 @@ fn await_import(specifier: &Wtf8Atom, attributes: Option<Box<ObjectLit>>) -> Box
     arg: Box::new(Expr::Call(CallExpr {
       span: DUMMY_SP,
       ctxt: SyntaxContext::default(),
-      callee: Callee::Expr(Box::new(Expr::Ident(Ident::new(
-        "import".into(),
-        DUMMY_SP,
-        SyntaxContext::default(),
-      )))),
+      callee: Callee::Import(Import { span: DUMMY_SP, phase }),
       args,
       type_args: None,
     })),
@@ -220,10 +296,16 @@ fn declarator(name: Pat, init: Box<Expr>) -> VarDeclarator {
   }
 }
 
-fn expression_statement(expr: Box<Expr>) -> Stmt {
-  Stmt::Expr(ExprStmt { span: DUMMY_SP, expr })
+fn const_declaration(declarators: Vec<VarDeclarator>) -> Stmt {
+  Stmt::Decl(Decl::Var(Box::new(VarDecl {
+    span: DUMMY_SP,
+    ctxt: SyntaxContext::default(),
+    kind: VarDeclKind::Const,
+    declare: false,
+    decls: declarators,
+  })))
 }
 
-fn empty_statement() -> Stmt {
-  Stmt::Empty(EmptyStmt { span: DUMMY_SP })
+fn expression_statement(expr: Box<Expr>) -> Stmt {
+  Stmt::Expr(ExprStmt { span: DUMMY_SP, expr })
 }

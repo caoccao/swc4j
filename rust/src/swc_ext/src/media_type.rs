@@ -63,6 +63,11 @@ impl MediaType {
     )
   }
 
+  /// Whether the file is a TypeScript declaration file, such as `.d.ts`.
+  pub fn is_declaration(&self) -> bool {
+    matches!(self, MediaType::Dts | MediaType::Dmts | MediaType::Dcts)
+  }
+
   /// Whether the file may contain JSX.
   pub fn is_jsx(&self) -> bool {
     matches!(self, MediaType::Jsx | MediaType::Tsx)

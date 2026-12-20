@@ -37,13 +37,23 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 /// - `<` and `>` around a JSX tag become a JSX tag start and end.
 /// - JSX text, and the token after it, are never after a line break, because
 ///   the line break is part of the text.
+///
+/// The lexer skips an HTML-style comment (`<!--`, or `-->` at the start of a
+/// line) or a merge conflict marker while it reads the next token, so the span
+/// of that token starts at the comment. `text_span` is the span of the token's
+/// own text.
 #[derive(Debug, Clone)]
 pub struct TokenAndSpan {
   pub token: Token,
   /// The value of a literal, a JSX name or text, an error, or the unescaped
   /// spelling of a word that contains Unicode escapes.
   pub value: Option<TokenValue>,
+  /// The span that the parser reports, which includes a skipped HTML-style
+  /// comment or merge conflict marker before the token.
   pub span: Span,
+  /// The span of the token's own text. It differs from `span` only after an
+  /// HTML-style comment or a merge conflict marker.
+  pub text_span: Span,
   pub had_line_break: bool,
 }
 
@@ -221,16 +231,71 @@ impl Visit for JsxTagPositions {
   }
 }
 
+/// Whether a character is white space or a line terminator in JavaScript.
+fn is_js_space(c: char) -> bool {
+  c == '\u{FEFF}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+fn is_line_terminator(c: char) -> bool {
+  matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a text starts with something that the lexer skips to the end of
+/// the line while it reads a token: an HTML-style comment, or a merge
+/// conflict marker, which is seven `<`, `=` or `>`.
+fn starts_with_skipped_line(text: &str) -> bool {
+  text.starts_with("<!--")
+    || text.starts_with("-->")
+    || text.starts_with("<<<<<<< ")
+    || text.starts_with(">>>>>>> ")
+    || text.starts_with("=======")
+}
+
+/// The offset in `text` after white space and comments, from `offset` on.
+fn skip_space(text: &str, mut offset: usize) -> usize {
+  loop {
+    let rest = &text[offset..];
+    if let Some(c) = rest.chars().next().filter(|c| is_js_space(*c)) {
+      offset += c.len_utf8();
+    } else if rest.starts_with("//") {
+      offset += rest.find(is_line_terminator).unwrap_or(rest.len());
+    } else if rest.starts_with("/*") {
+      offset += rest.find("*/").map_or(rest.len(), |end| end + 2);
+    } else {
+      return offset;
+    }
+  }
+}
+
+/// The offset in a token's text where the token itself starts. It is not 0
+/// only if the text starts with an HTML-style comment or a merge conflict
+/// marker that the lexer skipped, which may be followed by more white space
+/// and comments.
+fn own_text_offset(text: &str) -> usize {
+  let mut offset = 0;
+  while starts_with_skipped_line(&text[offset..]) {
+    let rest = &text[offset..];
+    offset += rest.find(is_line_terminator).unwrap_or(rest.len());
+    offset = skip_space(text, offset);
+  }
+  // A token is never empty, so a text that is skipped to its end is the
+  // token itself.
+  if offset < text.len() { offset } else { 0 }
+}
+
 /// Turns the captured tokens into the tokens that swc4j reports.
 pub(crate) fn finish_tokens(text: &str, program: &Program, captured: Vec<Captured>) -> Vec<TokenAndSpan> {
   let mut jsx_tags = JsxTagPositions::default();
   program.visit_with(&mut jsx_tags);
   let mut tokens = Vec::with_capacity(captured.len());
-  let mut push = |token: Token, value: Option<TokenValue>, lo: u32, hi: u32, had_line_break: bool| {
+  // `text_lo` is where the token's own text starts, which is `lo` unless the
+  // span starts with a skipped comment.
+  let mut push = |token: Token, value: Option<TokenValue>, (lo, text_lo, hi): (u32, u32, u32), had_line_break: bool| {
     tokens.push(TokenAndSpan {
       token,
       value,
       span: Span::new(BytePos(lo), BytePos(hi)),
+      text_span: Span::new(BytePos(text_lo), BytePos(hi)),
       had_line_break,
     })
   };
@@ -245,17 +310,25 @@ pub(crate) fn finish_tokens(text: &str, program: &Program, captured: Vec<Capture
     let had_line_break = had_line_break && !after_jsx_text && token != Token::JSXText;
     after_jsx_text = token == Token::JSXText;
     let (lo, hi) = (span.lo.0, span.hi.0);
+    // JSX text and the rest of a template are text that the lexer does not
+    // skip comments in.
+    let text_lo = match token {
+      Token::JSXText | Token::TemplateMiddle | Token::TemplateTail => lo,
+      _ => lo + own_text_offset(text.get(lo as usize - 1..hi as usize - 1).unwrap_or_default()) as u32,
+    };
     match token {
       Token::OptionalChain => {
-        push(Token::QuestionMark, None, lo, lo + 1, had_line_break);
-        push(Token::Dot, None, lo + 1, hi, false);
+        push(Token::QuestionMark, None, (lo, text_lo, text_lo + 1), had_line_break);
+        push(Token::Dot, None, (text_lo + 1, text_lo + 1, hi), false);
       }
       Token::LessSlash => {
-        push(Token::JSXTagStart, None, lo, lo + 1, had_line_break);
-        push(Token::Slash, None, lo + 1, hi, false);
+        push(Token::JSXTagStart, None, (lo, text_lo, text_lo + 1), had_line_break);
+        push(Token::Slash, None, (text_lo + 1, text_lo + 1, hi), false);
       }
-      Token::Lt if jsx_tags.starts.contains(&span.lo) => push(Token::JSXTagStart, None, lo, hi, had_line_break),
-      Token::Gt if jsx_tags.ends.contains(&span.lo) => push(Token::JSXTagEnd, None, lo, hi, had_line_break),
+      Token::Lt if jsx_tags.starts.contains(&span.lo) => {
+        push(Token::JSXTagStart, None, (lo, text_lo, hi), had_line_break)
+      }
+      Token::Gt if jsx_tags.ends.contains(&span.lo) => push(Token::JSXTagEnd, None, (lo, text_lo, hi), had_line_break),
       Token::Template
       | Token::NoSubstitutionTemplateLiteral
       | Token::TemplateHead
@@ -264,30 +337,31 @@ pub(crate) fn finish_tokens(text: &str, program: &Program, captured: Vec<Capture
         let opens = matches!(token, Token::NoSubstitutionTemplateLiteral | Token::TemplateHead);
         let closes = matches!(token, Token::NoSubstitutionTemplateLiteral | Token::TemplateTail);
         // A middle or tail part starts after `}`, which is a token of its own.
-        let text_lo = if opens { lo + 1 } else { lo };
-        let text_hi = if closes { hi - 1 } else { hi - 2 };
+        let content_lo = if opens { text_lo + 1 } else { lo };
+        let content_hi = if closes { hi - 1 } else { hi - 2 };
         if opens {
-          push(Token::BackQuote, None, lo, text_lo, had_line_break);
+          push(Token::BackQuote, None, (lo, text_lo, content_lo), had_line_break);
         }
-        if text_lo < text_hi {
+        if content_lo < content_hi {
           let cooked = match value {
             Some(TokenValue::Template(cooked)) => cooked,
             _ => Ok(Wtf8Atom::from(
-              text.get(text_lo as usize - 1..text_hi as usize - 1).unwrap_or_default(),
+              text
+                .get(content_lo as usize - 1..content_hi as usize - 1)
+                .unwrap_or_default(),
             )),
           };
           push(
             Token::Template,
             Some(TokenValue::Template(cooked)),
-            text_lo,
-            text_hi,
+            (content_lo, content_lo, content_hi),
             false,
           );
         }
         let end = if closes { Token::BackQuote } else { Token::DollarLBrace };
-        push(end, None, text_hi, hi, false);
+        push(end, None, (content_hi, content_hi, hi), false);
       }
-      token => push(token, value, lo, hi, had_line_break),
+      token => push(token, value, (lo, text_lo, hi), had_line_break),
     }
   }
   tokens

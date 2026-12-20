@@ -33,8 +33,8 @@ use swc_ecma_visit::visit_mut_pass;
 use swc_visit::Optional;
 
 use super::{
-  DecoratorsTranspileOption, JsxPrecompileOptions, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile,
-  var_decl_imports,
+  DecoratorsTranspileOption, ImportsNotUsedAsValues, JsxPrecompileOptions, JsxRuntime, ModuleKind, TranspileOptions,
+  cjs, jsx_precompile, var_decl_imports,
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
@@ -54,7 +54,7 @@ impl ParsedSource {
       _ => ModuleKind::Esm,
     });
     let program = match ((*source.program).clone(), module_kind) {
-      (Program::Module(module), ModuleKind::Cjs) if is_commonjs_module(&module) => {
+      (Program::Module(module), ModuleKind::Cjs) if is_commonjs_module(&module, source.media_type) => {
         Program::Script(cjs::to_commonjs_script(module, &source.specifier, &source.text)?)
       }
       // A script becomes a module, so that the JSX runtime is imported with an
@@ -163,6 +163,13 @@ fn passes(
   };
   let typescript_config = options.typescript_config();
   let react_options = react_options(jsx);
+  // Imports and re-exports with only types are kept for their side effects
+  // as the TypeScript transform keeps them.
+  let imports_to_var_decls = || var_decl_imports::ImportsToVarDecls {
+    keep_emptied_imports: options.imports_not_used_as_values == ImportsNotUsedAsValues::Preserve
+      || options.verbatim_module_syntax,
+    keep_emptied_exports: options.verbatim_module_syntax,
+  };
   (
     Optional::new(visit_mut_pass(var_decl_imports::StripExports), options.var_decl_imports),
     resolver(marks.unresolved, marks.top_level, true),
@@ -180,10 +187,7 @@ fn passes(
     ),
     inject_helpers(marks.top_level),
     // Before the TypeScript transform, which would otherwise remove unused imports.
-    Optional::new(
-      visit_mut_pass(var_decl_imports::ImportsToVarDecls),
-      options.var_decl_imports,
-    ),
+    Optional::new(visit_mut_pass(imports_to_var_decls()), options.var_decl_imports),
     Optional::new(
       typescript::typescript(typescript_config, marks.unresolved, marks.top_level),
       jsx.is_none(),
@@ -214,7 +218,7 @@ fn passes(
     ),
     // The import of the JSX runtime becomes a variable as well.
     Optional::new(
-      visit_mut_pass(var_decl_imports::ImportsToVarDecls),
+      visit_mut_pass(imports_to_var_decls()),
       options.var_decl_imports && jsx.is_some(),
     ),
     (fixer(Some(comments)), hygiene()),

@@ -753,22 +753,18 @@ fn source_slice(source_text: &str, lo: u32, hi: u32) -> &str {
     .unwrap_or_default()
 }
 
-/// The word at the end of a text.
-fn last_word(text: &str) -> &str {
-  text
-    .rfind(|c: char| !c.is_ascii_alphanumeric())
-    .map_or(text, |index| &text[index + 1..])
-}
-
 /// Converts a captured token to the token that Java receives.
 ///
 /// The words that were known identifiers before 3.0.0 stay known, and the
 /// words that swc added to its list, `constructor`, `out`, `override` and
 /// `module`, stay other identifiers. A reserved word written with Unicode
 /// escapes is an identifier, except `let` and `yield`, which keep their type.
+///
+/// The text of a token is its own text, without an HTML-style comment that
+/// the lexer skipped before it and that its span includes.
 pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4jToken {
   let token = token_and_span.token;
-  let (lo, hi) = (token_and_span.span.lo.to_u32(), token_and_span.span.hi.to_u32());
+  let (lo, hi) = (token_and_span.text_span.lo.to_u32(), token_and_span.text_span.hi.to_u32());
   let text = source_slice(source_text, lo, hi);
   let word = match &token_and_span.value {
     Some(TokenValue::Word(word)) => Some(word.to_string()),
@@ -798,8 +794,7 @@ pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4j
     Token::Constructor | Token::Out | Token::Override | Token::Module | Token::Ident => {
       Swc4jToken::IdentOther(word.unwrap_or_else(|| text.to_owned()))
     }
-    // The span of a word after an HTML-style comment (`<!--`) includes the comment.
-    token if token.is_known_ident() => Swc4jToken::IdentKnown(word.unwrap_or_else(|| last_word(text).to_owned())),
+    token if token.is_known_ident() => Swc4jToken::IdentKnown(word.unwrap_or_else(|| text.to_owned())),
     Token::Str => Swc4jToken::Str {
       raw: text.to_owned(),
       value: match value {
@@ -895,7 +890,7 @@ where
       Swc4jToken::IdentOther(text) => java_token_factory.create_ident_other(env, &text, &java_span_ex, line_break_ahead),
       Swc4jToken::JsxTagName(text) => java_token_factory.create_jsx_tag_name(env, &text, &java_span_ex, line_break_ahead),
       Swc4jToken::JsxTagText { raw, value } => {
-        java_token_factory.create_jsx_tag_text(env, &value, &raw, &java_span_ex, line_break_ahead)
+        java_token_factory.create_jsx_tag_text(env, &raw, &value, &java_span_ex, line_break_ahead)
       }
       Swc4jToken::Keyword(token_type) => {
         java_token_factory.create_keyword(env, &token_type, &java_span_ex, line_break_ahead)

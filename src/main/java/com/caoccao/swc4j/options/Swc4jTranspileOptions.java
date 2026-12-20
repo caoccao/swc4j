@@ -42,6 +42,8 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
      * What to do with import statements that only import types i.e. whether to
      * remove them (`Remove`), keep them as side-effect imports (`Preserve`)
      * or error (`Error`). Defaults to `Remove`.
+     * <p>
+     * swc4j does not check types, so `Error` removes them as `Remove` does, and reports no error.
      *
      * @since 0.1.0
      */
@@ -83,6 +85,9 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
      * Should import declarations be transformed to variable declarations using
      * a dynamic import. This is useful for import and export declaration support
      * in script contexts such as a REPL.  Defaults to `false`.
+     * <p>
+     * The imports and re-exports are loaded in their order before the other statements, and the variables hold
+     * the values at the time of loading, not live bindings.
      *
      * @since 0.1.0
      */

@@ -14,7 +14,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 - [TestCompileAstNullAssignment.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullAssignment.java) - 8 tests
 - [TestCompileAstNullEdgeCases.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullEdgeCases.java) - 10 tests
 
-**Original Test File:** [TestCompileAstNull.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstNull.java) (6 tests - preserved)
+**Original Test File:** TestCompileAstNull.java (6 tests), which was split into the files above
 
 **AST Definition:** [Swc4jAstNull.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstNull.java)
 

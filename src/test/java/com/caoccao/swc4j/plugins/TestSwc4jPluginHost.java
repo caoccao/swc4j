@@ -20,14 +20,19 @@ import com.caoccao.swc4j.BaseTestSuite;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitor;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitorResponse;
+import com.caoccao.swc4j.enums.Swc4jMediaType;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
+import com.caoccao.swc4j.options.Swc4jParseOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
 import com.caoccao.swc4j.outputs.Swc4jTranspileOutput;
+import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.SimpleList;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
@@ -67,6 +72,32 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
                 fail(e);
             }
         });
+    }
+
+    @Test
+    public void testParseSpansWithByteOrderMark() throws Swc4jCoreException {
+        // The plugin receives the spans of the text without the byte order mark, as the output does.
+        String code = "\uFEFFx();";
+        for (Swc4jParseMode parseMode : Swc4jParseMode.values()) {
+            for (boolean modified : new boolean[]{false, true}) {
+                AtomicReference<Swc4jSpan> pluginSpan = new AtomicReference<>();
+                Swc4jParseOptions options = new Swc4jParseOptions()
+                        .setMediaType(Swc4jMediaType.JavaScript)
+                        .setParseMode(parseMode)
+                        .setCaptureAst(true)
+                        .setPluginHost(program -> {
+                            pluginSpan.set(program.getSpan());
+                            return modified;
+                        });
+                Swc4jParseOutput output = swc4j.parse(code, options);
+                assertThat(pluginSpan.get().getStart()).as(parseMode.name()).isEqualTo(0);
+                assertThat(pluginSpan.get().getEnd()).as(parseMode.name()).isEqualTo(4);
+                // A program that the plugin changed comes back without spans.
+                int end = modified ? 0 : 4;
+                assertThat(output.getProgram().getSpan().getStart()).as(parseMode.name()).isEqualTo(0);
+                assertThat(output.getProgram().getSpan().getEnd()).as(parseMode.name()).isEqualTo(end);
+            }
+        }
     }
 
     @Test

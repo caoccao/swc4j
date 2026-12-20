@@ -28,7 +28,7 @@ fn parse_text(name: &str, media_type: MediaType, code: &str, capture_tokens: boo
       scope_analysis: false,
     },
     ParseMode::Program,
-    |program| program,
+    |program, _| program,
   )
   .map_err(|err| err.to_string())
 }
@@ -91,7 +91,8 @@ fn test_error_in_long_line() {
 
 #[test]
 fn test_error_over_many_lines() {
-  // Only the first two lines and the last line are shown.
+  // Only the first two lines and the last line are shown, with their numbers.
+  // 2.4.0 numbered the last line 3.
   let expected = "SyntaxError: Unterminated template
   |
 1 | const text = `line 1
@@ -99,13 +100,43 @@ fn test_error_over_many_lines() {
 2 | line 2
   | ~~~~~~
   | ...
-3 | 
+5 | 
   | ~
     at file:///a.js:1:14";
   assert_eq!(
     expected,
     parse_error("a.js", "const text = `line 1\nline 2\nline 3\nline 4\n")
   );
+  // The numbers are as wide as the widest one.
+  let expected = "SyntaxError: Unterminated template
+   |
+8  | const text = `line 8
+   |              ~~~~~~~
+9  | line 9
+   | ~~~~~~
+   | ...
+11 | line 11
+   | ~~~~~~~
+    at file:///a.js:8:14";
+  assert_eq!(
+    expected,
+    parse_error("a.js", "\n\n\n\n\n\n\nconst text = `line 8\nline 9\nline 10\nline 11")
+  );
+}
+
+#[test]
+fn test_error_after_other_line_terminators() {
+  // A carriage return, a line separator and a paragraph separator end a line,
+  // as a line feed does.
+  for line_break in ["\r", "\u{2028}", "\u{2029}", "\r\n"] {
+    let expected = "SyntaxError: Expression expected
+  |
+2 | let b = ;
+  |         ~
+    at file:///a.js:2:9";
+    let code = format!("let a = 1;{line_break}let b = ;");
+    assert_eq!(expected, parse_error("a.js", &code), "{line_break:?}");
+  }
 }
 
 #[test]
@@ -141,10 +172,30 @@ fn test_parse_mode_by_media_type() {
   // `import x = require()` and `export =` make a TypeScript module a script.
   assert!(is_script(MediaType::Cts, "import a = require('a');\nexport = a;"));
   assert!(is_script(MediaType::TypeScript, "import a = require('a');"));
-  assert!(!is_script(
+  // Wherever they are, and with type-only declarations before them.
+  assert!(is_script(
+    MediaType::Cts,
+    "import type { T } from 't';\nimport a = require('a');\nexport = a;"
+  ));
+  // A CommonJS module with ES imports is still one, and cannot be transpiled.
+  assert!(is_script(
     MediaType::TypeScript,
     "import { a } from 'a';\nimport b = require('b');"
   ));
+  // An alias decides only if there are no ES imports or exports.
+  assert!(is_script(MediaType::TypeScript, "import a = A.B;\nconst b = a;"));
+  assert!(!is_script(
+    MediaType::TypeScript,
+    "import { A } from 'a';\nimport b = A.B;"
+  ));
+  assert!(!is_script(
+    MediaType::TypeScript,
+    "import type { T } from 't';\nconst a: T = 1;"
+  ));
+  // Everything in a declaration file is a type, so the first module
+  // declaration decides, as in 2.4.0.
+  assert!(!is_script(MediaType::Dts, "import * as a from 'a';\nexport = A;"));
+  assert!(is_script(MediaType::Dts, "export = A;\nimport * as a from 'a';"));
 }
 
 fn tokens(media_type: MediaType, code: &str) -> Vec<(Token, String, bool)> {
@@ -209,4 +260,62 @@ fn test_tokens_of_regular_expressions() {
   assert_eq!(Token::Regex, regex.token);
   // The value is the position of the closing slash.
   assert!(matches!(regex.value, Some(TokenValue::Regex(end)) if end.0 == 9));
+}
+
+/// The kind, the text of the span and the text of `text_span` of each token.
+fn token_texts(media_type: MediaType, code: &str) -> Vec<(Token, String, String)> {
+  let parsed = parse_text("a", media_type, code, true).unwrap();
+  let slice = |lo: u32, hi: u32| code[lo as usize - 1..hi as usize - 1].to_owned();
+  parsed
+    .tokens()
+    .unwrap()
+    .iter()
+    .map(|token| {
+      (
+        token.token,
+        slice(token.span.lo.0, token.span.hi.0),
+        slice(token.text_span.lo.0, token.text_span.hi.0),
+      )
+    })
+    .collect()
+}
+
+#[test]
+fn test_tokens_after_html_comments() {
+  // The span of the token after the comment includes the comment, with the
+  // white space and comments after it. The text span is the token alone.
+  let code = "<!-- a\n\u{a0}async function f() {}\nx = 1 <!-- b\n\u{2003}/* c */ get;\n--> d\n// e\n1n;";
+  let tokens = token_texts(MediaType::JavaScript, code);
+  let skipped: Vec<(Token, &str, &str)> = tokens
+    .iter()
+    .filter(|(_, text, own_text)| text != own_text)
+    .map(|(token, text, own_text)| (*token, text.as_str(), own_text.as_str()))
+    .collect();
+  assert_eq!(
+    vec![
+      (Token::Async, "<!-- a\n\u{a0}async", "async"),
+      (Token::Get, "<!-- b\n\u{2003}/* c */ get", "get"),
+      (Token::BigInt, "--> d\n// e\n1n", "1n"),
+    ],
+    skipped
+  );
+  // A template is split at its own backquote.
+  let tokens = token_texts(MediaType::JavaScript, "<!-- a\n`b${c}d`");
+  assert_eq!((Token::BackQuote, "<!-- a\n`".to_owned(), "`".to_owned()), tokens[0]);
+  assert_eq!((Token::Template, "b".to_owned(), "b".to_owned()), tokens[1]);
+  // Optional chaining is split at its own question mark.
+  let tokens = token_texts(MediaType::JavaScript, "a <!-- b\n?.c");
+  assert_eq!((Token::QuestionMark, "<!-- b\n?".to_owned(), "?".to_owned()), tokens[1]);
+  assert_eq!((Token::Dot, ".".to_owned(), ".".to_owned()), tokens[2]);
+  // A template text and a string that look like a comment are not skipped.
+  let tokens = token_texts(MediaType::JavaScript, "`${a}<!-- b`; '<!-- c'");
+  assert_eq!((Token::Template, "<!-- b".to_owned(), "<!-- b".to_owned()), tokens[4]);
+  assert_eq!((Token::Str, "'<!-- c'".to_owned(), "'<!-- c'".to_owned()), tokens[7]);
+}
+
+#[test]
+fn test_tokens_after_merge_conflict_markers() {
+  let tokens = token_texts(MediaType::TypeScript, "a;\n=======\nb;\n>>>>>>> c\nd;");
+  assert_eq!((Token::Ident, "=======\nb".to_owned(), "b".to_owned()), tokens[2]);
+  assert_eq!((Token::Ident, ">>>>>>> c\nd".to_owned(), "d".to_owned()), tokens[4]);
 }

@@ -116,15 +116,18 @@ impl ByteToIndexMap {
     }
   }
 
+  /// Maps the registered byte positions of a text to the positions in the
+  /// Java string, which count UTF-16 code units, so that a character outside
+  /// the Basic Multilingual Plane counts twice. The columns count characters.
   pub fn update_by_str(&mut self, s: &str) {
     let mut utf8_byte_length: usize = 0;
-    let mut char_count = 0u32;
+    let mut utf16_index = 0u32;
     let mut line = 1u32;
     let mut column = 1u32;
     s.chars().for_each(|c| {
-      self.update(&utf8_byte_length, char_count, line, column);
+      self.update(&utf8_byte_length, utf16_index, line, column);
       utf8_byte_length += c.len_utf8();
-      char_count += 1;
+      utf16_index += c.len_utf16() as u32;
       column = if c == '\n' {
         line += 1;
         1
@@ -133,7 +136,7 @@ impl ByteToIndexMap {
       }
     });
     column = 1;
-    self.update(&utf8_byte_length, char_count, line, column);
+    self.update(&utf8_byte_length, utf16_index, line, column);
   }
 }
 

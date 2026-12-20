@@ -15,10 +15,12 @@
 * limitations under the License.
 */
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use swc_atoms::Atom;
 use swc_common::errors::{Diagnostic, DiagnosticBuilder, Emitter, Handler, Level};
 use swc_common::sync::{Lock, Lrc};
 use swc_common::{SourceMap, Span, Spanned};
@@ -51,9 +53,30 @@ const MIN_CUT_START: usize = 60;
 #[derive(Debug, Clone)]
 pub struct ParseDiagnostic(Box<DiagnosticInner>);
 
+/// What a diagnostic reports.
+#[derive(Debug, Clone)]
+pub enum DiagnosticKind {
+  /// An error of swc's parser.
+  Syntax(SyntaxError),
+  /// A top-level declaration of a name that CommonJS output refers to, such
+  /// as `require`. TypeScript reports it as TS2441.
+  ReservedCommonJsName(Atom),
+}
+
+impl DiagnosticKind {
+  fn msg(&self) -> Cow<'static, str> {
+    match self {
+      DiagnosticKind::Syntax(error) => error.msg(),
+      DiagnosticKind::ReservedCommonJsName(name) => {
+        format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
+      }
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 struct DiagnosticInner {
-  kind: SyntaxError,
+  kind: DiagnosticKind,
   /// The byte range of the error in `text`.
   range: Range<usize>,
   specifier: ModuleSpecifier,
@@ -69,10 +92,10 @@ impl ParseDiagnostic {
       let end = text.trim_end().len();
       range = end..end;
     }
-    Self::new(error.into_kind(), range, specifier, text)
+    Self::new(DiagnosticKind::Syntax(error.into_kind()), range, specifier, text)
   }
 
-  pub(crate) fn new(kind: SyntaxError, range: Range<usize>, specifier: &ModuleSpecifier, text: &Arc<str>) -> Self {
+  pub(crate) fn new(kind: DiagnosticKind, range: Range<usize>, specifier: &ModuleSpecifier, text: &Arc<str>) -> Self {
     ParseDiagnostic(Box::new(DiagnosticInner {
       kind,
       range,
@@ -81,15 +104,18 @@ impl ParseDiagnostic {
     }))
   }
 
-  pub fn kind(&self) -> &SyntaxError {
+  pub fn kind(&self) -> &DiagnosticKind {
     &self.0.kind
   }
 
   /// Whether this error prevents transpiling. The other errors are ones
   /// that the parser recovers from.
   pub(crate) fn is_fatal(&self) -> bool {
+    let DiagnosticKind::Syntax(kind) = &self.0.kind else {
+      return true;
+    };
     matches!(
-      self.0.kind,
+      kind,
       SyntaxError::Expected(..)
         | SyntaxError::InitRequiredForUsingDecl
         | SyntaxError::LegacyDecimal
@@ -106,38 +132,39 @@ impl ParseDiagnostic {
 
   /// The 1-based line and column of the start of the error.
   fn position(&self) -> (usize, usize) {
-    let before = self.0.text.get(..self.0.range.start).unwrap_or_default();
-    let line = before.matches('\n').count() + 1;
-    let line_text = before.rfind('\n').map_or(before, |index| &before[index + 1..]);
+    let text = &*self.0.text;
+    let start = self.0.range.start.min(text.len());
+    let line_text = line_start(text, start).and_then(|line_start| text.get(line_start..start));
     let column = line_text
+      .unwrap_or_default()
       .chars()
       .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
       .sum::<usize>()
       + 1;
-    (line, column)
+    (line_number(text, start), column)
   }
 
   /// The lines of the error with `~` under the error, or `None` if the range
   /// does not fit the text. It does not panic.
-  fn snippet(&self, first_line_number: usize) -> Option<String> {
+  fn snippet(&self) -> Option<String> {
     let text = &*self.0.text;
     let Range { start, end } = self.0.range.clone();
     let mut first = line_start(text, start)?;
     let last = line_end(text, end)?;
     // Show the previous lines while there is nothing but whitespace.
     while text.get(first..last)?.trim().is_empty() && first > 0 {
-      first = line_start(text, first - 1)?;
+      first = line_start(text, previous_line_end(text, first)?)?;
     }
     let shown = text.get(first..last)?;
     let error_start = start.checked_sub(first)?;
     let error_end = error_start + end.checked_sub(start)?;
-    let lines: Vec<&str> = shown.split('\n').collect();
+    let lines = split_lines(shown);
     let last_index = lines.len() - 1;
-    let padding = " ".repeat(first_line_number.to_string().len());
+    let first_line_number = line_number(text, first);
+    let padding = " ".repeat((first_line_number + last_index).to_string().len());
     let mut entries = Vec::new();
-    let mut line_number = first_line_number;
     for (index, line) in lines.into_iter().enumerate() {
-      let line = line.strip_suffix('\r').unwrap_or(line);
+      let line_number = first_line_number + index;
       let is_last = index == last_index;
       // Show at most the first two lines, an ellipsis, and the last line.
       if index >= 2 && !is_last {
@@ -164,13 +191,13 @@ impl ParseDiagnostic {
       } else {
         line.to_string()
       };
-      let width = to.checked_sub(from)?.max(1);
+      let underline = to.checked_sub(from)?.max(1);
       entries.push(format!(
-        "{line_number} | {shown_line}\n{padding} | {}{}",
+        "{line_number:<width$} | {shown_line}\n{padding} | {}{}",
         " ".repeat(from),
-        "~".repeat(width)
+        "~".repeat(underline),
+        width = padding.len(),
       ));
-      line_number += 1;
     }
     Some(format!("{padding} |\n{}", entries.join("\n")))
   }
@@ -180,7 +207,7 @@ impl fmt::Display for ParseDiagnostic {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let (line, column) = self.position();
     writeln!(f, "SyntaxError: {}", self.0.kind.msg())?;
-    match self.snippet(line) {
+    match self.snippet() {
       Some(snippet) => f.write_str(&snippet)?,
       None => f.write_str("The source code snippet is not available.")?,
     }
@@ -213,26 +240,72 @@ pub(crate) fn span_to_range(span: Span) -> Range<usize> {
   (span.lo.0 as usize).saturating_sub(1)..(span.hi.0 as usize).saturating_sub(1)
 }
 
+/// Whether a character ends a line in JavaScript. A CRLF ends one line.
+fn is_line_terminator(c: char) -> bool {
+  matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// The 1-based number of the line that contains `pos`.
+fn line_number(text: &str, pos: usize) -> usize {
+  let before = text.get(..pos).unwrap_or(text);
+  before.matches(is_line_terminator).count() - before.matches("\r\n").count() + 1
+}
+
 /// The start of the line that contains `pos`, or `None` if `pos` is not in the text.
 fn line_start(text: &str, pos: usize) -> Option<usize> {
-  Some(text.get(..pos)?.rfind('\n').map_or(0, |index| index + 1))
+  let before = text.get(..pos)?;
+  Some(
+    before
+      .char_indices()
+      .rfind(|(_, c)| is_line_terminator(*c))
+      .map_or(0, |(index, c)| index + c.len_utf8()),
+  )
 }
 
 /// The end of the line that contains `pos`, without the line break, or `None`
 /// if `pos` is not in the text.
 fn line_end(text: &str, pos: usize) -> Option<usize> {
-  Some(match text.get(pos..)?.find('\n') {
-    Some(offset) if text[..pos + offset].ends_with('\r') => pos + offset - 1,
-    Some(offset) => pos + offset,
-    None => text.len(),
-  })
+  Some(
+    text
+      .get(pos..)?
+      .find(is_line_terminator)
+      .map_or(text.len(), |offset| pos + offset),
+  )
+}
+
+/// The end of the line before the line that starts at `line_start`, which is
+/// where its line break starts.
+fn previous_line_end(text: &str, line_start: usize) -> Option<usize> {
+  let before = text.get(..line_start)?;
+  if before.ends_with("\r\n") {
+    Some(line_start - 2)
+  } else {
+    before.char_indices().next_back().map(|(index, _)| index)
+  }
+}
+
+/// The lines of a text, without their line breaks.
+fn split_lines(text: &str) -> Vec<&str> {
+  let mut lines = Vec::new();
+  let mut start = 0;
+  let mut chars = text.char_indices().peekable();
+  while let Some((index, c)) = chars.next() {
+    if is_line_terminator(c) {
+      lines.push(&text[start..index]);
+      start = index + c.len_utf8();
+      if c == '\r' && chars.next_if(|(_, next)| *next == '\n').is_some() {
+        start += 1;
+      }
+    }
+  }
+  lines.push(&text[start..]);
+  lines
 }
 
 /// The number of characters between the start of the line and `pos`.
 fn char_column(text: &str, pos: usize) -> Option<usize> {
-  let before = text.get(..pos)?;
-  let line = before.rfind('\n').map_or(before, |index| &before[index + 1..]);
-  Some(line.chars().count())
+  let line_start = line_start(text, pos)?;
+  Some(text.get(line_start..pos)?.chars().count())
 }
 
 /// Cuts a long line to the part around the error, marked with `...`, and

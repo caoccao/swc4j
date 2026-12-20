@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.tokens;
 
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.jni2rust.*;
 import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.AssertionUtils;
@@ -68,7 +69,7 @@ public final class Swc4jTokenFactory {
         return new Swc4jTokenTextValue<>(
                 Swc4jTokenType.BigInt,
                 text,
-                new BigInteger(text.substring(0, text.length() - 1)),
+                Swc4jAstBigInt.parseRaw(text),
                 span,
                 lineBreakAhead);
     }

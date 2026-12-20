@@ -24,6 +24,9 @@ import java.util.stream.Stream;
  * What to do with import statements that only import types i.e. whether to
  * remove them (`Remove`), keep them as side-effect imports (`Preserve`)
  * or error (`Error`). Defaults to `Remove`.
+ * <p>
+ * TypeScript reports the error of `Error` while it checks types. swc4j does not check types, so transpiling
+ * removes the imports with `Error` as with `Remove`, and reports no error.
  *
  * @since 0.1.0
  */
@@ -38,6 +41,8 @@ public enum Swc4jImportsNotUsedAsValues implements ISwc4jEnumId {
     Preserve(1),
     /**
      * Error swc4j imports not used as values.
+     * TypeScript reports them while it checks types. Transpiling does not check types, so it removes them as
+     * {@link #Remove} does.
      */
     Error(2);
 

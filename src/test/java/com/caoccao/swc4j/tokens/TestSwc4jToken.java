@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigInteger;
 import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 @SuppressWarnings("unchecked")
@@ -35,6 +36,30 @@ public class TestSwc4jToken extends BaseTestSuite {
         assertThat(token).isInstanceOf(Swc4jTokenTextValue.class);
         Swc4jTokenTextValue<T> tokenTextAndValue = (Swc4jTokenTextValue<T>) token;
         assertThat(tokenTextAndValue.getValue()).isEqualTo(expectedValue);
+    }
+
+    /**
+     * Parses a script that starts with an HTML-style comment and asserts its first token. The span of the token
+     * starts at the comment, as in 2.x, and its text is the token alone.
+     */
+    protected Swc4jToken parseAfterCommentAndAssert(
+            String code,
+            Swc4jTokenType type,
+            String text)
+            throws Swc4jCoreException {
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setParseMode(Swc4jParseMode.Script);
+        assertThat(swc4j.parse(code, options)).as(code + " should be parsed without tokens").isNotNull();
+        List<Swc4jToken> tokens = swc4j.parse(code, options.setCaptureTokens(true)).getTokens();
+        Swc4jToken token = tokens.get(0);
+        assertThat(token.getType()).as(code + " type should match").isEqualTo(type);
+        assertThat(token.getText()).as(code + " text should match").isEqualTo(text);
+        assertThat(token.getSpan().getStart()).as(code + " start position should match").isEqualTo(0);
+        assertThat(token.getSpan().getEnd())
+                .as(code + " end position should match")
+                .isEqualTo(code.indexOf(text, code.indexOf('\n')) + text.length());
+        return token;
     }
 
     protected Swc4jToken parseAndAssert(
@@ -77,6 +102,18 @@ public class TestSwc4jToken extends BaseTestSuite {
     }
 
     @Test
+    public void testBigIntValues() throws Swc4jCoreException {
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setCaptureTokens(true);
+        assertTokenValue(BigInteger.valueOf(255), parseAndAssert("a = 0xFFn;", options, Swc4jTokenType.BigInt, "0xFFn", 4, 9, 2, 4));
+        assertTokenValue(BigInteger.valueOf(1000), parseAndAssert("a = 1_000n;", options, Swc4jTokenType.BigInt, "1_000n", 4, 10, 2, 4));
+        assertTokenValue(BigInteger.valueOf(5), parseAndAssert("a = 0b101n;", options, Swc4jTokenType.BigInt, "0b101n", 4, 10, 2, 4));
+        assertTokenValue(BigInteger.valueOf(63), parseAndAssert("a = 0O77n;", options, Swc4jTokenType.BigInt, "0O77n", 4, 9, 2, 4));
+        assertTokenValue(BigInteger.valueOf(0xABCD), parseAndAssert("a = 0xAB_CDn;", options, Swc4jTokenType.BigInt, "0xAB_CDn", 4, 12, 2, 4));
+    }
+
+    @Test
     public void testByteToIndexMap() throws Swc4jCoreException {
         Swc4jParseOptions options = new Swc4jParseOptions()
                 .setMediaType(Swc4jMediaType.TypeScript)
@@ -100,6 +137,47 @@ public class TestSwc4jToken extends BaseTestSuite {
                 code.substring(token.getSpan().getStart(), token.getSpan().getEnd())
         );;
         });
+    }
+
+    @Test
+    public void testJsxTextAndValue() throws Swc4jCoreException {
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.Tsx)
+                .setCaptureTokens(true);
+        // The text is the source and the value has the entities decoded.
+        assertTokenValue("a & A", parseAndAssert("const a = <p>a &amp; &#65;</p>;", options, Swc4jTokenType.JsxTagText, "a &amp; &#65;", 13, 26, 6, 12));
+        // A line break in the text is kept as it is.
+        assertTokenValue("a\r\nb", parseAndAssert("const a = <p>a\r\nb</p>;", options, Swc4jTokenType.JsxTagText, "a\r\nb", 13, 17, 6, 12));
+    }
+
+    @Test
+    public void testSpansAfterSupplementaryCharacters() throws Swc4jCoreException {
+        // The spans are indexes in the Java string, where these characters take two chars.
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setCaptureComments(true)
+                .setCaptureTokens(true);
+        String code = "'EMOJI';/* EMOJI */const a=1; // SCRIPTX\nlet bSCRIPTXc = 'EMOJIEMOJI';"
+                .replace("EMOJI", "\uD83D\uDE00")
+                .replace("SCRIPTX", "\uD835\uDCB3");
+        Swc4jParseOutput output = swc4j.parse(code, options);
+        List<Swc4jToken> tokens = output.getTokens();
+        assertThat(tokens).hasSize(12);
+        tokens.forEach(token -> assertThat(token.getText())
+                .isEqualTo(code.substring(token.getSpan().getStart(), token.getSpan().getEnd())));
+        Swc4jToken semi = tokens.get(6);
+        assertThat(semi.getType()).isEqualTo(Swc4jTokenType.Semi);
+        assertThat(semi.getSpan().getStart()).isEqualTo(code.indexOf(";", code.indexOf("=1")));
+        Swc4jToken identifier = tokens.get(8);
+        assertThat(identifier.getText()).isEqualTo("b\uD835\uDCB3c");
+        // The column counts characters.
+        assertThat(identifier.getSpan().getLine()).isEqualTo(2);
+        assertThat(identifier.getSpan().getColumn()).isEqualTo(5);
+        assertThat(tokens.get(9).getSpan().getColumn()).isEqualTo(9);
+        List<String> comments = output.getComments().getComments().stream()
+                .map(comment -> code.substring(comment.getSpan().getStart(), comment.getSpan().getEnd()))
+                .toList();
+        assertThat(comments).containsExactly("/* \uD83D\uDE00 */", "// \uD835\uDCB3");
     }
 
     @Test
@@ -231,5 +309,59 @@ public class TestSwc4jToken extends BaseTestSuite {
         parseAndAssert("const a = <h1>b</h1>;", options, Swc4jTokenType.JsxTagEnd, ">", 13, 14, 5, 12);
         parseAndAssert("const a = <h1>b</h1>;", options, Swc4jTokenType.JsxTagName, "h1", 11, 13, 4, 12);
         parseAndAssert("const a = <h1>b</h1>;", options, Swc4jTokenType.JsxTagText, "b", 14, 15, 6, 12);
+    }
+
+    @Test
+    public void testTokensAfterHtmlComment() throws Swc4jCoreException {
+        for (String space : List.of("\n", "\n\u00a0", "\n\u2003", "\n/* a */ ")) {
+            String prefix = "<!-- c" + space;
+            parseAfterCommentAndAssert(prefix + "async function f() {}", Swc4jTokenType.IdentKnown, "async");
+            parseAfterCommentAndAssert(prefix + "get = 1;", Swc4jTokenType.IdentKnown, "get");
+            parseAfterCommentAndAssert(prefix + "out = 1;", Swc4jTokenType.IdentOther, "out");
+            parseAfterCommentAndAssert(prefix + "override = 1;", Swc4jTokenType.IdentOther, "override");
+            assertTokenValue(BigInteger.ONE, parseAfterCommentAndAssert(prefix + "1n;", Swc4jTokenType.BigInt, "1n"));
+            assertTokenValue(123D, parseAfterCommentAndAssert(prefix + "123;", Swc4jTokenType.Num, "123"));
+            assertTokenValue("<!-- abc", parseAfterCommentAndAssert(prefix + "\"<!-- abc\";", Swc4jTokenType.Str, "\"<!-- abc\""));
+        }
+        // A template is split at its own backquote, even with a backquote in the comment.
+        String code = "<!-- `c\n`a${x}b`";
+        parseAfterCommentAndAssert(code, Swc4jTokenType.BackQuote, "`");
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setParseMode(Swc4jParseMode.Script)
+                .setCaptureTokens(true);
+        assertTokenValue("a", parseAndAssert(code, options, Swc4jTokenType.Template, "a", 9, 10, 1, 7));
+        // A closing HTML-style comment at the start of a line is skipped the same way.
+        code = "x\n--> c\n0x1n";
+        Swc4jToken token = swc4j.parse(code, options).getTokens().get(1);
+        assertThat(token.getText()).isEqualTo("0x1n");
+        assertThat(token.getSpan().getStart()).isEqualTo(2);
+        assertTokenValue(BigInteger.ONE, token);
+    }
+
+    @Test
+    public void testTokensChangedFrom2x() throws Swc4jCoreException {
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.TypeScript)
+                .setCaptureTokens(true);
+        // A shift or a comparison after a type is one token, not a `>` and the rest.
+        parseAndAssert("let x = n as number >> 1;", options, Swc4jTokenType.RShift, ">>", 20, 22, 6, 9);
+        parseAndAssert("let y = n satisfies number >= 1;", options, Swc4jTokenType.GtEq, ">=", 27, 29, 6, 9);
+        parseAndAssert("let z = n as number >>> 1;", options, Swc4jTokenType.ZeroFillRShift, ">>>", 20, 23, 6, 9);
+        // `await` is an identifier in a script without other module syntax, so the slashes are divisions.
+        options.setMediaType(Swc4jMediaType.JavaScript);
+        String code = "var x = { y: 1 }; var g = 42; await /x.y/g;";
+        Swc4jParseOutput output = swc4j.parse(code, options);
+        assertThat(output.getParseMode()).isEqualTo(Swc4jParseMode.Script);
+        parseAndAssert(code, options, Swc4jTokenType.Await, "await", 30, 35, 14, 22);
+        parseAndAssert(code, options, Swc4jTokenType.Div, "/", 36, 37, 15, 22);
+        parseAndAssert(code, options, Swc4jTokenType.Div, "/", 40, 41, 19, 22);
+        // A CRLF in a template is a line feed in the cooked value.
+        assertTokenValue("a\nb", parseAndAssert("tag`a\r\nb`;", options, Swc4jTokenType.Template, "a\r\nb", 4, 8, 2, 5));
+        // A Unicode escape in JSX text fails in swc, as it already did without capturing tokens.
+        options.setMediaType(Swc4jMediaType.Tsx);
+        assertThatThrownBy(() -> swc4j.parse("const a = <p>\\u0061</p>;", options))
+                .isInstanceOf(Swc4jCoreException.class)
+                .hasMessageContaining("Invalid unicode escape");
     }
 }

@@ -8,7 +8,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Implementation File:** [ObjectLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ObjectLiteralProcessor.java) ✅
 
-**Test File:** [TestCompileAstObjectLit.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstObjectLit.java) ✅ (164 tests passing: 37 Phase 1 + 7 Phase 2.0 + 6 Phase 2.1 + 7 Phase 2.2 + 5 Phase 2.3 + 4 Phase 3 + 8 Phase 4 + 5 Phase 5 + 10 Phase 6 + 71 Phase 7 - Phase 6.4 enhanced type inference not implementable)
+**Test Files:** [objectlit](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/objectlit) ✅ (164 tests passing: 37 Phase 1 + 7 Phase 2.0 + 6 Phase 2.1 + 7 Phase 2.2 + 5 Phase 2.3 + 4 Phase 3 + 8 Phase 4 + 5 Phase 5 + 10 Phase 6 + 71 Phase 7 - Phase 6.4 enhanced type inference not implementable)
 
 **AST Definition:** [Swc4jAstObjectLit.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit.java)
 

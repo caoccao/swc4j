@@ -136,17 +136,16 @@ afterEvaluate {
 }
 
 tasks.register<Exec>("buildJNIHeaders") {
-    mkdir("$buildDir/generated/tmp/jni")
-    providers.exec {
-        workingDir("$projectDir")
-        commandLine(
-            "javac",
-            "-h",
-            "rust/src/jni",
-            "-d",
-            "$buildDir/generated/tmp/jni",
-            "src/main/java/com/caoccao/swc4j/Swc4jNative.java",
-        )
+    val classDirectory = "$buildDir/generated/tmp/jni"
+    val headerDirectory = "rust/src/jni"
+    val source = "src/main/java/com/caoccao/swc4j/Swc4jNative.java"
+    inputs.file(source)
+    outputs.file("$headerDirectory/com_caoccao_swc4j_Swc4jNative.h")
+    workingDir = projectDir
+    commandLine("javac", "-h", headerDirectory, "-d", classDirectory, source)
+    doFirst {
+        mkdir(classDirectory)
+        mkdir(headerDirectory)
     }
 }
 

@@ -102,6 +102,32 @@ public class Swc4jAstBigInt
         return new Swc4jAstBigInt(sign, raw, Swc4jSpan.DUMMY);
     }
 
+    /**
+     * Parse the raw text of a BigInt literal, such as {@code 1_000n} or {@code 0xFFn}, into its value.
+     *
+     * @param raw the raw text with the {@code n} suffix, which may have numeric separators and a
+     *            binary, octal or hexadecimal prefix
+     * @return the value, or zero if the raw text is empty
+     * @since 3.0.0
+     */
+    public static BigInteger parseRaw(String raw) {
+        if (StringUtils.isEmpty(raw)) {
+            return BigInteger.ZERO;
+        }
+        // Remove the trailing 'n' suffix and the numeric separators.
+        String digits = raw.substring(0, raw.length() - ISwc4jConstants.N.length()).replace("_", "");
+        if (digits.startsWith("0x") || digits.startsWith("0X")) {
+            return new BigInteger(digits.substring(2), 16);
+        }
+        if (digits.startsWith("0o") || digits.startsWith("0O")) {
+            return new BigInteger(digits.substring(2), 8);
+        }
+        if (digits.startsWith("0b") || digits.startsWith("0B")) {
+            return new BigInteger(digits.substring(2), 2);
+        }
+        return new BigInteger(digits);
+    }
+
     @Override
     public boolean asBoolean() {
         return !BigInteger.ZERO.equals(value);
@@ -195,30 +221,7 @@ public class Swc4jAstBigInt
      */
     public Swc4jAstBigInt setRaw(String raw) {
         this.raw = Optional.ofNullable(raw);
-        if (StringUtils.isEmpty(raw)) {
-            value = BigInteger.ZERO;
-        } else {
-            // Remove the trailing 'n' suffix
-            String numStr = raw.substring(0, raw.length() - ISwc4jConstants.N.length());
-
-            // Remove underscores if present (numeric separators)
-            numStr = numStr.replace("_", "");
-
-            // Parse based on prefix
-            if (numStr.startsWith("0x") || numStr.startsWith("0X")) {
-                // Hexadecimal format: 0xFFn
-                value = new BigInteger(numStr.substring(2), 16);
-            } else if (numStr.startsWith("0o") || numStr.startsWith("0O")) {
-                // Octal format: 0o77n
-                value = new BigInteger(numStr.substring(2), 8);
-            } else if (numStr.startsWith("0b") || numStr.startsWith("0B")) {
-                // Binary format: 0b1111n
-                value = new BigInteger(numStr.substring(2), 2);
-            } else {
-                // Decimal format (default)
-                value = new BigInteger(numStr);
-            }
-        }
+        value = parseRaw(raw);
         return this;
     }
 

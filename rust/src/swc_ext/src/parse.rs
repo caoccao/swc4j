@@ -20,7 +20,9 @@ use std::sync::Arc;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
 use swc_common::{BytePos, GLOBALS, Globals, Mark};
-use swc_ecma_ast::{EsVersion, Module, ModuleDecl, ModuleItem, Program, Script};
+use swc_ecma_ast::{
+  Decl, EsVersion, ExportSpecifier, ImportSpecifier, Module, ModuleDecl, ModuleItem, Program, Script, TsModuleRef,
+};
 use swc_ecma_parser::error::Error;
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
@@ -143,23 +145,81 @@ impl ParsedSource {
   pub fn compute_is_script(&self) -> bool {
     match self.program_ref() {
       ProgramRef::Script(_) => true,
-      ProgramRef::Module(module) => self.media_type().is_typed() && is_commonjs_module(module),
+      ProgramRef::Module(module) => self.media_type().is_typed() && is_commonjs_module(module, self.media_type()),
     }
   }
 }
 
-/// Whether the first module declaration that decides it is a CommonJS one.
-/// `export as namespace` decides nothing, because it is only a type.
-pub(crate) fn is_commonjs_module(module: &Module) -> bool {
-  module
-    .body
-    .iter()
-    .find_map(|item| match item {
-      ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(_) | ModuleDecl::TsExportAssignment(_)) => Some(true),
-      ModuleItem::ModuleDecl(ModuleDecl::TsNamespaceExport(_)) | ModuleItem::Stmt(_) => None,
-      ModuleItem::ModuleDecl(_) => Some(false),
-    })
-    .unwrap_or(false)
+/// Whether a TypeScript module is a CommonJS one. It is if it has an
+/// `import x = require()` or an `export =`, wherever they are, or if its only
+/// module declarations are aliases such as `import x = A.B`. Declarations of
+/// types decide nothing. A module that also has ES imports or exports is still
+/// a CommonJS one, which cannot be turned into a script.
+///
+/// Everything in a declaration file is a type, so there the first module
+/// declaration decides, other than `export as namespace`, as in 2.4.0.
+pub(crate) fn is_commonjs_module(module: &Module, media_type: MediaType) -> bool {
+  let mut declarations = module.body.iter().filter_map(ModuleItem::as_module_decl);
+  if media_type.is_declaration() {
+    return declarations
+      .find_map(|declaration| match declaration {
+        ModuleDecl::TsImportEquals(_) | ModuleDecl::TsExportAssignment(_) => Some(true),
+        ModuleDecl::TsNamespaceExport(_) => None,
+        _ => Some(false),
+      })
+      .unwrap_or(false);
+  }
+  let mut has_alias = false;
+  let mut has_es_declaration = false;
+  for declaration in declarations {
+    match declaration {
+      declaration if is_type_only_declaration(declaration) => {}
+      ModuleDecl::TsImportEquals(import) if matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)) => {
+        return true;
+      }
+      ModuleDecl::TsExportAssignment(_) => return true,
+      ModuleDecl::TsImportEquals(_) => has_alias = true,
+      _ => has_es_declaration = true,
+    }
+  }
+  has_alias && !has_es_declaration
+}
+
+/// Whether a module declaration only declares types, so that transpiling
+/// removes it, e.g. `import type { T } from "m"`, `import { type T } from "m"`,
+/// `export type { T }`, `export interface I {}` or `export as namespace N`.
+pub(crate) fn is_type_only_declaration(declaration: &ModuleDecl) -> bool {
+  match declaration {
+    ModuleDecl::Import(import) => {
+      import.type_only
+        || (!import.specifiers.is_empty()
+          && import
+            .specifiers
+            .iter()
+            .all(|specifier| matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)))
+    }
+    ModuleDecl::ExportNamed(export) => {
+      export.type_only
+        || (!export.specifiers.is_empty()
+          && export
+            .specifiers
+            .iter()
+            .all(|specifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only)))
+    }
+    ModuleDecl::ExportAll(export) => export.type_only,
+    ModuleDecl::ExportDecl(export) => match &export.decl {
+      Decl::TsInterface(_) | Decl::TsTypeAlias(_) => true,
+      Decl::Class(class) => class.declare,
+      Decl::Fn(function) => function.declare,
+      Decl::Var(var) => var.declare,
+      Decl::TsEnum(ts_enum) => ts_enum.declare,
+      Decl::TsModule(ts_module) => ts_module.declare,
+      Decl::Using(_) => false,
+    },
+    ModuleDecl::TsImportEquals(import) => import.is_type_only,
+    ModuleDecl::TsNamespaceExport(_) => true,
+    ModuleDecl::ExportDefaultDecl(_) | ModuleDecl::ExportDefaultExpr(_) | ModuleDecl::TsExportAssignment(_) => false,
+  }
 }
 
 struct ParserOutput {
@@ -182,14 +242,15 @@ fn run_parser<I: Tokens>(parser: &mut Parser<I>, parse_mode: ParseMode) -> Resul
 }
 
 /// Parses a file. `post_process` may change the program before scope
-/// analysis, for example to run plugins.
+/// analysis, for example to run plugins. It receives the text that the spans
+/// of the program refer to, which is the text without a byte order mark.
 ///
 /// Errors that the parser recovers from do not fail parsing. Transpiling
 /// fails on the ones that would produce broken code.
 pub fn parse(
   params: ParseParams,
   parse_mode: ParseMode,
-  post_process: impl FnOnce(Program) -> Program,
+  post_process: impl FnOnce(Program, &str) -> Program,
 ) -> Result<ParsedSource, ParseDiagnostic> {
   let ParseParams {
     specifier,
@@ -223,7 +284,7 @@ pub fn parse(
     unresolved: Mark::new(),
     top_level: Mark::fresh(Mark::root()),
   });
-  let mut program = post_process(program);
+  let mut program = post_process(program, &text);
   if scope_analysis {
     program = GLOBALS.set(&globals, || {
       program.apply(&mut resolver(marks.unresolved, marks.top_level, true))

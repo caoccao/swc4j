@@ -80,6 +80,53 @@ fn test_parse_typescript_with_capture_tokens() {
   assert_eq!(BytePos(9), tokens[0].span.hi);
 }
 
+/// The tokens of a script with captured tokens, as Java receives them.
+fn java_tokens(code: &str, media_type: MediaType) -> Vec<Swc4jToken> {
+  let options = options::ParseOptions {
+    capture_tokens: true,
+    media_type,
+    parse_mode: ParseMode::Script,
+    ..Default::default()
+  };
+  let output = core::parse(code.to_owned(), &options, &mut None).unwrap();
+  let tokens = output.tokens.unwrap();
+  tokens.iter().map(|token| to_swc4j_token(code, token)).collect()
+}
+
+#[test]
+fn test_parse_tokens_after_html_comment() {
+  // The lexer skips the comment while it reads the next token, so the span
+  // of the token includes the comment, but its text does not.
+  let first = |code: &str| java_tokens(code, MediaType::JavaScript).remove(0);
+  for space in ["\n", "\n\u{a0}", "\n\u{2003}", "\n/* a */ "] {
+    let prefix = format!("<!-- c{space}");
+    let token = first(&format!("{prefix}async function f() {{}}"));
+    assert!(matches!(&token, Swc4jToken::IdentKnown(text) if text == "async"), "{token:?}");
+    let token = first(&format!("{prefix}get = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentKnown(text) if text == "get"), "{token:?}");
+    let token = first(&format!("{prefix}1n;"));
+    assert!(matches!(&token, Swc4jToken::BigInt { raw } if raw == "1n"), "{token:?}");
+    let token = first(&format!("{prefix}123;"));
+    assert!(matches!(&token, Swc4jToken::Num { raw, .. } if raw == "123"), "{token:?}");
+    let token = first(&format!("{prefix}\"<!-- abc\";"));
+    assert!(
+      matches!(&token, Swc4jToken::Str { raw, value } if raw == "\"<!-- abc\"" && value == "<!-- abc"),
+      "{token:?}"
+    );
+    let token = first(&format!("{prefix}out = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentOther(text) if text == "out"), "{token:?}");
+    let token = first(&format!("{prefix}override = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentOther(text) if text == "override"), "{token:?}");
+  }
+  // A template is split at its own backquote, even with one in the comment.
+  let tokens = java_tokens("<!-- `c\n`a${x}b`", MediaType::JavaScript);
+  assert!(matches!(tokens[0], Swc4jToken::GenericOperator(TokenType::BackQuote)));
+  assert!(matches!(&tokens[1], Swc4jToken::Template { raw, cooked: Some(cooked) } if raw == "a" && cooked == "a"));
+  // The same after a closing HTML-style comment at the start of a line.
+  let tokens = java_tokens("x\n--> c\n0x1n", MediaType::JavaScript);
+  assert!(matches!(&tokens[1], Swc4jToken::BigInt { raw } if raw == "0x1n"), "{:?}", tokens[1]);
+}
+
 #[test]
 fn test_parse_typescript_with_default_options() {
   let code = "function add(a:number, b:number) { return a+b; }";

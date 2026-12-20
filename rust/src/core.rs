@@ -42,22 +42,23 @@ fn parse_by_mode(
     _ => swc_ext::ParseMode::Program,
   };
   let Some(plugin_host) = plugin_host else {
-    return swc_ext::parse(parse_params, mode, |program| program).map_err(Error::msg);
+    return swc_ext::parse(parse_params, mode, |program, _| program).map_err(Error::msg);
   };
-  let code = parse_params.text.clone();
   let mut error: Option<Error> = None;
-  let result = swc_ext::parse(parse_params, mode, |program| {
+  // The plugins receive the spans of the text without a byte order mark, as
+  // the output does.
+  let result = swc_ext::parse(parse_params, mode, |program, code| {
     let processed = match (parse_mode, program) {
       (enums::ParseMode::Module, Program::Module(module)) => plugin_host
-        .process_module(&code, module)
+        .process_module(code, module)
         .map(Program::Module)
         .map_err(|err| (err, Program::Module(Module::dummy()))),
       (enums::ParseMode::Script, Program::Script(script)) => plugin_host
-        .process_script(&code, script)
+        .process_script(code, script)
         .map(Program::Script)
         .map_err(|err| (err, Program::Script(Script::dummy()))),
       (_, program) => plugin_host
-        .process_program(&code, program)
+        .process_program(code, program)
         .map_err(|err| (err, Program::Script(Script::dummy()))),
     };
     match processed {
