@@ -4,7 +4,7 @@ In this tutorial, we are going to learn the following.
 
 * Create a bytecode compiler with options targeting JDK 17.
 * Compile a TypeScript function to JVM bytecode.
-* Run the compiled bytecode on the JVM without V8 or Javet.
+* Run the compiled bytecode on the JVM without a JavaScript engine.
 * Compile and run a class that returns a string.
 
 ## Preparation

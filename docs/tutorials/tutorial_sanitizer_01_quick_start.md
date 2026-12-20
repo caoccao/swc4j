@@ -8,13 +8,12 @@ In this tutorial, we are going to learn the follows.
 ## Preparation
 
 * Follow the [instructions](../../) to add swc4j to our project.
-* Follow the [instructions](https://github.com/caoccao/Javet) to add Javet to our project.
 
 ## What is swc4j Sanitizer?
 
-swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is built on top of swc4j.
+swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is part of swc4j and built on its parser.
 
-swc4j Sanitizer provides a set of rich checkers at AST level for [Javet](https://github.com/caoccao/Javet) so that applications can address and eliminate the potential threats before the JavaScript code is executed.
+swc4j Sanitizer provides a set of rich checkers at AST level so that applications can address and eliminate the potential threats before the JavaScript code is executed.
 
 ## Have a Quick Check
 

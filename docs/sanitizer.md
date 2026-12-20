@@ -1,8 +1,8 @@
 # swc4j Sanitizer
 
-swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is built on top of [swc4j](https://github.com/caoccao/swc4j).
+swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is part of [swc4j](https://github.com/caoccao/swc4j) and built on its parser.
 
-swc4j Sanitizer provides a set of rich checkers at AST level for [Javet](https://github.com/caoccao/Javet) so that applications can address and eliminate the potential threats before the JavaScript code is executed.
+swc4j Sanitizer provides a set of rich checkers at AST level so that applications can address and eliminate the potential threats before the JavaScript code is executed.
 
 It was formerly built on top of [antlr4](https://github.com/antlr/antlr4) and [grammars-v4](https://github.com/antlr/grammars-v4) at https://github.com/caoccao/JavetSanitizer.
 
@@ -114,4 +114,4 @@ Swc4j is a Java library with zero external dependencies. Applications don't need
 
 ### Native Side of Swc4j
 
-The only leading feature I could find from Antlr is: Antlr is a pure Java library. There is a native library embedded in Swc4j as the following architectural diagram shows. All SWC features are in a native library written in Rust for Swc4j to call via JNI. But, why should I care? I don't care because it's transparent to the applications at all. Also, if the scripts are executed in [Javet](https://github.com/caoccao/Javet) which has a native library for Node.js or V8 too, there is no difference between 1 and 2 native libraries.
+The only leading feature I could find from Antlr is: Antlr is a pure Java library. There is a native library embedded in Swc4j as the following architectural diagram shows. All SWC features are in a native library written in Rust for Swc4j to call via JNI. But, why should I care? I don't care because it's transparent to the applications at all. Also, if the scripts are executed in a JavaScript engine that has a native library too, there is no difference between 1 and 2 native libraries.

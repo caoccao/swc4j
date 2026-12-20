@@ -1,5 +1,19 @@
 # Release Notes
 
+## 3.0.0
+
+* Changed the group ID from `com.caoccao.javet` to `com.caoccao.swc4j`
+  * Changed the package `com.caoccao.javet.swc4j` to `com.caoccao.swc4j`
+  * Changed the package `com.caoccao.javet.sanitizer` to `com.caoccao.swc4j.sanitizer`
+  * Changed the module name `com.caoccao.javet.swc4j` to `com.caoccao.swc4j`
+  * Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`, e.g. `JavetSanitizerOptions` to `SanitizerOptions`
+* Migration from 2.x
+  * Change the group ID of `swc4j` and of each platform artifact
+  * Replace `com.caoccao.javet.swc4j` with `com.caoccao.swc4j` and `com.caoccao.javet.sanitizer` with `com.caoccao.swc4j.sanitizer`
+  * Replace `JavetSanitizer` with `Sanitizer` in class names
+  * Update configuration that names the packages or classes, e.g. ProGuard or R8 rules, GraalVM settings and `module-info.java`
+  * Compile the classes produced by the 2.x bytecode compiler again
+
 ## 2.4.0
 
 * Upgraded deno_ast to v0.54.0
