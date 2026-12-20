@@ -40,6 +40,23 @@ public class TestSwc4jByteCodeCompilerException extends BaseTestSuite {
     }
 
     /**
+     * Test source excerpts at the start of the first and second lines with a leading byte order mark.
+     */
+    @Test
+    public void testDetailedMessageByteOrderMark() throws Swc4jCoreException {
+        String code = "first();\nsecond();";
+        String input = "\uFEFF" + code;
+        Swc4jParseOutput output = swc4j.parse(input, jsScriptParseOptions.setCaptureAst(true));
+        Swc4jAstScript script = output.getProgram().as(Swc4jAstScript.class);
+        for (ISwc4jAst statement : script.getBody()) {
+            Swc4jByteCodeCompilerException plain = new Swc4jByteCodeCompilerException(code, statement, "Error");
+            Swc4jByteCodeCompilerException prefixed = new Swc4jByteCodeCompilerException(input, statement, "Error");
+            assertThat(prefixed.getDetailedMessage()).isEqualTo(plain.getDetailedMessage());
+            assertThat(prefixed.getSourceCode()).isEqualTo(input);
+        }
+    }
+
+    /**
      * Test detailed message with error position in the middle of a line.
      */
     @Test

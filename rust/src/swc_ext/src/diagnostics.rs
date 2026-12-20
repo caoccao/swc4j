@@ -63,6 +63,8 @@ pub enum DiagnosticKind {
   ReservedCommonJsName(Atom),
   /// A second `export =`. TypeScript reports it as TS2300.
   DuplicateExportAssignment,
+  /// A module-only expression in CommonJS output.
+  ModuleOnly(&'static str),
 }
 
 impl DiagnosticKind {
@@ -72,6 +74,7 @@ impl DiagnosticKind {
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }
+      DiagnosticKind::ModuleOnly(feature) => format!("{feature} cannot be used in CommonJS output").into(),
       DiagnosticKind::DuplicateExportAssignment => "Duplicate identifier 'export='.".into(),
     }
   }

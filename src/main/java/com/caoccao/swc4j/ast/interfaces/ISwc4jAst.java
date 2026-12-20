@@ -134,6 +134,7 @@ public interface ISwc4jAst {
      * @return the span
      * @since 0.2.0
      */
+    @Jni2RustMethod
     Swc4jSpan getSpan();
 
     /**

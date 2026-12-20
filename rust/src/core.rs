@@ -20,7 +20,6 @@ use base64::Engine;
 use swc_ext::swc::ast::{Module, Program, Script};
 use swc_ext::swc::codegen::{text_writer::JsWriter, Config, Emitter};
 use swc_ext::swc::common::util::take::Take;
-use swc_ext::swc::common::{sync::Lrc, FileName, FilePathMapping, SourceMap};
 use swc_ext::{
   EmitOptions, ModuleSpecifier, ParseParams, ParsedSource, ProgramRef, SourceMapOption, SourceMapSettings,
   TranspileOptions,
@@ -112,9 +111,7 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
   let specifier = options.get_specifier()?;
   let parse_params = parse_params(specifier.clone(), code, options.media_type, false, false);
   let parsed_source = parse_by_mode(parse_params, options.parse_mode, plugin_host)?;
-  let source_map = Lrc::new(SourceMap::new(FilePathMapping::empty()));
-  let filename = Lrc::new(FileName::Url(specifier));
-  source_map.new_source_file(filename, parsed_source.text().to_string());
+  let source_map = swc_ext::source_map_for(&specifier, parsed_source.text());
   let mut buffer = vec![];
   let mut source_map_buffer = vec![];
   let mut writer = Box::new(JsWriter::new(
@@ -150,13 +147,10 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
     code.truncate(code.len() - 1);
   }
   let source_map: Option<String> = if options.source_map != SourceMapOption::None {
-    let mut buffer = Vec::new();
     let source_map_settings = SourceMapSettings {
       inline_sources: options.inline_sources,
     };
-    source_map
-      .build_source_map(&source_map_buffer, None, source_map_settings)
-      .to_writer(&mut buffer)?;
+    let buffer = source_map_settings.encode(&source_map, &source_map_buffer)?;
     if options.source_map == SourceMapOption::Inline {
       if !code.ends_with("\n") {
         code.push('\n');

@@ -18,11 +18,12 @@
 //! Module declarations and names that only declare types, which transpiling
 //! removes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 /// Whether a module declaration only declares types, so that transpiling
 /// removes it, e.g. `import type { T } from "m"`, `import { type T } from "m"`,
@@ -43,7 +44,7 @@ pub(crate) fn is_type_only_declaration(declaration: &ModuleDecl) -> bool {
 
 /// Whether a declaration has no code at runtime: a type, an ambient
 /// declaration with `declare`, or a namespace without values.
-fn is_type_only_decl(decl: &Decl) -> bool {
+pub(crate) fn is_type_only_decl(decl: &Decl) -> bool {
   match decl {
     Decl::TsInterface(_) | Decl::TsTypeAlias(_) => true,
     Decl::Class(class) => class.declare,
@@ -105,6 +106,11 @@ fn is_instantiated_namespace_body(body: &TsNamespaceBody) -> bool {
 pub(crate) fn type_only_names(body: &[ModuleItem]) -> HashSet<Atom> {
   let mut types = HashSet::new();
   let mut values = HashSet::new();
+  let mut aliases = vec![];
+  let mut members = HashMap::<Atom, (HashSet<Atom>, HashSet<Atom>)>::new();
+  let mut hoisted = HoistedVars(vec![]);
+  body.visit_with(&mut hoisted);
+  values.extend(hoisted.0.into_iter().map(|id| id.sym));
   let add_decl = |decl: &Decl, types: &mut HashSet<Atom>, values: &mut HashSet<Atom>| match decl {
     Decl::TsInterface(interface) => {
       types.insert(interface.id.sym.clone());
@@ -147,6 +153,23 @@ pub(crate) fn type_only_names(body: &[ModuleItem]) -> HashSet<Atom> {
     ),
   };
   for item in body {
+    // Declarations of one namespace may be split across multiple blocks.
+    // A runtime namespace can still contain exported interfaces and aliases.
+    if let ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace)))
+    | ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+      decl: Decl::TsModule(namespace),
+      ..
+    })) = item
+      && let TsModuleName::Ident(id) = &namespace.id
+      && let Some(TsNamespaceBody::TsModuleBlock(block)) = &namespace.body
+    {
+      let (member_types, member_values) = members.entry(id.sym.clone()).or_default();
+      for child in &block.body {
+        if let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) = child {
+          add_decl(&export.decl, member_types, member_values);
+        }
+      }
+    }
     match item {
       ModuleItem::Stmt(Stmt::Decl(decl)) => add_decl(decl, &mut types, &mut values),
       ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => add_decl(&export.decl, &mut types, &mut values),
@@ -169,14 +192,35 @@ pub(crate) fn type_only_names(body: &[ModuleItem]) -> HashSet<Atom> {
         }
       }
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
-        let names = if import.is_type_only { &mut types } else { &mut values };
-        names.insert(import.id.sym.clone());
+        if import.is_type_only {
+          types.insert(import.id.sym.clone());
+        } else if let TsModuleRef::TsEntityName(name) = &import.module_ref {
+          aliases.push((&import.id.sym, name));
+        } else {
+          values.insert(import.id.sym.clone());
+        }
       }
       _ => {}
     }
   }
   types.retain(|name| !values.contains(name));
-  types
+  // An alias of an erased namespace (or of another erased alias) has
+  // no runtime initializer. A merged value declaration wins.
+  loop {
+    let count = types.len();
+    for &(alias, name) in &aliases {
+      let root = &entity_root(name).sym;
+      let erased_member = matches!(name, TsEntityName::TsQualifiedName(q)
+        if q.left.is_ident() && members.get(root).is_some_and(|(types, values)|
+          types.contains(&q.right.sym) && !values.contains(&q.right.sym)));
+      if (types.contains(root) || erased_member) && !values.contains(alias) {
+        types.insert(alias.clone());
+      }
+    }
+    if count == types.len() {
+      return types;
+    }
+  }
 }
 
 /// Whether an expression is a name that is only a type, or a member of one,
@@ -191,4 +235,42 @@ pub(crate) fn refers_to_type_only(expr: &Expr, type_only_names: &HashSet<Atom>) 
     }) => refers_to_type_only(obj, type_only_names),
     _ => false,
   }
+}
+
+pub(crate) fn entity_root(mut name: &TsEntityName) -> &Ident {
+  loop {
+    match name {
+      TsEntityName::Ident(id) => return id,
+      TsEntityName::TsQualifiedName(qualified) => name = &qualified.left,
+    }
+  }
+}
+
+/// The names that `var` declares in the scope of a statement, which includes
+/// blocks, loops, `switch` and `try`, but not functions and classes.
+pub(crate) struct HoistedVars(pub Vec<Ident>);
+
+impl Visit for HoistedVars {
+  noop_visit_type!();
+
+  fn visit_var_decl(&mut self, var: &VarDecl) {
+    if var.kind == VarDeclKind::Var && !var.declare {
+      for declarator in &var.decls {
+        self.0.extend(find_pat_ids::<_, Ident>(&declarator.name));
+      }
+    }
+    var.visit_children_with(self);
+  }
+
+  fn visit_function(&mut self, _: &Function) {}
+
+  fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+
+  fn visit_class(&mut self, _: &Class) {}
+
+  fn visit_getter_prop(&mut self, _: &GetterProp) {}
+
+  fn visit_setter_prop(&mut self, _: &SetterProp) {}
+
+  fn visit_ts_module_decl(&mut self, _: &TsModuleDecl) {}
 }

@@ -72,6 +72,135 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
     }
 
     /**
+     * Finds the end position for context display, going forward at most the specified number of words.
+     *
+     * @param line         the source line
+     * @param errorEndCol  the error end column (0-indexed, exclusive)
+     * @param maxWords     maximum number of words to include after the error
+     * @return the end position for context display
+     */
+    private int findContextEnd(String line, int errorEndCol, int maxWords) {
+        if (errorEndCol >= line.length()) {
+            return line.length();
+        }
+
+        int pos = errorEndCol;
+        int wordCount = 0;
+        boolean inWord = false;
+
+        // Count words going forward
+        while (pos < line.length() && wordCount < maxWords) {
+            char c = line.charAt(pos);
+            if (Character.isWhitespace(c)) {
+                if (inWord) {
+                    wordCount++;
+                    inWord = false;
+                }
+            } else {
+                inWord = true;
+            }
+            pos++;
+        }
+
+        // If we ended in a word, that counts as one more word
+        if (inWord) {
+            wordCount++;
+        }
+
+        // If we've reached maxWords, we're done
+        // If not at end of line and we ended on whitespace, trim it
+        if (pos < line.length()) {
+            while (pos > errorEndCol && Character.isWhitespace(line.charAt(pos - 1))) {
+                pos--;
+            }
+        }
+
+        return pos;
+    }
+
+    /**
+     * Finds the start position for context display, going back at most the specified number of words.
+     *
+     * @param line      the source line
+     * @param errorCol  the error column (0-indexed)
+     * @param maxWords  maximum number of words to include before the error
+     * @return the start position for context display
+     */
+    private int findContextStart(String line, int errorCol, int maxWords) {
+        if (errorCol <= 0) {
+            return 0;
+        }
+
+        int pos = errorCol - 1;
+        int wordCount = 0;
+        boolean inWord = false;
+
+        // Skip any whitespace immediately before error
+        while (pos >= 0 && Character.isWhitespace(line.charAt(pos))) {
+            pos--;
+        }
+
+        // Count words going backwards
+        while (pos >= 0 && wordCount < maxWords) {
+            char c = line.charAt(pos);
+            if (Character.isWhitespace(c)) {
+                if (inWord) {
+                    wordCount++;
+                    inWord = false;
+                }
+            } else {
+                inWord = true;
+            }
+            pos--;
+        }
+
+        // Move forward to start of word (skip whitespace)
+        pos++;
+        while (pos < errorCol && Character.isWhitespace(line.charAt(pos))) {
+            pos++;
+        }
+
+        return pos;
+    }
+
+    /**
+     * Finds the end position of the line containing the given position.
+     *
+     * @param source   the source code
+     * @param position the position within the source
+     * @return the index of the newline character or end of string
+     */
+    private int findLineEnd(String source, int position) {
+        if (position >= source.length()) {
+            return source.length();
+        }
+        int end = source.indexOf('\n', position);
+        if (end < 0) {
+            end = source.length();
+        }
+        // Handle \r\n line endings
+        if (end > 0 && source.charAt(end - 1) == '\r') {
+            end--;
+        }
+        return end;
+    }
+
+    /**
+     * Finds the start position of the line containing the given position.
+     *
+     * @param source   the source code
+     * @param position the position within the source
+     * @return the index after the preceding newline, or 0 if at the first line
+     */
+    private int findLineStart(String source, int position) {
+        if (position <= 0) {
+            return 0;
+        }
+        int start = source.lastIndexOf('\n', position - 1);
+        return start < 0 ? 0 : start + 1;
+    }
+
+    /**
      * Gets the AST node that caused the exception.
      *
      * @return the AST node, or null if not available
@@ -113,20 +242,19 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
         int start = span.getStart();
         int end = span.getEnd();
         int spanLength = Math.max(1, end - start);
-        int lineStart = findLineStart(sourceCode, start);
-        int lineEnd = findLineEnd(sourceCode, start);
-
-        if (lineStart < 0 || lineEnd < 0) {
-            return message;
-        }
+        // The parser skips one leading byte order mark when computing spans.
+        int offset = sourceCode.startsWith("\uFEFF") ? 1 : 0;
+        int sourceStart = offset + start;
+        int lineStart = Math.max(offset, findLineStart(sourceCode, sourceStart));
+        int lineEnd = findLineEnd(sourceCode, sourceStart);
 
         String sourceLine = sourceCode.substring(lineStart, lineEnd);
-        int column = start - lineStart;
+        int column = sourceStart - lineStart;
         int errorEndColumn = Math.min(column + spanLength, sourceLine.length());
 
         // Calculate line number (1-based)
         int lineNumber = 1;
-        for (int i = 0; i < lineStart; i++) {
+        for (int i = offset; i < lineStart; i++) {
             if (sourceCode.charAt(i) == '\n') {
                 lineNumber++;
             }
@@ -177,140 +305,11 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
     }
 
     /**
-     * Finds the start position for context display, going back at most the specified number of words.
-     *
-     * @param line      the source line
-     * @param errorCol  the error column (0-indexed)
-     * @param maxWords  maximum number of words to include before the error
-     * @return the start position for context display
-     */
-    private int findContextStart(String line, int errorCol, int maxWords) {
-        if (errorCol <= 0) {
-            return 0;
-        }
-
-        int pos = errorCol - 1;
-        int wordCount = 0;
-        boolean inWord = false;
-
-        // Skip any whitespace immediately before error
-        while (pos >= 0 && Character.isWhitespace(line.charAt(pos))) {
-            pos--;
-        }
-
-        // Count words going backwards
-        while (pos >= 0 && wordCount < maxWords) {
-            char c = line.charAt(pos);
-            if (Character.isWhitespace(c)) {
-                if (inWord) {
-                    wordCount++;
-                    inWord = false;
-                }
-            } else {
-                inWord = true;
-            }
-            pos--;
-        }
-
-        // Move forward to start of word (skip whitespace)
-        pos++;
-        while (pos < errorCol && Character.isWhitespace(line.charAt(pos))) {
-            pos++;
-        }
-
-        return pos;
-    }
-
-    /**
-     * Finds the end position for context display, going forward at most the specified number of words.
-     *
-     * @param line         the source line
-     * @param errorEndCol  the error end column (0-indexed, exclusive)
-     * @param maxWords     maximum number of words to include after the error
-     * @return the end position for context display
-     */
-    private int findContextEnd(String line, int errorEndCol, int maxWords) {
-        if (errorEndCol >= line.length()) {
-            return line.length();
-        }
-
-        int pos = errorEndCol;
-        int wordCount = 0;
-        boolean inWord = false;
-
-        // Count words going forward
-        while (pos < line.length() && wordCount < maxWords) {
-            char c = line.charAt(pos);
-            if (Character.isWhitespace(c)) {
-                if (inWord) {
-                    wordCount++;
-                    inWord = false;
-                }
-            } else {
-                inWord = true;
-            }
-            pos++;
-        }
-
-        // If we ended in a word, that counts as one more word
-        if (inWord) {
-            wordCount++;
-        }
-
-        // If we've reached maxWords, we're done
-        // If not at end of line and we ended on whitespace, trim it
-        if (pos < line.length()) {
-            while (pos > errorEndCol && Character.isWhitespace(line.charAt(pos - 1))) {
-                pos--;
-            }
-        }
-
-        return pos;
-    }
-
-    /**
      * Gets the source code that was being compiled when the exception occurred.
      *
      * @return the source code, or null if not available
      */
     public String getSourceCode() {
         return sourceCode;
-    }
-
-    /**
-     * Finds the end position of the line containing the given position.
-     *
-     * @param source   the source code
-     * @param position the position within the source
-     * @return the index of the newline character or end of string
-     */
-    private int findLineEnd(String source, int position) {
-        if (position >= source.length()) {
-            return source.length();
-        }
-        int end = source.indexOf('\n', position);
-        if (end < 0) {
-            end = source.length();
-        }
-        // Handle \r\n line endings
-        if (end > 0 && source.charAt(end - 1) == '\r') {
-            end--;
-        }
-        return end;
-    }
-
-    /**
-     * Finds the start position of the line containing the given position.
-     *
-     * @param source   the source code
-     * @param position the position within the source
-     * @return the index after the preceding newline, or 0 if at the first line
-     */
-    private int findLineStart(String source, int position) {
-        if (position <= 0) {
-            return 0;
-        }
-        int start = source.lastIndexOf('\n', position - 1);
-        return start < 0 ? 0 : start + 1;
     }
 }

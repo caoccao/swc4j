@@ -19,22 +19,28 @@
 //! string templates, and everything that is not static becomes an argument:
 //!
 //! ```js
+//! const _jsxChild = value => Array.isArray(value) ? value : _jsxEscape(value);
 //! const $$_tpl_1 = ["<p class=\"a\">Hello ", "!</p>"];
-//! const a = _jsxTemplate($$_tpl_1, _jsxEscape(name));
+//! const a = _jsxTemplate($$_tpl_1, _jsxChild(name));
 //! ```
 //!
 //! Components and elements that cannot be turned into strings become `_jsx()`
 //! calls of the automatic runtime.
 
-use swc_atoms::{Atom, Wtf8Atom};
+use std::collections::HashSet;
+
+use swc_atoms::{Atom, Wtf8Atom, wtf8::Wtf8Buf};
 use swc_common::errors::HANDLER;
 use swc_common::{DUMMY_SP, Mark, Span, SyntaxContext};
 use swc_ecma_ast::*;
+use swc_ecma_parser::jsx::decode_jsx_entity;
 use swc_ecma_utils::number::ToJsString;
 use swc_ecma_utils::{is_maybe_branch_directive, prepend_stmt};
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 const ATTR_FUNCTION: &str = "_jsxAttr";
+const CHILD_FUNCTION: &str = "_jsxChild";
+const FRAGMENT: &str = "_Fragment";
 const CREATE_ELEMENT_FUNCTION: &str = "_createElement";
 const ESCAPE_FUNCTION: &str = "_jsxEscape";
 const JSX_FUNCTION: &str = "_jsx";
@@ -248,16 +254,6 @@ fn html_attribute_name(name: &str) -> String {
   }
 }
 
-/// The name of an attribute in a template. Namespaced names, such as
-/// `xlink:href`, are always converted to their HTML name.
-fn attribute_name(attr: &JSXAttr, to_html: bool) -> String {
-  match &attr.name {
-    JSXAttrName::Ident(ident) if to_html => html_attribute_name(&ident.sym),
-    JSXAttrName::Ident(ident) => ident.sym.to_string(),
-    JSXAttrName::JSXNamespacedName(name) => html_attribute_name(&format!("{}:{}", name.ns.sym, name.name.sym)),
-  }
-}
-
 /// The name of a prop of a runtime call, which is the JSX name, e.g.
 /// `className` or `xlink:href`, as in the automatic runtime.
 fn prop_name(attr: &JSXAttr) -> String {
@@ -327,37 +323,60 @@ fn is_identifier(text: &str) -> bool {
   chars.next().is_some_and(Ident::is_valid_start) && chars.all(Ident::is_valid_continue)
 }
 
-/// Whether a character is white space that JSX trims at a line break. Other
-/// white space, such as a nonbreaking space from `&nbsp;`, is text.
-fn is_jsx_space(c: char) -> bool {
-  c == ' ' || c == '\t'
-}
-
-/// The text of a JSX text node, as in the automatic runtime. Spaces and tabs
-/// are trimmed at line breaks, but not at the start of the first line or at
-/// the end of the last line. The lines that are left are joined with a space,
-/// and empty lines are dropped.
-fn jsx_text_content(text: &JSXText, escape: bool) -> String {
-  let value = text.value.to_string_lossy();
-  let lines: Vec<&str> = value.split(['\n', '\r', '\u{2028}', '\u{2029}']).collect();
-  let mut content = String::new();
-  for (index, line) in lines.iter().enumerate() {
-    let mut line = *line;
-    if index > 0 {
-      line = line.trim_start_matches(is_jsx_space);
-    }
-    if index + 1 < lines.len() {
-      line = line.trim_end_matches(is_jsx_space);
-    }
-    if line.is_empty() {
-      continue;
-    }
-    if !content.is_empty() {
-      content.push(' ');
-    }
-    content.push_str(line);
+/// Trim indentation at physical line boundaries, preserving spaces and tabs
+/// written as entities. Read values from the decoded node (including plugin
+/// edits), and use the raw spelling only to mark entity-derived units.
+fn jsx_text_content(text: &JSXText) -> Wtf8Atom {
+  if !text.raw.contains(['\n', '\r', '\u{2028}', '\u{2029}', '&']) {
+    return text.value.clone();
   }
-  if escape { escape_html(&content) } else { content }
+  let mut raw = text.raw.as_str();
+  let mut output = Wtf8Buf::new();
+  let mut line = Wtf8Buf::new();
+  let mut end = 0;
+  let mut first = true;
+  for point in text.value.code_points() {
+    let entity = raw.starts_with('&').then(|| decode_jsx_entity(raw)).flatten();
+    let len = entity.map_or_else(|| raw.chars().next().map_or(0, char::len_utf8), |(_, n)| n);
+    raw = &raw[len..];
+    if let Some((lead, _)) = entity
+      && (0xd800..=0xdbff).contains(&lead.to_u32())
+      && point.to_u32() > 0xffff
+      && let Some((_, n)) = decode_jsx_entity(raw)
+    {
+      raw = &raw[n..];
+    }
+    match point.to_char() {
+      Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+        line.truncate(end);
+        if !line.is_empty() {
+          if !output.is_empty() {
+            output.push_char(' ');
+          }
+          output.push_wtf8(&line);
+        }
+        line.truncate(0);
+        end = 0;
+        first = false;
+      }
+      Some(' ' | '\t') if entity.is_none() => {
+        if first || !line.is_empty() {
+          line.push(point);
+        }
+      }
+      _ => {
+        line.push(point);
+        end = line.len();
+      }
+    }
+  }
+  if !line.is_empty() {
+    if !output.is_empty() {
+      output.push_char(' ');
+    }
+    output.push_wtf8(&line);
+  }
+  Wtf8Atom::new(output)
 }
 
 /// A quoted attribute value as a JavaScript string. Its raw text is JSX, where
@@ -441,7 +460,7 @@ fn literal_truthiness(value: &Expr) -> Option<bool> {
 /// `None` for other values.
 fn literal_text(value: &Expr) -> Option<String> {
   match value {
-    Expr::Lit(Lit::Str(string)) => Some(string.value.to_string_lossy().into_owned()),
+    Expr::Lit(Lit::Str(string)) => string.value.as_str().map(str::to_owned),
     Expr::Lit(Lit::Num(number)) => Some(number.value.to_js_string()),
     Expr::Unary(UnaryExpr {
       op: UnaryOp::Minus,
@@ -526,9 +545,11 @@ pub(crate) struct JsxPrecompile {
   /// The templates in the order they are completed, with their numbers.
   templates: Vec<(usize, Vec<String>)>,
   uses_jsx: bool,
+  uses_fragment: bool,
   uses_template: bool,
   uses_attr: bool,
   uses_escape: bool,
+  uses_child: bool,
   uses_create_element: bool,
   /// The context of global names, such as `require`, which a binding of the
   /// same name in the file must not capture.
@@ -550,9 +571,11 @@ impl JsxPrecompile {
       template_index: 0,
       templates: vec![],
       uses_jsx: false,
+      uses_fragment: false,
       uses_template: false,
       uses_attr: false,
       uses_escape: false,
+      uses_child: false,
       uses_create_element: false,
     }
   }
@@ -574,13 +597,44 @@ impl JsxPrecompile {
     if !is_intrinsic_tag(&ident.sym) || self.skip_elements.iter().any(|name| *name == *ident.sym) {
       return false;
     }
-    if VOID_ELEMENTS.contains(&&*ident.sym) && !self.merge_children(&element.children, true).children.is_empty() {
+    if VOID_ELEMENTS.contains(&&*ident.sym) && !self.merge_children(&element.children).children.is_empty() {
       return false;
     }
-    opening.attrs.iter().all(|attr| match attr {
-      JSXAttrOrSpread::SpreadElement(_) => false,
-      JSXAttrOrSpread::JSXAttr(attr) => !matches!(prop_name(attr).as_str(), "dangerouslySetInnerHTML" | "children"),
-    })
+    // The renderer propagates the selected value to option descendants and
+    // writes textarea values as children.
+    if matches!(ident.sym.as_str(), "select" | "option" | "optgroup" | "textarea") {
+      return false;
+    }
+    let mut names = HashSet::new();
+    for attr in &opening.attrs {
+      let JSXAttrOrSpread::JSXAttr(attr) = attr else {
+        return false;
+      };
+      let name = prop_name(attr);
+      if matches!(
+        name.as_str(),
+        "dangerouslySetInnerHTML" | "children" | "defaultChecked" | "defaultValue"
+      ) || (name == "key" && attr.value.is_none())
+      {
+        return false;
+      }
+      let html = html_attribute_name(&name);
+      // The runtime handles enumerated boolean values and nullish omission.
+      if (html.starts_with("aria-") || html.starts_with("data-") || matches!(html.as_str(), "draggable" | "spellcheck"))
+        && attr
+          .value
+          .as_ref()
+          .and_then(attr_value_expr)
+          .and_then(|expr| literal_text(&expr))
+          .is_none()
+      {
+        return false;
+      }
+      if !names.insert(html) {
+        return false;
+      }
+    }
+    true
   }
 
   fn attr_call(&mut self, name: String, value: Expr) -> Expr {
@@ -588,23 +642,50 @@ impl JsxPrecompile {
     call(ATTR_FUNCTION, vec![string_expr(name), value], DUMMY_SP)
   }
 
-  /// Wraps a value in `_jsxEscape()`, unless it is a literal that needs no
-  /// escaping.
+  /// The renderer recursively renders arrays. Passing one to jsxEscape
+  /// instead mutates its entries and causes strings to be escaped twice.
   fn escaped(&mut self, value: Expr) -> Expr {
-    let needs_escape = match &value {
-      Expr::Lit(Lit::Str(string)) => {
-        let text = string.value.to_string_lossy();
-        escape_html(&text) != text
+    match value {
+      Expr::Array(_) => value,
+      Expr::Lit(Lit::Str(_)) => {
+        self.uses_escape = true;
+        call(ESCAPE_FUNCTION, vec![value], DUMMY_SP)
       }
-      Expr::Lit(_) => false,
-      _ => true,
-    };
-    if needs_escape {
-      self.uses_escape = true;
-      call(ESCAPE_FUNCTION, vec![value], DUMMY_SP)
-    } else {
-      value
+      Expr::Lit(_) => value,
+      _ => {
+        self.uses_escape = true;
+        self.uses_child = true;
+        call(CHILD_FUNCTION, vec![value], DUMMY_SP)
+      }
     }
+  }
+
+  /// Evaluate the child once, in its original scope (it may contain await).
+  fn child_helper(&self) -> Stmt {
+    let value = identifier("value");
+    let is_array = Expr::Member(MemberExpr {
+      span: DUMMY_SP,
+      obj: Box::new(Expr::Ident(Ident::new("Array".into(), DUMMY_SP, self.unresolved))),
+      prop: MemberProp::Ident(IdentName::new("isArray".into(), DUMMY_SP)),
+    });
+    let body = Expr::Cond(CondExpr {
+      span: DUMMY_SP,
+      test: Box::new(Expr::Call(CallExpr {
+        callee: Callee::Expr(Box::new(is_array)),
+        args: vec![argument(Expr::Ident(value.clone()))],
+        ..Default::default()
+      })),
+      cons: Box::new(Expr::Ident(value.clone())),
+      alt: Box::new(call(ESCAPE_FUNCTION, vec![Expr::Ident(value.clone())], DUMMY_SP)),
+    });
+    const_declaration(
+      Pat::Ident(identifier(CHILD_FUNCTION).into()),
+      Expr::Arrow(ArrowExpr {
+        params: vec![Pat::Ident(value.into())],
+        body: Box::new(ArrowFunctionBody::Expr(Box::new(body))),
+        ..Default::default()
+      }),
+    )
   }
 
   fn template_call(&mut self, index: usize, parts: TemplateParts, span: Span) -> Expr {
@@ -618,7 +699,7 @@ impl JsxPrecompile {
   /// Merges adjacent text, and literal strings and numbers, into one text
   /// child of a template. Booleans and empty expressions are dropped, as they
   /// render nothing.
-  fn merge_children(&self, children: &[JSXElementChild], escape: bool) -> MergedChildren {
+  fn merge_children(&self, children: &[JSXElementChild]) -> MergedChildren {
     let mut merged = MergedChildren { children: vec![] };
     let mut text = String::new();
     let flush = |text: &mut String, merged: &mut MergedChildren| {
@@ -629,8 +710,18 @@ impl JsxPrecompile {
     for child in children {
       match child {
         JSXElementChild::JSXText(jsx) => {
-          let content = jsx_text_content(jsx, escape);
-          text.push_str(&content);
+          let content = jsx_text_content(jsx);
+          if let Some(value) = content.as_str() {
+            text.push_str(&escape_html(value));
+          } else {
+            flush(&mut text, &mut merged);
+            merged
+              .children
+              .push(JSXElementChild::JSXExprContainer(JSXExprContainer {
+                span: jsx.span,
+                expr: JSXExpr::Expr(Box::new(string_expr(content))),
+              }));
+          }
         }
         JSXElementChild::JSXExprContainer(container) => match &container.expr {
           JSXExpr::JSXEmptyExpr(_) => {}
@@ -638,11 +729,11 @@ impl JsxPrecompile {
             Expr::Lit(Lit::Bool(_)) => {}
             Expr::Lit(Lit::Num(number)) => text.push_str(&number.value.to_js_string()),
             Expr::Lit(Lit::Str(string)) => {
-              let value = string.value.to_string_lossy();
-              if escape {
-                text.push_str(&escape_html(&value));
+              if let Some(value) = string.value.as_str() {
+                text.push_str(&escape_html(value));
               } else {
-                text.push_str(&value);
+                flush(&mut text, &mut merged);
+                merged.children.push(child.clone());
               }
             }
             _ => {
@@ -767,12 +858,12 @@ impl JsxPrecompile {
   /// Adds the values of children, as in the automatic runtime. Text follows
   /// the JSX rules for white space, an expression keeps its value and type,
   /// an element is converted, a spread child stays a spread, and a fragment
-  /// adds its own children.
+  /// remains a single vnode, even when empty.
   fn push_child_values(&mut self, children: &[JSXElementChild], values: &mut Vec<ExprOrSpread>) {
     for child in children {
       match child {
         JSXElementChild::JSXText(text) => {
-          let content = jsx_text_content(text, false);
+          let content = jsx_text_content(text);
           if !content.is_empty() {
             values.push(argument(string_expr(content)));
           }
@@ -780,21 +871,42 @@ impl JsxPrecompile {
         JSXElementChild::JSXExprContainer(JSXExprContainer {
           expr: JSXExpr::Expr(expr),
           ..
-        }) => values.push(argument(*expr.clone())),
+        }) => match expr.unwrap_parens() {
+          Expr::JSXFragment(fragment) => values.push(argument(self.fragment_child(fragment))),
+          _ => values.push(argument(*expr.clone())),
+        },
         JSXElementChild::JSXExprContainer(_) => {}
         JSXElementChild::JSXElement(element) => values.push(argument(self.convert_element(element))),
-        JSXElementChild::JSXFragment(fragment) => self.push_child_values(&fragment.children, values),
+        JSXElementChild::JSXFragment(fragment) => values.push(argument(self.fragment_child(fragment))),
         JSXElementChild::JSXSpreadChild(spread) => values.push(spread_argument(spread)),
       }
     }
   }
 
+  fn fragment_child(&mut self, fragment: &JSXFragment) -> Expr {
+    let props = self
+      .children_value(&fragment.children)
+      .map(|children| key_value(prop_key("children"), children))
+      .into_iter()
+      .collect();
+    self.uses_fragment = true;
+    self.uses_jsx = true;
+    call(
+      JSX_FUNCTION,
+      vec![
+        Expr::Ident(identifier(FRAGMENT)),
+        Expr::Object(ObjectLit { span: DUMMY_SP, props }),
+      ],
+      fragment.span,
+    )
+  }
+
   /// Writes children into a template.
   fn write_children(&mut self, children: &[JSXElementChild], parts: &mut TemplateParts) {
-    let merged = self.merge_children(children, true);
+    let merged = self.merge_children(children);
     for child in merged.children {
       match child {
-        JSXElementChild::JSXText(text) => parts.push_str(&text.value.to_string_lossy()),
+        JSXElementChild::JSXText(text) => parts.push_str(&text.raw),
         JSXElementChild::JSXExprContainer(JSXExprContainer {
           expr: JSXExpr::Expr(expr),
           ..
@@ -810,8 +922,7 @@ impl JsxPrecompile {
             span: DUMMY_SP,
             elems: vec![Some(spread_argument(&spread))],
           });
-          let value = self.escaped(array);
-          parts.push_value(value);
+          parts.push_value(array);
         }
         JSXElementChild::JSXExprContainer(_) => {}
       }
@@ -848,7 +959,7 @@ impl JsxPrecompile {
   }
 
   fn write_attribute(&mut self, attr: &JSXAttr, parts: &mut TemplateParts) {
-    let jsx_name = attribute_name(attr, false);
+    let jsx_name = prop_name(attr);
     if self.dynamic_props.contains(&jsx_name) {
       let value = match &attr.value {
         None
@@ -869,7 +980,7 @@ impl JsxPrecompile {
       parts.push_value(value);
       return;
     }
-    let name = attribute_name(attr, true);
+    let name = html_attribute_name(&jsx_name);
     let value = match &attr.value {
       None => bool_expr(true),
       Some(JSXAttrValue::Str(string)) => attr_str_expr(string),
@@ -924,8 +1035,8 @@ impl JsxPrecompile {
     let empty = || Expr::Lit(Lit::Null(Null { span: fragment.span }));
     match fragment.children.as_slice() {
       [JSXElementChild::JSXElement(element)] => self.convert_element(element),
-      [JSXElementChild::JSXFragment(inner)] => self.children_value(&inner.children).unwrap_or_else(empty),
-      children if self.merge_children(children, true).children.is_empty() => empty(),
+      [JSXElementChild::JSXFragment(inner)] => self.convert_fragment(inner),
+      children if self.merge_children(children).children.is_empty() => empty(),
       // Text is always a template, so that it is not escaped twice.
       children => {
         let index = self.next_template_index();
@@ -945,6 +1056,7 @@ impl JsxPrecompile {
   fn used_modules(&self) -> Vec<(String, Vec<(&'static str, &'static str)>)> {
     let runtime: Vec<_> = [
       (self.uses_jsx, JSX_FUNCTION, "jsx"),
+      (self.uses_fragment, FRAGMENT, "Fragment"),
       (self.uses_template, TEMPLATE_FUNCTION, "jsxTemplate"),
       (self.uses_attr, ATTR_FUNCTION, "jsxAttr"),
       (self.uses_escape, ESCAPE_FUNCTION, "jsxEscape"),
@@ -1044,9 +1156,15 @@ impl JsxPrecompile {
   /// The declarations of the templates, in the order they were completed.
   fn template_declarations(&self) -> Vec<Stmt> {
     self
-      .templates
-      .iter()
-      .map(|(index, strings)| template_declaration(*index, strings))
+      .uses_child
+      .then(|| self.child_helper())
+      .into_iter()
+      .chain(
+        self
+          .templates
+          .iter()
+          .map(|(index, strings)| template_declaration(*index, strings)),
+      )
       .collect()
   }
 }

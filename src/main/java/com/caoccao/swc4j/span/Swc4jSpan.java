@@ -42,9 +42,7 @@ public class Swc4jSpan {
     protected final int column;
     /**
      * The End.
-     * It is the zero-based index in the Java string after the last character, so that
-     * {@code code.substring(start, end)} is the source text, where {@code code} is the source text of the
-     * output, e.g. {@code Swc4jParseOutput.getSourceText()}, which has no byte order mark.
+     * It is the exclusive end index in the parser output. Use {@code output.getSourceText().substring(start, end)} to extract the source. When slicing the original input, add one to both indices if the input starts with a byte order mark.
      *
      * @since 0.2.0
      */

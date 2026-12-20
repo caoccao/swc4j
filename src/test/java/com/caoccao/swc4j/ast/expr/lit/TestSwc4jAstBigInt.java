@@ -23,7 +23,12 @@ import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
+import com.caoccao.swc4j.enums.Swc4jMediaType;
+import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
+import com.caoccao.swc4j.options.Swc4jParseOptions;
+import com.caoccao.swc4j.options.Swc4jTransformOptions;
+import com.caoccao.swc4j.options.Swc4jTranspileOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.utils.SimpleList;
 import com.caoccao.swc4j.utils.SimpleMap;
@@ -67,6 +72,21 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
     }
 
     @Test
+    public void testMalformedSeparator() {
+        for (String code : List.of("1__2n", "1_n")) {
+            for (boolean ast : new boolean[]{true, false}) {
+                for (boolean tokens : new boolean[]{true, false}) {
+                    var options = new Swc4jParseOptions().setMediaType(Swc4jMediaType.JavaScript).setCaptureAst(ast).setCaptureTokens(tokens);
+                    assertThatThrownBy(() -> swc4j.parse(code, options)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("separator");
+                    options.setPluginHost(program -> { throw new AssertionError("Invalid literal reached plugin"); });
+                    assertThatThrownBy(() -> swc4j.parse(code, options)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("separator");
+                }
+            }
+            assertThatThrownBy(() -> swc4j.transpile(code, new Swc4jTranspileOptions())).isInstanceOf(Swc4jCoreException.class);
+        }
+    }
+
+    @Test
     public void testParseRaw() {
         assertThat(Swc4jAstBigInt.parseRaw("")).isEqualTo(BigInteger.ZERO);
         assertThat(Swc4jAstBigInt.parseRaw(null)).isEqualTo(BigInteger.ZERO);
@@ -76,10 +96,33 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
         assertThat(Swc4jAstBigInt.parseRaw("0o77n")).isEqualTo(BigInteger.valueOf(63));
         assertThat(Swc4jAstBigInt.parseRaw("0n")).isEqualTo(BigInteger.ZERO);
         // Malformed text is an error, not another number.
-        for (String raw : List.of("123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n")) {
+        for (String raw : List.of("123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n", "01n", "0_1n", "0x-1n", "0x+fn", "١n", "0xGn", "0b2n")) {
             assertThatThrownBy(() -> Swc4jAstBigInt.parseRaw(raw))
                     .as(raw)
                     .isInstanceOf(NumberFormatException.class);
+        }
+    }
+
+    @Test
+    public void testPluginEdits() throws Swc4jCoreException {
+        for (boolean minify : new boolean[]{true, false}) {
+            var options = new Swc4jTransformOptions().setMinify(minify).setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
+            options.setPluginHost(program -> {
+                var nodes = program.find(Swc4jAstBigInt.class);
+                nodes.get(0).setRaw("123n");
+                nodes.get(1).setValue(BigInteger.ONE);
+                nodes.get(2).setValue(BigInteger.ZERO);
+                assertThat(nodes.get(2).getSign()).isEqualTo(Swc4jAstBigIntSign.NoSign);
+                var node = nodes.get(3);
+                assertThatThrownBy(() -> node.setRaw("1__2n")).isInstanceOf(NumberFormatException.class);
+                assertThatThrownBy(() -> node.setValue(BigInteger.valueOf(-1))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unary minus");
+                assertThat(node.getRaw()).contains("42n");
+                assertThat(node.getValue()).isEqualTo(BigInteger.valueOf(42));
+                assertThat(node.getSign()).isEqualTo(Swc4jAstBigIntSign.Plus);
+                nodes.get(4).getParent().replaceNode(nodes.get(4), Swc4jAstBigInt.create().setValue(BigInteger.TEN));
+                return true;
+            });
+            assertThat(swc4j.transform("[0n,0n,1n,42n,0n];", options).getCode()).isEqualToIgnoringWhitespace("[123n,1n,0n,42n,10n];");
         }
     }
 

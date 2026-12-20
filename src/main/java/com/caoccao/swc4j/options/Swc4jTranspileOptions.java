@@ -70,10 +70,8 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     protected boolean keepComments;
     /**
      * The kind of module being transpiled.
-     * Defaults to being derived from the parsed source: {@code .cjs} and {@code .cts} files are CommonJS,
-     * {@code .ts} and {@code .tsx} files are CommonJS if they use {@code import x = require()} or
-     * {@code export =}, and other files are ES modules. ES output cannot have {@code import x = require()} or
-     * {@code export =}, so transpiling fails on them, as in TypeScript.
+     * Defaults to CommonJS for {@code .cjs} and {@code .cts}. For {@code .ts} and {@code .tsx}, a surviving external {@code import x = require()} or {@code export =} selects CommonJS. A local alias alone leaves ES output selected.
+     * ES output rejects assignments that survive TypeScript elision. Unused and type-only imports may disappear before this check. CommonJS rejects runtime ES value imports and exports, top-level await and {@code import.meta}.
      *
      * @since 1.2.0
      */
@@ -85,14 +83,8 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
      */
     protected Swc4jSourceMapOption sourceMap;
     /**
-     * Should import declarations be transformed to variable declarations using
-     * a dynamic import. This is useful for import and export declaration support
-     * in script contexts such as a REPL.  Defaults to `false`.
-     * <p>
-     * The imports and re-exports are loaded in their order before the other statements, and the variables hold
-     * the values at the time of loading, not live bindings. A specifier that the code uses only in types is removed,
-     * as without this option, unless {@code verbatimModuleSyntax} is set, and a specifier that the code does not use
-     * at all is kept, so that a REPL can use it later.
+     * In ES mode, load imports with dynamic import and remove exports for use in a REPL. Keep unused bindings and remove type-only references unless {@code verbatimModuleSyntax} is set. The variables hold the values at load time.
+     * In CommonJS mode, move retained static side-effect loads ahead of executable statements while keeping explicit {@code require()} calls in place. Defaults to {@code false}.
      *
      * @since 0.1.0
      */

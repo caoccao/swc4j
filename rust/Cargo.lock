@@ -1119,6 +1119,7 @@ dependencies = [
  "jni",
  "log",
  "num-bigint",
+ "scoped-tls",
  "swc_ext",
 ]
 

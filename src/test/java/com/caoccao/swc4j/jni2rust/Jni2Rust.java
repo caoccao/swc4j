@@ -80,6 +80,7 @@ public class Jni2Rust<T> {
                     boolean isConstructor = executable instanceof Constructor;
                     boolean isPrimitive = !isConstructor && ((Method) executable).getReturnType().isPrimitive();
                     boolean isString = !isConstructor && ((Method) executable).getReturnType() == String.class;
+                    boolean isWtf8 = isString && executable.getName().startsWith("get") && isWtf8Field(executable.getName().substring(3));
                     boolean isVoid = !isConstructor && ((Method) executable).getReturnType() == Void.class;
                     String methodName = getExecutableName(executable);
                     String returnTypeName = isConstructor
@@ -133,7 +134,9 @@ public class Jni2Rust<T> {
                                     sb.append(options.getJavaTypeToRustTypeMap().get(parameterType.getName()));
                                 }
                             } else if (parameterType == String.class) {
-                                if (isOptional) {
+                                if (isConstructor && isWtf8Field(parameter.getName())) {
+                                    sb.append(isOptional ? "&Option<Wtf8Atom>" : "&Wtf8Atom");
+                                } else if (isOptional) {
                                     sb.append("&Option<String>");
                                 } else {
                                     sb.append("&str");
@@ -157,7 +160,9 @@ public class Jni2Rust<T> {
                         lines.add(String.format("  ) -> Result<%s>",
                                 options.getJavaTypeToRustTypeMap().get(((Method) executable).getReturnType().getName())));
                     } else if (isString) {
-                        if (jni2RustMethodUtils.isOptional()) {
+                        if (isWtf8) {
+                            lines.add("  ) -> Result<Wtf8Atom>");
+                        } else if (jni2RustMethodUtils.isOptional()) {
                             lines.add("  ) -> Result<Option<String>>");
                         } else {
                             lines.add("  ) -> Result<String>");
@@ -194,7 +199,11 @@ public class Jni2Rust<T> {
                                 }
                                 lines.add(String.format("    let %s = %s_to_jvalue!(%s);", name, parameterType.getName(), name));
                             } else if (parameterType == String.class) {
-                                if (isOptional) {
+                                if (isConstructor && isWtf8Field(parameter.getName())) {
+                                    lines.add(String.format(isOptional
+                                            ? "    let java_%s = %s.as_ref().map(|s| wtf8_to_jstring(env, s)).transpose()?.unwrap_or_default();"
+                                            : "    let java_%s = wtf8_to_jstring(env, %s)?;", name, name));
+                                } else if (isOptional) {
                                     lines.add(String.format("    let java_%s = optional_string_to_jstring!(env, &%s);", name, name));
                                 } else {
                                     lines.add(String.format("    let java_%s = string_to_jstring!(env, &%s);", name, name));
@@ -241,7 +250,9 @@ public class Jni2Rust<T> {
                         // Do nothing
                     } else if (isString) {
                         lines.add("    let java_return_value = return_value;");
-                        if (jni2RustMethodUtils.isOptional()) {
+                        if (isWtf8) {
+                            lines.add("    let return_value = jstring_to_wtf8(env, &java_return_value)?;");
+                        } else if (jni2RustMethodUtils.isOptional()) {
                             lines.add("    let return_value = jstring_to_optional_string!(env, java_return_value.as_raw())?;");
                         } else {
                             lines.add("    let return_value: Result<String> = jstring_to_string!(env, java_return_value.as_raw());");
@@ -433,6 +444,8 @@ public class Jni2Rust<T> {
         // methods
         methods.clear();
         Stream.of(clazz.getMethods())
+                // AST conversion reads spans through the base interface for every node.
+                .filter(method -> !method.getName().equals("getSpan") || method.getDeclaringClass() == clazz)
                 .filter(method -> AnnotationUtils.isAnnotationPresent(method, Jni2RustMethod.class))
                 .sorted(Comparator.comparing(Method::getName))
                 .forEach(methods::add);
@@ -453,6 +466,13 @@ public class Jni2Rust<T> {
 
     public boolean isCompletelyAuto() {
         return completelyAuto;
+    }
+
+    protected boolean isWtf8Field(String name) {
+        return Arrays.stream(clazz.getDeclaredFields())
+                .filter(field -> field.getName().equalsIgnoreCase(name))
+                .map(Jni2RustFieldUtils::new)
+                .anyMatch(field -> field.isWtf8Atom() || field.isComponentWtf8Atom());
     }
 
     public void setCompletelyAuto(boolean completelyAuto) {

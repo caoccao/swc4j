@@ -105,19 +105,7 @@ public final class BigIntLiteralProcessor extends BaseAstProcessor<Swc4jAstBigIn
             ClassWriter classWriter,
             Swc4jAstBigInt bigInt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        // Get signed value
-        BigInteger value = getSignedValue(bigInt);
-
-        // Check if we need to convert to primitive type
-        if (returnTypeInfo != null && returnTypeInfo.type() != ReturnType.OBJECT) {
-            // Generate BigInteger first, then convert to primitive
-            generateBigInteger(code, classWriter, value);
-            convertToPrimitive(code, classWriter, returnTypeInfo);
-        } else {
-            // Return as BigInteger object (default)
-            generateBigInteger(code, classWriter, value);
-        }
+        generateValue(code, classWriter, getSignedValue(bigInt), returnTypeInfo);
     }
 
     /**
@@ -149,6 +137,21 @@ public final class BigIntLiteralProcessor extends BaseAstProcessor<Swc4jAstBigIn
             // Call constructor: BigInteger(String)
             int constructorRef = cp.addMethodRef(ConstantJavaType.JAVA_MATH_BIGINTEGER, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;)V");
             code.invokespecial(constructorRef);
+        }
+    }
+
+    /**
+     * Emits a signed constant, including the result of folding a unary operator.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param value          the signed constant
+     * @param returnTypeInfo the requested return type
+     */
+    public void generateValue(CodeBuilder code, ClassWriter classWriter, BigInteger value, ReturnTypeInfo returnTypeInfo) {
+        generateBigInteger(code, classWriter, value);
+        if (returnTypeInfo != null && returnTypeInfo.type() != ReturnType.OBJECT) {
+            convertToPrimitive(code, classWriter, returnTypeInfo);
         }
     }
 

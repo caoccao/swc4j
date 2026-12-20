@@ -72,7 +72,7 @@ public class TestSanitizerStatementListChecker extends BaseTestSuiteCheckers {
                         Column: 1
                         Start: 0
                         End: 20""");
-        // The source comes from the source text, which has no byte order mark, as the spans do.
+        // Only the source excerpt needs an offset for the leading byte order mark.
         assertException(
                 "\uFEFFeval('x')",
                 SanitizerError.IdentifierNotAllowed,

@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use jni::objects::{Global, JClass, JMethodID, JObject, JStaticMethodID, JString};
 use jni::strings::{JNIStr, JNIString};
-use swc_ext::swc::atoms::wtf8::Wtf8;
+use swc_ext::swc::atoms::{wtf8::{Wtf8, Wtf8Buf}, Wtf8Atom};
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
 
@@ -65,7 +65,7 @@ macro_rules! call_as_double {
       Ok(java_object) => java_object
         .d()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -84,7 +84,7 @@ macro_rules! call_as_int {
       Ok(java_object) => java_object
         .i()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -96,7 +96,7 @@ macro_rules! call_as_object {
       Ok(java_object) => java_object
         .l()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -116,7 +116,7 @@ macro_rules! call_static_as_boolean {
       Ok(java_object) => java_object
         .z()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -137,7 +137,7 @@ macro_rules! call_static_as_int {
       Ok(java_object) => java_object
         .i()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -150,7 +150,7 @@ macro_rules! call_static_as_object {
       Ok(java_object) => java_object
         .l()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -206,6 +206,24 @@ macro_rules! optional_string_to_jstring {
   };
 }
 pub(crate) use optional_string_to_jstring;
+
+/// Reads the UTF-16 units directly, including unpaired surrogates.
+pub fn jstring_to_wtf8(env: &Env<'_>, value: &JObject<'_>) -> Result<Wtf8Atom> {
+  anyhow::ensure!(!value.is_null(), "Expected a Java string");
+  let value = env.as_cast::<JString>(value)?;
+  let raw = env.get_raw();
+  // Safety: the reference is a non-null java.lang.String. Its length
+  // is immutable and the buffer covers exactly that many UTF-16 units.
+  let units = unsafe {
+    let jni = &(**raw).v1_2;
+    let len = (jni.GetStringLength)(raw, value.as_raw());
+    let mut units = vec![0; len as usize];
+    (jni.GetStringRegion)(raw, value.as_raw(), 0, len, units.as_mut_ptr());
+    units
+  };
+  anyhow::ensure!(!env.exception_check(), "Could not read Java string");
+  Ok(Wtf8Atom::new(Wtf8Buf::from_ill_formed_utf16(&units)))
+}
 
 /// A Java string with the UTF-16 code units of a WTF-8 text, which may have
 /// unpaired surrogates, e.g. the value of the JavaScript string `'\ud800'`.

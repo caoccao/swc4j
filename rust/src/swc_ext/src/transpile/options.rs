@@ -133,7 +133,7 @@ pub struct TranspileOptions {
   pub imports_not_used_as_values: ImportsNotUsedAsValues,
   /// How JSX is transpiled. JSX stays as it is if `None`.
   pub jsx: Option<JsxRuntime>,
-  /// The module kind, or `None` to choose it by the media type.
+  /// The module kind, or `None` to choose it from the media type and surviving TypeScript assignments.
   pub module_kind: Option<ModuleKind>,
   /// Whether imports become `await import()` and exports are removed, so that
   /// the code runs as a script.
@@ -164,9 +164,7 @@ impl TranspileOptions {
     }
   }
 
-  /// The configuration of the TypeScript transform. CommonJS output has no
-  /// `import x = require()` or `export =` left, and ES output cannot have them,
-  /// so they are an error there, as in TypeScript.
+  /// CommonJS assignments are already lowered. ES mode diagnoses assignments that remain after TypeScript removes unused and type-only imports.
   pub(crate) fn typescript_config(&self, module_kind: ModuleKind) -> typescript::Config {
     typescript::Config {
       flow_syntax: false,

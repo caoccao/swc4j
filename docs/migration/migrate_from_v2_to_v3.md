@@ -45,15 +45,15 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
 * Fixed JSX text tokens, whose `getText()` returned the decoded text and `getValue()` the source text
 * Fixed BigInt tokens with a numeric separator or a binary, octal or hexadecimal prefix, e.g. `1_000n` or `0xFFn`, which threw `NumberFormatException`
 * Fixed the start and end of spans after a character outside the Basic Multilingual Plane, e.g. an emoji, which counted it as one Java char instead of two, so that `code.substring(start, end)` returned the wrong text
-* Fixed the spans that plugins receive for a file that starts with a byte order mark, which did not match the spans of the output
+* Plugins receive spans indexed against the source after removal of one leading BOM. Existing nodes retain their positions, comments and source mappings across edits. New nodes without source positions use dummy spans
 * Fixed the token after an HTML-style comment (`<!--`, or `-->` at the start of a line) or a merge conflict marker, which swc reads with the comment
   * The raw text of a string, a number or a BigInt, the name of an identifier and the text of a template had the comment in them, with or without `captureTokens`. The BigInt failed in Java, the template became broken JavaScript, and the identifier was another name, e.g. `<!-- c\nget` instead of `get`
   * A regular expression, a tagged template and the part of a template after `}` failed to parse or had the comment as their text, e.g. `x = <!-- c\n/a/g`
   * With `captureTokens`, a block comment after it that starts with a slash, e.g. `/*/ a */`, ended at its first star, which broke the next token
 * Fixed the line and the column of spans and of transform errors after a carriage return without a line feed, U+2028 and U+2029, which did not end a line
-* Fixed the values of string, template and JSX text tokens with an unpaired surrogate, e.g. `'\ud800'`, which became U+FFFD
-* Fixed BigInts with a binary, octal or hexadecimal prefix, e.g. `0xFFn`, which became `0n` when a plugin returned `true`
-* Fixed the source in the message of a sanitizer error in code that starts with a byte order mark, which was one character off
+* String, cooked template and JSX text values preserve unpaired UTF-16 surrogates such as `'\ud800'` in tokens, ASTs and plugin round trips
+* BigInt plugin edits keep the spelling, magnitude and sign consistent, including edits to zero. `setValue()` requires a nonnegative magnitude. Use a unary minus expression for a negative JavaScript value. Invalid numeric separators now produce a located parse error in every capture mode
+* Sanitizer and bytecode compiler errors retain the original input. Their detailed messages account for one leading byte order mark when extracting source excerpts. If you apply a span to the original input yourself, add one to both indices when the input starts with a byte order mark. Use the indices directly with `Swc4jParseOutput.getSourceText()`
 * Fixed syntax error messages
   * The last line of a code excerpt, after `...`, had the wrong number, because the lines that `...` stands for were not counted
   * A carriage return without a line feed, U+2028 and U+2029 did not end a line, so the line, the column and the excerpt were wrong
@@ -61,16 +61,17 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
 * Fixed `import x = A.B.C` in CommonJS output, which lost its last name
 * Fixed TypeScript CommonJS modules
   * A declaration of types, e.g. `import type` or `export type`, is removed. Before `import x = require()` or `export =`, it kept them as they were, and after them, it failed
-  * An ES import or export fails before `import x = require()` or `export =` as well, as it did after them, and the parse mode is `Script` either way. Declaration files, such as `.d.ts`, keep the parse mode of 2.x, where the first module declaration decides
+  * CommonJS output rejects ES value imports and exports that survive type stripping. A side-effect import becomes `require()`. Declaration files retain the 2.x parse-mode rule based on the first module declaration and emit no executable body
   * A declaration of types decides nothing, also `import type x = require()`, so the parse mode of a file whose only module declaration is that is `Module`. It was `Script`
-  * An alias, e.g. `import x = A.B`, makes a file CommonJS only without ES imports and exports, so `import A = B.C; export default A;` is an ES module. In a `.cts` file, it failed
+  * An internal alias such as `import x = A.B` can still give a file the `Script` parse mode. On its own it leaves `.ts` and `.tsx` output in ES mode, so automatic JSX uses an ES import. Choose `Cjs` to load the JSX runtime with `require()`. A `.cts` file with a surviving ES export such as `export default x` needs an explicit `Esm` target
   * CommonJS output of a module whose module declarations are all types, e.g. `import type { T } from "m"`, is a script, so that the JSX runtime is required instead of imported
   * `export default interface` and a namespace with only types are types too, so they are removed instead of failing
-  * An import or a re-export with only types, e.g. `import { type T } from "m"`, loads the module with `require()` if `importsNotUsedAsValues` is `Preserve` or `verbatimModuleSyntax` is set, as an ES module loads it. It was removed
+  * With `importsNotUsedAsValues=Preserve`, an import reduced to side effects, such as `import { type T } from "m"`, becomes `require("m")`. A re-export such as `export { type U } from "n"` is removed. With `verbatimModuleSyntax`, both modules load. Declaration-level `import type` and `export type` are erased in either mode
   * `export =` of a name that is only a type, e.g. an interface or a name of `import type`, is removed, as in TypeScript. It read a name that does not exist at runtime
   * `module.exports` is assigned at the end, as in TypeScript, so that `export = value;` before `const value = 1;` works. Several `export =` fail
-  * A top-level declaration of `require`, `exports` or `module` that the output refers to fails, as in TypeScript. It captured the references of the output, e.g. `module.exports = value` wrote to a local `module`. A `var` in a block or a loop counts too, and a top-level `const`, `let` or `class` of one of these names fails anyway, because Node.js passes them to every CommonJS module
-  * Without a module kind, a `.ts` or `.tsx` file with `import x = require()` or `export =` is CommonJS. With ES output, e.g. of a `.mts` file, they fail, as in TypeScript. They were kept as they were, which is not JavaScript
+  * A top-level declaration that would capture a generated reference to `require`, `exports` or `module` fails. This includes a `var` in a block or loop. Top-level lexical declarations also conflict with all five Node wrapper parameters, including `__filename` and `__dirname`
+  * CommonJS output rejects top-level `await`, `for await` and uses of `import.meta` with a source location. Dynamic `import()` and `await` in async functions still work
+  * By default, `.ts` and `.tsx` use CommonJS for an external `import x = require()` or `export =` that remains after type-only assignments are removed. ES output, including the default for `.mts`, reports an error for assignments that survive import elision. An unused or solely type-referenced import assignment can therefore disappear without an error. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the ES diagnostic
   * `import x = require()`, aliases such as `import x = A.B`, and `export =` in a declaration file, such as `.d.ts`, produce no code, as the rest of the file does
 * Fixed `varDeclImports`
   * The specifiers of types, e.g. `type T` in `import { type T } from "m"`, and `export type` re-exports were loaded at runtime. They are removed, as without `varDeclImports`
@@ -92,11 +93,13 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * `key` and `ref` with a literal in braces, e.g. `key={"a"}`, became HTML attributes. They go to `jsxAttr()`, as with a quoted value
   * A boolean attribute with a literal value, e.g. `disabled={0}` or `disabled=""`, was present whatever the value was. It is present only if the value is truthy, as with a variable, and without a value, e.g. `disabled`
   * With several `key` attributes, only the last one was evaluated. Each one is evaluated, and the last one is the key. As in the automatic runtime, the key is evaluated after the other attributes and the children
-  * A nested fragment that is empty or has only comments, e.g. `<><></></>`, was left to the classic runtime, which needs `React`. It is `null`, as an empty fragment is
+  * An empty standalone fragment renders nothing. At a component boundary, each fragment, including an empty fragment, occupies one child slot and uses the runtime’s `Fragment`
   * A quoted `key`, `ref` or dynamic attribute was written as its JSX text, so that a backslash or a line break broke the code, and an entity such as `&amp;` was not decoded
   * A component without props got `null` as props, which React fails on. It gets `{}`, as in the automatic runtime
   * A key after a spread, e.g. `<C {...p} key="k"/>`, lost to the key in the spread. Such an element is created with `createElement()`, as in the automatic runtime. A key without a value fails, as in the automatic runtime
-  * White space follows the rules of the automatic runtime. Only spaces and tabs are trimmed, and only at line breaks, so that a nonbreaking space, e.g. `&nbsp;`, and the spaces at the start of the first line and at the end of the last line stay. A quoted attribute value is kept as it is
+  * JSX line trimming preserves entity-encoded spaces and tabs as well as nonbreaking spaces. Template folding retains unpaired surrogate code units in expressions
+  * Arrays go directly to the renderer, so interpolating a frozen or shared array preserves its contents and avoids escaping strings twice
+  * The runtime handles form state, repeated props and boolean ARIA, data and enumerated attributes. Dynamic prop names are matched against the original JSX spelling, including names such as `xlink:href`
   * The children of a component keep their values, their types and their number, as in the automatic runtime, e.g. `<C>{1}{2}</C>` has `[1, 2]` instead of `"12"`. Only HTML elements become templates
   * The props of a runtime call keep their JSX names, e.g. `className` and `onClick`. HTML names, such as `class`, are only in templates
   * An element with a `children` attribute is created by the runtime, which renders it as the content. It became an HTML attribute

@@ -20,6 +20,7 @@ import com.caoccao.swc4j.sanitizer.exceptions.SanitizerError;
 import com.caoccao.swc4j.sanitizer.exceptions.SanitizerException;
 import com.caoccao.swc4j.sanitizer.options.SanitizerOptions;
 import com.caoccao.swc4j.utils.SimpleList;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -33,6 +34,20 @@ public class TestSanitizerSingleStatementChecker extends BaseTestSuiteCheckers {
                 .setKeywordExportEnabled(true)
                 .setKeywordImportEnabled(true)
                 .seal());
+    }
+
+    @Test
+    public void testByteOrderMark() {
+        for (String code : List.of("a();b();", "import a from 'a';", "#!/bin/js\na();", "eval('x')", "'😀' + eval('x')")) {
+            String input = "\uFEFF" + code;
+            SanitizerException plain = Assertions.catchThrowableOfType(SanitizerException.class, () -> checker.check(code));
+            SanitizerException prefixed = Assertions.catchThrowableOfType(SanitizerException.class, () -> checker.check(input));
+            Assertions.assertThat(prefixed.getDetailedMessage()).isEqualTo(plain.getDetailedMessage());
+            Assertions.assertThat(prefixed.getCodeString()).isEqualTo(input);
+            Assertions.assertThat(((BaseSanitizerChecker) checker).getCodeString()).isEqualTo(input);
+        }
+        SanitizerException exception = Assertions.catchThrowableOfType(SanitizerException.class, () -> checker.check("\uFEFF\uFEFFeval('x')"));
+        Assertions.assertThat(exception.getDetailedMessage()).contains("Source: eval\n", "Start: 1\nEnd: 5");
     }
 
     @Test

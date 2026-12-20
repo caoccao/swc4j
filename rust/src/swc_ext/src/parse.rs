@@ -21,7 +21,7 @@ use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
 use swc_common::{BytePos, GLOBALS, Globals, Mark};
 use swc_ecma_ast::{EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, TsModuleRef};
-use swc_ecma_parser::error::Error;
+use swc_ecma_parser::error::{Error, SyntaxError};
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
@@ -208,7 +208,7 @@ fn run_parser<I: Tokens>(parser: &mut Parser<I>, parse_mode: ParseMode) -> Resul
 /// analysis, for example to run plugins. It receives the text that the spans
 /// of the program refer to, which is the text without a byte order mark.
 ///
-/// Errors that the parser recovers from do not fail parsing. Transpiling
+/// Most errors that the parser recovers from do not fail parsing. Transpiling
 /// fails on the ones that would produce broken code.
 pub fn parse(
   params: ParseParams,
@@ -236,6 +236,14 @@ pub fn parse(
     errors,
     module_errors,
   } = output.map_err(to_diagnostic)?;
+  // A recovered literal can still carry invalid raw text. Reject it before
+  // token capture, plugin conversion or emission can expose that spelling.
+  if let Some(error) = errors
+    .iter()
+    .find(|error| matches!(error.kind(), SyntaxError::NumericSeparatorIsAllowedOnlyBetweenTwoDigits))
+  {
+    return Err(to_diagnostic(error.clone()));
+  }
   fix_skipped_lines(&mut program, &text);
   let tokens = captured.map(|captured| finish_tokens(&text, &program, captured));
   let globals = Arc::new(Globals::new());

@@ -20,11 +20,12 @@ use base64::Engine;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::source_map::SourceMapGenConfig;
 use swc_common::sync::Lrc;
-use swc_common::{FileName, SourceMap};
+use swc_common::{BytePos, FileName, LineCol, SourceMap};
 use swc_ecma_ast::Program;
 use swc_ecma_codegen::text_writer::JsWriter;
 use swc_ecma_codegen::{Config, Emitter, Node};
 
+use crate::ModuleSpecifier;
 use crate::parse::ES_VERSION;
 
 const INLINE_SOURCE_MAP_PREFIX: &str = "//# sourceMappingURL=data:application/json;base64,";
@@ -88,16 +89,10 @@ pub(crate) fn emit(
   if options.source_map == SourceMapOption::None {
     return Ok(EmittedSourceText { text, source_map: None });
   }
-  let mut map = vec![];
-  source_map
-    .build_source_map(
-      &mappings,
-      None,
-      SourceMapSettings {
-        inline_sources: options.inline_sources,
-      },
-    )
-    .to_writer(&mut map)?;
+  let map = SourceMapSettings {
+    inline_sources: options.inline_sources,
+  }
+  .encode(source_map, &mappings)?;
   if options.source_map == SourceMapOption::Separate {
     return Ok(EmittedSourceText {
       text,
@@ -128,5 +123,48 @@ impl SourceMapGenConfig for SourceMapSettings {
       FileName::Real(_) | FileName::Custom(_) => false,
       _ => true,
     }
+  }
+}
+
+/// Creates SWC's source file with exactly the buffer indexed by parser spans.
+/// SWC consumes a BOM on registration, but parsing already consumed one.
+pub fn source_map_for(specifier: &ModuleSpecifier, text: &str) -> Lrc<SourceMap> {
+  source_map_with_text(Lrc::new(FileName::Url(specifier.clone())), text.to_owned())
+}
+
+fn source_map_with_text(name: Lrc<FileName>, mut source: String) -> Lrc<SourceMap> {
+  let map = Lrc::new(SourceMap::default());
+  if source.starts_with('\u{feff}') {
+    source.insert(0, '\u{feff}');
+  }
+  map.new_source_file(name, source);
+  map
+}
+
+impl SourceMapSettings {
+  /// SWC's line table omits JS line and paragraph separators. For mapping
+  /// only, give each separator a newline with the same three-byte footprint
+  /// and put the unchanged source back into sourcesContent.
+  pub fn encode(self, map: &SourceMap, mappings: &[(BytePos, LineCol)]) -> Result<Vec<u8>> {
+    let source = map
+      .files()
+      .first()
+      .cloned()
+      .ok_or_else(|| anyhow::anyhow!("Missing source file"))?;
+    let inline_sources = self.inline_sources;
+    let result = if source.src.contains(['\u{2028}', '\u{2029}']) {
+      let text = source.src.replace(['\u{2028}', '\u{2029}'], "  \n");
+      let lines = source_map_with_text(source.name.clone(), text);
+      let mut result = lines.build_source_map(mappings, None, self);
+      if inline_sources && result.get_source_count() > 0 {
+        result.set_source_contents(0, Some(source.src.clone()));
+      }
+      result
+    } else {
+      map.build_source_map(mappings, None, self)
+    };
+    let mut buffer = vec![];
+    result.to_writer(&mut buffer)?;
+    Ok(buffer)
   }
 }

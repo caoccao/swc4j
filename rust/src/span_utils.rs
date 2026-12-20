@@ -160,6 +160,38 @@ impl ByteToIndexMap {
   }
 }
 
+// Scoped to one plugin reconstruction. Nested JNI calls restore the previous
+// mapping and parallel calls on other threads use their own source text.
+scoped_tls::scoped_thread_local!(static BYTE_POSITIONS: Vec<BytePos>);
+
+pub fn with_source_positions<T>(source: &str, read: impl FnOnce() -> T) -> T {
+  let mut positions = Vec::with_capacity(source.len() + 1);
+  for (byte, ch) in source.char_indices() {
+    positions.push(BytePos(byte as u32 + 1));
+    if ch.len_utf16() == 2 {
+      positions.push(BytePos(0)); // Inside a surrogate pair.
+    }
+  }
+  positions.push(BytePos(source.len() as u32 + 1));
+  BYTE_POSITIONS.set(&positions, read)
+}
+
+pub fn span_from_java(env: &mut Env<'_>, obj: JObject<'_>) -> Result<Span> {
+  let class = JAVA_CLASS_SPAN.get().unwrap();
+  let start = class.get_start(env, &obj)?;
+  let end = class.get_end(env, &obj)?;
+  delete_local_ref!(env, obj);
+  if start < 0 || end < start || !BYTE_POSITIONS.is_set() {
+    return Ok(Span::default());
+  }
+  Ok(BYTE_POSITIONS.with(|positions| {
+    match (positions.get(start as usize), positions.get(end as usize)) {
+      (Some(&lo), Some(&hi)) if lo.0 != 0 && hi.0 != 0 => Span::new(lo, hi),
+      _ => Span::default(),
+    }
+  }))
+}
+
 /* JavaSwc4jSpan Begin */
 #[allow(dead_code)]
 struct JavaSwc4jSpan {

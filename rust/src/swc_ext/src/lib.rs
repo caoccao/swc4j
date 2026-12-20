@@ -36,7 +36,7 @@ mod type_only;
 
 pub use comments::ParsedComments;
 pub use diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError};
-pub use emit::{EmitOptions, EmittedSourceText, SourceMapOption, SourceMapSettings};
+pub use emit::{EmitOptions, EmittedSourceText, SourceMapOption, SourceMapSettings, source_map_for};
 pub use media_type::MediaType;
 pub use parse::{ModuleSpecifier, ParseMode, ParseParams, ParsedSource, ProgramRef, parse};
 pub use tokens::TokenAndSpan;

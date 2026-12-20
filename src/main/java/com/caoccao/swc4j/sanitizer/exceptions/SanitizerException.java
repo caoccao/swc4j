@@ -41,8 +41,7 @@ public final class SanitizerException extends Exception {
      */
     private final Map<String, Object> parameters;
     /**
-     * The source code string, which is the source text that the span of the node refers to, without a byte order
-     * mark.
+     * The original code string, including any leading byte order mark.
      */
     private String codeString;
     /**
@@ -239,19 +238,22 @@ public final class SanitizerException extends Exception {
         String detailedMessage = getMessage();
         if (node != null) {
             Swc4jSpan span = node.getSpan();
-            if (StringUtils.isNotEmpty(codeString) && codeString.length() >= span.getEnd()) {
-                int start = span.getStart();
-                int end = Math.min(start + MAX_SOURCE_LENGTH, span.getEnd());
-                String source = codeString.substring(start, end);
-                source = source.replace("\r", "\\r");
-                source = source.replace("\n", "\\n");
-                detailedMessage += "\nSource: " + source;
+            int start = span.getStart();
+            int end = span.getEnd();
+            if (StringUtils.isNotEmpty(codeString)) {
+                // The parser skips one leading byte order mark when computing spans.
+                int offset = codeString.startsWith("\uFEFF") ? 1 : 0;
+                if (start >= 0 && start <= end && end <= codeString.length() - offset) {
+                    int length = Math.min(end - start, MAX_SOURCE_LENGTH);
+                    String source = codeString.substring(offset + start, offset + start + length);
+                    detailedMessage += "\nSource: " + source.replace("\r", "\\r").replace("\n", "\\n");
+                }
             }
             detailedMessage = detailedMessage
                     + "\nLine: " + span.getLine()
                     + "\nColumn: " + span.getColumn()
-                    + "\nStart: " + span.getStart()
-                    + "\nEnd: " + span.getEnd();
+                    + "\nStart: " + start
+                    + "\nEnd: " + end;
         }
         return detailedMessage;
     }

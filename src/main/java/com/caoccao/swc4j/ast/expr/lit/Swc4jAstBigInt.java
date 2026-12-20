@@ -132,9 +132,19 @@ public class Swc4jAstBigInt
                 digits = digits.substring(2);
             }
         }
-        // A numeric separator must be between two digits.
-        if (digits.startsWith("_") || digits.endsWith("_") || digits.contains("__")) {
-            throw new NumberFormatException("BigInt " + raw + " has a numeric separator that is not between digits");
+        if (digits.isEmpty() || (radix == 10 && digits.length() > 1 && digits.startsWith("0"))) {
+            throw new NumberFormatException("Invalid BigInt " + raw);
+        }
+        boolean afterDigit = false;
+        for (int i = 0; i < digits.length(); ++i) {
+            char c = digits.charAt(i);
+            if (c == '_' && afterDigit && i + 1 < digits.length()) {
+                afterDigit = false;
+            } else if (c <= 127 && Character.digit(c, radix) >= 0) {
+                afterDigit = true;
+            } else {
+                throw new NumberFormatException("Invalid BigInt " + raw);
+            }
         }
         return new BigInteger(digits.replace("_", ""), radix);
     }
@@ -231,8 +241,10 @@ public class Swc4jAstBigInt
      * @return the raw
      */
     public Swc4jAstBigInt setRaw(String raw) {
+        BigInteger parsed = parseRaw(raw);
         this.raw = Optional.ofNullable(raw);
-        value = parseRaw(raw);
+        value = parsed;
+        sign = parsed.signum() == 0 ? Swc4jAstBigIntSign.NoSign : Swc4jAstBigIntSign.Plus;
         return this;
     }
 
@@ -243,7 +255,9 @@ public class Swc4jAstBigInt
      * @return the sign
      */
     public Swc4jAstBigInt setSign(Swc4jAstBigIntSign sign) {
-        this.sign = AssertionUtils.notNull(sign, "Sign");
+        AssertionUtils.notNull(sign, "Sign");
+        this.sign = value.signum() == 0 ? Swc4jAstBigIntSign.NoSign
+                : sign == Swc4jAstBigIntSign.Minus ? sign : Swc4jAstBigIntSign.Plus;
         return this;
     }
 
@@ -251,10 +265,15 @@ public class Swc4jAstBigInt
      * Sets value.
      *
      * @param value the value
-     * @return the value
+     * @return this literal
+     * @throws IllegalArgumentException if the value is negative. Use a unary minus expression around a positive literal.
      */
     public Swc4jAstBigInt setValue(BigInteger value) {
-        this.value = AssertionUtils.notNull(value, "Value");
+        if (AssertionUtils.notNull(value, "Value").signum() < 0) {
+            throw new IllegalArgumentException("Use a unary minus expression for a negative BigInt");
+        }
+        this.value = value;
+        sign = value.signum() == 0 ? Swc4jAstBigIntSign.NoSign : Swc4jAstBigIntSign.Plus;
         raw = Optional.of(value.toString() + ISwc4jConstants.N);
         return this;
     }

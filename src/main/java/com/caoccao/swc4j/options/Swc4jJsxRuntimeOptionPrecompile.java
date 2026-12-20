@@ -31,7 +31,7 @@ public final class Swc4jJsxRuntimeOptionPrecompile extends Swc4jJsxRuntimeOption
     /**
      * Automatic.
      * <p>
-     * Its import source must export {@code jsx}, {@code jsxTemplate}, {@code jsxAttr} and {@code jsxEscape} from
+     * Its import source must export {@code jsx}, {@code Fragment}, {@code jsxTemplate}, {@code jsxAttr} and {@code jsxEscape} from
      * {@code <import source>/jsx-runtime}, as {@code preact/jsx-runtime} does, and {@code createElement} from
      * {@code <import source>}. React does not export the template functions, so the default import source
      * {@code react} works only if something such as an import map resolves {@code react/jsx-runtime} to a runtime
@@ -41,7 +41,7 @@ public final class Swc4jJsxRuntimeOptionPrecompile extends Swc4jJsxRuntimeOption
      */
     private Swc4jJsxRuntimeOptionAutomatic automatic;
     /**
-     * List of properties/attributes that should always be treated as dynamic.
+     * JSX prop names to pass to {@code jsxAttr()} in templates, using the source spelling including any namespace.
      *
      * @since 1.7.0
      */

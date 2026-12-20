@@ -298,15 +298,7 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                     if (bigInt.getSign() == Swc4jAstBigIntSign.Minus) {
                         value = value.negate();
                     }
-                    // Apply the unary minus operator
-                    value = value.negate();
-
-                    // Create a new BigInt with NoSign and the negated value
-                    Swc4jAstBigInt negatedBigInt = Swc4jAstBigInt.create();
-                    negatedBigInt.setValue(value);
-                    negatedBigInt.setSign(Swc4jAstBigIntSign.NoSign);
-
-                    compiler.getBigIntLiteralProcessor().generate(code, classWriter, negatedBigInt, returnTypeInfo);
+                    compiler.getBigIntLiteralProcessor().generateValue(code, classWriter, value.negate(), returnTypeInfo);
                 } else {
                     // For complex expressions, generate the expression first then negate
                     compiler.getExpressionProcessor().generate(code, classWriter, arg, null);
@@ -406,12 +398,7 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                     if (bigInt.getSign() == Swc4jAstBigIntSign.Minus) {
                         value = value.negate();
                     }
-                    value = value.not();
-
-                    Swc4jAstBigInt notBigInt = Swc4jAstBigInt.create();
-                    notBigInt.setValue(value);
-                    notBigInt.setSign(Swc4jAstBigIntSign.NoSign);
-                    compiler.getBigIntLiteralProcessor().generate(code, classWriter, notBigInt, returnTypeInfo);
+                    compiler.getBigIntLiteralProcessor().generateValue(code, classWriter, value.not(), returnTypeInfo);
                     return;
                 }
 

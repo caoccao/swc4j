@@ -25,7 +25,7 @@ use jni::{AttachGuard, Env};
 use swc_ext::swc::ast::{Module, Program, Script};
 
 use crate::jni_utils::*;
-use crate::span_utils::{ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
+use crate::span_utils::{with_source_positions, ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
 
 #[derive(Debug)]
 pub struct PluginHost {
@@ -65,7 +65,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_module) {
       Ok(result) => {
         if result {
-          let module = Module::from_java(env, &java_module);
+          let module = with_source_positions(s, || Module::from_java(env, &java_module));
           delete_local_ref!(env, java_module);
           Ok(*module?)
         } else {
@@ -92,7 +92,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_program) {
       Ok(result) => {
         if result {
-          let program = Program::from_java(env, &java_program);
+          let program = with_source_positions(s, || Program::from_java(env, &java_program));
           delete_local_ref!(env, java_program);
           Ok(*program?)
         } else {
@@ -119,7 +119,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_script) {
       Ok(result) => {
         if result {
-          let script = Script::from_java(env, &java_script);
+          let script = with_source_positions(s, || Script::from_java(env, &java_script));
           delete_local_ref!(env, java_script);
           Ok(*script?)
         } else {

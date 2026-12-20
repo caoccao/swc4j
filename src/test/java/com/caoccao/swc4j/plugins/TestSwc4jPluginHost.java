@@ -17,6 +17,10 @@
 package com.caoccao.swc4j.plugins;
 
 import com.caoccao.swc4j.BaseTestSuite;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstJsxText;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
+import com.caoccao.swc4j.ast.miscs.Swc4jAstTplElement;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitor;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitorResponse;
@@ -26,11 +30,13 @@ import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
 import com.caoccao.swc4j.options.Swc4jParseOptions;
 import com.caoccao.swc4j.options.Swc4jTransformOptions;
+import com.caoccao.swc4j.options.Swc4jTranspileOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
 import com.caoccao.swc4j.outputs.Swc4jTranspileOutput;
 import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.SimpleList;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +45,46 @@ import static org.assertj.core.api.Assertions.fail;
 
 
 public class TestSwc4jPluginHost extends BaseTestSuite {
+    // Decode the original line and UTF-16 column deltas from source map segments.
+    protected void assertLocations(String map) {
+        String mappings = map.split("\"mappings\":\"")[1].split("\"")[0];
+        int line = 0;
+        int column = 0;
+        boolean foundCall = false;
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        String[] segments = mappings.split("[;,]");
+        for (int i = 0; i < segments.length; i++) {
+            String segment = segments[i];
+            int field = 0;
+            int value = 0;
+            int shift = 0;
+            for (char c : segment.toCharArray()) {
+                int digit = alphabet.indexOf(c);
+                value |= (digit & 31) << shift;
+                shift += 5;
+                if (digit < 32) {
+                    int delta = (value >>> 1) * ((value & 1) == 0 ? 1 : -1);
+                    if (field == 2) {
+                        line += delta;
+                    } else if (field == 3) {
+                        column += delta;
+                    }
+                    ++field;
+                    shift = value = 0;
+                }
+            }
+            if (i == 0) {
+                assertThat(column).isEqualTo(1);
+            }
+            if (line == 1 && column == 0) {
+                foundCall = true;
+            }
+        }
+        assertThat(foundCall).as(map).isTrue();
+        assertThat(line).isEqualTo(1);
+        assertThat(column).as(map).isEqualTo(2); // x in y(x)
+    }
+
     @Test
     public void testParseModuleCount() {
         String code = "import a from 'a';";
@@ -93,10 +139,8 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
                 Swc4jParseOutput output = swc4j.parse(code, options);
                 assertThat(pluginSpan.get().getStart()).as(parseMode.name()).isEqualTo(0);
                 assertThat(pluginSpan.get().getEnd()).as(parseMode.name()).isEqualTo(4);
-                // A program that the plugin changed comes back without spans.
-                int end = modified ? 0 : 4;
                 assertThat(output.getProgram().getSpan().getStart()).as(parseMode.name()).isEqualTo(0);
-                assertThat(output.getProgram().getSpan().getEnd()).as(parseMode.name()).isEqualTo(end);
+                assertThat(output.getProgram().getSpan().getEnd()).as(parseMode.name()).isEqualTo(4);
             }
         }
     }
@@ -119,6 +163,60 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
             assertThat(e.getCause()).isInstanceOf(RuntimeException.class);
             assertThat(e.getCause().getMessage()).isEqualTo("Test");
         }
+    }
+
+    @Test
+    public void testPluginJsxTextUnits() throws Swc4jCoreException {
+        String code = "<C>&#xD800;a&#xDC00;&#x1F600;&#xFFFD;</C>";
+        String expected = "\ud800a\udc00\ud83d\ude00\ufffd";
+        var options = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Jsx).setCaptureAst(true).setPluginHost(program -> {
+            assertThat(program.find(Swc4jAstJsxText.class).get(0).getValue()).isEqualTo(expected);
+            return true;
+        });
+        var result = swc4j.parse(code, options);
+        assertThat(result.getProgram().find(Swc4jAstJsxText.class).get(0).getValue()).isEqualTo(expected);
+    }
+
+    @Test
+    public void testPluginLocations() throws Swc4jCoreException {
+        ISwc4jPluginHost plugin = program -> {
+            program.find(Swc4jAstBigInt.class).get(0).setRaw("3n");
+            return true;
+        };
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.JavaScript).setMinify(false).setKeepComments(true).setSourceMap(Swc4jSourceMapOption.Separate).setPluginHost(plugin);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript).setKeepComments(true).setSourceMap(Swc4jSourceMapOption.Separate).setPluginHost(plugin);
+        for (String newline : new String[]{"\n", "\r", "\r\n", "\u2028", "\u2029"}) {
+            String code = "\uFEFF\uFEFFconst x = ['😀', 1n]; // keep" + newline + "y(x);";
+            var js = swc4j.transform(code, transform);
+            var ts = swc4j.transpile(code, transpile);
+            assertThat(js.getCode()).contains("3n", "// keep", "y(x)");
+            assertThat(ts.getCode()).contains("3n", "// keep", "y(x)");
+            for (String map : new String[]{js.getSourceMap(), ts.getSourceMap()}) {
+                assertThat(map).contains("\uFEFFconst x", "// keep");
+                assertLocations(map);
+            }
+        }
+        Assertions.assertThatThrownBy(() -> swc4j.transpile("let a=1n; \n export = a; export = 2;", transpile))
+                .isInstanceOf(Swc4jCoreException.class).hasMessageContaining(":2:14");
+    }
+
+    @Test
+    public void testPluginStringUnits() throws Swc4jCoreException {
+        String literal = "\\ud800a\\udfff\\ud83d\\ude00\\ufffd\\0";
+        String code = "['" + literal + "', `" + literal + "`, 0n];";
+        String expected = "\ud800a\udfff\ud83d\ude00\ufffd\0";
+        ISwc4jPluginHost plugin = program -> {
+            assertThat(program.find(Swc4jAstStr.class).get(0).getValue()).isEqualTo(expected);
+            assertThat(program.find(Swc4jAstTplElement.class).get(0).getCooked()).contains(expected);
+            program.find(Swc4jAstBigInt.class).get(0).setRaw("2n");
+            return true;
+        };
+        var options = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
+        String output = swc4j.transform(code, options.setPluginHost(plugin)).getCode();
+        assertThat(output).contains("2n");
+        var parsed = swc4j.parse(output, new Swc4jParseOptions().setCaptureAst(true)).getProgram();
+        assertThat(parsed.find(Swc4jAstStr.class).get(0).getValue()).isEqualTo(expected);
+        assertThat(parsed.find(Swc4jAstTplElement.class).get(0).getCooked()).contains(expected);
     }
 
     @Test

@@ -385,12 +385,10 @@ public class TestCodeGen {
                                                     lines.add("    };");
                                                 } else if (innerClass == String.class) {
                                                     String optionalVar = String.format("optional_%s", arg);
-                                                    args.add("&" + optionalVar);
                                                     if (jni2RustFieldUtils.isComponentWtf8Atom()) {
-                                                        lines.add(String.format("    let %s = self.%s.as_ref().map(|node| node.to_string_lossy().into_owned());",
-                                                                optionalVar,
-                                                                arg));
+                                                        args.add("&self." + arg);
                                                     } else {
+                                                        args.add("&" + optionalVar);
                                                         lines.add(String.format("    let %s = self.%s.as_ref().map(|node| node.to_string());",
                                                                 optionalVar,
                                                                 arg));
@@ -492,8 +490,7 @@ public class TestCodeGen {
                                         lines.add(String.format("    let %s = self.%s;", arg, arg));
                                     } else if (fieldType == String.class) {
                                         if (jni2RustFieldUtils.isWtf8Atom()) {
-                                            args.add("&" + arg);
-                                            lines.add(String.format("    let %s = self.%s.to_string_lossy();", arg, arg));
+                                            args.add("&self." + arg);
                                         } else {
                                             args.add(arg);
                                             lines.add(String.format("    let %s = self.%s.as_str();", arg, arg));
@@ -537,7 +534,7 @@ public class TestCodeGen {
                                     StringUtils.toSnakeCase(rawName).toUpperCase()));
                         }
                         if (jni2RustClassUtils.isSpan()) {
-                            processLines.add("    let span = DUMMY_SP;");
+                            processLines.add("    let span = ast_span(env, jobj)?;");
                             initLines.add("      span,");
                         }
                         fields.forEach(field -> {
@@ -574,14 +571,15 @@ public class TestCodeGen {
                                                     javaVar));
                                             processLines.add(String.format("      Some(%s)", arg));
                                         } else if (Swc4jSpan.class.isAssignableFrom(innerClass)) {
-                                            processLines.add("      Some(DUMMY_SP)");
+                                            processLines.add(String.format("      let %s = optional_get(env, &%s)?;", javaVar, javaOptionalVar));
+                                            processLines.add(String.format("      Some(span_from_java(env, %s)?)", javaVar));
                                         } else if (innerClass == String.class) {
                                             processLines.add(String.format("      let %s = optional_get(env, &%s)?;",
                                                     javaVar,
                                                     javaOptionalVar));
-                                            processLines.add(String.format("      let %s: Result<String> = jstring_to_string!(env, %s.as_raw());",
-                                                    arg,
-                                                    javaVar));
+                                            processLines.add(String.format(jni2RustFieldUtils.isComponentWtf8Atom()
+                                                    ? "      let %s = jstring_to_wtf8(env, &%s);"
+                                                    : "      let %s: Result<String> = jstring_to_string!(env, %s.as_raw());", arg, javaVar));
                                             processLines.add(String.format("      let %s = %s?;",
                                                     arg,
                                                     arg));
@@ -638,9 +636,6 @@ public class TestCodeGen {
                                     }
                                 } else if (jni2RustFieldUtils.isComponentAtom()) {
                                     processLines.add(String.format("    let %s = %s.map(|%s| %s.into());",
-                                            arg, arg, arg, arg));
-                                } else if (jni2RustFieldUtils.isComponentWtf8Atom()) {
-                                    processLines.add(String.format("    let %s = %s.map(|%s| Wtf8Atom::new(%s));",
                                             arg, arg, arg, arg));
                                 }
                             } else if (List.class.isAssignableFrom(fieldType)) {
@@ -726,7 +721,8 @@ public class TestCodeGen {
                                         javaVar));
                                 processLines.add(String.format("    delete_local_ref!(env, %s);", javaVar));
                             } else if (Swc4jSpan.class.isAssignableFrom(fieldType)) {
-                                processLines.add(String.format("    let %s = DUMMY_SP;", arg));
+                                processLines.add(String.format("    let %s = java_class.%s(env, jobj)?;", javaVar, getterName));
+                                processLines.add(String.format("    let %s = span_from_java(env, %s)?;", arg, javaVar));
                             } else if (fieldType.isPrimitive() || fieldType == String.class) {
                                 processLines.add(String.format("    let %s = java_class.%s(env, jobj)?;",
                                         arg,
@@ -756,8 +752,6 @@ public class TestCodeGen {
                                 }
                             } else if (jni2RustFieldUtils.isAtom()) {
                                 processLines.add(String.format("    let %s = %s.into();", arg, arg));
-                            } else if (jni2RustFieldUtils.isWtf8Atom()) {
-                                processLines.add(String.format("    let %s = Wtf8Atom::new(%s);", arg, arg));
                             }
                             initLines.add(String.format("      %s,", arg));
                         });

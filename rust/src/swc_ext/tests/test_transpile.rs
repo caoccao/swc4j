@@ -70,11 +70,12 @@ fn precompile(skip_elements: &[&str], dynamic_props: &[&str], import_source: Opt
 fn test_precompile_text_and_expression() {
   let code = "const a = <div>Hello {name}!</div>;";
   let expected = r#"import { jsxTemplate as _jsxTemplate, jsxEscape as _jsxEscape } from "preact/jsx-runtime";
+const _jsxChild = (value)=>Array.isArray(value) ? value : _jsxEscape(value);
 const $$_tpl_1 = [
   "<div>Hello ",
   "!</div>"
 ];
-const a = _jsxTemplate($$_tpl_1, _jsxEscape(name));
+const a = _jsxTemplate($$_tpl_1, _jsxChild(name));
 "#;
   assert_eq!(
     expected,
@@ -151,6 +152,7 @@ const c = _jsx("div", {
 fn test_precompile_fragments() {
   let code = "const a = <></>;\nconst b = <>text</>;\nconst c = <><b>bold</b>{name}</>;";
   let expected = r#"import { jsxTemplate as _jsxTemplate, jsxEscape as _jsxEscape } from "react/jsx-runtime";
+const _jsxChild = (value)=>Array.isArray(value) ? value : _jsxEscape(value);
 const $$_tpl_1 = [
   "text"
 ];
@@ -160,7 +162,7 @@ const $$_tpl_2 = [
 ];
 const a = null;
 const b = _jsxTemplate($$_tpl_1);
-const c = _jsxTemplate($$_tpl_2, _jsxEscape(name));
+const c = _jsxTemplate($$_tpl_2, _jsxChild(name));
 "#;
   assert_eq!(
     expected,
@@ -225,7 +227,7 @@ const e = <div icon=<b/>/>;"#;
   // An element or a fragment as a value without braces is converted as a
   // prop, a spread child is spread into the children, and a void element
   // with children is a `_jsx()` call, as in the automatic runtime.
-  let expected = r#"import { jsx as _jsx, jsxTemplate as _jsxTemplate, jsxAttr as _jsxAttr, jsxEscape as _jsxEscape } from "custom/jsx-runtime";
+  let expected = r#"import { jsx as _jsx, jsxTemplate as _jsxTemplate, jsxAttr as _jsxAttr } from "custom/jsx-runtime";
 const $$_tpl_1 = [
   "OK"
 ];
@@ -244,9 +246,9 @@ const a = _jsx(C, {
   icon: _jsx(Icon, {}),
   footer: _jsxTemplate($$_tpl_1)
 });
-const b = _jsxTemplate($$_tpl_2, _jsxEscape([
+const b = _jsxTemplate($$_tpl_2, [
   ...xs
-]));
+]);
 const c = _jsx(C, {
   children: [
     "a",
@@ -465,13 +467,12 @@ const b = _jsx(C, {
 
 #[test]
 fn test_precompile_children_of_components() {
-  // Each child keeps its value and type, as in the automatic runtime, and only
-  // the list of a fragment is merged into the children.
+  // A fragment occupies one slot, including when its child is an array.
   let code = r#"const a = <C>{1}{2}</C>;
 const b = <C>{1}{/* c */}</C>;
 const c = <C>{false}{x}</C>;
 const d = <C><>{[a, b]}</>{c}</C>;"#;
-  let expected = r#"import { jsx as _jsx } from "custom/jsx-runtime";
+  let expected = r#"import { jsx as _jsx, Fragment as _Fragment } from "custom/jsx-runtime";
 const a = _jsx(C, {
   children: [
     1,
@@ -489,10 +490,12 @@ const c = _jsx(C, {
 });
 const d = _jsx(C, {
   children: [
-    [
-      a,
-      b
-    ],
+    _jsx(_Fragment, {
+      children: [
+        a,
+        b
+      ]
+    }),
     c
   ]
 });
@@ -578,11 +581,12 @@ console.log(1);
 import { jsxTemplate as _jsxTemplate, jsxEscape as _jsxEscape } from "custom/jsx-runtime";
 import x from "x";
 export { x };
+const _jsxChild = (value)=>Array.isArray(value) ? value : _jsxEscape(value);
 const $$_tpl_1 = [
   "<p>",
   "</p>"
 ];
-export default _jsxTemplate($$_tpl_1, _jsxEscape(x));
+export default _jsxTemplate($$_tpl_1, _jsxChild(x));
 "#;
   assert_eq!(expected, transpile("a.tsx", MediaType::Tsx, code, options()));
 }
@@ -1509,5 +1513,431 @@ fn test_source_maps_of_generated_code() {
     );
     assert!(source_map.contains("\"sourcesContent\":["), "{source_map}");
     assert!(source_map.contains("AAAA"), "{source_map}");
+  }
+}
+
+#[test]
+fn test_commonjs_hoists_aliases_and_erased_bindings() {
+  let emit = EmitOptions {
+    inline_sources: false,
+    remove_comments: true,
+    source_map: SourceMapOption::None,
+  };
+  for scope_analysis in [false, true] {
+    let run = |text: &str| {
+      let source = parse(
+        ParseParams {
+          specifier: ModuleSpecifier::parse("file:///a.cts").unwrap(),
+          text: text.to_owned(),
+          media_type: MediaType::Cts,
+          capture_tokens: false,
+          scope_analysis,
+        },
+        ParseMode::Program,
+        |program, _| program,
+      )
+      .unwrap();
+      source.transpile(&TranspileOptions::default(), &emit).unwrap().text
+    };
+    for stmt in [
+      "if (true) { var Foo = 3; }",
+      "for (var {Foo} of [{Foo:3}]) {}",
+      "{var [Foo] = [3]}",
+    ] {
+      let output = run(&format!("interface Foo {{}} {stmt} export = Foo;"));
+      assert!(output.ends_with("module.exports = Foo;\n"), "{output}");
+    }
+    assert!(!run("interface Foo {} function f() { var Foo = 3; } export = Foo;").contains("module.exports"));
+    assert_eq!(
+      "",
+      run("namespace A { export type B = string } import B = A.B; import C = B; export = C;")
+    );
+    let merged =
+      run("namespace A { export type B = string } namespace A { export const v = 3; } import C = A.v; export = C;");
+    let erased = run("namespace A { export type T=number; } namespace A {export const x=1;} import T=A.T; export = T;");
+    assert!(
+      !erased.contains("A.T") && !erased.contains("module.exports"),
+      "{erased}"
+    );
+    assert!(merged.contains("const C = A.v;"), "{merged}");
+    assert!(merged.contains("module.exports = C;\n"), "{merged}");
+    assert_eq!(
+      "module.exports = 1;\n",
+      run("namespace module { export type T = number } export = 1;")
+    );
+    assert_eq!("var module;\n", run("interface T {} export = T; var module;"));
+  }
+}
+
+#[test]
+fn test_declaration_files_have_no_executable_body() {
+  for media_type in [MediaType::Dts, MediaType::Dcts, MediaType::Dmts] {
+    for module_kind in [None, Some(ModuleKind::Esm), Some(ModuleKind::Cjs)] {
+      for var_decl_imports in [false, true] {
+        let options = TranspileOptions {
+          module_kind,
+          var_decl_imports,
+          ..Default::default()
+        };
+        for code in [
+          "import fs = require('fs'); export default fs;",
+          "import fs = require('fs'); export {fs};",
+          "import 'side'; declare const a:1; export = a;",
+          "export class C { m(): void; } export enum E { A } export * from 'lib';",
+          "declare class C {} declare enum E { A }",
+        ] {
+          assert_eq!("", transpile("a.d.ts", media_type, code, options.clone()), "{code}");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn test_import_assignment_module_selection() {
+  let code = "import fs = require('node:fs'); export type Stats = fs.Stats;";
+  let run = |code: &str, options| transpile("a.ts", MediaType::TypeScript, code, options);
+  assert_eq!("", run(code, Default::default()));
+  assert_eq!(
+    "export const n = 1;\n",
+    run(
+      "import fs = require('node:fs'); import Stats=fs.Stats; type A=Stats; export const n=1;",
+      Default::default()
+    )
+  );
+  assert_eq!(
+    "",
+    run(
+      "namespace X {export type T=number;} import T=X.T; export default T;",
+      Default::default()
+    )
+  );
+  assert_eq!(
+    "export const a = 1;\n",
+    run(&format!("{code} export const a = 1;"), Default::default())
+  );
+  assert_eq!(
+    "const a = 3;\n",
+    run(
+      "namespace X { export type T=number; } import T=X.T; const a:T=3;",
+      Default::default()
+    )
+  );
+  for options in [
+    TranspileOptions {
+      verbatim_module_syntax: true,
+      ..Default::default()
+    },
+    TranspileOptions {
+      imports_not_used_as_values: ImportsNotUsedAsValues::Preserve,
+      ..Default::default()
+    },
+  ] {
+    assert!(run(code, options).contains("require("));
+  }
+  assert!(run("import fs = require('node:fs'); fs.readFile();", Default::default()).contains("require("));
+  let esm = |code: &str, verbatim_module_syntax| {
+    transpile(
+      "a.mts",
+      MediaType::Mts,
+      code,
+      TranspileOptions {
+        verbatim_module_syntax,
+        ..Default::default()
+      },
+    )
+  };
+  assert_eq!("", esm(code, false));
+  assert_eq!("", esm("import fs = require('node:fs');", false));
+  assert!(esm(code, true).starts_with("error: Import assignment"));
+  assert!(esm("import fs = require('node:fs'); fs.readFile();", false).starts_with("error: Import assignment"));
+}
+
+#[test]
+fn test_commonjs_final_script_checks() {
+  for (media, module_kind) in [(MediaType::Cts, None), (MediaType::TypeScript, Some(ModuleKind::Cjs))] {
+    let run = |code: &str| {
+      transpile(
+        "a.cts",
+        media,
+        code,
+        TranspileOptions {
+          module_kind,
+          ..Default::default()
+        },
+      )
+    };
+    for code in [
+      "export const n: number = 4;",
+      "import { x } from 'lib'; console.log(x);",
+      "import x = require('x'); await x(); export = x;",
+      "for await (const x of xs) f(x);",
+      "function f() { return import.meta.url; }",
+      "namespace module { export const x = 1; } export = 1;",
+    ] {
+      let result = run(code);
+      assert!(
+        result.starts_with("error: SyntaxError:") && result.contains("file:///a.cts:1:"),
+        "{code} => {result}"
+      );
+    }
+    for name in ["__filename", "__dirname", "module", "require", "exports"] {
+      for prefix in ["", "export {};", "export = 1;"] {
+        let result = run(&format!("{prefix}const {name} = 1;"));
+        assert!(result.contains(&format!("Duplicate identifier '{name}'")), "{result}");
+      }
+      assert!(!run(&format!("function f() {{ const {name} = 1; }}")).starts_with("error:"));
+    }
+    assert!(run("async function f(){ await import('m'); }").contains("await import("));
+    assert!(run("export = 3; 'use strict'; f();").starts_with("('use strict');"));
+    assert!(run("'use client'; interface X {} 'use server'; f();").starts_with("'use client';\n('use server');"));
+  }
+}
+
+#[test]
+fn test_commonjs_jsx_after_type_stripping() {
+  let run = |code: &str, jsx| {
+    transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      code,
+      TranspileOptions {
+        jsx: Some(jsx),
+        module_kind: Some(ModuleKind::Cjs),
+        ..Default::default()
+      },
+    )
+  };
+  let code = "let a = 1;\n/** @jsx h */\nimport type { X } from 'm';\nconst x = <C/>;";
+  assert!(run(code, JsxRuntime::default()).contains("h(C, null)"));
+  let automatic = JsxRuntime::Automatic(Default::default());
+  assert!(run(code, automatic.clone()).starts_with("error: pragma cannot be set"));
+  for jsx in [automatic.clone(), precompile(&[], &[], None).jsx.unwrap()] {
+    for prefix in ["import { T } from 'm';", "export {};", "import 'side';"] {
+      let output = run(&format!("{prefix} const x: T = <C/>;"), jsx.clone());
+      assert!(
+        output.contains("require(\"react/jsx-runtime\")") && !output.contains("import "),
+        "{output}"
+      );
+      if prefix.contains("side") {
+        assert!(output.contains("require(\"side\")"));
+      }
+    }
+    assert!(run(&code.replace("@jsx h", "@jsxImportSource preact"), jsx).contains("require(\"preact/jsx-runtime\")"));
+  }
+  let output = transpile(
+    "a.tsx",
+    MediaType::Tsx,
+    "function C() {return null;} namespace N {export const x=1;} import X=N.x; const y=<C n={X}/>;",
+    TranspileOptions {
+      jsx: Some(automatic),
+      ..Default::default()
+    },
+  );
+  assert!(
+    output.starts_with("import ") && !output.contains("require("),
+    "{output}"
+  );
+}
+
+#[test]
+fn test_variable_imports_after_type_stripping() {
+  let options = TranspileOptions {
+    var_decl_imports: true,
+    ..Default::default()
+  };
+  let run = |code: &str, options| transpile("a.ts", MediaType::TypeScript, code, options);
+  for usage in [
+    "export type { Foo };",
+    "export { type Foo };",
+    "export default interface A extends Foo {}",
+    "declare class C extends Foo {}",
+  ] {
+    let code = format!("import {{ Foo }} from 'foo'; {usage}");
+    assert_eq!("", run(&code, options.clone()), "{usage}");
+    assert_eq!(
+      "await import(\"foo\");\n",
+      run(
+        &code,
+        TranspileOptions {
+          imports_not_used_as_values: ImportsNotUsedAsValues::Preserve,
+          ..options.clone()
+        }
+      )
+    );
+    assert!(
+      run(
+        &code,
+        TranspileOptions {
+          verbatim_module_syntax: true,
+          ..options.clone()
+        }
+      )
+      .contains("const { Foo }")
+    );
+  }
+  for code in [
+    "import { Foo } from 'foo'; export {Foo as F}; type T=Foo;",
+    "import * as Foo from 'foo'; export {Foo}; type T=Foo.T;",
+  ] {
+    assert_eq!(1, run(code, options.clone()).matches("await import(").count());
+  }
+  let output = run(
+    "namespace N {export const x=1;} export import y = N.x; export const z=y;",
+    options.clone(),
+  );
+  assert!(
+    output.contains("const y = N.x;") && output.contains("const z = y;") && !output.contains("export "),
+    "{output}"
+  );
+  for code in [
+    "import {x} from 'm'; type X = typeof x; 'use server'; f();",
+    "interface X {} 'use server'; f();",
+    "export default 'use server' as const; f();",
+  ] {
+    let output = run(code, options.clone());
+    assert!(output.starts_with("('use server');"), "{output}");
+  }
+  for class in ["class {} as any", "(class {})!", "class {} satisfies Object"] {
+    let output = run(&format!("export default ({class});"), options.clone());
+    assert!(output.contains("default: class"), "{output}");
+  }
+  let jsx = Some(JsxRuntime::default());
+  for (name, code) in [
+    ("React", "import React from 'm'; const c: React.ReactElement=<div/>;"),
+    (
+      "h",
+      "/** @jsx h */ import {h} from 'm'; type T=typeof h; const c=<div/>;",
+    ),
+    (
+      "F",
+      "/** @jsxFrag F */ import {F} from 'm'; type T=typeof F; const c=<>x</>;",
+    ),
+  ] {
+    let output = transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      code,
+      TranspileOptions {
+        jsx: jsx.clone(),
+        ..options.clone()
+      },
+    );
+    assert!(output.contains("await import(") && output.contains(name), "{output}");
+  }
+  for import in ["import {a} from 'a'", "import a from 'a'"] {
+    let output = transpile_with(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("{import} // trailing\nconsole.log(a);"),
+      options.clone(),
+      EmitOptions {
+        inline_sources: false,
+        remove_comments: false,
+        source_map: SourceMapOption::None,
+      },
+    );
+    assert!(output.contains("await import(\"a\"); // trailing\n"), "{output}");
+  }
+  let output = transpile(
+    "a.cts",
+    MediaType::Cts,
+    "'use client'; init(); import {type T} from 'register'; require('local'); export {type U} from 'more'; export = 1;",
+    TranspileOptions {
+      verbatim_module_syntax: true,
+      ..options
+    },
+  );
+  assert_eq!(
+    "'use client';\nrequire(\"register\");\nrequire(\"more\");\ninit();\nrequire('local');\nmodule.exports = 1;\n",
+    output
+  );
+}
+
+#[test]
+fn test_precompile_runtime_managed_values() {
+  let run = |code: &str| transpile("a.tsx", MediaType::Tsx, code, precompile(&[], &[], Some("preact")));
+  for code in [
+    "<textarea value='x'/>",
+    "<textarea value={v}/>",
+    "<input defaultValue='x' defaultChecked/>",
+    "<input defaultValue={v} defaultChecked={b}/>",
+    "<select value='b'><option value='b'>B</option></select>",
+    "<select value={v}><optgroup><option value={v}>V</option></optgroup></select>",
+    "<div aria-hidden={false} aria-expanded={true} data-a={b} draggable={false}/>",
+    "<div id='a' id='b'/>",
+    "<div id={a()} id={b()}/>",
+    "<div className='a' class='b'/>",
+  ] {
+    let output = run(code);
+    assert!(
+      output.contains("jsx as _jsx") && !output.contains("jsxTemplate"),
+      "{code} => {output}"
+    );
+  }
+  let output = run("const v = <C><></><>{1}{2}</>{3}</C>;");
+  assert_eq!(2, output.matches("_jsx(_Fragment,").count(), "{output}");
+  let output = run("const a = Object.freeze(['&']); const v = <div>{a}{a}{...a}{get()}</div>;");
+  assert_eq!(1, output.matches("get()").count());
+  assert_eq!(2, output.matches("_jsxChild(a)").count());
+  assert!(
+    output.contains("Array.isArray(value) ? value : _jsxEscape(value)") && !output.contains("_jsxEscape(["),
+    "{output}"
+  );
+}
+
+#[test]
+fn test_precompile_keys_and_namespaced_dynamic_props() {
+  let run = |code: &str| {
+    transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      code,
+      precompile(
+        &[],
+        &["key", "xlink:href", "custom:Mixed", "aria-hidden"],
+        Some("preact"),
+      ),
+    )
+  };
+  for code in [
+    "<div key/>",
+    "<C key/>",
+    "<div><span key/></div>",
+    "<div {...props} key/>",
+  ] {
+    let output = run(code);
+    assert!(
+      output.starts_with("error: The value of property 'key' should not be empty at file:///a.tsx:1:"),
+      "{output}"
+    );
+  }
+  let output = run("<svg><use xlink:href='#a' custom:Mixed='b'/></svg>");
+  assert!(
+    output.contains("_jsxAttr(\"xlink:href\", \"#a\")") && output.contains("_jsxAttr(\"custom:Mixed\", \"b\")"),
+    "{output}"
+  );
+  let output = run("<div aria-hidden={flag}/>");
+  assert!(
+    output.contains("jsx as _jsx") && !output.contains("jsxAttr"),
+    "{output}"
+  );
+}
+
+#[test]
+fn test_precompile_surrogates_and_entity_spaces() {
+  let run = |code: &str| transpile("a.tsx", MediaType::Tsx, code, precompile(&[], &[], Some("preact")));
+  let output = run(r#"export default <div id={"\uD800"}>{"\uD800"}{"\uDC00"}</div>;"#);
+  assert!(!output.contains('\u{fffd}'), "{output}");
+  assert_eq!(2, output.to_uppercase().matches("\\UD800").count(), "{output}");
+  assert_eq!(1, output.to_uppercase().matches("\\UDC00").count(), "{output}");
+  for (text, expected) in [
+    ("hi&#32;\n there", "hi  there"),
+    ("hi\n &#x20;there", "hi  there"),
+    ("hi&#9;\n there", "hi\t there"),
+    ("hi\n &#9;there", "hi \tthere"),
+  ] {
+    let output = run(&format!("const x=<C>{text}</C>; const y=<p>{text}</p>;"));
+    assert_eq!(2, output.matches(expected).count(), "{output}");
   }
 }
