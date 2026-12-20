@@ -47,90 +47,90 @@
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j</artifactId> <!-- Must Have -->
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-android-arm</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-android-arm64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-android-x86</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-android-x86_64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-linux-arm64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-linux-x86_64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-macos-arm64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-macos-x86_64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-windows-arm64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 <dependency>
     <groupId>com.caoccao.javet</groupId>
     <artifactId>swc4j-windows-x86_64</artifactId>
-    <version>2.4.0</version>
+    <version>3.0.0</version>
 </dependency>
 ```
 
 #### Gradle Kotlin DSL
 
 ```kotlin
-implementation("com.caoccao.javet:swc4j:2.4.0") // Must Have
-implementation("com.caoccao.javet:swc4j-android-arm:2.4.0")
-implementation("com.caoccao.javet:swc4j-android-arm64:2.4.0")
-implementation("com.caoccao.javet:swc4j-android-x86:2.4.0")
-implementation("com.caoccao.javet:swc4j-android-x86_64:2.4.0")
-implementation("com.caoccao.javet:swc4j-linux-arm64:2.4.0")
-implementation("com.caoccao.javet:swc4j-linux-x86_64:2.4.0")
-implementation("com.caoccao.javet:swc4j-macos-arm64:2.4.0")
-implementation("com.caoccao.javet:swc4j-macos-x86_64:2.4.0")
-implementation("com.caoccao.javet:swc4j-windows-arm64:2.4.0")
-implementation("com.caoccao.javet:swc4j-windows-x86_64:2.4.0")
+implementation("com.caoccao.javet:swc4j:3.0.0") // Must Have
+implementation("com.caoccao.javet:swc4j-android-arm:3.0.0")
+implementation("com.caoccao.javet:swc4j-android-arm64:3.0.0")
+implementation("com.caoccao.javet:swc4j-android-x86:3.0.0")
+implementation("com.caoccao.javet:swc4j-android-x86_64:3.0.0")
+implementation("com.caoccao.javet:swc4j-linux-arm64:3.0.0")
+implementation("com.caoccao.javet:swc4j-linux-x86_64:3.0.0")
+implementation("com.caoccao.javet:swc4j-macos-arm64:3.0.0")
+implementation("com.caoccao.javet:swc4j-macos-x86_64:3.0.0")
+implementation("com.caoccao.javet:swc4j-windows-arm64:3.0.0")
+implementation("com.caoccao.javet:swc4j-windows-x86_64:3.0.0")
 ```
 
 #### Gradle Groovy DSL
 
 ```groovy
-implementation 'com.caoccao.javet:swc4j:2.4.0' // Must Have
-implementation 'com.caoccao.javet:swc4j-android-arm:2.4.0'
-implementation 'com.caoccao.javet:swc4j-android-arm64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-android-x86:2.4.0'
-implementation 'com.caoccao.javet:swc4j-android-x86_64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-linux-arm64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-linux-x86_64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-macos-arm64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-macos-x86_64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-windows-arm64:2.4.0'
-implementation 'com.caoccao.javet:swc4j-windows-x86_64:2.4.0'
+implementation 'com.caoccao.javet:swc4j:3.0.0' // Must Have
+implementation 'com.caoccao.javet:swc4j-android-arm:3.0.0'
+implementation 'com.caoccao.javet:swc4j-android-arm64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-android-x86:3.0.0'
+implementation 'com.caoccao.javet:swc4j-android-x86_64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-linux-arm64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-linux-x86_64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-macos-arm64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-macos-x86_64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-windows-arm64:3.0.0'
+implementation 'com.caoccao.javet:swc4j-windows-x86_64:3.0.0'
 ```
 
 ### Transpile

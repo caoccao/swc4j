@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "swc4j"
-version = "2.4.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "base64",

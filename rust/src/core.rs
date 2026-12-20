@@ -25,7 +25,7 @@ use swc::common::util::take::Take;
 
 use crate::{enums, options, outputs, plugin_utils};
 
-const VERSION: &str = "2.4.0";
+const VERSION: &str = "3.0.0";
 
 fn parse_by_mode(
   parse_params: ParseParams,

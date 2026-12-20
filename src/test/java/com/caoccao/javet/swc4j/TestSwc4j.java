@@ -23,6 +23,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestSwc4j extends BaseTestSuite {
     @Test
     public void testGetVersion() {
-        assertThat(swc4j.getVersion()).isEqualTo("2.4.0");
+        assertThat(swc4j.getVersion()).isEqualTo("3.0.0");
     }
 }
