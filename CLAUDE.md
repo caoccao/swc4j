@@ -181,4 +181,5 @@ Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To chang
 - Java classes use comprehensive Javadoc
 - Rust code uses standard rustfmt formatting
 - Rust code must not catch panics. A panic is a bug to fix in the code that panics. `rust/clippy.toml` disallows `std::panic::catch_unwind`, and both crates deny it, so `cargo clippy` fails on it. Only tests may catch panics, for example for troubleshooting.
+- `lib.rs` and `mod.rs` contain no implementation. They only declare modules and re-export items, and the code lives in files of its own, such as `rust/src/swc_ext/src/transpile/transpiler.rs`. swc4j's `rust/src/lib.rs`, which holds the JNI entry points, is an exception for now.
 - No `import static`

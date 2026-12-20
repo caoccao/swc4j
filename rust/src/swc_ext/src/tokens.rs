@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 use std::mem;
 
-use swc_atoms::Wtf8Atom;
+use swc_atoms::{Atom, Wtf8Atom};
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::{EsVersion, JSXClosingElement, JSXClosingFragment, JSXOpeningElement, JSXOpeningFragment, Program};
 use swc_ecma_parser::error::Error;
@@ -157,6 +157,7 @@ impl<I: Tokens> Tokens for CapturingTokens<I> {
     fn syntax(&self) -> SyntaxFlags;
     fn target(&self) -> EsVersion;
     fn read_string(&self, span: Span) -> &str;
+    fn read_atom(&self, span: Span) -> Atom;
     fn start_pos(&self) -> BytePos;
     fn end_pos(&self) -> BytePos;
     fn has_errors(&self) -> bool;

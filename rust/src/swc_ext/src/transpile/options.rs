@@ -169,12 +169,4 @@ impl TranspileOptions {
       verbatim_module_syntax: self.verbatim_module_syntax,
     }
   }
-
-  pub(crate) fn tsx_config(&self) -> typescript::TsxConfig {
-    let classic = self.jsx.as_ref().and_then(JsxRuntime::classic);
-    typescript::TsxConfig {
-      pragma: classic.map(|classic| classic.factory.clone().into()),
-      pragma_frag: classic.map(|classic| classic.fragment_factory.clone().into()),
-    }
-  }
 }

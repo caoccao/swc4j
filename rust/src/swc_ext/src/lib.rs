@@ -28,6 +28,7 @@ mod diagnostics;
 mod emit;
 mod media_type;
 mod parse;
+pub mod swc;
 mod tokens;
 mod transpile;
 
@@ -35,24 +36,9 @@ pub use comments::ParsedComments;
 pub use diagnostics::{ParseDiagnostic, ParseDiagnosticsError};
 pub use emit::{EmitOptions, EmittedSourceText, SourceMapOption, SourceMapSettings};
 pub use media_type::MediaType;
-pub use parse::{ParseMode, ParseParams, ParsedSource, ProgramRef, parse};
+pub use parse::{ModuleSpecifier, ParseMode, ParseParams, ParsedSource, ProgramRef, parse};
 pub use tokens::TokenAndSpan;
 pub use transpile::{
   DecoratorsTranspileOption, ImportsNotUsedAsValues, JsxAutomaticOptions, JsxClassicOptions, JsxPrecompileOptions,
   JsxRuntime, ModuleKind, TranspileOptions,
 };
-
-/// The specifier of a source file, such as `file:///main.ts`.
-pub type ModuleSpecifier = url::Url;
-
-/// The swc crates that swc4j uses directly.
-pub mod swc {
-  pub use swc_atoms as atoms;
-  pub use swc_common as common;
-  pub use swc_ecma_ast as ast;
-  pub use swc_ecma_codegen as codegen;
-  pub mod parser {
-    pub use swc_ecma_parser::error;
-    pub use swc_ecma_parser::unstable::{Token, TokenValue};
-  }
-}

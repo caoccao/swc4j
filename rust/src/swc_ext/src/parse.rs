@@ -28,7 +28,10 @@ use swc_ecma_transforms_base::resolver;
 
 use crate::diagnostics::ParseDiagnostic;
 use crate::tokens::{CapturingTokens, TokenAndSpan, finish_tokens};
-use crate::{MediaType, ModuleSpecifier, ParsedComments};
+use crate::{MediaType, ParsedComments};
+
+/// The specifier of a source file, such as `file:///main.ts`.
+pub type ModuleSpecifier = url::Url;
 
 /// The language version that the parser accepts and the code generator writes.
 pub(crate) const ES_VERSION: EsVersion = EsVersion::Es2021;
