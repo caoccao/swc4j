@@ -66,7 +66,7 @@ The kind of module being transpiled. Defaults to being derived from the media ty
 
 ### Var Decl Imports
 
-Should import declarations be transformed to variable declarations using a dynamic import. This is useful for import and export declaration support in script contexts such as the Deno REPL. Defaults to `false`.
+Should import declarations be transformed to variable declarations using a dynamic import. This is useful for import and export declaration support in script contexts such as a REPL. Defaults to `false`.
 
 ### Verbatim Module Syntax
 

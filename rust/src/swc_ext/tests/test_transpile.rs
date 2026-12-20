@@ -166,7 +166,7 @@ const c = _jsxTemplate($$_tpl_2, _jsxEscape(name));
 
 #[test]
 fn test_precompile_skip_elements_and_dynamic_props() {
-  // A dynamic property with an expression as its value made deno_ast panic.
+  // 2.4.0 panicked on a dynamic property with an expression as its value.
   let code = r#"const a = <main class={cls} hidden><a href="/">home</a></main>;"#;
   let expected = r#"import { jsx as _jsx, jsxTemplate as _jsxTemplate, jsxAttr as _jsxAttr } from "react/jsx-runtime";
 const $$_tpl_1 = [
@@ -227,7 +227,7 @@ export import path = require("path");
 import type t = require("t");
 import deep = A.B.C;
 export = { fs, path, deep };"#;
-  // deno_ast dropped the last name of `A.B.C`.
+  // 2.4.0 dropped the last name of `A.B.C`.
   let expected = r#"const fs = require("fs");
 const path = require("path");
 exports.path = path;
@@ -289,7 +289,12 @@ fn test_recovered_errors_that_prevent_transpiling() {
 #[test]
 #[should_panic(expected = "assignment-target wrappers must contain an assignable expression")]
 fn test_swc_panic_on_assignment_to_parenthesized_call() {
-  transpile("a.js", MediaType::JavaScript, "(f()) += 1;", TranspileOptions::default());
+  transpile(
+    "a.js",
+    MediaType::JavaScript,
+    "(f()) += 1;",
+    TranspileOptions::default(),
+  );
 }
 
 #[test]
