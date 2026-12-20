@@ -18,12 +18,12 @@
 use std::sync::OnceLock;
 
 use anyhow::{Error, Result};
-use deno_ast::swc::common::comments::Comment;
-use deno_ast::MultiThreadedComments;
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
+use swc_ext::swc::common::comments::Comment;
+use swc_ext::ParsedComments;
 
 use crate::jni_utils::*;
 use crate::span_utils::{ByteToIndexMap, ToJavaWithMap};
@@ -47,7 +47,7 @@ impl ToJavaWithMap<ByteToIndexMap> for Comment {
   }
 }
 
-impl ToJavaWithMap<ByteToIndexMap> for MultiThreadedComments {
+impl ToJavaWithMap<ByteToIndexMap> for ParsedComments {
   fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
   where
     'local: 'a,
@@ -215,7 +215,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
 
 pub fn comments_new<'local, 'a>(
   env: &mut Env<'local>,
-  comments: &MultiThreadedComments,
+  comments: &ParsedComments,
   map: &ByteToIndexMap,
 ) -> Result<JObject<'a>>
 where

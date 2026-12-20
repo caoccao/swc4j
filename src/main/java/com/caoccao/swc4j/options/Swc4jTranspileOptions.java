@@ -82,7 +82,7 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     /**
      * Should import declarations be transformed to variable declarations using
      * a dynamic import. This is useful for import and export declaration support
-     * in script contexts such as the Deno REPL.  Defaults to `false`.
+     * in script contexts such as a REPL.  Defaults to `false`.
      *
      * @since 0.1.0
      */

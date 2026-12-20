@@ -15,18 +15,18 @@
 * limitations under the License.
 */
 
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use deno_ast::swc::atoms::Atom;
-use deno_ast::swc::common::source_map::SmallPos;
-use deno_ast::swc::parser::error::Error;
-use deno_ast::swc::parser::token::{IdentLike, Token, TokenAndSpan, Word};
 use jni::objects::{Global, JClass, JObject, JStaticMethodID};
-use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
+use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::common::source_map::SmallPos;
+use swc_ext::swc::common::Span;
+use swc_ext::swc::parser::error::Error;
+use swc_ext::swc::parser::{Token, TokenValue};
+use swc_ext::TokenAndSpan;
 
 use crate::enums::*;
 use crate::jni_utils::*;
@@ -721,6 +721,143 @@ pub fn init<'local>(env: &mut Env<'local>) {
   }
 }
 
+/// A token with the fields that swc4j passes to Java.
+#[derive(Debug, Clone)]
+pub enum Swc4jToken {
+  AssignOperator(TokenType),
+  BigInt { raw: String },
+  BinaryOperator(TokenType),
+  Error { text: String, error: Error },
+  False,
+  GenericOperator(TokenType),
+  /// A word with a special meaning in some places, such as `async` or `type`.
+  IdentKnown(String),
+  IdentOther(String),
+  JsxTagName(String),
+  JsxTagText { raw: String, value: String },
+  Keyword(TokenType),
+  Null,
+  Num { raw: String, value: f64 },
+  Regex { text: String, value: String, flags: String },
+  Shebang { text: String, value: String },
+  Str { raw: String, value: String },
+  Template { raw: String, cooked: Option<String> },
+  True,
+  Unknown { text: String },
+}
+
+/// The text of a byte range given in swc positions, which start at 1.
+fn source_slice(source_text: &str, lo: u32, hi: u32) -> &str {
+  source_text
+    .get((lo as usize).saturating_sub(1)..(hi as usize).saturating_sub(1))
+    .unwrap_or_default()
+}
+
+/// The word at the end of a text.
+fn last_word(text: &str) -> &str {
+  text
+    .rfind(|c: char| !c.is_ascii_alphanumeric())
+    .map_or(text, |index| &text[index + 1..])
+}
+
+/// Converts a captured token to the token that Java receives.
+///
+/// The words that were known identifiers before 3.0.0 stay known, and the
+/// words that swc added to its list, `constructor`, `out`, `override` and
+/// `module`, stay other identifiers. A reserved word written with Unicode
+/// escapes is an identifier, except `let` and `yield`, which keep their type.
+pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4jToken {
+  let token = token_and_span.token;
+  let (lo, hi) = (token_and_span.span.lo.to_u32(), token_and_span.span.hi.to_u32());
+  let text = source_slice(source_text, lo, hi);
+  let word = match &token_and_span.value {
+    Some(TokenValue::Word(word)) => Some(word.to_string()),
+    _ => None,
+  };
+  if let Some(token_type) = TokenType::parse_by_keyword(token) {
+    return match word {
+      Some(word) if !matches!(token, Token::Let | Token::Yield) => Swc4jToken::IdentOther(word),
+      _ => Swc4jToken::Keyword(token_type),
+    };
+  }
+  if let Some(token_type) = TokenType::parse_by_binary_operator(token) {
+    return Swc4jToken::BinaryOperator(token_type);
+  }
+  if let Some(token_type) = TokenType::parse_by_assign_operator(token) {
+    return Swc4jToken::AssignOperator(token_type);
+  }
+  if let Some(token_type) = TokenType::parse_by_generic_operator(token) {
+    return Swc4jToken::GenericOperator(token_type);
+  }
+  let value = token_and_span.value.as_ref();
+  match token {
+    Token::Null | Token::True | Token::False if word.is_some() => Swc4jToken::IdentOther(word.unwrap_or_default()),
+    Token::Null => Swc4jToken::Null,
+    Token::True => Swc4jToken::True,
+    Token::False => Swc4jToken::False,
+    Token::Constructor | Token::Out | Token::Override | Token::Module | Token::Ident => {
+      Swc4jToken::IdentOther(word.unwrap_or_else(|| text.to_owned()))
+    }
+    // The span of a word after an HTML-style comment (`<!--`) includes the comment.
+    token if token.is_known_ident() => Swc4jToken::IdentKnown(word.unwrap_or_else(|| last_word(text).to_owned())),
+    Token::Str => Swc4jToken::Str {
+      raw: text.to_owned(),
+      value: match value {
+        Some(TokenValue::Str(value)) => value.to_string_lossy().into_owned(),
+        _ => text.to_owned(),
+      },
+    },
+    Token::Num => Swc4jToken::Num {
+      raw: text.to_owned(),
+      value: match value {
+        Some(TokenValue::Num(value)) => *value,
+        _ => f64::NAN,
+      },
+    },
+    Token::BigInt => Swc4jToken::BigInt { raw: text.to_owned() },
+    Token::Regex => {
+      // The value is the position of the closing slash.
+      let end = match value {
+        Some(TokenValue::Regex(end)) => end.to_u32(),
+        _ => hi,
+      };
+      Swc4jToken::Regex {
+        text: text.to_owned(),
+        value: source_slice(source_text, lo + 1, end).to_owned(),
+        flags: source_slice(source_text, end + 1, hi).to_owned(),
+      }
+    }
+    Token::Template => Swc4jToken::Template {
+      raw: text.to_owned(),
+      cooked: match value {
+        Some(TokenValue::Template(Ok(cooked))) => Some(cooked.to_string_lossy().into_owned()),
+        Some(TokenValue::Template(Err(_))) => None,
+        _ => Some(text.to_owned()),
+      },
+    },
+    Token::Shebang => Swc4jToken::Shebang {
+      text: text.to_owned(),
+      value: text.get(2..).unwrap_or_default().to_owned(),
+    },
+    Token::JSXName => Swc4jToken::JsxTagName(text.to_owned()),
+    Token::JSXText => Swc4jToken::JsxTagText {
+      raw: text.to_owned(),
+      value: match value {
+        Some(TokenValue::JsxText(value)) => value.to_string_lossy().into_owned(),
+        _ => text.to_owned(),
+      },
+    },
+    Token::Error => match value {
+      Some(TokenValue::Error(error)) => Swc4jToken::Error {
+        text: text.to_owned(),
+        error: error.clone(),
+      },
+      _ => Swc4jToken::Unknown { text: text.to_owned() },
+    },
+    _ => Swc4jToken::Unknown { text: text.to_owned() },
+  }
+}
+
 pub fn token_and_spans_to_java_list<'local, 'a>(
   env: &mut Env<'local>,
   map: &ByteToIndexMap,
@@ -730,95 +867,64 @@ pub fn token_and_spans_to_java_list<'local, 'a>(
 where
   'local: 'a,
 {
-  match token_and_spans {
-    Some(token_and_spans) => {
-      let java_token_factory = JAVA_TOKEN_FACTORY.get().unwrap();
-      let list = list_new(env, token_and_spans.len())?;
-      for token_and_span in token_and_spans.iter() {
-        let line_break_ahead = token_and_span.had_line_break;
-        let text = &source_text[Range {
-          start: token_and_span.span.lo().to_usize() - 1,
-          end: token_and_span.span.hi().to_usize() - 1,
-        }];
-        let java_span_ex = map.get_span_ex_by_span(&token_and_span.span).to_java(env)?;
-        let java_token = match &token_and_span.token {
-          Token::Word(word) => match word {
-            Word::Keyword(keyword) => java_token_factory.create_keyword(
-              env,
-              &TokenType::parse_by_keyword(keyword),
-              &java_span_ex,
-              line_break_ahead,
-            ),
-            Word::Null => java_token_factory.create_null(env, &java_span_ex, line_break_ahead),
-            Word::True => java_token_factory.create_true(env, &java_span_ex, line_break_ahead),
-            Word::False => java_token_factory.create_false(env, &java_span_ex, line_break_ahead),
-            Word::Ident(ident) => match ident {
-              IdentLike::Known(known_ident) => {
-                java_token_factory.create_ident_known(env, &Atom::from(*known_ident), &java_span_ex, line_break_ahead)
-              }
-              IdentLike::Other(js_word) => {
-                java_token_factory.create_ident_other(env, js_word, &java_span_ex, line_break_ahead)
-              }
-            },
-          },
-          Token::BinOp(bin_op) => java_token_factory.create_binary_operator(
-            env,
-            &TokenType::parse_by_binary_operator(bin_op),
-            &java_span_ex,
-            line_break_ahead,
-          ),
-          Token::AssignOp(assign_op) => java_token_factory.create_assign_operator(
-            env,
-            &TokenType::parse_by_assign_operator(assign_op),
-            &java_span_ex,
-            line_break_ahead,
-          ),
-          Token::Str { value, raw } => {
-            let value = value.to_string_lossy();
-            java_token_factory.create_string(env, raw, &value, &java_span_ex, line_break_ahead)
-          }
-          Token::Num { value, raw } => {
-            java_token_factory.create_number(env, raw, *value, &java_span_ex, line_break_ahead)
-          }
-          Token::BigInt { value: _, raw } => {
-            java_token_factory.create_big_int(env, raw, &java_span_ex, line_break_ahead)
-          }
-          Token::Regex(value, flags) => {
-            java_token_factory.create_regex(env, text, value, flags, &java_span_ex, line_break_ahead)
-          }
-          Token::Template { raw, cooked } => {
-            let cooked = match &cooked {
-              Ok(atom) => Some(atom.to_string_lossy().into_owned()),
-              Err(_) => None,
-            };
-            java_token_factory.create_template(env, raw, &cooked, &java_span_ex, line_break_ahead)
-          }
-          Token::Shebang(shebang) => {
-            java_token_factory.create_shebang(env, text, shebang, &java_span_ex, line_break_ahead)
-          }
-          Token::Error(error) => java_token_factory.create_error(env, text, error, &java_span_ex, line_break_ahead),
-          Token::JSXName { name } => {
-            java_token_factory.create_jsx_tag_name(env, name, &java_span_ex, line_break_ahead)
-          }
-          Token::JSXText { value, raw } => {
-            java_token_factory.create_jsx_tag_text(env, &value.to_string_lossy(), raw, &java_span_ex, line_break_ahead)
-          }
-          token => match &TokenType::parse_by_generic_operator(token) {
-            TokenType::Unknown => {
-              eprintln!("Unknown {:?}", token);
-              java_token_factory.create_unknown(env, text, &java_span_ex, line_break_ahead)
-            }
-            generic_operator_type => {
-              java_token_factory.create_generic_operator(env, generic_operator_type, &java_span_ex, line_break_ahead)
-            }
-          },
-        }?;
-        list_add(env, &list, &java_token)?;
-        delete_local_ref!(env, java_token);
-        delete_local_ref!(env, java_span_ex);
+  let Some(token_and_spans) = token_and_spans else {
+    return Ok(Default::default());
+  };
+  let java_token_factory = JAVA_TOKEN_FACTORY.get().unwrap();
+  let list = list_new(env, token_and_spans.len())?;
+  for token_and_span in token_and_spans.iter() {
+    let line_break_ahead = token_and_span.had_line_break;
+    let span: &Span = &token_and_span.span;
+    let java_span_ex = map.get_span_ex_by_span(span).to_java(env)?;
+    let java_token = match to_swc4j_token(source_text, token_and_span) {
+      Swc4jToken::AssignOperator(token_type) => {
+        java_token_factory.create_assign_operator(env, &token_type, &java_span_ex, line_break_ahead)
       }
-      Ok(list)
-    }
-    None => Ok(Default::default()),
+      Swc4jToken::BigInt { raw } => java_token_factory.create_big_int(env, &raw, &java_span_ex, line_break_ahead),
+      Swc4jToken::BinaryOperator(token_type) => {
+        java_token_factory.create_binary_operator(env, &token_type, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Error { text, error } => {
+        java_token_factory.create_error(env, &text, &error, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::False => java_token_factory.create_false(env, &java_span_ex, line_break_ahead),
+      Swc4jToken::GenericOperator(token_type) => {
+        java_token_factory.create_generic_operator(env, &token_type, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::IdentKnown(text) => java_token_factory.create_ident_known(env, &text, &java_span_ex, line_break_ahead),
+      Swc4jToken::IdentOther(text) => java_token_factory.create_ident_other(env, &text, &java_span_ex, line_break_ahead),
+      Swc4jToken::JsxTagName(text) => java_token_factory.create_jsx_tag_name(env, &text, &java_span_ex, line_break_ahead),
+      Swc4jToken::JsxTagText { raw, value } => {
+        java_token_factory.create_jsx_tag_text(env, &value, &raw, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Keyword(token_type) => {
+        java_token_factory.create_keyword(env, &token_type, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Null => java_token_factory.create_null(env, &java_span_ex, line_break_ahead),
+      Swc4jToken::Num { raw, value } => {
+        java_token_factory.create_number(env, &raw, value, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Regex { text, value, flags } => {
+        java_token_factory.create_regex(env, &text, &value, &flags, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Shebang { text, value } => {
+        java_token_factory.create_shebang(env, &text, &value, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Str { raw, value } => {
+        java_token_factory.create_string(env, &raw, &value, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::Template { raw, cooked } => {
+        java_token_factory.create_template(env, &raw, &cooked, &java_span_ex, line_break_ahead)
+      }
+      Swc4jToken::True => java_token_factory.create_true(env, &java_span_ex, line_break_ahead),
+      Swc4jToken::Unknown { text } => {
+        eprintln!("Unknown {:?}", token_and_span.token);
+        java_token_factory.create_unknown(env, &text, &java_span_ex, line_break_ahead)
+      }
+    }?;
+    list_add(env, &list, &java_token)?;
+    delete_local_ref!(env, java_token);
+    delete_local_ref!(env, java_span_ex);
   }
+  Ok(list)
 }

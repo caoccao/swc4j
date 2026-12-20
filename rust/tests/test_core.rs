@@ -15,14 +15,11 @@
 * limitations under the License.
 */
 
-use deno_ast::swc::{
-  atoms::Atom,
-  common::{comments::CommentKind, BytePos, Span, Spanned},
-  parser::token::{IdentLike, Keyword, Token, Word},
-};
-use deno_ast::{JsxClassicOptions, JsxRuntime};
+use swc_ext::swc::common::{comments::CommentKind, BytePos, Span};
+use swc_ext::{JsxClassicOptions, JsxRuntime};
 
 use enums::*;
+use swc4j::token_utils::{to_swc4j_token, Swc4jToken};
 use swc4j::*;
 
 #[test]
@@ -65,43 +62,22 @@ fn test_parse_typescript_with_capture_tokens() {
   assert!(matches!(output.parse_mode, ParseMode::Script));
   assert!(output.tokens.is_some());
   let tokens = output.tokens.unwrap();
-  /*
-   * TokenAndSpan { token: function, had_line_break: true, span: Span { lo: BytePos(1), hi: BytePos(9), ctxt: #0 } }
-   * TokenAndSpan { token: add, had_line_break: false, span: Span { lo: BytePos(10), hi: BytePos(13), ctxt: #0 } }
-   * TokenAndSpan { token: (, had_line_break: false, span: Span { lo: BytePos(13), hi: BytePos(14), ctxt: #0 } }
-   * TokenAndSpan { token: a, had_line_break: false, span: Span { lo: BytePos(14), hi: BytePos(15), ctxt: #0 } }
-   * TokenAndSpan { token: :, had_line_break: false, span: Span { lo: BytePos(15), hi: BytePos(16), ctxt: #0 } }
-   * TokenAndSpan { token: number, had_line_break: false, span: Span { lo: BytePos(16), hi: BytePos(22), ctxt: #0 } }
-   * TokenAndSpan { token: ,, had_line_break: false, span: Span { lo: BytePos(22), hi: BytePos(23), ctxt: #0 } }
-   * TokenAndSpan { token: b, had_line_break: false, span: Span { lo: BytePos(24), hi: BytePos(25), ctxt: #0 } }
-   * TokenAndSpan { token: :, had_line_break: false, span: Span { lo: BytePos(25), hi: BytePos(26), ctxt: #0 } }
-   * TokenAndSpan { token: number, had_line_break: false, span: Span { lo: BytePos(26), hi: BytePos(32), ctxt: #0 } }
-   * TokenAndSpan { token: ), had_line_break: false, span: Span { lo: BytePos(32), hi: BytePos(33), ctxt: #0 } }
-   * TokenAndSpan { token: {, had_line_break: false, span: Span { lo: BytePos(34), hi: BytePos(35), ctxt: #0 } }
-   * TokenAndSpan { token: return, had_line_break: false, span: Span { lo: BytePos(36), hi: BytePos(42), ctxt: #0 } }
-   * TokenAndSpan { token: a, had_line_break: false, span: Span { lo: BytePos(43), hi: BytePos(44), ctxt: #0 } }
-   * TokenAndSpan { token: +, had_line_break: false, span: Span { lo: BytePos(44), hi: BytePos(45), ctxt: #0 } }
-   * TokenAndSpan { token: b, had_line_break: false, span: Span { lo: BytePos(45), hi: BytePos(46), ctxt: #0 } }
-   * TokenAndSpan { token: ;, had_line_break: false, span: Span { lo: BytePos(46), hi: BytePos(47), ctxt: #0 } }
-   * TokenAndSpan { token: }, had_line_break: false, span: Span { lo: BytePos(48), hi: BytePos(49), ctxt: #0 } }
-   */
-  let t0 = &tokens[0];
-  let t1 = &tokens[1];
-  let t2 = &tokens[2];
-  let t3 = &tokens[3];
-  let t12 = &tokens[12];
-  assert_eq!(Token::Word(Word::Keyword(Keyword::Function)), t0.token);
-  assert_eq!(Token::Word(Word::Ident(IdentLike::Other(Atom::new("add")))), t1.token);
-  assert_eq!(Token::LParen, t2.token);
-  assert_eq!(Token::Word(Word::Ident(IdentLike::Other(Atom::new("a")))), t3.token);
-  assert_eq!(Token::Word(Word::Keyword(Keyword::Return)), t12.token);
-  assert!(t0.had_line_break);
-  assert!(!t1.had_line_break);
-  assert!(!t2.had_line_break);
-  assert!(!t3.had_line_break);
-  assert!(!t12.had_line_break);
-  assert_eq!(BytePos(1), t0.span_lo());
-  assert_eq!(BytePos(9), t0.span_hi());
+  assert_eq!(18, tokens.len());
+  let java_tokens: Vec<Swc4jToken> = tokens.iter().map(|token| to_swc4j_token(code, token)).collect();
+  assert!(matches!(java_tokens[0], Swc4jToken::Keyword(TokenType::Function)));
+  assert!(matches!(&java_tokens[1], Swc4jToken::IdentOther(name) if name == "add"));
+  assert!(matches!(java_tokens[2], Swc4jToken::GenericOperator(TokenType::LParen)));
+  assert!(matches!(&java_tokens[3], Swc4jToken::IdentOther(name) if name == "a"));
+  assert!(matches!(&java_tokens[5], Swc4jToken::IdentKnown(name) if name == "number"));
+  assert!(matches!(java_tokens[12], Swc4jToken::Keyword(TokenType::Return)));
+  assert!(matches!(java_tokens[14], Swc4jToken::BinaryOperator(TokenType::Add)));
+  assert!(tokens[0].had_line_break);
+  assert!(!tokens[1].had_line_break);
+  assert!(!tokens[2].had_line_break);
+  assert!(!tokens[3].had_line_break);
+  assert!(!tokens[12].had_line_break);
+  assert_eq!(BytePos(1), tokens[0].span.lo);
+  assert_eq!(BytePos(9), tokens[0].span.hi);
 }
 
 #[test]

@@ -113,6 +113,18 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         assertThat(output.getSourceMap()).isNull();
     }
 
+    /**
+     * swc panics while transpiling an assignment to a parenthesized call, and jni turns the panic
+     * into a {@link RuntimeException}. This pins the behavior until swc is upgraded.
+     */
+    @Test
+    public void testSwcPanicOnAssignmentToParenthesizedCall() {
+        String code = "(f()) += 1;";
+        assertThatThrownBy(() -> swc4j.transpile(code, jsModuleTranspileOptions))
+                .isExactlyInstanceOf(RuntimeException.class)
+                .hasMessage("Rust panic: non-string panic payload");
+    }
+
     @Test
     public void testTypeScriptWithCaptureTokens() throws Swc4jCoreException {
         String code = "function add加法(a變量:number, b變量:number) { return a變量+b變量; }";

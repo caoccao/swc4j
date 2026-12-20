@@ -18,13 +18,13 @@
 use std::sync::OnceLock;
 
 use anyhow::{Error, Result};
-use deno_ast::{
-  DecoratorsTranspileOption, JsxAutomaticOptions, JsxClassicOptions, JsxPrecompileOptions, JsxRuntime, ModuleSpecifier,
-};
 use jni::objects::{Global, JClass, JMethodID, JObject, JString};
 use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
+use swc_ext::{
+  DecoratorsTranspileOption, JsxAutomaticOptions, JsxClassicOptions, JsxPrecompileOptions, JsxRuntime, ModuleSpecifier,
+};
 
 use crate::enums::*;
 use crate::jni_utils::*;
@@ -1707,7 +1707,7 @@ pub struct TranspileOptions {
   pub specifier: String,
   /// Should import declarations be transformed to variable declarations using
   /// a dynamic import. This is useful for import & export declaration support
-  /// in script contexts such as the Deno REPL.  Defaults to `false`.
+  /// in script contexts such as a REPL.  Defaults to `false`.
   pub var_decl_imports: bool,
   /// `true` changes type stripping behaviour so that _only_ `type` imports
   /// are stripped.

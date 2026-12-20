@@ -19,12 +19,12 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use deno_ast::swc::common::source_map::SmallPos;
-use deno_ast::swc::common::{BytePos, Span};
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::common::source_map::SmallPos;
+use swc_ext::swc::common::{BytePos, Span};
 
 use crate::jni_utils::*;
 

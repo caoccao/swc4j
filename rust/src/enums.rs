@@ -21,12 +21,12 @@ use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::Env;
 
-pub use deno_ast::swc::ast::EsVersion;
-use deno_ast::swc::ast::*;
-pub use deno_ast::swc::common::comments::CommentKind;
-use deno_ast::swc::parser::token::{BinOpToken, Keyword, Token};
-pub use deno_ast::{ImportsNotUsedAsValues, MediaType, SourceMapOption};
 use num_bigint::Sign;
+pub use swc_ext::swc::ast::EsVersion;
+use swc_ext::swc::ast::*;
+pub use swc_ext::swc::common::comments::CommentKind;
+use swc_ext::swc::parser::Token;
+pub use swc_ext::{ImportsNotUsedAsValues, MediaType, SourceMapOption};
 
 use crate::jni_utils::*;
 
@@ -1617,57 +1617,62 @@ impl IdentifiableEnum<TokenType> for TokenType {
 }
 
 impl TokenType {
-  pub fn parse_by_assign_operator(token: &AssignOp) -> TokenType {
-    match token {
-      AssignOp::AddAssign => TokenType::AddAssign,
-      AssignOp::AndAssign => TokenType::AndAssign,
-      AssignOp::Assign => TokenType::Assign,
-      AssignOp::BitAndAssign => TokenType::BitAndAssign,
-      AssignOp::BitOrAssign => TokenType::BitOrAssign,
-      AssignOp::BitXorAssign => TokenType::BitXorAssign,
-      AssignOp::DivAssign => TokenType::DivAssign,
-      AssignOp::ExpAssign => TokenType::ExpAssign,
-      AssignOp::LShiftAssign => TokenType::LShiftAssign,
-      AssignOp::ModAssign => TokenType::ModAssign,
-      AssignOp::MulAssign => TokenType::MulAssign,
-      AssignOp::NullishAssign => TokenType::NullishAssign,
-      AssignOp::OrAssign => TokenType::OrAssign,
-      AssignOp::RShiftAssign => TokenType::RShiftAssign,
-      AssignOp::SubAssign => TokenType::SubAssign,
-      AssignOp::ZeroFillRShiftAssign => TokenType::ZeroFillRShiftAssign,
-    }
+  /// The type of an assignment operator token.
+  pub fn parse_by_assign_operator(token: Token) -> Option<TokenType> {
+    Some(match token {
+      Token::Eq => TokenType::Assign,
+      Token::PlusEq => TokenType::AddAssign,
+      Token::MinusEq => TokenType::SubAssign,
+      Token::MulEq => TokenType::MulAssign,
+      Token::DivEq => TokenType::DivAssign,
+      Token::ModEq => TokenType::ModAssign,
+      Token::ExpEq => TokenType::ExpAssign,
+      Token::LShiftEq => TokenType::LShiftAssign,
+      Token::RShiftEq => TokenType::RShiftAssign,
+      Token::ZeroFillRShiftEq => TokenType::ZeroFillRShiftAssign,
+      Token::BitAndEq => TokenType::BitAndAssign,
+      Token::BitOrEq => TokenType::BitOrAssign,
+      Token::BitXorEq => TokenType::BitXorAssign,
+      Token::LogicalAndEq => TokenType::AndAssign,
+      Token::LogicalOrEq => TokenType::OrAssign,
+      Token::NullishEq => TokenType::NullishAssign,
+      _ => return None,
+    })
   }
 
-  pub fn parse_by_binary_operator(token: &BinOpToken) -> TokenType {
-    match token {
-      BinOpToken::Add => TokenType::Add,
-      BinOpToken::BitAnd => TokenType::BitAnd,
-      BinOpToken::BitOr => TokenType::BitOr,
-      BinOpToken::BitXor => TokenType::BitXor,
-      BinOpToken::Div => TokenType::Div,
-      BinOpToken::EqEq => TokenType::EqEq,
-      BinOpToken::EqEqEq => TokenType::EqEqEq,
-      BinOpToken::Exp => TokenType::Exp,
-      BinOpToken::Gt => TokenType::Gt,
-      BinOpToken::GtEq => TokenType::GtEq,
-      BinOpToken::LShift => TokenType::LShift,
-      BinOpToken::LogicalAnd => TokenType::LogicalAnd,
-      BinOpToken::LogicalOr => TokenType::LogicalOr,
-      BinOpToken::Lt => TokenType::Lt,
-      BinOpToken::LtEq => TokenType::LtEq,
-      BinOpToken::Mod => TokenType::Mod,
-      BinOpToken::Mul => TokenType::Mul,
-      BinOpToken::NotEq => TokenType::NotEq,
-      BinOpToken::NotEqEq => TokenType::NotEqEq,
-      BinOpToken::NullishCoalescing => TokenType::NullishCoalescing,
-      BinOpToken::RShift => TokenType::RShift,
-      BinOpToken::Sub => TokenType::Sub,
-      BinOpToken::ZeroFillRShift => TokenType::ZeroFillRShift,
-    }
+  /// The type of a binary operator token.
+  pub fn parse_by_binary_operator(token: Token) -> Option<TokenType> {
+    Some(match token {
+      Token::Plus => TokenType::Add,
+      Token::Minus => TokenType::Sub,
+      Token::Asterisk => TokenType::Mul,
+      Token::Slash => TokenType::Div,
+      Token::Percent => TokenType::Mod,
+      Token::Exp => TokenType::Exp,
+      Token::Lt => TokenType::Lt,
+      Token::LtEq => TokenType::LtEq,
+      Token::Gt => TokenType::Gt,
+      Token::GtEq => TokenType::GtEq,
+      Token::EqEq => TokenType::EqEq,
+      Token::EqEqEq => TokenType::EqEqEq,
+      Token::NotEq => TokenType::NotEq,
+      Token::NotEqEq => TokenType::NotEqEq,
+      Token::LShift => TokenType::LShift,
+      Token::RShift => TokenType::RShift,
+      Token::ZeroFillRShift => TokenType::ZeroFillRShift,
+      Token::Ampersand => TokenType::BitAnd,
+      Token::Pipe => TokenType::BitOr,
+      Token::Caret => TokenType::BitXor,
+      Token::LogicalAnd => TokenType::LogicalAnd,
+      Token::LogicalOr => TokenType::LogicalOr,
+      Token::NullishCoalescing => TokenType::NullishCoalescing,
+      _ => return None,
+    })
   }
 
-  pub fn parse_by_generic_operator(token: &Token) -> TokenType {
-    match token {
+  /// The type of a punctuator or another operator token.
+  pub fn parse_by_generic_operator(token: Token) -> Option<TokenType> {
+    Some(match token {
       Token::Arrow => TokenType::Arrow,
       Token::At => TokenType::At,
       Token::BackQuote => TokenType::BackQuote,
@@ -1691,48 +1696,51 @@ impl TokenType {
       Token::RParen => TokenType::RParen,
       Token::Semi => TokenType::Semi,
       Token::Tilde => TokenType::Tilde,
-      _ => TokenType::Unknown,
-    }
+      _ => return None,
+    })
   }
 
-  pub fn parse_by_keyword(token: &Keyword) -> TokenType {
-    match token {
-      Keyword::Await => TokenType::Await,
-      Keyword::Break => TokenType::Break,
-      Keyword::Case => TokenType::Case,
-      Keyword::Catch => TokenType::Catch,
-      Keyword::Class => TokenType::Class,
-      Keyword::Const => TokenType::Const,
-      Keyword::Continue => TokenType::Continue,
-      Keyword::Debugger => TokenType::Debugger,
-      Keyword::Default_ => TokenType::Default_,
-      Keyword::Delete => TokenType::Delete,
-      Keyword::Do => TokenType::Do,
-      Keyword::Else => TokenType::Else,
-      Keyword::Export => TokenType::Export,
-      Keyword::Extends => TokenType::Extends,
-      Keyword::Finally => TokenType::Finally,
-      Keyword::For => TokenType::For,
-      Keyword::Function => TokenType::Function,
-      Keyword::If => TokenType::If,
-      Keyword::Import => TokenType::Import,
-      Keyword::In => TokenType::In,
-      Keyword::InstanceOf => TokenType::InstanceOf,
-      Keyword::Let => TokenType::Let,
-      Keyword::New => TokenType::New,
-      Keyword::Return => TokenType::Return,
-      Keyword::Super => TokenType::Super,
-      Keyword::Switch => TokenType::Switch,
-      Keyword::This => TokenType::This,
-      Keyword::Throw => TokenType::Throw,
-      Keyword::Try => TokenType::Try,
-      Keyword::TypeOf => TokenType::TypeOf,
-      Keyword::Var => TokenType::Var,
-      Keyword::Void => TokenType::Void,
-      Keyword::While => TokenType::While,
-      Keyword::With => TokenType::With,
-      Keyword::Yield => TokenType::Yield,
-    }
+  /// The type of a reserved keyword token. `null`, `true` and `false` have
+  /// types of their own, and `module` is an identifier in Java.
+  pub fn parse_by_keyword(token: Token) -> Option<TokenType> {
+    Some(match token {
+      Token::Await => TokenType::Await,
+      Token::Break => TokenType::Break,
+      Token::Case => TokenType::Case,
+      Token::Catch => TokenType::Catch,
+      Token::Class => TokenType::Class,
+      Token::Const => TokenType::Const,
+      Token::Continue => TokenType::Continue,
+      Token::Debugger => TokenType::Debugger,
+      Token::Default => TokenType::Default_,
+      Token::Delete => TokenType::Delete,
+      Token::Do => TokenType::Do,
+      Token::Else => TokenType::Else,
+      Token::Export => TokenType::Export,
+      Token::Extends => TokenType::Extends,
+      Token::Finally => TokenType::Finally,
+      Token::For => TokenType::For,
+      Token::Function => TokenType::Function,
+      Token::If => TokenType::If,
+      Token::Import => TokenType::Import,
+      Token::In => TokenType::In,
+      Token::InstanceOf => TokenType::InstanceOf,
+      Token::Let => TokenType::Let,
+      Token::New => TokenType::New,
+      Token::Return => TokenType::Return,
+      Token::Super => TokenType::Super,
+      Token::Switch => TokenType::Switch,
+      Token::This => TokenType::This,
+      Token::Throw => TokenType::Throw,
+      Token::Try => TokenType::Try,
+      Token::TypeOf => TokenType::TypeOf,
+      Token::Var => TokenType::Var,
+      Token::Void => TokenType::Void,
+      Token::While => TokenType::While,
+      Token::With => TokenType::With,
+      Token::Yield => TokenType::Yield,
+      _ => return None,
+    })
   }
 }
 

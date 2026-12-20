@@ -28,9 +28,9 @@ use crate::enums::AstType;
 use crate::jni_utils::*;
 use crate::span_utils::{ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
 
-use deno_ast::swc::ast::*;
-use deno_ast::swc::atoms::Wtf8Atom;
-use deno_ast::swc::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
+use swc_ext::swc::ast::*;
+use swc_ext::swc::atoms::Wtf8Atom;
+use swc_ext::swc::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
 use num_bigint::{BigInt as BigIntValue, BigUint, Sign};
 
 /*

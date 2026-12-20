@@ -12,24 +12,11 @@ crate-type = ["cdylib", "rlib"]
 base64 = "0.22.1"
 log = "0.4.29"
 env_logger = "0.11.9"
-deno_ast = { version = "0.54.0", features = [
-  "bundler",
-  "cjs",
-  "codegen",
-  "compat",
-  "concurrent",
-  "emit",
-  "proposal",
-  "react",
-  "scopes",
-  "sourcemap",
-  "transforms",
-  "transpiling",
-  "typescript",
-  "utils",
-  "view",
-  "visit",
-] }
+swc_ext = { path = "src/swc_ext" }
 jni = "0.22.3"
 num-bigint = "0.4.6"
 anyhow = "1.0.102"
+
+[workspace]
+members = [".", "src/swc_ext"]
+default-members = [".", "src/swc_ext"]

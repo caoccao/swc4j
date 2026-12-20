@@ -56,7 +56,7 @@ cargo build --release          # Release build
 cargo test                     # Run Rust tests
 ```
 
-The Rust library uses `deno_ast` v0.54.0 for the core SWC functionality and exposes JNI bindings to Java.
+The Rust library exposes JNI bindings to Java. It calls swc through `swc_ext`, a crate of its own in `rust/src/swc_ext` that is a member of the Cargo workspace in `rust/`, so `cargo build` and `cargo test` cover both. `swc_ext` parses with optional token capture and scope analysis, transpiles, generates code, and formats error messages. It pins the swc crates that swc4j uses to one consistent set, which must be upgraded together. Its version follows the swc4j version.
 
 ## Architecture
 
@@ -66,7 +66,7 @@ swc4j follows a **JNI bridge architecture** with three main layers:
 
 1. **Java API Layer** (`src/main/java/`): Public API exposed to users
 2. **JNI Bridge Layer** (`Swc4jNative.java` + `rust/src/lib.rs`): Connects Java to Rust
-3. **Rust Core Layer** (`rust/src/`): Implements SWC functionality using `deno_ast`
+3. **Rust Core Layer** (`rust/src/`): Implements SWC functionality using `swc_ext` (`rust/src/swc_ext`) on top of the swc crates
 
 ### Key Components
 
@@ -127,7 +127,7 @@ Swc4jNative.coreParse/coreTransform/coreTranspile (JNI)
    ↓
 lib.rs → core.rs (Rust)
    ↓
-deno_ast (SWC library)
+swc_ext (rust/src/swc_ext) → swc crates
    ↓
 Return Output (Swc4jParseOutput/TransformOutput/TranspileOutput)
 ```
@@ -171,7 +171,7 @@ Tests are organized by feature:
 
 Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To change version:
 1. Update `Config.Versions.SWC4J` in `build.gradle.kts`
-2. Update `version` in `rust/Cargo.toml`
+2. Update `version` in `rust/Cargo.toml` and `rust/src/swc_ext/Cargo.toml`
 3. Use TypeScript script: `deno run -A scripts/deno/change_swc4j_version.ts <new-version>`
 
 ## Code Style
@@ -180,4 +180,5 @@ Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To chang
 - Rust edition: 2024
 - Java classes use comprehensive Javadoc
 - Rust code uses standard rustfmt formatting
+- Rust code must not catch panics. A panic is a bug to fix in the code that panics. `rust/clippy.toml` disallows `std::panic::catch_unwind`, and both crates deny it, so `cargo clippy` fails on it. Only tests may catch panics, for example for troubleshooting.
 - No `import static`

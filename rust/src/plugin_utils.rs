@@ -18,11 +18,11 @@
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use deno_ast::swc::ast::{Module, Program, Script};
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::{AttachGuard, Env};
+use swc_ext::swc::ast::{Module, Program, Script};
 
 use crate::jni_utils::*;
 use crate::span_utils::{ByteToIndexMap, RegisterWithMap, ToJavaWithMap};

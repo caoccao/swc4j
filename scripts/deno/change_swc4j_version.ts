@@ -90,6 +90,10 @@ class ChangeSwc4jVersion {
     ])
     this._change('rust/Cargo.lock', [
       /name = "swc4j"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
+      /name = "swc_ext"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
+    ])
+    this._change('rust/src/swc_ext/Cargo.toml', [
+      /name = "swc_ext"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
     this._change('rust/src/core.rs', [
       /str = "(?<version>\d+\.\d+\.\d+)";/ig,

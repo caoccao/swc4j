@@ -16,13 +16,12 @@
 */
 
 use anyhow::Result;
-use deno_ast::swc::ast::*;
-use deno_ast::swc::parser::token::TokenAndSpan;
-use deno_ast::{MultiThreadedComments, ParsedSource, TranspileResult};
 use jni::objects::{Global, JClass, JMethodID, JObject};
-use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
+use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::ast::*;
+use swc_ext::{EmittedSourceText, ParsedComments, ParsedSource, TokenAndSpan};
 
 use std::sync::{Arc, OnceLock};
 
@@ -244,7 +243,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
 
 #[derive(Debug)]
 pub struct ParseOutput {
-  pub comments: Option<MultiThreadedComments>,
+  pub comments: Option<ParsedComments>,
   pub media_type: MediaType,
   pub parse_mode: ParseMode,
   pub program: Option<Arc<Program>>,
@@ -272,7 +271,7 @@ impl ParseOutput {
     };
     let source_text = parsed_source.text().to_string();
     let tokens = if parse_options.capture_tokens {
-      Some(Arc::new(parsed_source.tokens().to_vec()))
+      Some(Arc::new(parsed_source.tokens().unwrap_or_default().to_vec()))
     } else {
       None
     };
@@ -401,15 +400,14 @@ impl TranspileOutput {
   pub fn new(
     transpile_options: &TranspileOptions,
     parsed_source: &ParsedSource,
-    transpile_result: &TranspileResult,
+    emitted_source: EmittedSourceText,
   ) -> Self {
     let comments = if transpile_options.capture_comments {
       Some(parsed_source.comments().clone())
     } else {
       None
     };
-    let emitted_source = transpile_result.clone().into_source();
-    let code = emitted_source.text.clone();
+    let code = emitted_source.text;
     let media_type = parsed_source.media_type();
     let parse_mode = if parsed_source.compute_is_script() {
       ParseMode::Script
@@ -421,10 +419,10 @@ impl TranspileOutput {
     } else {
       None
     };
-    let source_map = emitted_source.source_map.clone();
+    let source_map = emitted_source.source_map;
     let source_text = parsed_source.text().to_string();
     let tokens = if transpile_options.capture_tokens {
-      Some(Arc::new(parsed_source.tokens().to_vec()))
+      Some(Arc::new(parsed_source.tokens().unwrap_or_default().to_vec()))
     } else {
       None
     };

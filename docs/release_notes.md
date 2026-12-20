@@ -7,6 +7,17 @@
   * Changed the package `com.caoccao.javet.sanitizer` to `com.caoccao.swc4j.sanitizer`
   * Changed the module name `com.caoccao.javet.swc4j` to `com.caoccao.swc4j`
   * Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`, e.g. `JavetSanitizerOptions` to `SanitizerOptions`
+* Removed deno_ast. swc4j calls swc through `swc_ext`, a crate of its own, and keeps only the swc crates it uses
+  * Removed the 24 swc crates that only deno_ast needed, such as `swc_ecma_lexer`, `swc_bundler` and the `swc_ecma_compat_*` crates
+* Changed token capture to swc's current parser instead of `swc_ecma_lexer`, which is no longer maintained. With `captureTokens` on, the results now match the ones without it
+  * The syntax tree and the parse mode are the same, e.g. a script with top-level `await` is a module
+  * Some code that failed to parse now parses, e.g. `import defer` with import attributes, and some code that parsed now fails, e.g. `yield` written with a Unicode escape in a generator
+  * The error messages are the same
+  * A numeric separator right after `0x`, `0o` or `0b` in a BigInt no longer crashes the parser
+  * `<T,>` in `.tsx` files is no longer a JSX tag, a backslash before a non-ASCII character no longer garbles a string, large hexadecimal numbers have the right value, and a template with line terminators no longer marks the next token as after a line break
+  * A reserved word written with a Unicode escape, e.g. `cl\u0061ss`, is an identifier
+* Fixed `import x = A.B.C` in CommonJS output, which lost its last name
+* Fixed the precompile JSX transform, which crashed when a dynamic property has an expression as its value
 * Migration from 2.x
   * Change the group ID of `swc4j` and of each platform artifact
   * Replace `com.caoccao.javet.swc4j` with `com.caoccao.swc4j` and `com.caoccao.javet.sanitizer` with `com.caoccao.swc4j.sanitizer`

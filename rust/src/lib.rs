@@ -15,6 +15,9 @@
 * limitations under the License.
 */
 
+// Panics must not be caught. See `clippy.toml`.
+#![deny(clippy::disallowed_methods)]
+
 use anyhow::Result;
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JObject, JString};

@@ -1,0 +1,25 @@
+[package]
+name = "swc_ext"
+version = "3.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Parsing, token capture and transpiling on top of swc for swc4j"
+publish = false
+
+# The swc crates are pinned to one consistent set. Upgrade them together.
+[dependencies]
+anyhow = "1.0.102"
+base64 = "0.22.1"
+url = "2.5.7"
+swc_atoms = "=10.0.1"
+swc_common = { version = "=27.0.0", features = ["concurrent", "sourcemap"] }
+swc_ecma_ast = "=30.0.2"
+swc_ecma_codegen = "=33.0.2"
+swc_ecma_parser = { version = "=47.1.0", features = ["unstable"] }
+swc_ecma_transforms_base = { version = "=51.0.3", features = ["inline-helpers"] }
+swc_ecma_transforms_proposal = "=51.0.1"
+swc_ecma_transforms_react = "=57.0.2"
+swc_ecma_transforms_typescript = "=57.0.3"
+swc_ecma_utils = "=36.1.1"
+swc_ecma_visit = "=30.0.0"
+swc_visit = "=2.0.2"
