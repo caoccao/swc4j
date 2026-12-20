@@ -67,11 +67,11 @@ pub extern "system" fn JNI_OnLoad(java_vm: JavaVM, _: *const std::ffi::c_void) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreGetVersion<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
 ) -> jstring {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreGetVersion()");
   env
     .with_env(|env| -> jni::errors::Result<jstring> {
       Ok(string_to_jstring!(env, core::get_version()).as_raw())
@@ -80,13 +80,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion<'
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreParse<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreParse()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_parse(env, code, options) {
@@ -98,13 +98,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse<'local
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreTransform<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreTransform()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_transform(env, code, options) {
@@ -116,13 +116,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform<'l
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreTranspile<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreTranspile()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_transpile(env, code, options) {

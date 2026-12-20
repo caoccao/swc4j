@@ -1,0 +1,321 @@
+/*
+ * Copyright (c) 2026. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler.ast.stmt.forstmt;
+
+import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
+import com.caoccao.swc4j.compiler.JdkVersion;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+
+/**
+ * Test suite for for loops with break and continue (Phase 3)
+ * Tests break and continue statements within for loops
+ */
+public class TestCompileAstForStmtBreakContinue extends BaseTestCompileSuite {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBreakAndContinue(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i % 2 === 0) {
+                          continue
+                        }
+                        if (i > 7) {
+                          break
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(16);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBreakFirstIteration(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 100
+                      for (let i: int = 0; i < 10; i++) {
+                        break
+                        sum = 0
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(100);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBreakInElseBranch(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i < 5) {
+                          sum += i
+                        } else {
+                          break
+                        }
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(10);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBreakInNestedIf(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        sum += i
+                        if (i > 3) {
+                          if (i === 5) {
+                            break
+                          }
+                        }
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(15);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBreakWithComplexCondition(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 20; i++) {
+                        sum += i
+                        if (i > 5 && i % 2 === 0) {
+                          break
+                        }
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(21);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testContinueAllIterations(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let count: int = 0
+                      for (let i: int = 0; i < 5; i++) {
+                        count++
+                        continue
+                      }
+                      return count
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testContinueInElseBranch(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i < 5) {
+                          sum += i
+                        } else {
+                          continue
+                        }
+                        sum += 1
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(15);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testContinueInNestedIf(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i > 2) {
+                          if (i % 2 === 0) {
+                            continue
+                          }
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        // Sum of i for i in 0..9 where !(i > 2 && i % 2 == 0)
+        // = 0+1+2+3+5+7+9 = 27
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(27);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testContinueWithComplexCondition(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i > 2 && i < 7 && i % 2 === 0) {
+                          continue
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(35);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLoopWithBreak(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i === 5) {
+                          break
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(10);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLoopWithContinue(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 10; i++) {
+                        if (i % 2 === 0) {
+                          continue
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(25);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMultipleBreaks(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let count: int = 0
+                      for (let i: int = 0; i < 20; i++) {
+                        if (i === 5) {
+                          break
+                        }
+                        if (i === 8) {
+                          break
+                        }
+                        count++
+                      }
+                      return count
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMultipleContinues(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 15; i++) {
+                        if (i % 2 === 0) {
+                          continue
+                        }
+                        if (i % 3 === 0) {
+                          continue
+                        }
+                        sum += i
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        // Sum of odd numbers in 0..14 that are not divisible by 3
+        // = 1+5+7+11+13 = 37
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(37);
+    }
+}

@@ -47,7 +47,7 @@ macro_rules! declare_identifiable_enum {
     impl $struct_name {
       pub fn new<'local>(env: &mut Env<'local>) -> Self {
         let class = env
-          .find_class(JNIString::from(format!("com/caoccao/javet/swc4j/{}{}", $package, $java_class_name)))
+          .find_class(JNIString::from(format!("com/caoccao/swc4j/{}{}", $package, $java_class_name)))
           .expect(format!("Couldn't find class {}", $java_class_name).as_str());
         let class = env
           .new_global_ref(class)
@@ -64,7 +64,7 @@ macro_rules! declare_identifiable_enum {
             &class,
             JNIString::from("parse"),
             RuntimeMethodSignature::from_str(
-              &format!("(I)Lcom/caoccao/javet/swc4j/{}{};", $package, $java_class_name)
+              &format!("(I)Lcom/caoccao/swc4j/{}{};", $package, $java_class_name)
             ).unwrap().method_signature(),
           )
           .expect(format!("Couldn't find static method {}.parse", $java_class_name).as_str());

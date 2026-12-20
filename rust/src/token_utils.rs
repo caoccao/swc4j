@@ -61,7 +61,7 @@ struct JavaSwc4jTokenFactory {
 impl JavaSwc4jTokenFactory {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/tokens/Swc4jTokenFactory"))
+      .find_class(JNIString::from("com/caoccao/swc4j/tokens/Swc4jTokenFactory"))
       .expect("Couldn't find class Swc4jTokenFactory");
     let class = env
       .new_global_ref(class)
@@ -70,133 +70,133 @@ impl JavaSwc4jTokenFactory {
       .get_static_method_id(
         &class,
         JNIString::from("createAssignOperator"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createAssignOperator");
     let method_create_big_int = env
       .get_static_method_id(
         &class,
         JNIString::from("createBigInt"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createBigInt");
     let method_create_binary_operator = env
       .get_static_method_id(
         &class,
         JNIString::from("createBinaryOperator"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createBinaryOperator");
     let method_create_error = env
       .get_static_method_id(
         &class,
         JNIString::from("createError"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createError");
     let method_create_false = env
       .get_static_method_id(
         &class,
         JNIString::from("createFalse"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createFalse");
     let method_create_generic_operator = env
       .get_static_method_id(
         &class,
         JNIString::from("createGenericOperator"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createGenericOperator");
     let method_create_ident_known = env
       .get_static_method_id(
         &class,
         JNIString::from("createIdentKnown"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createIdentKnown");
     let method_create_ident_other = env
       .get_static_method_id(
         &class,
         JNIString::from("createIdentOther"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createIdentOther");
     let method_create_jsx_tag_name = env
       .get_static_method_id(
         &class,
         JNIString::from("createJsxTagName"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createJsxTagName");
     let method_create_jsx_tag_text = env
       .get_static_method_id(
         &class,
         JNIString::from("createJsxTagText"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createJsxTagText");
     let method_create_keyword = env
       .get_static_method_id(
         &class,
         JNIString::from("createKeyword"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createKeyword");
     let method_create_null = env
       .get_static_method_id(
         &class,
         JNIString::from("createNull"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createNull");
     let method_create_number = env
       .get_static_method_id(
         &class,
         JNIString::from("createNumber"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;DLcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;DLcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createNumber");
     let method_create_regex = env
       .get_static_method_id(
         &class,
         JNIString::from("createRegex"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValueFlags;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValueFlags;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createRegex");
     let method_create_shebang = env
       .get_static_method_id(
         &class,
         JNIString::from("createShebang"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createShebang");
     let method_create_string = env
       .get_static_method_id(
         &class,
         JNIString::from("createString"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createString");
     let method_create_template = env
       .get_static_method_id(
         &class,
         JNIString::from("createTemplate"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenTextValue;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createTemplate");
     let method_create_true = env
       .get_static_method_id(
         &class,
         JNIString::from("createTrue"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jToken;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createTrue");
     let method_create_unknown = env
       .get_static_method_id(
         &class,
         JNIString::from("createUnknown"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/javet/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;Z)Lcom/caoccao/swc4j/tokens/Swc4jTokenText;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTokenFactory.createUnknown");
     JavaSwc4jTokenFactory {

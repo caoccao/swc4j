@@ -36,7 +36,7 @@ struct JavaCoreException {
 impl JavaCoreException {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/exceptions/Swc4jCoreException"))
+      .find_class(JNIString::from("com/caoccao/swc4j/exceptions/Swc4jCoreException"))
       .expect("Couldn't find class Swc4jCoreException");
     let class = env
       .new_global_ref(class)
@@ -45,21 +45,21 @@ impl JavaCoreException {
       .get_static_method_id(
         &class,
         JNIString::from("parseError"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/javet/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
       )
       .expect("Couldn't find static method Swc4jCoreException.parseError");
     let method_transform_error = env
       .get_static_method_id(
         &class,
         JNIString::from("transformError"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/javet/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
       )
       .expect("Couldn't find static method Swc4jCoreException.transformError");
     let method_transpile_error = env
       .get_static_method_id(
         &class,
         JNIString::from("transpileError"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/javet/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/Throwable;)Lcom/caoccao/swc4j/exceptions/Swc4jCoreException;").unwrap().method_signature(),
       )
       .expect("Couldn't find static method Swc4jCoreException.transpileError");
     JavaCoreException {

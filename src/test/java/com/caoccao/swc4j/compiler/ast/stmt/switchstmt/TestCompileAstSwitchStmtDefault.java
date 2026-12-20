@@ -1,0 +1,250 @@
+/*
+ * Copyright (c) 2026. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler.ast.stmt.switchstmt;
+
+import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
+import com.caoccao.swc4j.compiler.JdkVersion;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+
+/**
+ * Test suite for default clause in switch statements (Phase 2)
+ * Tests default clause in various positions and behaviors
+ */
+public class TestCompileAstSwitchStmtDefault extends BaseTestCompileSuite {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultAtBeginning(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        default:
+                          result = -1
+                          break
+                        case 1:
+                          result = 1
+                          break
+                        case 2:
+                          result = 2
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 2)).isEqualTo(2);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(-1); // Default case
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultAtEnd(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        case 1:
+                          result = 1
+                          break
+                        case 2:
+                          result = 2
+                          break
+                        default:
+                          result = -1
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 2)).isEqualTo(2);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(-1); // Default case
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultInMiddle(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        case 1:
+                          result = 1
+                          break
+                        default:
+                          result = -1
+                          break
+                        case 2:
+                          result = 2
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 2)).isEqualTo(2);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(-1); // Default case
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultNoBreak(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        case 1:
+                          result = 1
+                          break
+                        default:
+                          result = -1
+                        case 2:
+                          result += 10
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 2)).isEqualTo(10);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(9); // Default sets -1, falls to case 2 which adds 10
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultOnly(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        default:
+                          result = 100
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(100);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(100);
+        assertThat((int) instanceRunner.invoke("test", -5)).isEqualTo(100);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultWithMultipleStatements(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = 0
+                      switch (x) {
+                        case 1:
+                          result = 1
+                          break
+                        default:
+                          const tmp: int = x * 2
+                          result = tmp + 10
+                          break
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 10)).isEqualTo(30); // 10 * 2 + 10 = 30
+        assertThat((int) instanceRunner.invoke("test", 4)).isEqualTo(18);  // 4 * 2 + 10 = 18
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchDefaultWithReturn(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      switch (x) {
+                        case 1:
+                          return 1
+                        default:
+                          return -1
+                      }
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(-1);
+        assertThat((int) instanceRunner.invoke("test", 5)).isEqualTo(-1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchEmptyDefault(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(x: int): int {
+                      let result: int = -1
+                      switch (x) {
+                        case 1:
+                          result = 1
+                          break
+                        default:
+                      }
+                      return result
+                    }
+                  }
+                }""");
+        var instanceRunner = runner.createInstanceRunner("com.A");
+
+        assertThat((int) instanceRunner.invoke("test", 1)).isEqualTo(1);
+        assertThat((int) instanceRunner.invoke("test", 99)).isEqualTo(-1); // Empty default does nothing
+    }
+}

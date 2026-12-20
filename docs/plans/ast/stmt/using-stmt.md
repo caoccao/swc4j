@@ -36,16 +36,16 @@ outer.doWork()
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/UsingDeclProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/memory/UsingResourceInfo.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/UsingDeclProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/memory/UsingResourceInfo.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/usingstmt/BaseTestCompileAstUsingStmt.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtControlFlow.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtMultiple.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/usingstmt/BaseTestCompileAstUsingStmt.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtControlFlow.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/usingstmt/TestCompileAstUsingStmtMultiple.java`
 
-**AST Definition:** [Swc4jAstUsingDecl.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstUsingDecl.java)
+**AST Definition:** [Swc4jAstUsingDecl.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstUsingDecl.java)
 
 ---
 

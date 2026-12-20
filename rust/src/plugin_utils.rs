@@ -146,7 +146,7 @@ struct JavaISwc4jPluginHost {
 impl JavaISwc4jPluginHost {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/plugins/ISwc4jPluginHost"))
+      .find_class(JNIString::from("com/caoccao/swc4j/plugins/ISwc4jPluginHost"))
       .expect("Couldn't find class ISwc4jPluginHost");
     let class = env
       .new_global_ref(class)
@@ -155,7 +155,7 @@ impl JavaISwc4jPluginHost {
       .get_method_id(
         &class,
         JNIString::from("process"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;)Z").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;)Z").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jPluginHost.process");
     JavaISwc4jPluginHost {

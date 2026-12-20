@@ -19,20 +19,20 @@ const { a, b, ...rest } = { a: 1, b: 2, c: 3, d: 4 };  // rest = { c: 3, d: 4 }
 ```
 
 **Implementation File:** Multiple files depending on context:
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/MethodGenerator.java` (function params)
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/VariableAnalyzer.java` (parameter analysis)
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/ForOfStatementProcessor.java` (loop destructuring)
-- New: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/pat/RestPatternGenerator.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/MethodGenerator.java` (function params)
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/VariableAnalyzer.java` (parameter analysis)
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/ForOfStatementProcessor.java` (loop destructuring)
+- New: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/pat/RestPatternGenerator.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatFunctionParam.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatArrayDestructuring.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatObjectDestructuring.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatVarDecl.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatAssignment.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatNestedDestructuring.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatFunctionParam.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatArrayDestructuring.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatObjectDestructuring.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatVarDecl.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatAssignment.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/pat/restpat/TestCompileAstRestPatNestedDestructuring.java`
 
-**AST Definition:** [Swc4jAstRestPat.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/pat/Swc4jAstRestPat.java)
+**AST Definition:** [Swc4jAstRestPat.java](../../../../src/main/java/com/caoccao/swc4j/ast/pat/Swc4jAstRestPat.java)
 
 ---
 

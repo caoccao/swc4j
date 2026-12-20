@@ -1,0 +1,506 @@
+/*
+ * Copyright (c) 2026. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
+
+import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
+import com.caoccao.swc4j.ast.expr.*;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
+import com.caoccao.swc4j.ast.pat.Swc4jAstObjectPat;
+import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrowExprUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
+import com.caoccao.swc4j.compiler.memory.CapturedVariable;
+import com.caoccao.swc4j.compiler.memory.CompilationContext;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.io.IOException;
+import java.util.*;
+
+/**
+ * Generates bytecode for IIFE (Immediately Invoked Function Expression) patterns.
+ * <p>
+ * Handles patterns like: {@code ((x: int): int => x * 2)(5)}
+ * <p>
+ * IIFE is compiled to a custom interface with naming convention $interfaceN where N is an integer,
+ * implemented by an anonymous inner class, which is immediately instantiated and invoked.
+ */
+public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4jAstCallExpr> {
+    private int interfaceCounter = 0;
+
+    /**
+     * Constructs a processor with the specified compiler.
+     *
+     * @param compiler the bytecode compiler
+     */
+    public CallExpressionForIIFEProcessor(ByteCodeCompiler compiler) {
+        super(compiler);
+    }
+
+    private List<IIFECapturedVariable> analyzeCapturedVariables(Swc4jAstArrowExpr arrowExpr, boolean captureThis) {
+        List<IIFECapturedVariable> captured = new ArrayList<>();
+
+        // Get the parameter names (these are NOT captured)
+        Set<String> paramNames = new HashSet<>();
+        for (ISwc4jAstPat param : arrowExpr.getParams()) {
+            String paramName = AstUtils.extractParamName(param);
+            if (paramName != null) {
+                paramNames.add(paramName);
+            }
+        }
+
+        // Analyze the body for referenced variables
+        Set<String> referencedVars = AstUtils.collectReferencedIdentifiers(arrowExpr.getBody());
+
+        // Check which referenced variables are from the outer scope
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        for (String varName : referencedVars) {
+            // Skip if it's a parameter of the arrow
+            if (paramNames.contains(varName)) {
+                continue;
+            }
+
+            // Check if it's a local variable in the outer scope
+            var localVar = context.getLocalVariableTable().getVariable(varName);
+            if (localVar != null) {
+                captured.add(new IIFECapturedVariable(varName, localVar.type(), localVar.index()));
+            }
+        }
+
+        // Check if 'this' is captured
+        String currentClass = context.getCurrentClassInternalName();
+        if (captureThis && currentClass != null && ArrowExprUtils.referencesThis(arrowExpr.getBody())) {
+            captured.add(0, new IIFECapturedVariable("this", "L" + currentClass + ";", 0));
+        }
+
+        return captured;
+    }
+
+    private IIFETypeInfo analyzeIIFEType(Swc4jAstArrowExpr arrowExpr)
+            throws Swc4jByteCodeCompilerException {
+        List<ISwc4jAstPat> params = arrowExpr.getParams();
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
+
+        // Build parameter types
+        List<String> paramTypes = new ArrayList<>();
+        List<String> paramNames = new ArrayList<>();
+        for (ISwc4jAstPat param : params) {
+            String paramType = compiler.getTypeResolver().extractParameterType(param);
+            String paramName = AstUtils.extractParamName(param);
+            paramTypes.add(paramType);
+            paramNames.add(paramName != null ? paramName : "arg" + paramTypes.size());
+        }
+
+        // Push a new scope for parameter types to enable return type inference
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        Map<String, String> paramScope = context.pushInferredTypesScope();
+        for (int i = 0; i < paramNames.size(); i++) {
+            paramScope.put(paramNames.get(i), paramTypes.get(i));
+        }
+
+        // Determine return type
+        ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, arrowFunctionBody);
+
+        // Pop the parameter types scope
+        context.popInferredTypesScope();
+
+        // For IIFE, we generate a custom interface with method name "call"
+        String interfaceName = generateInterfaceName();
+        String methodName = "call";
+        StringBuilder methodDescriptor = new StringBuilder("(");
+        for (String paramType : paramTypes) {
+            methodDescriptor.append(paramType);
+        }
+        methodDescriptor.append(")").append(TypeConversionUtils.getReturnDescriptor(returnInfo));
+
+        return new IIFETypeInfo(interfaceName, methodName, methodDescriptor.toString(),
+                paramTypes, paramNames, returnInfo);
+    }
+
+    /**
+     * Extract arrow expression from a potentially parenthesized expression.
+     */
+    private Swc4jAstArrowExpr extractArrowExpr(ISwc4jAstExpr expr) {
+        if (expr instanceof Swc4jAstArrowExpr arrow) {
+            return arrow;
+        }
+        if (expr instanceof Swc4jAstParenExpr parenExpr) {
+            return extractArrowExpr(parenExpr.getExpr());
+        }
+        return null;
+    }
+
+    private Swc4jAstFnExpr extractFunctionExpr(ISwc4jAstExpr expr) {
+        if (expr instanceof Swc4jAstFnExpr fnExpr) {
+            return fnExpr;
+        }
+        if (expr instanceof Swc4jAstParenExpr parenExpr) {
+            return extractFunctionExpr(parenExpr.getExpr());
+        }
+        return null;
+    }
+
+    @Override
+    public void generate(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstCallExpr callExpr,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        // Extract arrow expression from parenthesized expression
+        var callee = callExpr.getCallee();
+        if (!(callee instanceof ISwc4jAstExpr calleeExpr)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "IIFE callee must be an expression");
+        }
+
+        Swc4jAstArrowExpr arrowExpr = extractArrowExpr(calleeExpr);
+        boolean isFunctionExpr = false;
+        if (arrowExpr == null) {
+            Swc4jAstFnExpr fnExpr = extractFunctionExpr(calleeExpr);
+            if (fnExpr != null) {
+                arrowExpr = toArrowExpr(fnExpr);
+                isFunctionExpr = true;
+            }
+        }
+        if (arrowExpr == null) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr,
+                    "IIFE callee must be an arrow or function expression");
+        }
+
+        // Check for unsupported features
+        if (arrowExpr.isAsync()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Async IIFE are not supported");
+        }
+        if (arrowExpr.isGenerator()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Generator IIFE are not supported");
+        }
+
+        try {
+            // Analyze captured variables
+            List<IIFECapturedVariable> capturedVariables = analyzeCapturedVariables(arrowExpr, !isFunctionExpr);
+
+            // Determine the interface and method signature
+            IIFETypeInfo typeInfo = analyzeIIFEType(arrowExpr);
+
+            // Generate the custom interface
+            byte[] interfaceBytecode = generateInterface(typeInfo);
+            compiler.getMemory().getByteCodeMap().put(typeInfo.interfaceName().replace('/', '.'), interfaceBytecode);
+
+            // Generate the anonymous implementation class
+            String implClassName = generateImplClassName();
+            byte[] implBytecode = generateImplClass(implClassName, arrowExpr, typeInfo, capturedVariables);
+            compiler.getMemory().getByteCodeMap().put(implClassName.replace('/', '.'), implBytecode);
+
+            // Generate code to instantiate, invoke, and get result
+            generateInvocation(code, classWriter, implClassName, capturedVariables, typeInfo, callExpr.getArgs());
+        } catch (IOException e) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Failed to generate IIFE", e);
+        }
+    }
+
+    private byte[] generateImplClass(
+            String implClassName,
+            Swc4jAstArrowExpr arrowExpr,
+            IIFETypeInfo typeInfo,
+            List<IIFECapturedVariable> capturedVariables) throws IOException, Swc4jByteCodeCompilerException {
+        ClassWriter classWriter = new ClassWriter(implClassName, ConstantJavaType.JAVA_LANG_OBJECT);
+        ClassWriter.ConstantPool cp = classWriter.getConstantPool();
+
+        // Add the interface
+        classWriter.addInterface(typeInfo.interfaceName());
+
+        // Add fields for captured variables
+        for (IIFECapturedVariable captured : capturedVariables) {
+            classWriter.addField(0x0012, // ACC_PRIVATE | ACC_FINAL
+                    "captured$" + captured.name(), captured.type());
+        }
+
+        // Generate constructor
+        generateImplConstructor(classWriter, implClassName, capturedVariables);
+
+        // Generate the interface method implementation
+        generateImplMethod(classWriter, implClassName, arrowExpr, typeInfo, capturedVariables);
+
+        return classWriter.toByteArray();
+    }
+
+    private String generateImplClassName() {
+        String currentClass = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
+        if (currentClass != null) {
+            return currentClass + "$IIFE$" + interfaceCounter;
+        } else {
+            return "$IIFE$" + interfaceCounter;
+        }
+    }
+
+    private void generateImplConstructor(
+            ClassWriter classWriter,
+            String implClassName,
+            List<IIFECapturedVariable> capturedVariables) {
+        CodeBuilder code = new CodeBuilder();
+
+        // Call super()
+        code.aload(0);
+        var cp = classWriter.getConstantPool();
+        int superInit = cp.addMethodRef(ConstantJavaType.JAVA_LANG_OBJECT, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V);
+        code.invokespecial(superInit);
+
+        // Initialize captured variable fields
+        int slot = 1;
+        for (IIFECapturedVariable captured : capturedVariables) {
+            code.aload(0); // this
+            CodeGeneratorUtils.loadParameter(code, slot, captured.type());
+            int fieldRef = cp.addFieldRef(implClassName, "captured$" + captured.name(), captured.type());
+            code.putfield(fieldRef);
+            slot += CodeGeneratorUtils.getSlotSize(captured.type());
+        }
+
+        code.returnVoid();
+
+        // Build constructor descriptor
+        StringBuilder descriptor = new StringBuilder("(");
+        for (IIFECapturedVariable captured : capturedVariables) {
+            descriptor.append(captured.type());
+        }
+        descriptor.append(")V");
+
+        int maxLocals = slot;
+        classWriter.addMethod(0x0001, ConstantJavaMethod.METHOD_INIT, descriptor.toString(), code.toByteArray(),
+                code.computeMaxStack(maxLocals, false, implClassName, descriptor.toString(), cp), maxLocals);
+    }
+
+    private void generateImplMethod(
+            ClassWriter classWriter,
+            String implClassName,
+            Swc4jAstArrowExpr arrowExpr,
+            IIFETypeInfo typeInfo,
+            List<IIFECapturedVariable> capturedVariables) throws Swc4jByteCodeCompilerException {
+        // Push a new compilation context for the method (instance method, so slot 0 is 'this')
+        CompilationContext methodContext = compiler.getMemory().pushCompilationContext(false);
+
+        // Push the impl class as current class
+        methodContext.pushClass(implClassName);
+
+        // Allocate slots for parameters
+        for (int i = 0; i < typeInfo.paramNames().size(); i++) {
+            String paramName = typeInfo.paramNames().get(i);
+            String paramType = typeInfo.paramTypes().get(i);
+            methodContext.getLocalVariableTable().allocateVariable(paramName, paramType);
+            methodContext.getInferredTypes().put(paramName, paramType);
+        }
+
+        // Map captured variables to field access
+        for (IIFECapturedVariable captured : capturedVariables) {
+            methodContext.getInferredTypes().put(captured.name(), captured.type());
+            methodContext.getCapturedVariables().put(
+                    captured.name(),
+                    new CapturedVariable(
+                            captured.name(),
+                            "captured$" + captured.name(),
+                            captured.type()
+                    )
+            );
+        }
+
+        // Generate method body
+        CodeBuilder code = new CodeBuilder();
+
+        // Generate destructuring extraction code for parameters
+        List<ISwc4jAstPat> params = arrowExpr.getParams();
+        for (int i = 0; i < params.size(); i++) {
+            ISwc4jAstPat param = params.get(i);
+            if (param instanceof Swc4jAstArrayPat arrayPat) {
+                // Load the parameter value onto the stack
+                String paramName = typeInfo.paramNames().get(i);
+                LocalVariable paramVar = methodContext.getLocalVariableTable().getVariable(paramName);
+                code.aload(paramVar.index());
+                // Generate array destructuring extraction
+                PatternExtractionUtils.generateArrayPatternExtraction(compiler, code, classWriter, methodContext, arrayPat);
+            } else if (param instanceof Swc4jAstObjectPat objectPat) {
+                // Load the parameter value onto the stack
+                String paramName = typeInfo.paramNames().get(i);
+                LocalVariable paramVar = methodContext.getLocalVariableTable().getVariable(paramName);
+                code.aload(paramVar.index());
+                // Generate object destructuring extraction
+                PatternExtractionUtils.generateObjectPatternExtraction(compiler, code, classWriter, methodContext, objectPat);
+            }
+        }
+
+        ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
+        if (arrowFunctionBody instanceof Swc4jAstFunctionBody functionBody) {
+            // Block body - generate statements
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
+            for (ISwc4jAstStmt stmt : functionBody.getStmts()) {
+                compiler.getStatementProcessor().generate(code, classWriter, stmt, typeInfo.returnTypeInfo());
+            }
+            CodeGeneratorUtils.addReturnIfNeeded(code, typeInfo.returnTypeInfo());
+        } else if (arrowFunctionBody instanceof ISwc4jAstExpr expr) {
+            // Expression body - implicit return
+            compiler.getExpressionProcessor().generate(code, classWriter, expr, typeInfo.returnTypeInfo());
+            CodeGeneratorUtils.generateReturn(code, typeInfo.returnTypeInfo());
+        }
+
+        // Pop impl class context
+        methodContext.popClass();
+
+        int maxLocals = methodContext.getLocalVariableTable().getMaxLocals();
+
+        // Generate stack map table
+        boolean isStatic = false;
+        var cp = classWriter.getConstantPool();
+        var stackMapTable = code.generateStackMapTable(maxLocals, isStatic, implClassName,
+                typeInfo.methodDescriptor(), cp);
+        var exceptionTable = code.getExceptionTable().isEmpty() ? null : code.getExceptionTable();
+
+        classWriter.addMethod(0x0001, // ACC_PUBLIC
+                typeInfo.methodName(), typeInfo.methodDescriptor(), code.toByteArray(),
+                code.computeMaxStack(maxLocals, isStatic, implClassName, typeInfo.methodDescriptor(), cp),
+                maxLocals, null, null, stackMapTable, exceptionTable);
+
+        // Pop the method compilation context
+        compiler.getMemory().popCompilationContext();
+    }
+
+    private byte[] generateInterface(IIFETypeInfo typeInfo) throws IOException {
+        ClassWriter classWriter = new ClassWriter(typeInfo.interfaceName(), ConstantJavaType.JAVA_LANG_OBJECT);
+        // Set interface flag: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+        classWriter.setAccessFlags(0x0601);
+
+        // Add the abstract method
+        classWriter.addAbstractMethod(typeInfo.methodName(), typeInfo.methodDescriptor());
+
+        return classWriter.toByteArray();
+    }
+
+    private String generateInterfaceName() {
+        String currentClass = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
+        if (currentClass != null) {
+            return currentClass + "/$interface" + (++interfaceCounter);
+        } else {
+            return "$interface" + (++interfaceCounter);
+        }
+    }
+
+    private void generateInvocation(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            String implClassName,
+            List<IIFECapturedVariable> capturedVariables,
+            IIFETypeInfo typeInfo,
+            List<Swc4jAstExprOrSpread> callArgs) throws Swc4jByteCodeCompilerException {
+        // new ImplClass
+        var cp = classWriter.getConstantPool();
+        int classRef = cp.addClass(implClassName);
+        code.newInstance(classRef);
+        code.dup();
+
+        // Load captured variables onto stack
+        for (IIFECapturedVariable captured : capturedVariables) {
+            CodeGeneratorUtils.loadParameter(code, captured.outerSlot(), captured.type());
+        }
+
+        // Build constructor descriptor
+        StringBuilder constructorDesc = new StringBuilder("(");
+        for (IIFECapturedVariable captured : capturedVariables) {
+            constructorDesc.append(captured.type());
+        }
+        constructorDesc.append(")V");
+
+        // invokespecial <init>
+        int constructorRef = cp.addMethodRef(implClassName, ConstantJavaMethod.METHOD_INIT, constructorDesc.toString());
+        code.invokespecial(constructorRef);
+
+        // Now we have the instance on the stack, call the method with arguments
+        // Push arguments onto stack
+        for (int i = 0; i < callArgs.size(); i++) {
+            var arg = callArgs.get(i);
+            if (arg.getSpread().isPresent()) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread operator in IIFE arguments not yet supported");
+            }
+            // Create return type info for the argument based on the parameter type
+            String paramType = typeInfo.paramTypes().get(i);
+            ReturnTypeInfo argReturnType = compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(paramType);
+            compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), argReturnType);
+        }
+
+        // invokeinterface call
+        int methodRef = cp.addInterfaceMethodRef(typeInfo.interfaceName(), typeInfo.methodName(),
+                typeInfo.methodDescriptor());
+        // Calculate stack slots: 1 for 'this' + slots for all parameters
+        int stackSlots = 1; // 'this'
+        for (String paramType : typeInfo.paramTypes()) {
+            stackSlots += CodeGeneratorUtils.getSlotSize(paramType);
+        }
+        code.invokeinterface(methodRef, stackSlots);
+    }
+
+    private Swc4jAstArrowExpr toArrowExpr(Swc4jAstFnExpr fnExpr) {
+        Swc4jAstFunction function = fnExpr.getFunction();
+        if (function.getBody().isEmpty()) {
+            return null;
+        }
+        List<ISwc4jAstPat> params = new ArrayList<>();
+        for (Swc4jAstParam param : function.getParams()) {
+            params.add(param.getPat());
+        }
+        return new Swc4jAstArrowExpr(
+                function.getCtxt(),
+                params,
+                function.getBody().get(),
+                function.isAsync(),
+                function.isGenerator(),
+                function.getTypeParams().orElse(null),
+                function.getReturnType().orElse(null),
+                function.getSpan()
+        );
+    }
+
+    /**
+     * Record for captured variable information.
+     */
+    private record IIFECapturedVariable(String name, String type, int outerSlot) {
+    }
+
+    /**
+     * Record for IIFE type information.
+     */
+    private record IIFETypeInfo(
+            String interfaceName,
+            String methodName,
+            String methodDescriptor,
+            List<String> paramTypes,
+            List<String> paramNames,
+            ReturnTypeInfo returnTypeInfo) {
+    }
+}

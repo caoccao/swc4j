@@ -13,11 +13,11 @@ if (condition) { consequent } else { alternate }
 if (c1) { b1 } else if (c2) { b2 } else { b3 }
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/IfStatementProcessor.java` ✅
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/IfStatementProcessor.java` ✅
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/TestCompileAstIfStmt.java` ✅
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/TestCompileAstIfStmt.java` ✅
 
-**AST Definition:** [Swc4jAstIfStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstIfStmt.java)
+**AST Definition:** [Swc4jAstIfStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstIfStmt.java)
 
 ---
 
@@ -1125,7 +1125,7 @@ CompilationContext must track:
 
 ### Files Created
 
-1. **IfStatementProcessor.java** (`src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/`)
+1. **IfStatementProcessor.java** (`src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/`)
    - Main generator for if statements
    - Methods:
      - `generate()` - Main entry point, dispatches to simple-if or if-else
@@ -1137,7 +1137,7 @@ CompilationContext must track:
      - Proper stackmap frame handling at merge points
      - Supports nested if statements and else-if chains (via recursion)
 
-2. **StatementProcessor.java** (`src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/`)
+2. **StatementProcessor.java** (`src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/`)
    - Central dispatcher for all statement types
    - Methods:
      - `generate()` - Main dispatcher (handles VarDecl, ExprStmt, ReturnStmt, IfStmt, BlockStmt)
@@ -1146,7 +1146,7 @@ CompilationContext must track:
      - `generateReturnStmt()` - Handles return statements
    - Replaces inline statement handling in MethodGenerator
 
-3. **TestCompileAstIfStmt.java** (`src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/`)
+3. **TestCompileAstIfStmt.java** (`src/test/java/com/caoccao/swc4j/compiler/ast/stmt/`)
    - 25 tests covering all phases
    - Organized by implementation phase:
      - Phase 1: Basic If (8 tests)

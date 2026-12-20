@@ -3,7 +3,7 @@
 The JavaScript keywords can be restricted. The following example shows how to turn off the keyword restriction.
 
 ```java
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone()
+SanitizerOptions options = SanitizerOptions.Default.toClone()
         .setKeywordAsyncEnabled(true)
         .setKeywordAwaitEnabled(true)
         .setKeywordDebuggerEnabled(true)

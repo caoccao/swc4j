@@ -13,17 +13,17 @@ for (const prop in obj) { console.log(prop); }
 for (let index in array) { console.log(index); }
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/ForInStatementProcessor.java`
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/ForInStatementProcessor.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtArray.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtBreakContinue.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtExistingVar.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtNested.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtEdgeCases.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtArray.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtBreakContinue.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtExistingVar.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtNested.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forinstmt/TestCompileAstForInStmtEdgeCases.java`
 
-**AST Definition:** [Swc4jAstForInStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForInStmt.java)
+**AST Definition:** [Swc4jAstForInStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstForInStmt.java)
 
 ---
 

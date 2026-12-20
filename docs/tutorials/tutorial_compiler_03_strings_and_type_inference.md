@@ -121,4 +121,4 @@ value: 42
 
 In this tutorial we've learned how to concatenate strings, rely on the compiler's type inference to omit type annotations, and mix strings with numbers in concatenation expressions.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler03StringsAndTypeInference.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler03StringsAndTypeInference.java).

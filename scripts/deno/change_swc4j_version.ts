@@ -100,13 +100,13 @@ class ChangeSwc4jVersion {
     this._change('scripts/deno/copy_swc4j_lib.ts', [
       /VERSION = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/main/java/com/caoccao/javet/swc4j/Swc4jLibLoader.java', [
+    this._change('src/main/java/com/caoccao/swc4j/Swc4jLibLoader.java', [
       /LIB_VERSION = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/test/java/com/caoccao/javet/swc4j/TestSwc4j.java', [
+    this._change('src/test/java/com/caoccao/swc4j/TestSwc4j.java', [
       /isEqualTo\("(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/test/java/com/caoccao/javet/swc4j/TestSwc4jNative.java', [
+    this._change('src/test/java/com/caoccao/swc4j/TestSwc4jNative.java', [
       /isEqualTo\("(?<version>\d+\.\d+\.\d+)"/ig,
     ])
   }

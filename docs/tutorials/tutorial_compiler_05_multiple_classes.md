@@ -101,4 +101,4 @@ sumOfSquares(3, 4) = 25
 
 In this tutorial we've learned how to define multiple classes in a namespace, instantiate one class from another with `new`, call methods across classes, and use `this` for intra-class method calls.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler05MultipleClasses.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler05MultipleClasses.java).

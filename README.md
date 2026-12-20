@@ -1,6 +1,6 @@
 # swc4j
 
-[![Maven Central](https://img.shields.io/maven-central/v/com.caoccao.javet/swc4j?style=for-the-badge)](https://central.sonatype.com/artifact/com.caoccao.javet/swc4j) [![Discord](https://img.shields.io/discord/870518906115211305?label=join%20our%20Discord&style=for-the-badge)](https://discord.gg/R4vvKU96gw)
+[![Maven Central](https://img.shields.io/maven-central/v/com.caoccao.swc4j/swc4j?style=for-the-badge)](https://central.sonatype.com/artifact/com.caoccao.swc4j/swc4j) [![Discord](https://img.shields.io/discord/870518906115211305?label=join%20our%20Discord&style=for-the-badge)](https://discord.gg/R4vvKU96gw)
 
 [![swc4j Build](https://github.com/caoccao/swc4j/actions/workflows/swc4j_build.yml/badge.svg)](https://github.com/caoccao/swc4j/actions/workflows/swc4j_build.yml)
 
@@ -45,57 +45,57 @@
 
 ```xml
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j</artifactId> <!-- Must Have -->
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-android-arm</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-android-arm64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-android-x86</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-android-x86_64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-linux-arm64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-linux-x86_64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-macos-arm64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-macos-x86_64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-windows-arm64</artifactId>
     <version>3.0.0</version>
 </dependency>
 <dependency>
-    <groupId>com.caoccao.javet</groupId>
+    <groupId>com.caoccao.swc4j</groupId>
     <artifactId>swc4j-windows-x86_64</artifactId>
     <version>3.0.0</version>
 </dependency>
@@ -104,33 +104,33 @@
 #### Gradle Kotlin DSL
 
 ```kotlin
-implementation("com.caoccao.javet:swc4j:3.0.0") // Must Have
-implementation("com.caoccao.javet:swc4j-android-arm:3.0.0")
-implementation("com.caoccao.javet:swc4j-android-arm64:3.0.0")
-implementation("com.caoccao.javet:swc4j-android-x86:3.0.0")
-implementation("com.caoccao.javet:swc4j-android-x86_64:3.0.0")
-implementation("com.caoccao.javet:swc4j-linux-arm64:3.0.0")
-implementation("com.caoccao.javet:swc4j-linux-x86_64:3.0.0")
-implementation("com.caoccao.javet:swc4j-macos-arm64:3.0.0")
-implementation("com.caoccao.javet:swc4j-macos-x86_64:3.0.0")
-implementation("com.caoccao.javet:swc4j-windows-arm64:3.0.0")
-implementation("com.caoccao.javet:swc4j-windows-x86_64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j:3.0.0") // Must Have
+implementation("com.caoccao.swc4j:swc4j-android-arm:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-android-arm64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-android-x86:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-android-x86_64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-linux-arm64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-linux-x86_64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-macos-arm64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-macos-x86_64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-windows-arm64:3.0.0")
+implementation("com.caoccao.swc4j:swc4j-windows-x86_64:3.0.0")
 ```
 
 #### Gradle Groovy DSL
 
 ```groovy
-implementation 'com.caoccao.javet:swc4j:3.0.0' // Must Have
-implementation 'com.caoccao.javet:swc4j-android-arm:3.0.0'
-implementation 'com.caoccao.javet:swc4j-android-arm64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-android-x86:3.0.0'
-implementation 'com.caoccao.javet:swc4j-android-x86_64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-linux-arm64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-linux-x86_64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-macos-arm64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-macos-x86_64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-windows-arm64:3.0.0'
-implementation 'com.caoccao.javet:swc4j-windows-x86_64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j:3.0.0' // Must Have
+implementation 'com.caoccao.swc4j:swc4j-android-arm:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-android-arm64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-android-x86:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-android-x86_64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-linux-arm64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-linux-x86_64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-macos-arm64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-macos-x86_64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-windows-arm64:3.0.0'
+implementation 'com.caoccao.swc4j:swc4j-windows-x86_64:3.0.0'
 ```
 
 ### Transpile
@@ -166,7 +166,7 @@ function add(a, b) {
 * Run the following Java code to sanitize the JavaScript code.
 
 ```java
-JavetSanitizerStatementListChecker checker = new JavetSanitizerStatementListChecker();
+SanitizerStatementListChecker checker = new SanitizerStatementListChecker();
 
 // 1. Check if keyword const can be used.
 String codeString = "const a = 1;";
@@ -177,7 +177,7 @@ System.out.println("1. " + codeString + " // Valid.");
 codeString = "var a = 1;";
 try {
     checker.check(codeString);
-} catch (JavetSanitizerException e) {
+} catch (SanitizerException e) {
     System.out.println("2. " + codeString + " // Invalid: " + e.getMessage());
 }
 
@@ -185,7 +185,7 @@ try {
 codeString = "Object = {};";
 try {
     checker.check(codeString);
-} catch (JavetSanitizerException e) {
+} catch (SanitizerException e) {
     System.out.println("3. " + codeString + " // Invalid: " + e.getMessage());
 }
 ```

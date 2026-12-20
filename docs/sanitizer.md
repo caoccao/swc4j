@@ -1,8 +1,8 @@
-# Javet Sanitizer
+# swc4j Sanitizer
 
-Javet Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is built on top of [swc4j](https://github.com/caoccao/swc4j).
+swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is built on top of [swc4j](https://github.com/caoccao/swc4j).
 
-Javet Sanitizer provides a set of rich checkers at AST level for [Javet](https://github.com/caoccao/Javet) so that applications can address and eliminate the potential threats before the JavaScript code is executed.
+swc4j Sanitizer provides a set of rich checkers at AST level for [Javet](https://github.com/caoccao/Javet) so that applications can address and eliminate the potential threats before the JavaScript code is executed.
 
 It was formerly built on top of [antlr4](https://github.com/antlr/antlr4) and [grammars-v4](https://github.com/antlr/grammars-v4) at https://github.com/caoccao/JavetSanitizer.
 

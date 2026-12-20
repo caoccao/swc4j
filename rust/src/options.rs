@@ -48,7 +48,7 @@ struct JavaSwc4jParseOptions {
 impl JavaSwc4jParseOptions {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jParseOptions"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jParseOptions"))
       .expect("Couldn't find class Swc4jParseOptions");
     let class = env
       .new_global_ref(class)
@@ -57,21 +57,21 @@ impl JavaSwc4jParseOptions {
       .get_method_id(
         &class,
         JNIString::from("getMediaType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jParseOptions.getMediaType");
     let method_get_parse_mode = env
       .get_method_id(
         &class,
         JNIString::from("getParseMode"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jParseOptions.getParseMode");
     let method_get_plugin_host = env
       .get_method_id(
         &class,
         JNIString::from("getPluginHost"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jParseOptions.getPluginHost");
     let method_get_specifier = env
@@ -287,7 +287,7 @@ struct JavaSwc4jTransformOptions {
 impl JavaSwc4jTransformOptions {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jTransformOptions"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jTransformOptions"))
       .expect("Couldn't find class Swc4jTransformOptions");
     let class = env
       .new_global_ref(class)
@@ -296,28 +296,28 @@ impl JavaSwc4jTransformOptions {
       .get_method_id(
         &class,
         JNIString::from("getMediaType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOptions.getMediaType");
     let method_get_parse_mode = env
       .get_method_id(
         &class,
         JNIString::from("getParseMode"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOptions.getParseMode");
     let method_get_plugin_host = env
       .get_method_id(
         &class,
         JNIString::from("getPluginHost"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOptions.getPluginHost");
     let method_get_source_map = env
       .get_method_id(
         &class,
         JNIString::from("getSourceMap"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jSourceMapOption;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jSourceMapOption;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOptions.getSourceMap");
     let method_get_specifier = env
@@ -331,7 +331,7 @@ impl JavaSwc4jTransformOptions {
       .get_method_id(
         &class,
         JNIString::from("getTarget"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jEsVersion;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jEsVersion;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOptions.getTarget");
     let method_is_ascii_only = env
@@ -631,7 +631,7 @@ struct JavaSwc4jTranspileOptions {
 impl JavaSwc4jTranspileOptions {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jTranspileOptions"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jTranspileOptions"))
       .expect("Couldn't find class Swc4jTranspileOptions");
     let class = env
       .new_global_ref(class)
@@ -640,56 +640,56 @@ impl JavaSwc4jTranspileOptions {
       .get_method_id(
         &class,
         JNIString::from("getDecorators"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/options/Swc4jDecoratorsTranspileOption;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/options/Swc4jDecoratorsTranspileOption;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getDecorators");
     let method_get_imports_not_used_as_values = env
       .get_method_id(
         &class,
         JNIString::from("getImportsNotUsedAsValues"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jImportsNotUsedAsValues;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jImportsNotUsedAsValues;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getImportsNotUsedAsValues");
     let method_get_jsx = env
       .get_method_id(
         &class,
         JNIString::from("getJsx"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/options/Swc4jJsxRuntimeOption;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/options/Swc4jJsxRuntimeOption;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getJsx");
     let method_get_media_type = env
       .get_method_id(
         &class,
         JNIString::from("getMediaType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jMediaType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getMediaType");
     let method_get_module_kind = env
       .get_method_id(
         &class,
         JNIString::from("getModuleKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jModuleKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jModuleKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getModuleKind");
     let method_get_parse_mode = env
       .get_method_id(
         &class,
         JNIString::from("getParseMode"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jParseMode;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getParseMode");
     let method_get_plugin_host = env
       .get_method_id(
         &class,
         JNIString::from("getPluginHost"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/plugins/ISwc4jPluginHost;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getPluginHost");
     let method_get_source_map = env
       .get_method_id(
         &class,
         JNIString::from("getSourceMap"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/enums/Swc4jSourceMapOption;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/enums/Swc4jSourceMapOption;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOptions.getSourceMap");
     let method_get_specifier = env
@@ -1089,7 +1089,7 @@ struct JavaSwc4jDecoratorsTranspileOptionNone {
 impl JavaSwc4jDecoratorsTranspileOptionNone {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jDecoratorsTranspileOptionNone"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jDecoratorsTranspileOptionNone"))
       .expect("Couldn't find class Swc4jDecoratorsTranspileOptionNone");
     let class = env
       .new_global_ref(class)
@@ -1111,7 +1111,7 @@ struct JavaSwc4jDecoratorsTranspileOptionEcma {
 impl JavaSwc4jDecoratorsTranspileOptionEcma {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jDecoratorsTranspileOptionEcma"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jDecoratorsTranspileOptionEcma"))
       .expect("Couldn't find class Swc4jDecoratorsTranspileOptionEcma");
     let class = env
       .new_global_ref(class)
@@ -1134,7 +1134,7 @@ struct JavaSwc4jDecoratorsTranspileOptionLegacyTypeScript {
 impl JavaSwc4jDecoratorsTranspileOptionLegacyTypeScript {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jDecoratorsTranspileOptionLegacyTypeScript"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jDecoratorsTranspileOptionLegacyTypeScript"))
       .expect("Couldn't find class Swc4jDecoratorsTranspileOptionLegacyTypeScript");
     let class = env
       .new_global_ref(class)
@@ -1182,7 +1182,7 @@ struct JavaSwc4jJsxRuntimeOptionAutomatic {
 impl JavaSwc4jJsxRuntimeOptionAutomatic {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jJsxRuntimeOptionAutomatic"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jJsxRuntimeOptionAutomatic"))
       .expect("Couldn't find class Swc4jJsxRuntimeOptionAutomatic");
     let class = env
       .new_global_ref(class)
@@ -1257,7 +1257,7 @@ struct JavaSwc4jJsxRuntimeOptionClassic {
 impl JavaSwc4jJsxRuntimeOptionClassic {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jJsxRuntimeOptionClassic"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jJsxRuntimeOptionClassic"))
       .expect("Couldn't find class Swc4jJsxRuntimeOptionClassic");
     let class = env
       .new_global_ref(class)
@@ -1338,7 +1338,7 @@ struct JavaSwc4jJsxRuntimeOptionPrecompile {
 impl JavaSwc4jJsxRuntimeOptionPrecompile {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/options/Swc4jJsxRuntimeOptionPrecompile"))
+      .find_class(JNIString::from("com/caoccao/swc4j/options/Swc4jJsxRuntimeOptionPrecompile"))
       .expect("Couldn't find class Swc4jJsxRuntimeOptionPrecompile");
     let class = env
       .new_global_ref(class)
@@ -1347,7 +1347,7 @@ impl JavaSwc4jJsxRuntimeOptionPrecompile {
       .get_method_id(
         &class,
         JNIString::from("getAutomatic"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/options/Swc4jJsxRuntimeOptionAutomatic;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/options/Swc4jJsxRuntimeOptionAutomatic;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jJsxRuntimeOptionPrecompile.getAutomatic");
     let method_get_dynamic_props = env

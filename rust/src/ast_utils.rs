@@ -138,7 +138,7 @@ struct JavaISwc4jAst {
 impl JavaISwc4jAst {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAst"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAst"))
       .expect("Couldn't find class ISwc4jAst");
     let class = env
       .new_global_ref(class)
@@ -147,7 +147,7 @@ impl JavaISwc4jAst {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAst.getType");
     JavaISwc4jAst {
@@ -185,7 +185,7 @@ struct JavaISwc4jAstArrowFunctionBody {
 impl JavaISwc4jAstArrowFunctionBody {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody"))
       .expect("Couldn't find class ISwc4jAstArrowFunctionBody");
     let class = env
       .new_global_ref(class)
@@ -194,7 +194,7 @@ impl JavaISwc4jAstArrowFunctionBody {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstArrowFunctionBody.getType");
     JavaISwc4jAstArrowFunctionBody {
@@ -232,7 +232,7 @@ struct JavaISwc4jAstAssignTarget {
 impl JavaISwc4jAstAssignTarget {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstAssignTarget"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstAssignTarget"))
       .expect("Couldn't find class ISwc4jAstAssignTarget");
     let class = env
       .new_global_ref(class)
@@ -241,7 +241,7 @@ impl JavaISwc4jAstAssignTarget {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstAssignTarget.getType");
     JavaISwc4jAstAssignTarget {
@@ -279,7 +279,7 @@ struct JavaISwc4jAstAssignTargetPat {
 impl JavaISwc4jAstAssignTargetPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstAssignTargetPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstAssignTargetPat"))
       .expect("Couldn't find class ISwc4jAstAssignTargetPat");
     let class = env
       .new_global_ref(class)
@@ -288,7 +288,7 @@ impl JavaISwc4jAstAssignTargetPat {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstAssignTargetPat.getType");
     JavaISwc4jAstAssignTargetPat {
@@ -326,7 +326,7 @@ struct JavaISwc4jAstCallee {
 impl JavaISwc4jAstCallee {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstCallee"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstCallee"))
       .expect("Couldn't find class ISwc4jAstCallee");
     let class = env
       .new_global_ref(class)
@@ -335,7 +335,7 @@ impl JavaISwc4jAstCallee {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstCallee.getType");
     JavaISwc4jAstCallee {
@@ -373,7 +373,7 @@ struct JavaISwc4jAstClassMember {
 impl JavaISwc4jAstClassMember {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstClassMember"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstClassMember"))
       .expect("Couldn't find class ISwc4jAstClassMember");
     let class = env
       .new_global_ref(class)
@@ -382,7 +382,7 @@ impl JavaISwc4jAstClassMember {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstClassMember.getType");
     JavaISwc4jAstClassMember {
@@ -420,7 +420,7 @@ struct JavaISwc4jAstDecl {
 impl JavaISwc4jAstDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstDecl"))
       .expect("Couldn't find class ISwc4jAstDecl");
     let class = env
       .new_global_ref(class)
@@ -429,7 +429,7 @@ impl JavaISwc4jAstDecl {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstDecl.getType");
     JavaISwc4jAstDecl {
@@ -467,7 +467,7 @@ struct JavaISwc4jAstDefaultDecl {
 impl JavaISwc4jAstDefaultDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDefaultDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstDefaultDecl"))
       .expect("Couldn't find class ISwc4jAstDefaultDecl");
     let class = env
       .new_global_ref(class)
@@ -476,7 +476,7 @@ impl JavaISwc4jAstDefaultDecl {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstDefaultDecl.getType");
     JavaISwc4jAstDefaultDecl {
@@ -514,7 +514,7 @@ struct JavaISwc4jAstExportSpecifier {
 impl JavaISwc4jAstExportSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExportSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstExportSpecifier"))
       .expect("Couldn't find class ISwc4jAstExportSpecifier");
     let class = env
       .new_global_ref(class)
@@ -523,7 +523,7 @@ impl JavaISwc4jAstExportSpecifier {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstExportSpecifier.getType");
     JavaISwc4jAstExportSpecifier {
@@ -561,7 +561,7 @@ struct JavaISwc4jAstExpr {
 impl JavaISwc4jAstExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr"))
       .expect("Couldn't find class ISwc4jAstExpr");
     let class = env
       .new_global_ref(class)
@@ -570,7 +570,7 @@ impl JavaISwc4jAstExpr {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstExpr.getType");
     JavaISwc4jAstExpr {
@@ -608,7 +608,7 @@ struct JavaISwc4jAstForHead {
 impl JavaISwc4jAstForHead {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstForHead"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstForHead"))
       .expect("Couldn't find class ISwc4jAstForHead");
     let class = env
       .new_global_ref(class)
@@ -617,7 +617,7 @@ impl JavaISwc4jAstForHead {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstForHead.getType");
     JavaISwc4jAstForHead {
@@ -655,7 +655,7 @@ struct JavaISwc4jAstImportSpecifier {
 impl JavaISwc4jAstImportSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstImportSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstImportSpecifier"))
       .expect("Couldn't find class ISwc4jAstImportSpecifier");
     let class = env
       .new_global_ref(class)
@@ -664,7 +664,7 @@ impl JavaISwc4jAstImportSpecifier {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstImportSpecifier.getType");
     JavaISwc4jAstImportSpecifier {
@@ -702,7 +702,7 @@ struct JavaISwc4jAstJsxAttrName {
 impl JavaISwc4jAstJsxAttrName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrName"))
       .expect("Couldn't find class ISwc4jAstJsxAttrName");
     let class = env
       .new_global_ref(class)
@@ -711,7 +711,7 @@ impl JavaISwc4jAstJsxAttrName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxAttrName.getType");
     JavaISwc4jAstJsxAttrName {
@@ -749,7 +749,7 @@ struct JavaISwc4jAstJsxAttrOrSpread {
 impl JavaISwc4jAstJsxAttrOrSpread {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrOrSpread"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrOrSpread"))
       .expect("Couldn't find class ISwc4jAstJsxAttrOrSpread");
     let class = env
       .new_global_ref(class)
@@ -758,7 +758,7 @@ impl JavaISwc4jAstJsxAttrOrSpread {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxAttrOrSpread.getType");
     JavaISwc4jAstJsxAttrOrSpread {
@@ -796,7 +796,7 @@ struct JavaISwc4jAstJsxAttrValue {
 impl JavaISwc4jAstJsxAttrValue {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrValue"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrValue"))
       .expect("Couldn't find class ISwc4jAstJsxAttrValue");
     let class = env
       .new_global_ref(class)
@@ -805,7 +805,7 @@ impl JavaISwc4jAstJsxAttrValue {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxAttrValue.getType");
     JavaISwc4jAstJsxAttrValue {
@@ -843,7 +843,7 @@ struct JavaISwc4jAstJsxElementChild {
 impl JavaISwc4jAstJsxElementChild {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementChild"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementChild"))
       .expect("Couldn't find class ISwc4jAstJsxElementChild");
     let class = env
       .new_global_ref(class)
@@ -852,7 +852,7 @@ impl JavaISwc4jAstJsxElementChild {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxElementChild.getType");
     JavaISwc4jAstJsxElementChild {
@@ -890,7 +890,7 @@ struct JavaISwc4jAstJsxElementName {
 impl JavaISwc4jAstJsxElementName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementName"))
       .expect("Couldn't find class ISwc4jAstJsxElementName");
     let class = env
       .new_global_ref(class)
@@ -899,7 +899,7 @@ impl JavaISwc4jAstJsxElementName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxElementName.getType");
     JavaISwc4jAstJsxElementName {
@@ -937,7 +937,7 @@ struct JavaISwc4jAstJsxExpr {
 impl JavaISwc4jAstJsxExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxExpr"))
       .expect("Couldn't find class ISwc4jAstJsxExpr");
     let class = env
       .new_global_ref(class)
@@ -946,7 +946,7 @@ impl JavaISwc4jAstJsxExpr {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxExpr.getType");
     JavaISwc4jAstJsxExpr {
@@ -984,7 +984,7 @@ struct JavaISwc4jAstJsxObject {
 impl JavaISwc4jAstJsxObject {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxObject"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxObject"))
       .expect("Couldn't find class ISwc4jAstJsxObject");
     let class = env
       .new_global_ref(class)
@@ -993,7 +993,7 @@ impl JavaISwc4jAstJsxObject {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstJsxObject.getType");
     JavaISwc4jAstJsxObject {
@@ -1031,7 +1031,7 @@ struct JavaISwc4jAstKey {
 impl JavaISwc4jAstKey {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstKey"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstKey"))
       .expect("Couldn't find class ISwc4jAstKey");
     let class = env
       .new_global_ref(class)
@@ -1040,7 +1040,7 @@ impl JavaISwc4jAstKey {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstKey.getType");
     JavaISwc4jAstKey {
@@ -1078,7 +1078,7 @@ struct JavaISwc4jAstLit {
 impl JavaISwc4jAstLit {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstLit"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstLit"))
       .expect("Couldn't find class ISwc4jAstLit");
     let class = env
       .new_global_ref(class)
@@ -1087,7 +1087,7 @@ impl JavaISwc4jAstLit {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstLit.getType");
     JavaISwc4jAstLit {
@@ -1125,7 +1125,7 @@ struct JavaISwc4jAstMemberProp {
 impl JavaISwc4jAstMemberProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstMemberProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstMemberProp"))
       .expect("Couldn't find class ISwc4jAstMemberProp");
     let class = env
       .new_global_ref(class)
@@ -1134,7 +1134,7 @@ impl JavaISwc4jAstMemberProp {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstMemberProp.getType");
     JavaISwc4jAstMemberProp {
@@ -1172,7 +1172,7 @@ struct JavaISwc4jAstModuleDecl {
 impl JavaISwc4jAstModuleDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleDecl"))
       .expect("Couldn't find class ISwc4jAstModuleDecl");
     let class = env
       .new_global_ref(class)
@@ -1181,7 +1181,7 @@ impl JavaISwc4jAstModuleDecl {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstModuleDecl.getType");
     JavaISwc4jAstModuleDecl {
@@ -1219,7 +1219,7 @@ struct JavaISwc4jAstModuleExportName {
 impl JavaISwc4jAstModuleExportName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName"))
       .expect("Couldn't find class ISwc4jAstModuleExportName");
     let class = env
       .new_global_ref(class)
@@ -1228,7 +1228,7 @@ impl JavaISwc4jAstModuleExportName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstModuleExportName.getType");
     JavaISwc4jAstModuleExportName {
@@ -1266,7 +1266,7 @@ struct JavaISwc4jAstModuleItem {
 impl JavaISwc4jAstModuleItem {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleItem"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleItem"))
       .expect("Couldn't find class ISwc4jAstModuleItem");
     let class = env
       .new_global_ref(class)
@@ -1275,7 +1275,7 @@ impl JavaISwc4jAstModuleItem {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstModuleItem.getType");
     JavaISwc4jAstModuleItem {
@@ -1313,7 +1313,7 @@ struct JavaISwc4jAstObjectPatProp {
 impl JavaISwc4jAstObjectPatProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstObjectPatProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstObjectPatProp"))
       .expect("Couldn't find class ISwc4jAstObjectPatProp");
     let class = env
       .new_global_ref(class)
@@ -1322,7 +1322,7 @@ impl JavaISwc4jAstObjectPatProp {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstObjectPatProp.getType");
     JavaISwc4jAstObjectPatProp {
@@ -1360,7 +1360,7 @@ struct JavaISwc4jAstOptChainBase {
 impl JavaISwc4jAstOptChainBase {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstOptChainBase"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstOptChainBase"))
       .expect("Couldn't find class ISwc4jAstOptChainBase");
     let class = env
       .new_global_ref(class)
@@ -1369,7 +1369,7 @@ impl JavaISwc4jAstOptChainBase {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstOptChainBase.getType");
     JavaISwc4jAstOptChainBase {
@@ -1407,7 +1407,7 @@ struct JavaISwc4jAstParamOrTsParamProp {
 impl JavaISwc4jAstParamOrTsParamProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstParamOrTsParamProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstParamOrTsParamProp"))
       .expect("Couldn't find class ISwc4jAstParamOrTsParamProp");
     let class = env
       .new_global_ref(class)
@@ -1416,7 +1416,7 @@ impl JavaISwc4jAstParamOrTsParamProp {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstParamOrTsParamProp.getType");
     JavaISwc4jAstParamOrTsParamProp {
@@ -1454,7 +1454,7 @@ struct JavaISwc4jAstPat {
 impl JavaISwc4jAstPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstPat"))
       .expect("Couldn't find class ISwc4jAstPat");
     let class = env
       .new_global_ref(class)
@@ -1463,7 +1463,7 @@ impl JavaISwc4jAstPat {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstPat.getType");
     JavaISwc4jAstPat {
@@ -1501,7 +1501,7 @@ struct JavaISwc4jAstProgram {
 impl JavaISwc4jAstProgram {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram"))
       .expect("Couldn't find class ISwc4jAstProgram");
     let class = env
       .new_global_ref(class)
@@ -1510,7 +1510,7 @@ impl JavaISwc4jAstProgram {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstProgram.getType");
     JavaISwc4jAstProgram {
@@ -1548,7 +1548,7 @@ struct JavaISwc4jAstProp {
 impl JavaISwc4jAstProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstProp"))
       .expect("Couldn't find class ISwc4jAstProp");
     let class = env
       .new_global_ref(class)
@@ -1557,7 +1557,7 @@ impl JavaISwc4jAstProp {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstProp.getType");
     JavaISwc4jAstProp {
@@ -1595,7 +1595,7 @@ struct JavaISwc4jAstPropName {
 impl JavaISwc4jAstPropName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName"))
       .expect("Couldn't find class ISwc4jAstPropName");
     let class = env
       .new_global_ref(class)
@@ -1604,7 +1604,7 @@ impl JavaISwc4jAstPropName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstPropName.getType");
     JavaISwc4jAstPropName {
@@ -1642,7 +1642,7 @@ struct JavaISwc4jAstPropOrSpread {
 impl JavaISwc4jAstPropOrSpread {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropOrSpread"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstPropOrSpread"))
       .expect("Couldn't find class ISwc4jAstPropOrSpread");
     let class = env
       .new_global_ref(class)
@@ -1651,7 +1651,7 @@ impl JavaISwc4jAstPropOrSpread {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstPropOrSpread.getType");
     JavaISwc4jAstPropOrSpread {
@@ -1689,7 +1689,7 @@ struct JavaISwc4jAstSimpleAssignTarget {
 impl JavaISwc4jAstSimpleAssignTarget {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstSimpleAssignTarget"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstSimpleAssignTarget"))
       .expect("Couldn't find class ISwc4jAstSimpleAssignTarget");
     let class = env
       .new_global_ref(class)
@@ -1698,7 +1698,7 @@ impl JavaISwc4jAstSimpleAssignTarget {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstSimpleAssignTarget.getType");
     JavaISwc4jAstSimpleAssignTarget {
@@ -1736,7 +1736,7 @@ struct JavaISwc4jAstStmt {
 impl JavaISwc4jAstStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt"))
       .expect("Couldn't find class ISwc4jAstStmt");
     let class = env
       .new_global_ref(class)
@@ -1745,7 +1745,7 @@ impl JavaISwc4jAstStmt {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstStmt.getType");
     JavaISwc4jAstStmt {
@@ -1783,7 +1783,7 @@ struct JavaISwc4jAstSuperProp {
 impl JavaISwc4jAstSuperProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstSuperProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstSuperProp"))
       .expect("Couldn't find class ISwc4jAstSuperProp");
     let class = env
       .new_global_ref(class)
@@ -1792,7 +1792,7 @@ impl JavaISwc4jAstSuperProp {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstSuperProp.getType");
     JavaISwc4jAstSuperProp {
@@ -1830,7 +1830,7 @@ struct JavaISwc4jAstTsEntityName {
 impl JavaISwc4jAstTsEntityName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName"))
       .expect("Couldn't find class ISwc4jAstTsEntityName");
     let class = env
       .new_global_ref(class)
@@ -1839,7 +1839,7 @@ impl JavaISwc4jAstTsEntityName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsEntityName.getType");
     JavaISwc4jAstTsEntityName {
@@ -1877,7 +1877,7 @@ struct JavaISwc4jAstTsEnumMemberId {
 impl JavaISwc4jAstTsEnumMemberId {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId"))
       .expect("Couldn't find class ISwc4jAstTsEnumMemberId");
     let class = env
       .new_global_ref(class)
@@ -1886,7 +1886,7 @@ impl JavaISwc4jAstTsEnumMemberId {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsEnumMemberId.getType");
     JavaISwc4jAstTsEnumMemberId {
@@ -1924,7 +1924,7 @@ struct JavaISwc4jAstTsFnOrConstructorType {
 impl JavaISwc4jAstTsFnOrConstructorType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsFnOrConstructorType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsFnOrConstructorType"))
       .expect("Couldn't find class ISwc4jAstTsFnOrConstructorType");
     let class = env
       .new_global_ref(class)
@@ -1933,7 +1933,7 @@ impl JavaISwc4jAstTsFnOrConstructorType {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsFnOrConstructorType.getType");
     JavaISwc4jAstTsFnOrConstructorType {
@@ -1971,7 +1971,7 @@ struct JavaISwc4jAstTsFnParam {
 impl JavaISwc4jAstTsFnParam {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsFnParam"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsFnParam"))
       .expect("Couldn't find class ISwc4jAstTsFnParam");
     let class = env
       .new_global_ref(class)
@@ -1980,7 +1980,7 @@ impl JavaISwc4jAstTsFnParam {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsFnParam.getType");
     JavaISwc4jAstTsFnParam {
@@ -2018,7 +2018,7 @@ struct JavaISwc4jAstTsLit {
 impl JavaISwc4jAstTsLit {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsLit"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsLit"))
       .expect("Couldn't find class ISwc4jAstTsLit");
     let class = env
       .new_global_ref(class)
@@ -2027,7 +2027,7 @@ impl JavaISwc4jAstTsLit {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsLit.getType");
     JavaISwc4jAstTsLit {
@@ -2065,7 +2065,7 @@ struct JavaISwc4jAstTsModuleName {
 impl JavaISwc4jAstTsModuleName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleName"))
       .expect("Couldn't find class ISwc4jAstTsModuleName");
     let class = env
       .new_global_ref(class)
@@ -2074,7 +2074,7 @@ impl JavaISwc4jAstTsModuleName {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsModuleName.getType");
     JavaISwc4jAstTsModuleName {
@@ -2112,7 +2112,7 @@ struct JavaISwc4jAstTsModuleRef {
 impl JavaISwc4jAstTsModuleRef {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleRef"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleRef"))
       .expect("Couldn't find class ISwc4jAstTsModuleRef");
     let class = env
       .new_global_ref(class)
@@ -2121,7 +2121,7 @@ impl JavaISwc4jAstTsModuleRef {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsModuleRef.getType");
     JavaISwc4jAstTsModuleRef {
@@ -2159,7 +2159,7 @@ struct JavaISwc4jAstTsNamespaceBody {
 impl JavaISwc4jAstTsNamespaceBody {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody"))
       .expect("Couldn't find class ISwc4jAstTsNamespaceBody");
     let class = env
       .new_global_ref(class)
@@ -2168,7 +2168,7 @@ impl JavaISwc4jAstTsNamespaceBody {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsNamespaceBody.getType");
     JavaISwc4jAstTsNamespaceBody {
@@ -2206,7 +2206,7 @@ struct JavaISwc4jAstTsParamPropParam {
 impl JavaISwc4jAstTsParamPropParam {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam"))
       .expect("Couldn't find class ISwc4jAstTsParamPropParam");
     let class = env
       .new_global_ref(class)
@@ -2215,7 +2215,7 @@ impl JavaISwc4jAstTsParamPropParam {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsParamPropParam.getType");
     JavaISwc4jAstTsParamPropParam {
@@ -2253,7 +2253,7 @@ struct JavaISwc4jAstTsThisTypeOrIdent {
 impl JavaISwc4jAstTsThisTypeOrIdent {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent"))
       .expect("Couldn't find class ISwc4jAstTsThisTypeOrIdent");
     let class = env
       .new_global_ref(class)
@@ -2262,7 +2262,7 @@ impl JavaISwc4jAstTsThisTypeOrIdent {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsThisTypeOrIdent.getType");
     JavaISwc4jAstTsThisTypeOrIdent {
@@ -2300,7 +2300,7 @@ struct JavaISwc4jAstTsType {
 impl JavaISwc4jAstTsType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType"))
       .expect("Couldn't find class ISwc4jAstTsType");
     let class = env
       .new_global_ref(class)
@@ -2309,7 +2309,7 @@ impl JavaISwc4jAstTsType {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsType.getType");
     JavaISwc4jAstTsType {
@@ -2347,7 +2347,7 @@ struct JavaISwc4jAstTsTypeElement {
 impl JavaISwc4jAstTsTypeElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsTypeElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsTypeElement"))
       .expect("Couldn't find class ISwc4jAstTsTypeElement");
     let class = env
       .new_global_ref(class)
@@ -2356,7 +2356,7 @@ impl JavaISwc4jAstTsTypeElement {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsTypeElement.getType");
     JavaISwc4jAstTsTypeElement {
@@ -2394,7 +2394,7 @@ struct JavaISwc4jAstTsTypeQueryExpr {
 impl JavaISwc4jAstTsTypeQueryExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr"))
       .expect("Couldn't find class ISwc4jAstTsTypeQueryExpr");
     let class = env
       .new_global_ref(class)
@@ -2403,7 +2403,7 @@ impl JavaISwc4jAstTsTypeQueryExpr {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsTypeQueryExpr.getType");
     JavaISwc4jAstTsTypeQueryExpr {
@@ -2441,7 +2441,7 @@ struct JavaISwc4jAstTsUnionOrIntersectionType {
 impl JavaISwc4jAstTsUnionOrIntersectionType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsUnionOrIntersectionType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstTsUnionOrIntersectionType"))
       .expect("Couldn't find class ISwc4jAstTsUnionOrIntersectionType");
     let class = env
       .new_global_ref(class)
@@ -2450,7 +2450,7 @@ impl JavaISwc4jAstTsUnionOrIntersectionType {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstTsUnionOrIntersectionType.getType");
     JavaISwc4jAstTsUnionOrIntersectionType {
@@ -2488,7 +2488,7 @@ struct JavaISwc4jAstVarDeclOrExpr {
 impl JavaISwc4jAstVarDeclOrExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstVarDeclOrExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/interfaces/ISwc4jAstVarDeclOrExpr"))
       .expect("Couldn't find class ISwc4jAstVarDeclOrExpr");
     let class = env
       .new_global_ref(class)
@@ -2497,7 +2497,7 @@ impl JavaISwc4jAstVarDeclOrExpr {
       .get_method_id(
         &class,
         JNIString::from("getType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jAstVarDeclOrExpr.getType");
     JavaISwc4jAstVarDeclOrExpr {
@@ -2536,7 +2536,7 @@ struct JavaSwc4jAstArrayLit {
 impl JavaSwc4jAstArrayLit {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstArrayLit"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstArrayLit"))
       .expect("Couldn't find class Swc4jAstArrayLit");
     let class = env
       .new_global_ref(class)
@@ -2545,7 +2545,7 @@ impl JavaSwc4jAstArrayLit {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrayLit::new");
     let method_get_elems = env
@@ -2615,7 +2615,7 @@ struct JavaSwc4jAstArrayPat {
 impl JavaSwc4jAstArrayPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstArrayPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstArrayPat"))
       .expect("Couldn't find class Swc4jAstArrayPat");
     let class = env
       .new_global_ref(class)
@@ -2624,7 +2624,7 @@ impl JavaSwc4jAstArrayPat {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrayPat::new");
     let method_get_elems = env
@@ -2752,7 +2752,7 @@ struct JavaSwc4jAstArrowExpr {
 impl JavaSwc4jAstArrowExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstArrowExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstArrowExpr"))
       .expect("Couldn't find class Swc4jAstArrowExpr");
     let class = env
       .new_global_ref(class)
@@ -2761,14 +2761,14 @@ impl JavaSwc4jAstArrowExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;ZZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrowExpr::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstArrowFunctionBody;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstArrowExpr.getBody");
     let method_get_ctxt = env
@@ -2994,7 +2994,7 @@ struct JavaSwc4jAstAssignExpr {
 impl JavaSwc4jAstAssignExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstAssignExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstAssignExpr"))
       .expect("Couldn't find class Swc4jAstAssignExpr");
     let class = env
       .new_global_ref(class)
@@ -3003,28 +3003,28 @@ impl JavaSwc4jAstAssignExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAssignOp;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstAssignTarget;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstAssignOp;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstAssignTarget;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignExpr::new");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstAssignTarget;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstAssignTarget;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignExpr.getLeft");
     let method_get_op = env
       .get_method_id(
         &class,
         JNIString::from("getOp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAssignOp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstAssignOp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignExpr.getOp");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignExpr.getRight");
     JavaSwc4jAstAssignExpr {
@@ -3128,7 +3128,7 @@ struct JavaSwc4jAstAssignPat {
 impl JavaSwc4jAstAssignPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstAssignPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstAssignPat"))
       .expect("Couldn't find class Swc4jAstAssignPat");
     let class = env
       .new_global_ref(class)
@@ -3137,21 +3137,21 @@ impl JavaSwc4jAstAssignPat {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignPat::new");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignPat.getLeft");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignPat.getRight");
     JavaSwc4jAstAssignPat {
@@ -3234,7 +3234,7 @@ struct JavaSwc4jAstAssignPatProp {
 impl JavaSwc4jAstAssignPatProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstAssignPatProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstAssignPatProp"))
       .expect("Couldn't find class Swc4jAstAssignPatProp");
     let class = env
       .new_global_ref(class)
@@ -3243,14 +3243,14 @@ impl JavaSwc4jAstAssignPatProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/pat/Swc4jAstBindingIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/pat/Swc4jAstBindingIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignPatProp::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/pat/Swc4jAstBindingIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/pat/Swc4jAstBindingIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignPatProp.getKey");
     let method_get_value = env
@@ -3340,7 +3340,7 @@ struct JavaSwc4jAstAssignProp {
 impl JavaSwc4jAstAssignProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstAssignProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstAssignProp"))
       .expect("Couldn't find class Swc4jAstAssignProp");
     let class = env
       .new_global_ref(class)
@@ -3349,21 +3349,21 @@ impl JavaSwc4jAstAssignProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignProp::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignProp.getKey");
     let method_get_value = env
       .get_method_id(
         &class,
         JNIString::from("getValue"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAssignProp.getValue");
     JavaSwc4jAstAssignProp {
@@ -3453,7 +3453,7 @@ struct JavaSwc4jAstAutoAccessor {
 impl JavaSwc4jAstAutoAccessor {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstAutoAccessor"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstAutoAccessor"))
       .expect("Couldn't find class Swc4jAstAutoAccessor");
     let class = env
       .new_global_ref(class)
@@ -3462,7 +3462,7 @@ impl JavaSwc4jAstAutoAccessor {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstKey;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstKey;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAutoAccessor::new");
     let method_get_accessibility = env
@@ -3483,7 +3483,7 @@ impl JavaSwc4jAstAutoAccessor {
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstKey;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstKey;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAutoAccessor.getKey");
     let method_get_type_ann = env
@@ -3746,7 +3746,7 @@ struct JavaSwc4jAstAwaitExpr {
 impl JavaSwc4jAstAwaitExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstAwaitExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstAwaitExpr"))
       .expect("Couldn't find class Swc4jAstAwaitExpr");
     let class = env
       .new_global_ref(class)
@@ -3755,14 +3755,14 @@ impl JavaSwc4jAstAwaitExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAwaitExpr::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstAwaitExpr.getArg");
     JavaSwc4jAstAwaitExpr {
@@ -3825,7 +3825,7 @@ struct JavaSwc4jAstBigInt {
 impl JavaSwc4jAstBigInt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstBigInt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstBigInt"))
       .expect("Couldn't find class Swc4jAstBigInt");
     let class = env
       .new_global_ref(class)
@@ -3834,7 +3834,7 @@ impl JavaSwc4jAstBigInt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstBigIntSign;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstBigIntSign;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBigInt::new");
     let method_get_raw = env
@@ -3848,7 +3848,7 @@ impl JavaSwc4jAstBigInt {
       .get_method_id(
         &class,
         JNIString::from("getSign"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstBigIntSign;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstBigIntSign;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBigInt.getSign");
     let method_get_value = env
@@ -3960,7 +3960,7 @@ struct JavaSwc4jAstBinExpr {
 impl JavaSwc4jAstBinExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstBinExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstBinExpr"))
       .expect("Couldn't find class Swc4jAstBinExpr");
     let class = env
       .new_global_ref(class)
@@ -3969,28 +3969,28 @@ impl JavaSwc4jAstBinExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstBinaryOp;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBinExpr::new");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBinExpr.getLeft");
     let method_get_op = env
       .get_method_id(
         &class,
         JNIString::from("getOp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstBinaryOp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBinExpr.getOp");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBinExpr.getRight");
     JavaSwc4jAstBinExpr {
@@ -4094,7 +4094,7 @@ struct JavaSwc4jAstBindingIdent {
 impl JavaSwc4jAstBindingIdent {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstBindingIdent"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstBindingIdent"))
       .expect("Couldn't find class Swc4jAstBindingIdent");
     let class = env
       .new_global_ref(class)
@@ -4103,14 +4103,14 @@ impl JavaSwc4jAstBindingIdent {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBindingIdent::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBindingIdent.getId");
     let method_get_type_ann = env
@@ -4200,7 +4200,7 @@ struct JavaSwc4jAstBlockStmt {
 impl JavaSwc4jAstBlockStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt"))
       .expect("Couldn't find class Swc4jAstBlockStmt");
     let class = env
       .new_global_ref(class)
@@ -4209,7 +4209,7 @@ impl JavaSwc4jAstBlockStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILjava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBlockStmt::new");
     let method_get_ctxt = env
@@ -4304,7 +4304,7 @@ struct JavaSwc4jAstBool {
 impl JavaSwc4jAstBool {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstBool"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstBool"))
       .expect("Couldn't find class Swc4jAstBool");
     let class = env
       .new_global_ref(class)
@@ -4313,7 +4313,7 @@ impl JavaSwc4jAstBool {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBool::new");
     let method_is_value = env
@@ -4379,7 +4379,7 @@ struct JavaSwc4jAstBreakStmt {
 impl JavaSwc4jAstBreakStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstBreakStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstBreakStmt"))
       .expect("Couldn't find class Swc4jAstBreakStmt");
     let class = env
       .new_global_ref(class)
@@ -4388,7 +4388,7 @@ impl JavaSwc4jAstBreakStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstBreakStmt::new");
     let method_get_label = env
@@ -4459,7 +4459,7 @@ struct JavaSwc4jAstCallExpr {
 impl JavaSwc4jAstCallExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstCallExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstCallExpr"))
       .expect("Couldn't find class Swc4jAstCallExpr");
     let class = env
       .new_global_ref(class)
@@ -4468,7 +4468,7 @@ impl JavaSwc4jAstCallExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstCallee;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstCallee;Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCallExpr::new");
     let method_get_args = env
@@ -4482,7 +4482,7 @@ impl JavaSwc4jAstCallExpr {
       .get_method_id(
         &class,
         JNIString::from("getCallee"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstCallee;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstCallee;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCallExpr.getCallee");
     let method_get_ctxt = env
@@ -4620,7 +4620,7 @@ struct JavaSwc4jAstCatchClause {
 impl JavaSwc4jAstCatchClause {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstCatchClause"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstCatchClause"))
       .expect("Couldn't find class Swc4jAstCatchClause");
     let class = env
       .new_global_ref(class)
@@ -4629,14 +4629,14 @@ impl JavaSwc4jAstCatchClause {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCatchClause::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCatchClause.getBody");
     let method_get_param = env
@@ -4732,7 +4732,7 @@ struct JavaSwc4jAstClass {
 impl JavaSwc4jAstClass {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstClass"))
       .expect("Couldn't find class Swc4jAstClass");
     let class = env
       .new_global_ref(class)
@@ -4741,7 +4741,7 @@ impl JavaSwc4jAstClass {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILjava/util/List;Ljava/util/List;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClass::new");
     let method_get_body = env
@@ -5004,7 +5004,7 @@ struct JavaSwc4jAstClassDecl {
 impl JavaSwc4jAstClassDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstClassDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstClassDecl"))
       .expect("Couldn't find class Swc4jAstClassDecl");
     let class = env
       .new_global_ref(class)
@@ -5013,21 +5013,21 @@ impl JavaSwc4jAstClassDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/swc4j/ast/clazz/Swc4jAstClass;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassDecl::new");
     let method_get_clazz = env
       .get_method_id(
         &class,
         JNIString::from("getClazz"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstClass;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassDecl.getClazz");
     let method_get_ident = env
       .get_method_id(
         &class,
         JNIString::from("getIdent"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassDecl.getIdent");
     let method_is_declare = env
@@ -5136,7 +5136,7 @@ struct JavaSwc4jAstClassExpr {
 impl JavaSwc4jAstClassExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstClassExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstClassExpr"))
       .expect("Couldn't find class Swc4jAstClassExpr");
     let class = env
       .new_global_ref(class)
@@ -5145,14 +5145,14 @@ impl JavaSwc4jAstClassExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstClass;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassExpr::new");
     let method_get_clazz = env
       .get_method_id(
         &class,
         JNIString::from("getClazz"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstClass;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassExpr.getClazz");
     let method_get_ident = env
@@ -5248,7 +5248,7 @@ struct JavaSwc4jAstClassMethod {
 impl JavaSwc4jAstClassMethod {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstClassMethod"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstClassMethod"))
       .expect("Couldn't find class Swc4jAstClassMethod");
     let class = env
       .new_global_ref(class)
@@ -5257,7 +5257,7 @@ impl JavaSwc4jAstClassMethod {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMethodKind;ZLcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/ast/enums/Swc4jAstMethodKind;ZLcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassMethod::new");
     let method_get_accessibility = env
@@ -5271,21 +5271,21 @@ impl JavaSwc4jAstClassMethod {
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassMethod.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassMethod.getKey");
     let method_get_kind = env
       .get_method_id(
         &class,
         JNIString::from("getKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMethodKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstMethodKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassMethod.getKind");
     let method_is_abstract = env
@@ -5524,7 +5524,7 @@ struct JavaSwc4jAstClassProp {
 impl JavaSwc4jAstClassProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstClassProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstClassProp"))
       .expect("Couldn't find class Swc4jAstClassProp");
     let class = env
       .new_global_ref(class)
@@ -5533,7 +5533,7 @@ impl JavaSwc4jAstClassProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZZZZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZZZZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassProp::new");
     let method_get_accessibility = env
@@ -5554,7 +5554,7 @@ impl JavaSwc4jAstClassProp {
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstClassProp.getKey");
     let method_get_type_ann = env
@@ -5895,7 +5895,7 @@ struct JavaSwc4jAstComputedPropName {
 impl JavaSwc4jAstComputedPropName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstComputedPropName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstComputedPropName"))
       .expect("Couldn't find class Swc4jAstComputedPropName");
     let class = env
       .new_global_ref(class)
@@ -5904,14 +5904,14 @@ impl JavaSwc4jAstComputedPropName {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstComputedPropName::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstComputedPropName.getExpr");
     JavaSwc4jAstComputedPropName {
@@ -5974,7 +5974,7 @@ struct JavaSwc4jAstCondExpr {
 impl JavaSwc4jAstCondExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstCondExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstCondExpr"))
       .expect("Couldn't find class Swc4jAstCondExpr");
     let class = env
       .new_global_ref(class)
@@ -5983,28 +5983,28 @@ impl JavaSwc4jAstCondExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCondExpr::new");
     let method_get_alt = env
       .get_method_id(
         &class,
         JNIString::from("getAlt"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCondExpr.getAlt");
     let method_get_cons = env
       .get_method_id(
         &class,
         JNIString::from("getCons"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCondExpr.getCons");
     let method_get_test = env
       .get_method_id(
         &class,
         JNIString::from("getTest"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstCondExpr.getTest");
     JavaSwc4jAstCondExpr {
@@ -6112,7 +6112,7 @@ struct JavaSwc4jAstConstructor {
 impl JavaSwc4jAstConstructor {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstConstructor"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstConstructor"))
       .expect("Couldn't find class Swc4jAstConstructor");
     let class = env
       .new_global_ref(class)
@@ -6121,7 +6121,7 @@ impl JavaSwc4jAstConstructor {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Ljava/util/List;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunctionBody;Lcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstConstructor::new");
     let method_get_accessibility = env
@@ -6149,7 +6149,7 @@ impl JavaSwc4jAstConstructor {
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstConstructor.getKey");
     let method_get_params = env
@@ -6326,7 +6326,7 @@ struct JavaSwc4jAstContinueStmt {
 impl JavaSwc4jAstContinueStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstContinueStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstContinueStmt"))
       .expect("Couldn't find class Swc4jAstContinueStmt");
     let class = env
       .new_global_ref(class)
@@ -6335,7 +6335,7 @@ impl JavaSwc4jAstContinueStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstContinueStmt::new");
     let method_get_label = env
@@ -6402,7 +6402,7 @@ struct JavaSwc4jAstDebuggerStmt {
 impl JavaSwc4jAstDebuggerStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstDebuggerStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstDebuggerStmt"))
       .expect("Couldn't find class Swc4jAstDebuggerStmt");
     let class = env
       .new_global_ref(class)
@@ -6411,7 +6411,7 @@ impl JavaSwc4jAstDebuggerStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDebuggerStmt::new");
     JavaSwc4jAstDebuggerStmt {
@@ -6451,7 +6451,7 @@ struct JavaSwc4jAstDecorator {
 impl JavaSwc4jAstDecorator {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstDecorator"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstDecorator"))
       .expect("Couldn't find class Swc4jAstDecorator");
     let class = env
       .new_global_ref(class)
@@ -6460,14 +6460,14 @@ impl JavaSwc4jAstDecorator {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDecorator::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDecorator.getExpr");
     JavaSwc4jAstDecorator {
@@ -6529,7 +6529,7 @@ struct JavaSwc4jAstDoWhileStmt {
 impl JavaSwc4jAstDoWhileStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstDoWhileStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstDoWhileStmt"))
       .expect("Couldn't find class Swc4jAstDoWhileStmt");
     let class = env
       .new_global_ref(class)
@@ -6538,21 +6538,21 @@ impl JavaSwc4jAstDoWhileStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDoWhileStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDoWhileStmt.getBody");
     let method_get_test = env
       .get_method_id(
         &class,
         JNIString::from("getTest"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstDoWhileStmt.getTest");
     JavaSwc4jAstDoWhileStmt {
@@ -6633,7 +6633,7 @@ struct JavaSwc4jAstEmptyStmt {
 impl JavaSwc4jAstEmptyStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstEmptyStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstEmptyStmt"))
       .expect("Couldn't find class Swc4jAstEmptyStmt");
     let class = env
       .new_global_ref(class)
@@ -6642,7 +6642,7 @@ impl JavaSwc4jAstEmptyStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstEmptyStmt::new");
     JavaSwc4jAstEmptyStmt {
@@ -6684,7 +6684,7 @@ struct JavaSwc4jAstExportAll {
 impl JavaSwc4jAstExportAll {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportAll"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportAll"))
       .expect("Couldn't find class Swc4jAstExportAll");
     let class = env
       .new_global_ref(class)
@@ -6693,14 +6693,14 @@ impl JavaSwc4jAstExportAll {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportAll::new");
     let method_get_src = env
       .get_method_id(
         &class,
         JNIString::from("getSrc"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportAll.getSrc");
     let method_get_with = env
@@ -6815,7 +6815,7 @@ struct JavaSwc4jAstExportDecl {
 impl JavaSwc4jAstExportDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportDecl"))
       .expect("Couldn't find class Swc4jAstExportDecl");
     let class = env
       .new_global_ref(class)
@@ -6824,14 +6824,14 @@ impl JavaSwc4jAstExportDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDecl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstDecl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDecl::new");
     let method_get_decl = env
       .get_method_id(
         &class,
         JNIString::from("getDecl"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDecl;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstDecl;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDecl.getDecl");
     JavaSwc4jAstExportDecl {
@@ -6892,7 +6892,7 @@ struct JavaSwc4jAstExportDefaultDecl {
 impl JavaSwc4jAstExportDefaultDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportDefaultDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportDefaultDecl"))
       .expect("Couldn't find class Swc4jAstExportDefaultDecl");
     let class = env
       .new_global_ref(class)
@@ -6901,14 +6901,14 @@ impl JavaSwc4jAstExportDefaultDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDefaultDecl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstDefaultDecl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultDecl::new");
     let method_get_decl = env
       .get_method_id(
         &class,
         JNIString::from("getDecl"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstDefaultDecl;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstDefaultDecl;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultDecl.getDecl");
     JavaSwc4jAstExportDefaultDecl {
@@ -6969,7 +6969,7 @@ struct JavaSwc4jAstExportDefaultExpr {
 impl JavaSwc4jAstExportDefaultExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportDefaultExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportDefaultExpr"))
       .expect("Couldn't find class Swc4jAstExportDefaultExpr");
     let class = env
       .new_global_ref(class)
@@ -6978,14 +6978,14 @@ impl JavaSwc4jAstExportDefaultExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultExpr::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultExpr.getExpr");
     JavaSwc4jAstExportDefaultExpr {
@@ -7046,7 +7046,7 @@ struct JavaSwc4jAstExportDefaultSpecifier {
 impl JavaSwc4jAstExportDefaultSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportDefaultSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportDefaultSpecifier"))
       .expect("Couldn't find class Swc4jAstExportDefaultSpecifier");
     let class = env
       .new_global_ref(class)
@@ -7055,14 +7055,14 @@ impl JavaSwc4jAstExportDefaultSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultSpecifier::new");
     let method_get_exported = env
       .get_method_id(
         &class,
         JNIString::from("getExported"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportDefaultSpecifier.getExported");
     JavaSwc4jAstExportDefaultSpecifier {
@@ -7125,7 +7125,7 @@ struct JavaSwc4jAstExportNamedSpecifier {
 impl JavaSwc4jAstExportNamedSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportNamedSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportNamedSpecifier"))
       .expect("Couldn't find class Swc4jAstExportNamedSpecifier");
     let class = env
       .new_global_ref(class)
@@ -7134,7 +7134,7 @@ impl JavaSwc4jAstExportNamedSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportNamedSpecifier::new");
     let method_get_exported = env
@@ -7148,7 +7148,7 @@ impl JavaSwc4jAstExportNamedSpecifier {
       .get_method_id(
         &class,
         JNIString::from("getOrig"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportNamedSpecifier.getOrig");
     let method_is_type_only = env
@@ -7256,7 +7256,7 @@ struct JavaSwc4jAstExportNamespaceSpecifier {
 impl JavaSwc4jAstExportNamespaceSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstExportNamespaceSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstExportNamespaceSpecifier"))
       .expect("Couldn't find class Swc4jAstExportNamespaceSpecifier");
     let class = env
       .new_global_ref(class)
@@ -7265,14 +7265,14 @@ impl JavaSwc4jAstExportNamespaceSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportNamespaceSpecifier::new");
     let method_get_name = env
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExportNamespaceSpecifier.getName");
     JavaSwc4jAstExportNamespaceSpecifier {
@@ -7334,7 +7334,7 @@ struct JavaSwc4jAstExprOrSpread {
 impl JavaSwc4jAstExprOrSpread {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstExprOrSpread"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstExprOrSpread"))
       .expect("Couldn't find class Swc4jAstExprOrSpread");
     let class = env
       .new_global_ref(class)
@@ -7343,14 +7343,14 @@ impl JavaSwc4jAstExprOrSpread {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExprOrSpread::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExprOrSpread.getExpr");
     let method_get_spread = env
@@ -7439,7 +7439,7 @@ struct JavaSwc4jAstExprStmt {
 impl JavaSwc4jAstExprStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstExprStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstExprStmt"))
       .expect("Couldn't find class Swc4jAstExprStmt");
     let class = env
       .new_global_ref(class)
@@ -7448,14 +7448,14 @@ impl JavaSwc4jAstExprStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExprStmt::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstExprStmt.getExpr");
     JavaSwc4jAstExprStmt {
@@ -7518,7 +7518,7 @@ struct JavaSwc4jAstFnDecl {
 impl JavaSwc4jAstFnDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstFnDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstFnDecl"))
       .expect("Couldn't find class Swc4jAstFnDecl");
     let class = env
       .new_global_ref(class)
@@ -7527,21 +7527,21 @@ impl JavaSwc4jAstFnDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFnDecl::new");
     let method_get_function = env
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFnDecl.getFunction");
     let method_get_ident = env
       .get_method_id(
         &class,
         JNIString::from("getIdent"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFnDecl.getIdent");
     let method_is_declare = env
@@ -7650,7 +7650,7 @@ struct JavaSwc4jAstFnExpr {
 impl JavaSwc4jAstFnExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstFnExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstFnExpr"))
       .expect("Couldn't find class Swc4jAstFnExpr");
     let class = env
       .new_global_ref(class)
@@ -7659,14 +7659,14 @@ impl JavaSwc4jAstFnExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFnExpr::new");
     let method_get_function = env
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFnExpr.getFunction");
     let method_get_ident = env
@@ -7757,7 +7757,7 @@ struct JavaSwc4jAstForInStmt {
 impl JavaSwc4jAstForInStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForInStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstForInStmt"))
       .expect("Couldn't find class Swc4jAstForInStmt");
     let class = env
       .new_global_ref(class)
@@ -7766,28 +7766,28 @@ impl JavaSwc4jAstForInStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstForHead;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstForHead;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForInStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForInStmt.getBody");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstForHead;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstForHead;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForInStmt.getLeft");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForInStmt.getRight");
     JavaSwc4jAstForInStmt {
@@ -7893,7 +7893,7 @@ struct JavaSwc4jAstForOfStmt {
 impl JavaSwc4jAstForOfStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForOfStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstForOfStmt"))
       .expect("Couldn't find class Swc4jAstForOfStmt");
     let class = env
       .new_global_ref(class)
@@ -7902,28 +7902,28 @@ impl JavaSwc4jAstForOfStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstForHead;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstForHead;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForOfStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForOfStmt.getBody");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstForHead;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstForHead;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForOfStmt.getLeft");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForOfStmt.getRight");
     let method_is_await = env
@@ -8055,7 +8055,7 @@ struct JavaSwc4jAstForStmt {
 impl JavaSwc4jAstForStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstForStmt"))
       .expect("Couldn't find class Swc4jAstForStmt");
     let class = env
       .new_global_ref(class)
@@ -8064,14 +8064,14 @@ impl JavaSwc4jAstForStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstVarDeclOrExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstVarDeclOrExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstForStmt.getBody");
     let method_get_init = env
@@ -8224,7 +8224,7 @@ struct JavaSwc4jAstFunction {
 impl JavaSwc4jAstFunction {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstFunction"))
       .expect("Couldn't find class Swc4jAstFunction");
     let class = env
       .new_global_ref(class)
@@ -8233,7 +8233,7 @@ impl JavaSwc4jAstFunction {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsThisParam;Ljava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/ts/Swc4jAstTsThisParam;Ljava/util/List;Ljava/util/List;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunctionBody;ZZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFunction::new");
     let method_get_body = env
@@ -8520,7 +8520,7 @@ struct JavaSwc4jAstFunctionBody {
 impl JavaSwc4jAstFunctionBody {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunctionBody"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstFunctionBody"))
       .expect("Couldn't find class Swc4jAstFunctionBody");
     let class = env
       .new_global_ref(class)
@@ -8529,7 +8529,7 @@ impl JavaSwc4jAstFunctionBody {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstFunctionBody::new");
     let method_get_stmts = env
@@ -8598,7 +8598,7 @@ struct JavaSwc4jAstGetterProp {
 impl JavaSwc4jAstGetterProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstGetterProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstGetterProp"))
       .expect("Couldn't find class Swc4jAstGetterProp");
     let class = env
       .new_global_ref(class)
@@ -8607,21 +8607,21 @@ impl JavaSwc4jAstGetterProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstGetterProp::new");
     let method_get_function = env
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstGetterProp.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstGetterProp.getKey");
     JavaSwc4jAstGetterProp {
@@ -8705,7 +8705,7 @@ struct JavaSwc4jAstIdent {
 impl JavaSwc4jAstIdent {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstIdent"))
       .expect("Couldn't find class Swc4jAstIdent");
     let class = env
       .new_global_ref(class)
@@ -8714,7 +8714,7 @@ impl JavaSwc4jAstIdent {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILjava/lang/String;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILjava/lang/String;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstIdent::new");
     let method_get_ctxt = env
@@ -8839,7 +8839,7 @@ struct JavaSwc4jAstIdentName {
 impl JavaSwc4jAstIdentName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstIdentName"))
       .expect("Couldn't find class Swc4jAstIdentName");
     let class = env
       .new_global_ref(class)
@@ -8848,7 +8848,7 @@ impl JavaSwc4jAstIdentName {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstIdentName::new");
     let method_get_sym = env
@@ -8922,7 +8922,7 @@ struct JavaSwc4jAstIfStmt {
 impl JavaSwc4jAstIfStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstIfStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstIfStmt"))
       .expect("Couldn't find class Swc4jAstIfStmt");
     let class = env
       .new_global_ref(class)
@@ -8931,7 +8931,7 @@ impl JavaSwc4jAstIfStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstIfStmt::new");
     let method_get_alt = env
@@ -8945,14 +8945,14 @@ impl JavaSwc4jAstIfStmt {
       .get_method_id(
         &class,
         JNIString::from("getCons"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstIfStmt.getCons");
     let method_get_test = env
       .get_method_id(
         &class,
         JNIString::from("getTest"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstIfStmt.getTest");
     JavaSwc4jAstIfStmt {
@@ -9055,7 +9055,7 @@ struct JavaSwc4jAstImport {
 impl JavaSwc4jAstImport {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstImport"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstImport"))
       .expect("Couldn't find class Swc4jAstImport");
     let class = env
       .new_global_ref(class)
@@ -9064,14 +9064,14 @@ impl JavaSwc4jAstImport {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstImportPhase;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstImportPhase;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImport::new");
     let method_get_phase = env
       .get_method_id(
         &class,
         JNIString::from("getPhase"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstImportPhase;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstImportPhase;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImport.getPhase");
     JavaSwc4jAstImport {
@@ -9136,7 +9136,7 @@ struct JavaSwc4jAstImportDecl {
 impl JavaSwc4jAstImportDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstImportDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstImportDecl"))
       .expect("Couldn't find class Swc4jAstImportDecl");
     let class = env
       .new_global_ref(class)
@@ -9145,14 +9145,14 @@ impl JavaSwc4jAstImportDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstImportPhase;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/swc4j/ast/enums/Swc4jAstImportPhase;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportDecl::new");
     let method_get_phase = env
       .get_method_id(
         &class,
         JNIString::from("getPhase"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstImportPhase;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstImportPhase;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportDecl.getPhase");
     let method_get_specifiers = env
@@ -9166,7 +9166,7 @@ impl JavaSwc4jAstImportDecl {
       .get_method_id(
         &class,
         JNIString::from("getSrc"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportDecl.getSrc");
     let method_get_with = env
@@ -9323,7 +9323,7 @@ struct JavaSwc4jAstImportDefaultSpecifier {
 impl JavaSwc4jAstImportDefaultSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstImportDefaultSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstImportDefaultSpecifier"))
       .expect("Couldn't find class Swc4jAstImportDefaultSpecifier");
     let class = env
       .new_global_ref(class)
@@ -9332,14 +9332,14 @@ impl JavaSwc4jAstImportDefaultSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportDefaultSpecifier::new");
     let method_get_local = env
       .get_method_id(
         &class,
         JNIString::from("getLocal"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportDefaultSpecifier.getLocal");
     JavaSwc4jAstImportDefaultSpecifier {
@@ -9402,7 +9402,7 @@ struct JavaSwc4jAstImportNamedSpecifier {
 impl JavaSwc4jAstImportNamedSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstImportNamedSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstImportNamedSpecifier"))
       .expect("Couldn't find class Swc4jAstImportNamedSpecifier");
     let class = env
       .new_global_ref(class)
@@ -9411,7 +9411,7 @@ impl JavaSwc4jAstImportNamedSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstModuleExportName;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstModuleExportName;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportNamedSpecifier::new");
     let method_get_imported = env
@@ -9425,7 +9425,7 @@ impl JavaSwc4jAstImportNamedSpecifier {
       .get_method_id(
         &class,
         JNIString::from("getLocal"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportNamedSpecifier.getLocal");
     let method_is_type_only = env
@@ -9533,7 +9533,7 @@ struct JavaSwc4jAstImportStarAsSpecifier {
 impl JavaSwc4jAstImportStarAsSpecifier {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstImportStarAsSpecifier"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstImportStarAsSpecifier"))
       .expect("Couldn't find class Swc4jAstImportStarAsSpecifier");
     let class = env
       .new_global_ref(class)
@@ -9542,14 +9542,14 @@ impl JavaSwc4jAstImportStarAsSpecifier {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportStarAsSpecifier::new");
     let method_get_local = env
       .get_method_id(
         &class,
         JNIString::from("getLocal"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstImportStarAsSpecifier.getLocal");
     JavaSwc4jAstImportStarAsSpecifier {
@@ -9609,7 +9609,7 @@ struct JavaSwc4jAstInvalid {
 impl JavaSwc4jAstInvalid {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstInvalid"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstInvalid"))
       .expect("Couldn't find class Swc4jAstInvalid");
     let class = env
       .new_global_ref(class)
@@ -9618,7 +9618,7 @@ impl JavaSwc4jAstInvalid {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstInvalid::new");
     JavaSwc4jAstInvalid {
@@ -9659,7 +9659,7 @@ struct JavaSwc4jAstJsxAttr {
 impl JavaSwc4jAstJsxAttr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxAttr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstJsxAttr"))
       .expect("Couldn't find class Swc4jAstJsxAttr");
     let class = env
       .new_global_ref(class)
@@ -9668,14 +9668,14 @@ impl JavaSwc4jAstJsxAttr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrValue;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrValue;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxAttr::new");
     let method_get_name = env
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxAttrName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxAttrName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxAttr.getName");
     let method_get_value = env
@@ -9764,7 +9764,7 @@ struct JavaSwc4jAstJsxClosingElement {
 impl JavaSwc4jAstJsxClosingElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxClosingElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstJsxClosingElement"))
       .expect("Couldn't find class Swc4jAstJsxClosingElement");
     let class = env
       .new_global_ref(class)
@@ -9773,14 +9773,14 @@ impl JavaSwc4jAstJsxClosingElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementName;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementName;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxClosingElement::new");
     let method_get_name = env
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxClosingElement.getName");
     JavaSwc4jAstJsxClosingElement {
@@ -9840,7 +9840,7 @@ struct JavaSwc4jAstJsxClosingFragment {
 impl JavaSwc4jAstJsxClosingFragment {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxClosingFragment"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstJsxClosingFragment"))
       .expect("Couldn't find class Swc4jAstJsxClosingFragment");
     let class = env
       .new_global_ref(class)
@@ -9849,7 +9849,7 @@ impl JavaSwc4jAstJsxClosingFragment {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxClosingFragment::new");
     JavaSwc4jAstJsxClosingFragment {
@@ -9891,7 +9891,7 @@ struct JavaSwc4jAstJsxElement {
 impl JavaSwc4jAstJsxElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxElement"))
       .expect("Couldn't find class Swc4jAstJsxElement");
     let class = env
       .new_global_ref(class)
@@ -9900,7 +9900,7 @@ impl JavaSwc4jAstJsxElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningElement;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxClosingElement;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningElement;Ljava/util/List;Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxClosingElement;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxElement::new");
     let method_get_children = env
@@ -9921,7 +9921,7 @@ impl JavaSwc4jAstJsxElement {
       .get_method_id(
         &class,
         JNIString::from("getOpening"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningElement;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningElement;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxElement.getOpening");
     JavaSwc4jAstJsxElement {
@@ -10023,7 +10023,7 @@ struct JavaSwc4jAstJsxEmptyExpr {
 impl JavaSwc4jAstJsxEmptyExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxEmptyExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxEmptyExpr"))
       .expect("Couldn't find class Swc4jAstJsxEmptyExpr");
     let class = env
       .new_global_ref(class)
@@ -10032,7 +10032,7 @@ impl JavaSwc4jAstJsxEmptyExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxEmptyExpr::new");
     JavaSwc4jAstJsxEmptyExpr {
@@ -10072,7 +10072,7 @@ struct JavaSwc4jAstJsxExprContainer {
 impl JavaSwc4jAstJsxExprContainer {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxExprContainer"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxExprContainer"))
       .expect("Couldn't find class Swc4jAstJsxExprContainer");
     let class = env
       .new_global_ref(class)
@@ -10081,14 +10081,14 @@ impl JavaSwc4jAstJsxExprContainer {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxExprContainer::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxExprContainer.getExpr");
     JavaSwc4jAstJsxExprContainer {
@@ -10151,7 +10151,7 @@ struct JavaSwc4jAstJsxFragment {
 impl JavaSwc4jAstJsxFragment {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxFragment"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxFragment"))
       .expect("Couldn't find class Swc4jAstJsxFragment");
     let class = env
       .new_global_ref(class)
@@ -10160,7 +10160,7 @@ impl JavaSwc4jAstJsxFragment {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxClosingFragment;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment;Ljava/util/List;Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxClosingFragment;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxFragment::new");
     let method_get_children = env
@@ -10174,14 +10174,14 @@ impl JavaSwc4jAstJsxFragment {
       .get_method_id(
         &class,
         JNIString::from("getClosing"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxClosingFragment;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxClosingFragment;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxFragment.getClosing");
     let method_get_opening = env
       .get_method_id(
         &class,
         JNIString::from("getOpening"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxFragment.getOpening");
     JavaSwc4jAstJsxFragment {
@@ -10285,7 +10285,7 @@ struct JavaSwc4jAstJsxMemberExpr {
 impl JavaSwc4jAstJsxMemberExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxMemberExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxMemberExpr"))
       .expect("Couldn't find class Swc4jAstJsxMemberExpr");
     let class = env
       .new_global_ref(class)
@@ -10294,21 +10294,21 @@ impl JavaSwc4jAstJsxMemberExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxObject;Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxObject;Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxMemberExpr::new");
     let method_get_obj = env
       .get_method_id(
         &class,
         JNIString::from("getObj"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxObject;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxObject;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxMemberExpr.getObj");
     let method_get_prop = env
       .get_method_id(
         &class,
         JNIString::from("getProp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxMemberExpr.getProp");
     JavaSwc4jAstJsxMemberExpr {
@@ -10391,7 +10391,7 @@ struct JavaSwc4jAstJsxNamespacedName {
 impl JavaSwc4jAstJsxNamespacedName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxNamespacedName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxNamespacedName"))
       .expect("Couldn't find class Swc4jAstJsxNamespacedName");
     let class = env
       .new_global_ref(class)
@@ -10400,21 +10400,21 @@ impl JavaSwc4jAstJsxNamespacedName {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxNamespacedName::new");
     let method_get_name = env
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxNamespacedName.getName");
     let method_get_ns = env
       .get_method_id(
         &class,
         JNIString::from("getNs"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxNamespacedName.getNs");
     JavaSwc4jAstJsxNamespacedName {
@@ -10499,7 +10499,7 @@ struct JavaSwc4jAstJsxOpeningElement {
 impl JavaSwc4jAstJsxOpeningElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningElement"))
       .expect("Couldn't find class Swc4jAstJsxOpeningElement");
     let class = env
       .new_global_ref(class)
@@ -10508,7 +10508,7 @@ impl JavaSwc4jAstJsxOpeningElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementName;Ljava/util/List;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementName;Ljava/util/List;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxOpeningElement::new");
     let method_get_attrs = env
@@ -10522,7 +10522,7 @@ impl JavaSwc4jAstJsxOpeningElement {
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstJsxElementName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstJsxElementName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxOpeningElement.getName");
     let method_get_type_args = env
@@ -10657,7 +10657,7 @@ struct JavaSwc4jAstJsxOpeningFragment {
 impl JavaSwc4jAstJsxOpeningFragment {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstJsxOpeningFragment"))
       .expect("Couldn't find class Swc4jAstJsxOpeningFragment");
     let class = env
       .new_global_ref(class)
@@ -10666,7 +10666,7 @@ impl JavaSwc4jAstJsxOpeningFragment {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxOpeningFragment::new");
     JavaSwc4jAstJsxOpeningFragment {
@@ -10706,7 +10706,7 @@ struct JavaSwc4jAstJsxSpreadChild {
 impl JavaSwc4jAstJsxSpreadChild {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstJsxSpreadChild"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstJsxSpreadChild"))
       .expect("Couldn't find class Swc4jAstJsxSpreadChild");
     let class = env
       .new_global_ref(class)
@@ -10715,14 +10715,14 @@ impl JavaSwc4jAstJsxSpreadChild {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxSpreadChild::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxSpreadChild.getExpr");
     JavaSwc4jAstJsxSpreadChild {
@@ -10784,7 +10784,7 @@ struct JavaSwc4jAstJsxText {
 impl JavaSwc4jAstJsxText {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstJsxText"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstJsxText"))
       .expect("Couldn't find class Swc4jAstJsxText");
     let class = env
       .new_global_ref(class)
@@ -10793,7 +10793,7 @@ impl JavaSwc4jAstJsxText {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstJsxText::new");
     let method_get_raw = env
@@ -10898,7 +10898,7 @@ struct JavaSwc4jAstKeyValuePatProp {
 impl JavaSwc4jAstKeyValuePatProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstKeyValuePatProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstKeyValuePatProp"))
       .expect("Couldn't find class Swc4jAstKeyValuePatProp");
     let class = env
       .new_global_ref(class)
@@ -10907,21 +10907,21 @@ impl JavaSwc4jAstKeyValuePatProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValuePatProp::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValuePatProp.getKey");
     let method_get_value = env
       .get_method_id(
         &class,
         JNIString::from("getValue"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValuePatProp.getValue");
     JavaSwc4jAstKeyValuePatProp {
@@ -11004,7 +11004,7 @@ struct JavaSwc4jAstKeyValueProp {
 impl JavaSwc4jAstKeyValueProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstKeyValueProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstKeyValueProp"))
       .expect("Couldn't find class Swc4jAstKeyValueProp");
     let class = env
       .new_global_ref(class)
@@ -11013,21 +11013,21 @@ impl JavaSwc4jAstKeyValueProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValueProp::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValueProp.getKey");
     let method_get_value = env
       .get_method_id(
         &class,
         JNIString::from("getValue"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstKeyValueProp.getValue");
     JavaSwc4jAstKeyValueProp {
@@ -11110,7 +11110,7 @@ struct JavaSwc4jAstLabeledStmt {
 impl JavaSwc4jAstLabeledStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstLabeledStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstLabeledStmt"))
       .expect("Couldn't find class Swc4jAstLabeledStmt");
     let class = env
       .new_global_ref(class)
@@ -11119,21 +11119,21 @@ impl JavaSwc4jAstLabeledStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstLabeledStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstLabeledStmt.getBody");
     let method_get_label = env
       .get_method_id(
         &class,
         JNIString::from("getLabel"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstLabeledStmt.getLabel");
     JavaSwc4jAstLabeledStmt {
@@ -11216,7 +11216,7 @@ struct JavaSwc4jAstMemberExpr {
 impl JavaSwc4jAstMemberExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstMemberExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstMemberExpr"))
       .expect("Couldn't find class Swc4jAstMemberExpr");
     let class = env
       .new_global_ref(class)
@@ -11225,21 +11225,21 @@ impl JavaSwc4jAstMemberExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstMemberProp;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstMemberProp;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMemberExpr::new");
     let method_get_obj = env
       .get_method_id(
         &class,
         JNIString::from("getObj"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMemberExpr.getObj");
     let method_get_prop = env
       .get_method_id(
         &class,
         JNIString::from("getProp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstMemberProp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstMemberProp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMemberExpr.getProp");
     JavaSwc4jAstMemberExpr {
@@ -11321,7 +11321,7 @@ struct JavaSwc4jAstMetaPropExpr {
 impl JavaSwc4jAstMetaPropExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstMetaPropExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstMetaPropExpr"))
       .expect("Couldn't find class Swc4jAstMetaPropExpr");
     let class = env
       .new_global_ref(class)
@@ -11330,14 +11330,14 @@ impl JavaSwc4jAstMetaPropExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMetaPropKind;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstMetaPropKind;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMetaPropExpr::new");
     let method_get_kind = env
       .get_method_id(
         &class,
         JNIString::from("getKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMetaPropKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstMetaPropKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMetaPropExpr.getKind");
     JavaSwc4jAstMetaPropExpr {
@@ -11399,7 +11399,7 @@ struct JavaSwc4jAstMethodProp {
 impl JavaSwc4jAstMethodProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstMethodProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstMethodProp"))
       .expect("Couldn't find class Swc4jAstMethodProp");
     let class = env
       .new_global_ref(class)
@@ -11408,21 +11408,21 @@ impl JavaSwc4jAstMethodProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMethodProp::new");
     let method_get_function = env
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMethodProp.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstMethodProp.getKey");
     JavaSwc4jAstMethodProp {
@@ -11505,7 +11505,7 @@ struct JavaSwc4jAstModule {
 impl JavaSwc4jAstModule {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/program/Swc4jAstModule"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/program/Swc4jAstModule"))
       .expect("Couldn't find class Swc4jAstModule");
     let class = env
       .new_global_ref(class)
@@ -11514,7 +11514,7 @@ impl JavaSwc4jAstModule {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstModule::new");
     let method_get_body = env
@@ -11615,7 +11615,7 @@ struct JavaSwc4jAstNamedExport {
 impl JavaSwc4jAstNamedExport {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstNamedExport"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstNamedExport"))
       .expect("Couldn't find class Swc4jAstNamedExport");
     let class = env
       .new_global_ref(class)
@@ -11624,7 +11624,7 @@ impl JavaSwc4jAstNamedExport {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;ZLcom/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstNamedExport::new");
     let method_get_specifiers = env
@@ -11777,7 +11777,7 @@ struct JavaSwc4jAstNewExpr {
 impl JavaSwc4jAstNewExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstNewExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstNewExpr"))
       .expect("Couldn't find class Swc4jAstNewExpr");
     let class = env
       .new_global_ref(class)
@@ -11786,7 +11786,7 @@ impl JavaSwc4jAstNewExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstNewExpr::new");
     let method_get_args = env
@@ -11800,7 +11800,7 @@ impl JavaSwc4jAstNewExpr {
       .get_method_id(
         &class,
         JNIString::from("getCallee"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstNewExpr.getCallee");
     let method_get_ctxt = env
@@ -11936,7 +11936,7 @@ struct JavaSwc4jAstNull {
 impl JavaSwc4jAstNull {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstNull"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstNull"))
       .expect("Couldn't find class Swc4jAstNull");
     let class = env
       .new_global_ref(class)
@@ -11945,7 +11945,7 @@ impl JavaSwc4jAstNull {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstNull::new");
     JavaSwc4jAstNull {
@@ -11986,7 +11986,7 @@ struct JavaSwc4jAstNumber {
 impl JavaSwc4jAstNumber {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstNumber"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstNumber"))
       .expect("Couldn't find class Swc4jAstNumber");
     let class = env
       .new_global_ref(class)
@@ -11995,7 +11995,7 @@ impl JavaSwc4jAstNumber {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(DLjava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(DLjava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstNumber::new");
     let method_get_raw = env
@@ -12091,7 +12091,7 @@ struct JavaSwc4jAstObjectLit {
 impl JavaSwc4jAstObjectLit {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit"))
       .expect("Couldn't find class Swc4jAstObjectLit");
     let class = env
       .new_global_ref(class)
@@ -12100,7 +12100,7 @@ impl JavaSwc4jAstObjectLit {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstObjectLit::new");
     let method_get_props = env
@@ -12170,7 +12170,7 @@ struct JavaSwc4jAstObjectPat {
 impl JavaSwc4jAstObjectPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstObjectPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstObjectPat"))
       .expect("Couldn't find class Swc4jAstObjectPat");
     let class = env
       .new_global_ref(class)
@@ -12179,7 +12179,7 @@ impl JavaSwc4jAstObjectPat {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstObjectPat::new");
     let method_get_props = env
@@ -12304,7 +12304,7 @@ struct JavaSwc4jAstOptCall {
 impl JavaSwc4jAstOptCall {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstOptCall"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstOptCall"))
       .expect("Couldn't find class Swc4jAstOptCall");
     let class = env
       .new_global_ref(class)
@@ -12313,7 +12313,7 @@ impl JavaSwc4jAstOptCall {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstOptCall::new");
     let method_get_args = env
@@ -12327,7 +12327,7 @@ impl JavaSwc4jAstOptCall {
       .get_method_id(
         &class,
         JNIString::from("getCallee"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstOptCall.getCallee");
     let method_get_ctxt = env
@@ -12465,7 +12465,7 @@ struct JavaSwc4jAstOptChainExpr {
 impl JavaSwc4jAstOptChainExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstOptChainExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstOptChainExpr"))
       .expect("Couldn't find class Swc4jAstOptChainExpr");
     let class = env
       .new_global_ref(class)
@@ -12474,14 +12474,14 @@ impl JavaSwc4jAstOptChainExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstOptChainBase;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstOptChainBase;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstOptChainExpr::new");
     let method_get_base = env
       .get_method_id(
         &class,
         JNIString::from("getBase"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstOptChainBase;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstOptChainBase;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstOptChainExpr.getBase");
     let method_is_optional = env
@@ -12569,7 +12569,7 @@ struct JavaSwc4jAstParam {
 impl JavaSwc4jAstParam {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstParam"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstParam"))
       .expect("Couldn't find class Swc4jAstParam");
     let class = env
       .new_global_ref(class)
@@ -12578,7 +12578,7 @@ impl JavaSwc4jAstParam {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstParam::new");
     let method_get_decorators = env
@@ -12592,7 +12592,7 @@ impl JavaSwc4jAstParam {
       .get_method_id(
         &class,
         JNIString::from("getPat"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstParam.getPat");
     JavaSwc4jAstParam {
@@ -12674,7 +12674,7 @@ struct JavaSwc4jAstParenExpr {
 impl JavaSwc4jAstParenExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstParenExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstParenExpr"))
       .expect("Couldn't find class Swc4jAstParenExpr");
     let class = env
       .new_global_ref(class)
@@ -12683,14 +12683,14 @@ impl JavaSwc4jAstParenExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstParenExpr::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstParenExpr.getExpr");
     JavaSwc4jAstParenExpr {
@@ -12758,7 +12758,7 @@ struct JavaSwc4jAstPrivateMethod {
 impl JavaSwc4jAstPrivateMethod {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateMethod"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstPrivateMethod"))
       .expect("Couldn't find class Swc4jAstPrivateMethod");
     let class = env
       .new_global_ref(class)
@@ -12767,7 +12767,7 @@ impl JavaSwc4jAstPrivateMethod {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMethodKind;ZLcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/clazz/Swc4jAstPrivateName;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/ast/enums/Swc4jAstMethodKind;ZLcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateMethod::new");
     let method_get_accessibility = env
@@ -12781,21 +12781,21 @@ impl JavaSwc4jAstPrivateMethod {
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateMethod.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstPrivateName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateMethod.getKey");
     let method_get_kind = env
       .get_method_id(
         &class,
         JNIString::from("getKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstMethodKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstMethodKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateMethod.getKind");
     let method_is_abstract = env
@@ -13023,7 +13023,7 @@ struct JavaSwc4jAstPrivateName {
 impl JavaSwc4jAstPrivateName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstPrivateName"))
       .expect("Couldn't find class Swc4jAstPrivateName");
     let class = env
       .new_global_ref(class)
@@ -13032,7 +13032,7 @@ impl JavaSwc4jAstPrivateName {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateName::new");
     let method_get_name = env
@@ -13114,7 +13114,7 @@ struct JavaSwc4jAstPrivateProp {
 impl JavaSwc4jAstPrivateProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstPrivateProp"))
       .expect("Couldn't find class Swc4jAstPrivateProp");
     let class = env
       .new_global_ref(class)
@@ -13123,7 +13123,7 @@ impl JavaSwc4jAstPrivateProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/clazz/Swc4jAstPrivateName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLjava/util/List;Lcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateProp::new");
     let method_get_accessibility = env
@@ -13151,7 +13151,7 @@ impl JavaSwc4jAstPrivateProp {
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstPrivateName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstPrivateName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstPrivateProp.getKey");
     let method_get_type_ann = env
@@ -13461,7 +13461,7 @@ struct JavaSwc4jAstRegex {
 impl JavaSwc4jAstRegex {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstRegex"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstRegex"))
       .expect("Couldn't find class Swc4jAstRegex");
     let class = env
       .new_global_ref(class)
@@ -13470,7 +13470,7 @@ impl JavaSwc4jAstRegex {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstRegex::new");
     let method_get_exp = env
@@ -13576,7 +13576,7 @@ struct JavaSwc4jAstRestPat {
 impl JavaSwc4jAstRestPat {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/pat/Swc4jAstRestPat"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/pat/Swc4jAstRestPat"))
       .expect("Couldn't find class Swc4jAstRestPat");
     let class = env
       .new_global_ref(class)
@@ -13585,21 +13585,21 @@ impl JavaSwc4jAstRestPat {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstRestPat::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstRestPat.getArg");
     let method_get_dot3_token = env
       .get_method_id(
         &class,
         JNIString::from("getDot3Token"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstRestPat.getDot3Token");
     let method_get_type_ann = env
@@ -13709,7 +13709,7 @@ struct JavaSwc4jAstReturnStmt {
 impl JavaSwc4jAstReturnStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstReturnStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstReturnStmt"))
       .expect("Couldn't find class Swc4jAstReturnStmt");
     let class = env
       .new_global_ref(class)
@@ -13718,7 +13718,7 @@ impl JavaSwc4jAstReturnStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstReturnStmt::new");
     let method_get_arg = env
@@ -13787,7 +13787,7 @@ struct JavaSwc4jAstScript {
 impl JavaSwc4jAstScript {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/program/Swc4jAstScript"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/program/Swc4jAstScript"))
       .expect("Couldn't find class Swc4jAstScript");
     let class = env
       .new_global_ref(class)
@@ -13796,7 +13796,7 @@ impl JavaSwc4jAstScript {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstScript::new");
     let method_get_body = env
@@ -13894,7 +13894,7 @@ struct JavaSwc4jAstSeqExpr {
 impl JavaSwc4jAstSeqExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstSeqExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstSeqExpr"))
       .expect("Couldn't find class Swc4jAstSeqExpr");
     let class = env
       .new_global_ref(class)
@@ -13903,7 +13903,7 @@ impl JavaSwc4jAstSeqExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSeqExpr::new");
     let method_get_exprs = env
@@ -13972,7 +13972,7 @@ struct JavaSwc4jAstSetterProp {
 impl JavaSwc4jAstSetterProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstSetterProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstSetterProp"))
       .expect("Couldn't find class Swc4jAstSetterProp");
     let class = env
       .new_global_ref(class)
@@ -13981,21 +13981,21 @@ impl JavaSwc4jAstSetterProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSetterProp::new");
     let method_get_function = env
       .get_method_id(
         &class,
         JNIString::from("getFunction"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstFunction;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSetterProp.getFunction");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPropName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSetterProp.getKey");
     JavaSwc4jAstSetterProp {
@@ -14078,7 +14078,7 @@ struct JavaSwc4jAstSpreadElement {
 impl JavaSwc4jAstSpreadElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstSpreadElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstSpreadElement"))
       .expect("Couldn't find class Swc4jAstSpreadElement");
     let class = env
       .new_global_ref(class)
@@ -14087,21 +14087,21 @@ impl JavaSwc4jAstSpreadElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSpreadElement::new");
     let method_get_dot3_token = env
       .get_method_id(
         &class,
         JNIString::from("getDot3Token"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSpreadElement.getDot3Token");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSpreadElement.getExpr");
     JavaSwc4jAstSpreadElement {
@@ -14183,7 +14183,7 @@ struct JavaSwc4jAstStaticBlock {
 impl JavaSwc4jAstStaticBlock {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstStaticBlock"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstStaticBlock"))
       .expect("Couldn't find class Swc4jAstStaticBlock");
     let class = env
       .new_global_ref(class)
@@ -14192,14 +14192,14 @@ impl JavaSwc4jAstStaticBlock {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstStaticBlock::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstStaticBlock.getBody");
     JavaSwc4jAstStaticBlock {
@@ -14261,7 +14261,7 @@ struct JavaSwc4jAstStr {
 impl JavaSwc4jAstStr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/lit/Swc4jAstStr"))
       .expect("Couldn't find class Swc4jAstStr");
     let class = env
       .new_global_ref(class)
@@ -14270,7 +14270,7 @@ impl JavaSwc4jAstStr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstStr::new");
     let method_get_raw = env
@@ -14371,7 +14371,7 @@ struct JavaSwc4jAstSuper {
 impl JavaSwc4jAstSuper {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/clazz/Swc4jAstSuper"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/clazz/Swc4jAstSuper"))
       .expect("Couldn't find class Swc4jAstSuper");
     let class = env
       .new_global_ref(class)
@@ -14380,7 +14380,7 @@ impl JavaSwc4jAstSuper {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSuper::new");
     JavaSwc4jAstSuper {
@@ -14421,7 +14421,7 @@ struct JavaSwc4jAstSuperPropExpr {
 impl JavaSwc4jAstSuperPropExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstSuperPropExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstSuperPropExpr"))
       .expect("Couldn't find class Swc4jAstSuperPropExpr");
     let class = env
       .new_global_ref(class)
@@ -14430,21 +14430,21 @@ impl JavaSwc4jAstSuperPropExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstSuper;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstSuperProp;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/clazz/Swc4jAstSuper;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstSuperProp;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSuperPropExpr::new");
     let method_get_obj = env
       .get_method_id(
         &class,
         JNIString::from("getObj"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/clazz/Swc4jAstSuper;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/clazz/Swc4jAstSuper;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSuperPropExpr.getObj");
     let method_get_prop = env
       .get_method_id(
         &class,
         JNIString::from("getProp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstSuperProp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstSuperProp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSuperPropExpr.getProp");
     JavaSwc4jAstSuperPropExpr {
@@ -14527,7 +14527,7 @@ struct JavaSwc4jAstSwitchCase {
 impl JavaSwc4jAstSwitchCase {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstSwitchCase"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstSwitchCase"))
       .expect("Couldn't find class Swc4jAstSwitchCase");
     let class = env
       .new_global_ref(class)
@@ -14536,7 +14536,7 @@ impl JavaSwc4jAstSwitchCase {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSwitchCase::new");
     let method_get_cons = env
@@ -14634,7 +14634,7 @@ struct JavaSwc4jAstSwitchStmt {
 impl JavaSwc4jAstSwitchStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstSwitchStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstSwitchStmt"))
       .expect("Couldn't find class Swc4jAstSwitchStmt");
     let class = env
       .new_global_ref(class)
@@ -14643,7 +14643,7 @@ impl JavaSwc4jAstSwitchStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSwitchStmt::new");
     let method_get_body_ctxt = env
@@ -14664,7 +14664,7 @@ impl JavaSwc4jAstSwitchStmt {
       .get_method_id(
         &class,
         JNIString::from("getDiscriminant"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstSwitchStmt.getDiscriminant");
     JavaSwc4jAstSwitchStmt {
@@ -14769,7 +14769,7 @@ struct JavaSwc4jAstTaggedTpl {
 impl JavaSwc4jAstTaggedTpl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTaggedTpl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTaggedTpl"))
       .expect("Couldn't find class Swc4jAstTaggedTpl");
     let class = env
       .new_global_ref(class)
@@ -14778,7 +14778,7 @@ impl JavaSwc4jAstTaggedTpl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstTpl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/ast/expr/Swc4jAstTpl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTaggedTpl::new");
     let method_get_ctxt = env
@@ -14792,14 +14792,14 @@ impl JavaSwc4jAstTaggedTpl {
       .get_method_id(
         &class,
         JNIString::from("getTag"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTaggedTpl.getTag");
     let method_get_tpl = env
       .get_method_id(
         &class,
         JNIString::from("getTpl"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstTpl;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstTpl;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTaggedTpl.getTpl");
     let method_get_type_params = env
@@ -14928,7 +14928,7 @@ struct JavaSwc4jAstThisExpr {
 impl JavaSwc4jAstThisExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstThisExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstThisExpr"))
       .expect("Couldn't find class Swc4jAstThisExpr");
     let class = env
       .new_global_ref(class)
@@ -14937,7 +14937,7 @@ impl JavaSwc4jAstThisExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstThisExpr::new");
     JavaSwc4jAstThisExpr {
@@ -14977,7 +14977,7 @@ struct JavaSwc4jAstThrowStmt {
 impl JavaSwc4jAstThrowStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstThrowStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstThrowStmt"))
       .expect("Couldn't find class Swc4jAstThrowStmt");
     let class = env
       .new_global_ref(class)
@@ -14986,14 +14986,14 @@ impl JavaSwc4jAstThrowStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstThrowStmt::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstThrowStmt.getArg");
     JavaSwc4jAstThrowStmt {
@@ -15055,7 +15055,7 @@ struct JavaSwc4jAstTpl {
 impl JavaSwc4jAstTpl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTpl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTpl"))
       .expect("Couldn't find class Swc4jAstTpl");
     let class = env
       .new_global_ref(class)
@@ -15064,7 +15064,7 @@ impl JavaSwc4jAstTpl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTpl::new");
     let method_get_exprs = env
@@ -15162,7 +15162,7 @@ struct JavaSwc4jAstTplElement {
 impl JavaSwc4jAstTplElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/miscs/Swc4jAstTplElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/miscs/Swc4jAstTplElement"))
       .expect("Couldn't find class Swc4jAstTplElement");
     let class = env
       .new_global_ref(class)
@@ -15171,7 +15171,7 @@ impl JavaSwc4jAstTplElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLjava/lang/String;Ljava/lang/String;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLjava/lang/String;Ljava/lang/String;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTplElement::new");
     let method_get_cooked = env
@@ -15301,7 +15301,7 @@ struct JavaSwc4jAstTryStmt {
 impl JavaSwc4jAstTryStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTryStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstTryStmt"))
       .expect("Couldn't find class Swc4jAstTryStmt");
     let class = env
       .new_global_ref(class)
@@ -15310,14 +15310,14 @@ impl JavaSwc4jAstTryStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/ast/miscs/Swc4jAstCatchClause;Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/swc4j/ast/miscs/Swc4jAstCatchClause;Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTryStmt::new");
     let method_get_block = env
       .get_method_id(
         &class,
         JNIString::from("getBlock"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/stmt/Swc4jAstBlockStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTryStmt.getBlock");
     let method_get_finalizer = env
@@ -15434,7 +15434,7 @@ struct JavaSwc4jAstTsArrayType {
 impl JavaSwc4jAstTsArrayType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsArrayType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsArrayType"))
       .expect("Couldn't find class Swc4jAstTsArrayType");
     let class = env
       .new_global_ref(class)
@@ -15443,14 +15443,14 @@ impl JavaSwc4jAstTsArrayType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsArrayType::new");
     let method_get_elem_type = env
       .get_method_id(
         &class,
         JNIString::from("getElemType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsArrayType.getElemType");
     JavaSwc4jAstTsArrayType {
@@ -15512,7 +15512,7 @@ struct JavaSwc4jAstTsAsExpr {
 impl JavaSwc4jAstTsAsExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsAsExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsAsExpr"))
       .expect("Couldn't find class Swc4jAstTsAsExpr");
     let class = env
       .new_global_ref(class)
@@ -15521,21 +15521,21 @@ impl JavaSwc4jAstTsAsExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsAsExpr::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsAsExpr.getExpr");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsAsExpr.getTypeAnn");
     JavaSwc4jAstTsAsExpr {
@@ -15619,7 +15619,7 @@ struct JavaSwc4jAstTsCallSignatureDecl {
 impl JavaSwc4jAstTsCallSignatureDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsCallSignatureDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsCallSignatureDecl"))
       .expect("Couldn't find class Swc4jAstTsCallSignatureDecl");
     let class = env
       .new_global_ref(class)
@@ -15628,7 +15628,7 @@ impl JavaSwc4jAstTsCallSignatureDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsCallSignatureDecl::new");
     let method_get_params = env
@@ -15755,7 +15755,7 @@ struct JavaSwc4jAstTsConditionalType {
 impl JavaSwc4jAstTsConditionalType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsConditionalType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsConditionalType"))
       .expect("Couldn't find class Swc4jAstTsConditionalType");
     let class = env
       .new_global_ref(class)
@@ -15764,35 +15764,35 @@ impl JavaSwc4jAstTsConditionalType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConditionalType::new");
     let method_get_check_type = env
       .get_method_id(
         &class,
         JNIString::from("getCheckType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConditionalType.getCheckType");
     let method_get_extends_type = env
       .get_method_id(
         &class,
         JNIString::from("getExtendsType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConditionalType.getExtendsType");
     let method_get_false_type = env
       .get_method_id(
         &class,
         JNIString::from("getFalseType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConditionalType.getFalseType");
     let method_get_true_type = env
       .get_method_id(
         &class,
         JNIString::from("getTrueType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConditionalType.getTrueType");
     JavaSwc4jAstTsConditionalType {
@@ -15916,7 +15916,7 @@ struct JavaSwc4jAstTsConstAssertion {
 impl JavaSwc4jAstTsConstAssertion {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsConstAssertion"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsConstAssertion"))
       .expect("Couldn't find class Swc4jAstTsConstAssertion");
     let class = env
       .new_global_ref(class)
@@ -15925,14 +15925,14 @@ impl JavaSwc4jAstTsConstAssertion {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConstAssertion::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConstAssertion.getExpr");
     JavaSwc4jAstTsConstAssertion {
@@ -15995,7 +15995,7 @@ struct JavaSwc4jAstTsConstructSignatureDecl {
 impl JavaSwc4jAstTsConstructSignatureDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsConstructSignatureDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsConstructSignatureDecl"))
       .expect("Couldn't find class Swc4jAstTsConstructSignatureDecl");
     let class = env
       .new_global_ref(class)
@@ -16004,7 +16004,7 @@ impl JavaSwc4jAstTsConstructSignatureDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConstructSignatureDecl::new");
     let method_get_params = env
@@ -16131,7 +16131,7 @@ struct JavaSwc4jAstTsConstructorType {
 impl JavaSwc4jAstTsConstructorType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsConstructorType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsConstructorType"))
       .expect("Couldn't find class Swc4jAstTsConstructorType");
     let class = env
       .new_global_ref(class)
@@ -16140,7 +16140,7 @@ impl JavaSwc4jAstTsConstructorType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConstructorType::new");
     let method_get_params = env
@@ -16154,7 +16154,7 @@ impl JavaSwc4jAstTsConstructorType {
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsConstructorType.getTypeAnn");
     let method_get_type_params = env
@@ -16293,7 +16293,7 @@ struct JavaSwc4jAstTsEnumDecl {
 impl JavaSwc4jAstTsEnumDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTsEnumDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstTsEnumDecl"))
       .expect("Couldn't find class Swc4jAstTsEnumDecl");
     let class = env
       .new_global_ref(class)
@@ -16302,14 +16302,14 @@ impl JavaSwc4jAstTsEnumDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsEnumDecl::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsEnumDecl.getId");
     let method_get_members = env
@@ -16451,7 +16451,7 @@ struct JavaSwc4jAstTsEnumMember {
 impl JavaSwc4jAstTsEnumMember {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsEnumMember"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsEnumMember"))
       .expect("Couldn't find class Swc4jAstTsEnumMember");
     let class = env
       .new_global_ref(class)
@@ -16460,14 +16460,14 @@ impl JavaSwc4jAstTsEnumMember {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsEnumMember::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEnumMemberId;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsEnumMember.getId");
     let method_get_init = env
@@ -16556,7 +16556,7 @@ struct JavaSwc4jAstTsExportAssignment {
 impl JavaSwc4jAstTsExportAssignment {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsExportAssignment"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsExportAssignment"))
       .expect("Couldn't find class Swc4jAstTsExportAssignment");
     let class = env
       .new_global_ref(class)
@@ -16565,14 +16565,14 @@ impl JavaSwc4jAstTsExportAssignment {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExportAssignment::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExportAssignment.getExpr");
     JavaSwc4jAstTsExportAssignment {
@@ -16634,7 +16634,7 @@ struct JavaSwc4jAstTsExprWithTypeArgs {
 impl JavaSwc4jAstTsExprWithTypeArgs {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsExprWithTypeArgs"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsExprWithTypeArgs"))
       .expect("Couldn't find class Swc4jAstTsExprWithTypeArgs");
     let class = env
       .new_global_ref(class)
@@ -16643,14 +16643,14 @@ impl JavaSwc4jAstTsExprWithTypeArgs {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExprWithTypeArgs::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExprWithTypeArgs.getExpr");
     let method_get_type_args = env
@@ -16739,7 +16739,7 @@ struct JavaSwc4jAstTsExternalModuleRef {
 impl JavaSwc4jAstTsExternalModuleRef {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsExternalModuleRef"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsExternalModuleRef"))
       .expect("Couldn't find class Swc4jAstTsExternalModuleRef");
     let class = env
       .new_global_ref(class)
@@ -16748,14 +16748,14 @@ impl JavaSwc4jAstTsExternalModuleRef {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExternalModuleRef::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsExternalModuleRef.getExpr");
     JavaSwc4jAstTsExternalModuleRef {
@@ -16818,7 +16818,7 @@ struct JavaSwc4jAstTsFnType {
 impl JavaSwc4jAstTsFnType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsFnType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsFnType"))
       .expect("Couldn't find class Swc4jAstTsFnType");
     let class = env
       .new_global_ref(class)
@@ -16827,7 +16827,7 @@ impl JavaSwc4jAstTsFnType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsFnType::new");
     let method_get_params = env
@@ -16841,7 +16841,7 @@ impl JavaSwc4jAstTsFnType {
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsFnType.getTypeAnn");
     let method_get_type_params = env
@@ -16953,7 +16953,7 @@ struct JavaSwc4jAstTsGetterSignature {
 impl JavaSwc4jAstTsGetterSignature {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsGetterSignature"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsGetterSignature"))
       .expect("Couldn't find class Swc4jAstTsGetterSignature");
     let class = env
       .new_global_ref(class)
@@ -16962,14 +16962,14 @@ impl JavaSwc4jAstTsGetterSignature {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsGetterSignature::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsGetterSignature.getKey");
     let method_get_type_ann = env
@@ -17084,7 +17084,7 @@ struct JavaSwc4jAstTsImportCallOptions {
 impl JavaSwc4jAstTsImportCallOptions {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsImportCallOptions"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsImportCallOptions"))
       .expect("Couldn't find class Swc4jAstTsImportCallOptions");
     let class = env
       .new_global_ref(class)
@@ -17093,14 +17093,14 @@ impl JavaSwc4jAstTsImportCallOptions {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportCallOptions::new");
     let method_get_with = env
       .get_method_id(
         &class,
         JNIString::from("getWith"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportCallOptions.getWith");
     JavaSwc4jAstTsImportCallOptions {
@@ -17164,7 +17164,7 @@ struct JavaSwc4jAstTsImportEqualsDecl {
 impl JavaSwc4jAstTsImportEqualsDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsImportEqualsDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsImportEqualsDecl"))
       .expect("Couldn't find class Swc4jAstTsImportEqualsDecl");
     let class = env
       .new_global_ref(class)
@@ -17173,21 +17173,21 @@ impl JavaSwc4jAstTsImportEqualsDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleRef;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleRef;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportEqualsDecl::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportEqualsDecl.getId");
     let method_get_module_ref = env
       .get_method_id(
         &class,
         JNIString::from("getModuleRef"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleRef;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleRef;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportEqualsDecl.getModuleRef");
     let method_is_export = env
@@ -17324,7 +17324,7 @@ struct JavaSwc4jAstTsImportType {
 impl JavaSwc4jAstTsImportType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsImportType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsImportType"))
       .expect("Couldn't find class Swc4jAstTsImportType");
     let class = env
       .new_global_ref(class)
@@ -17333,14 +17333,14 @@ impl JavaSwc4jAstTsImportType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsImportCallOptions;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsImportCallOptions;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportType::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/lit/Swc4jAstStr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsImportType.getArg");
     let method_get_attributes = env
@@ -17488,7 +17488,7 @@ struct JavaSwc4jAstTsIndexSignature {
 impl JavaSwc4jAstTsIndexSignature {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsIndexSignature"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsIndexSignature"))
       .expect("Couldn't find class Swc4jAstTsIndexSignature");
     let class = env
       .new_global_ref(class)
@@ -17497,7 +17497,7 @@ impl JavaSwc4jAstTsIndexSignature {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;ZZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsIndexSignature::new");
     let method_get_params = env
@@ -17647,7 +17647,7 @@ struct JavaSwc4jAstTsIndexedAccessType {
 impl JavaSwc4jAstTsIndexedAccessType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsIndexedAccessType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsIndexedAccessType"))
       .expect("Couldn't find class Swc4jAstTsIndexedAccessType");
     let class = env
       .new_global_ref(class)
@@ -17656,21 +17656,21 @@ impl JavaSwc4jAstTsIndexedAccessType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsIndexedAccessType::new");
     let method_get_index_type = env
       .get_method_id(
         &class,
         JNIString::from("getIndexType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsIndexedAccessType.getIndexType");
     let method_get_obj_type = env
       .get_method_id(
         &class,
         JNIString::from("getObjType"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsIndexedAccessType.getObjType");
     let method_is_readonly = env
@@ -17778,7 +17778,7 @@ struct JavaSwc4jAstTsInferType {
 impl JavaSwc4jAstTsInferType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsInferType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsInferType"))
       .expect("Couldn't find class Swc4jAstTsInferType");
     let class = env
       .new_global_ref(class)
@@ -17787,14 +17787,14 @@ impl JavaSwc4jAstTsInferType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParam;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParam;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInferType::new");
     let method_get_type_param = env
       .get_method_id(
         &class,
         JNIString::from("getTypeParam"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParam;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParam;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInferType.getTypeParam");
     JavaSwc4jAstTsInferType {
@@ -17856,7 +17856,7 @@ struct JavaSwc4jAstTsInstantiation {
 impl JavaSwc4jAstTsInstantiation {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsInstantiation"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsInstantiation"))
       .expect("Couldn't find class Swc4jAstTsInstantiation");
     let class = env
       .new_global_ref(class)
@@ -17865,21 +17865,21 @@ impl JavaSwc4jAstTsInstantiation {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInstantiation::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInstantiation.getExpr");
     let method_get_type_args = env
       .get_method_id(
         &class,
         JNIString::from("getTypeArgs"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInstantiation.getTypeArgs");
     JavaSwc4jAstTsInstantiation {
@@ -17961,7 +17961,7 @@ struct JavaSwc4jAstTsInterfaceBody {
 impl JavaSwc4jAstTsInterfaceBody {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsInterfaceBody"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsInterfaceBody"))
       .expect("Couldn't find class Swc4jAstTsInterfaceBody");
     let class = env
       .new_global_ref(class)
@@ -17970,7 +17970,7 @@ impl JavaSwc4jAstTsInterfaceBody {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInterfaceBody::new");
     let method_get_body = env
@@ -18042,7 +18042,7 @@ struct JavaSwc4jAstTsInterfaceDecl {
 impl JavaSwc4jAstTsInterfaceDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTsInterfaceDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstTsInterfaceDecl"))
       .expect("Couldn't find class Swc4jAstTsInterfaceDecl");
     let class = env
       .new_global_ref(class)
@@ -18051,14 +18051,14 @@ impl JavaSwc4jAstTsInterfaceDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsInterfaceBody;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Ljava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsInterfaceBody;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInterfaceDecl::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsInterfaceBody;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsInterfaceBody;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInterfaceDecl.getBody");
     let method_get_extends = env
@@ -18072,7 +18072,7 @@ impl JavaSwc4jAstTsInterfaceDecl {
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsInterfaceDecl.getId");
     let method_get_type_params = env
@@ -18229,7 +18229,7 @@ struct JavaSwc4jAstTsIntersectionType {
 impl JavaSwc4jAstTsIntersectionType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsIntersectionType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsIntersectionType"))
       .expect("Couldn't find class Swc4jAstTsIntersectionType");
     let class = env
       .new_global_ref(class)
@@ -18238,7 +18238,7 @@ impl JavaSwc4jAstTsIntersectionType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsIntersectionType::new");
     let method_get_types = env
@@ -18306,7 +18306,7 @@ struct JavaSwc4jAstTsKeywordType {
 impl JavaSwc4jAstTsKeywordType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsKeywordType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsKeywordType"))
       .expect("Couldn't find class Swc4jAstTsKeywordType");
     let class = env
       .new_global_ref(class)
@@ -18315,14 +18315,14 @@ impl JavaSwc4jAstTsKeywordType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTsKeywordTypeKind;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstTsKeywordTypeKind;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsKeywordType::new");
     let method_get_kind = env
       .get_method_id(
         &class,
         JNIString::from("getKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTsKeywordTypeKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstTsKeywordTypeKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsKeywordType.getKind");
     JavaSwc4jAstTsKeywordType {
@@ -18383,7 +18383,7 @@ struct JavaSwc4jAstTsLitType {
 impl JavaSwc4jAstTsLitType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsLitType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsLitType"))
       .expect("Couldn't find class Swc4jAstTsLitType");
     let class = env
       .new_global_ref(class)
@@ -18392,14 +18392,14 @@ impl JavaSwc4jAstTsLitType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsLit;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsLit;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsLitType::new");
     let method_get_lit = env
       .get_method_id(
         &class,
         JNIString::from("getLit"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsLit;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsLit;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsLitType.getLit");
     JavaSwc4jAstTsLitType {
@@ -18464,7 +18464,7 @@ struct JavaSwc4jAstTsMappedType {
 impl JavaSwc4jAstTsMappedType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsMappedType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsMappedType"))
       .expect("Couldn't find class Swc4jAstTsMappedType");
     let class = env
       .new_global_ref(class)
@@ -18473,7 +18473,7 @@ impl JavaSwc4jAstTsMappedType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTruePlusMinus;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParam;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTruePlusMinus;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstTruePlusMinus;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParam;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/enums/Swc4jAstTruePlusMinus;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsMappedType::new");
     let method_get_name_type = env
@@ -18508,7 +18508,7 @@ impl JavaSwc4jAstTsMappedType {
       .get_method_id(
         &class,
         JNIString::from("getTypeParam"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParam;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParam;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsMappedType.getTypeParam");
     JavaSwc4jAstTsMappedType {
@@ -18658,7 +18658,7 @@ struct JavaSwc4jAstTsMethodSignature {
 impl JavaSwc4jAstTsMethodSignature {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsMethodSignature"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsMethodSignature"))
       .expect("Couldn't find class Swc4jAstTsMethodSignature");
     let class = env
       .new_global_ref(class)
@@ -18667,14 +18667,14 @@ impl JavaSwc4jAstTsMethodSignature {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZZLjava/util/List;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZZLjava/util/List;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsMethodSignature::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsMethodSignature.getKey");
     let method_get_params = env
@@ -18871,7 +18871,7 @@ struct JavaSwc4jAstTsModuleBlock {
 impl JavaSwc4jAstTsModuleBlock {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsModuleBlock"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsModuleBlock"))
       .expect("Couldn't find class Swc4jAstTsModuleBlock");
     let class = env
       .new_global_ref(class)
@@ -18880,7 +18880,7 @@ impl JavaSwc4jAstTsModuleBlock {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsModuleBlock::new");
     let method_get_body = env
@@ -18952,7 +18952,7 @@ struct JavaSwc4jAstTsModuleDecl {
 impl JavaSwc4jAstTsModuleDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTsModuleDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstTsModuleDecl"))
       .expect("Couldn't find class Swc4jAstTsModuleDecl");
     let class = env
       .new_global_ref(class)
@@ -18961,7 +18961,7 @@ impl JavaSwc4jAstTsModuleDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZZZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleName;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZZZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleName;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsModuleDecl::new");
     let method_get_body = env
@@ -18975,7 +18975,7 @@ impl JavaSwc4jAstTsModuleDecl {
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsModuleName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsModuleName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsModuleDecl.getId");
     let method_is_declare = env
@@ -19138,7 +19138,7 @@ struct JavaSwc4jAstTsNamespaceDecl {
 impl JavaSwc4jAstTsNamespaceDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsNamespaceDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsNamespaceDecl"))
       .expect("Couldn't find class Swc4jAstTsNamespaceDecl");
     let class = env
       .new_global_ref(class)
@@ -19147,21 +19147,21 @@ impl JavaSwc4jAstTsNamespaceDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZZLcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNamespaceDecl::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsNamespaceBody;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNamespaceDecl.getBody");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNamespaceDecl.getId");
     let method_is_declare = env
@@ -19295,7 +19295,7 @@ struct JavaSwc4jAstTsNamespaceExportDecl {
 impl JavaSwc4jAstTsNamespaceExportDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/module/Swc4jAstTsNamespaceExportDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/module/Swc4jAstTsNamespaceExportDecl"))
       .expect("Couldn't find class Swc4jAstTsNamespaceExportDecl");
     let class = env
       .new_global_ref(class)
@@ -19304,14 +19304,14 @@ impl JavaSwc4jAstTsNamespaceExportDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNamespaceExportDecl::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNamespaceExportDecl.getId");
     JavaSwc4jAstTsNamespaceExportDecl {
@@ -19372,7 +19372,7 @@ struct JavaSwc4jAstTsNonNullExpr {
 impl JavaSwc4jAstTsNonNullExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsNonNullExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsNonNullExpr"))
       .expect("Couldn't find class Swc4jAstTsNonNullExpr");
     let class = env
       .new_global_ref(class)
@@ -19381,14 +19381,14 @@ impl JavaSwc4jAstTsNonNullExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNonNullExpr::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsNonNullExpr.getExpr");
     JavaSwc4jAstTsNonNullExpr {
@@ -19449,7 +19449,7 @@ struct JavaSwc4jAstTsOptionalType {
 impl JavaSwc4jAstTsOptionalType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsOptionalType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsOptionalType"))
       .expect("Couldn't find class Swc4jAstTsOptionalType");
     let class = env
       .new_global_ref(class)
@@ -19458,14 +19458,14 @@ impl JavaSwc4jAstTsOptionalType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsOptionalType::new");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsOptionalType.getTypeAnn");
     JavaSwc4jAstTsOptionalType {
@@ -19530,7 +19530,7 @@ struct JavaSwc4jAstTsParamProp {
 impl JavaSwc4jAstTsParamProp {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsParamProp"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsParamProp"))
       .expect("Couldn't find class Swc4jAstTsParamProp");
     let class = env
       .new_global_ref(class)
@@ -19539,7 +19539,7 @@ impl JavaSwc4jAstTsParamProp {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstAccessibility;ZZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/ast/enums/Swc4jAstAccessibility;ZZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsParamProp::new");
     let method_get_accessibility = env
@@ -19560,7 +19560,7 @@ impl JavaSwc4jAstTsParamProp {
       .get_method_id(
         &class,
         JNIString::from("getParam"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsParamPropParam;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsParamProp.getParam");
     let method_is_override = env
@@ -19715,7 +19715,7 @@ struct JavaSwc4jAstTsParenthesizedType {
 impl JavaSwc4jAstTsParenthesizedType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsParenthesizedType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsParenthesizedType"))
       .expect("Couldn't find class Swc4jAstTsParenthesizedType");
     let class = env
       .new_global_ref(class)
@@ -19724,14 +19724,14 @@ impl JavaSwc4jAstTsParenthesizedType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsParenthesizedType::new");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsParenthesizedType.getTypeAnn");
     JavaSwc4jAstTsParenthesizedType {
@@ -19796,7 +19796,7 @@ struct JavaSwc4jAstTsPropertySignature {
 impl JavaSwc4jAstTsPropertySignature {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsPropertySignature"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsPropertySignature"))
       .expect("Couldn't find class Swc4jAstTsPropertySignature");
     let class = env
       .new_global_ref(class)
@@ -19805,14 +19805,14 @@ impl JavaSwc4jAstTsPropertySignature {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsPropertySignature::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsPropertySignature.getKey");
     let method_get_type_ann = env
@@ -19980,7 +19980,7 @@ struct JavaSwc4jAstTsQualifiedName {
 impl JavaSwc4jAstTsQualifiedName {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsQualifiedName"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsQualifiedName"))
       .expect("Couldn't find class Swc4jAstTsQualifiedName");
     let class = env
       .new_global_ref(class)
@@ -19989,21 +19989,21 @@ impl JavaSwc4jAstTsQualifiedName {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsQualifiedName::new");
     let method_get_left = env
       .get_method_id(
         &class,
         JNIString::from("getLeft"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsQualifiedName.getLeft");
     let method_get_right = env
       .get_method_id(
         &class,
         JNIString::from("getRight"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdentName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsQualifiedName.getRight");
     JavaSwc4jAstTsQualifiedName {
@@ -20085,7 +20085,7 @@ struct JavaSwc4jAstTsRestType {
 impl JavaSwc4jAstTsRestType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsRestType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsRestType"))
       .expect("Couldn't find class Swc4jAstTsRestType");
     let class = env
       .new_global_ref(class)
@@ -20094,14 +20094,14 @@ impl JavaSwc4jAstTsRestType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsRestType::new");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsRestType.getTypeAnn");
     JavaSwc4jAstTsRestType {
@@ -20163,7 +20163,7 @@ struct JavaSwc4jAstTsSatisfiesExpr {
 impl JavaSwc4jAstTsSatisfiesExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsSatisfiesExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsSatisfiesExpr"))
       .expect("Couldn't find class Swc4jAstTsSatisfiesExpr");
     let class = env
       .new_global_ref(class)
@@ -20172,21 +20172,21 @@ impl JavaSwc4jAstTsSatisfiesExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSatisfiesExpr::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSatisfiesExpr.getExpr");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSatisfiesExpr.getTypeAnn");
     JavaSwc4jAstTsSatisfiesExpr {
@@ -20270,7 +20270,7 @@ struct JavaSwc4jAstTsSetterSignature {
 impl JavaSwc4jAstTsSetterSignature {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsSetterSignature"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsSetterSignature"))
       .expect("Couldn't find class Swc4jAstTsSetterSignature");
     let class = env
       .new_global_ref(class)
@@ -20279,21 +20279,21 @@ impl JavaSwc4jAstTsSetterSignature {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsFnParam;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsFnParam;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSetterSignature::new");
     let method_get_key = env
       .get_method_id(
         &class,
         JNIString::from("getKey"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSetterSignature.getKey");
     let method_get_param = env
       .get_method_id(
         &class,
         JNIString::from("getParam"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsFnParam;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsFnParam;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsSetterSignature.getParam");
     let method_is_computed = env
@@ -20402,7 +20402,7 @@ struct JavaSwc4jAstTsThisParam {
 impl JavaSwc4jAstTsThisParam {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsThisParam"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsThisParam"))
       .expect("Couldn't find class Swc4jAstTsThisParam");
     let class = env
       .new_global_ref(class)
@@ -20411,14 +20411,14 @@ impl JavaSwc4jAstTsThisParam {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsThisParam::new");
     let method_get_this_span = env
       .get_method_id(
         &class,
         JNIString::from("getThisSpan"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/span/Swc4jSpan;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsThisParam.getThisSpan");
     let method_get_type_ann = env
@@ -20506,7 +20506,7 @@ struct JavaSwc4jAstTsThisType {
 impl JavaSwc4jAstTsThisType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsThisType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsThisType"))
       .expect("Couldn't find class Swc4jAstTsThisType");
     let class = env
       .new_global_ref(class)
@@ -20515,7 +20515,7 @@ impl JavaSwc4jAstTsThisType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsThisType::new");
     JavaSwc4jAstTsThisType {
@@ -20556,7 +20556,7 @@ struct JavaSwc4jAstTsTplLitType {
 impl JavaSwc4jAstTsTplLitType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTplLitType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTplLitType"))
       .expect("Couldn't find class Swc4jAstTsTplLitType");
     let class = env
       .new_global_ref(class)
@@ -20565,7 +20565,7 @@ impl JavaSwc4jAstTsTplLitType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTplLitType::new");
     let method_get_quasis = env
@@ -20662,7 +20662,7 @@ struct JavaSwc4jAstTsTupleElement {
 impl JavaSwc4jAstTsTupleElement {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTupleElement"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTupleElement"))
       .expect("Couldn't find class Swc4jAstTsTupleElement");
     let class = env
       .new_global_ref(class)
@@ -20671,7 +20671,7 @@ impl JavaSwc4jAstTsTupleElement {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTupleElement::new");
     let method_get_label = env
@@ -20685,7 +20685,7 @@ impl JavaSwc4jAstTsTupleElement {
       .get_method_id(
         &class,
         JNIString::from("getTy"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTupleElement.getTy");
     JavaSwc4jAstTsTupleElement {
@@ -20767,7 +20767,7 @@ struct JavaSwc4jAstTsTupleType {
 impl JavaSwc4jAstTsTupleType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTupleType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTupleType"))
       .expect("Couldn't find class Swc4jAstTsTupleType");
     let class = env
       .new_global_ref(class)
@@ -20776,7 +20776,7 @@ impl JavaSwc4jAstTsTupleType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTupleType::new");
     let method_get_elem_types = env
@@ -20847,7 +20847,7 @@ struct JavaSwc4jAstTsTypeAliasDecl {
 impl JavaSwc4jAstTsTypeAliasDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTsTypeAliasDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstTsTypeAliasDecl"))
       .expect("Couldn't find class Swc4jAstTsTypeAliasDecl");
     let class = env
       .new_global_ref(class)
@@ -20856,21 +20856,21 @@ impl JavaSwc4jAstTsTypeAliasDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;ZLcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAliasDecl::new");
     let method_get_id = env
       .get_method_id(
         &class,
         JNIString::from("getId"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAliasDecl.getId");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAliasDecl.getTypeAnn");
     let method_get_type_params = env
@@ -21006,7 +21006,7 @@ struct JavaSwc4jAstTsTypeAnn {
 impl JavaSwc4jAstTsTypeAnn {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn"))
       .expect("Couldn't find class Swc4jAstTsTypeAnn");
     let class = env
       .new_global_ref(class)
@@ -21015,14 +21015,14 @@ impl JavaSwc4jAstTsTypeAnn {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAnn::new");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAnn.getTypeAnn");
     JavaSwc4jAstTsTypeAnn {
@@ -21084,7 +21084,7 @@ struct JavaSwc4jAstTsTypeAssertion {
 impl JavaSwc4jAstTsTypeAssertion {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstTsTypeAssertion"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstTsTypeAssertion"))
       .expect("Couldn't find class Swc4jAstTsTypeAssertion");
     let class = env
       .new_global_ref(class)
@@ -21093,21 +21093,21 @@ impl JavaSwc4jAstTsTypeAssertion {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAssertion::new");
     let method_get_expr = env
       .get_method_id(
         &class,
         JNIString::from("getExpr"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAssertion.getExpr");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeAssertion.getTypeAnn");
     JavaSwc4jAstTsTypeAssertion {
@@ -21189,7 +21189,7 @@ struct JavaSwc4jAstTsTypeLit {
 impl JavaSwc4jAstTsTypeLit {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeLit"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeLit"))
       .expect("Couldn't find class Swc4jAstTsTypeLit");
     let class = env
       .new_global_ref(class)
@@ -21198,7 +21198,7 @@ impl JavaSwc4jAstTsTypeLit {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeLit::new");
     let method_get_members = env
@@ -21267,7 +21267,7 @@ struct JavaSwc4jAstTsTypeOperator {
 impl JavaSwc4jAstTsTypeOperator {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeOperator"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeOperator"))
       .expect("Couldn't find class Swc4jAstTsTypeOperator");
     let class = env
       .new_global_ref(class)
@@ -21276,21 +21276,21 @@ impl JavaSwc4jAstTsTypeOperator {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTsTypeOperatorOp;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstTsTypeOperatorOp;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeOperator::new");
     let method_get_op = env
       .get_method_id(
         &class,
         JNIString::from("getOp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstTsTypeOperatorOp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstTsTypeOperatorOp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeOperator.getOp");
     let method_get_type_ann = env
       .get_method_id(
         &class,
         JNIString::from("getTypeAnn"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeOperator.getTypeAnn");
     JavaSwc4jAstTsTypeOperator {
@@ -21377,7 +21377,7 @@ struct JavaSwc4jAstTsTypeParam {
 impl JavaSwc4jAstTsTypeParam {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParam"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParam"))
       .expect("Couldn't find class Swc4jAstTsTypeParam");
     let class = env
       .new_global_ref(class)
@@ -21386,7 +21386,7 @@ impl JavaSwc4jAstTsTypeParam {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;ZZZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;ZZZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsType;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeParam::new");
     let method_get_constraint = env
@@ -21407,7 +21407,7 @@ impl JavaSwc4jAstTsTypeParam {
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/expr/Swc4jAstIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeParam.getName");
     let method_is_const = env
@@ -21588,7 +21588,7 @@ struct JavaSwc4jAstTsTypeParamDecl {
 impl JavaSwc4jAstTsTypeParamDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamDecl"))
       .expect("Couldn't find class Swc4jAstTsTypeParamDecl");
     let class = env
       .new_global_ref(class)
@@ -21597,7 +21597,7 @@ impl JavaSwc4jAstTsTypeParamDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeParamDecl::new");
     let method_get_params = env
@@ -21665,7 +21665,7 @@ struct JavaSwc4jAstTsTypeParamInstantiation {
 impl JavaSwc4jAstTsTypeParamInstantiation {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation"))
       .expect("Couldn't find class Swc4jAstTsTypeParamInstantiation");
     let class = env
       .new_global_ref(class)
@@ -21674,7 +21674,7 @@ impl JavaSwc4jAstTsTypeParamInstantiation {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeParamInstantiation::new");
     let method_get_params = env
@@ -21744,7 +21744,7 @@ struct JavaSwc4jAstTsTypePredicate {
 impl JavaSwc4jAstTsTypePredicate {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypePredicate"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypePredicate"))
       .expect("Couldn't find class Swc4jAstTsTypePredicate");
     let class = env
       .new_global_ref(class)
@@ -21753,14 +21753,14 @@ impl JavaSwc4jAstTsTypePredicate {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeAnn;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypePredicate::new");
     let method_get_param_name = env
       .get_method_id(
         &class,
         JNIString::from("getParamName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsThisTypeOrIdent;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypePredicate.getParamName");
     let method_get_type_ann = env
@@ -21876,7 +21876,7 @@ struct JavaSwc4jAstTsTypeQuery {
 impl JavaSwc4jAstTsTypeQuery {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeQuery"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeQuery"))
       .expect("Couldn't find class Swc4jAstTsTypeQuery");
     let class = env
       .new_global_ref(class)
@@ -21885,14 +21885,14 @@ impl JavaSwc4jAstTsTypeQuery {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeQuery::new");
     let method_get_expr_name = env
       .get_method_id(
         &class,
         JNIString::from("getExprName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsTypeQueryExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeQuery.getExprName");
     let method_get_type_args = env
@@ -21982,7 +21982,7 @@ struct JavaSwc4jAstTsTypeRef {
 impl JavaSwc4jAstTsTypeRef {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeRef"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsTypeRef"))
       .expect("Couldn't find class Swc4jAstTsTypeRef");
     let class = env
       .new_global_ref(class)
@@ -21991,14 +21991,14 @@ impl JavaSwc4jAstTsTypeRef {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/javet/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName;Lcom/caoccao/swc4j/ast/ts/Swc4jAstTsTypeParamInstantiation;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeRef::new");
     let method_get_type_name = env
       .get_method_id(
         &class,
         JNIString::from("getTypeName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstTsEntityName;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstTsEntityName;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsTypeRef.getTypeName");
     let method_get_type_params = env
@@ -22087,7 +22087,7 @@ struct JavaSwc4jAstTsUnionType {
 impl JavaSwc4jAstTsUnionType {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/ts/Swc4jAstTsUnionType"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/ts/Swc4jAstTsUnionType"))
       .expect("Couldn't find class Swc4jAstTsUnionType");
     let class = env
       .new_global_ref(class)
@@ -22096,7 +22096,7 @@ impl JavaSwc4jAstTsUnionType {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstTsUnionType::new");
     let method_get_types = env
@@ -22165,7 +22165,7 @@ struct JavaSwc4jAstUnaryExpr {
 impl JavaSwc4jAstUnaryExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstUnaryExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstUnaryExpr"))
       .expect("Couldn't find class Swc4jAstUnaryExpr");
     let class = env
       .new_global_ref(class)
@@ -22174,21 +22174,21 @@ impl JavaSwc4jAstUnaryExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstUnaryOp;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstUnaryOp;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUnaryExpr::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUnaryExpr.getArg");
     let method_get_op = env
       .get_method_id(
         &class,
         JNIString::from("getOp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstUnaryOp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstUnaryOp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUnaryExpr.getOp");
     JavaSwc4jAstUnaryExpr {
@@ -22272,7 +22272,7 @@ struct JavaSwc4jAstUpdateExpr {
 impl JavaSwc4jAstUpdateExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstUpdateExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstUpdateExpr"))
       .expect("Couldn't find class Swc4jAstUpdateExpr");
     let class = env
       .new_global_ref(class)
@@ -22281,21 +22281,21 @@ impl JavaSwc4jAstUpdateExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstUpdateOp;ZLcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/enums/Swc4jAstUpdateOp;ZLcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUpdateExpr::new");
     let method_get_arg = env
       .get_method_id(
         &class,
         JNIString::from("getArg"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUpdateExpr.getArg");
     let method_get_op = env
       .get_method_id(
         &class,
         JNIString::from("getOp"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstUpdateOp;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstUpdateOp;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUpdateExpr.getOp");
     let method_is_prefix = env
@@ -22404,7 +22404,7 @@ struct JavaSwc4jAstUsingDecl {
 impl JavaSwc4jAstUsingDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstUsingDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstUsingDecl"))
       .expect("Couldn't find class Swc4jAstUsingDecl");
     let class = env
       .new_global_ref(class)
@@ -22413,7 +22413,7 @@ impl JavaSwc4jAstUsingDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ZLjava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ZLjava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstUsingDecl::new");
     let method_get_decls = env
@@ -22510,7 +22510,7 @@ struct JavaSwc4jAstVarDecl {
 impl JavaSwc4jAstVarDecl {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstVarDecl"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstVarDecl"))
       .expect("Couldn't find class Swc4jAstVarDecl");
     let class = env
       .new_global_ref(class)
@@ -22519,7 +22519,7 @@ impl JavaSwc4jAstVarDecl {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(ILcom/caoccao/javet/swc4j/ast/enums/Swc4jAstVarDeclKind;ZLjava/util/List;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(ILcom/caoccao/swc4j/ast/enums/Swc4jAstVarDeclKind;ZLjava/util/List;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstVarDecl::new");
     let method_get_ctxt = env
@@ -22540,7 +22540,7 @@ impl JavaSwc4jAstVarDecl {
       .get_method_id(
         &class,
         JNIString::from("getKind"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/enums/Swc4jAstVarDeclKind;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/enums/Swc4jAstVarDeclKind;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstVarDecl.getKind");
     let method_is_declare = env
@@ -22670,7 +22670,7 @@ struct JavaSwc4jAstVarDeclarator {
 impl JavaSwc4jAstVarDeclarator {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstVarDeclarator"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstVarDeclarator"))
       .expect("Couldn't find class Swc4jAstVarDeclarator");
     let class = env
       .new_global_ref(class)
@@ -22679,7 +22679,7 @@ impl JavaSwc4jAstVarDeclarator {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstVarDeclarator::new");
     let method_get_init = env
@@ -22693,7 +22693,7 @@ impl JavaSwc4jAstVarDeclarator {
       .get_method_id(
         &class,
         JNIString::from("getName"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstPat;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstVarDeclarator.getName");
     let method_is_definite = env
@@ -22802,7 +22802,7 @@ struct JavaSwc4jAstWhileStmt {
 impl JavaSwc4jAstWhileStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstWhileStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstWhileStmt"))
       .expect("Couldn't find class Swc4jAstWhileStmt");
     let class = env
       .new_global_ref(class)
@@ -22811,21 +22811,21 @@ impl JavaSwc4jAstWhileStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWhileStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWhileStmt.getBody");
     let method_get_test = env
       .get_method_id(
         &class,
         JNIString::from("getTest"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWhileStmt.getTest");
     JavaSwc4jAstWhileStmt {
@@ -22908,7 +22908,7 @@ struct JavaSwc4jAstWithStmt {
 impl JavaSwc4jAstWithStmt {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/stmt/Swc4jAstWithStmt"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/stmt/Swc4jAstWithStmt"))
       .expect("Couldn't find class Swc4jAstWithStmt");
     let class = env
       .new_global_ref(class)
@@ -22917,21 +22917,21 @@ impl JavaSwc4jAstWithStmt {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWithStmt::new");
     let method_get_body = env
       .get_method_id(
         &class,
         JNIString::from("getBody"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstStmt;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWithStmt.getBody");
     let method_get_obj = env
       .get_method_id(
         &class,
         JNIString::from("getObj"),
-        RuntimeMethodSignature::from_str("()Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("()Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstWithStmt.getObj");
     JavaSwc4jAstWithStmt {
@@ -23014,7 +23014,7 @@ struct JavaSwc4jAstYieldExpr {
 impl JavaSwc4jAstYieldExpr {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/ast/expr/Swc4jAstYieldExpr"))
+      .find_class(JNIString::from("com/caoccao/swc4j/ast/expr/Swc4jAstYieldExpr"))
       .expect("Couldn't find class Swc4jAstYieldExpr");
     let class = env
       .new_global_ref(class)
@@ -23023,7 +23023,7 @@ impl JavaSwc4jAstYieldExpr {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstExpr;ZLcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jAstYieldExpr::new");
     let method_get_arg = env

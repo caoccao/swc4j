@@ -152,7 +152,7 @@ struct JavaSwc4jSpan {
 impl JavaSwc4jSpan {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/span/Swc4jSpan"))
+      .find_class(JNIString::from("com/caoccao/swc4j/span/Swc4jSpan"))
       .expect("Couldn't find class Swc4jSpan");
     let class = env
       .new_global_ref(class)

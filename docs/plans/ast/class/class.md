@@ -40,29 +40,29 @@ class Circle implements IShape {
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ClassCollector.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassDeclProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ClassCollector.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassDeclProcessor.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassInheritance.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAbstract.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassImplements.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassConstructor.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassFields.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStatic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticBlock.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAccessibility.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateFields.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateMethod.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassGenerics.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticMembers.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassWithoutNamespace.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassInheritance.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAbstract.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassImplements.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassConstructor.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassFields.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStatic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticBlock.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAccessibility.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateFields.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateMethod.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassGenerics.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticMembers.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassWithoutNamespace.java`
 
-**AST Definition:** [Swc4jAstClass.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass.java)
+**AST Definition:** [Swc4jAstClass.java](../../../../src/main/java/com/caoccao/swc4j/ast/clazz/Swc4jAstClass.java)
 
 ---
 
@@ -115,7 +115,7 @@ public class Swc4jAstClass extends Swc4jAst {
 ### Current State
 
 Class tests are already split under
-`src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/`.
+`src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/`.
 Use those files as the source of truth for current coverage.
 
 ### Proposed Split

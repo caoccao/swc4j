@@ -25,21 +25,21 @@ for (let char of string) { console.log(char); }
 for (const [key, value] of map) { console.log(key, value); }
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/ForOfStatementProcessor.java`
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/ForOfStatementProcessor.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtArray.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtString.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtMap.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtSet.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtDestructuring.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtBreakContinue.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtNested.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtEdgeCases.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtObjectDestructuring.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtArray.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtString.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtMap.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtSet.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtDestructuring.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtBreakContinue.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtNested.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtEdgeCases.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forofstmt/TestCompileAstForOfStmtObjectDestructuring.java`
 
-**AST Definition:** [Swc4jAstForOfStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForOfStmt.java)
+**AST Definition:** [Swc4jAstForOfStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstForOfStmt.java)
 
 ---
 

@@ -152,4 +152,4 @@ C.getSum() = 6
 
 In this tutorial we've learned how to extend classes, override methods, call parent methods with `super`, and use multi-level inheritance. The compiler generates standard JVM class hierarchy bytecode with `invokespecial` for `super` calls.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler06ClassInheritance.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler06ClassInheritance.java).

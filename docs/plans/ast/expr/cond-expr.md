@@ -8,11 +8,11 @@ This document outlines the implementation plan for supporting conditional expres
 
 **Syntax:** `condition ? consequent : alternate`
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/ConditionalExpressionProcessor.java` ✅ CREATED
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/ConditionalExpressionProcessor.java` ✅ CREATED
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileAstCondExpr.java` ✅ CREATED
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/expr/TestCompileAstCondExpr.java` ✅ CREATED
 
-**AST Definition:** [Swc4jAstCondExpr.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/Swc4jAstCondExpr.java)
+**AST Definition:** [Swc4jAstCondExpr.java](../../../../src/main/java/com/caoccao/swc4j/ast/expr/Swc4jAstCondExpr.java)
 
 ---
 
@@ -81,7 +81,7 @@ This document outlines the implementation plan for supporting conditional expres
 
 #### 1. ConditionalExpressionProcessor.java (216 lines)
 
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/ConditionalExpressionProcessor.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/ConditionalExpressionProcessor.java`
 
 **Primary Method**: `generate(CodeBuilder, ConstantPool, Swc4jAstCondExpr, ReturnTypeInfo, CompilationContext, ByteCodeCompilerOptions)`
 
@@ -909,7 +909,7 @@ For nested conditionals, generate unique labels (e.g., `else_1`, `else_2`, `end_
 
 **Production Code:**
 1. **ConditionalExpressionProcessor.java** (216 lines)
-   - Location: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/`
+   - Location: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/`
    - Purpose: Core bytecode generation for conditional expressions
    - Methods: `generate()`, `findCommonType()`, `widenPrimitiveTypes()`, `convertToCommonType()`
 
@@ -925,7 +925,7 @@ For nested conditionals, generate unique labels (e.g., `else_1`, `else_2`, `end_
 
 **Test Code:**
 4. **TestCompileAstCondExpr.java** (448 lines, 23 tests)
-   - Location: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/`
+   - Location: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/`
    - Coverage: All phases (Basic, Type Coercion, Nested, Edge Cases)
    - Test execution: All 23 tests pass consistently
 

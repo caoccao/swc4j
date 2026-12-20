@@ -28,22 +28,22 @@ interface Container<T> {
 ```
 
 **Implementation File(s):**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/TsInterfaceGenerator.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/TsInterfaceGenerator.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclBasic.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclExtends.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclOptional.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclAccessors.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclGenerics.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclIndexSignature.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclCallConstruct.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclBasic.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclExtends.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclOptional.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclAccessors.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclGenerics.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclIndexSignature.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/tsinterfacedecl/TestCompileAstTsInterfaceDeclCallConstruct.java` ✓
 
 **Additional Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/TsInterfaceCollector.java` ✓
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/TsInterfaceCollector.java` ✓
 
 **AST Definition:**
-- `src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTsInterfaceDecl.java`
+- `src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstTsInterfaceDecl.java`
 
 ---
 
@@ -1438,7 +1438,7 @@ The following TypeScript interface features are NOT supported:
 - [JVM Specification - Interfaces](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html)
 - [TypeScript Handbook - Interfaces](https://www.typescriptlang.org/docs/handbook/interfaces.html)
 - [Java Naming Conventions](https://www.oracle.com/java/technologies/javase/codeconventions-namingconventions.html)
-- Existing class implementation: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
+- Existing class implementation: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
 
 ---
 

@@ -107,4 +107,4 @@ const emailRegex=/^[^\s@]+@[^\s@]+\.[^\s@]+$/;return emailRegex.test(s);}}export
 
 In this tutorial we've learned how to transform the code. The `transform()` provides minify, beautify and some other features.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial05Minify.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial05Minify.java).

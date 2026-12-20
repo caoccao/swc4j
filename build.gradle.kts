@@ -17,12 +17,12 @@
 import org.gradle.internal.os.OperatingSystem
 
 object Config {
-    const val GROUP_ID = "com.caoccao.javet"
+    const val GROUP_ID = "com.caoccao.swc4j"
     const val NAME = "swc4j"
     const val VERSION = Versions.SWC4J
     const val URL = "https://github.com/caoccao/swc4j"
 
-    const val MODULE_NAME = "$GROUP_ID.$NAME"
+    const val MODULE_NAME = GROUP_ID
 
     object Pom {
         const val ARTIFACT_ID = "swc4j"
@@ -145,7 +145,7 @@ tasks.register<Exec>("buildJNIHeaders") {
             "rust/src/jni",
             "-d",
             "$buildDir/generated/tmp/jni",
-            "src/main/java/com/caoccao/javet/swc4j/Swc4jNative.java",
+            "src/main/java/com/caoccao/swc4j/Swc4jNative.java",
         )
     }
 }

@@ -54,10 +54,10 @@ The `mappings` field uses **Variable-Length Quantity (VLQ)** encoding with Base6
 ### 1. Parsing Transform Output Source Maps
 
 ```java
-import com.caoccao.javet.swc4j.Swc4j;
-import com.caoccao.javet.swc4j.enums.Swc4jSourceMapOption;
-import com.caoccao.javet.swc4j.outputs.Swc4jTransformOutput;
-import com.caoccao.javet.swc4j.utils.SourceMapUtils;
+import com.caoccao.swc4j.Swc4j;
+import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
+import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
+import com.caoccao.swc4j.utils.SourceMapUtils;
 
 Swc4j swc4j = new Swc4j();
 

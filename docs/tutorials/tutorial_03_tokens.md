@@ -100,4 +100,4 @@ output.getTokens().forEach(System.out::println);
 
 In this tutorial we've learned how to parse the code and process the tokens. The `parse()` provides a light-weighted insight over the scripts without paying the extra performance overhead on transpiling the scripts.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial03Tokens.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial03Tokens.java).

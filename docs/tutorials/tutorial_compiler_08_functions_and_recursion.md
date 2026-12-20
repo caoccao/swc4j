@@ -195,4 +195,4 @@ Worker implements Runnable: true
 
 In this tutorial we've learned how to define methods with typed parameters, implement recursion, use default parameter values, and register Java types via `typeAliasMap`. The compiler handles JVM local variable slots, recursive `invokevirtual` calls, and generates method overloads for default parameters.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler08FunctionsAndRecursion.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler08FunctionsAndRecursion.java).

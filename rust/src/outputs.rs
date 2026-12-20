@@ -44,7 +44,7 @@ struct JavaSwc4jParseOutput {
 impl JavaSwc4jParseOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jParseOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jParseOutput"))
       .expect("Couldn't find class Swc4jParseOutput");
     let class = env
       .new_global_ref(class)
@@ -53,7 +53,7 @@ impl JavaSwc4jParseOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/javet/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jParseOutput::new");
     JavaSwc4jParseOutput {
@@ -106,7 +106,7 @@ struct JavaSwc4jTransformOutput {
 impl JavaSwc4jTransformOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jTransformOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jTransformOutput"))
       .expect("Couldn't find class Swc4jTransformOutput");
     let class = env
       .new_global_ref(class)
@@ -115,7 +115,7 @@ impl JavaSwc4jTransformOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOutput::new");
     JavaSwc4jTransformOutput {
@@ -166,7 +166,7 @@ struct JavaSwc4jTranspileOutput {
 impl JavaSwc4jTranspileOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jTranspileOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jTranspileOutput"))
       .expect("Couldn't find class Swc4jTranspileOutput");
     let class = env
       .new_global_ref(class)
@@ -175,7 +175,7 @@ impl JavaSwc4jTranspileOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;Ljava/lang/String;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/javet/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;Ljava/lang/String;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOutput::new");
     JavaSwc4jTranspileOutput {

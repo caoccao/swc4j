@@ -39,10 +39,10 @@ swc4j (SWC for Java) is an ultra-fast JavaScript and TypeScript compilation and 
 
 ```bash
 # Run a specific test class
-./gradlew test --tests "com.caoccao.javet.swc4j.TestSwc4j"
+./gradlew test --tests "com.caoccao.swc4j.TestSwc4j"
 
 # Run a specific test method
-./gradlew test --tests "com.caoccao.javet.swc4j.TestSwc4j.testGetVersion"
+./gradlew test --tests "com.caoccao.swc4j.TestSwc4j.testGetVersion"
 ```
 
 ## Rust Native Library
@@ -79,9 +79,9 @@ swc4j follows a **JNI bridge architecture** with three main layers:
 
 #### 2. JNI Bridge (Rust)
 - `rust/src/lib.rs`: JNI entry points that delegate to core implementations
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse`
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform`
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreParse`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreTransform`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreTranspile`
 - `rust/src/jni_utils.rs`: JNI conversion utilities
 - `rust/src/core.rs`: Core SWC operations implementation
 
@@ -97,18 +97,18 @@ The AST (Abstract Syntax Tree) implementation follows SWC's structure:
 - Each AST node extends from base interfaces and can be visited/modified
 
 #### 4. Sanitizer System
-The sanitizer (`com.caoccao.javet.sanitizer`) provides security features:
+The sanitizer (`com.caoccao.swc4j.sanitizer`) provides security features:
 - `checkers/`: Different checker implementations for code validation
-  - `JavetSanitizerStatementListChecker` - Validates statement lists
-  - `JavetSanitizerModuleChecker` - Validates modules
+  - `SanitizerStatementListChecker` - Validates statement lists
+  - `SanitizerModuleChecker` - Validates modules
 - `matchers/`: Pattern matchers for restrictions
-  - `JavetSanitizerBuiltInObjectMatcher` - Protects built-in objects
-  - `JavetSanitizerIdentifierMatcher` - Restricts identifiers
+  - `SanitizerBuiltInObjectMatcher` - Protects built-in objects
+  - `SanitizerIdentifierMatcher` - Restricts identifiers
 - `visitors/`: AST visitors for applying security rules
 - `codegen/`: Code generation utilities (e.g., freezing identifiers)
 
 #### 5. Jni2Rust Code Generation
-- `src/test/java/com/caoccao/javet/swc4j/jni2rust/`: Code generation utilities
+- `src/test/java/com/caoccao/swc4j/jni2rust/`: Code generation utilities
 - **Purpose**: Automatically generates Rust JNI glue code from annotated Java classes
 - **How it works**:
   - Java classes/methods are annotated with `@Jni2RustClass` and `@Jni2RustMethod`
@@ -155,16 +155,16 @@ Options are converted from Java to Rust via JNI and passed to the SWC library.
 
 swc4j supports AST visitor plugins:
 - Java-side: Implement `ISwc4jAstVisitor` interface
-- Test implementations in `src/test/java/com/caoccao/javet/swc4j/plugins/`
+- Test implementations in `src/test/java/com/caoccao/swc4j/plugins/`
 - Plugins can transform AST nodes during parse/transform operations
 
 ## Testing
 
 Tests are organized by feature:
-- `src/test/java/com/caoccao/javet/swc4j/`: Core API tests
-- `src/test/java/com/caoccao/javet/swc4j/ast/`: AST tests
-- `src/test/java/com/caoccao/javet/sanitizer/`: Sanitizer tests
-- `src/test/java/com/caoccao/javet/swc4j/tutorials/`: Tutorial examples
+- `src/test/java/com/caoccao/swc4j/`: Core API tests
+- `src/test/java/com/caoccao/swc4j/ast/`: AST tests
+- `src/test/java/com/caoccao/swc4j/sanitizer/`: Sanitizer tests
+- `src/test/java/com/caoccao/swc4j/tutorials/`: Tutorial examples
 - Performance tests are tagged with `@Tag("performance")` and excluded from default test run
 
 ## Version Management

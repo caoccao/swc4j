@@ -6,11 +6,11 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** ✅ Phase 0-6 COMPLETED (Type validation infrastructure + Record<K,V> validation + Primitive wrapper keys + Nested Record types + Computed key type validation + Spread type validation with nested Records + Shorthand type validation + Return type context) + Phase 1 Implemented (Basic key-value pairs) + Phase 7 Mixed Scenarios & Array Values & Null Handling & 3-Level Nested Testing & Edge Cases 2,6,10-12,14-20,23-34 & Computed Keys with Side Effects & Computed Property Type Validation & Record<string, number> Comprehensive Testing & Record<number, string> Comprehensive Testing ✅
 
-**Implementation File:** [ObjectLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/ObjectLiteralProcessor.java) ✅
+**Implementation File:** [ObjectLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ObjectLiteralProcessor.java) ✅
 
-**Test File:** [TestCompileAstObjectLit.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstObjectLit.java) ✅ (164 tests passing: 37 Phase 1 + 7 Phase 2.0 + 6 Phase 2.1 + 7 Phase 2.2 + 5 Phase 2.3 + 4 Phase 3 + 8 Phase 4 + 5 Phase 5 + 10 Phase 6 + 71 Phase 7 - Phase 6.4 enhanced type inference not implementable)
+**Test File:** [TestCompileAstObjectLit.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstObjectLit.java) ✅ (164 tests passing: 37 Phase 1 + 7 Phase 2.0 + 6 Phase 2.1 + 7 Phase 2.2 + 5 Phase 2.3 + 4 Phase 3 + 8 Phase 4 + 5 Phase 5 + 10 Phase 6 + 71 Phase 7 - Phase 6.4 enhanced type inference not implementable)
 
-**AST Definition:** [Swc4jAstObjectLit.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstObjectLit.java)
+**AST Definition:** [Swc4jAstObjectLit.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstObjectLit.java)
 
 ---
 
@@ -347,7 +347,7 @@ const obj: Record<number, string> = {1: "one", 2: "two", 3: "three"}
 
 **Implementation Status:**
 
-✅ **GenericTypeInfo Class** - `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/GenericTypeInfo.java`
+✅ **GenericTypeInfo Class** - `src/main/java/com/caoccao/swc4j/compiler/jdk17/GenericTypeInfo.java`
 - Holds parsed generic type information for Record<K, V>
 - Supports nested Record types
 - Factory methods: `of(keyType, valueType)` and `ofNested(keyType, nestedTypeInfo)`
@@ -403,7 +403,7 @@ const obj: Record<number, string> = {1: "one", 2: "two", 3: "three"}
   - Array types: "[I" → "int[]", "[Ljava/lang/String;" → "String[]"
   - Handles edge cases (null, empty, invalid descriptors)
 
-✅ **Comprehensive Tests** - `src/test/java/com/caoccao/javet/temp/TestRecordTypeParsing.java`
+✅ **Comprehensive Tests** - `src/test/java/com/caoccao/swc4j/temp/TestRecordTypeParsing.java`
 - Tests GenericTypeInfo creation and nested types
 - Tests TypeScript keyword type mapping
 - Tests type assignability:
@@ -2296,7 +2296,7 @@ namespace com {
 - [Java LinkedHashMap Documentation](https://docs.oracle.com/javase/8/docs/api/java/util/LinkedHashMap.html)
 - [Java Map Interface](https://docs.oracle.com/javase/8/docs/api/java/util/Map.html)
 - [ES6 Object Literal Extensions](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Object_initializer#new_notations_in_ecmascript_2015)
-- [ArrayLiteralProcessor Implementation](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java)
+- [ArrayLiteralProcessor Implementation](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java)
 
 ---
 
