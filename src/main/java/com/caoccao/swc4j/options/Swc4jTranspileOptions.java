@@ -70,7 +70,10 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     protected boolean keepComments;
     /**
      * The kind of module being transpiled.
-     * Defaults to being derived from the media type of the parsed source.
+     * Defaults to being derived from the parsed source: {@code .cjs} and {@code .cts} files are CommonJS,
+     * {@code .ts} and {@code .tsx} files are CommonJS if they use {@code import x = require()} or
+     * {@code export =}, and other files are ES modules. ES output cannot have {@code import x = require()} or
+     * {@code export =}, so transpiling fails on them, as in TypeScript.
      *
      * @since 1.2.0
      */
@@ -87,7 +90,9 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
      * in script contexts such as a REPL.  Defaults to `false`.
      * <p>
      * The imports and re-exports are loaded in their order before the other statements, and the variables hold
-     * the values at the time of loading, not live bindings.
+     * the values at the time of loading, not live bindings. A specifier that the code uses only in types is removed,
+     * as without this option, unless {@code verbatimModuleSyntax} is set, and a specifier that the code does not use
+     * at all is kept, so that a REPL can use it later.
      *
      * @since 0.1.0
      */

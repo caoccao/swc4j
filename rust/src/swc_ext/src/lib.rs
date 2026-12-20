@@ -28,9 +28,11 @@ mod diagnostics;
 mod emit;
 mod media_type;
 mod parse;
+mod skipped_lines;
 pub mod swc;
 mod tokens;
 mod transpile;
+mod type_only;
 
 pub use comments::ParsedComments;
 pub use diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError};

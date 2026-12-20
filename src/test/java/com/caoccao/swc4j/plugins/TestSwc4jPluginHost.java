@@ -25,6 +25,7 @@ import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
 import com.caoccao.swc4j.options.Swc4jParseOptions;
+import com.caoccao.swc4j.options.Swc4jTransformOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
 import com.caoccao.swc4j.outputs.Swc4jTranspileOutput;
@@ -118,6 +119,18 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
             assertThat(e.getCause()).isInstanceOf(RuntimeException.class);
             assertThat(e.getCause().getMessage()).isEqualTo("Test");
         }
+    }
+
+    @Test
+    public void testTransformBigIntsWithPlugin() throws Swc4jCoreException {
+        // A plugin that changes nothing keeps the value of every BigInt, in every radix.
+        String code = "0xFFn; 0b101n; 0o77n; 1_000n; 0XAn;";
+        Swc4jTransformOptions options = new Swc4jTransformOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setSourceMap(Swc4jSourceMapOption.None);
+        String expected = swc4j.transform(code, options).getCode();
+        assertThat(expected).contains("255n").contains("5n").contains("63n").contains("1000n").contains("10n");
+        assertThat(swc4j.transform(code, options.setPluginHost(program -> true)).getCode()).isEqualTo(expected);
     }
 
     @Test

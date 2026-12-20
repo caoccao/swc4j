@@ -15,11 +15,13 @@
 * limitations under the License.
 */
 
+use std::ffi::CString;
 use std::sync::OnceLock;
 
 use anyhow::Result;
 use jni::objects::{Global, JClass, JMethodID, JObject, JStaticMethodID, JString};
-use jni::strings::JNIString;
+use jni::strings::{JNIStr, JNIString};
+use swc_ext::swc::atoms::wtf8::Wtf8;
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
 
@@ -204,6 +206,30 @@ macro_rules! optional_string_to_jstring {
   };
 }
 pub(crate) use optional_string_to_jstring;
+
+/// A Java string with the UTF-16 code units of a WTF-8 text, which may have
+/// unpaired surrogates, e.g. the value of the JavaScript string `'\ud800'`.
+/// A Rust string cannot hold them, but a Java string can.
+pub fn wtf8_to_jstring<'local>(env: &mut Env<'local>, text: &Wtf8) -> Result<JString<'local>> {
+  // Modified UTF-8 encodes each UTF-16 code unit on its own, and NUL with two
+  // bytes, so that there is no NUL in the text.
+  let mut bytes = Vec::with_capacity(text.len() + 1);
+  for unit in text.to_ill_formed_utf16() {
+    match unit {
+      0x01..=0x7F => bytes.push(unit as u8),
+      0x00 | 0x80..=0x7FF => bytes.extend([0xC0 | (unit >> 6) as u8, 0x80 | (unit & 0x3F) as u8]),
+      _ => bytes.extend([
+        0xE0 | (unit >> 12) as u8,
+        0x80 | ((unit >> 6) & 0x3F) as u8,
+        0x80 | (unit & 0x3F) as u8,
+      ]),
+    }
+  }
+  let text = CString::new(bytes)?;
+  // Safety: the bytes are modified UTF-8.
+  let text = unsafe { JNIStr::from_cstr_unchecked(&text) };
+  Ok(JString::from_jni_str(env, text)?)
+}
 
 macro_rules! string_to_jstring {
   ($env: ident, $s: expr) => {

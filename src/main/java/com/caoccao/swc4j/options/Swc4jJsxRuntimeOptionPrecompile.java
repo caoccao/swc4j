@@ -30,6 +30,12 @@ import java.util.List;
 public final class Swc4jJsxRuntimeOptionPrecompile extends Swc4jJsxRuntimeOption {
     /**
      * Automatic.
+     * <p>
+     * Its import source must export {@code jsx}, {@code jsxTemplate}, {@code jsxAttr} and {@code jsxEscape} from
+     * {@code <import source>/jsx-runtime}, as {@code preact/jsx-runtime} does, and {@code createElement} from
+     * {@code <import source>}. React does not export the template functions, so the default import source
+     * {@code react} works only if something such as an import map resolves {@code react/jsx-runtime} to a runtime
+     * that does. Its development mode is ignored, so the precompile transform always uses {@code jsx-runtime}.
      *
      * @since 1.7.0
      */

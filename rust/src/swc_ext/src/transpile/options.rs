@@ -17,6 +17,8 @@
 
 use swc_ecma_transforms_typescript::typescript;
 
+use super::cjs::EmptiedDeclarations;
+
 /// How decorators are transpiled.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum DecoratorsTranspileOption {
@@ -154,10 +156,24 @@ impl Default for TranspileOptions {
 }
 
 impl TranspileOptions {
-  pub(crate) fn typescript_config(&self) -> typescript::Config {
+  /// What an import or a re-export with only types becomes.
+  pub(crate) fn emptied_declarations(&self) -> EmptiedDeclarations {
+    EmptiedDeclarations {
+      keep_imports: self.imports_not_used_as_values == ImportsNotUsedAsValues::Preserve || self.verbatim_module_syntax,
+      keep_exports: self.verbatim_module_syntax,
+    }
+  }
+
+  /// The configuration of the TypeScript transform. CommonJS output has no
+  /// `import x = require()` or `export =` left, and ES output cannot have them,
+  /// so they are an error there, as in TypeScript.
+  pub(crate) fn typescript_config(&self, module_kind: ModuleKind) -> typescript::Config {
     typescript::Config {
       flow_syntax: false,
-      import_export_assign_config: typescript::TsImportExportAssignConfig::Preserve,
+      import_export_assign_config: match module_kind {
+        ModuleKind::Esm => typescript::TsImportExportAssignConfig::EsNext,
+        ModuleKind::Cjs => typescript::TsImportExportAssignConfig::Preserve,
+      },
       import_not_used_as_values: match self.imports_not_used_as_values {
         ImportsNotUsedAsValues::Preserve => typescript::ImportsNotUsedAsValues::Preserve,
         ImportsNotUsedAsValues::Remove | ImportsNotUsedAsValues::Error => typescript::ImportsNotUsedAsValues::Remove,

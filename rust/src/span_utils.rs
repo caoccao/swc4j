@@ -79,16 +79,28 @@ impl ByteToIndexMap {
     ByteToIndexMap { map: BTreeMap::new() }
   }
 
+  /// The index of a byte position in the text, whose positions start at 1, or
+  /// `None` for the dummy position 0 of a node without a span, such as a node
+  /// that a plugin created.
+  fn index(byte_pos: &BytePos) -> Option<usize> {
+    byte_pos.to_usize().checked_sub(1)
+  }
+
+  /// The span of a byte position. The dummy position has the dummy span,
+  /// whose start, end, line and column are 0.
   pub fn get_span_ex_by_byte_pos(&self, byte_pos: &BytePos) -> SpanEx {
-    *self
-      .map
-      .get(&(byte_pos.to_usize() - 1))
-      .unwrap_or_else(|| panic!("Couldn't find {}", byte_pos.to_usize() - 1))
+    match Self::index(byte_pos) {
+      Some(index) => *self
+        .map
+        .get(&index)
+        .unwrap_or_else(|| panic!("Couldn't find {index}")),
+      None => SpanEx::default(),
+    }
   }
 
   pub fn get_span_ex_by_span(&self, span: &Span) -> SpanEx {
-    let span_start = self.map.get(&(span.lo().to_usize() - 1)).expect("Couldn't find start");
-    let span_end = self.map.get(&(span.hi().to_usize() - 1)).expect("Couldn't find end");
+    let span_start = self.get_span_ex_by_byte_pos(&span.lo());
+    let span_end = self.get_span_ex_by_byte_pos(&span.hi());
     SpanEx {
       start: span_start.start,
       end: span_end.end,
@@ -98,8 +110,9 @@ impl ByteToIndexMap {
   }
 
   pub fn register_by_byte_pos(&mut self, byte_pos: &BytePos) {
-    let position = byte_pos.to_usize() - 1;
-    self.map.entry(position).or_default();
+    if let Some(index) = Self::index(byte_pos) {
+      self.map.entry(index).or_default();
+    }
   }
 
   pub fn register_by_span(&mut self, span: &Span) {
@@ -119,21 +132,28 @@ impl ByteToIndexMap {
   /// Maps the registered byte positions of a text to the positions in the
   /// Java string, which count UTF-16 code units, so that a character outside
   /// the Basic Multilingual Plane counts twice. The columns count characters.
+  /// A line ends at a line feed, a carriage return, U+2028 or U+2029, as in
+  /// JavaScript, and a CRLF ends one line.
   pub fn update_by_str(&mut self, s: &str) {
     let mut utf8_byte_length: usize = 0;
     let mut utf16_index = 0u32;
     let mut line = 1u32;
     let mut column = 1u32;
+    let mut after_carriage_return = false;
     s.chars().for_each(|c| {
       self.update(&utf8_byte_length, utf16_index, line, column);
       utf8_byte_length += c.len_utf8();
       utf16_index += c.len_utf16() as u32;
-      column = if c == '\n' {
-        line += 1;
-        1
-      } else {
-        column + 1
+      match c {
+        // The carriage return before it has ended the line.
+        '\n' if after_carriage_return => {}
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+          line += 1;
+          column = 1;
+        }
+        _ => column += 1,
       }
+      after_carriage_return = c == '\r';
     });
     column = 1;
     self.update(&utf8_byte_length, utf16_index, line, column);

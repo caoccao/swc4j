@@ -72,6 +72,27 @@ public class TestSanitizerStatementListChecker extends BaseTestSuiteCheckers {
                         Column: 1
                         Start: 0
                         End: 20""");
+        // The source comes from the source text, which has no byte order mark, as the spans do.
+        assertException(
+                "\uFEFFeval('x')",
+                SanitizerError.IdentifierNotAllowed,
+                """
+                        Identifier eval is not allowed.
+                        Source: eval
+                        Line: 1
+                        Column: 1
+                        Start: 0
+                        End: 4""");
+        assertException(
+                "\uFEFFlet x = '\uD83D\uDE00'; eval('x')",
+                SanitizerError.IdentifierNotAllowed,
+                """
+                        Identifier eval is not allowed.
+                        Source: eval
+                        Line: 1
+                        Column: 14
+                        Start: 14
+                        End: 18""");
     }
 
     @Test

@@ -15,7 +15,8 @@
 * limitations under the License.
 */
 
-use swc_ext::swc::common::{comments::CommentKind, BytePos, Span};
+use swc_ext::swc::common::{comments::CommentKind, BytePos, Span, DUMMY_SP};
+use swc4j::span_utils::ByteToIndexMap;
 use swc_ext::{JsxClassicOptions, JsxRuntime};
 
 use enums::*;
@@ -98,7 +99,7 @@ fn test_parse_tokens_after_html_comment() {
   // The lexer skips the comment while it reads the next token, so the span
   // of the token includes the comment, but its text does not.
   let first = |code: &str| java_tokens(code, MediaType::JavaScript).remove(0);
-  for space in ["\n", "\n\u{a0}", "\n\u{2003}", "\n/* a */ "] {
+  for space in ["\n", "\n\u{a0}", "\n\u{2003}", "\n/* a */ ", "\n/*/ a */ ", "\n/*/\u{1f4a5}*/"] {
     let prefix = format!("<!-- c{space}");
     let token = first(&format!("{prefix}async function f() {{}}"));
     assert!(matches!(&token, Swc4jToken::IdentKnown(text) if text == "async"), "{token:?}");
@@ -125,6 +126,44 @@ fn test_parse_tokens_after_html_comment() {
   // The same after a closing HTML-style comment at the start of a line.
   let tokens = java_tokens("x\n--> c\n0x1n", MediaType::JavaScript);
   assert!(matches!(&tokens[1], Swc4jToken::BigInt { raw } if raw == "0x1n"), "{:?}", tokens[1]);
+}
+
+#[test]
+fn test_span_lines_after_each_line_terminator() {
+  // A line ends at LF, CR, U+2028 and U+2029, and a CRLF ends one line.
+  let code = "a;\rb;\u{2028}c;\u{2029}d;\r\ne;";
+  let mut map = ByteToIndexMap::new();
+  let positions: Vec<usize> = ["b", "c", "d", "e"].iter().map(|name| code.find(name).unwrap() + 1).collect();
+  for position in &positions {
+    map.register_by_byte_pos(&BytePos(*position as u32));
+  }
+  map.update_by_str(code);
+  let lines: Vec<(u32, u32)> = positions
+    .iter()
+    .map(|position| {
+      let span_ex = map.get_span_ex_by_byte_pos(&BytePos(*position as u32));
+      (span_ex.line, span_ex.column)
+    })
+    .collect();
+  assert_eq!(vec![(2, 1), (3, 1), (4, 1), (5, 1)], lines);
+  // A node without a span, such as one that a plugin created, has the dummy
+  // span, also in a debug build.
+  map.register_by_span(&DUMMY_SP);
+  let span_ex = map.get_span_ex_by_span(&DUMMY_SP);
+  assert_eq!((0, 0, 0, 0), (span_ex.start, span_ex.end, span_ex.line, span_ex.column));
+}
+
+#[test]
+fn test_big_int_raw_values() {
+  // A BigInt from Java has the value of its raw text, in every radix.
+  let value = |raw: &str| ast_utils::parse_big_int_raw(raw).map(|value| value.to_string()).ok();
+  assert_eq!(Some("255".to_owned()), value("0xFFn"));
+  assert_eq!(Some("255".to_owned()), value("0XFFn"));
+  assert_eq!(Some("5".to_owned()), value("0b101n"));
+  assert_eq!(Some("63".to_owned()), value("0o77n"));
+  assert_eq!(Some("1000".to_owned()), value("1_000n"));
+  assert_eq!(Some("0".to_owned()), value("0n"));
+  assert_eq!(None, value("0xGn"));
 }
 
 #[test]

@@ -101,7 +101,8 @@ public abstract class BaseSanitizerChecker implements ISanitizerChecker {
                     program.visit(visitor);
                 } catch (Throwable t) {
                     if (visitor.getException() != null) {
-                        throw visitor.getException().setCodeString(codeString);
+                        // The spans refer to the source text, which has no byte order mark.
+                        throw visitor.getException().setCodeString(output.getSourceText());
                     } else {
                         throw SanitizerException.unknownError(t.getMessage(), t);
                     }

@@ -43,7 +43,8 @@ public class Swc4jSpan {
     /**
      * The End.
      * It is the zero-based index in the Java string after the last character, so that
-     * {@code code.substring(start, end)} is the source text.
+     * {@code code.substring(start, end)} is the source text, where {@code code} is the source text of the
+     * output, e.g. {@code Swc4jParseOutput.getSourceText()}, which has no byte order mark.
      *
      * @since 0.2.0
      */

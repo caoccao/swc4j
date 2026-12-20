@@ -27,6 +27,8 @@ use swc_ecma_parser::unstable::{Token, TokenAndSpan as SwcTokenAndSpan, TokenFla
 use swc_ecma_parser::{Context, SyntaxFlags};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
+use crate::skipped_lines::{own_start, own_text_offset};
+
 /// A captured token. Its kind and value come from swc's lexer, with a few
 /// tokens split or renamed so that they match the tokens that swc4j reports:
 ///
@@ -65,19 +67,29 @@ pub(crate) struct Captured {
   had_line_break: bool,
 }
 
-/// Passes the tokens of a lexer to the parser and records each of them with
-/// its value. The parser reads some tokens again after going back, so a token
-/// replaces the ones that do not end before it.
+/// Passes the tokens of a lexer to the parser, and records each of them with
+/// its value if `capture` is set.
+///
+/// The parser reads a regular expression or a part of a template again from
+/// the start of a token. If that token starts with a skipped comment, it is
+/// read again from its own text instead, because the lexer would read the
+/// comment as the token.
+///
+/// A token that is read again replaces the ones that do not end before it, and
+/// its recorded span starts where the first of them starts, so that it keeps
+/// a skipped comment.
 #[derive(Clone)]
 pub(crate) struct CapturingTokens<I> {
   inner: I,
+  capture: bool,
   captured: Vec<Captured>,
 }
 
 impl<I: Tokens> CapturingTokens<I> {
-  pub fn new(inner: I) -> Self {
+  pub fn new(inner: I, capture: bool) -> Self {
     CapturingTokens {
       inner,
+      capture,
       captured: vec![],
     }
   }
@@ -87,18 +99,28 @@ impl<I: Tokens> CapturingTokens<I> {
   }
 
   fn record(&mut self, next: SwcTokenAndSpan) -> SwcTokenAndSpan {
-    while self.captured.last().is_some_and(|last| last.span.lo >= next.span.lo) {
+    if !self.capture {
+      return next;
+    }
+    let mut span = next.span;
+    while let Some(last) = self.captured.last().filter(|last| last.span.hi > next.span.lo) {
+      span.lo = span.lo.min(last.span.lo);
       self.captured.pop();
     }
     if next.token != Token::Eof {
       self.captured.push(Captured {
         token: next.token,
         value: self.inner.clone_token_value(),
-        span: next.span,
+        span,
         had_line_break: next.had_line_break,
       });
     }
     next
+  }
+
+  /// The start of the own text of a token that starts at `start`.
+  fn own_start(&self, start: BytePos) -> BytePos {
+    own_start(self.inner.read_string(Span::new(start, self.inner.end_pos())), start)
   }
 }
 
@@ -159,7 +181,18 @@ impl<I: Tokens> Tokens for CapturingTokens<I> {
     rescan_type_gt(span: Span);
     scan_jsx_identifier(start: BytePos);
     scan_jsx_attribute_value();
-    rescan_template_token(start: BytePos, start_with_back_tick: bool);
+  }
+
+  fn rescan_template_token(&mut self, start: BytePos, start_with_back_tick: bool) -> SwcTokenAndSpan {
+    let next = self
+      .inner
+      .rescan_template_token(self.own_start(start), start_with_back_tick);
+    self.record(next)
+  }
+
+  fn set_next_regexp(&mut self, start: Option<BytePos>) {
+    let start = start.map(|start| self.own_start(start));
+    self.inner.set_next_regexp(start);
   }
 
   forward! {
@@ -181,7 +214,6 @@ impl<I: Tokens> Tokens for CapturingTokens<I> {
     fn ctx_mut(&mut self) -> &mut Context;
     fn set_ctx(&mut self, ctx: Context);
     fn set_expr_allowed(&mut self, allow: bool);
-    fn set_next_regexp(&mut self, start: Option<BytePos>);
     fn add_error(&mut self, error: Error);
     fn add_module_mode_error(&mut self, error: Error);
     fn take_errors(&mut self) -> Vec<Error>;
@@ -229,58 +261,6 @@ impl Visit for JsxTagPositions {
   fn visit_jsx_closing_fragment(&mut self, fragment: &JSXClosingFragment) {
     self.add(fragment.span);
   }
-}
-
-/// Whether a character is white space or a line terminator in JavaScript.
-fn is_js_space(c: char) -> bool {
-  c == '\u{FEFF}' || (c.is_whitespace() && c != '\u{85}')
-}
-
-fn is_line_terminator(c: char) -> bool {
-  matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// Whether a text starts with something that the lexer skips to the end of
-/// the line while it reads a token: an HTML-style comment, or a merge
-/// conflict marker, which is seven `<`, `=` or `>`.
-fn starts_with_skipped_line(text: &str) -> bool {
-  text.starts_with("<!--")
-    || text.starts_with("-->")
-    || text.starts_with("<<<<<<< ")
-    || text.starts_with(">>>>>>> ")
-    || text.starts_with("=======")
-}
-
-/// The offset in `text` after white space and comments, from `offset` on.
-fn skip_space(text: &str, mut offset: usize) -> usize {
-  loop {
-    let rest = &text[offset..];
-    if let Some(c) = rest.chars().next().filter(|c| is_js_space(*c)) {
-      offset += c.len_utf8();
-    } else if rest.starts_with("//") {
-      offset += rest.find(is_line_terminator).unwrap_or(rest.len());
-    } else if rest.starts_with("/*") {
-      offset += rest.find("*/").map_or(rest.len(), |end| end + 2);
-    } else {
-      return offset;
-    }
-  }
-}
-
-/// The offset in a token's text where the token itself starts. It is not 0
-/// only if the text starts with an HTML-style comment or a merge conflict
-/// marker that the lexer skipped, which may be followed by more white space
-/// and comments.
-fn own_text_offset(text: &str) -> usize {
-  let mut offset = 0;
-  while starts_with_skipped_line(&text[offset..]) {
-    let rest = &text[offset..];
-    offset += rest.find(is_line_terminator).unwrap_or(rest.len());
-    offset = skip_space(text, offset);
-  }
-  // A token is never empty, so a text that is skipped to its end is the
-  // token itself.
-  if offset < text.len() { offset } else { 0 }
 }
 
 /// Turns the captured tokens into the tokens that swc4j reports.

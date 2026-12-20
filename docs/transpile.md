@@ -56,13 +56,13 @@ Options for transforming JSX. Defaults to `null`. The values are as follows:
   * Factory - When transforming JSX, what value should be used for the JSX factory. Defaults to `React.createElement`.
   * Fragment Factory - When transforming JSX, what value should be used for the JSX fragment factory. Defaults to `React.Fragment`.
 * Precompile
-  * Automatic
+  * Automatic - The import source of the runtime functions. `<import source>/jsx-runtime` must export `jsx`, `jsxTemplate`, `jsxAttr` and `jsxEscape`, as `preact/jsx-runtime` does, and `<import source>` must export `createElement` for an element with a key after a spread. React does not export the template functions, so the default import source `react` works only if something such as an import map resolves `react/jsx-runtime` to a runtime that does. Development mode is ignored, so the precompile transform always uses `jsx-runtime`, not `jsx-dev-runtime`.
   * Dynamic Props - List of properties/attributes that should always be treated as dynamic.
   * Skip Elements - List of elements that should not be precompiled when the JSX precompile transform is used.
 
 ### Module Kind
 
-The kind of module being transpiled. Defaults to being derived from the media type of the parsed source.
+The kind of module being transpiled. Defaults to being derived from the parsed source: `.cjs` and `.cts` files are CommonJS, `.ts` and `.tsx` files are CommonJS if they use `import x = require()` or `export =`, and other files are ES modules. ES output cannot have `import x = require()` or `export =`, so transpiling fails on them, as in TypeScript.
 
 ### Var Decl Imports
 
@@ -71,7 +71,7 @@ Should import declarations be transformed to variable declarations using a dynam
 * Imports and re-exports such as `export * from "m"` are loaded in their order before the other statements, after the directives, as a module loads them before it runs.
 * `import d, { a } from "m"` becomes `const { "default": d, a } = await import("m")`, so the variables hold the values at the time of loading, not live bindings.
 * `import defer * as ns from "m"` becomes `const ns = await import.defer("m")`, and `import source s from "m"` becomes `const s = await import.source("m")`.
-* Imports and exports of types are removed, the same way as without this option.
+* Imports and exports of types are removed, the same way as without this option, and so is a specifier that the code uses only in types, e.g. `Foo` in `import { Foo } from "m"; let x: Foo;`, unless `verbatimModuleSyntax` is set. A specifier that the code does not use at all is kept, so that a REPL can use it later.
 * Exports are removed, and the exported declarations and expressions are kept.
 
 ### Verbatim Module Syntax

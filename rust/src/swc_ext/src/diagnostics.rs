@@ -61,6 +61,8 @@ pub enum DiagnosticKind {
   /// A top-level declaration of a name that CommonJS output refers to, such
   /// as `require`. TypeScript reports it as TS2441.
   ReservedCommonJsName(Atom),
+  /// A second `export =`. TypeScript reports it as TS2300.
+  DuplicateExportAssignment,
 }
 
 impl DiagnosticKind {
@@ -70,6 +72,7 @@ impl DiagnosticKind {
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }
+      DiagnosticKind::DuplicateExportAssignment => "Duplicate identifier 'export='.".into(),
     }
   }
 }
@@ -108,6 +111,11 @@ impl ParseDiagnostic {
     &self.0.kind
   }
 
+  /// The byte range of the error in the text.
+  pub fn range(&self) -> Range<usize> {
+    self.0.range.clone()
+  }
+
   /// Whether this error prevents transpiling. The other errors are ones
   /// that the parser recovers from.
   pub(crate) fn is_fatal(&self) -> bool {
@@ -132,16 +140,7 @@ impl ParseDiagnostic {
 
   /// The 1-based line and column of the start of the error.
   fn position(&self) -> (usize, usize) {
-    let text = &*self.0.text;
-    let start = self.0.range.start.min(text.len());
-    let line_text = line_start(text, start).and_then(|line_start| text.get(line_start..start));
-    let column = line_text
-      .unwrap_or_default()
-      .chars()
-      .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
-      .sum::<usize>()
-      + 1;
-    (line_number(text, start), column)
+    line_and_column(&self.0.text, self.0.range.start)
   }
 
   /// The lines of the error with `~` under the error, or `None` if the range
@@ -173,23 +172,26 @@ impl ParseDiagnostic {
         }
         continue;
       }
+      // A tab is shown as spaces, as wide as the columns of the position
+      // count it, so that the underline is under the error.
+      let line = expand_tabs(line);
       let mut from = if index == 0 {
-        char_column(shown, error_start)?
+        display_column(shown, error_start)?
       } else {
         0
       };
       let mut to = if is_last {
-        char_column(shown, error_end)?
+        display_column(shown, error_end)?
       } else {
         line.chars().count()
       };
       let shown_line = if line.chars().count() > MAX_LINE_CHARS {
-        let (cut_line, cut_from, cut_to) = cut_long_line(line, from, to)?;
+        let (cut_line, cut_from, cut_to) = cut_long_line(&line, from, to)?;
         from = cut_from;
         to = cut_to;
         cut_line
       } else {
-        line.to_string()
+        line
       };
       let underline = to.checked_sub(from)?.max(1);
       entries.push(format!(
@@ -302,10 +304,30 @@ fn split_lines(text: &str) -> Vec<&str> {
   lines
 }
 
-/// The number of characters between the start of the line and `pos`.
-fn char_column(text: &str, pos: usize) -> Option<usize> {
+/// The width of a text, where a tab counts as `TAB_WIDTH` columns.
+fn display_width(text: &str) -> usize {
+  text.chars().map(|c| if c == '\t' { TAB_WIDTH } else { 1 }).sum()
+}
+
+/// A text with each tab replaced by `TAB_WIDTH` spaces.
+fn expand_tabs(text: &str) -> String {
+  text.replace('\t', &" ".repeat(TAB_WIDTH))
+}
+
+/// The width of the text between the start of the line and `pos`.
+fn display_column(text: &str, pos: usize) -> Option<usize> {
   let line_start = line_start(text, pos)?;
-  Some(text.get(line_start..pos)?.chars().count())
+  Some(display_width(text.get(line_start..pos)?))
+}
+
+/// The 1-based line and column of a position, where a tab counts as
+/// `TAB_WIDTH` columns.
+fn line_and_column(text: &str, pos: usize) -> (usize, usize) {
+  let pos = pos.min(text.len());
+  (
+    line_number(text, pos),
+    display_column(text, pos).unwrap_or_default() + 1,
+  )
 }
 
 /// Cuts a long line to the part around the error, marked with `...`, and
@@ -350,8 +372,10 @@ impl TransformDiagnostics {
     Handler::with_emitter(true, false, Box::new(self.clone()))
   }
 
-  /// Fails with every error, each with its position, separated by an empty line.
-  pub fn check(&self, source_map: &SourceMap) -> anyhow::Result<()> {
+  /// Fails with every error, each with its position, separated by an empty
+  /// line. The position follows the rules of the syntax errors, so that every
+  /// line terminator of JavaScript ends a line.
+  pub fn check(&self, source_map: &SourceMap, text: &str) -> anyhow::Result<()> {
     let messages: Vec<String> = self
       .0
       .lock()
@@ -359,13 +383,13 @@ impl TransformDiagnostics {
       .filter(|diagnostic| !matches!(diagnostic.level, Level::Help | Level::Note | Level::Warning))
       .map(|diagnostic| match diagnostic.span.primary_span() {
         Some(span) => {
-          let location = source_map.lookup_char_pos(span.lo);
+          let (line, column) = line_and_column(text, span_to_range(span).start);
           format!(
             "{} at {}:{}:{}",
             diagnostic.message(),
             source_map.span_to_filename(span),
-            location.line,
-            location.col_display + 1
+            line,
+            column
           )
         }
         None => diagnostic.message(),

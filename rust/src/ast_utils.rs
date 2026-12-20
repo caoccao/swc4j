@@ -73,25 +73,30 @@ impl<'local> FromJava<'local> for BigInt {
     } else {
       None
     };
-    let data: BigUint = optional_raw
-      .as_ref()
-      .map_or_else(
-        Default::default,
-        |raw| {
-          let mut raw = raw.to_owned();
-          while raw.ends_with("n") {
-            raw.truncate(raw.len() - 1);
-          }
-          BigUint::parse_bytes(raw.as_bytes(), 10)
-        },
-      )
-      .unwrap_or_else(Default::default);
     delete_local_ref!(env, java_optional_raw);
+    let data = match optional_raw.as_deref() {
+      Some(raw) => parse_big_int_raw(raw)?,
+      None => BigUint::default(),
+    };
     let value = BigIntValue::from_biguint(sign, data);
     let value = Box::new(value);
     let raw = optional_raw.map(|raw| raw.into());
     Ok(Box::new(BigInt { span, value, raw }))
   }
+}
+
+/// The value of the raw text of a BigInt literal, e.g. `1_000n` or `0xFFn`, as
+/// `Swc4jAstBigInt.parseRaw()` reads it in Java: a decimal, binary, octal or
+/// hexadecimal number with numeric separators and the `n` suffix.
+pub fn parse_big_int_raw(raw: &str) -> Result<BigUint> {
+  let digits: String = raw.strip_suffix('n').unwrap_or(raw).chars().filter(|c| *c != '_').collect();
+  let (digits, radix) = match digits.get(..2) {
+    Some("0x" | "0X") => (&digits[2..], 16),
+    Some("0o" | "0O") => (&digits[2..], 8),
+    Some("0b" | "0B") => (&digits[2..], 2),
+    _ => (digits.as_str(), 10),
+  };
+  BigUint::parse_bytes(digits.as_bytes(), radix).ok_or_else(|| anyhow::anyhow!("Invalid BigInt {raw}"))
 }
 
 impl ToJavaWithMap<ByteToIndexMap> for BindingIdent {

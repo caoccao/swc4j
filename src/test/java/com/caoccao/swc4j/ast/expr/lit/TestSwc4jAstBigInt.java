@@ -30,10 +30,27 @@ import com.caoccao.swc4j.utils.SimpleMap;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
+    @Test
+    public void testAfterHtmlComment() throws Swc4jCoreException {
+        // The span includes the comment, but the raw text does not.
+        String code = "<!--c\n/*/ d */0xFFn";
+        for (boolean captureTokens : new boolean[]{false, true}) {
+            Swc4jParseOutput output = swc4j.parse(code, jsScriptParseOptions.setCaptureTokens(captureTokens));
+            Swc4jAstScript script = output.getProgram().as(Swc4jAstScript.class);
+            Swc4jAstExprStmt exprStmt = script.getBody().get(0).as(Swc4jAstExprStmt.class);
+            Swc4jAstBigInt bigInt = assertAst(
+                    exprStmt, exprStmt.getExpr().as(Swc4jAstBigInt.class), Swc4jAstType.BigInt, 0, 19);
+            assertThat(bigInt.getRaw().get()).isEqualTo("0xFFn");
+            assertThat(bigInt.getValue()).isEqualTo(BigInteger.valueOf(255));
+        }
+    }
+
     @Test
     public void testExtraLongNumber() throws Swc4jCoreException {
         String code = "1234567890123456789012345678901234567890n";
@@ -47,6 +64,23 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
         assertThat(bigInt.getValue().toString()).isEqualTo("1234567890123456789012345678901234567890");
         assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.Plus);
         assertSpan(code, script);
+    }
+
+    @Test
+    public void testParseRaw() {
+        assertThat(Swc4jAstBigInt.parseRaw("")).isEqualTo(BigInteger.ZERO);
+        assertThat(Swc4jAstBigInt.parseRaw(null)).isEqualTo(BigInteger.ZERO);
+        assertThat(Swc4jAstBigInt.parseRaw("1_000n")).isEqualTo(BigInteger.valueOf(1000));
+        assertThat(Swc4jAstBigInt.parseRaw("0xF_Fn")).isEqualTo(BigInteger.valueOf(255));
+        assertThat(Swc4jAstBigInt.parseRaw("0B101n")).isEqualTo(BigInteger.valueOf(5));
+        assertThat(Swc4jAstBigInt.parseRaw("0o77n")).isEqualTo(BigInteger.valueOf(63));
+        assertThat(Swc4jAstBigInt.parseRaw("0n")).isEqualTo(BigInteger.ZERO);
+        // Malformed text is an error, not another number.
+        for (String raw : List.of("123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n")) {
+            assertThatThrownBy(() -> Swc4jAstBigInt.parseRaw(raw))
+                    .as(raw)
+                    .isInstanceOf(NumberFormatException.class);
+        }
     }
 
     @Test

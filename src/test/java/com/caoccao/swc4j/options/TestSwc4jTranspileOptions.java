@@ -42,6 +42,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
+    public void testHtmlCommentWithCaptureTokens() throws Swc4jCoreException {
+        // The literals and templates after a comment keep their own text, with or without tokens.
+        String code = "<!--c\n`hello`;\n<!--c\n\"a\";\nx\n--> c\n`b${x\n<!-- c\n}c`;\ny = <!--c\n/d/g;";
+        for (boolean captureTokens : new boolean[]{false, true}) {
+            jsScriptTranspileOptions
+                    .setCaptureTokens(captureTokens)
+                    .setKeepComments(false)
+                    .setSourceMap(Swc4jSourceMapOption.None);
+            Swc4jTranspileOutput output = swc4j.transpile(code, jsScriptTranspileOptions);
+            assertThat(output.getCode()).isEqualTo("`hello`;\n\"a\";\nx`b${x}c`;\ny = /d/g;\n");
+        }
+    }
+
+    @Test
     public void testImportsNotUsedAsValues() throws Swc4jCoreException {
         // swc4j does not check types, so Error removes the import as Remove does, and reports no error.
         String code = "import { T } from \"types\";\nlet a: T;";

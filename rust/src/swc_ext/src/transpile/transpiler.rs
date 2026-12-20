@@ -20,7 +20,7 @@ use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{FileName, SourceMap};
-use swc_ecma_ast::{Module, ModuleItem, Pass, Program};
+use swc_ecma_ast::{Module, ModuleDecl, ModuleItem, Pass, Program};
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
 use swc_ecma_transforms_base::hygiene::hygiene;
@@ -33,29 +33,60 @@ use swc_ecma_visit::visit_mut_pass;
 use swc_visit::Optional;
 
 use super::{
-  DecoratorsTranspileOption, ImportsNotUsedAsValues, JsxPrecompileOptions, JsxRuntime, ModuleKind, TranspileOptions,
-  cjs, jsx_precompile, var_decl_imports,
+  DecoratorsTranspileOption, JsxPrecompileOptions, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile,
+  var_decl_imports,
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
 use crate::parse::{Marks, ParsedSourceInner, is_commonjs_module};
+use crate::type_only::is_type_only_declaration;
 use crate::{MediaType, ParsedSource};
 
 impl ParsedSource {
   /// Transpiles the file to JavaScript.
   ///
+  /// Without a module kind, `.cjs` and `.cts` files are CommonJS, `.ts`,
+  /// `.tsx` and `.d.ts` files are CommonJS if they use `import x = require()`
+  /// or `export =`, and other files are ES modules.
+  ///
   /// It fails if the file is a CommonJS script with ES imports or exports, if
-  /// the parser recovered from an error that would produce broken code, or if
-  /// a transform reports an error.
+  /// ES output is asked for a file that uses `import x = require()` or
+  /// `export =`, if the parser recovered from an error that would produce
+  /// broken code, or if a transform reports an error.
   pub fn transpile(&self, options: &TranspileOptions, emit_options: &EmitOptions) -> Result<EmittedSourceText> {
     let source = &*self.0;
-    let module_kind = options.module_kind.unwrap_or(match source.media_type {
-      MediaType::Cjs | MediaType::Cts => ModuleKind::Cjs,
+    let mut program = (*source.program).clone();
+    // `import x = require()` and `export =` in a declaration file declare
+    // types, like the rest of it, so they produce no code.
+    if let (Program::Module(module), true) = (&mut program, source.media_type.is_declaration()) {
+      module.body.retain(|item| {
+        !matches!(
+          item,
+          ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(_) | ModuleDecl::TsExportAssignment(_))
+        )
+      });
+    }
+    let module_kind = options.module_kind.unwrap_or(match (&program, source.media_type) {
+      (_, MediaType::Cjs | MediaType::Cts) => ModuleKind::Cjs,
+      // These may be either, so the code decides.
+      (Program::Module(module), MediaType::TypeScript | MediaType::Tsx)
+        if is_commonjs_module(module, source.media_type) =>
+      {
+        ModuleKind::Cjs
+      }
       _ => ModuleKind::Esm,
     });
-    let program = match ((*source.program).clone(), module_kind) {
-      (Program::Module(module), ModuleKind::Cjs) if is_commonjs_module(&module, source.media_type) => {
-        Program::Script(cjs::to_commonjs_script(module, &source.specifier, &source.text)?)
+    let emptied = options.emptied_declarations();
+    let program = match (program, module_kind) {
+      (Program::Module(module), ModuleKind::Cjs)
+        if is_commonjs_module(&module, source.media_type) || has_only_type_declarations(&module) =>
+      {
+        Program::Script(cjs::to_commonjs_script(
+          module,
+          emptied,
+          &source.specifier,
+          &source.text,
+        )?)
       }
       // A script becomes a module, so that the JSX runtime is imported with an
       // import declaration instead of `require()`.
@@ -78,9 +109,26 @@ impl ParsedSource {
       source.text.to_string(),
     );
     let comments = source.comments.to_single_threaded();
-    let program = source.with_marks(|marks| run_passes(program, &options, &source_map, &comments, marks))?;
+    let program = source.with_marks(|marks| {
+      run_passes(
+        program,
+        &options,
+        module_kind,
+        &source_map,
+        &comments,
+        marks,
+        &source.text,
+      )
+    })?;
     emit(&program, &comments, &source_map, emit_options)
   }
+}
+
+/// Whether a module has module declarations, all of which declare types, e.g.
+/// `import type { T } from "m"`. Without them, it is a script.
+fn has_only_type_declarations(module: &Module) -> bool {
+  let mut declarations = module.body.iter().filter_map(ModuleItem::as_module_decl).peekable();
+  declarations.peek().is_some() && declarations.all(is_type_only_declaration)
 }
 
 /// Fails with the errors that the parser recovered from but that would
@@ -129,9 +177,11 @@ fn react_options(jsx: Option<&JsxRuntime>) -> react::Options {
 fn run_passes(
   program: Program,
   options: &TranspileOptions,
+  module_kind: ModuleKind,
   source_map: &Lrc<SourceMap>,
   comments: &SingleThreadedComments,
   marks: &Marks,
+  text: &str,
 ) -> Result<Program> {
   let diagnostics = TransformDiagnostics::default();
   let program = HANDLER.set(&diagnostics.handler(), || {
@@ -141,15 +191,16 @@ fn run_passes(
       .as_module()
       .filter(|_| options.jsx.is_some())
       .map(|module| react::JsxDirectives::from_module(source_map, comments, module, marks.top_level));
-    let passes = passes(options, source_map, comments, marks, jsx_directives);
+    let passes = passes(options, module_kind, source_map, comments, marks, jsx_directives);
     HELPERS.set(&Helpers::new(false), || program.apply(passes))
   });
-  diagnostics.check(source_map)?;
+  diagnostics.check(source_map, text)?;
   Ok(program)
 }
 
 fn passes(
   options: &TranspileOptions,
+  module_kind: ModuleKind,
   source_map: &Lrc<SourceMap>,
   comments: &SingleThreadedComments,
   marks: &Marks,
@@ -161,14 +212,13 @@ fn passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
-  let typescript_config = options.typescript_config();
+  let typescript_config = options.typescript_config(module_kind);
   let react_options = react_options(jsx);
   // Imports and re-exports with only types are kept for their side effects
   // as the TypeScript transform keeps them.
   let imports_to_var_decls = || var_decl_imports::ImportsToVarDecls {
-    keep_emptied_imports: options.imports_not_used_as_values == ImportsNotUsedAsValues::Preserve
-      || options.verbatim_module_syntax,
-    keep_emptied_exports: options.verbatim_module_syntax,
+    emptied: options.emptied_declarations(),
+    verbatim_module_syntax: options.verbatim_module_syntax,
   };
   (
     Optional::new(visit_mut_pass(var_decl_imports::StripExports), options.var_decl_imports),
@@ -204,7 +254,7 @@ fn passes(
       ),
       jsx.is_some(),
     ),
-    precompile_pass(precompile, jsx),
+    precompile_pass(precompile, jsx, marks),
     Optional::new(
       react::react(
         source_map.clone(),
@@ -225,7 +275,7 @@ fn passes(
   )
 }
 
-fn precompile_pass(precompile: Option<&JsxPrecompileOptions>, jsx: Option<&JsxRuntime>) -> impl Pass {
+fn precompile_pass(precompile: Option<&JsxPrecompileOptions>, jsx: Option<&JsxRuntime>, marks: &Marks) -> impl Pass {
   Optional::new(
     visit_mut_pass(jsx_precompile::JsxPrecompile::new(
       jsx
@@ -233,6 +283,7 @@ fn precompile_pass(precompile: Option<&JsxPrecompileOptions>, jsx: Option<&JsxRu
         .and_then(|automatic| automatic.import_source.clone()),
       precompile.and_then(|precompile| precompile.skip_elements.clone()),
       precompile.and_then(|precompile| precompile.dynamic_props.clone()),
+      marks.unresolved,
     )),
     precompile.is_some(),
   )

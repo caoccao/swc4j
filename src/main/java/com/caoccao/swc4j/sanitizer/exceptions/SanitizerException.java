@@ -41,7 +41,8 @@ public final class SanitizerException extends Exception {
      */
     private final Map<String, Object> parameters;
     /**
-     * The source code string.
+     * The source code string, which is the source text that the span of the node refers to, without a byte order
+     * mark.
      */
     private String codeString;
     /**

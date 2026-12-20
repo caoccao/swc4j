@@ -20,16 +20,16 @@ use std::sync::Arc;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
 use swc_common::{BytePos, GLOBALS, Globals, Mark};
-use swc_ecma_ast::{
-  Decl, EsVersion, ExportSpecifier, ImportSpecifier, Module, ModuleDecl, ModuleItem, Program, Script, TsModuleRef,
-};
+use swc_ecma_ast::{EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, TsModuleRef};
 use swc_ecma_parser::error::Error;
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
 
 use crate::diagnostics::ParseDiagnostic;
+use crate::skipped_lines::fix_skipped_lines;
 use crate::tokens::{CapturingTokens, TokenAndSpan, finish_tokens};
+use crate::type_only::is_type_only_declaration;
 use crate::{MediaType, ParsedComments};
 
 /// The specifier of a source file, such as `file:///main.ts`.
@@ -185,43 +185,6 @@ pub(crate) fn is_commonjs_module(module: &Module, media_type: MediaType) -> bool
   has_alias && !has_es_declaration
 }
 
-/// Whether a module declaration only declares types, so that transpiling
-/// removes it, e.g. `import type { T } from "m"`, `import { type T } from "m"`,
-/// `export type { T }`, `export interface I {}` or `export as namespace N`.
-pub(crate) fn is_type_only_declaration(declaration: &ModuleDecl) -> bool {
-  match declaration {
-    ModuleDecl::Import(import) => {
-      import.type_only
-        || (!import.specifiers.is_empty()
-          && import
-            .specifiers
-            .iter()
-            .all(|specifier| matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)))
-    }
-    ModuleDecl::ExportNamed(export) => {
-      export.type_only
-        || (!export.specifiers.is_empty()
-          && export
-            .specifiers
-            .iter()
-            .all(|specifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only)))
-    }
-    ModuleDecl::ExportAll(export) => export.type_only,
-    ModuleDecl::ExportDecl(export) => match &export.decl {
-      Decl::TsInterface(_) | Decl::TsTypeAlias(_) => true,
-      Decl::Class(class) => class.declare,
-      Decl::Fn(function) => function.declare,
-      Decl::Var(var) => var.declare,
-      Decl::TsEnum(ts_enum) => ts_enum.declare,
-      Decl::TsModule(ts_module) => ts_module.declare,
-      Decl::Using(_) => false,
-    },
-    ModuleDecl::TsImportEquals(import) => import.is_type_only,
-    ModuleDecl::TsNamespaceExport(_) => true,
-    ModuleDecl::ExportDefaultDecl(_) | ModuleDecl::ExportDefaultExpr(_) | ModuleDecl::TsExportAssignment(_) => false,
-  }
-}
-
 struct ParserOutput {
   program: Program,
   errors: Vec<Error>,
@@ -264,20 +227,16 @@ pub fn parse(
   let comments = SingleThreadedComments::default();
   let input = StringInput::new(&text, BytePos(1), BytePos(1 + text.len() as u32));
   let lexer = Lexer::new(media_type.syntax(), ES_VERSION, input, Some(&comments));
-  let (output, captured) = if capture_tokens {
-    let mut parser = Parser::new_from(CapturingTokens::new(lexer));
-    let output = run_parser(&mut parser, parse_mode);
-    let captured = parser.input_mut().iter.take();
-    (output, Some(captured))
-  } else {
-    (run_parser(&mut Parser::new_from(lexer), parse_mode), None)
-  };
+  let mut parser = Parser::new_from(CapturingTokens::new(lexer, capture_tokens));
+  let output = run_parser(&mut parser, parse_mode);
+  let captured = capture_tokens.then(|| parser.input_mut().iter.take());
   let to_diagnostic = |error: Error| ParseDiagnostic::from_error(error, &specifier, &text);
   let ParserOutput {
-    program,
+    mut program,
     errors,
     module_errors,
   } = output.map_err(to_diagnostic)?;
+  fix_skipped_lines(&mut program, &text);
   let tokens = captured.map(|captured| finish_tokens(&text, &program, captured));
   let globals = Arc::new(Globals::new());
   let marks = GLOBALS.set(&globals, || Marks {

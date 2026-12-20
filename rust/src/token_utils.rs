@@ -22,6 +22,7 @@ use jni::objects::{Global, JClass, JObject, JStaticMethodID};
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::atoms::Wtf8Atom;
 use swc_ext::swc::common::source_map::SmallPos;
 use swc_ext::swc::common::Span;
 use swc_ext::swc::parser::error::Error;
@@ -710,6 +711,43 @@ impl JavaSwc4jTokenFactory {
 }
 /* JavaSwc4jTokenFactory End */
 
+impl JavaSwc4jTokenFactory {
+  /// Calls a factory method with the text, the value, the span and whether a
+  /// line break is ahead, where the value may have unpaired surrogates.
+  fn create_with_value<'local, 'a>(
+    &self,
+    env: &mut Env<'local>,
+    method: JStaticMethodID,
+    text: &str,
+    value: Option<&Wtf8Atom>,
+    span: &JObject<'_>,
+    line_break_ahead: bool,
+  ) -> Result<JObject<'a>>
+  where
+    'local: 'a,
+  {
+    let java_text = string_to_jstring!(env, &text);
+    let text = object_to_jvalue!(java_text);
+    let java_value = match value {
+      Some(value) => JObject::from(wtf8_to_jstring(env, value)?),
+      None => JObject::null(),
+    };
+    let value = object_to_jvalue!(java_value);
+    let span = object_to_jvalue!(span);
+    let line_break_ahead = boolean_to_jvalue!(line_break_ahead);
+    let return_value = call_static_as_object!(
+        env,
+        &self.class,
+        method,
+        &[text, value, span, line_break_ahead],
+        "Swc4jTokenTextValue create_with_value()"
+      )?;
+    delete_local_ref!(env, java_text);
+    delete_local_ref!(env, java_value);
+    Ok(return_value)
+  }
+}
+
 static JAVA_TOKEN_FACTORY: OnceLock<JavaSwc4jTokenFactory> = OnceLock::new();
 
 pub fn init<'local>(env: &mut Env<'local>) {
@@ -734,14 +772,17 @@ pub enum Swc4jToken {
   IdentKnown(String),
   IdentOther(String),
   JsxTagName(String),
-  JsxTagText { raw: String, value: String },
+  /// The value may have unpaired surrogates, as JavaScript strings may.
+  JsxTagText { raw: String, value: Wtf8Atom },
   Keyword(TokenType),
   Null,
   Num { raw: String, value: f64 },
   Regex { text: String, value: String, flags: String },
   Shebang { text: String, value: String },
-  Str { raw: String, value: String },
-  Template { raw: String, cooked: Option<String> },
+  /// The value may have unpaired surrogates, e.g. the value of `'\ud800'`.
+  Str { raw: String, value: Wtf8Atom },
+  /// The cooked text may have unpaired surrogates, e.g. the value of `` `\ud800` ``.
+  Template { raw: String, cooked: Option<Wtf8Atom> },
   True,
   Unknown { text: String },
 }
@@ -798,8 +839,8 @@ pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4j
     Token::Str => Swc4jToken::Str {
       raw: text.to_owned(),
       value: match value {
-        Some(TokenValue::Str(value)) => value.to_string_lossy().into_owned(),
-        _ => text.to_owned(),
+        Some(TokenValue::Str(value)) => value.clone(),
+        _ => text.into(),
       },
     },
     Token::Num => Swc4jToken::Num {
@@ -825,9 +866,9 @@ pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4j
     Token::Template => Swc4jToken::Template {
       raw: text.to_owned(),
       cooked: match value {
-        Some(TokenValue::Template(Ok(cooked))) => Some(cooked.to_string_lossy().into_owned()),
+        Some(TokenValue::Template(Ok(cooked))) => Some(cooked.clone()),
         Some(TokenValue::Template(Err(_))) => None,
-        _ => Some(text.to_owned()),
+        _ => Some(text.into()),
       },
     },
     Token::Shebang => Swc4jToken::Shebang {
@@ -838,8 +879,8 @@ pub fn to_swc4j_token(source_text: &str, token_and_span: &TokenAndSpan) -> Swc4j
     Token::JSXText => Swc4jToken::JsxTagText {
       raw: text.to_owned(),
       value: match value {
-        Some(TokenValue::JsxText(value)) => value.to_string_lossy().into_owned(),
-        _ => text.to_owned(),
+        Some(TokenValue::JsxText(value)) => value.clone(),
+        _ => text.into(),
       },
     },
     Token::Error => match value {
@@ -889,9 +930,14 @@ where
       Swc4jToken::IdentKnown(text) => java_token_factory.create_ident_known(env, &text, &java_span_ex, line_break_ahead),
       Swc4jToken::IdentOther(text) => java_token_factory.create_ident_other(env, &text, &java_span_ex, line_break_ahead),
       Swc4jToken::JsxTagName(text) => java_token_factory.create_jsx_tag_name(env, &text, &java_span_ex, line_break_ahead),
-      Swc4jToken::JsxTagText { raw, value } => {
-        java_token_factory.create_jsx_tag_text(env, &raw, &value, &java_span_ex, line_break_ahead)
-      }
+      Swc4jToken::JsxTagText { raw, value } => java_token_factory.create_with_value(
+        env,
+        java_token_factory.method_create_jsx_tag_text,
+        &raw,
+        Some(&value),
+        &java_span_ex,
+        line_break_ahead,
+      ),
       Swc4jToken::Keyword(token_type) => {
         java_token_factory.create_keyword(env, &token_type, &java_span_ex, line_break_ahead)
       }
@@ -905,12 +951,22 @@ where
       Swc4jToken::Shebang { text, value } => {
         java_token_factory.create_shebang(env, &text, &value, &java_span_ex, line_break_ahead)
       }
-      Swc4jToken::Str { raw, value } => {
-        java_token_factory.create_string(env, &raw, &value, &java_span_ex, line_break_ahead)
-      }
-      Swc4jToken::Template { raw, cooked } => {
-        java_token_factory.create_template(env, &raw, &cooked, &java_span_ex, line_break_ahead)
-      }
+      Swc4jToken::Str { raw, value } => java_token_factory.create_with_value(
+        env,
+        java_token_factory.method_create_string,
+        &raw,
+        Some(&value),
+        &java_span_ex,
+        line_break_ahead,
+      ),
+      Swc4jToken::Template { raw, cooked } => java_token_factory.create_with_value(
+        env,
+        java_token_factory.method_create_template,
+        &raw,
+        cooked.as_ref(),
+        &java_span_ex,
+        line_break_ahead,
+      ),
       Swc4jToken::True => java_token_factory.create_true(env, &java_span_ex, line_break_ahead),
       Swc4jToken::Unknown { text } => {
         eprintln!("Unknown {:?}", token_and_span.token);

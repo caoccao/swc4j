@@ -105,27 +105,38 @@ public class Swc4jAstBigInt
     /**
      * Parse the raw text of a BigInt literal, such as {@code 1_000n} or {@code 0xFFn}, into its value.
      *
-     * @param raw the raw text with the {@code n} suffix, which may have numeric separators and a
+     * @param raw the raw text with the {@code n} suffix, which may have numeric separators between digits and a
      *            binary, octal or hexadecimal prefix
      * @return the value, or zero if the raw text is empty
+     * @throws NumberFormatException if the raw text is not empty and is not a BigInt literal, e.g. {@code 123},
+     *                               {@code 123x} or {@code 1__2n}
      * @since 3.0.0
      */
     public static BigInteger parseRaw(String raw) {
         if (StringUtils.isEmpty(raw)) {
             return BigInteger.ZERO;
         }
-        // Remove the trailing 'n' suffix and the numeric separators.
-        String digits = raw.substring(0, raw.length() - ISwc4jConstants.N.length()).replace("_", "");
-        if (digits.startsWith("0x") || digits.startsWith("0X")) {
-            return new BigInteger(digits.substring(2), 16);
+        if (!raw.endsWith(ISwc4jConstants.N)) {
+            throw new NumberFormatException("BigInt " + raw + " does not end with " + ISwc4jConstants.N);
         }
-        if (digits.startsWith("0o") || digits.startsWith("0O")) {
-            return new BigInteger(digits.substring(2), 8);
+        String digits = raw.substring(0, raw.length() - ISwc4jConstants.N.length());
+        int radix = 10;
+        if (digits.length() > 2 && digits.charAt(0) == '0') {
+            radix = switch (Character.toLowerCase(digits.charAt(1))) {
+                case 'x' -> 16;
+                case 'o' -> 8;
+                case 'b' -> 2;
+                default -> 10;
+            };
+            if (radix != 10) {
+                digits = digits.substring(2);
+            }
         }
-        if (digits.startsWith("0b") || digits.startsWith("0B")) {
-            return new BigInteger(digits.substring(2), 2);
+        // A numeric separator must be between two digits.
+        if (digits.startsWith("_") || digits.endsWith("_") || digits.contains("__")) {
+            throw new NumberFormatException("BigInt " + raw + " has a numeric separator that is not between digits");
         }
-        return new BigInteger(digits);
+        return new BigInteger(digits.replace("_", ""), radix);
     }
 
     @Override

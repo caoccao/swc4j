@@ -42,15 +42,28 @@ fn parse_error(name: &str, code: &str) -> String {
 
 #[test]
 fn test_error_with_tabs() {
+  // A tab counts as two columns, and is shown as two spaces, so that the
+  // underline is under the error whatever the width of a tab is where the
+  // message is shown.
   let expected = "SyntaxError: Expression expected
   |
-3 | \t\tlet a = ;
-  |           ~
+3 |     let a = ;
+  |             ~
     at file:///a.js:3:13";
   assert_eq!(
     expected,
     parse_error("a.js", "function f() {\n\tif (true) {\n\t\tlet a = ;\n\t}\n}\n")
   );
+}
+
+#[test]
+fn test_error_with_tabs_in_a_long_line() {
+  // A long line is cut around the error after its tabs are expanded.
+  let code = format!("\t{}\tlet a = ;", "x; ".repeat(60));
+  let error = parse_error("a.js", &code);
+  let lines: Vec<&str> = error.lines().collect();
+  let underline = lines[3].find('~').unwrap();
+  assert_eq!("=", &lines[2][underline - 2..underline - 1], "{error}");
 }
 
 #[test]
@@ -311,6 +324,72 @@ fn test_tokens_after_html_comments() {
   let tokens = token_texts(MediaType::JavaScript, "`${a}<!-- b`; '<!-- c'");
   assert_eq!((Token::Template, "<!-- b".to_owned(), "<!-- b".to_owned()), tokens[4]);
   assert_eq!((Token::Str, "'<!-- c'".to_owned(), "'<!-- c'".to_owned()), tokens[7]);
+}
+
+#[test]
+fn test_tokens_after_block_comments_that_start_with_a_slash() {
+  // `/*/` opens a block comment and does not close it.
+  for (code, index, text, own_text) in [
+    ("<!--c\n/*/ foo */1n", 0, "<!--c\n/*/ foo */1n", "1n"),
+    ("x;\n--> c\n/*/ foo */123", 2, "--> c\n/*/ foo */123", "123"),
+    ("a;\n=======\n/*/ foo */b", 2, "=======\n/*/ foo */b", "b"),
+    ("a;\n>>>>>>> c\n/*/ foo */b", 2, ">>>>>>> c\n/*/ foo */b", "b"),
+  ] {
+    let tokens = token_texts(MediaType::TypeScript, code);
+    assert_eq!(
+      (text.to_owned(), own_text.to_owned()),
+      (tokens[index].1.clone(), tokens[index].2.clone()),
+      "{code}"
+    );
+  }
+  // A supplementary character in the comment, and a template after it.
+  let tokens = token_texts(MediaType::JavaScript, "var a=1; <!-- foo\n/*/\u{1f4a5}*/`x`");
+  assert_eq!(
+    (Token::BackQuote, "<!-- foo\n/*/\u{1f4a5}*/`".to_owned(), "`".to_owned()),
+    tokens[5]
+  );
+  assert_eq!((Token::Template, "x".to_owned(), "x".to_owned()), tokens[6]);
+}
+
+#[test]
+fn test_syntax_tree_after_html_comments() {
+  // The parser reads the raw text of literals, the names of identifiers and
+  // the first part of a template from spans that start with the comment, and
+  // reads regular expressions and the other parts of templates again from the
+  // start of such a span. The program is the same as without the comment,
+  // with token capture or without.
+  let cases = [
+    ("<!--c\n1n", "1n;\n"),
+    ("<!--c\n123", "123;\n"),
+    ("<!--c\n\"abc\"", "\"abc\";\n"),
+    ("<!--c\n/*/ d */`hello`", "`hello`;\n"),
+    ("<!--c\n`a${b}c`", "`a${b}c`;\n"),
+    ("`a${x\n<!-- c\n}b`", "`a${x}b`;\n"),
+    ("x\n--> c\n`a`", "x`a`;\n"),
+    ("x = <!--c\n/a/g", "x = /a/g;\n"),
+    ("var get = 1;<!-- c\nget", "var get = 1;\nget;\n"),
+    (
+      "x = {\n<!-- c\n\"k\": 1,\n<!-- d\n2: 3}",
+      "x = {\n  \"k\": 1,\n  2: 3\n};\n",
+    ),
+  ];
+  let emit = EmitOptions {
+    inline_sources: false,
+    remove_comments: true,
+    source_map: SourceMapOption::None,
+  };
+  for capture_tokens in [false, true] {
+    for (code, expected) in cases {
+      let parsed = parse_text("a.js", MediaType::JavaScript, code, capture_tokens).unwrap();
+      let emitted = parsed.transpile(&TranspileOptions::default(), &emit).unwrap().text;
+      assert_eq!(expected, emitted, "{code}");
+      parse_text("a.mjs", MediaType::Mjs, &emitted, false).unwrap();
+    }
+  }
+  // A template literal type.
+  let parsed = parse_text("a.ts", MediaType::TypeScript, "type T =\n<!-- c\n`a${string}`;", false).unwrap();
+  let program = format!("{:?}", parsed.program());
+  assert!(program.contains("raw: \"a\"") && !program.contains("!--"), "{program}");
 }
 
 #[test]

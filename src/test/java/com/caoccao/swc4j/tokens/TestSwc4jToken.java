@@ -181,6 +181,20 @@ public class TestSwc4jToken extends BaseTestSuite {
     }
 
     @Test
+    public void testStringValuesWithUnpairedSurrogates() throws Swc4jCoreException {
+        // A JavaScript string may have unpaired surrogates, as a Java string may, so each code unit is kept.
+        Swc4jParseOptions options = new Swc4jParseOptions()
+                .setMediaType(Swc4jMediaType.JavaScript)
+                .setCaptureTokens(true);
+        String code = "'\\ud800'; `\\uDFFF`; '\\ud83d\\ude00'; '\\uFFFD';";
+        List<Object> values = swc4j.parse(code, options).getTokens().stream()
+                .filter(token -> token.getType() == Swc4jTokenType.Str || token.getType() == Swc4jTokenType.Template)
+                .map(token -> (Object) ((Swc4jTokenTextValue<?>) token).getValue())
+                .toList();
+        assertThat(values).containsExactly("\uD800", "\uDFFF", "\uD83D\uDE00", "\uFFFD");
+    }
+
+    @Test
     public void testTokens() throws Swc4jCoreException {
         Swc4jParseOptions options = new Swc4jParseOptions()
                 .setMediaType(Swc4jMediaType.TypeScript)
@@ -313,7 +327,7 @@ public class TestSwc4jToken extends BaseTestSuite {
 
     @Test
     public void testTokensAfterHtmlComment() throws Swc4jCoreException {
-        for (String space : List.of("\n", "\n\u00a0", "\n\u2003", "\n/* a */ ")) {
+        for (String space : List.of("\n", "\n\u00a0", "\n\u2003", "\n/* a */ ", "\n/*/ a */ ")) {
             String prefix = "<!-- c" + space;
             parseAfterCommentAndAssert(prefix + "async function f() {}", Swc4jTokenType.IdentKnown, "async");
             parseAfterCommentAndAssert(prefix + "get = 1;", Swc4jTokenType.IdentKnown, "get");
