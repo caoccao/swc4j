@@ -37,7 +37,6 @@ pub mod error;
 pub mod jni_utils;
 pub mod options;
 pub mod outputs;
-mod plugin_literals;
 pub mod plugin_utils;
 pub mod span_utils;
 pub mod token_utils;

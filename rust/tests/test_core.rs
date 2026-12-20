@@ -163,9 +163,8 @@ fn test_big_int_raw_values() {
   assert_eq!(Some("63".to_owned()), value("0o77n"));
   assert_eq!(Some("1000".to_owned()), value("1_000n"));
   assert_eq!(Some("0".to_owned()), value("0n"));
-  assert_eq!(Some("0".to_owned()), value(""));
   assert_eq!(Some("255".to_owned()), value("0xF_Fn"));
-  for raw in ["123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n", "01n", "0_1n", "0x-1n", "0x+fn", "١n", "0xGn", "0b2n"] {
+  for raw in ["", "123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n", "01n", "0_1n", "0x-1n", "0x+fn", "١n", "0xGn", "0b2n"] {
     assert_eq!(None, value(raw), "{raw}");
   }
 }

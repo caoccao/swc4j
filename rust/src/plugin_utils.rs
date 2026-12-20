@@ -25,7 +25,6 @@ use jni::{AttachGuard, Env};
 use swc_ext::swc::ast::{Module, Program, Script};
 
 use crate::jni_utils::*;
-use crate::plugin_literals;
 use crate::span_utils::{with_source_positions, ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
 
 #[derive(Debug)]
@@ -66,9 +65,9 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_module) {
       Ok(result) => {
         if result {
-          let edited = with_source_positions(s, || Module::from_java(env, &java_module));
+          let module = with_source_positions(s, || Module::from_java(env, &java_module));
           delete_local_ref!(env, java_module);
-          Ok(plugin_literals::reconcile(&module, *edited?))
+          Ok(*module?)
         } else {
           delete_local_ref!(env, java_module);
           Ok(module)
@@ -93,9 +92,9 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_program) {
       Ok(result) => {
         if result {
-          let edited = with_source_positions(s, || Program::from_java(env, &java_program));
+          let program = with_source_positions(s, || Program::from_java(env, &java_program));
           delete_local_ref!(env, java_program);
-          Ok(plugin_literals::reconcile(&program, *edited?))
+          Ok(*program?)
         } else {
           delete_local_ref!(env, java_program);
           Ok(program)
@@ -120,9 +119,9 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_script) {
       Ok(result) => {
         if result {
-          let edited = with_source_positions(s, || Script::from_java(env, &java_script));
+          let script = with_source_positions(s, || Script::from_java(env, &java_script));
           delete_local_ref!(env, java_script);
-          Ok(plugin_literals::reconcile(&script, *edited?))
+          Ok(*script?)
         } else {
           delete_local_ref!(env, java_script);
           Ok(script)

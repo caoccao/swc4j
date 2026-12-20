@@ -28,9 +28,10 @@ import com.caoccao.swc4j.jni2rust.Jni2RustMethod;
 public interface ISwc4jPluginHost {
     /**
      * Processes the given AST program.
+     * Applications that edit strings, numbers, JSX text or template elements are responsible for keeping {@code raw} consistent with {@code value} or {@code cooked}.
      *
      * @param program the AST program
-     * @return true if processing succeeded
+     * @return {@code true} to use the edited program or {@code false} to keep the original program
      */
     @Jni2RustMethod
     boolean process(ISwc4jAstProgram<?> program);

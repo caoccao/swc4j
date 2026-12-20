@@ -218,10 +218,10 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
         String cooked = "b`\\${x}\r";
         String text = "b&<>{}\\u0061" + (char) 0xD800;
         ISwc4jPluginHost plugin = program -> {
-            assertThat(program.find(Swc4jAstStr.class).get(0).setValue("b").getRaw()).contains("'\\x61'");
-            assertThat(program.find(Swc4jAstNumber.class).get(0).setValue(9).getRaw()).contains("0xFF");
-            assertThat(program.find(Swc4jAstTplElement.class).get(0).setCooked(cooked).getRaw()).isEqualTo("a");
-            assertThat(program.find(Swc4jAstJsxText.class).get(0).setValue(text).getRaw()).isEqualTo("a");
+            program.find(Swc4jAstStr.class).get(0).setValue("b").setRaw(null);
+            program.find(Swc4jAstNumber.class).get(0).setValue(9).setRaw("0x9");
+            program.find(Swc4jAstTplElement.class).get(0).setCooked(cooked).setRaw("b\\`\\\\\\${x}\\r");
+            program.find(Swc4jAstJsxText.class).get(0).setValue(text).setRaw("b&amp;&lt;&gt;&#123;&#125;&#92;u0061&#55296;");
             return true;
         };
         var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Tsx).setSourceMap(Swc4jSourceMapOption.None);
@@ -243,6 +243,37 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
             return true;
         });
         assertThat(swc4j.transform(code, transform).getCode()).contains("tag`\\x62`");
+    }
+
+    @Test
+    public void testPluginLiteralRawValues() throws Swc4jCoreException {
+        String code = "f('\\x61', 0xFF, tag`\\x61`, <C>&#97;</C>);";
+        for (Swc4jParseMode mode : Swc4jParseMode.values()) {
+            var options = new Swc4jParseOptions()
+                    .setCaptureAst(true)
+                    .setMediaType(Swc4jMediaType.Tsx)
+                    .setParseMode(mode)
+                    .setPluginHost(program -> {
+                        program.find(Swc4jAstStr.class).get(0).setValue("b");
+                        program.find(Swc4jAstNumber.class).get(0).setValue(9);
+                        program.find(Swc4jAstTplElement.class).get(0).setCooked("b");
+                        program.find(Swc4jAstJsxText.class).get(0).setValue("b&<>{}");
+                        return true;
+                    });
+            var program = swc4j.parse(code, options).getProgram();
+            var string = program.find(Swc4jAstStr.class).get(0);
+            assertThat(string.getValue()).isEqualTo("b");
+            assertThat(string.getRaw()).contains("'\\x61'");
+            var number = program.find(Swc4jAstNumber.class).get(0);
+            assertThat(number.getValue()).isEqualTo(9);
+            assertThat(number.getRaw()).contains("0xFF");
+            var template = program.find(Swc4jAstTplElement.class).get(0);
+            assertThat(template.getCooked()).contains("b");
+            assertThat(template.getRaw()).isEqualTo("\\x61");
+            var text = program.find(Swc4jAstJsxText.class).get(0);
+            assertThat(text.getValue()).isEqualTo("b&<>{}");
+            assertThat(text.getRaw()).isEqualTo("&#97;");
+        }
     }
 
     @Test

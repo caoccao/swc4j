@@ -21,7 +21,7 @@ import com.caoccao.swc4j.constants.ISwc4jConstants;
 import java.math.BigInteger;
 
 /**
- * Conversion of BigInt token text to its numeric value.
+ * Conversion of BigInt literals to numeric values.
  *
  * @since 3.0.0
  */
@@ -32,13 +32,13 @@ public final class BigIntUtils {
     /**
      * Parse the raw text of a BigInt literal, such as {@code 1_000n} or {@code 0xFFn}, into its value.
      *
-     * @param raw the raw text with the {@code n} suffix, optional digit separators and an optional radix prefix
-     * @return the value, or zero if the raw text is empty
-     * @throws NumberFormatException if nonempty text is an invalid BigInt literal
+     * @param raw the literal with the {@code n} suffix, optional digit separators and an optional radix prefix, or null if absent
+     * @return the value, or zero if the raw text is absent
+     * @throws NumberFormatException if the supplied text is empty or malformed
      * @since 3.0.0
      */
     public static BigInteger parseRaw(String raw) {
-        if (StringUtils.isEmpty(raw)) {
+        if (raw == null) {
             return BigInteger.ZERO;
         }
         if (!raw.endsWith(ISwc4jConstants.N)) {

@@ -26,7 +26,7 @@ import com.caoccao.swc4j.constants.ISwc4jConstants;
 import com.caoccao.swc4j.jni2rust.*;
 import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.AssertionUtils;
-import com.caoccao.swc4j.utils.StringUtils;
+import com.caoccao.swc4j.utils.BigIntUtils;
 
 import java.math.BigInteger;
 import java.util.List;
@@ -188,37 +188,15 @@ public class Swc4jAstBigInt
     }
 
     /**
-     * Sets raw.
+     * Sets the raw BigInt literal and its numeric value.
      *
-     * @param raw the raw
-     * @return the raw
+     * @param raw a BigInt literal ending in lowercase {@code n}, or null for zero without a raw spelling
+     * @return this BigInt
+     * @throws NumberFormatException if the supplied text is empty or malformed
      */
     public Swc4jAstBigInt setRaw(String raw) {
+        this.value = BigIntUtils.parseRaw(raw);
         this.raw = Optional.ofNullable(raw);
-        if (StringUtils.isEmpty(raw)) {
-            value = BigInteger.ZERO;
-        } else {
-            // Remove the trailing 'n' suffix
-            String numStr = raw.substring(0, raw.length() - ISwc4jConstants.N.length());
-
-            // Remove underscores if present (numeric separators)
-            numStr = numStr.replace("_", "");
-
-            // Parse based on prefix
-            if (numStr.startsWith("0x") || numStr.startsWith("0X")) {
-                // Hexadecimal format: 0xFFn
-                value = new BigInteger(numStr.substring(2), 16);
-            } else if (numStr.startsWith("0o") || numStr.startsWith("0O")) {
-                // Octal format: 0o77n
-                value = new BigInteger(numStr.substring(2), 8);
-            } else if (numStr.startsWith("0b") || numStr.startsWith("0B")) {
-                // Binary format: 0b1111n
-                value = new BigInteger(numStr.substring(2), 2);
-            } else {
-                // Decimal format (default)
-                value = new BigInteger(numStr);
-            }
-        }
         return this;
     }
 
@@ -247,12 +225,7 @@ public class Swc4jAstBigInt
 
     @Override
     public String toString() {
-        return raw.orElseGet(() -> {
-            String signString = sign == Swc4jAstBigIntSign.Minus
-                    ? Swc4jAstBigIntSign.Minus.getName()
-                    : Swc4jAstBigIntSign.NoSign.getName();
-            return signString + value;
-        });
+        return raw.orElseGet(() -> value.toString() + ISwc4jConstants.N);
     }
 
     @Override

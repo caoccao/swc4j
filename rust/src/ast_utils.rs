@@ -91,16 +91,13 @@ impl<'local> FromJava<'local> for BigInt {
     );
     let value = Box::new(BigIntValue::from(data));
     // A missing spelling uses the numeric value in both emission modes.
-    let raw = optional_raw.filter(|raw| !raw.is_empty()).map(Into::into);
+    let raw = optional_raw.map(Into::into);
     Ok(Box::new(BigInt { span, value, raw }))
   }
 }
 
 /// Validate a plugin's BigInt spelling and read its unsigned magnitude.
 pub fn parse_big_int_raw(raw: &str) -> Result<BigUint> {
-  if raw.is_empty() {
-    return Ok(BigUint::default());
-  }
   let invalid = || anyhow::anyhow!("Invalid BigInt {raw}");
   let digits = raw.strip_suffix('n').ok_or_else(invalid)?;
   let (digits, radix) = match digits.get(..2) {
