@@ -57,6 +57,17 @@ public class TestSwc4jTransformOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testOmitLastSemi() throws Swc4jCoreException {
+        var options = new Swc4jTransformOptions().setMinify(true).setOmitLastSemi(true).setSourceMap(Swc4jSourceMapOption.None);
+        for (String code : new String[]{"while (ready);", "if (a);", "for (;;);", "if (a) {} else;"}) {
+            String output = swc4j.transform(code, options).getCode();
+            assertThat(output).endsWith(";");
+            swc4j.parse(output, jsScriptParseOptions);
+        }
+        assertThat(swc4j.transform("f();", options).getCode()).isEqualTo("f()");
+    }
+
+    @Test
     public void testTypeScriptWithDefaultOptions() throws Swc4jCoreException {
         String code = "function add(a:number, b:number) { return a+b; }";
         String expectedCode = "function add(a:number,b:number){return a+b;}\n";

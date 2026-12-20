@@ -211,6 +211,26 @@ pub(crate) use optional_string_to_jstring;
 pub fn jstring_to_wtf8(env: &Env<'_>, value: &JObject<'_>) -> Result<Wtf8Atom> {
   anyhow::ensure!(!value.is_null(), "Expected a Java string");
   let value = env.as_cast::<JString>(value)?;
+  Ok(Wtf8Atom::new(Wtf8Buf::from_ill_formed_utf16(&jstring_to_utf16_code_units(env, &value)?)))
+}
+
+/// Reject ill-formed source before SWC assigns offsets. Unlike decoded
+/// literal values, the source must have a lossless UTF-8 representation.
+pub fn jstring_to_source_code(env: &Env<'_>, value: &JString<'_>) -> Result<String> {
+  if value.is_null() {
+    return Ok(String::new());
+  }
+  let units = jstring_to_utf16_code_units(env, value)?;
+  String::from_utf16(&units).map_err(|_| {
+    let offset: usize = char::decode_utf16(units.iter().copied())
+      .map_while(Result::ok)
+      .map(char::len_utf16)
+      .sum();
+    anyhow::anyhow!("Unpaired surrogate in source at UTF-16 offset {offset}")
+  })
+}
+
+fn jstring_to_utf16_code_units(env: &Env<'_>, value: &JString<'_>) -> Result<Vec<u16>> {
   let raw = env.get_raw();
   // Safety: the reference is a non-null java.lang.String. Its length
   // is immutable and the buffer covers exactly that many UTF-16 units.
@@ -222,7 +242,7 @@ pub fn jstring_to_wtf8(env: &Env<'_>, value: &JObject<'_>) -> Result<Wtf8Atom> {
     units
   };
   anyhow::ensure!(!env.exception_check(), "Could not read Java string");
-  Ok(Wtf8Atom::new(Wtf8Buf::from_ill_formed_utf16(&units)))
+  Ok(units)
 }
 
 /// A Java string with the UTF-16 code units of a WTF-8 text, which may have

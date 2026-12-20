@@ -16,9 +16,11 @@
 
 package com.caoccao.swc4j.sanitizer.checkers;
 
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.sanitizer.exceptions.SanitizerError;
 import com.caoccao.swc4j.sanitizer.exceptions.SanitizerException;
 import com.caoccao.swc4j.sanitizer.options.SanitizerOptions;
+import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.SimpleList;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -114,6 +116,21 @@ public class TestSanitizerSingleStatementChecker extends BaseTestSuiteCheckers {
                         Column: 1
                         Start: 0
                         End: 20""");
+    }
+
+    @Test
+    public void testSourceLimit() {
+        for (String prefix : List.of("", "\uFEFF")) {
+            for (int position : List.of(79, 80, 81)) {
+                String value = "a".repeat(position - 1) + "😀";
+                var node = new Swc4jAstStr(value, null, new Swc4jSpan(0, value.length(), 1, 1));
+                String message = SanitizerException.emptyCodeString().setNode(node).setCodeString(prefix + value).getDetailedMessage();
+                Assertions.assertThat(message).contains("Source: " + (position == 79 ? value : "a".repeat(position - 1)) + "\nLine:");
+            }
+            var node = new Swc4jAstStr("", null, new Swc4jSpan(0, 2, 1, 1));
+            String message = SanitizerException.emptyCodeString().setNode(node).setCodeString(prefix + "\u2028\u2029").getDetailedMessage();
+            Assertions.assertThat(message).contains("Source: \\u2028\\u2029\n");
+        }
     }
 
     @Test

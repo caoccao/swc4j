@@ -21,16 +21,15 @@ use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{SourceMap, SyntaxContext};
-use swc_ecma_ast::{Expr, Module, ModuleDecl, ModuleItem, Pass, Program, TsModuleRef};
+use swc_ecma_ast::{Expr, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Pass, Program, TsModuleRef};
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
 use swc_ecma_transforms_base::hygiene::hygiene;
-use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_proposal::decorator_2022_03::decorator_2022_03;
 use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
-use swc_ecma_visit::visit_mut_pass;
+use swc_ecma_visit::{VisitWith, visit_mut_pass};
 use swc_visit::Optional;
 
 use super::{
@@ -54,8 +53,12 @@ impl ParsedSource {
     if !source.media_type.is_jsx() {
       options.jsx = None;
     }
+    // Even an unused JavaScript import links and initializes the module.
+    if !source.media_type.is_typed() {
+      options.verbatim_module_syntax = true;
+    }
     let source_map = crate::source_map_for(&source.specifier, &source.text);
-    let comments = source.comments.to_single_threaded();
+    let comments = source.comments.for_emit();
     let diagnostics = TransformDiagnostics::default();
     let program = source.with_marks(|marks| {
       HANDLER.set(&diagnostics.handler(), || {
@@ -168,7 +171,13 @@ fn run_passes(
   comments: &SingleThreadedComments,
   marks: &Marks,
 ) -> Result<Program> {
-  let mut module = match (*source.program).clone() {
+  let mut program = (*source.program).clone();
+  // Script resolution preserves non-strict block function bindings. The
+  // transforms below use a module container for imports and JSX helpers.
+  if !source.scope_analysis && !source.media_type.is_declaration() {
+    marks.resolve(&mut program);
+  }
+  let mut module = match program {
     Program::Module(module) => module,
     Program::Script(script) => Module {
       span: script.span,
@@ -190,7 +199,6 @@ fn run_passes(
     _ => None,
   };
   let mut program = Program::Module(module).apply((
-    resolver(marks.unresolved, marks.top_level, true),
     Optional::new(
       decorators::decorators(decorators::Config {
         legacy: true,
@@ -212,19 +220,49 @@ fn run_passes(
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(_) | ModuleDecl::TsExportAssignment(_))
     )
   });
+  let types = if has_assignments {
+    crate::type_only::type_only_names(&module.body)
+  } else {
+    Default::default()
+  };
   let type_uses = if (options.var_decl_imports || has_assignments) && !options.verbatim_module_syntax {
     let roots = jsx_directives.as_ref().map(|d| jsx_roots(jsx, d)).unwrap_or_default();
-    var_decl_imports::names_used_only_in_types(&module.body, &roots)
+    var_decl_imports::imports_to_remove(&module.body, &roots, &types, options.var_decl_imports)
   } else {
     Default::default()
   };
   let emptied = options.emptied_declarations();
   if has_assignments {
-    cjs::filter_assignments(module, &type_uses, emptied.keep_imports, source)?;
+    cjs::filter_assignments(module, &types, &type_uses, emptied.keep_imports, source)?;
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
   let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
+  // An explicitly empty re-export still evaluates its source. SWC can
+  // otherwise erase it along with specifier lists emptied by type removal.
+  let mut phase_imports = std::collections::HashMap::new();
+  for item in &mut module.body {
+    match item {
+      ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if !export.type_only && export.specifiers.is_empty() => {
+        if let Some(src) = export.src.take() {
+          *item = ModuleItem::ModuleDecl(ModuleDecl::Import(ImportDecl {
+            span: export.span,
+            src,
+            with: export.with.take(),
+            specifiers: vec![],
+            type_only: false,
+            phase: ImportPhase::Evaluation,
+          }));
+        }
+      }
+      ModuleItem::ModuleDecl(ModuleDecl::Import(import))
+        if import.phase != ImportPhase::Evaluation && emptied.keep_imports =>
+      {
+        phase_imports.insert(import.span, import.specifiers.clone());
+      }
+      _ => {}
+    }
+  }
   let references = if kind == ModuleKind::Cjs {
     cjs::lower_assignments(module, unresolved)
   } else {
@@ -233,10 +271,25 @@ fn run_passes(
   let variable_imports = options.var_decl_imports && kind == ModuleKind::Esm;
   if variable_imports {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
+      comments: Some(comments),
       emptied,
       type_uses,
       directives,
     }));
+  }
+  if !options.verbatim_module_syntax
+    && program.as_module().is_some_and(|module| {
+      module
+        .body
+        .iter()
+        .any(|item| matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(_))))
+    })
+  {
+    program.mutate(visit_mut_pass(var_decl_imports::RemoveErasedMembers));
+  }
+  let mut function_directives = var_decl_imports::FunctionDirectives::default();
+  if source.media_type.is_typed() {
+    program.visit_with(&mut function_directives);
   }
   let typescript_config = options.typescript_config(kind);
   let react_options = react_options(jsx);
@@ -257,19 +310,31 @@ fn run_passes(
       marks.top_level,
     ));
   }
+  // Neither import defer nor import source has a binding-free ES form.
+  if !phase_imports.is_empty() && kind == ModuleKind::Esm {
+    for item in &mut program.as_mut_module().unwrap().body {
+      if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item
+        && import.specifiers.is_empty()
+        && let Some(bindings) = phase_imports.remove(&import.span)
+      {
+        import.specifiers = bindings;
+      }
+    }
+  }
   if kind == ModuleKind::Cjs {
     program = Program::Script(cjs::to_commonjs_script(
       program.module().unwrap(),
       source,
       references,
-      options.var_decl_imports,
       directives,
       unresolved,
     )?);
-  } else if variable_imports {
-    // At this point TS wrappers are gone and exported aliases have become
-    // ordinary declarations. The original directive boundary still applies.
-    program.mutate(visit_mut_pass(var_decl_imports::StripExports));
+  } else {
+    if variable_imports {
+      program.mutate(visit_mut_pass(var_decl_imports::StripExports(comments)));
+      cjs::check_script_import_meta(program.as_module().unwrap(), source)?;
+    }
+    // Type erasure can expose a string even in ordinary output.
     var_decl_imports::guard_directive(
       program
         .as_mut_module()
@@ -281,15 +346,19 @@ fn run_passes(
   }
   if let Some(jsx) = jsx {
     let precompile = jsx.precompile();
-    let import_source = jsx.automatic().and_then(|a| a.import_source.clone()).or_else(|| {
-      jsx_directives
-        .as_ref()
-        .and_then(|d| d.import_source.as_ref().map(ToString::to_string))
-    });
+    let import_source = jsx_directives
+      .as_ref()
+      .and_then(|d| d.import_source.as_ref().map(ToString::to_string))
+      .or_else(|| jsx.automatic().and_then(|a| a.import_source.clone()));
+    let jsx_map = if react_options.development == Some(true) {
+      crate::emit::js_line_map(source_map)
+    } else {
+      source_map.clone()
+    };
     program.mutate((
       precompile_pass(precompile, import_source, marks),
       react::react(
-        source_map.clone(),
+        jsx_map,
         Some(comments),
         react_options,
         jsx_directives,
@@ -299,13 +368,19 @@ fn run_passes(
     ));
     if variable_imports {
       program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
+        comments: None,
         emptied,
         type_uses: Default::default(),
         directives,
       }));
     }
   }
-  Ok(program.apply((fixer(Some(comments)), hygiene())))
+  program.mutate((fixer(Some(comments)), hygiene()));
+  // Apply the guard to the final statements, after stripping and fixing.
+  if !function_directives.is_empty() {
+    program.mutate(visit_mut_pass(function_directives));
+  }
+  Ok(program)
 }
 
 fn precompile_pass(

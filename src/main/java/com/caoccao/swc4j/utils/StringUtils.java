@@ -99,6 +99,17 @@ public final class StringUtils {
     }
 
     /**
+     * Checks whether a character terminates a JavaScript line.
+     *
+     * @param c the character
+     * @return true if the character is a line terminator
+     * @since 3.0.0
+     */
+    public static boolean isLineTerminator(char c) {
+        return c == '\r' || c == '\n' || c == '\u2028' || c == '\u2029';
+    }
+
+    /**
      * Is not empty.
      *
      * @param str the str

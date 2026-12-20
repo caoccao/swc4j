@@ -45,9 +45,11 @@ What to do with import statements that only import types i.e. whether to remove 
 * Preserve
 * Error
 
+This option applies to TypeScript. With `Preserve`, a deferred or source import keeps its required binding. JavaScript imports keep unused bindings so the loader can validate the requested exports and initialize the dependency.
+
 ### JSX
 
-Options for transforming JSX. Defaults to `null`. The values are as follows:
+Options for transforming JSX. Defaults to `null`. A file's `@jsxImportSource` overrides the configured import source for both automatic and precompiled JSX.
 
 * Automatic
   * Development - If JSX is automatic, if it is in development mode, meaning that it should import `jsx-dev-runtime` and transform JSX using `jsxDEV` import from the JSX import source as well as provide additional debug information to the JSX factory.
@@ -60,17 +62,23 @@ Options for transforming JSX. Defaults to `null`. The values are as follows:
   * Dynamic Props - JSX prop names to pass to `jsxAttr()` in templates. Use their source spelling, including the namespace in `xlink:href`.
   * Skip Elements - List of elements that should not be precompiled when the JSX precompile transform is used.
 
+Precompile uses templates for static markup. The runtime handles elements with keys, event props or development metadata, script and style contents, and props whose serialization depends on the value, including style objects and URL objects. Components receive element and fragment values with their props and children intact. When a descendant needs SVG context at runtime, the whole SVG subtree goes through the renderer.
+
+Bare boolean attributes and literal `true` or `false` can be precompiled. The renderer handles other values, including `disabled={0}` and `checked=""`, consistently with its ordinary JSX output.
+
 ### Module Kind
 
-By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only assignments. A local alias such as `import x = A.B` alone keeps ES output. Other files default to ES output. Declaration files emit no executable body.
+By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only and unused assignments. A local alias such as `import x = A.B` alone keeps ES output. Other files default to ES output. Declaration files emit no executable body.
 
 ES output rejects external import assignments and export assignments that survive TypeScript elision. An unused import assignment or one used only in types can disappear without a diagnostic. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the diagnostic.
 
-CommonJS output converts side-effect imports to `require()` and rejects surviving ES value imports and exports, top-level `await`, `for await` and `import.meta`. Use `Esm` for files that need those features.
+Static side-effect imports and empty re-exports such as `export {} from "m"` load their dependencies in source order. CommonJS emits these loads as `require()` calls after directives and before executable statements, regardless of `varDeclImports`. Explicit `require()` calls stay in place.
+
+CommonJS rejects surviving ES value imports and exports, static import attributes, deferred and source imports, top-level `await`, `await using`, `for await` and `import.meta`. Use `Esm` for files that need those features.
 
 ### Var Decl Imports
 
-In ES mode, this option turns imports into variable declarations using dynamic imports and removes exports for script contexts such as a REPL. In CommonJS mode it orders retained static side-effect loads before executable statements and leaves explicit `require()` calls in place. Defaults to `false`.
+In ES mode, this option turns imports into variable declarations using dynamic imports and removes exports for script contexts such as a REPL. The host must support `await` for generated loads. A surviving `import.meta` is an error because it needs a module context. Defaults to `false`.
 
 * Imports and re-exports such as `export * from "m"` are loaded in their order before the other statements, after the directives, as a module loads them before it runs.
 * `import d, { a } from "m"` becomes `const { "default": d, a } = await import("m")`, so the variables hold the values at the time of loading, not live bindings.

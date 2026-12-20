@@ -71,7 +71,7 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     /**
      * The kind of module being transpiled.
      * Defaults to CommonJS for {@code .cjs} and {@code .cts}. For {@code .ts} and {@code .tsx}, a surviving external {@code import x = require()} or {@code export =} selects CommonJS. A local alias alone leaves ES output selected.
-     * ES output rejects assignments that survive TypeScript elision. Unused and type-only imports may disappear before this check. CommonJS rejects runtime ES value imports and exports, top-level await and {@code import.meta}.
+     * ES output rejects assignments that survive TypeScript elision. JavaScript retains unused imports. CommonJS rejects surviving ES value imports and exports, static import attributes, non-evaluation imports, top-level {@code await}, {@code await using}, {@code for await} and {@code import.meta}.
      *
      * @since 1.2.0
      */
@@ -84,7 +84,7 @@ public class Swc4jTranspileOptions extends Swc4jParseOptions {
     protected Swc4jSourceMapOption sourceMap;
     /**
      * In ES mode, load imports with dynamic import and remove exports for use in a REPL. Keep unused bindings and remove type-only references unless {@code verbatimModuleSyntax} is set. The variables hold the values at load time.
-     * In CommonJS mode, move retained static side-effect loads ahead of executable statements while keeping explicit {@code require()} calls in place. Defaults to {@code false}.
+     * The script host must support {@code await} for generated loads. A surviving {@code import.meta} is an error. CommonJS always loads retained static dependencies before executable statements. Defaults to {@code false}.
      *
      * @since 0.1.0
      */

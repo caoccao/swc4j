@@ -102,53 +102,6 @@ public class Swc4jAstBigInt
         return new Swc4jAstBigInt(sign, raw, Swc4jSpan.DUMMY);
     }
 
-    /**
-     * Parse the raw text of a BigInt literal, such as {@code 1_000n} or {@code 0xFFn}, into its value.
-     *
-     * @param raw the raw text with the {@code n} suffix, which may have numeric separators between digits and a
-     *            binary, octal or hexadecimal prefix
-     * @return the value, or zero if the raw text is empty
-     * @throws NumberFormatException if the raw text is not empty and is not a BigInt literal, e.g. {@code 123},
-     *                               {@code 123x} or {@code 1__2n}
-     * @since 3.0.0
-     */
-    public static BigInteger parseRaw(String raw) {
-        if (StringUtils.isEmpty(raw)) {
-            return BigInteger.ZERO;
-        }
-        if (!raw.endsWith(ISwc4jConstants.N)) {
-            throw new NumberFormatException("BigInt " + raw + " does not end with " + ISwc4jConstants.N);
-        }
-        String digits = raw.substring(0, raw.length() - ISwc4jConstants.N.length());
-        int radix = 10;
-        if (digits.length() > 2 && digits.charAt(0) == '0') {
-            radix = switch (Character.toLowerCase(digits.charAt(1))) {
-                case 'x' -> 16;
-                case 'o' -> 8;
-                case 'b' -> 2;
-                default -> 10;
-            };
-            if (radix != 10) {
-                digits = digits.substring(2);
-            }
-        }
-        if (digits.isEmpty() || (radix == 10 && digits.length() > 1 && digits.startsWith("0"))) {
-            throw new NumberFormatException("Invalid BigInt " + raw);
-        }
-        boolean afterDigit = false;
-        for (int i = 0; i < digits.length(); ++i) {
-            char c = digits.charAt(i);
-            if (c == '_' && afterDigit && i + 1 < digits.length()) {
-                afterDigit = false;
-            } else if (c <= 127 && Character.digit(c, radix) >= 0) {
-                afterDigit = true;
-            } else {
-                throw new NumberFormatException("Invalid BigInt " + raw);
-            }
-        }
-        return new BigInteger(digits.replace("_", ""), radix);
-    }
-
     @Override
     public boolean asBoolean() {
         return !BigInteger.ZERO.equals(value);
@@ -241,10 +194,31 @@ public class Swc4jAstBigInt
      * @return the raw
      */
     public Swc4jAstBigInt setRaw(String raw) {
-        BigInteger parsed = parseRaw(raw);
         this.raw = Optional.ofNullable(raw);
-        value = parsed;
-        sign = parsed.signum() == 0 ? Swc4jAstBigIntSign.NoSign : Swc4jAstBigIntSign.Plus;
+        if (StringUtils.isEmpty(raw)) {
+            value = BigInteger.ZERO;
+        } else {
+            // Remove the trailing 'n' suffix
+            String numStr = raw.substring(0, raw.length() - ISwc4jConstants.N.length());
+
+            // Remove underscores if present (numeric separators)
+            numStr = numStr.replace("_", "");
+
+            // Parse based on prefix
+            if (numStr.startsWith("0x") || numStr.startsWith("0X")) {
+                // Hexadecimal format: 0xFFn
+                value = new BigInteger(numStr.substring(2), 16);
+            } else if (numStr.startsWith("0o") || numStr.startsWith("0O")) {
+                // Octal format: 0o77n
+                value = new BigInteger(numStr.substring(2), 8);
+            } else if (numStr.startsWith("0b") || numStr.startsWith("0B")) {
+                // Binary format: 0b1111n
+                value = new BigInteger(numStr.substring(2), 2);
+            } else {
+                // Decimal format (default)
+                value = new BigInteger(numStr);
+            }
+        }
         return this;
     }
 
@@ -255,9 +229,7 @@ public class Swc4jAstBigInt
      * @return the sign
      */
     public Swc4jAstBigInt setSign(Swc4jAstBigIntSign sign) {
-        AssertionUtils.notNull(sign, "Sign");
-        this.sign = value.signum() == 0 ? Swc4jAstBigIntSign.NoSign
-                : sign == Swc4jAstBigIntSign.Minus ? sign : Swc4jAstBigIntSign.Plus;
+        this.sign = AssertionUtils.notNull(sign, "Sign");
         return this;
     }
 
@@ -265,15 +237,10 @@ public class Swc4jAstBigInt
      * Sets value.
      *
      * @param value the value
-     * @return this literal
-     * @throws IllegalArgumentException if the value is negative. Use a unary minus expression around a positive literal.
+     * @return the value
      */
     public Swc4jAstBigInt setValue(BigInteger value) {
-        if (AssertionUtils.notNull(value, "Value").signum() < 0) {
-            throw new IllegalArgumentException("Use a unary minus expression for a negative BigInt");
-        }
-        this.value = value;
-        sign = value.signum() == 0 ? Swc4jAstBigIntSign.NoSign : Swc4jAstBigIntSign.Plus;
+        this.value = AssertionUtils.notNull(value, "Value");
         raw = Optional.of(value.toString() + ISwc4jConstants.N);
         return this;
     }

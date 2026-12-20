@@ -146,10 +146,15 @@ public final class SourceMapUtils {
 
     private void decodeLine(String lineString) {
         SourceNode lastNode = SourceNode.of();
-        if (!nodesInLines.isEmpty()) {
-            List<SourceNode> lastNodesInLine = nodesInLines.get(nodesInLines.size() - 1);
-            lastNode = SourceNode.of(lastNodesInLine.get(lastNodesInLine.size() - 1));
-            lastNode.generatedPosition.column = 0;
+        // A generated import or blank line can have no mappings. Original
+        // positions are relative to the preceding mapped segment across lines.
+        for (int i = nodesInLines.size() - 1; !lineString.isEmpty() && i >= 0; --i) {
+            List<SourceNode> previous = nodesInLines.get(i);
+            if (!previous.isEmpty()) {
+                lastNode = SourceNode.of(previous.get(previous.size() - 1));
+                lastNode.generatedPosition.column = 0;
+                break;
+            }
         }
         lastNode.generatedPosition.line = nodesInLines.size();
         List<SourceNode> nodes = new ArrayList<>();

@@ -60,6 +60,28 @@ impl ParsedComments {
     comments
   }
 
+  /// Keep the captured comments intact. A source map directive describes
+  /// the input and must not be copied to regenerated code.
+  pub fn for_emit(&self) -> SingleThreadedComments {
+    let comments = self.to_single_threaded();
+    {
+      let (mut leading, mut trailing) = comments.borrow_all_mut();
+      for map in [&mut leading, &mut trailing] {
+        map.retain(|_, list| {
+          list.retain(|comment| {
+            !comment
+              .text
+              .trim_start()
+              .strip_prefix(['#', '@'])
+              .is_some_and(|text| text.trim_start().starts_with("sourceMappingURL="))
+          });
+          !list.is_empty()
+        });
+      }
+    }
+    comments
+  }
+
   /// A copy that swc's transforms and code generator can use.
   pub fn to_single_threaded(&self) -> SingleThreadedComments {
     SingleThreadedComments::from_leading_and_trailing(

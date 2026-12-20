@@ -67,7 +67,7 @@ public class Swc4jTransformOptions extends Swc4jOptions {
      */
     protected boolean minify;
     /**
-     * If true, the code generator will emit the latest semicolon. Defaults to `false`.
+     * If true, omit optional trailing semicolons while keeping required empty statements. Defaults to `false`.
      *
      * @since 0.5.0
      */

@@ -73,6 +73,19 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testGeneratedLinesWithoutMappings() {
+        var map = SourceMapUtils.of("""
+                {"version":3,"sources":["a.tsx"],"sourcesContent":["a"],"names":[],"mappings":";AACE;;;AACA"}
+                """);
+        assertThat(map.getNode(0, 0)).isNull();
+        assertThat(map.getNode(1, 0).originalPosition.line).isEqualTo(1);
+        assertThat(map.getNode(3, 0)).isNull();
+        var last = map.getNode(4, 0);
+        assertThat(last.originalPosition.line).isEqualTo(2);
+        assertThat(last.originalPosition.column).isEqualTo(2);
+    }
+
+    @Test
     public void testNameIndexOutOfBounds() {
         // Test that invalid nameIndex throws exception
         // Mappings: "AAAAE" = [0, 0, 0, 0, 2] where field 4 is name index delta

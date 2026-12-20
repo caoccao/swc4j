@@ -20,7 +20,9 @@ use std::sync::Arc;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
 use swc_common::{BytePos, GLOBALS, Globals, Mark};
-use swc_ecma_ast::{EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, TsModuleRef};
+use swc_ecma_ast::{
+  EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
+};
 use swc_ecma_parser::error::{Error, SyntaxError};
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
@@ -73,6 +75,37 @@ pub(crate) struct Marks {
   pub top_level: Mark,
 }
 
+impl Marks {
+  /// SWC registers import assignments only when it reaches them. Include
+  /// their names in its hoisting pass without moving any initializer.
+  pub(crate) fn resolve(&self, program: &mut Program) {
+    let mut added = false;
+    if let Program::Module(module) = program {
+      let mut bindings = VarDecl::default();
+      for item in &module.body {
+        if let ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) = item
+          && !import.is_type_only
+        {
+          bindings.decls.push(VarDeclarator {
+            name: import.id.clone().into(),
+            span: import.id.span,
+            init: None,
+            definite: false,
+          });
+        }
+      }
+      if !bindings.decls.is_empty() {
+        module.body.push(Stmt::Decl(bindings.into()).into());
+        added = true;
+      }
+    }
+    program.mutate(resolver(self.unresolved, self.top_level, true));
+    if added && let Program::Module(module) = program {
+      module.body.pop();
+    }
+  }
+}
+
 pub(crate) struct ParsedSourceInner {
   pub specifier: ModuleSpecifier,
   pub media_type: MediaType,
@@ -82,6 +115,7 @@ pub(crate) struct ParsedSourceInner {
   pub tokens: Option<Vec<TokenAndSpan>>,
   pub globals: Arc<Globals>,
   pub marks: Marks,
+  pub scope_analysis: bool,
   /// Errors that the parser recovered from.
   pub diagnostics: Vec<ParseDiagnostic>,
   /// Errors that only count if the file is transpiled as a module.
@@ -253,9 +287,7 @@ pub fn parse(
   });
   let mut program = post_process(program, &text);
   if scope_analysis {
-    program = GLOBALS.set(&globals, || {
-      program.apply(&mut resolver(marks.unresolved, marks.top_level, true))
-    });
+    GLOBALS.set(&globals, || marks.resolve(&mut program));
   }
   Ok(ParsedSource(Arc::new(ParsedSourceInner {
     diagnostics: errors.into_iter().map(to_diagnostic).collect(),
@@ -268,5 +300,6 @@ pub fn parse(
     tokens,
     globals,
     marks,
+    scope_analysis,
   })))
 }

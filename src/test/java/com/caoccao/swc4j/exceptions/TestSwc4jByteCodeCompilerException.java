@@ -17,10 +17,12 @@
 package com.caoccao.swc4j.exceptions;
 
 import com.caoccao.swc4j.BaseTestSuite;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
+import com.caoccao.swc4j.span.Swc4jSpan;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -115,6 +117,24 @@ public class TestSwc4jByteCodeCompilerException extends BaseTestSuite {
                         "  Error at position 0, line 1, column 1\n" +
                         "  " + code + "\n" +
                         "  " + "^".repeat(80));
+    }
+
+    @Test
+    public void testDetailedMessageInvalidSpan() {
+        for (var span : new Swc4jSpan[]{new Swc4jSpan(12, 14, 1, 13), new Swc4jSpan(1, 4, 1, 2), new Swc4jSpan(2, 1, 1, 3)}) {
+            var node = new Swc4jAstStr("a", null, span);
+            assertThat(new Swc4jByteCodeCompilerException("\uFEFF'a'", node, "Error").getDetailedMessage()).isEqualTo("Error");
+        }
+    }
+
+    @Test
+    public void testDetailedMessageLineTerminators() throws Swc4jCoreException {
+        for (String newline : new String[]{"\n", "\r", "\r\n", "\u2028", "\u2029"}) {
+            String code = "\uFEFFa();" + newline + "'😀';\tb();" + newline + "c();";
+            var script = swc4j.parse(code, jsScriptParseOptions.setCaptureAst(true)).getProgram().as(Swc4jAstScript.class);
+            String message = new Swc4jByteCodeCompilerException(code, script.getBody().get(2), "Error").getDetailedMessage();
+            assertThat(message).endsWith("line 2, column 6\n  '😀';\tb();\n      \t^^^^");
+        }
     }
 
     /**

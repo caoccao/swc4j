@@ -37,11 +37,12 @@ pub mod error;
 pub mod jni_utils;
 pub mod options;
 pub mod outputs;
+mod plugin_literals;
 pub mod plugin_utils;
 pub mod span_utils;
 pub mod token_utils;
 
-use crate::jni_utils::{jstring_to_optional_string, jstring_to_string, string_to_jstring, ToJava};
+use crate::jni_utils::{jstring_to_source_code, string_to_jstring, ToJava};
 
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions)]
@@ -137,8 +138,7 @@ pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreTranspile<'local>(
 }
 
 fn core_parse<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::ParseOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();
@@ -148,8 +148,7 @@ fn core_parse<'local>(env: &mut Env<'local>, code: jstring, options: jobject) ->
 }
 
 fn core_transform<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::TransformOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();
@@ -159,8 +158,7 @@ fn core_transform<'local>(env: &mut Env<'local>, code: jstring, options: jobject
 }
 
 fn core_transpile<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::TranspileOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();

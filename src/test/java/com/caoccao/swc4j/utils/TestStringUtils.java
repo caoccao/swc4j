@@ -22,6 +22,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestStringUtils {
     @Test
+    public void testIsLineTerminator() {
+        for (char c : new char[]{'\r', '\n', '\u2028', '\u2029'}) {
+            assertThat(StringUtils.isLineTerminator(c)).isTrue();
+        }
+        for (char c : new char[]{' ', '\t', '\f', '\u0085', 'x'}) {
+            assertThat(StringUtils.isLineTerminator(c)).isFalse();
+        }
+    }
+
+    @Test
     public void testToSnakeCase() {
         assertThat(StringUtils.toSnakeCase("abc abc  abc  ")).isEqualTo("abc_abc_abc");
         assertThat(StringUtils.toSnakeCase("AbcAbcAbc")).isEqualTo("abc_abc_abc");

@@ -19,6 +19,7 @@ package com.caoccao.swc4j.plugins;
 import com.caoccao.swc4j.BaseTestSuite;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstJsxText;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstTplElement;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
@@ -28,6 +29,7 @@ import com.caoccao.swc4j.enums.Swc4jMediaType;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
+import com.caoccao.swc4j.options.Swc4jJsxRuntimeOption;
 import com.caoccao.swc4j.options.Swc4jParseOptions;
 import com.caoccao.swc4j.options.Swc4jTransformOptions;
 import com.caoccao.swc4j.options.Swc4jTranspileOptions;
@@ -36,6 +38,7 @@ import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
 import com.caoccao.swc4j.outputs.Swc4jTranspileOutput;
 import com.caoccao.swc4j.span.Swc4jSpan;
 import com.caoccao.swc4j.utils.SimpleList;
+import com.caoccao.swc4j.utils.SourceMapUtils;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -45,44 +48,59 @@ import static org.assertj.core.api.Assertions.fail;
 
 
 public class TestSwc4jPluginHost extends BaseTestSuite {
-    // Decode the original line and UTF-16 column deltas from source map segments.
-    protected void assertLocations(String map) {
-        String mappings = map.split("\"mappings\":\"")[1].split("\"")[0];
-        int line = 0;
-        int column = 0;
-        boolean foundCall = false;
-        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        String[] segments = mappings.split("[;,]");
-        for (int i = 0; i < segments.length; i++) {
-            String segment = segments[i];
-            int field = 0;
-            int value = 0;
-            int shift = 0;
-            for (char c : segment.toCharArray()) {
-                int digit = alphabet.indexOf(c);
-                value |= (digit & 31) << shift;
-                shift += 5;
-                if (digit < 32) {
-                    int delta = (value >>> 1) * ((value & 1) == 0 ? 1 : -1);
-                    if (field == 2) {
-                        line += delta;
-                    } else if (field == 3) {
-                        column += delta;
-                    }
-                    ++field;
-                    shift = value = 0;
-                }
+    protected void assertLocations(String code, String map) {
+        var decoded = SourceMapUtils.of(map);
+        assertThat(decoded.getSourceContents().get(0)).startsWith("\uFEFFconst x");
+        assertThat(decoded.getNode(0, 0).originalPosition.column).isEqualTo(1);
+        String[] lines = code.split("\n");
+        int line = lines.length - 1;
+        int column = lines[line].indexOf("y(x)");
+        assertThat(column).isNotNegative();
+        var call = decoded.getNode(line, column).originalPosition;
+        assertThat(call.line).isEqualTo(1);
+        assertThat(call.column).isZero();
+        var argument = decoded.getNode(line, column + 2).originalPosition;
+        assertThat(argument.line).isEqualTo(1);
+        assertThat(argument.column).isEqualTo(2);
+    }
+
+    @Test
+    public void testGeneratedMapLineTerminators() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.JavaScript).setMinify(false).setSourceMap(Swc4jSourceMapOption.Separate);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String newline : new String[]{"\n", "\r", "\r\n", "\u2028", "\u2029"}) {
+            String input = "const a = tag`😀x" + newline + "y`;\nfoo(a);";
+            var js = swc4j.transform(input, transform);
+            var ts = swc4j.transpile(input, transpile);
+            for (String map : new String[]{js.getSourceMap(), ts.getSourceMap()}) {
+                var decoded = SourceMapUtils.of(map);
+                assertThat(decoded.getSourceContents()).containsExactly(input);
+                var node = decoded.getNode(2, 0);
+                assertThat(node).as(map).isNotNull();
+                assertThat(node.originalPosition.line).isEqualTo(2);
+                assertThat(node.originalPosition.column).isZero();
             }
-            if (i == 0) {
-                assertThat(column).isEqualTo(1);
-            }
-            if (line == 1 && column == 0) {
-                foundCall = true;
+            if (newline.equals("\u2028") || newline.equals("\u2029")) {
+                assertThat(js.getCode()).contains("tag`😀x" + newline + "y`");
+                assertThat(ts.getCode()).contains("tag`😀x" + newline + "y`");
             }
         }
-        assertThat(foundCall).as(map).isTrue();
-        assertThat(line).isEqualTo(1);
-        assertThat(column).as(map).isEqualTo(2); // x in y(x)
+    }
+
+    @Test
+    public void testJsxDevelopmentLocations() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx).setJsx(Swc4jJsxRuntimeOption.Automatic(true, "preact")).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String newline : new String[]{"\n", "\r", "\r\n", "\u2028", "\u2029"}) {
+            String input = "const a = 1;" + newline + "const x=<div/>;";
+            var output = swc4j.transpile(input, options);
+            assertThat(output.getCode()).contains("lineNumber: 2", "columnNumber: 9");
+            var decoded = SourceMapUtils.of(output.getSourceMap());
+            assertThat(decoded.getSourceContents()).containsExactly(input);
+            String line = output.getCode().split("\n")[2];
+            var node = decoded.getNode(2, line.indexOf("_jsxDEV"));
+            assertThat(node.originalPosition.line).isEqualTo(1);
+            assertThat(node.originalPosition.column).isEqualTo(8);
+        }
     }
 
     @Test
@@ -146,6 +164,23 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testParseUnpairedSource() throws Swc4jCoreException {
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.JavaScript).setCaptureAst(true).setCaptureTokens(true);
+        for (char unit : new char[]{0xD800, 0xDFFF}) {
+            String input = "'😀" + unit + "'; b();";
+            Assertions.assertThatThrownBy(() -> swc4j.parse(input, parse)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("UTF-16 offset 3");
+            Assertions.assertThatThrownBy(() -> swc4j.transform(input, new Swc4jTransformOptions())).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("UTF-16 offset 3");
+            Assertions.assertThatThrownBy(() -> swc4j.transpile(input, new Swc4jTranspileOptions())).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("UTF-16 offset 3");
+        }
+        for (String input : new String[]{"'😀'; b();", "'\\ud800'; b();", "'\\udfff'; b();"}) {
+            var output = swc4j.parse(input, parse);
+            assertThat(output.getSourceText()).isEqualTo(input);
+            var span = output.getProgram().as(Swc4jAstScript.class).getBody().get(1).getSpan();
+            assertThat(input.substring(span.getStart(), span.getEnd())).isEqualTo("b();");
+        }
+    }
+
+    @Test
     public void testParseWithException() {
         String code = "1 + 1";
         try {
@@ -178,6 +213,39 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testPluginLiteralEdits() throws Swc4jCoreException {
+        String code = "f('\\x61', 0xFF, tag`a`, <C>a</C>);";
+        String cooked = "b`\\${x}\r";
+        String text = "b&<>{}\\u0061" + (char) 0xD800;
+        ISwc4jPluginHost plugin = program -> {
+            assertThat(program.find(Swc4jAstStr.class).get(0).setValue("b").getRaw()).contains("'\\x61'");
+            assertThat(program.find(Swc4jAstNumber.class).get(0).setValue(9).getRaw()).contains("0xFF");
+            assertThat(program.find(Swc4jAstTplElement.class).get(0).setCooked(cooked).getRaw()).isEqualTo("a");
+            assertThat(program.find(Swc4jAstJsxText.class).get(0).setValue(text).getRaw()).isEqualTo("a");
+            return true;
+        };
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Tsx).setSourceMap(Swc4jSourceMapOption.None);
+        var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx).setSourceMap(Swc4jSourceMapOption.None).setPluginHost(plugin);
+        assertThat(swc4j.transform(code, transform.setMinify(false).setPluginHost(program -> true)).getCode()).contains("'\\x61'", "0xFF", "tag`a`", "<C>a</C>");
+        transform.setPluginHost(plugin);
+        for (String output : new String[]{
+                swc4j.transform(code, transform.setParseMode(Swc4jParseMode.Script)).getCode(),
+                swc4j.transform(code, transform.setParseMode(Swc4jParseMode.Module).setMinify(true)).getCode(),
+                swc4j.transpile(code, transpile.setParseMode(Swc4jParseMode.Program)).getCode()}) {
+            var program = swc4j.parse(output, new Swc4jParseOptions().setMediaType(Swc4jMediaType.Tsx).setCaptureAst(true)).getProgram();
+            assertThat(program.find(Swc4jAstStr.class).get(0).getValue()).isEqualTo("b");
+            assertThat(program.find(Swc4jAstNumber.class).get(0).getValue()).isEqualTo(9);
+            assertThat(program.find(Swc4jAstTplElement.class).get(0).getCooked()).contains(cooked);
+            assertThat(program.find(Swc4jAstJsxText.class).get(0).getValue()).isEqualTo(text);
+        }
+        transform.setPluginHost(program -> {
+            program.find(Swc4jAstTplElement.class).get(0).setCooked("b").setRaw("\\x62");
+            return true;
+        });
+        assertThat(swc4j.transform(code, transform).getCode()).contains("tag`\\x62`");
+    }
+
+    @Test
     public void testPluginLocations() throws Swc4jCoreException {
         ISwc4jPluginHost plugin = program -> {
             program.find(Swc4jAstBigInt.class).get(0).setRaw("3n");
@@ -191,10 +259,8 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
             var ts = swc4j.transpile(code, transpile);
             assertThat(js.getCode()).contains("3n", "// keep", "y(x)");
             assertThat(ts.getCode()).contains("3n", "// keep", "y(x)");
-            for (String map : new String[]{js.getSourceMap(), ts.getSourceMap()}) {
-                assertThat(map).contains("\uFEFFconst x", "// keep");
-                assertLocations(map);
-            }
+            assertLocations(js.getCode(), js.getSourceMap());
+            assertLocations(ts.getCode(), ts.getSourceMap());
         }
         Assertions.assertThatThrownBy(() -> swc4j.transpile("let a=1n; \n export = a; export = 2;", transpile))
                 .isInstanceOf(Swc4jCoreException.class).hasMessageContaining(":2:14");
@@ -217,6 +283,24 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
         var parsed = swc4j.parse(output, new Swc4jParseOptions().setCaptureAst(true)).getProgram();
         assertThat(parsed.find(Swc4jAstStr.class).get(0).getValue()).isEqualTo(expected);
         assertThat(parsed.find(Swc4jAstTplElement.class).get(0).getCooked()).contains(expected);
+    }
+
+    @Test
+    public void testSourceMapDirectives() throws Swc4jCoreException {
+        String code = "const a = 1; // keep\n//# sourceMappingURL=old.map";
+        for (Swc4jSourceMapOption mode : Swc4jSourceMapOption.values()) {
+            var js = swc4j.transform(code, new Swc4jTransformOptions().setKeepComments(true).setSourceMap(mode));
+            var ts = swc4j.transpile(code, new Swc4jTranspileOptions().setKeepComments(true).setCaptureComments(true).setSourceMap(mode));
+            for (String output : new String[]{js.getCode(), ts.getCode()}) {
+                assertThat(output).contains("// keep").doesNotContain("old.map");
+                assertThat(output.split("sourceMappingURL=", -1)).hasSize(mode == Swc4jSourceMapOption.Inline ? 2 : 1);
+            }
+            assertThat(ts.getComments().getComments().get(1).getText()).contains("old.map");
+            if (mode == Swc4jSourceMapOption.Separate) {
+                assertThat(ts.getSourceMap()).contains("old.map");
+                assertThat(js.getSourceMap()).contains("old.map");
+            }
+        }
     }
 
     @Test

@@ -35,7 +35,7 @@ It determines whether the sources to be inlined in the source map. Defaults to `
 
 ### Keep Comments
 
-It determines whether to keep comments in the output. Defaults to `false`.
+Keeps comments in the output. Existing source map directives are removed in every source map mode. Defaults to `false`.
 
 ### Minify
 
@@ -43,7 +43,7 @@ It determines whether to minify the code. Defaults to `true`.
 
 ### Omit Last Semi
 
-It determines whether the code generator to emit the latest semicolon. Defaults to `false`.
+Omits optional trailing semicolons, including at the end of blocks. An empty loop or conditional body such as `while (ready);` keeps its required semicolon. Defaults to `false`.
 
 ### Source Map
 

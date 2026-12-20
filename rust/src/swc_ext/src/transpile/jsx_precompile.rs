@@ -19,9 +19,8 @@
 //! string templates, and everything that is not static becomes an argument:
 //!
 //! ```js
-//! const _jsxChild = value => Array.isArray(value) ? value : _jsxEscape(value);
 //! const $$_tpl_1 = ["<p class=\"a\">Hello ", "!</p>"];
-//! const a = _jsxTemplate($$_tpl_1, _jsxChild(name));
+//! const a = _jsxTemplate($$_tpl_1, [name]);
 //! ```
 //!
 //! Components and elements that cannot be turned into strings become `_jsx()`
@@ -36,10 +35,9 @@ use swc_ecma_ast::*;
 use swc_ecma_parser::jsx::decode_jsx_entity;
 use swc_ecma_utils::number::ToJsString;
 use swc_ecma_utils::{is_maybe_branch_directive, prepend_stmt};
-use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 const ATTR_FUNCTION: &str = "_jsxAttr";
-const CHILD_FUNCTION: &str = "_jsxChild";
 const FRAGMENT: &str = "_Fragment";
 const CREATE_ELEMENT_FUNCTION: &str = "_createElement";
 const ESCAPE_FUNCTION: &str = "_jsxEscape";
@@ -164,12 +162,14 @@ const CAMEL_CASE_ATTRIBUTES: &[&str] = &[
   "allowReorder",
   "attributeName",
   "attributeType",
+  "autoReverse",
   "baseFrequency",
   "baseProfile",
   "calcMode",
   "clipPathUnits",
   "diffuseConstant",
   "edgeMode",
+  "filterRes",
   "filterUnits",
   "glyphRef",
   "gradientTransform",
@@ -231,8 +231,8 @@ fn html_attribute_name(name: &str) -> String {
     "htmlFor" => "for".to_owned(),
     "dangerouslySetInnerHTML" => name.to_owned(),
     "panose1" => "panose-1".to_owned(),
-    // `xlink:href` is deprecated in SVG in favor of `href`.
-    "xlinkHref" | "xlink:href" => "href".to_owned(),
+    "xmlnsXlink" => "xmlns:xlink".to_owned(),
+    "xlinkHref" | "xlink:href" => "xlink:href".to_owned(),
     "xlinkActuate" | "xlinkArcrole" | "xlinkRole" | "xlinkShow" | "xlinkTitle" | "xlinkType" => {
       format!("xlink:{}", name["xlink".len()..].to_lowercase())
     }
@@ -413,11 +413,11 @@ fn argument(expr: Expr) -> ExprOrSpread {
 }
 
 /// `function(args)`, with the span of the JSX that it comes from, if any.
-fn call(function: &str, args: Vec<Expr>, span: Span) -> Expr {
+fn call(function: Ident, args: Vec<Expr>, span: Span) -> Expr {
   Expr::Call(CallExpr {
     span,
     ctxt: SyntaxContext::default(),
-    callee: Callee::Expr(Box::new(Expr::Ident(identifier(function)))),
+    callee: Callee::Expr(Box::new(Expr::Ident(function))),
     args: args.into_iter().map(argument).collect(),
     type_args: None,
   })
@@ -436,23 +436,6 @@ fn attr_value_expr(value: &JSXAttrValue) -> Option<Expr> {
     JSXAttrValue::JSXExprContainer(_) => None,
     JSXAttrValue::JSXElement(element) => Some(Expr::JSXElement(element.clone())),
     JSXAttrValue::JSXFragment(fragment) => Some(Expr::JSXFragment(fragment.clone())),
-  }
-}
-
-/// The truthiness of a literal value, or `None` if the value is only known at
-/// runtime.
-fn literal_truthiness(value: &Expr) -> Option<bool> {
-  match value {
-    Expr::Lit(Lit::Bool(Bool { value, .. })) => Some(*value),
-    Expr::Lit(Lit::Num(number)) => Some(number.value != 0.0 && !number.value.is_nan()),
-    Expr::Lit(Lit::Str(string)) => Some(!string.value.is_empty()),
-    Expr::Lit(Lit::Null(_)) => Some(false),
-    Expr::Unary(UnaryExpr {
-      op: UnaryOp::Minus,
-      arg,
-      ..
-    }) => literal_truthiness(arg).filter(|_| matches!(&**arg, Expr::Lit(Lit::Num(_)))),
-    _ => None,
   }
 }
 
@@ -536,6 +519,15 @@ impl TemplateParts {
   }
 }
 
+#[derive(Default)]
+struct SourceNames(HashSet<Atom>);
+
+impl Visit for SourceNames {
+  fn visit_ident(&mut self, ident: &Ident) {
+    self.0.insert(ident.sym.clone());
+  }
+}
+
 pub(crate) struct JsxPrecompile {
   import_source: String,
   skip_elements: Vec<String>,
@@ -549,7 +541,7 @@ pub(crate) struct JsxPrecompile {
   uses_template: bool,
   uses_attr: bool,
   uses_escape: bool,
-  uses_child: bool,
+  names: SourceNames,
   uses_create_element: bool,
   /// The context of global names, such as `require`, which a binding of the
   /// same name in the file must not capture.
@@ -575,14 +567,37 @@ impl JsxPrecompile {
       uses_template: false,
       uses_attr: false,
       uses_escape: false,
-      uses_child: false,
+      names: SourceNames::default(),
       uses_create_element: false,
     }
   }
 
   fn next_template_index(&mut self) -> usize {
-    self.template_index += 1;
-    self.template_index
+    loop {
+      self.template_index += 1;
+      if !self
+        .names
+        .0
+        .contains(&Atom::from(format!("$$_tpl_{}", self.template_index)))
+      {
+        return self.template_index;
+      }
+    }
+  }
+
+  /// Keep user bindings accessible by their original names in eval and REPLs.
+  fn local(&self, name: &str) -> Ident {
+    if !self.names.0.contains(&Atom::from(name)) {
+      return identifier(name);
+    }
+    let mut index = 1;
+    loop {
+      let candidate = format!("{name}{index}");
+      if !self.names.0.contains(&Atom::from(candidate.as_str())) {
+        return identifier(&candidate);
+      }
+      index += 1;
+    }
   }
 
   /// An element can become a string if it is an HTML element that is not
@@ -590,6 +605,45 @@ impl JsxPrecompile {
   /// `children` attribute, which the runtime renders as the content. A void
   /// element, such as `img`, has no closing tag, so it must not have children.
   fn is_template_element(&self, element: &JSXElement) -> bool {
+    if !self.can_write_tag(element) {
+      return false;
+    }
+    // A runtime child only sees SVG mode if the renderer also sees the
+    // SVG root. Keep a template only when the entire subtree is safe.
+    !matches!(&element.opening.name, JSXElementName::Ident(id) if id.sym == "svg") || self.can_write_svg(element)
+  }
+
+  fn can_write_svg(&self, element: &JSXElement) -> bool {
+    if matches!(&element.opening.name, JSXElementName::Ident(id) if id.sym == "foreignObject") {
+      return false;
+    }
+    for attr in &element.opening.attrs {
+      if let JSXAttrOrSpread::JSXAttr(attr) = attr {
+        let name = prop_name(attr);
+        // Unknown mixed-case names must not be blindly lowercased in SVG.
+        if name != name.to_lowercase()
+          && html_attribute_name(&name) == name.to_lowercase()
+          && !self.dynamic_props.contains(&name)
+        {
+          return false;
+        }
+      }
+    }
+    element.children.iter().all(|child| match child {
+      JSXElementChild::JSXText(_) => true,
+      JSXElementChild::JSXElement(child) => self.can_write_tag(child) && self.can_write_svg(child),
+      JSXElementChild::JSXExprContainer(container) => match &container.expr {
+        JSXExpr::JSXEmptyExpr(_) => true,
+        JSXExpr::Expr(expr) => matches!(
+          &**expr,
+          Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Bool(_) | Lit::Null(_))
+        ),
+      },
+      _ => false,
+    })
+  }
+
+  fn can_write_tag(&self, element: &JSXElement) -> bool {
     let opening = &element.opening;
     let JSXElementName::Ident(ident) = &opening.name else {
       return false;
@@ -602,7 +656,10 @@ impl JsxPrecompile {
     }
     // The renderer propagates the selected value to option descendants and
     // writes textarea values as children.
-    if matches!(ident.sym.as_str(), "select" | "option" | "optgroup" | "textarea") {
+    if matches!(
+      ident.sym.as_str(),
+      "select" | "option" | "optgroup" | "textarea" | "script" | "style"
+    ) {
       return false;
     }
     let mut names = HashSet::new();
@@ -613,22 +670,32 @@ impl JsxPrecompile {
       let name = prop_name(attr);
       if matches!(
         name.as_str(),
-        "dangerouslySetInnerHTML" | "children" | "defaultChecked" | "defaultValue"
-      ) || (name == "key" && attr.value.is_none())
+        "dangerouslySetInnerHTML" | "children" | "defaultChecked" | "defaultValue" | "__self" | "__source" | "key"
+      ) || name.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
       {
         return false;
       }
       let html = html_attribute_name(&name);
-      // The runtime handles enumerated boolean values and nullish omission.
-      if (html.starts_with("aria-") || html.starts_with("data-") || matches!(html.as_str(), "draggable" | "spellcheck"))
-        && attr
+      // Object-valued props, including URL, class and style, depend on
+      // renderer semantics. Keep the explicit jsxAttr hook for opted-in names.
+      let enumerated =
+        html.starts_with("aria-") || html.starts_with("data-") || matches!(html.as_str(), "draggable" | "spellcheck");
+      if enumerated || (!self.dynamic_props.contains(&name) && name != "ref") {
+        if BOOLEAN_ATTRIBUTES.contains(&html.as_str()) {
+          // Preact serializes 0 and the empty string as present attributes.
+          // Only bare and literal boolean props are unambiguous in HTML.
+          if let Some(value) = &attr.value
+            && !matches!(attr_value_expr(value), Some(Expr::Lit(Lit::Bool(_))))
+          {
+            return false;
+          }
+        } else if attr
           .value
           .as_ref()
-          .and_then(attr_value_expr)
-          .and_then(|expr| literal_text(&expr))
-          .is_none()
-      {
-        return false;
+          .is_none_or(|value| attr_value_expr(value).is_none_or(|expr| literal_text(&expr).is_none()))
+        {
+          return false;
+        }
       }
       if !names.insert(html) {
         return false;
@@ -639,53 +706,24 @@ impl JsxPrecompile {
 
   fn attr_call(&mut self, name: String, value: Expr) -> Expr {
     self.uses_attr = true;
-    call(ATTR_FUNCTION, vec![string_expr(name), value], DUMMY_SP)
+    call(self.local(ATTR_FUNCTION), vec![string_expr(name), value], DUMMY_SP)
   }
 
-  /// The renderer recursively renders arrays. Passing one to jsxEscape
-  /// instead mutates its entries and causes strings to be escaped twice.
-  fn escaped(&mut self, value: Expr) -> Expr {
+  /// The template runtime treats plain slots as already escaped text. A
+  /// child list delegates unknown values to normal rendering without eager
+  /// coercion, global helpers or mutating the caller's arrays.
+  fn template_child(&mut self, value: Expr) -> Expr {
     match value {
-      Expr::Array(_) => value,
+      Expr::Array(_) | Expr::Lit(Lit::Null(_) | Lit::Num(_) | Lit::BigInt(_)) => value,
       Expr::Lit(Lit::Str(_)) => {
         self.uses_escape = true;
-        call(ESCAPE_FUNCTION, vec![value], DUMMY_SP)
+        call(self.local(ESCAPE_FUNCTION), vec![value], DUMMY_SP)
       }
-      Expr::Lit(_) => value,
-      _ => {
-        self.uses_escape = true;
-        self.uses_child = true;
-        call(CHILD_FUNCTION, vec![value], DUMMY_SP)
-      }
-    }
-  }
-
-  /// Evaluate the child once, in its original scope (it may contain await).
-  fn child_helper(&self) -> Stmt {
-    let value = identifier("value");
-    let is_array = Expr::Member(MemberExpr {
-      span: DUMMY_SP,
-      obj: Box::new(Expr::Ident(Ident::new("Array".into(), DUMMY_SP, self.unresolved))),
-      prop: MemberProp::Ident(IdentName::new("isArray".into(), DUMMY_SP)),
-    });
-    let body = Expr::Cond(CondExpr {
-      span: DUMMY_SP,
-      test: Box::new(Expr::Call(CallExpr {
-        callee: Callee::Expr(Box::new(is_array)),
-        args: vec![argument(Expr::Ident(value.clone()))],
-        ..Default::default()
-      })),
-      cons: Box::new(Expr::Ident(value.clone())),
-      alt: Box::new(call(ESCAPE_FUNCTION, vec![Expr::Ident(value.clone())], DUMMY_SP)),
-    });
-    const_declaration(
-      Pat::Ident(identifier(CHILD_FUNCTION).into()),
-      Expr::Arrow(ArrowExpr {
-        params: vec![Pat::Ident(value.into())],
-        body: Box::new(ArrowFunctionBody::Expr(Box::new(body))),
-        ..Default::default()
+      _ => Expr::Array(ArrayLit {
+        span: DUMMY_SP,
+        elems: vec![Some(argument(value))],
       }),
-    )
+    }
   }
 
   fn template_call(&mut self, index: usize, parts: TemplateParts, span: Span) -> Expr {
@@ -693,7 +731,7 @@ impl JsxPrecompile {
     self.uses_template = true;
     let mut args = vec![Expr::Ident(identifier(&format!("$$_tpl_{index}")))];
     args.extend(parts.values);
-    call(TEMPLATE_FUNCTION, args, span)
+    call(self.local(TEMPLATE_FUNCTION), args, span)
   }
 
   /// Merges adjacent text, and literal strings and numbers, into one text
@@ -760,8 +798,15 @@ impl JsxPrecompile {
       self.write_element(element, &mut parts);
       self.template_call(index, parts, element.span)
     } else {
-      self.jsx_call(element)
+      self.runtime_element(element)
     }
+  }
+
+  /// Components can inspect any nested prop or child before rendering it.
+  fn runtime_element(&mut self, element: &JSXElement) -> Expr {
+    let mut result = self.jsx_call(element);
+    result.visit_mut_children_with(&mut RuntimeValues(self));
+    result
   }
 
   /// `_jsx(type, props, key)` for an element that cannot become a string, as
@@ -826,7 +871,7 @@ impl JsxPrecompile {
     let mut args = vec![element_type, Expr::Object(ObjectLit { span: DUMMY_SP, props })];
     if key_after_spread {
       self.uses_create_element = true;
-      return call(CREATE_ELEMENT_FUNCTION, args, element.span);
+      return call(self.local(CREATE_ELEMENT_FUNCTION), args, element.span);
     }
     match keys.len() {
       0 => {}
@@ -837,7 +882,7 @@ impl JsxPrecompile {
       })),
     }
     self.uses_jsx = true;
-    call(JSX_FUNCTION, args, element.span)
+    call(self.local(JSX_FUNCTION), args, element.span)
   }
 
   /// The `children` prop of a runtime call: one value, an array, or `None`.
@@ -876,7 +921,7 @@ impl JsxPrecompile {
           _ => values.push(argument(*expr.clone())),
         },
         JSXElementChild::JSXExprContainer(_) => {}
-        JSXElementChild::JSXElement(element) => values.push(argument(self.convert_element(element))),
+        JSXElementChild::JSXElement(element) => values.push(argument(self.jsx_call(element))),
         JSXElementChild::JSXFragment(fragment) => values.push(argument(self.fragment_child(fragment))),
         JSXElementChild::JSXSpreadChild(spread) => values.push(spread_argument(spread)),
       }
@@ -892,9 +937,9 @@ impl JsxPrecompile {
     self.uses_fragment = true;
     self.uses_jsx = true;
     call(
-      JSX_FUNCTION,
+      self.local(JSX_FUNCTION),
       vec![
-        Expr::Ident(identifier(FRAGMENT)),
+        Expr::Ident(self.local(FRAGMENT)),
         Expr::Object(ObjectLit { span: DUMMY_SP, props }),
       ],
       fragment.span,
@@ -911,7 +956,7 @@ impl JsxPrecompile {
           expr: JSXExpr::Expr(expr),
           ..
         }) => {
-          let value = self.escaped(*expr);
+          let value = self.template_child(*expr);
           parts.push_value(value);
         }
         JSXElementChild::JSXElement(element) => self.write_element(&element, parts),
@@ -933,7 +978,7 @@ impl JsxPrecompile {
   /// string is written as a `_jsx()` call value.
   fn write_element(&mut self, element: &JSXElement, parts: &mut TemplateParts) {
     if !self.is_template_element(element) {
-      let value = self.jsx_call(element);
+      let value = self.runtime_element(element);
       parts.push_value(value);
       return;
     }
@@ -993,29 +1038,15 @@ impl JsxPrecompile {
       Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment.clone()),
       Some(JSXAttrValue::JSXExprContainer(_)) => return,
     };
-    // Frameworks treat `key` and `ref` differently, so they always go to
-    // `jsxAttr()`, whatever their value is.
-    if name == "key" || name == "ref" {
+    if name == "ref" {
       parts.push_str(" ");
       let value = self.attr_call(name, value);
       parts.push_value(value);
       return;
     }
-    // A boolean attribute is present if its value is truthy, whether the
-    // value is a literal or is only known at runtime.
     if BOOLEAN_ATTRIBUTES.contains(&name.as_str()) {
-      match literal_truthiness(&value) {
-        Some(true) => parts.push_str(&format!(" {}", escape_html(&name))),
-        Some(false) => {}
-        None => {
-          parts.push_str(" ");
-          parts.push_value(Expr::Cond(CondExpr {
-            span: DUMMY_SP,
-            test: Box::new(value),
-            cons: Box::new(string_expr(name)),
-            alt: Box::new(string_expr("")),
-          }));
-        }
+      if matches!(value, Expr::Lit(Lit::Bool(Bool { value: true, .. }))) {
+        parts.push_str(&format!(" {}", escape_html(&name)));
       }
       return;
     }
@@ -1090,7 +1121,7 @@ impl JsxPrecompile {
           .map(|(local, imported)| {
             ImportSpecifier::Named(ImportNamedSpecifier {
               span: DUMMY_SP,
-              local: identifier(local),
+              local: self.local(local),
               imported: Some(ModuleExportName::Ident(identifier(imported))),
               is_type_only: false,
             })
@@ -1121,7 +1152,7 @@ impl JsxPrecompile {
             ObjectPatProp::KeyValue(KeyValuePatProp {
               key: PropName::Ident(IdentName::new(imported.into(), DUMMY_SP)),
               value: Box::new(Pat::Ident(BindingIdent {
-                id: identifier(local),
+                id: self.local(local),
                 type_ann: None,
               })),
             })
@@ -1156,15 +1187,9 @@ impl JsxPrecompile {
   /// The declarations of the templates, in the order they were completed.
   fn template_declarations(&self) -> Vec<Stmt> {
     self
-      .uses_child
-      .then(|| self.child_helper())
-      .into_iter()
-      .chain(
-        self
-          .templates
-          .iter()
-          .map(|(index, strings)| template_declaration(*index, strings)),
-      )
+      .templates
+      .iter()
+      .map(|(index, strings)| template_declaration(*index, strings))
       .collect()
   }
 }
@@ -1222,6 +1247,22 @@ fn runs_code(item: &ModuleItem) -> bool {
   }
 }
 
+/// Keep the vnode boundary through branches, arrays and JSX-valued props.
+struct RuntimeValues<'a>(&'a mut JsxPrecompile);
+
+impl VisitMut for RuntimeValues<'_> {
+  noop_visit_mut_type!();
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    match expr {
+      Expr::JSXElement(element) => *expr = self.0.jsx_call(element),
+      Expr::JSXFragment(fragment) => *expr = self.0.fragment_child(fragment),
+      _ => {}
+    }
+    expr.visit_mut_children_with(self);
+  }
+}
+
 impl VisitMut for JsxPrecompile {
   noop_visit_mut_type!();
 
@@ -1229,6 +1270,7 @@ impl VisitMut for JsxPrecompile {
   /// before the first item that runs code, and imports the runtime after the
   /// directives.
   fn visit_mut_module(&mut self, module: &mut Module) {
+    module.visit_with(&mut self.names);
     module.visit_mut_children_with(self);
     let directives = module
       .body
@@ -1249,6 +1291,7 @@ impl VisitMut for JsxPrecompile {
   /// Converts the JSX, then requires the runtime and declares the templates
   /// after the directives.
   fn visit_mut_script(&mut self, script: &mut Script) {
+    script.visit_with(&mut self.names);
     script.visit_mut_children_with(self);
     let directives = script
       .body

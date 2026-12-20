@@ -19,11 +19,12 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::{Atom, Wtf8Atom};
+use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::is_maybe_branch_directive;
-use swc_ecma_visit::{Visit, VisitMut, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
 use crate::type_only::{entity_root, refers_to_type_only, type_only_names};
@@ -44,14 +45,24 @@ use crate::type_only::{entity_root, refers_to_type_only, type_only_names};
 /// them in order with the imports. A string that becomes the first statement
 /// after the directives is wrapped in parentheses, so that it does not become a
 /// directive.
-pub(crate) struct StripExports;
+pub(crate) struct StripExports<'a>(pub &'a SingleThreadedComments);
 
-impl VisitMut for StripExports {
+impl VisitMut for StripExports<'_> {
   fn visit_mut_module(&mut self, module: &mut Module) {
     module.body = mem::take(&mut module.body)
       .into_iter()
       .filter_map(|item| match item {
-        ModuleItem::ModuleDecl(declaration) => strip_export(declaration),
+        ModuleItem::ModuleDecl(declaration) => {
+          let span = declaration.span();
+          let item = strip_export(declaration)?;
+          // Leading comments can include a banner from an erased import.
+          // Keep them on the declaration when its export keyword disappears.
+          let target = item.span();
+          if !target.is_dummy() && span.lo != target.lo {
+            self.0.move_leading(span.lo, target.lo);
+          }
+          Some(item)
+        }
         item => Some(item),
       })
       .collect();
@@ -77,6 +88,42 @@ pub(crate) fn guard_directive(first: Option<&mut Stmt>) {
       span: expr.span(),
       expr,
     });
+  }
+}
+
+/// Preserve each function's original directive boundary across type
+/// erasure. Methods and block-bodied arrows use FunctionBody as well.
+#[derive(Default)]
+pub(crate) struct FunctionDirectives(HashMap<Span, usize>);
+
+impl FunctionDirectives {
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+}
+
+impl Visit for FunctionDirectives {
+  noop_visit_type!();
+
+  fn visit_function_body(&mut self, body: &FunctionBody) {
+    let count = body
+      .stmts
+      .iter()
+      .take_while(|stmt| is_maybe_branch_directive(stmt))
+      .count();
+    if body.stmts[count..].iter().any(|stmt| matches!(stmt, Stmt::Expr(_))) {
+      self.0.insert(body.span, count);
+    }
+    body.visit_children_with(self);
+  }
+}
+
+impl VisitMut for FunctionDirectives {
+  fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
+    if let Some(&count) = self.0.get(&body.span) {
+      guard_directive(body.stmts.get_mut(count));
+    }
+    body.visit_mut_children_with(self);
   }
 }
 
@@ -156,18 +203,22 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 /// values at the time of loading, not live bindings. A string that becomes the
 /// first statement after the directives is wrapped in parentheses, so that it
 /// does not become a directive.
-pub(crate) struct ImportsToVarDecls {
+pub(crate) struct ImportsToVarDecls<'a> {
+  pub comments: Option<&'a SingleThreadedComments>,
   pub emptied: EmptiedDeclarations,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
 }
 
-impl VisitMut for ImportsToVarDecls {
+impl VisitMut for ImportsToVarDecls<'_> {
   fn visit_mut_module(&mut self, module: &mut Module) {
     let directives = self.directives.min(module.body.len());
     // An explicit type import disappears here, before SWC can use it
     // to recognize an erased default export.
     let types = type_only_names(&module.body);
+    if let Some(comments) = self.comments {
+      self.move_import_comments(module, comments, &types);
+    }
     let mut loads = vec![];
     let mut body = Vec::with_capacity(module.body.len());
     for item in mem::take(&mut module.body) {
@@ -206,35 +257,120 @@ impl VisitMut for ImportsToVarDecls {
   }
 }
 
-impl ImportsToVarDecls {
-  fn import_to_statement(&self, mut import: ImportDecl) -> Option<Stmt> {
-    let is_type_only = |specifier: &ImportSpecifier| {
-      matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)
-        || self.type_uses.contains(&specifier.local().to_id())
+impl ImportsToVarDecls<'_> {
+  fn remove_specifier(&self, specifier: &ImportSpecifier) -> bool {
+    matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)
+      || self.type_uses.contains(&specifier.local().to_id())
+  }
+
+  fn remove_import(&self, import: &ImportDecl) -> bool {
+    import.type_only || (!self.emptied.keep_imports && is_emptied(&import.specifiers, |s| self.remove_specifier(s)))
+  }
+
+  // Skip declarations that cannot carry comments after type and export removal.
+  fn is_erased(&self, item: &ModuleItem, types: &HashSet<Atom>) -> bool {
+    match item {
+      ModuleItem::Stmt(Stmt::Decl(decl)) => crate::type_only::is_type_only_decl(decl),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => {
+        export.src.is_none()
+          || export.type_only
+          || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export))
+      }
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => refers_to_type_only(&export.expr, types),
+      ModuleItem::ModuleDecl(declaration) => crate::type_only::is_type_only_declaration(declaration),
+      _ => false,
+    }
+  }
+
+  /// Comments on syntax that disappears must move with the generated load.
+  /// Index comment positions once, including those on braces and commas.
+  fn move_import_comments(&self, module: &Module, comments: &SingleThreadedComments, types: &HashSet<Atom>) {
+    let mut positions = {
+      let (leading, trailing) = comments.borrow_all();
+      leading.keys().chain(trailing.keys()).copied().collect::<Vec<_>>()
     };
-    if import.type_only || (is_emptied(&import.specifiers, is_type_only) && !self.emptied.keep_imports) {
+    if positions.is_empty() {
+      return;
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    let mut pending = Vec::<Comment>::new();
+    let mut last = module.span;
+    for item in &module.body {
+      let span = item.span();
+      if span.is_dummy() {
+        continue;
+      }
+      if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item {
+        let remove = self.remove_import(import);
+        let start = positions.partition_point(|pos| *pos < span.lo);
+        for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
+          if !remove && (pos == span.lo || pos == span.hi || pos >= import.src.span.lo) {
+            continue;
+          }
+          let mut attached = comments.take_leading(pos).unwrap_or_default();
+          attached.extend(comments.take_trailing(pos).unwrap_or_default());
+          if !remove
+            && let Some(local) = import
+              .specifiers
+              .iter()
+              .find(|s| !self.remove_specifier(s) && s.span().lo <= pos && pos <= s.span().hi)
+          {
+            comments.add_leading_comments(local.local().span.lo, attached);
+          } else {
+            pending.extend(attached);
+          }
+        }
+        if remove {
+          continue;
+        }
+      } else if self.is_erased(item, types) {
+        continue;
+      }
+      if !pending.is_empty() {
+        pending.extend(comments.take_leading(span.lo).unwrap_or_default());
+        pending.sort_by_key(|comment| comment.span.lo);
+        comments.add_leading_comments(span.lo, mem::take(&mut pending));
+      }
+      last = span;
+    }
+    if !pending.is_empty() {
+      pending.sort_by_key(|comment| comment.span.lo);
+      comments.add_trailing_comments(last.hi, pending);
+    }
+  }
+
+  fn import_to_statement(&self, mut import: ImportDecl) -> Option<Stmt> {
+    if self.remove_import(&import) {
       return None;
     }
-    import.specifiers.retain(|specifier| !is_type_only(specifier));
+    import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
     Some(import_to_statement(import))
   }
 }
 
-/// The names that the code uses in types, e.g. `Foo` in `let x: Foo`, but not
-/// as values. The declarations of imports are not uses.
-pub(crate) fn names_used_only_in_types(body: &[ModuleItem], jsx_roots: &[Atom]) -> HashSet<Id> {
+/// Remove type references and, outside the REPL, unused assignments before
+/// selecting the module kind. Only a live alias keeps its target alive.
+pub(crate) fn imports_to_remove(
+  body: &[ModuleItem],
+  jsx_roots: &[Atom],
+  types: &HashSet<Atom>,
+  repl: bool,
+) -> HashSet<Id> {
   let mut all_uses = Uses::default();
   let mut values = ValueUses::default();
-  let mut aliases = HashMap::new();
   for item in body {
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => continue,
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
+        if !repl {
+          all_uses.0.insert(import.id.to_id());
+        }
         if let TsModuleRef::TsEntityName(name) = &import.module_ref {
           let root = entity_root(name).to_id();
           all_uses.0.insert(root.clone());
-          if !import.is_type_only {
-            aliases.insert(import.id.to_id(), root);
+          if !import.is_type_only && !types.contains(&import.id.sym) {
+            values.aliases.insert(import.id.to_id(), root);
           }
         }
         if import.is_export && !import.is_type_only {
@@ -252,13 +388,14 @@ pub(crate) fn names_used_only_in_types(body: &[ModuleItem], jsx_roots: &[Atom]) 
   let is_factory = |id: &Id| {
     (values.has_jsx && jsx_roots.first() == Some(&id.0)) || (values.has_fragment && jsx_roots.get(1) == Some(&id.0))
   };
-  let mut live: Vec<_> = aliases
+  let mut live: Vec<_> = values
+    .aliases
     .keys()
     .filter(|id| !all_uses.0.contains(*id) || values.ids.contains(*id) || is_factory(id))
     .cloned()
     .collect();
   while let Some(alias) = live.pop() {
-    if let Some(root) = aliases.remove(&alias)
+    if let Some(root) = values.aliases.remove(&alias)
       && values.ids.insert(root.clone())
     {
       live.push(root);
@@ -278,9 +415,29 @@ impl Visit for Uses {
   }
 }
 
+fn erased_member(member: &ClassMember) -> bool {
+  match member {
+    ClassMember::ClassProp(prop) => prop.declare || prop.is_abstract,
+    ClassMember::Method(method) => method.is_abstract || method.function.body.is_none(),
+    ClassMember::AutoAccessor(accessor) => accessor.is_abstract,
+    _ => false,
+  }
+}
+
+/// Let SWC see the same runtime keys when it decides which ES imports to keep.
+pub(crate) struct RemoveErasedMembers;
+
+impl VisitMut for RemoveErasedMembers {
+  fn visit_mut_class(&mut self, class: &mut Class) {
+    class.body.retain(|member| !erased_member(member));
+    class.visit_mut_children_with(self);
+  }
+}
+
 /// Runtime references after excluding ambient declarations and type exports.
 #[derive(Default)]
 struct ValueUses {
+  aliases: HashMap<Id, Id>,
   ids: HashSet<Id>,
   has_jsx: bool,
   has_fragment: bool,
@@ -310,6 +467,12 @@ impl Visit for ValueUses {
     }
   }
 
+  fn visit_class_member(&mut self, member: &ClassMember) {
+    if !erased_member(member) {
+      member.visit_children_with(self);
+    }
+  }
+
   fn visit_named_export(&mut self, export: &NamedExport) {
     if !export.type_only && export.src.is_none() {
       for specifier in &export.specifiers {
@@ -326,7 +489,12 @@ impl Visit for ValueUses {
     if !import.is_type_only
       && let TsModuleRef::TsEntityName(name) = &import.module_ref
     {
-      self.visit_ident(entity_root(name));
+      // Namespace-local assignments are edges too. Their declarations
+      // alone do not evaluate a property of the imported module.
+      self.aliases.insert(import.id.to_id(), entity_root(name).to_id());
+      if import.is_export {
+        self.ids.insert(import.id.to_id());
+      }
     }
   }
 }
@@ -439,7 +607,10 @@ fn await_import(
       raw: None,
     }))),
   }];
-  if let Some(attributes) = attributes {
+  if let Some(mut attributes) = attributes {
+    if attributes.span.hi == declaration.hi {
+      attributes.span = attributes.span.shrink_to_lo();
+    }
     args.push(ExprOrSpread {
       spread: None,
       expr: Box::new(Expr::Object(ObjectLit {

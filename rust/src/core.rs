@@ -18,7 +18,10 @@
 use anyhow::{Error, Result};
 use base64::Engine;
 use swc_ext::swc::ast::{Module, Program, Script};
-use swc_ext::swc::codegen::{text_writer::JsWriter, Config, Emitter};
+use swc_ext::swc::codegen::{
+  Config, Emitter,
+  text_writer::{JsWriter, WriteJs, omit_trailing_semi},
+};
 use swc_ext::swc::common::util::take::Take;
 use swc_ext::{
   EmitOptions, ModuleSpecifier, ParseParams, ParsedSource, ProgramRef, SourceMapOption, SourceMapSettings,
@@ -127,7 +130,12 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
     .with_omit_last_semi(options.omit_last_semi)
     .with_target(options.target)
     .with_emit_assert_for_import_attributes(options.emit_assert_for_import_attributes);
-  let swc_comments = parsed_source.comments().to_single_threaded();
+  let writer: Box<dyn WriteJs + '_> = if options.omit_last_semi {
+    Box::new(omit_trailing_semi(writer))
+  } else {
+    writer
+  };
+  let swc_comments = parsed_source.comments().for_emit();
   let mut emitter = Emitter {
     cfg: config,
     comments: if options.keep_comments {
@@ -142,15 +150,13 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
     ProgramRef::Module(module) => emitter.emit_module(module)?,
     ProgramRef::Script(script) => emitter.emit_script(script)?,
   };
-  let mut code = String::from_utf8(buffer.to_vec()).map_err(Error::msg)?;
-  if options.omit_last_semi && code.ends_with(";") {
-    code.truncate(code.len() - 1);
-  }
+  drop(emitter);
+  let mut code = String::from_utf8(buffer).map_err(Error::msg)?;
   let source_map: Option<String> = if options.source_map != SourceMapOption::None {
     let source_map_settings = SourceMapSettings {
       inline_sources: options.inline_sources,
     };
-    let buffer = source_map_settings.encode(&source_map, &source_map_buffer)?;
+    let buffer = source_map_settings.encode_output(&source_map, &mut source_map_buffer, &code)?;
     if options.source_map == SourceMapOption::Inline {
       if !code.ends_with("\n") {
         code.push('\n');

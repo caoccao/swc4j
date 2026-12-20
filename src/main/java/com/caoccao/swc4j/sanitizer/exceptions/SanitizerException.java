@@ -245,8 +245,12 @@ public final class SanitizerException extends Exception {
                 int offset = codeString.startsWith("\uFEFF") ? 1 : 0;
                 if (start >= 0 && start <= end && end <= codeString.length() - offset) {
                     int length = Math.min(end - start, MAX_SOURCE_LENGTH);
-                    String source = codeString.substring(offset + start, offset + start + length);
-                    detailedMessage += "\nSource: " + source.replace("\r", "\\r").replace("\n", "\\n");
+                    int limit = offset + start + length;
+                    if (length > 0 && limit < offset + end && Character.isSurrogatePair(codeString.charAt(limit - 1), codeString.charAt(limit))) {
+                        limit--;
+                    }
+                    String source = codeString.substring(offset + start, limit);
+                    detailedMessage += "\nSource: " + source.replace("\r", "\\r").replace("\n", "\\n").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
                 }
             }
             detailedMessage = detailedMessage

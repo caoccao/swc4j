@@ -87,23 +87,6 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
     }
 
     @Test
-    public void testParseRaw() {
-        assertThat(Swc4jAstBigInt.parseRaw("")).isEqualTo(BigInteger.ZERO);
-        assertThat(Swc4jAstBigInt.parseRaw(null)).isEqualTo(BigInteger.ZERO);
-        assertThat(Swc4jAstBigInt.parseRaw("1_000n")).isEqualTo(BigInteger.valueOf(1000));
-        assertThat(Swc4jAstBigInt.parseRaw("0xF_Fn")).isEqualTo(BigInteger.valueOf(255));
-        assertThat(Swc4jAstBigInt.parseRaw("0B101n")).isEqualTo(BigInteger.valueOf(5));
-        assertThat(Swc4jAstBigInt.parseRaw("0o77n")).isEqualTo(BigInteger.valueOf(63));
-        assertThat(Swc4jAstBigInt.parseRaw("0n")).isEqualTo(BigInteger.ZERO);
-        // Malformed text is an error, not another number.
-        for (String raw : List.of("123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n", "01n", "0_1n", "0x-1n", "0x+fn", "١n", "0xGn", "0b2n")) {
-            assertThatThrownBy(() -> Swc4jAstBigInt.parseRaw(raw))
-                    .as(raw)
-                    .isInstanceOf(NumberFormatException.class);
-        }
-    }
-
-    @Test
     public void testPluginEdits() throws Swc4jCoreException {
         for (boolean minify : new boolean[]{true, false}) {
             var options = new Swc4jTransformOptions().setMinify(minify).setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
@@ -112,17 +95,47 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
                 nodes.get(0).setRaw("123n");
                 nodes.get(1).setValue(BigInteger.ONE);
                 nodes.get(2).setValue(BigInteger.ZERO);
-                assertThat(nodes.get(2).getSign()).isEqualTo(Swc4jAstBigIntSign.NoSign);
-                var node = nodes.get(3);
-                assertThatThrownBy(() -> node.setRaw("1__2n")).isInstanceOf(NumberFormatException.class);
-                assertThatThrownBy(() -> node.setValue(BigInteger.valueOf(-1))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unary minus");
-                assertThat(node.getRaw()).contains("42n");
-                assertThat(node.getValue()).isEqualTo(BigInteger.valueOf(42));
-                assertThat(node.getSign()).isEqualTo(Swc4jAstBigIntSign.Plus);
                 nodes.get(4).getParent().replaceNode(nodes.get(4), Swc4jAstBigInt.create().setValue(BigInteger.TEN));
                 return true;
             });
             assertThat(swc4j.transform("[0n,0n,1n,42n,0n];", options).getCode()).isEqualToIgnoringWhitespace("[123n,1n,0n,42n,10n];");
+            for (String invalid : List.of("1__2n", "-1n")) {
+                options.setPluginHost(program -> {
+                    var node = program.find(Swc4jAstBigInt.class).get(0);
+                    if (invalid.startsWith("-")) {
+                        node.setValue(BigInteger.ONE.negate());
+                    } else {
+                        node.setRaw(invalid);
+                    }
+                    return true;
+                });
+                assertThatThrownBy(() -> swc4j.transform("42n;", options)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("Invalid BigInt");
+            }
+        }
+    }
+
+    @Test
+    public void testRejectNegativeLiteral() throws Swc4jCoreException {
+        String code = "const a = [3n - 2n, - -2n, 2n ** 3n];";
+        for (boolean minify : new boolean[]{true, false}) {
+            var options = new Swc4jTransformOptions().setMinify(minify).setSourceMap(Swc4jSourceMapOption.None);
+            for (boolean replace : new boolean[]{true, false}) {
+                options.setPluginHost(program -> {
+                    var node = program.find(Swc4jAstBigInt.class).get(1);
+                    if (replace) {
+                        node.getParent().replaceNode(node, Swc4jAstBigInt.create(Swc4jAstBigIntSign.Minus, "2n"));
+                    } else {
+                        node.setSign(Swc4jAstBigIntSign.Minus);
+                    }
+                    return true;
+                });
+                assertThatThrownBy(() -> swc4j.transform(code, options))
+                        .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("unary minus");
+            }
+            options.setPluginHost(program -> true);
+            String output = swc4j.transform(code, options).getCode();
+            assertThat(output).isEqualToIgnoringWhitespace(code);
+            swc4j.parse(output, jsScriptParseOptions);
         }
     }
 
@@ -195,5 +208,31 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
         assertThat(bigInt.getValue()).isEqualTo(BigInteger.ZERO);
         assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.NoSign);
         assertSpan(code, script);
+    }
+
+    @Test
+    public void testZeroSpelling() throws Swc4jCoreException {
+        var options = new Swc4jTransformOptions().setSourceMap(Swc4jSourceMapOption.None);
+        options.setPluginHost(program -> {
+            var nodes = program.find(Swc4jAstBigInt.class);
+            nodes.get(0).getParent().replaceNode(nodes.get(0), Swc4jAstBigInt.create());
+            nodes.get(1).getParent().replaceNode(nodes.get(1), Swc4jAstBigInt.create(""));
+            return true;
+        });
+        String code = "[1n,2n,0x0n];";
+        for (boolean minify : new boolean[]{true, false}) {
+            String output = swc4j.transform(code, options.setMinify(minify)).getCode();
+            var nodes = swc4j.parse(output, jsScriptParseOptions).getProgram().find(Swc4jAstBigInt.class);
+            assertThat(nodes).hasSize(3);
+            for (var node : nodes) {
+                assertThat(node.getValue()).isEqualTo(BigInteger.ZERO);
+                assertThat(node.getSign()).isEqualTo(Swc4jAstBigIntSign.NoSign);
+            }
+            assertThat(nodes.get(0).toString()).isEqualTo("0n");
+            assertThat(nodes.get(1).asString()).isEqualTo("0n");
+            if (!minify) {
+                assertThat(nodes.get(2).toString()).isEqualTo("0x0n");
+            }
+        }
     }
 }

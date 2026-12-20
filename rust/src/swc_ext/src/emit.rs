@@ -92,7 +92,7 @@ pub(crate) fn emit(
   let map = SourceMapSettings {
     inline_sources: options.inline_sources,
   }
-  .encode(source_map, &mappings)?;
+  .encode_output(source_map, &mut mappings, &text)?;
   if options.source_map == SourceMapOption::Separate {
     return Ok(EmittedSourceText {
       text,
@@ -141,7 +141,61 @@ fn source_map_with_text(name: Lrc<FileName>, mut source: String) -> Lrc<SourceMa
   map
 }
 
+/// Give SWC byte-equivalent line breaks when looking up JS locations.
+/// Keep the original file for emission, source content and diagnostics.
+fn corrected_lines(source: &swc_common::SourceFile) -> Option<Lrc<SourceMap>> {
+  source.src.contains(['\u{2028}', '\u{2029}']).then(|| {
+    source_map_with_text(
+      source.name.clone(),
+      source.src.replace(['\u{2028}', '\u{2029}'], "  \n"),
+    )
+  })
+}
+
+pub(crate) fn js_line_map(map: &Lrc<SourceMap>) -> Lrc<SourceMap> {
+  map
+    .files()
+    .first()
+    .and_then(|source| corrected_lines(source))
+    .unwrap_or_else(|| map.clone())
+}
+
 impl SourceMapSettings {
+  /// JsWriter counts CR, LF and CRLF, but treats Unicode separators as
+  /// single UTF-16 columns. Walk its ordered mapping positions and account
+  /// for the missing generated lines without changing any emitted text.
+  pub fn encode_output(self, map: &SourceMap, mappings: &mut [(BytePos, LineCol)], code: &str) -> Result<Vec<u8>> {
+    if code.contains(['\u{2028}', '\u{2029}']) {
+      let mut chars = code.chars().peekable();
+      let (mut line, mut column) = (0, 0);
+      let (mut extra_lines, mut line_start) = (0, 0);
+      for (_, generated) in mappings.iter_mut() {
+        while (line, column) < (generated.line, generated.col) {
+          let Some(c) = chars.next() else { break };
+          match c {
+            '\r' | '\n' => {
+              if c == '\r' {
+                chars.next_if_eq(&'\n');
+              }
+              line += 1;
+              column = 0;
+              line_start = 0;
+            }
+            '\u{2028}' | '\u{2029}' => {
+              extra_lines += 1;
+              column += 1;
+              line_start = column;
+            }
+            _ => column += c.len_utf16() as u32,
+          }
+        }
+        generated.line += extra_lines;
+        generated.col = generated.col.saturating_sub(line_start);
+      }
+    }
+    self.encode(map, mappings)
+  }
+
   /// SWC's line table omits JS line and paragraph separators. For mapping
   /// only, give each separator a newline with the same three-byte footprint
   /// and put the unchanged source back into sourcesContent.
@@ -152,9 +206,7 @@ impl SourceMapSettings {
       .cloned()
       .ok_or_else(|| anyhow::anyhow!("Missing source file"))?;
     let inline_sources = self.inline_sources;
-    let result = if source.src.contains(['\u{2028}', '\u{2029}']) {
-      let text = source.src.replace(['\u{2028}', '\u{2029}'], "  \n");
-      let lines = source_map_with_text(source.name.clone(), text);
+    let result = if let Some(lines) = corrected_lines(&source) {
       let mut result = lines.build_source_map(mappings, None, self);
       if inline_sources && result.get_source_count() > 0 {
         result.set_source_contents(0, Some(source.src.clone()));

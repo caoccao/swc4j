@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.exceptions;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.utils.StringUtils;
 
 /**
  * The type swc4j byte code compiler exception.
@@ -171,18 +172,10 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
      * @return the index of the newline character or end of string
      */
     private int findLineEnd(String source, int position) {
-        if (position >= source.length()) {
-            return source.length();
+        while (position < source.length() && !StringUtils.isLineTerminator(source.charAt(position))) {
+            position++;
         }
-        int end = source.indexOf('\n', position);
-        if (end < 0) {
-            end = source.length();
-        }
-        // Handle \r\n line endings
-        if (end > 0 && source.charAt(end - 1) == '\r') {
-            end--;
-        }
-        return end;
+        return position;
     }
 
     /**
@@ -193,11 +186,10 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
      * @return the index after the preceding newline, or 0 if at the first line
      */
     private int findLineStart(String source, int position) {
-        if (position <= 0) {
-            return 0;
+        while (position > 0 && !StringUtils.isLineTerminator(source.charAt(position - 1))) {
+            position--;
         }
-        int start = source.lastIndexOf('\n', position - 1);
-        return start < 0 ? 0 : start + 1;
+        return position;
     }
 
     /**
@@ -220,7 +212,7 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
      *                  ^^^^^^^
      * </pre>
      * <p>
-     * The number of caret (^) characters corresponds to the span length (end - start).
+     * The caret marks the visible characters of the span on its first line.
      * If the error doesn't start at the beginning of the line, at most 3 words before
      * the error are shown with "..." prefix. At most 5 words after the error end are shown.
      * If the context is truncated, "..." is added at the end.
@@ -244,6 +236,9 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
         int spanLength = Math.max(1, end - start);
         // The parser skips one leading byte order mark when computing spans.
         int offset = sourceCode.startsWith("\uFEFF") ? 1 : 0;
+        if (end < start || end > sourceCode.length() - offset) {
+            return message;
+        }
         int sourceStart = offset + start;
         int lineStart = Math.max(offset, findLineStart(sourceCode, sourceStart));
         int lineEnd = findLineEnd(sourceCode, sourceStart);
@@ -252,22 +247,14 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
         int column = sourceStart - lineStart;
         int errorEndColumn = Math.min(column + spanLength, sourceLine.length());
 
-        // Calculate line number (1-based)
-        int lineNumber = 1;
-        for (int i = offset; i < lineStart; i++) {
-            if (sourceCode.charAt(i) == '\n') {
-                lineNumber++;
-            }
-        }
-
         // Build the formatted message
         StringBuilder sb = new StringBuilder();
         sb.append(message).append("\n");
 
         // Add position, line and column info
         sb.append("  Error at position ").append(start)
-                .append(", line ").append(lineNumber)
-                .append(", column ").append(column + 1).append("\n");
+                .append(", line ").append(span.getLine())
+                .append(", column ").append(span.getColumn()).append("\n");
 
         // Calculate context boundaries based on word counts
         int contextStart = column > 0 ? findContextStart(sourceLine, column, 3) : 0;
@@ -290,16 +277,10 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
 
         // Calculate caret position in the context string (prefix "... " is 4 chars)
         int caretStart = column - contextStart + (hasPrefix ? 4 : 0);
-        int visibleCarets = Math.min(spanLength, contextEnd - column);
-
-        sb.append("  ").append(contextStr).append("\n");
-        sb.append("  ");
-        for (int i = 0; i < caretStart; i++) {
-            sb.append(' ');
-        }
-        for (int i = 0; i < visibleCarets; i++) {
-            sb.append('^');
-        }
+        int visibleCarets = Math.max(1, sourceLine.codePointCount(column, errorEndColumn));
+        sb.append("  ").append(contextStr).append("\n  ");
+        contextStr.substring(0, caretStart).codePoints().forEach(c -> sb.append(c == '\t' ? '\t' : ' '));
+        sb.append("^".repeat(visibleCarets));
 
         return sb.toString();
     }

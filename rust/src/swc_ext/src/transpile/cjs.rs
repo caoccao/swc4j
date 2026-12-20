@@ -27,7 +27,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::parse::ParsedSourceInner;
-use crate::type_only::{HoistedVars, refers_to_type_only, type_only_names};
+use crate::type_only::{HoistedVars, refers_to_type_only};
 
 /// What an import or a re-export with only types, e.g.
 /// `import { type T } from "m"`, becomes: nothing, or a load of the module for
@@ -45,6 +45,7 @@ pub(crate) struct EmptiedDeclarations {
 /// chains, before selecting a loader. Leave actual values of merged names.
 pub(crate) fn filter_assignments(
   module: &mut Module,
+  types: &HashSet<Atom>,
   type_uses: &HashSet<Id>,
   keep_imports: bool,
   source: &ParsedSourceInner,
@@ -66,7 +67,6 @@ pub(crate) fn filter_assignments(
       &source.text,
     )]));
   }
-  let types = type_only_names(&module.body);
   module.body.retain_mut(|item| match item {
     ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
       if import.is_type_only || types.contains(&import.id.sym) {
@@ -76,8 +76,8 @@ pub(crate) fn filter_assignments(
         || !type_uses.contains(&import.id.to_id())
         || (keep_imports && matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)))
     }
-    ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !refers_to_type_only(&export.expr, &types),
-    ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !refers_to_type_only(&export.expr, &types),
+    ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !refers_to_type_only(&export.expr, types),
+    ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !refers_to_type_only(&export.expr, types),
     ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.src.is_none() => {
       export.specifiers.retain(|specifier| !matches!(specifier,
         ExportSpecifier::Named(ExportNamedSpecifier { orig: ModuleExportName::Ident(id), .. }) if types.contains(&id.sym)));
@@ -128,44 +128,69 @@ pub(crate) fn to_commonjs_script(
   module: Module,
   source: &ParsedSourceInner,
   mut references: HashSet<&'static str>,
-  hoist: bool,
   directives: usize,
   unresolved: SyntaxContext,
 ) -> Result<Script, ParseDiagnosticsError> {
-  let diagnostic = |kind, span| ParseDiagnostic::new(kind, span_to_range(span), &source.specifier, &source.text);
+  let diagnostic = |kind, span: Span| {
+    let error = ParseDiagnostic::new(kind, span_to_range(span), &source.specifier, &source.text);
+    if span.is_dummy() {
+      error.without_location()
+    } else {
+      error
+    }
+  };
   let mut diagnostics = vec![];
   let bindings = top_level_bindings(&module);
   let mut body = Vec::with_capacity(module.body.len());
   let mut loads = vec![];
   for item in module.body {
-    let (src, span) = match item {
+    let (src, span, attributes) = match item {
       ModuleItem::Stmt(statement) => {
         body.push(statement);
         continue;
       }
-      ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if import.specifiers.is_empty() => (import.src, import.span),
+      ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if import.phase != ImportPhase::Evaluation => {
+        let phase = if import.phase == ImportPhase::Defer {
+          "Deferred imports"
+        } else {
+          "Source imports"
+        };
+        diagnostics.push(diagnostic(DiagnosticKind::ModuleOnly(phase), import.span));
+        continue;
+      }
+      ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if import.specifiers.is_empty() => {
+        (import.src, import.span, import.with)
+      }
       ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.specifiers.is_empty() => {
         let Some(src) = export.src else { continue };
-        (src, export.span)
+        (src, export.span, export.with)
       }
       ModuleItem::ModuleDecl(declaration) => {
         diagnostics.push(diagnostic(
           DiagnosticKind::Syntax(SyntaxError::ImportExportInScript),
-          declaration.span(),
+          export_span(&declaration, source),
         ));
         continue;
       }
     };
     references.insert("require");
-    let target = if hoist { &mut loads } else { &mut body };
-    target.push(require_statement(*src, span, unresolved));
+    if let Some(attributes) = attributes {
+      diagnostics.push(diagnostic(
+        DiagnosticKind::ModuleOnly("Import attributes"),
+        attributes.span,
+      ));
+      continue;
+    }
+    loads.push(require_statement(*src, span, unresolved));
   }
   for (binding, lexical) in bindings {
     if references.contains(binding.sym.as_str()) || (lexical && WRAPPER_NAMES.contains(&binding.sym.as_str())) {
-      diagnostics.push(diagnostic(
-        DiagnosticKind::ReservedCommonJsName(binding.sym),
-        binding.span,
-      ));
+      let span = if binding.span.is_dummy() {
+        namespace_span(&binding.sym, source, false).unwrap_or(binding.span)
+      } else {
+        binding.span
+      };
+      diagnostics.push(diagnostic(DiagnosticKind::ReservedCommonJsName(binding.sym), span));
     }
   }
   let mut check = ModuleExpressions::default();
@@ -185,6 +210,53 @@ pub(crate) fn to_commonjs_script(
     body,
     shebang: module.shebang,
   })
+}
+
+/// TypeScript emits synthetic `var` bindings for namespaces. Recover the
+/// original export or name from the immutable, pre-transform program.
+fn namespace_span(name: &Atom, source: &ParsedSourceInner, exported: bool) -> Option<Span> {
+  source.program.as_module()?.body.iter().find_map(|item| {
+    let (namespace, span) = match item {
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+        decl: Decl::TsModule(namespace),
+        span,
+      })) => (namespace, *span),
+      ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace))) if !exported => (namespace, namespace.span),
+      _ => return None,
+    };
+    let id = namespace.id.as_ident()?;
+    (&id.sym == name && !namespace.declare).then_some(if exported { span } else { id.span })
+  })
+}
+
+fn export_span(decl: &ModuleDecl, source: &ParsedSourceInner) -> Span {
+  if decl.span().is_dummy()
+    && let ModuleDecl::ExportDecl(ExportDecl {
+      decl: Decl::Var(var), ..
+    }) = decl
+    && let Some(id) = var.decls.first().and_then(|decl| decl.name.as_ident())
+  {
+    return namespace_span(&id.id.sym, source, true).unwrap_or(decl.span());
+  }
+  decl.span()
+}
+
+/// An async script host can execute await but has no module metadata.
+pub(crate) fn check_script_import_meta(
+  module: &Module,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
+  let mut check = ModuleExpressions::default();
+  module.visit_with(&mut check);
+  if let Some((_, span)) = check.errors.into_iter().find(|(feature, _)| *feature == "import.meta") {
+    return Err(ParseDiagnosticsError(vec![ParseDiagnostic::new(
+      DiagnosticKind::ImportMetaInScript,
+      span_to_range(span),
+      &source.specifier,
+      &source.text,
+    )]));
+  }
+  Ok(())
 }
 
 #[derive(Default)]
@@ -213,6 +285,13 @@ impl Visit for ModuleExpressions {
       self.errors.push(("Top-level await", expr.span));
     }
     expr.visit_children_with(self);
+  }
+
+  fn visit_using_decl(&mut self, decl: &UsingDecl) {
+    if decl.is_await && !self.in_function {
+      self.errors.push(("Top-level await using", decl.span));
+    }
+    decl.visit_children_with(self);
   }
 
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
@@ -293,13 +372,7 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
   let id = import.id;
   let init = match import.module_ref {
     TsModuleRef::TsEntityName(name) => entity_name_to_expr(name),
-    TsModuleRef::TsExternalModuleRef(module_ref) => require_call(
-      Str {
-        span: module_ref.span,
-        ..module_ref.expr
-      },
-      unresolved,
-    ),
+    TsModuleRef::TsExternalModuleRef(module_ref) => require_call(module_ref.expr, unresolved),
   };
   body.push(
     Stmt::Decl(Decl::Var(Box::new(VarDecl {
@@ -308,7 +381,8 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
       kind: VarDeclKind::Const,
       declare: false,
       decls: vec![VarDeclarator {
-        span: import.span,
+        // Only the outer declaration owns a trailing comment.
+        span: id.span,
         name: Pat::Ident(BindingIdent {
           id: id.clone(),
           type_ann: None,
@@ -319,11 +393,45 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
     })))
     .into(),
   );
-  if import.is_export {
+  if import.is_export && id.sym == "__proto__" {
+    body.push(define_proto_export(id, unresolved).into());
+  } else if import.is_export {
     let exports = member(ident("exports", DUMMY_SP, unresolved), id.sym.clone(), id.span);
     let value = Box::new(ident(id.sym.as_str(), id.span, id.ctxt));
     body.push(assign(exports, value, DUMMY_SP).into());
   }
+}
+
+/// An assignment to exports.__proto__ would call the inherited setter.
+fn define_proto_export(id: Ident, unresolved: SyntaxContext) -> Stmt {
+  let property = |name: &str, value: Expr| {
+    PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+      key: PropName::Ident(IdentName::new(name.into(), DUMMY_SP)),
+      value: Box::new(value),
+    })))
+  };
+  let descriptor = ObjectLit {
+    span: DUMMY_SP,
+    props: vec![
+      property("value", Expr::Ident(id)),
+      property("enumerable", true.into()),
+      property("writable", true.into()),
+      property("configurable", true.into()),
+    ],
+  };
+  let define = member(ident("Object", DUMMY_SP, unresolved), "defineProperty".into(), DUMMY_SP);
+  Stmt::Expr(ExprStmt {
+    span: DUMMY_SP,
+    expr: Box::new(Expr::Call(CallExpr {
+      callee: Callee::Expr(Box::new(Expr::Member(define))),
+      args: vec![
+        ident("exports", DUMMY_SP, unresolved).into(),
+        Expr::Lit(Lit::Str("__proto__".into())).into(),
+        Expr::Object(descriptor).into(),
+      ],
+      ..Default::default()
+    })),
+  })
 }
 
 /// `A.B.C` as an expression.

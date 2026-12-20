@@ -50,7 +50,7 @@ impl ToJavaWithMap<ByteToIndexMap> for BigInt {
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
     let java_sign = self.value.sign().to_java(env)?;
-    let optional_raw = self.raw.as_ref().map(|node| node.as_str().to_owned());
+    let optional_raw = Some(self.raw.as_ref().map(ToString::to_string).unwrap_or_else(|| format!("{}n", self.value)));
     let return_value =
       JAVA_CLASS_BIG_INT.get().unwrap().construct(env, &java_sign, &optional_raw, &java_span_ex);
     delete_local_ref!(env, java_sign);
@@ -83,17 +83,20 @@ impl<'local> FromJava<'local> for BigInt {
       Some(raw) => parse_big_int_raw(raw)?,
       None => BigUint::default(),
     };
-    let value = BigIntValue::from_biguint(sign, data);
-    let value = Box::new(value);
+    // The Java sign may still describe the previous magnitude after a plugin
+    // edit. SWC represents a negative expression with a unary operator.
+    anyhow::ensure!(
+      sign != Sign::Minus || data == BigUint::default(),
+      "Use a unary minus expression for a negative BigInt"
+    );
+    let value = Box::new(BigIntValue::from(data));
     // A missing spelling uses the numeric value in both emission modes.
     let raw = optional_raw.filter(|raw| !raw.is_empty()).map(Into::into);
     Ok(Box::new(BigInt { span, value, raw }))
   }
 }
 
-/// The value of the raw text of a BigInt literal, e.g. `1_000n` or `0xFFn`, as
-/// `Swc4jAstBigInt.parseRaw()` reads it in Java: a decimal, binary, octal or
-/// hexadecimal number with numeric separators and the `n` suffix.
+/// Validate a plugin's BigInt spelling and read its unsigned magnitude.
 pub fn parse_big_int_raw(raw: &str) -> Result<BigUint> {
   if raw.is_empty() {
     return Ok(BigUint::default());

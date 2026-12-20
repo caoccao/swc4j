@@ -65,6 +65,8 @@ pub enum DiagnosticKind {
   DuplicateExportAssignment,
   /// A module-only expression in CommonJS output.
   ModuleOnly(&'static str),
+  /// A module expression in a script produced by varDeclImports.
+  ImportMetaInScript,
 }
 
 impl DiagnosticKind {
@@ -74,6 +76,7 @@ impl DiagnosticKind {
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }
+      DiagnosticKind::ImportMetaInScript => "import.meta cannot be used with varDeclImports".into(),
       DiagnosticKind::ModuleOnly(feature) => format!("{feature} cannot be used in CommonJS output").into(),
       DiagnosticKind::DuplicateExportAssignment => "Duplicate identifier 'export='.".into(),
     }
@@ -83,6 +86,7 @@ impl DiagnosticKind {
 #[derive(Debug, Clone)]
 struct DiagnosticInner {
   kind: DiagnosticKind,
+  located: bool,
   /// The byte range of the error in `text`.
   range: Range<usize>,
   specifier: ModuleSpecifier,
@@ -104,10 +108,16 @@ impl ParseDiagnostic {
   pub(crate) fn new(kind: DiagnosticKind, range: Range<usize>, specifier: &ModuleSpecifier, text: &Arc<str>) -> Self {
     ParseDiagnostic(Box::new(DiagnosticInner {
       kind,
+      located: true,
       range,
       specifier: specifier.clone(),
       text: text.clone(),
     }))
+  }
+
+  pub(crate) fn without_location(mut self) -> Self {
+    self.0.located = false;
+    self
   }
 
   pub fn kind(&self) -> &DiagnosticKind {
@@ -210,6 +220,9 @@ impl ParseDiagnostic {
 
 impl fmt::Display for ParseDiagnostic {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if !self.0.located {
+      return write!(f, "SyntaxError: {}", self.0.kind.msg());
+    }
     let (line, column) = self.position();
     writeln!(f, "SyntaxError: {}", self.0.kind.msg())?;
     match self.snippet() {
