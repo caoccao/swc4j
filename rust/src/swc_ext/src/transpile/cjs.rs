@@ -92,7 +92,11 @@ pub(crate) fn filter_assignments(
 /// Lower TypeScript assignments before the TypeScript pass can discard
 /// duplicates or change exported aliases to ES exports. Leave ES declarations
 /// for that pass to elide. Only generated references reserve wrapper names.
-pub(crate) fn lower_assignments(module: &mut Module, unresolved: SyntaxContext) -> HashSet<&'static str> {
+pub(crate) fn lower_assignments(
+  module: &mut Module,
+  unresolved: SyntaxContext,
+  object: &Expr,
+) -> HashSet<&'static str> {
   let mut references = HashSet::new();
   let mut export_assignment = None;
   for item in mem::take(&mut module.body) {
@@ -104,7 +108,7 @@ pub(crate) fn lower_assignments(module: &mut Module, unresolved: SyntaxContext) 
         if import.is_export {
           references.insert("exports");
         }
-        push_import_equals(*import, &mut module.body, unresolved);
+        push_import_equals(*import, &mut module.body, unresolved, object);
       }
       ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => {
         export_assignment = Some(export);
@@ -269,12 +273,6 @@ struct ModuleExpressions {
 impl Visit for ModuleExpressions {
   noop_visit_type!();
 
-  fn visit_function(&mut self, function: &Function) {
-    let old = mem::replace(&mut self.in_function, true);
-    function.visit_children_with(self);
-    self.in_function = old;
-  }
-
   fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
     let old = mem::replace(&mut self.in_function, true);
     arrow.visit_children_with(self);
@@ -288,13 +286,6 @@ impl Visit for ModuleExpressions {
     expr.visit_children_with(self);
   }
 
-  fn visit_using_decl(&mut self, decl: &UsingDecl) {
-    if decl.is_await && !self.in_function {
-      self.errors.push(("Top-level await using", decl.span));
-    }
-    decl.visit_children_with(self);
-  }
-
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
     if stmt.is_await && !self.in_function {
       self.errors.push(("Top-level for await", stmt.span));
@@ -302,10 +293,31 @@ impl Visit for ModuleExpressions {
     stmt.visit_children_with(self);
   }
 
+  fn visit_function(&mut self, function: &Function) {
+    // Method and parameter decorators run at class definition time, including on async methods.
+    function.decorators.visit_with(self);
+    for param in &function.params {
+      param.decorators.visit_with(self);
+    }
+    let old = mem::replace(&mut self.in_function, true);
+    for param in &function.params {
+      param.pat.visit_with(self);
+    }
+    function.body.visit_with(self);
+    self.in_function = old;
+  }
+
   fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
     if expr.kind == MetaPropKind::ImportMeta {
       self.errors.push(("import.meta", expr.span));
     }
+  }
+
+  fn visit_using_decl(&mut self, decl: &UsingDecl) {
+    if decl.is_await && !self.in_function {
+      self.errors.push(("Top-level await using", decl.span));
+    }
+    decl.visit_children_with(self);
   }
 }
 
@@ -369,7 +381,12 @@ fn require_call(src: Str, unresolved: SyntaxContext) -> Expr {
   })
 }
 
-fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, unresolved: SyntaxContext) {
+fn push_import_equals(
+  import: TsImportEqualsDecl,
+  body: &mut Vec<ModuleItem>,
+  unresolved: SyntaxContext,
+  object: &Expr,
+) {
   let id = import.id;
   let init = match import.module_ref {
     TsModuleRef::TsEntityName(name) => entity_name_to_expr(name),
@@ -395,19 +412,23 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
     .into(),
   );
   if import.is_export && id.sym == "__proto__" {
-    body.push(
-      define_proto_export(
-        ident("exports", DUMMY_SP, unresolved),
-        Expr::Ident(id),
-        unresolved,
-        DUMMY_SP,
-      )
-      .into(),
-    );
+    body.push(define_proto_export(ident("exports", DUMMY_SP, unresolved), id.span, Expr::Ident(id), object).into());
   } else if import.is_export {
     let exports = member(ident("exports", DUMMY_SP, unresolved), id.sym.clone(), id.span);
     let value = Box::new(ident(id.sym.as_str(), id.span, id.ctxt));
     body.push(assign(exports, value, DUMMY_SP).into());
+  }
+}
+
+pub(crate) fn object_constructor(names: &HashSet<Atom>, unresolved: SyntaxContext) -> Expr {
+  if !names.contains(&Atom::from("Object")) {
+    ident("Object", DUMMY_SP, unresolved)
+  } else if !names.contains(&Atom::from("globalThis")) {
+    ident("globalThis", DUMMY_SP, unresolved)
+      .make_member("Object".into())
+      .into()
+  } else {
+    ObjectLit::default().make_member("constructor".into()).into()
   }
 }
 
@@ -416,7 +437,7 @@ pub(crate) struct NamespaceExports<'a> {
   pub spans: &'a HashSet<Span>,
   pub children: &'a HashSet<Span>,
   pub patterns: &'a HashSet<Span>,
-  pub unresolved: SyntaxContext,
+  pub object: &'a Expr,
 }
 
 impl VisitMut for NamespaceExports<'_> {
@@ -430,20 +451,42 @@ impl VisitMut for NamespaceExports<'_> {
       && self.children.contains(&name.span)
       && bin.right.is_assign()
     {
-      let own = ident("Object", DUMMY_SP, self.unresolved)
+      let span = name.span;
+      let own = self
+        .object
+        .clone()
+        .with_span(span)
         .make_member("getOwnPropertyDescriptor".into())
         .as_call(
-          DUMMY_SP,
+          span,
           vec![member.obj.clone().as_arg(), Str::from(name.sym.clone()).as_arg()],
         );
       let define = define_property(
         *member.obj.clone(),
         name.sym.clone(),
         ObjectLit::default().into(),
-        self.unresolved,
+        self.object,
+        span,
       );
       *bin.right = define.make_member(name.clone()).into();
-      *bin.left = own.make_bin(BinaryOp::LogicalAnd, *bin.left.take());
+      // Read the own member once. Object(v) === v holds only for objects and functions, so configurable primitive slots such as a function's name and length are replaced.
+      let value = Ident::new_private("value".into(), DUMMY_SP);
+      let reusable = self
+        .object
+        .clone()
+        .with_span(span)
+        .as_call(span, vec![value.clone().as_arg()])
+        .make_eq(value.clone())
+        .make_bin(BinaryOp::LogicalAnd, value.clone());
+      let check = ArrowExpr {
+        params: vec![value.into()],
+        body: Box::new(ArrowFunctionBody::Expr(Box::new(reusable))),
+        ..Default::default()
+      };
+      *bin.left = check.as_call(
+        span,
+        vec![own.make_bin(BinaryOp::LogicalAnd, *bin.left.take()).as_arg()],
+      );
     }
   }
 
@@ -452,10 +495,10 @@ impl VisitMut for NamespaceExports<'_> {
     if self.spans.contains(&stmt.span) {
       if let Expr::Seq(seq) = &mut *stmt.expr {
         for expr in &mut seq.exprs {
-          self.define_export(expr, false);
+          self.define_export(expr, false, stmt.span);
         }
       } else {
-        self.define_export(&mut stmt.expr, false);
+        self.define_export(&mut stmt.expr, false, stmt.span);
       }
     }
   }
@@ -471,14 +514,15 @@ impl VisitMut for NamespaceExports<'_> {
         *member.obj.take(),
         name.sym.clone(),
         *Expr::undefined(DUMMY_SP),
-        self.unresolved,
+        self.object,
+        name.span,
       );
     }
   }
 }
 
 impl NamespaceExports<'_> {
-  fn define_export(&self, expr: &mut Expr, reverse: bool) {
+  fn define_export(&self, expr: &mut Expr, reverse: bool, span: Span) {
     let Expr::Assign(assign) = expr else { return };
     let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &mut assign.left else {
       return;
@@ -486,7 +530,7 @@ impl NamespaceExports<'_> {
     if let MemberProp::Computed(key) = &mut target.prop {
       // Numeric enum members use the result of the inner assignment for the reverse mapping.
       if key.expr.is_assign() {
-        self.define_export(&mut key.expr, true);
+        self.define_export(&mut key.expr, true, span);
         return;
       }
       if !matches!(&*key.expr, Expr::Lit(Lit::Str(s)) if s.value == "__proto__") {
@@ -499,7 +543,12 @@ impl NamespaceExports<'_> {
       *target.obj.take(),
       "__proto__".into(),
       *assign.right.take(),
-      self.unresolved,
+      self.object,
+      if target.prop.span().is_dummy() {
+        span
+      } else {
+        target.prop.span()
+      },
     );
     *expr = if reverse {
       define.make_member("__proto__".into()).into()
@@ -509,14 +558,26 @@ impl NamespaceExports<'_> {
   }
 }
 
-fn define_proto_export(receiver: Expr, value: Expr, unresolved: SyntaxContext, span: Span) -> Stmt {
+fn define_proto_export(receiver: Expr, span: Span, value: Expr, object: &Expr) -> Stmt {
   Stmt::Expr(ExprStmt {
     span,
-    expr: Box::new(define_property(receiver, "__proto__".into(), value, unresolved)),
+    expr: Box::new(define_property(receiver, "__proto__".into(), value, object, span)),
   })
 }
 
-fn define_property(receiver: Expr, name: Atom, value: Expr, unresolved: SyntaxContext) -> Expr {
+fn define_property(receiver: Expr, name: Atom, value: Expr, object: &Expr, span: Span) -> Expr {
+  // A descriptor's "value" key must not give an anonymous member assignment a new inferred name.
+  let value = if matches!(
+    value.unwrap_parens(),
+    Expr::Arrow(_) | Expr::Class(ClassExpr { ident: None, .. }) | Expr::Fn(FnExpr { ident: None, .. })
+  ) {
+    Expr::Seq(SeqExpr {
+      span: value.span(),
+      exprs: vec![Box::new(0.into()), Box::new(value)],
+    })
+  } else {
+    value
+  };
   let property = |name: &str, value: Expr| {
     PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
       key: PropName::Ident(IdentName::new(name.into(), DUMMY_SP)),
@@ -532,15 +593,15 @@ fn define_property(receiver: Expr, name: Atom, value: Expr, unresolved: SyntaxCo
       property("configurable", true.into()),
     ],
   };
-  let define = member(ident("Object", DUMMY_SP, unresolved), "defineProperty".into(), DUMMY_SP);
+  let define = object.clone().with_span(span).make_member("defineProperty".into());
   define.as_call(
-    DUMMY_SP,
+    span,
     vec![receiver.as_arg(), Str::from(name).as_arg(), descriptor.as_arg()],
   )
 }
 
 /// `A.B.C` as an expression.
-fn entity_name_to_expr(name: TsEntityName) -> Expr {
+pub(super) fn entity_name_to_expr(name: TsEntityName) -> Expr {
   match name {
     TsEntityName::Ident(ident) => Expr::Ident(ident),
     TsEntityName::TsQualifiedName(qualified) => {

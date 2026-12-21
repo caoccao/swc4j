@@ -23,11 +23,11 @@ use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::{ExprFactory, IdentUsageFinder, is_maybe_branch_directive};
+use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
-use crate::type_only::{entity_root, refers_to_type_only, type_only_names};
+use crate::type_only::{entity_root, refers_to_type_only, resolve_names};
 
 /// Removes the local exports of a module, so that its code runs as a script.
 /// Only the top-level items change:
@@ -177,7 +177,7 @@ impl VisitMut for ImportsToVarDecls<'_> {
     let directives = self.directives.min(module.body.len());
     // An explicit type import disappears here, before SWC can use it
     // to recognize an erased default export.
-    let types = type_only_names(&module.body);
+    let (types, _) = resolve_names(&module.body);
     if let Some((comments, pending)) = self.comments.take() {
       self.move_import_comments(module, comments, pending);
     }
@@ -186,6 +186,15 @@ impl VisitMut for ImportsToVarDecls<'_> {
     for item in mem::take(&mut module.body) {
       match item {
         ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => loads.extend(self.import_to_statement(import)),
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(alias)) => {
+          // Liveness has already been decided for the REPL. Keep the initializer at its original position.
+          if let TsModuleRef::TsEntityName(name) = alias.module_ref {
+            let init = super::cjs::entity_name_to_expr(name);
+            body.push(const_declaration(vec![declarator(alias.id.into(), Box::new(init))], alias.span).into());
+          } else {
+            body.push(ModuleDecl::TsImportEquals(alias).into());
+          }
+        }
         ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => {
           if !export.type_only {
             loads.push(expression_statement(
@@ -270,6 +279,18 @@ impl ImportsToVarDecls<'_> {
         _ => continue,
       };
       let start = positions.partition_point(|pos| *pos < span.lo);
+      if positions.get(start).is_none_or(|pos| *pos > span.hi) {
+        continue;
+      }
+      // A plugin can reorder specifiers. Walk their source ranges and the sorted comment positions together.
+      let mut ranges: Vec<_> = import
+        .into_iter()
+        .flat_map(|i| &i.specifiers)
+        .filter(|s| !remove && !self.remove_specifier(s))
+        .map(|s| (s.span(), s.local().span.lo))
+        .collect();
+      ranges.sort_by_key(|(span, _)| span.lo);
+      let mut ranges = ranges.into_iter().peekable();
       let mut leading = Vec::new();
       for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
         if !remove && (pos == span.lo || pos == span.hi || pos >= src.lo) {
@@ -277,14 +298,15 @@ impl ImportsToVarDecls<'_> {
         }
         let mut attached = comments.take_leading(pos).unwrap_or_default();
         attached.extend(comments.take_trailing(pos).unwrap_or_default());
+        while ranges.peek().is_some_and(|(span, _)| span.hi < pos) {
+          ranges.next();
+        }
         if remove {
           pending.extend(attached);
-        } else if let Some(local) = import.and_then(|i| {
-          i.specifiers
-            .iter()
-            .find(|s| !self.remove_specifier(s) && s.span().lo <= pos && pos <= s.span().hi)
-        }) {
-          comments.add_leading_comments(local.local().span.lo, attached);
+        } else if let Some(&(range, local)) = ranges.peek()
+          && range.lo <= pos
+        {
+          comments.add_leading_comments(local, attached);
         } else {
           leading.extend(attached);
         }
@@ -311,18 +333,62 @@ fn attach_leading(comments: &SingleThreadedComments, span: Span, mut leading: Ve
   }
 }
 
-pub(crate) fn restore_comments(module: &Module, comments: &SingleThreadedComments, mut pending: Vec<Comment>) {
-  if pending.is_empty() {
+/// Record the original declaration ranges before filtering assignments and stripping types. Leave comments attached until we know which declarations survived.
+pub(crate) fn declaration_spans(module: &Module, comments: &SingleThreadedComments) -> Vec<Span> {
+  let (leading, trailing) = comments.borrow_all();
+  if leading.is_empty() && trailing.is_empty() {
+    return vec![];
+  }
+  module
+    .body
+    .iter()
+    .filter_map(|item| match item {
+      ModuleItem::ModuleDecl(decl) if !decl.span().is_dummy() => Some(decl.span()),
+      _ => None,
+    })
+    .collect()
+}
+
+pub(crate) fn restore_comments(
+  program: &Program,
+  comments: &SingleThreadedComments,
+  declarations: Vec<Span>,
+  mut pending: Vec<Comment>,
+) {
+  if declarations.is_empty() && pending.is_empty() {
     return;
   }
   // Generated loads precede other statements, so recover the source order.
-  let mut spans: Vec<_> = module
-    .body
-    .iter()
-    .map(Spanned::span)
-    .filter(|s| !s.is_dummy())
-    .collect();
+  let mut spans: Vec<_> = match program {
+    Program::Module(module) => module.body.iter().map(Spanned::span).collect(),
+    Program::Script(script) => script.body.iter().map(Spanned::span).collect(),
+  };
+  spans.retain(|span| !span.is_dummy());
   spans.sort_by_key(|s| s.lo);
+  let surviving: HashSet<_> = spans.iter().map(|s| s.lo).collect();
+  let mut erased: Vec<_> = declarations
+    .into_iter()
+    .filter(|s| !surviving.contains(&s.lo))
+    .collect();
+  if !erased.is_empty() {
+    erased.sort_by_key(|s| s.lo);
+    let (mut leading, mut trailing) = comments.borrow_all_mut();
+    for map in [&mut leading, &mut trailing] {
+      map.retain(|&pos, list| {
+        let i = erased.partition_point(|span| span.lo <= pos);
+        let j = spans.partition_point(|span| span.lo <= pos);
+        if i > 0 && pos <= erased[i - 1].hi && (j == 0 || pos > spans[j - 1].hi) {
+          pending.append(list);
+          false
+        } else {
+          true
+        }
+      });
+    }
+  }
+  if pending.is_empty() {
+    return;
+  }
   pending.sort_by_key(|c| c.span.lo);
   let mut pending = pending.into_iter().peekable();
   for &span in &spans {
@@ -333,19 +399,22 @@ pub(crate) fn restore_comments(module: &Module, comments: &SingleThreadedComment
     attach_leading(comments, span, leading);
   }
   if pending.peek().is_some() {
-    comments.add_trailing_comments(spans.last().unwrap_or(&module.span).hi, pending.collect());
+    comments.add_trailing_comments(spans.last().unwrap_or(&program.span()).hi, pending.collect());
   }
 }
 
-/// Choose the constructor once, before hygiene can rename a top-level binding that a later REPL command reads.
-pub(crate) fn syntax_error(module: &Module, top_level: SyntaxContext, unresolved: SyntaxContext) -> Expr {
-  let bound = |name: &str| IdentUsageFinder::find(&Ident::new(name.into(), DUMMY_SP, top_level), module);
+/// Choose a host reference that cannot rename a user binding in any scope.
+pub(crate) fn syntax_error(names: &HashSet<Atom>, unresolved: SyntaxContext) -> Expr {
+  let bound = |name: &str| names.contains(&Atom::from(name));
   let host = |name: &str| Expr::Ident(Ident::new(name.into(), DUMMY_SP, unresolved));
   if !bound("SyntaxError") {
     return host("SyntaxError");
   }
   let global = if !bound("globalThis") {
     host("globalThis")
+  } else if bound("self") || bound("global") {
+    // No portable global name is available. Obtain the intrinsic SyntaxError only on the missing-export path, without evaluating source or accessing a shadowed binding.
+    return intrinsic_syntax_error();
   } else {
     // When both standard names are local, use the browser/worker or Node host object.
     Expr::Cond(CondExpr {
@@ -363,6 +432,42 @@ pub(crate) fn syntax_error(module: &Module, top_level: SyntaxContext, unresolved
     })
   };
   global.make_member("SyntaxError".into()).into()
+}
+
+fn intrinsic_syntax_error() -> Expr {
+  // Constructing a RegExp from an unterminated character class throws a native SyntaxError in the current realm.
+  let error = Ident::new_private("error".into(), DUMMY_SP);
+  let invalid = Regex {
+    span: DUMMY_SP,
+    exp: ".".into(),
+    flags: Default::default(),
+  }
+  .make_member("constructor".into())
+  .as_call(DUMMY_SP, vec![Str::from("[").as_arg()]);
+  let attempt = TryStmt {
+    block: BlockStmt {
+      stmts: vec![expression_statement(Box::new(invalid), DUMMY_SP)],
+      ..Default::default()
+    },
+    handler: Some(CatchClause {
+      span: DUMMY_SP,
+      param: Some(error.clone().into()),
+      body: BlockStmt {
+        stmts: vec![Stmt::Return(error.make_member("constructor".into()).into_return_stmt())],
+        ..Default::default()
+      },
+    }),
+    ..Default::default()
+  };
+  ArrowExpr {
+    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
+      span: DUMMY_SP,
+      stmts: vec![attempt.into()],
+    })),
+    ..Default::default()
+  }
+  .as_call(DUMMY_SP, vec![])
+  .wrap_with_paren()
 }
 
 /// Remove type references and, outside the REPL, unused assignments before

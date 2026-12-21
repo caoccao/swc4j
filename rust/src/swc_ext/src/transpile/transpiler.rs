@@ -24,8 +24,8 @@ use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  Expr, FunctionBody, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Pass, Program, Stmt, TsImportEqualsDecl,
-  TsModuleRef,
+  Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Pass, Program, Stmt,
+  TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
@@ -179,6 +179,7 @@ struct TypeScriptSyntax {
   proto_exports: HashSet<Span>,
   children: HashSet<Span>,
   proto_patterns: HashSet<Span>,
+  merged_types: HashSet<Span>,
   in_namespace: bool,
 }
 
@@ -186,7 +187,6 @@ impl VisitMut for TypeScriptSyntax {
   noop_visit_mut_type!();
 
   fn visit_mut_export_decl(&mut self, export: &mut swc_ecma_ast::ExportDecl) {
-    use swc_ecma_ast::Decl;
     if !self.in_namespace {
       return export.visit_mut_children_with(self);
     }
@@ -239,6 +239,25 @@ impl VisitMut for TypeScriptSyntax {
     body.visit_mut_children_with(self);
   }
 
+  fn visit_mut_prop(&mut self, prop: &mut swc_ecma_ast::Prop) {
+    use swc_ecma_ast::{ComputedPropName, KeyValueProp, Prop, PropName, Str};
+    // SWC expands namespace shorthands to key-value pairs. A bare __proto__ key would set the prototype.
+    if self.in_namespace
+      && let Prop::Shorthand(id) = prop
+      && id.sym == "__proto__"
+    {
+      *prop = Prop::KeyValue(KeyValueProp {
+        key: PropName::Computed(ComputedPropName {
+          span: id.span,
+          expr: Box::new(Str::from(id.sym.clone()).into()),
+        }),
+        value: Box::new(Expr::Ident(id.clone())),
+      });
+    } else {
+      prop.visit_mut_children_with(self);
+    }
+  }
+
   fn visit_mut_ts_enum_member(&mut self, member: &mut swc_ecma_ast::TsEnumMember) {
     use swc_ecma_ast::TsEnumMemberId;
     if match &member.id {
@@ -264,6 +283,34 @@ impl VisitMut for TypeScriptSyntax {
     {
       self.directives.insert(block.span, count);
     }
+    // Wait until import analysis has seen references used only by the overlapping type declarations.
+    if !self.merged_types.is_empty() {
+      block.body.retain(|item| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => match &export.decl {
+          Decl::TsInterface(interface) => !self.merged_types.contains(&interface.id.span),
+          Decl::TsTypeAlias(alias) => !self.merged_types.contains(&alias.id.span),
+          _ => true,
+        },
+        _ => true,
+      });
+    }
+    // A standalone semicolon instantiates a TypeScript namespace. SWC discards empty statements when deciding whether to emit its initializer.
+    if let Some(index) = block
+      .body
+      .iter()
+      .position(|item| matches!(item, ModuleItem::Stmt(Stmt::Empty(_))))
+      && !block
+        .body
+        .iter()
+        .any(|item| !matches!(item, ModuleItem::Stmt(Stmt::Empty(_))) && crate::type_only::instantiates_namespace(item))
+    {
+      let span = swc_common::Spanned::span(&block.body[index]);
+      block.body[index] = Stmt::Block(swc_ecma_ast::BlockStmt {
+        span,
+        ..Default::default()
+      })
+      .into();
+    }
     let parent = self.in_namespace;
     self.in_namespace = true;
     block.visit_mut_children_with(self);
@@ -273,6 +320,64 @@ impl VisitMut for TypeScriptSyntax {
   fn visit_mut_ts_namespace_decl(&mut self, decl: &mut swc_ecma_ast::TsNamespaceDecl) {
     self.children.insert(decl.id.span);
     decl.visit_mut_children_with(self);
+  }
+}
+
+/// SWC can redirect a value alias to the global scope and erase its initializer when the namespace also declares a type with the static member's name. Restore the lexical alias references before checking liveness.
+struct AliasReferences {
+  aliases: HashMap<Atom, SyntaxContext>,
+  unresolved: SyntaxContext,
+}
+
+impl VisitMut for AliasReferences {
+  fn visit_mut_ident(&mut self, id: &mut swc_ecma_ast::Ident) {
+    if id.ctxt == self.unresolved
+      && let Some(&ctxt) = self.aliases.get(&id.sym)
+    {
+      id.ctxt = ctxt;
+    }
+  }
+
+  fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
+    let mut previous = vec![];
+    for item in items.iter() {
+      if let ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(alias)) = item
+        && !alias.is_type_only
+      {
+        let name = alias.id.sym.clone();
+        let old = self.aliases.insert(name.clone(), alias.id.ctxt);
+        previous.push((name, old));
+      }
+    }
+    items.visit_mut_children_with(self);
+    for (name, old) in previous.into_iter().rev() {
+      if let Some(ctxt) = old {
+        self.aliases.insert(name, ctxt);
+      } else {
+        self.aliases.remove(&name);
+      }
+    }
+  }
+}
+
+/// Introducing an unresolved global anywhere can make hygiene rename a local even in an unrelated function.
+#[derive(Default)]
+struct HostNames {
+  names: HashSet<Atom>,
+  unresolved: SyntaxContext,
+}
+
+impl Visit for HostNames {
+  fn visit_ident(&mut self, id: &swc_ecma_ast::Ident) {
+    if id.sym.starts_with('_')
+      || (id.ctxt != self.unresolved
+        && matches!(
+          id.sym.as_str(),
+          "Object" | "globalThis" | "SyntaxError" | "self" | "global"
+        ))
+    {
+      self.names.insert(id.sym.clone());
+    }
   }
 }
 
@@ -349,24 +454,41 @@ fn run_passes(
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(_) | ModuleDecl::TsExportAssignment(_))
     )
   });
-  let types = if has_assignments {
-    crate::type_only::type_only_names(&module.body)
+  let has_namespace = module.body.iter().any(|item| {
+    matches!(
+      item,
+      ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(_)))
+        | ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+          decl: Decl::TsModule(_),
+          ..
+        }))
+    )
+  });
+  let (types, merged_types) = if has_assignments || has_namespace {
+    crate::type_only::resolve_names(&module.body)
   } else {
     Default::default()
   };
+  let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
+  if !merged_types.is_empty() {
+    module.visit_mut_with(&mut AliasReferences {
+      aliases: Default::default(),
+      unresolved,
+    });
+  }
   let type_uses = if (options.var_decl_imports || has_assignments) && !options.verbatim_module_syntax {
     let roots = jsx_directives.as_ref().map(|d| jsx_roots(jsx, d)).unwrap_or_default();
     var_decl_imports::imports_to_remove(&module.body, &roots, &types, options.var_decl_imports)
   } else {
     Default::default()
   };
+  let declarations = var_decl_imports::declaration_spans(module, comments);
   let emptied = options.emptied_declarations();
   if has_assignments {
     cjs::filter_assignments(module, &types, &type_uses, emptied, source)?;
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
-  let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
   // An explicitly empty re-export still evaluates its source. SWC can
   // otherwise erase it along with specifier lists emptied by type removal.
   let mut phase_imports = HashMap::new();
@@ -392,15 +514,22 @@ fn run_passes(
       _ => {}
     }
   }
+  let mut host_names = HostNames {
+    unresolved,
+    ..Default::default()
+  };
+  if options.var_decl_imports || source.media_type.is_typed() {
+    module.visit_with(&mut host_names);
+  }
+  let object = cjs::object_constructor(&host_names.names, unresolved);
   let references = if kind == ModuleKind::Cjs {
-    cjs::lower_assignments(module, unresolved)
+    cjs::lower_assignments(module, unresolved, &object)
   } else {
     Default::default()
   };
   let mut pending = vec![];
   let variable_imports = options.var_decl_imports && kind == ModuleKind::Esm;
-  let import_error = variable_imports
-    .then(|| var_decl_imports::syntax_error(module, SyntaxContext::empty().apply_mark(marks.top_level), unresolved));
+  let import_error = variable_imports.then(|| var_decl_imports::syntax_error(&host_names.names, unresolved));
   if let Some(error) = &import_error {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
       comments: Some((comments, &mut pending)),
@@ -420,7 +549,10 @@ fn run_passes(
   {
     program.mutate(visit_mut_pass(var_decl_imports::RemoveErasedMembers));
   }
-  let mut syntax = TypeScriptSyntax::default();
+  let mut syntax = TypeScriptSyntax {
+    merged_types,
+    ..Default::default()
+  };
   if source.media_type.is_typed() {
     program.visit_mut_with(&mut syntax);
   }
@@ -448,7 +580,7 @@ fn run_passes(
       spans: &syntax.proto_exports,
       children: &syntax.children,
       patterns: &syntax.proto_patterns,
-      unresolved,
+      object: &object,
     }));
   }
   // Neither import defer nor import source has a binding-free ES form.
@@ -473,7 +605,6 @@ fn run_passes(
   } else {
     if variable_imports {
       program.mutate(visit_mut_pass(var_decl_imports::StripExports(comments)));
-      var_decl_imports::restore_comments(program.as_module().unwrap(), comments, pending);
       cjs::check_script_import_meta(program.as_module().unwrap(), source)?;
     }
     // Type erasure can expose a string even in ordinary output.
@@ -486,6 +617,7 @@ fn run_passes(
         .and_then(ModuleItem::as_mut_stmt),
     );
   }
+  var_decl_imports::restore_comments(&program, comments, declarations, pending);
   if let Some(jsx) = jsx {
     program.visit_with(&mut ComponentNames);
     let precompile = jsx.precompile();
@@ -510,6 +642,7 @@ fn run_passes(
       ),
     ));
     if let Some(error) = &import_error {
+      jsx_precompile::rename_runtime_imports(&mut program, &mut host_names.names);
       program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
         comments: None,
         emptied,
@@ -519,7 +652,8 @@ fn run_passes(
       }));
     }
   }
-  prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION);
+  prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
+    .map_err(|(_, message)| anyhow::anyhow!(message))?;
   program.mutate((fixer(Some(comments)), hygiene()));
   // Apply the guard to the final statements, after stripping and fixing.
   if !syntax.directives.is_empty() {
@@ -551,9 +685,10 @@ struct ComponentNames;
 
 impl Visit for ComponentNames {
   fn visit_jsx_opening_element(&mut self, opening: &swc_ecma_ast::JSXOpeningElement) {
-    use swc_ecma_ast::{JSXElementName, JSXObject};
-    let check = |name: &Atom, span| {
-      if name.contains('-') {
+    use swc_ecma_ast::{EsReserved, JSXElementName, JSXObject};
+    let check = |name: &Atom, span, root: bool| {
+      if name.contains('-') || (root && name != "this" && (name.is_reserved() || name.is_reserved_in_strict_mode(true)))
+      {
         HANDLER.with(|handler| {
           handler
             .struct_span_err(span, &format!("Invalid JSX component identifier '{name}'"))
@@ -562,14 +697,16 @@ impl Visit for ComponentNames {
       }
     };
     match &opening.name {
-      JSXElementName::Ident(id) if !id.sym.starts_with(|c: char| c.is_ascii_lowercase()) => check(&id.sym, id.span),
+      JSXElementName::Ident(id) if !id.sym.starts_with(|c: char| c.is_ascii_lowercase()) => {
+        check(&id.sym, id.span, true)
+      }
       JSXElementName::JSXMemberExpr(member) => {
         let mut member = member;
         loop {
-          check(&member.prop.sym, member.prop.span);
+          check(&member.prop.sym, member.prop.span, false);
           match &member.obj {
             JSXObject::Ident(id) => {
-              check(&id.sym, id.span);
+              check(&id.sym, id.span, true);
               break;
             }
             JSXObject::JSXMemberExpr(parent) => member = parent,

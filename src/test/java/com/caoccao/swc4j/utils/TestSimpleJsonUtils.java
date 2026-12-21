@@ -131,8 +131,7 @@ public class TestSimpleJsonUtils {
                 {
                   "version" : 3,
                   "sources" : [ "file:///main.js" ],
-                  "sourcesContent" : [ "function add(a:number, b:number)
-                { return a+b; }" ],
+                  "sourcesContent" : [ "function add(a:number, b:number)\\n{ return a+b; }" ],
                   "names" : [ ],
                   "mappings" : "AAAA,SAAS,IAAI,GAAE,MAAM,EAAE,GAAE,MAAM;EAC7B,OAAO,IAAE;AAAG"
                 }""");

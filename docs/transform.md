@@ -23,7 +23,9 @@ The following options are shared with [Parse](parse.md).
 
 ### ASCII Only
 
-With `asciiOnly=true`, the generator escapes non-ASCII characters in ordinary strings and uses numeric character references in JSX text and quoted attribute values. A JSX attribute with a non-ASCII name becomes a spread with a quoted property key so the result remains valid JSX.
+With `asciiOnly=true`, the generator escapes non-ASCII characters in ordinary strings and uses numeric character references in JSX text and quoted attribute values. A JSX attribute with a non-ASCII name becomes a spread with a quoted property key when this preserves evaluation order.
+
+JSX tag names cannot contain JavaScript escapes. A non-ASCII tag name such as `<A.é/>` or `<svg:é/>` produces a located error. The same applies to a non-ASCII attribute before `key` if introducing a spread would change how the automatic JSX runtime evaluates the props, children and key. For example, `<div é="hi" key={read()}/>` needs `asciiOnly=false`. An existing spread before the key already selects the spread-aware runtime call.
 
 Tagged templates preserve their raw spelling because the tag can read `strings.raw`. For example, `` tag`é` `` keeps the literal character. Retained comments also keep their original text. If your destination requires ASCII bytes, check the final output before writing it.
 

@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -168,6 +169,33 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testMalformedJson() {
+        String base = "{\"version\":3,\"sources\":[\"a\"],\"mappings\":\"AAAA\"";
+        for (String end : List.of("}garbage", "}null", "", ",", ",}", ",\"names\":[\"x\",]}", ",\"names\":[", ",\"names\":[\"x\",", ",\"names\":[\"x\" \"y\"]}", ",\"names\":[\"x\ny\"]}", ",\"names\":[\"\\u+123\"]}")) {
+            assertThatThrownBy(() -> SourceMapUtils.of(base + end)).as(end).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(SourceMapUtils.of(base + "} \t\r\n").getNode(0, 0).sourceFileIndex).isZero();
+    }
+
+    @Test
+    public void testMinifiedLineLookups() {
+        int count = 16384;
+        var map = new SourceMapUtils(List.of("a"), List.of(), List.of(), "AAAA" + ",CAAC".repeat(count - 1));
+        var random = new Random(7);
+        for (int i = 0; i < count; ++i) {
+            for (int column : new int[]{i, count - i - 1, random.nextInt(count)}) {
+                assertThat(map.getNode(0, column).originalPosition.column).isEqualTo(column);
+            }
+        }
+        var duplicates = new SourceMapUtils(List.of("a"), List.of(), List.of(), "EAAA,AAAC,EAAA,A,CAAC");
+        assertThat(duplicates.getNode(0, 1)).isNull();
+        assertThat(duplicates.getNode(0, 2).originalPosition.column).isEqualTo(1);
+        assertThat(duplicates.getNode(0, 3).originalPosition.column).isEqualTo(2);
+        assertThat(duplicates.getNode(0, 4)).isNull();
+        assertThat(duplicates.getNode(0, 5).originalPosition.column).isEqualTo(2);
+    }
+
+    @Test
     public void testNameDeltas() {
         var map = new SourceMapUtils(List.of("a"), List.of("x"), List.of("foo", "bar"), "AAAAA;;AAAA;AAAAC,CAAA;AAAAD");
         assertThat(map.getNode(0, 0).nameIndex).isZero();
@@ -195,6 +223,31 @@ public class TestSourceMapUtils extends BaseTestSuite {
             SourceMapUtils sourceMapUtils = SourceMapUtils.of(sourceMapJson);
             sourceMapUtils.getNode(0, 0); // This should trigger parsing and validation
         }).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testNamespaceLocations() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String declaration : List.of("export const __proto__=42;", "export namespace B {export const x=42;}", "export enum B {x=42}")) {
+            var output = swc4j.transpile("namespace A {\n" + declaration + "\n}", options);
+            String[] lines = output.getCode().split("\n");
+            var map = SourceMapUtils.of(output.getSourceMap());
+            int checks = 0;
+            for (int line = 0; line < lines.length; ++line) {
+                for (String site : List.of("Object.defineProperty", "Object.getOwnPropertyDescriptor", "42")) {
+                    int column = lines[line].indexOf(site);
+                    if (column >= 0) {
+                        var node = map.getNode(line, column);
+                        assertThat(node).as(lines[line]).isNotNull();
+                        assertThat(node.originalPosition.line).as(lines[line]).isEqualTo(1);
+                        String name = site.equals("42") ? site : declaration.contains("__proto__") ? "__proto__" : "B";
+                        assertThat(node.originalPosition.column).as(lines[line]).isEqualTo(declaration.indexOf(name));
+                        ++checks;
+                    }
+                }
+            }
+            assertThat(checks).isEqualTo(declaration.contains("__proto__") ? 2 : 3);
+        }
     }
 
     @Test
@@ -409,5 +462,16 @@ public class TestSourceMapUtils extends BaseTestSuite {
         testCaseMap.forEach((node, expectedNode) -> assertThat(node)
                 .as("Expected " + expectedNode + " doesn't match " + node)
                 .isEqualTo(expectedNode));
+    }
+
+    @Test
+    public void testVersionNumbers() {
+        String format = "{\"version\":%s,\"sources\":[\"a\"],\"mappings\":\"AAAA\"}";
+        for (String version : List.of("3", "3.0", "3e0", "30E-1")) {
+            assertThat(SourceMapUtils.of(format.formatted(version)).getNode(0, 0).sourceFileIndex).isZero();
+        }
+        for (String version : List.of("\"3\"", "2", "3.0000000000000001", "3e1", "null")) {
+            assertThatThrownBy(() -> SourceMapUtils.of(format.formatted(version))).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 }

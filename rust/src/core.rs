@@ -87,7 +87,7 @@ pub fn transform(code: String, options: &options::TransformOptions, plugin_host:
   log::debug!("transform()");
   log::debug!("{:?}", options);
   let mut parse_params = ParseParams::new(options.get_specifier()?, code, options.media_type);
-  if plugin_host.is_some() || options.media_type.is_jsx() {
+  if plugin_host.is_some() || options.media_type.is_jsx() || options.media_type.is_typed() {
     parse_params.minify = Some(options.minify);
     parse_params.ascii_only = Some(options.ascii_only);
     parse_params.target = Some(options.target);

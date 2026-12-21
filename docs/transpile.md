@@ -51,7 +51,7 @@ This option applies to TypeScript. With `Preserve`, a deferred or source import 
 
 Options for transforming JSX. Defaults to `null`. The last effective runtime directive wins. `/* @jsxRuntime classic */ /* @jsxImportSource preact */` selects the automatic runtime with Preact and allows templates when precompilation is enabled. Reversing the comments selects the classic factory for the file. Use only the directive for the runtime you want.
 
-Lowercase custom elements such as `<my-tag/>` are supported. A hyphen in a component identifier or a member such as `<X-Y/>` or `<UI.foo-bar/>` produces a diagnostic at the invalid name. Bind the component to a valid JavaScript identifier before using it as a tag.
+Lowercase custom elements such as `<my-tag/>` are supported. A hyphen in a component identifier or a member such as `<X-Y/>` or `<UI.foo-bar/>` produces a diagnostic at the invalid name. A member tag needs a valid JavaScript reference at its root. For example, `<class.X/>` is rejected while `<UI.class/>` and `<this.X/>` are valid.
 
 * Automatic
   * Development - If JSX is automatic, if it is in development mode, meaning that it should import `jsx-dev-runtime` and transform JSX using `jsxDEV` import from the JSX import source as well as provide additional debug information to the JSX factory.
@@ -61,10 +61,21 @@ Lowercase custom elements such as `<my-tag/>` are supported. A hyphen in a compo
   * Fragment Factory - When transforming JSX, what value should be used for the JSX fragment factory. Defaults to `React.Fragment`.
 * Precompile
   * Automatic - The import source of the runtime functions. `<import source>/jsx-runtime` must export `jsx`, `Fragment`, `jsxTemplate`, `jsxAttr` and `jsxEscape`, as `preact/jsx-runtime` does, and `<import source>` must export `createElement` for an element with a key after a spread. React does not export the template functions, so the default import source `react` works only if something such as an import map resolves `react/jsx-runtime` to a runtime that does. Development mode is ignored, so the precompile transform always uses `jsx-runtime`, not `jsx-dev-runtime`.
-  * Dynamic Props - JSX prop names to pass to `jsxAttr()` in templates. Use their source spelling, including the namespace in `xlink:href`. If a selected name requires translation, such as `htmlFor`, `className` or `strokeWidth` on an SVG descendant, the renderer handles the element so it can emit the correct attribute.
+  * Dynamic Props - JSX prop names to pass to `jsxAttr()` in templates. Use their source spelling, including the namespace in `xlink:href`. If a selected name requires translation, such as `htmlFor`, `defaultSelected`, `tabIndex` in HTML or `strokeWidth` on an SVG descendant, the renderer handles the element.
   * Skip Elements - List of elements that should not be precompiled when the JSX precompile transform is used.
 
-Precompile uses templates for static markup. The runtime handles elements with keys, event props or development metadata, script and style contents, and props whose serialization depends on the value, including style objects and URL objects. Components receive element and fragment values with their props and children intact, including values passed through local bindings, objects and helper functions. Use a direct default JSX export for a render root. Use a named binding for values that other code will inspect. Variable imports keep named JSX values available for later REPL input, and code containing direct `eval` keeps those values available for inspection. When a descendant needs SVG context at runtime, the whole SVG subtree goes through the renderer.
+For attributes eligible for templates, `dynamicProps` takes precedence over the normal fallback for object values. The selected runtime's `jsxAttr()` determines which values it can serialize. With Preact 10.29.8 and preact-render-to-string 6.8.4, selecting `href` can omit a URL object and selecting `style` can turn `null` into `style=""`. Pass a string such as `href={url.href}` or leave `href` and `style` out of `dynamicProps` to use the renderer for those values.
+
+The following examples show Preact's attribute spelling. `defaultSelected` changes the attribute's meaning. The other examples show differences in case or punctuation.
+
+| JSX prop | HTML element | Custom element | SVG descendant |
+| --- | --- | --- | --- |
+| `defaultSelected` | `selected` | `selected` | `selected` |
+| `tabIndex` | `tabindex` | `tabindex` | `tabIndex` |
+| `colorInterpolation` | `colorinterpolation` | `colorinterpolation` | `color-interpolation` |
+| `strokeWidth` | `strokeWidth` | `strokeWidth` | `stroke-width` |
+
+Precompile uses templates for static markup. The runtime handles elements with keys, event props or development metadata, script and style contents, and props whose serialization depends on the value, including style objects and URL objects unless explicitly selected for `jsxAttr()`. Components receive element and fragment values with their props and children intact, including values passed through local bindings, objects and helper functions. Use a direct default JSX export for a render root. Use a named binding for values that other code will inspect. Variable imports keep named JSX values available for later REPL input, and code containing direct `eval` keeps those values available for inspection. When a descendant needs SVG context at runtime, the whole SVG subtree goes through the renderer.
 
 Bare boolean attributes and literal `true` or `false` can be precompiled. The renderer handles other values, including `disabled={0}` and `checked=""`, consistently with its ordinary JSX output.
 
@@ -73,6 +84,17 @@ Bare boolean attributes and literal `true` or `false` can be precompiled. The re
 By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only and unused assignments. A local alias such as `import x = A.B` alone keeps ES output. Other files default to ES output. Declaration files emit no executable body.
 
 ES output rejects external import assignments and export assignments that survive TypeScript elision. An unused import assignment or one used only in types can disappear without a diagnostic. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the diagnostic.
+
+The [input parse mode](parse.md#parse-mode-shared) applies first. With `Cjs`, the default `Program` parses a script, so a static import fails before the output kind is applied. Select `Module` explicitly to allow a side-effect import. With `Cts`, the default already uses the module grammar.
+
+```java
+var options = new Swc4jTranspileOptions()
+        .setMediaType(Swc4jMediaType.Cjs)
+        .setParseMode(Swc4jParseMode.Module)
+        .setSourceMap(Swc4jSourceMapOption.None);
+String code = swc4j.transpile("import \"./dep7.mjs\";", options).getCode();
+// require("./dep7.mjs");
+```
 
 Static side-effect imports and empty re-exports such as `export {} from "m"` load their dependencies in source order. CommonJS emits these loads as `require()` calls after directives and before executable statements, regardless of `varDeclImports`. Explicit `require()` calls stay in place.
 
@@ -83,7 +105,7 @@ CommonJS rejects surviving ES value imports and exports, static import attribute
 In ES mode, this option turns imports into variable declarations using dynamic imports and removes exports for script contexts such as a REPL. The host must support `await` for generated loads. A surviving `import.meta` is an error because it needs a module context. Defaults to `false`.
 
 * Each load completes before the next starts. Loads run in source order after directives and before the caller's other statements. A dependency with top-level `await` can delay later siblings or wait indefinitely for a signal from one of them. Use native ES imports with `varDeclImports=false` for interdependent asynchronous modules.
-* Named imports, default imports and named re-exports check that each requested runtime name exists on the returned namespace. A missing name throws `SyntaxError` before the caller's body runs. A present value of `undefined` is valid. If the same input binds both `SyntaxError` and `globalThis`, the missing-export check uses the host's `self` or Node's `global` to reach the error constructor. The dependency has already evaluated by the time the check runs, so its side effects can occur even if a name is missing.
+* Named imports, default imports and named re-exports check that each requested runtime name exists on the returned namespace. A missing name throws `SyntaxError` before the caller's body runs. A present value of `undefined` is valid. The check preserves local bindings named `SyntaxError`, `globalThis`, `self` or `global`, including bindings read by later REPL commands. The dependency has already evaluated by the time the check runs, so its side effects can occur even if a name is missing.
 * Named and default bindings capture a snapshot at load time. Use native ES imports if you need live bindings or if a module exports a callable `then`. Promise resolution can invoke that function and replace the entire namespace before the generated checks or destructuring run.
 * `import defer * as ns from "m"` becomes `const ns = await import.defer("m")`, and `import source s from "m"` becomes `const s = await import.source("m")`.
 * Imports and exports of types are removed, the same way as without this option, and so is a specifier that the code uses only in types, e.g. `Foo` in `import { Foo } from "m"; let x: Foo;`, unless `verbatimModuleSyntax` is set or `Preserve` requires the binding for a deferred or source import. A specifier that the code does not use at all is kept, so that a REPL can use it later.

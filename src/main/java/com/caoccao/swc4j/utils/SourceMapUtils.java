@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.utils;
 
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.stream.IntStream;
 
@@ -29,7 +30,7 @@ public final class SourceMapUtils {
     private static final String NAMES = "names";
     private static final String SOURCES = "sources";
     private static final String SOURCES_CONTENT = "sourcesContent";
-    private static final Set<String> SUPPORTED_VERSION_SET = SimpleSet.of("3");
+    private static final BigDecimal SUPPORTED_VERSION = BigDecimal.valueOf(3);
     private static final String VERSION = "version";
     private static final int VLQ_SHIFT = 5;
     private static final int VLQ_CONTINUATION_BIT = 1 << VLQ_SHIFT;
@@ -146,7 +147,7 @@ public final class SourceMapUtils {
         if (!versionJsonNode.isNumber()) {
             throw new IllegalArgumentException("Invalid JSON string: version is not a number");
         }
-        if (!SUPPORTED_VERSION_SET.contains(versionJsonNode.asNumber().getValue())) {
+        if (SUPPORTED_VERSION.compareTo(new BigDecimal(versionJsonNode.asNumber().getValue())) != 0) {
             throw new IllegalArgumentException(
                     "Invalid JSON string: version " + versionJsonNode.asNumber().getValue() + " is not found");
         }
@@ -272,38 +273,37 @@ public final class SourceMapUtils {
      * @return the node or null if not found
      */
     public SourceNode getNode(int line, int column) {
-        SourceNode node = null;
-        if (line >= 0 && column >= 0) {
-            while (line >= nodesInLines.size()) {
-                if (isParsed()) {
-                    break;
-                }
-                parseNextSegment();
+        if (line < 0 || column < 0) {
+            return null;
+        }
+        while (line >= nodesInLines.size()) {
+            if (isParsed()) {
+                return null;
             }
-            if (line < nodesInLines.size()) {
-                List<SourceNode> nodes = nodesInLines.get(line);
-                if (!nodes.isEmpty()) {
-                    SourceNode lastNode = nodes.get(0);
-                    final int length = nodes.size();
-                    for (int i = 1; i < length; ++i) {
-                        SourceNode currentNode = nodes.get(i);
-                        if (column < currentNode.generatedPosition.column) {
-                            break;
-                        }
-                        lastNode = currentNode;
-                    }
-                    if (lastNode.sourceFileIndex >= 0 && column >= lastNode.generatedPosition.column) {
-                        node = SourceNode.of(lastNode);
-                        node.generatedPosition.column = column;
-                        long originalColumn = (long) lastNode.originalPosition.column + (column - lastNode.generatedPosition.column);
-                        if (originalColumn > Integer.MAX_VALUE) {
-                            throw new IllegalArgumentException("Original column out of range at generated line " + line + ", column " + column);
-                        }
-                        node.originalPosition.column = (int) originalColumn;
-                    }
-                }
+            parseNextSegment();
+        }
+        List<SourceNode> nodes = nodesInLines.get(line);
+        // Find the first column greater than the query. The last duplicate at the requested column wins, including an unmapped segment.
+        int low = 0;
+        int high = nodes.size();
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (nodes.get(mid).generatedPosition.column <= column) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
         }
+        if (low == 0 || nodes.get(low - 1).sourceFileIndex < 0) {
+            return null;
+        }
+        SourceNode node = SourceNode.of(nodes.get(low - 1));
+        long originalColumn = (long) node.originalPosition.column + (column - node.generatedPosition.column);
+        if (originalColumn > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Original column out of range at generated line " + line + ", column " + column);
+        }
+        node.generatedPosition.column = column;
+        node.originalPosition.column = (int) originalColumn;
         return node;
     }
 

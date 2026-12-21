@@ -23,6 +23,7 @@ import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstTplElement;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsLitType;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitor;
 import com.caoccao.swc4j.ast.visitors.Swc4jAstVisitorResponse;
 import com.caoccao.swc4j.enums.Swc4jMediaType;
@@ -78,6 +79,24 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
             var raw = swc4j.transform("const result = tag`é`; /* é */", transform).getCode();
             assertThat(raw).contains("`é`", "/* é */");
             assertThat(swc4j.parse(raw, parse).getProgram().find(Swc4jAstTplElement.class).get(0).getRaw()).isEqualTo("é");
+        }
+    }
+
+    @Test
+    public void testAsciiJsxTagAndKeyOrder() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Tsx).setAsciiOnly(true).setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Tsx).setCaptureAst(true);
+        for (boolean minify : new boolean[]{true, false}) {
+            transform.setMinify(minify);
+            for (String tag : new String[]{"<A.é/>", "<svg:é/>", "<é:icon/>", "<A.é.B></A.é.B>", "<é></é>"}) {
+                Assertions.assertThatThrownBy(() -> swc4j.transform("const v = " + tag, transform)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("non-ASCII JSX tag name").hasMessageContaining(":1:12");
+            }
+            Assertions.assertThatThrownBy(() -> swc4j.transform("<div é='hi' key={f('k')} title={f('t')}>{f('c')}</div>", transform)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("evaluation order").hasMessageContaining(":1:6");
+            for (String attrs : new String[]{"key={f('k')} é={f('a')}", "é={f('a')} {...props} key={f('k')}", "{...props} é={f('a')} key={f('k')}"}) {
+                String output = swc4j.transform("<A.B " + attrs + " title={f('t')}>{f('c')}</A.B>", transform).getCode();
+                assertThat(output.chars().allMatch(c -> c < 128)).as(output).isTrue();
+                assertThat(swc4j.parse(output, parse).getProgram()).isNotNull();
+            }
         }
     }
 
@@ -363,11 +382,34 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
-    public void testPluginNegativeSignatureKeys() throws Swc4jCoreException {
+    public void testPluginNumericLiteralTypes() throws Swc4jCoreException {
         var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.None);
         var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.TypeScript).setCaptureAst(true);
-        for (double value : new double[]{-2, -0.0, Double.NEGATIVE_INFINITY}) {
-            String name = value == 0 ? "0" : value == -2 ? "-2" : "-Infinity";
+        for (double value : new double[]{Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN}) {
+            transform.setPluginHost(program -> {
+                program.find(Swc4jAstNumber.class).get(0).setValue(value).setRaw(null);
+                return true;
+            });
+            for (boolean minify : new boolean[]{true, false}) {
+                transform.setMinify(minify);
+                if (Double.isNaN(value)) {
+                    Assertions.assertThatThrownBy(() -> swc4j.transform("type U = 2;", transform)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("NaN").hasMessageContaining("literal type");
+                } else {
+                    String output = swc4j.transform("type U = 2;", transform).getCode();
+                    var literal = swc4j.parse(output, parse).getProgram().find(Swc4jAstTsLitType.class).get(0).getLit();
+                    assertThat(literal).as(output).isInstanceOf(Swc4jAstNumber.class);
+                    assertThat(((Swc4jAstNumber) literal).getValue()).isEqualTo(value);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPluginNumericSignatureKeys() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.TypeScript).setCaptureAst(true);
+        for (double value : new double[]{-2, -0.0, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN}) {
+            String name = value == 0 ? "0" : value == -2 ? "-2" : Double.toString(value);
             transform.setPluginHost(program -> {
                 for (var n : program.find(Swc4jAstNumber.class)) {
                     n.setValue(value).setRaw(null);
@@ -477,6 +519,23 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
                 fail(e);
             }
         });
+    }
+
+    @Test
+    public void testTransformOverflowSignatureKeys() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setCaptureAst(true);
+        for (var media : new Swc4jMediaType[]{Swc4jMediaType.TypeScript, Swc4jMediaType.Tsx}) {
+            transform.setMediaType(media);
+            parse.setMediaType(media);
+            for (boolean minify : new boolean[]{true, false}) {
+                String input = "type T = { 1e999: number; 1e999(): void; get 1e999(): number; set 1e999(v: number); [1e999]: number };";
+                String output = swc4j.transform(input, transform.setMinify(minify)).getCode();
+                var program = swc4j.parse(output, parse).getProgram();
+                assertThat(program.find(Swc4jAstStr.class)).extracting(Swc4jAstStr::getValue).containsExactly("Infinity", "Infinity", "Infinity", "Infinity");
+                assertThat(output).contains("[");
+            }
+        }
     }
 
     @Test

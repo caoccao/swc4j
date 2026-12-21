@@ -17,24 +17,41 @@
 
 use std::fmt::Write;
 
+use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_utils::number::ToJsString;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 /// Prepare an emission tree without changing the AST returned to Java.
 /// JSX strings and signed numbers have different grammars from JS literals.
-pub(crate) fn prepare_for_emit(program: &mut Program, minify: bool, ascii_only: bool, target: EsVersion) {
-  program.visit_mut_with(&mut EmitLiterals {
-    minify,
-    ascii_only,
-    target,
-  });
-}
-
-struct EmitLiterals {
+pub(crate) fn prepare_for_emit(
+  program: &mut Program,
   minify: bool,
   ascii_only: bool,
   target: EsVersion,
+) -> Result<(), (Span, &'static str)> {
+  let mut literals = EmitLiterals {
+    error: None,
+    minify,
+    ascii_only,
+    target,
+  };
+  program.visit_mut_with(&mut literals);
+  literals.error.map_or(Ok(()), Err)
+}
+
+struct EmitLiterals {
+  error: Option<(Span, &'static str)>,
+  minify: bool,
+  ascii_only: bool,
+  target: EsVersion,
+}
+
+fn non_ascii_attr(name: &JSXAttrName) -> bool {
+  match name {
+    JSXAttrName::Ident(id) => !id.sym.is_ascii(),
+    JSXAttrName::JSXNamespacedName(n) => !n.ns.sym.is_ascii() || !n.name.sym.is_ascii(),
+  }
 }
 
 fn property_string(number: &Number) -> Str {
@@ -82,44 +99,40 @@ impl VisitMut for EmitLiterals {
   fn visit_mut_jsx_attr_or_spread(&mut self, item: &mut JSXAttrOrSpread) {
     if self.ascii_only
       && let JSXAttrOrSpread::JSXAttr(attr) = item
+      && non_ascii_attr(&attr.name)
     {
       let name = match &attr.name {
-        JSXAttrName::Ident(id) if !id.sym.is_ascii() => Some(id.sym.clone()),
-        JSXAttrName::JSXNamespacedName(n) if !n.ns.sym.is_ascii() || !n.name.sym.is_ascii() => {
-          Some(format!("{}:{}", n.ns.sym, n.name.sym).into())
-        }
-        _ => None,
+        JSXAttrName::Ident(id) => id.sym.clone(),
+        JSXAttrName::JSXNamespacedName(n) => format!("{}:{}", n.ns.sym, n.name.sym).into(),
       };
-      if let Some(name) = name {
-        // JSX names cannot contain escapes. A single-property spread keeps the value in its original evaluation order.
-        let value: Expr = match attr.value.take() {
-          None => true.into(),
-          Some(JSXAttrValue::Str(mut s)) => {
-            s.raw = None;
-            s.into()
-          }
-          Some(JSXAttrValue::JSXExprContainer(container)) => match container.expr {
-            JSXExpr::Expr(expr) => *expr,
-            JSXExpr::JSXEmptyExpr(_) => true.into(),
-          },
-          Some(JSXAttrValue::JSXElement(element)) => Expr::JSXElement(element),
-          Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment),
-        };
-        *item = JSXAttrOrSpread::SpreadElement(SpreadElement {
-          dot3_token: attr.span,
-          expr: Box::new(Expr::Object(ObjectLit {
-            span: attr.span,
-            props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
-              key: PropName::Str(Str {
-                span: attr.span,
-                value: name.into(),
-                raw: None,
-              }),
-              value: Box::new(value),
-            })))],
-          })),
-        });
-      }
+      // JSX names cannot contain escapes. A single-property spread keeps the value in its original evaluation order.
+      let value: Expr = match attr.value.take() {
+        None => true.into(),
+        Some(JSXAttrValue::Str(mut s)) => {
+          s.raw = None;
+          s.into()
+        }
+        Some(JSXAttrValue::JSXExprContainer(container)) => match container.expr {
+          JSXExpr::Expr(expr) => *expr,
+          JSXExpr::JSXEmptyExpr(_) => true.into(),
+        },
+        Some(JSXAttrValue::JSXElement(element)) => Expr::JSXElement(element),
+        Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment),
+      };
+      *item = JSXAttrOrSpread::SpreadElement(SpreadElement {
+        dot3_token: attr.span,
+        expr: Box::new(Expr::Object(ObjectLit {
+          span: attr.span,
+          props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+            key: PropName::Str(Str {
+              span: attr.span,
+              value: name.into(),
+              raw: None,
+            }),
+            value: Box::new(value),
+          })))],
+        })),
+      });
     }
     item.visit_mut_children_with(self);
   }
@@ -149,6 +162,59 @@ impl VisitMut for EmitLiterals {
     string.raw = None;
   }
 
+  fn visit_mut_jsx_element_name(&mut self, name: &mut JSXElementName) {
+    if !self.ascii_only {
+      return;
+    }
+    let ascii = match name {
+      JSXElementName::Ident(id) => id.sym.is_ascii(),
+      JSXElementName::JSXNamespacedName(n) => n.ns.sym.is_ascii() && n.name.sym.is_ascii(),
+      JSXElementName::JSXMemberExpr(member) => {
+        let mut part = &*member;
+        loop {
+          if !part.prop.sym.is_ascii() {
+            break false;
+          }
+          match &part.obj {
+            JSXObject::Ident(id) => break id.sym.is_ascii(),
+            JSXObject::JSXMemberExpr(parent) => part = parent,
+          }
+        }
+      }
+    };
+    if !ascii {
+      self.error.get_or_insert((
+        name.span(),
+        "Cannot emit a non-ASCII JSX tag name with asciiOnly enabled",
+      ));
+    }
+  }
+
+  fn visit_mut_jsx_opening_element(&mut self, opening: &mut JSXOpeningElement) {
+    // A new spread before a key selects createElement and moves key evaluation ahead of subsequent props and children.
+    let is_key = |item: &JSXAttrOrSpread| matches!(item, JSXAttrOrSpread::JSXAttr(JSXAttr {name: JSXAttrName::Ident(id), ..}) if id.sym == "key");
+    if self.ascii_only
+      && let Some(key) = opening.attrs.iter().rposition(is_key)
+    {
+      let before = &opening.attrs[..key];
+      if !before.iter().any(|a| matches!(a, JSXAttrOrSpread::SpreadElement(_)))
+        && let Some(attr) = before
+          .iter()
+          .filter_map(|a| match a {
+            JSXAttrOrSpread::JSXAttr(attr) => Some(attr),
+            _ => None,
+          })
+          .find(|a| non_ascii_attr(&a.name))
+      {
+        self.error.get_or_insert((
+          attr.name.span(),
+          "Cannot emit a non-ASCII JSX attribute before key without changing evaluation order with asciiOnly enabled",
+        ));
+      }
+    }
+    opening.visit_mut_children_with(self);
+  }
+
   fn visit_mut_jsx_text(&mut self, text: &mut JSXText) {
     if self.ascii_only && !text.raw.is_ascii() {
       let mut encoded = String::new();
@@ -165,13 +231,34 @@ impl VisitMut for EmitLiterals {
 
   fn visit_mut_prop_name(&mut self, key: &mut PropName) {
     if let PropName::Num(number) = key
-      && number.value.is_sign_negative()
-      && !number.value.is_nan()
+      && (number.value.is_sign_negative() || !number.value.is_finite())
     {
       // JS property keys use ToString, including "0" for negative zero.
       *key = PropName::Str(property_string(number));
     } else {
       key.visit_mut_children_with(self);
+    }
+  }
+
+  fn visit_mut_ts_lit(&mut self, lit: &mut TsLit) {
+    if let TsLit::Number(number) = lit {
+      if number.value.is_nan() {
+        self.error.get_or_insert((
+          number.span,
+          "A plugin cannot use NaN as a TypeScript numeric literal type",
+        ));
+      } else if number.value.is_infinite() && number.raw.is_none() {
+        number.raw = Some(
+          if number.value.is_sign_negative() {
+            "-1e999"
+          } else {
+            "1e999"
+          }
+          .into(),
+        );
+      }
+    } else {
+      lit.visit_mut_children_with(self);
     }
   }
 
@@ -185,8 +272,7 @@ impl VisitMut for EmitLiterals {
     };
     if let Some(key) = key
       && let Expr::Lit(Lit::Num(number)) = &**key
-      && number.value.is_sign_negative()
-      && !number.value.is_nan()
+      && (number.value.is_sign_negative() || !number.value.is_finite())
     {
       **key = property_string(number).into();
     }

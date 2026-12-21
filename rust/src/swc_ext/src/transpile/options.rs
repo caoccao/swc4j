@@ -78,7 +78,7 @@ pub struct JsxPrecompileOptions {
   pub automatic: JsxAutomaticOptions,
   /// Elements that are never turned into strings.
   pub skip_elements: Option<Vec<String>>,
-  /// Source names passed to `jsxAttr()` in templates. The renderer handles attributes that need renaming.
+  /// Source names passed to `jsxAttr()` in templates. The renderer handles attributes that need renaming. For eligible props, the hook takes precedence over normal object handling.
   pub dynamic_props: Option<Vec<String>>,
 }
 

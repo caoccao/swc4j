@@ -42,6 +42,22 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
+    public void testCommonJsParseModes() throws Swc4jCoreException {
+        String code = "import \"./dep7.mjs\";";
+        for (var mediaType : List.of(Swc4jMediaType.Cjs, Swc4jMediaType.Cts)) {
+            var options = new Swc4jTranspileOptions().setMediaType(mediaType).setSourceMap(Swc4jSourceMapOption.None);
+            for (var mode : List.of(Swc4jParseMode.Program, Swc4jParseMode.Module)) {
+                options.setParseMode(mode);
+                if (mediaType == Swc4jMediaType.Cjs && mode == Swc4jParseMode.Program) {
+                    assertThatThrownBy(() -> swc4j.transpile(code, options)).isInstanceOf(Swc4jCoreException.class).hasMessageContaining("module");
+                } else {
+                    assertThat(swc4j.transpile(code, options).getCode()).isEqualTo("require(\"./dep7.mjs\");\n");
+                }
+            }
+        }
+    }
+
+    @Test
     public void testHtmlCommentWithCaptureTokens() throws Swc4jCoreException {
         // The literals and templates after a comment keep their own text, with or without tokens.
         String code = "<!--c\n`hello`;\n<!--c\n\"a\";\nx\n--> c\n`b${x\n<!-- c\n}c`;\ny = <!--c\n/d/g;";

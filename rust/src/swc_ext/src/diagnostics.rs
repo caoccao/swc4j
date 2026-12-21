@@ -67,12 +67,15 @@ pub enum DiagnosticKind {
   ModuleOnly(&'static str),
   /// A module expression in a script produced by varDeclImports.
   ImportMetaInScript,
+  /// A requested output spelling cannot preserve the original syntax.
+  InvalidLiteral(&'static str),
 }
 
 impl DiagnosticKind {
   fn msg(&self) -> Cow<'static, str> {
     match self {
       DiagnosticKind::Syntax(error) => error.msg(),
+      DiagnosticKind::InvalidLiteral(message) => (*message).into(),
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }

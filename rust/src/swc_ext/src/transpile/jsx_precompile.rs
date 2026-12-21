@@ -26,7 +26,7 @@
 //! Components and elements that cannot be turned into strings become `_jsx()`
 //! calls of the automatic runtime.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_atoms::{Atom, Wtf8Atom, wtf8::Wtf8Buf};
 use swc_common::errors::HANDLER;
@@ -230,6 +230,8 @@ fn html_attribute_name(name: &str, svg: bool) -> String {
     "className" => "class".to_owned(),
     "htmlFor" => "for".to_owned(),
     "dangerouslySetInnerHTML" => name.to_owned(),
+    _ if name.contains(':') => name.to_owned(),
+    _ if !svg && name.starts_with("col") => name.to_ascii_lowercase(),
     "panose1" if svg => "panose-1".to_owned(),
     "xmlnsXlink" => "xmlns:xlink".to_owned(),
     "xlinkHref" | "xlink:href" => "xlink:href".to_owned(),
@@ -523,9 +525,32 @@ impl TemplateParts {
 
 #[derive(Default)]
 struct SourceNames {
+  locals: HashMap<&'static str, Ident>,
   reserved: HashSet<Atom>,
   referenced: HashSet<Id>,
   inspect_bindings: bool,
+}
+
+impl SourceNames {
+  fn local(&self, name: &str) -> Ident {
+    self.locals[name].clone()
+  }
+
+  fn reserve_helpers(&mut self) {
+    for name in [
+      ATTR_FUNCTION,
+      CREATE_ELEMENT_FUNCTION,
+      ESCAPE_FUNCTION,
+      FRAGMENT,
+      JSX_FUNCTION,
+      TEMPLATE_FUNCTION,
+    ] {
+      let sym = reserve(&mut self.reserved, name);
+      self
+        .locals
+        .insert(name, Ident::new(sym, DUMMY_SP, SyntaxContext::empty()));
+    }
+  }
 }
 
 impl Visit for SourceNames {
@@ -545,6 +570,38 @@ impl Visit for SourceNames {
   fn visit_ident(&mut self, ident: &Ident) {
     self.reserved.insert(ident.sym.clone());
     self.referenced.insert(ident.to_id());
+  }
+}
+
+fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
+  let mut candidate = Atom::from(name);
+  let mut suffix = 0;
+  while !names.insert(candidate.clone()) {
+    suffix += 1;
+    candidate = format!("{name}{suffix}").into();
+  }
+  candidate
+}
+
+/// Only generated imports remain after variable-import conversion. Rename SWC's private helper IDs before the second conversion and hygiene.
+pub(super) fn rename_runtime_imports(program: &mut Program, names: &mut HashSet<Atom>) {
+  let Some(module) = program.as_mut_module() else { return };
+  let mut entries = Vec::new();
+  for item in &module.body {
+    if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item
+      && import.span.is_dummy()
+    {
+      for specifier in &import.specifiers {
+        let id = specifier.local();
+        if id.ctxt != SyntaxContext::empty() && names.contains(&id.sym) {
+          entries.push((id.to_id(), (reserve(names, &id.sym), id.ctxt)));
+        }
+      }
+    }
+  }
+  if !entries.is_empty() {
+    let renames = entries.into_iter().collect();
+    module.visit_mut_with(&mut swc_ecma_utils::IdentRenamer::new(&renames));
   }
 }
 
@@ -609,21 +666,6 @@ impl JsxPrecompile {
     }
   }
 
-  /// Keep user bindings accessible by their original names in eval and REPLs.
-  fn local(&self, name: &str) -> Ident {
-    if !self.names.reserved.contains(&Atom::from(name)) {
-      return identifier(name);
-    }
-    let mut index = 1;
-    loop {
-      let candidate = format!("{name}{index}");
-      if !self.names.reserved.contains(&Atom::from(candidate.as_str())) {
-        return identifier(&candidate);
-      }
-      index += 1;
-    }
-  }
-
   /// An element can become a string if it is an HTML element that is not
   /// skipped, without spread attributes, `dangerouslySetInnerHTML` or a
   /// `children` attribute, which the runtime renders as the content. A void
@@ -685,14 +727,21 @@ impl JsxPrecompile {
       let name = prop_name(attr);
       if matches!(
         name.as_str(),
-        "dangerouslySetInnerHTML" | "children" | "defaultChecked" | "defaultValue" | "__self" | "__source" | "key"
+        "dangerouslySetInnerHTML"
+          | "children"
+          | "defaultChecked"
+          | "defaultSelected"
+          | "defaultValue"
+          | "__self"
+          | "__source"
+          | "key"
       ) || name.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
       {
         return false;
       }
       let html = html_attribute_name(&name, svg);
       // The hook takes the JSX spelling. When serialization needs another name, let the renderer handle the entire element.
-      if self.dynamic_props.contains(&name) && !html.eq_ignore_ascii_case(&name) {
+      if self.dynamic_props.contains(&name) && html != name {
         return false;
       }
       // A detached element may later be rendered under SVG. Let the
@@ -700,7 +749,7 @@ impl JsxPrecompile {
       // Preact lowercases tabIndex in HTML but preserves it in SVG.
       if html != name
         && html == name.to_lowercase()
-        && (svg || name != "tabIndex")
+        && (svg || (name != "tabIndex" && !name.starts_with("col")))
         && !self.dynamic_props.contains(&name)
       {
         return false;
@@ -737,7 +786,11 @@ impl JsxPrecompile {
     self.uses_attr = true;
     // jsxAttr can omit a value (including a ref). Evaluate the hook once
     // and add the separator only to a nonempty result.
-    let attr = call(self.local(ATTR_FUNCTION), vec![string_expr(name), value], DUMMY_SP);
+    let attr = call(
+      self.names.local(ATTR_FUNCTION),
+      vec![string_expr(name), value],
+      DUMMY_SP,
+    );
     let result = Ident::new_private("attr".into(), DUMMY_SP);
     let spaced = string_expr(" ").make_bin(BinaryOp::Add, result.clone());
     result
@@ -755,7 +808,7 @@ impl JsxPrecompile {
       Expr::Array(_) | Expr::Lit(Lit::Null(_) | Lit::Num(_) | Lit::BigInt(_)) => value,
       Expr::Lit(Lit::Str(_)) => {
         self.uses_escape = true;
-        call(self.local(ESCAPE_FUNCTION), vec![value], DUMMY_SP)
+        call(self.names.local(ESCAPE_FUNCTION), vec![value], DUMMY_SP)
       }
       _ => Expr::Array(ArrayLit {
         span: DUMMY_SP,
@@ -769,7 +822,7 @@ impl JsxPrecompile {
     self.uses_template = true;
     let mut args = vec![Expr::Ident(identifier(&format!("$$_tpl_{index}")))];
     args.extend(parts.values);
-    call(self.local(TEMPLATE_FUNCTION), args, span)
+    call(self.names.local(TEMPLATE_FUNCTION), args, span)
   }
 
   /// Converts an element to a template call, or to a `_jsx()` call.
@@ -853,7 +906,7 @@ impl JsxPrecompile {
     let mut args = vec![element_type, Expr::Object(ObjectLit { span: DUMMY_SP, props })];
     if key_after_spread {
       self.uses_create_element = true;
-      return call(self.local(CREATE_ELEMENT_FUNCTION), args, element.span);
+      return call(self.names.local(CREATE_ELEMENT_FUNCTION), args, element.span);
     }
     match keys.len() {
       0 => {}
@@ -864,7 +917,7 @@ impl JsxPrecompile {
       })),
     }
     self.uses_jsx = true;
-    call(self.local(JSX_FUNCTION), args, element.span)
+    call(self.names.local(JSX_FUNCTION), args, element.span)
   }
 
   /// The `children` prop of a runtime call: one value, an array, or `None`.
@@ -919,9 +972,9 @@ impl JsxPrecompile {
     self.uses_fragment = true;
     self.uses_jsx = true;
     call(
-      self.local(JSX_FUNCTION),
+      self.names.local(JSX_FUNCTION),
       vec![
-        Expr::Ident(self.local(FRAGMENT)),
+        Expr::Ident(self.names.local(FRAGMENT)),
         Expr::Object(ObjectLit { span: DUMMY_SP, props }),
       ],
       fragment.span,
@@ -1114,7 +1167,7 @@ impl JsxPrecompile {
           .map(|(local, imported)| {
             ImportSpecifier::Named(ImportNamedSpecifier {
               span: DUMMY_SP,
-              local: self.local(local),
+              local: self.names.local(local),
               imported: Some(ModuleExportName::Ident(identifier(imported))),
               is_type_only: false,
             })
@@ -1145,7 +1198,7 @@ impl JsxPrecompile {
             ObjectPatProp::KeyValue(KeyValuePatProp {
               key: PropName::Ident(IdentName::new(imported.into(), DUMMY_SP)),
               value: Box::new(Pat::Ident(BindingIdent {
-                id: self.local(local),
+                id: self.names.local(local),
                 type_ann: None,
               })),
             })
@@ -1264,6 +1317,7 @@ impl VisitMut for JsxPrecompile {
   /// directives.
   fn visit_mut_module(&mut self, module: &mut Module) {
     module.visit_with(&mut self.names);
+    self.names.reserve_helpers();
     module.visit_mut_children_with(self);
     let directives = module
       .body
@@ -1285,6 +1339,7 @@ impl VisitMut for JsxPrecompile {
   /// after the directives.
   fn visit_mut_script(&mut self, script: &mut Script) {
     script.visit_with(&mut self.names);
+    self.names.reserve_helpers();
     script.visit_mut_children_with(self);
     let directives = script
       .body

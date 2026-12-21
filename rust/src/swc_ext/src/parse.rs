@@ -29,7 +29,7 @@ use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
-use crate::diagnostics::ParseDiagnostic;
+use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
 use crate::skipped_lines::fix_skipped_lines;
 use crate::tokens::{CapturingTokens, TokenAndSpan, finish_tokens};
@@ -364,7 +364,15 @@ pub fn parse(
       minify.unwrap_or(false),
       ascii_only.unwrap_or(false),
       target.unwrap_or_else(EsVersion::latest),
-    );
+    )
+    .map_err(|(span, message)| {
+      ParseDiagnostic::new(
+        DiagnosticKind::InvalidLiteral(message),
+        span_to_range(span),
+        &specifier,
+        &text,
+      )
+    })?;
   }
   Ok(ParsedSource(Arc::new(ParsedSourceInner {
     diagnostics: errors.into_iter().map(to_diagnostic).collect(),
