@@ -41,7 +41,7 @@ public final class Swc4jJsxRuntimeOptionPrecompile extends Swc4jJsxRuntimeOption
      */
     private Swc4jJsxRuntimeOptionAutomatic automatic;
     /**
-     * JSX prop names to pass to {@code jsxAttr()} in templates, using the source spelling including any namespace.
+     * JSX prop names to pass to {@code jsxAttr()} in templates, using the source spelling including any namespace. The renderer handles attributes that need renaming.
      *
      * @since 1.7.0
      */

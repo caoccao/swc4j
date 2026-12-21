@@ -35,7 +35,7 @@ use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
 use swc_ecma_utils::is_maybe_branch_directive;
-use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type, visit_mut_pass};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, visit_mut_pass};
 use swc_visit::Optional;
 
 use super::{
@@ -177,18 +177,57 @@ fn jsx_roots(jsx: Option<&JsxRuntime>, directives: &react::JsxDirectives) -> Vec
 struct TypeScriptSyntax {
   directives: HashMap<Span, usize>,
   proto_exports: HashSet<Span>,
+  children: HashSet<Span>,
+  proto_patterns: HashSet<Span>,
+  in_namespace: bool,
 }
 
-impl Visit for TypeScriptSyntax {
-  noop_visit_type!();
+impl VisitMut for TypeScriptSyntax {
+  noop_visit_mut_type!();
 
-  fn visit_ts_import_equals_decl(&mut self, alias: &TsImportEqualsDecl) {
-    if alias.is_export && alias.id.sym == "__proto__" {
-      self.proto_exports.insert(alias.span);
+  fn visit_mut_export_decl(&mut self, export: &mut swc_ecma_ast::ExportDecl) {
+    use swc_ecma_ast::Decl;
+    if !self.in_namespace {
+      return export.visit_mut_children_with(self);
     }
+    match &mut export.decl {
+      Decl::TsModule(namespace) => {
+        if let Some(id) = namespace.id.as_ident() {
+          self.children.insert(id.span);
+        }
+      }
+      Decl::TsEnum(enumeration) => {
+        self.children.insert(enumeration.id.span);
+      }
+      Decl::Fn(f) if f.ident.sym == "__proto__" => {
+        self.proto_exports.insert(export.span);
+      }
+      Decl::Class(c) if c.ident.sym == "__proto__" => {
+        self.proto_exports.insert(export.span);
+      }
+      Decl::Var(var) if !var.declare => {
+        for decl in &mut var.decls {
+          if let Some(id) = decl.name.as_ident() {
+            if id.sym == "__proto__" {
+              // SWC omits an uninitialized export. Reserve the own slot before a later write can invoke the inherited setter.
+              decl.init.get_or_insert_with(|| Expr::undefined(id.span));
+              self.proto_exports.insert(var.span);
+            }
+          } else {
+            for id in swc_ecma_utils::find_pat_ids::<_, swc_ecma_ast::Ident>(&decl.name) {
+              if id.sym == "__proto__" {
+                self.proto_patterns.insert(id.span);
+              }
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    export.visit_mut_children_with(self);
   }
 
-  fn visit_function_body(&mut self, body: &FunctionBody) {
+  fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
     let count = body
       .stmts
       .iter()
@@ -197,13 +236,51 @@ impl Visit for TypeScriptSyntax {
     if body.stmts[count..].iter().any(|stmt| matches!(stmt, Stmt::Expr(_))) {
       self.directives.insert(body.span, count);
     }
-    body.visit_children_with(self);
+    body.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_ts_enum_member(&mut self, member: &mut swc_ecma_ast::TsEnumMember) {
+    use swc_ecma_ast::TsEnumMemberId;
+    if match &member.id {
+      TsEnumMemberId::Ident(id) => id.sym == "__proto__",
+      TsEnumMemberId::Str(s) => s.value == "__proto__",
+    } {
+      self.proto_exports.insert(member.span);
+    }
+    member.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_ts_import_equals_decl(&mut self, alias: &mut TsImportEqualsDecl) {
+    if alias.is_export && alias.id.sym == "__proto__" {
+      self.proto_exports.insert(alias.span);
+    }
+  }
+
+  fn visit_mut_ts_module_block(&mut self, block: &mut swc_ecma_ast::TsModuleBlock) {
+    let count = var_decl_imports::count_directives(&block.body);
+    if block.body[count..]
+      .iter()
+      .any(|item| matches!(item, ModuleItem::Stmt(Stmt::Expr(_))))
+    {
+      self.directives.insert(block.span, count);
+    }
+    let parent = self.in_namespace;
+    self.in_namespace = true;
+    block.visit_mut_children_with(self);
+    self.in_namespace = parent;
+  }
+
+  fn visit_mut_ts_namespace_decl(&mut self, decl: &mut swc_ecma_ast::TsNamespaceDecl) {
+    self.children.insert(decl.id.span);
+    decl.visit_mut_children_with(self);
   }
 }
 
-impl VisitMut for TypeScriptSyntax {
+struct GuardDirectives(HashMap<Span, usize>);
+
+impl VisitMut for GuardDirectives {
   fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
-    if let Some(&count) = self.directives.get(&body.span) {
+    if let Some(&count) = self.0.get(&body.span) {
       var_decl_imports::guard_directive(body.stmts.get_mut(count));
     }
     body.visit_mut_children_with(self);
@@ -320,12 +397,15 @@ fn run_passes(
   } else {
     Default::default()
   };
+  let mut pending = vec![];
   let variable_imports = options.var_decl_imports && kind == ModuleKind::Esm;
-  if variable_imports {
+  let import_error = variable_imports
+    .then(|| var_decl_imports::syntax_error(module, SyntaxContext::empty().apply_mark(marks.top_level), unresolved));
+  if let Some(error) = &import_error {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
-      comments: Some(comments),
+      comments: Some((comments, &mut pending)),
       emptied,
-      unresolved,
+      error,
       type_uses,
       directives,
     }));
@@ -342,7 +422,7 @@ fn run_passes(
   }
   let mut syntax = TypeScriptSyntax::default();
   if source.media_type.is_typed() {
-    program.visit_with(&mut syntax);
+    program.visit_mut_with(&mut syntax);
   }
   let typescript_config = options.typescript_config(kind);
   let react_options = react_options(jsx);
@@ -363,9 +443,11 @@ fn run_passes(
       marks.top_level,
     ));
   }
-  if !syntax.proto_exports.is_empty() {
+  if !syntax.proto_exports.is_empty() || !syntax.children.is_empty() || !syntax.proto_patterns.is_empty() {
     program.mutate(visit_mut_pass(cjs::NamespaceExports {
       spans: &syntax.proto_exports,
+      children: &syntax.children,
+      patterns: &syntax.proto_patterns,
       unresolved,
     }));
   }
@@ -391,6 +473,7 @@ fn run_passes(
   } else {
     if variable_imports {
       program.mutate(visit_mut_pass(var_decl_imports::StripExports(comments)));
+      var_decl_imports::restore_comments(program.as_module().unwrap(), comments, pending);
       cjs::check_script_import_meta(program.as_module().unwrap(), source)?;
     }
     // Type erasure can expose a string even in ordinary output.
@@ -404,6 +487,7 @@ fn run_passes(
     );
   }
   if let Some(jsx) = jsx {
+    program.visit_with(&mut ComponentNames);
     let precompile = jsx.precompile();
     let import_source = jsx_directives
       .as_ref()
@@ -415,7 +499,7 @@ fn run_passes(
       source_map.clone()
     };
     program.mutate((
-      precompile_pass(precompile, import_source, marks),
+      precompile_pass(precompile, import_source, marks, variable_imports),
       react::react(
         jsx_map,
         Some(comments),
@@ -425,11 +509,11 @@ fn run_passes(
         marks.unresolved,
       ),
     ));
-    if variable_imports {
+    if let Some(error) = &import_error {
       program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
         comments: None,
         emptied,
-        unresolved,
+        error,
         type_uses: Default::default(),
         directives,
       }));
@@ -439,7 +523,7 @@ fn run_passes(
   program.mutate((fixer(Some(comments)), hygiene()));
   // Apply the guard to the final statements, after stripping and fixing.
   if !syntax.directives.is_empty() {
-    program.mutate(visit_mut_pass(syntax));
+    program.mutate(visit_mut_pass(GuardDirectives(syntax.directives)));
   }
   Ok(program)
 }
@@ -448,6 +532,7 @@ fn precompile_pass(
   precompile: Option<&JsxPrecompileOptions>,
   import_source: Option<String>,
   marks: &Marks,
+  variable_imports: bool,
 ) -> impl Pass {
   Optional::new(
     visit_mut_pass(jsx_precompile::JsxPrecompile::new(
@@ -455,7 +540,44 @@ fn precompile_pass(
       precompile.and_then(|precompile| precompile.skip_elements.clone()),
       precompile.and_then(|precompile| precompile.dynamic_props.clone()),
       marks.unresolved,
+      variable_imports,
     )),
     precompile.is_some(),
   )
+}
+
+/// JSX permits hyphens in names, but a component reference must be a JavaScript expression in every runtime.
+struct ComponentNames;
+
+impl Visit for ComponentNames {
+  fn visit_jsx_opening_element(&mut self, opening: &swc_ecma_ast::JSXOpeningElement) {
+    use swc_ecma_ast::{JSXElementName, JSXObject};
+    let check = |name: &Atom, span| {
+      if name.contains('-') {
+        HANDLER.with(|handler| {
+          handler
+            .struct_span_err(span, &format!("Invalid JSX component identifier '{name}'"))
+            .emit()
+        });
+      }
+    };
+    match &opening.name {
+      JSXElementName::Ident(id) if !id.sym.starts_with(|c: char| c.is_ascii_lowercase()) => check(&id.sym, id.span),
+      JSXElementName::JSXMemberExpr(member) => {
+        let mut member = member;
+        loop {
+          check(&member.prop.sym, member.prop.span);
+          match &member.obj {
+            JSXObject::Ident(id) => {
+              check(&id.sym, id.span);
+              break;
+            }
+            JSXObject::JSXMemberExpr(parent) => member = parent,
+          }
+        }
+      }
+      _ => {}
+    }
+    opening.visit_children_with(self);
+  }
 }

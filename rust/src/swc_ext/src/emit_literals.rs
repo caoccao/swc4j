@@ -37,7 +37,93 @@ struct EmitLiterals {
   target: EsVersion,
 }
 
+fn property_string(number: &Number) -> Str {
+  Str {
+    span: number.span,
+    value: number.value.to_js_string().into(),
+    raw: None,
+  }
+}
+
 impl VisitMut for EmitLiterals {
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    if let Expr::Lit(Lit::Num(number)) = expr
+      && number.value.is_sign_negative()
+      && !number.value.is_nan()
+    {
+      // A plugin can supply a signed double, including -0. Parentheses
+      // keep the unary expression legal on the left of ** and in members.
+      let mut magnitude = number.clone();
+      let span = magnitude.span;
+      magnitude.value = -magnitude.value;
+      magnitude.raw = magnitude.raw.and_then(|raw| raw.strip_prefix('-').map(Into::into));
+      if magnitude.value.is_infinite() && magnitude.raw.is_none() {
+        magnitude.raw = Some("1e999".into());
+      }
+      *expr = Expr::Paren(ParenExpr {
+        span,
+        expr: Box::new(Expr::Unary(UnaryExpr {
+          span,
+          op: UnaryOp::Minus,
+          arg: magnitude.into(),
+        })),
+      });
+    } else {
+      expr.visit_mut_children_with(self);
+    }
+  }
+
+  fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
+    // A standalone number has no enclosing operator. Preserve its spelling,
+    // including the minifier's compact forms for non-finite values.
+    stmt.expr.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_jsx_attr_or_spread(&mut self, item: &mut JSXAttrOrSpread) {
+    if self.ascii_only
+      && let JSXAttrOrSpread::JSXAttr(attr) = item
+    {
+      let name = match &attr.name {
+        JSXAttrName::Ident(id) if !id.sym.is_ascii() => Some(id.sym.clone()),
+        JSXAttrName::JSXNamespacedName(n) if !n.ns.sym.is_ascii() || !n.name.sym.is_ascii() => {
+          Some(format!("{}:{}", n.ns.sym, n.name.sym).into())
+        }
+        _ => None,
+      };
+      if let Some(name) = name {
+        // JSX names cannot contain escapes. A single-property spread keeps the value in its original evaluation order.
+        let value: Expr = match attr.value.take() {
+          None => true.into(),
+          Some(JSXAttrValue::Str(mut s)) => {
+            s.raw = None;
+            s.into()
+          }
+          Some(JSXAttrValue::JSXExprContainer(container)) => match container.expr {
+            JSXExpr::Expr(expr) => *expr,
+            JSXExpr::JSXEmptyExpr(_) => true.into(),
+          },
+          Some(JSXAttrValue::JSXElement(element)) => Expr::JSXElement(element),
+          Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment),
+        };
+        *item = JSXAttrOrSpread::SpreadElement(SpreadElement {
+          dot3_token: attr.span,
+          expr: Box::new(Expr::Object(ObjectLit {
+            span: attr.span,
+            props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+              key: PropName::Str(Str {
+                span: attr.span,
+                value: name.into(),
+                raw: None,
+              }),
+              value: Box::new(value),
+            })))],
+          })),
+        });
+      }
+    }
+    item.visit_mut_children_with(self);
+  }
+
   fn visit_mut_jsx_attr_value(&mut self, value: &mut JSXAttrValue) {
     let JSXAttrValue::Str(string) = value else {
       return value.visit_mut_children_with(self);
@@ -77,52 +163,33 @@ impl VisitMut for EmitLiterals {
     }
   }
 
-  fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
-    // A standalone number has no enclosing operator. Preserve its spelling,
-    // including the minifier's compact forms for non-finite values.
-    stmt.expr.visit_mut_children_with(self);
-  }
-
-  fn visit_mut_expr(&mut self, expr: &mut Expr) {
-    if let Expr::Lit(Lit::Num(number)) = expr
-      && number.value.is_sign_negative()
-      && !number.value.is_nan()
-    {
-      // A plugin can supply a signed double, including -0. Parentheses
-      // keep the unary expression legal on the left of ** and in members.
-      let mut magnitude = number.clone();
-      let span = magnitude.span;
-      magnitude.value = -magnitude.value;
-      magnitude.raw = magnitude.raw.and_then(|raw| raw.strip_prefix('-').map(Into::into));
-      if magnitude.value.is_infinite() && magnitude.raw.is_none() {
-        magnitude.raw = Some("1e999".into());
-      }
-      *expr = Expr::Paren(ParenExpr {
-        span,
-        expr: Box::new(Expr::Unary(UnaryExpr {
-          span,
-          op: UnaryOp::Minus,
-          arg: magnitude.into(),
-        })),
-      });
-    } else {
-      expr.visit_mut_children_with(self);
-    }
-  }
-
   fn visit_mut_prop_name(&mut self, key: &mut PropName) {
     if let PropName::Num(number) = key
       && number.value.is_sign_negative()
       && !number.value.is_nan()
     {
       // JS property keys use ToString, including "0" for negative zero.
-      *key = PropName::Str(Str {
-        span: number.span,
-        value: number.value.to_js_string().into(),
-        raw: None,
-      });
+      *key = PropName::Str(property_string(number));
     } else {
       key.visit_mut_children_with(self);
     }
+  }
+
+  fn visit_mut_ts_type_element(&mut self, element: &mut TsTypeElement) {
+    let key = match element {
+      TsTypeElement::TsPropertySignature(s) if !s.computed => Some(&mut s.key),
+      TsTypeElement::TsMethodSignature(s) if !s.computed => Some(&mut s.key),
+      TsTypeElement::TsGetterSignature(s) if !s.computed => Some(&mut s.key),
+      TsTypeElement::TsSetterSignature(s) if !s.computed => Some(&mut s.key),
+      _ => None,
+    };
+    if let Some(key) = key
+      && let Expr::Lit(Lit::Num(number)) = &**key
+      && number.value.is_sign_negative()
+      && !number.value.is_nan()
+    {
+      **key = property_string(number).into();
+    }
+    element.visit_mut_children_with(self);
   }
 }

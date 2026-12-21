@@ -91,8 +91,6 @@ const KEBAB_CASE_ATTRIBUTES: &[&str] = &[
   "colorInterpolationFilters",
   "colorProfile",
   "colorRendering",
-  "contentScriptType",
-  "contentStyleType",
   "dominantBaseline",
   "enableBackground",
   "fillOpacity",
@@ -167,6 +165,8 @@ const CAMEL_CASE_ATTRIBUTES: &[&str] = &[
   "baseProfile",
   "calcMode",
   "clipPathUnits",
+  "contentScriptType",
+  "contentStyleType",
   "diffuseConstant",
   "edgeMode",
   "filterRes",
@@ -225,18 +225,21 @@ const CAMEL_CASE_ATTRIBUTES: &[&str] = &[
 /// The HTML name of a JSX attribute. React names such as `className` map to
 /// their HTML names, some SVG names keep their case or become kebab case, and
 /// every other name is lower case.
-fn html_attribute_name(name: &str) -> String {
+fn html_attribute_name(name: &str, svg: bool) -> String {
   match name {
     "className" => "class".to_owned(),
     "htmlFor" => "for".to_owned(),
     "dangerouslySetInnerHTML" => name.to_owned(),
-    "panose1" => "panose-1".to_owned(),
+    "panose1" if svg => "panose-1".to_owned(),
     "xmlnsXlink" => "xmlns:xlink".to_owned(),
     "xlinkHref" | "xlink:href" => "xlink:href".to_owned(),
     "xlinkActuate" | "xlinkArcrole" | "xlinkRole" | "xlinkShow" | "xlinkTitle" | "xlinkType" => {
       format!("xlink:{}", name["xlink".len()..].to_lowercase())
     }
     "xmlBase" | "xmlLang" | "xmlSpace" => format!("xml:{}", name["xml".len()..].to_lowercase()),
+    _ if !svg && !matches!(name, "acceptCharset" | "httpEquiv") && KEBAB_CASE_ATTRIBUTES.contains(&name) => {
+      name.to_owned()
+    }
     _ if KEBAB_CASE_ATTRIBUTES.contains(&name) => {
       let mut kebab = String::with_capacity(name.len() + 4);
       for c in name.chars() {
@@ -522,11 +525,21 @@ impl TemplateParts {
 struct SourceNames {
   reserved: HashSet<Atom>,
   referenced: HashSet<Id>,
+  inspect_bindings: bool,
 }
 
 impl Visit for SourceNames {
   fn visit_binding_ident(&mut self, binding: &BindingIdent) {
     self.reserved.insert(binding.id.sym.clone());
+  }
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    if let Callee::Expr(callee) = &call.callee
+      && matches!(callee.unwrap_parens(), Expr::Ident(id) if id.sym == "eval")
+    {
+      self.inspect_bindings = true;
+    }
+    call.visit_children_with(self);
   }
 
   fn visit_ident(&mut self, ident: &Ident) {
@@ -561,6 +574,7 @@ impl JsxPrecompile {
     skip_elements: Option<Vec<String>>,
     dynamic_props: Option<Vec<String>>,
     unresolved: Mark,
+    variable_imports: bool,
   ) -> Self {
     JsxPrecompile {
       unresolved: SyntaxContext::empty().apply_mark(unresolved),
@@ -574,7 +588,10 @@ impl JsxPrecompile {
       uses_template: false,
       uses_attr: false,
       uses_escape: false,
-      names: SourceNames::default(),
+      names: SourceNames {
+        inspect_bindings: variable_imports,
+        ..Default::default()
+      },
       uses_create_element: false,
     }
   }
@@ -615,21 +632,21 @@ impl JsxPrecompile {
     // A runtime child only sees SVG mode if the renderer also sees the
     // SVG root. Keep a template only when the entire subtree is safe.
     if matches!(&element.opening.name, JSXElementName::Ident(id) if id.sym == "svg") {
-      self.can_write_svg(element)
+      self.can_write_svg(element, false)
     } else {
       self.can_write_tag(element, false)
     }
   }
 
-  fn can_write_svg(&self, element: &JSXElement) -> bool {
-    if !self.can_write_tag(element, true)
+  fn can_write_svg(&self, element: &JSXElement, svg: bool) -> bool {
+    if !self.can_write_tag(element, svg)
       || matches!(&element.opening.name, JSXElementName::Ident(id) if id.sym == "foreignObject")
     {
       return false;
     }
     element.children.iter().all(|child| match child {
       JSXElementChild::JSXText(_) => true,
-      JSXElementChild::JSXElement(child) => self.can_write_svg(child),
+      JSXElementChild::JSXElement(child) => self.can_write_svg(child, true),
       JSXElementChild::JSXExprContainer(container) => match &container.expr {
         JSXExpr::JSXEmptyExpr(_) => true,
         JSXExpr::Expr(expr) => matches!(
@@ -673,7 +690,11 @@ impl JsxPrecompile {
       {
         return false;
       }
-      let html = html_attribute_name(&name);
+      let html = html_attribute_name(&name, svg);
+      // The hook takes the JSX spelling. When serialization needs another name, let the renderer handle the entire element.
+      if self.dynamic_props.contains(&name) && !html.eq_ignore_ascii_case(&name) {
+        return false;
+      }
       // A detached element may later be rendered under SVG. Let the
       // renderer choose the spelling of unfamiliar mixed-case attributes.
       // Preact lowercases tabIndex in HTML but preserves it in SVG.
@@ -756,7 +777,7 @@ impl JsxPrecompile {
     if self.is_template_element(element) {
       let index = self.next_template_index();
       let mut parts = TemplateParts::default();
-      self.write_element(element, &mut parts);
+      self.write_element(element, &mut parts, false);
       self.template_call(index, parts, element.span)
     } else {
       self.runtime_element(element)
@@ -907,77 +928,7 @@ impl JsxPrecompile {
     )
   }
 
-  /// Stream adjacent text into the current slot. Borrow element subtrees
-  /// all the way down and copy only expressions that become runtime values.
-  fn write_children(&mut self, children: &[JSXElementChild], parts: &mut TemplateParts) {
-    for child in children {
-      match child {
-        JSXElementChild::JSXText(text) => {
-          let content = jsx_text_content(text);
-          if let Some(value) = content.as_str() {
-            parts.push_str(&escape_html(value));
-          } else {
-            parts.push_value(self.template_child(string_expr(content)));
-          }
-        }
-        JSXElementChild::JSXExprContainer(JSXExprContainer {
-          expr: JSXExpr::Expr(expr),
-          ..
-        }) => match &**expr {
-          Expr::Lit(Lit::Bool(_)) => {}
-          Expr::Lit(Lit::Num(number)) => parts.push_str(&number.value.to_js_string()),
-          Expr::Lit(Lit::Str(string)) => {
-            if let Some(value) = string.value.as_str() {
-              parts.push_str(&escape_html(value));
-            } else {
-              parts.push_value(self.template_child(*expr.clone()));
-            }
-          }
-          value => parts.push_value(self.template_child(value.clone())),
-        },
-        JSXElementChild::JSXElement(element) => self.write_element(element, parts),
-        JSXElementChild::JSXFragment(fragment) => self.write_children(&fragment.children, parts),
-        JSXElementChild::JSXSpreadChild(spread) => {
-          parts.push_value(Expr::Array(ArrayLit {
-            span: DUMMY_SP,
-            elems: vec![Some(spread_argument(spread))],
-          }));
-        }
-        JSXElementChild::JSXExprContainer(_) => {}
-      }
-    }
-  }
-
-  /// Writes an element into a template. An element that cannot become a
-  /// string is written as a `_jsx()` call value.
-  fn write_element(&mut self, element: &JSXElement, parts: &mut TemplateParts) {
-    if !self.is_template_element(element) {
-      let value = self.runtime_element(element);
-      parts.push_value(value);
-      return;
-    }
-    if parts.strings.is_empty() {
-      parts.strings.push(String::new());
-    }
-    let JSXElementName::Ident(ident) = &element.opening.name else {
-      return;
-    };
-    let tag = ident.sym.as_str();
-    parts.push_str(&format!("<{}", escape_html(tag)));
-    for attr in &element.opening.attrs {
-      if let JSXAttrOrSpread::JSXAttr(attr) = attr {
-        self.write_attribute(attr, parts);
-      }
-    }
-    parts.push_str(">");
-    if VOID_ELEMENTS.contains(&tag) {
-      return;
-    }
-    self.write_children(&element.children, parts);
-    parts.push_str(&format!("</{tag}>"));
-  }
-
-  fn write_attribute(&mut self, attr: &JSXAttr, parts: &mut TemplateParts) {
+  fn write_attribute(&mut self, attr: &JSXAttr, parts: &mut TemplateParts, svg: bool) {
     let jsx_name = prop_name(attr);
     if self.dynamic_props.contains(&jsx_name) {
       let value = match &attr.value {
@@ -998,7 +949,7 @@ impl JsxPrecompile {
       parts.push_value(value);
       return;
     }
-    let name = html_attribute_name(&jsx_name);
+    let name = html_attribute_name(&jsx_name, svg);
     let value = match &attr.value {
       None => bool_expr(true),
       Some(JSXAttrValue::Str(string)) => attr_str_expr(string),
@@ -1030,6 +981,77 @@ impl JsxPrecompile {
     parts.push_value(value);
   }
 
+  /// Stream adjacent text into the current slot. Borrow element subtrees
+  /// all the way down and copy only expressions that become runtime values.
+  fn write_children(&mut self, children: &[JSXElementChild], parts: &mut TemplateParts, svg: bool) {
+    for child in children {
+      match child {
+        JSXElementChild::JSXText(text) => {
+          let content = jsx_text_content(text);
+          if let Some(value) = content.as_str() {
+            parts.push_str(&escape_html(value));
+          } else {
+            parts.push_value(self.template_child(string_expr(content)));
+          }
+        }
+        JSXElementChild::JSXExprContainer(JSXExprContainer {
+          expr: JSXExpr::Expr(expr),
+          ..
+        }) => match &**expr {
+          Expr::Lit(Lit::Bool(_)) => {}
+          Expr::Lit(Lit::Num(number)) => parts.push_str(&number.value.to_js_string()),
+          Expr::Lit(Lit::Str(string)) => {
+            if let Some(value) = string.value.as_str() {
+              parts.push_str(&escape_html(value));
+            } else {
+              parts.push_value(self.template_child(*expr.clone()));
+            }
+          }
+          value => parts.push_value(self.template_child(value.clone())),
+        },
+        JSXElementChild::JSXElement(element) => self.write_element(element, parts, svg),
+        JSXElementChild::JSXFragment(fragment) => self.write_children(&fragment.children, parts, svg),
+        JSXElementChild::JSXSpreadChild(spread) => {
+          parts.push_value(Expr::Array(ArrayLit {
+            span: DUMMY_SP,
+            elems: vec![Some(spread_argument(spread))],
+          }));
+        }
+        JSXElementChild::JSXExprContainer(_) => {}
+      }
+    }
+  }
+
+  /// Writes an element into a template. An element that cannot become a
+  /// string is written as a `_jsx()` call value.
+  fn write_element(&mut self, element: &JSXElement, parts: &mut TemplateParts, svg: bool) {
+    // The SVG root already checked all descendants in their rendering context.
+    if !svg && !self.is_template_element(element) {
+      let value = self.runtime_element(element);
+      parts.push_value(value);
+      return;
+    }
+    if parts.strings.is_empty() {
+      parts.strings.push(String::new());
+    }
+    let JSXElementName::Ident(ident) = &element.opening.name else {
+      return;
+    };
+    let tag = ident.sym.as_str();
+    parts.push_str(&format!("<{}", escape_html(tag)));
+    for attr in &element.opening.attrs {
+      if let JSXAttrOrSpread::JSXAttr(attr) = attr {
+        self.write_attribute(attr, parts, svg);
+      }
+    }
+    parts.push_str(">");
+    if VOID_ELEMENTS.contains(&tag) {
+      return;
+    }
+    self.write_children(&element.children, parts, svg || tag == "svg");
+    parts.push_str(&format!("</{tag}>"));
+  }
+
   /// Converts a fragment that is not a child of an element.
   fn convert_fragment(&mut self, fragment: &JSXFragment) -> Expr {
     // A fragment without anything to render, e.g. only comments, renders
@@ -1046,7 +1068,7 @@ impl JsxPrecompile {
           strings: vec![String::new()],
           values: vec![],
         };
-        self.write_children(children, &mut parts);
+        self.write_children(children, &mut parts, false);
         self.template_call(index, parts, fragment.span)
       }
     }
@@ -1298,6 +1320,7 @@ impl VisitMut for JsxPrecompile {
 
   fn visit_mut_var_declarator(&mut self, decl: &mut VarDeclarator) {
     if let Some(id) = decl.name.as_ident()
+      && !self.names.inspect_bindings
       && !self.names.referenced.contains(&id.id.to_id())
       && let Some(init) = &mut decl.init
     {

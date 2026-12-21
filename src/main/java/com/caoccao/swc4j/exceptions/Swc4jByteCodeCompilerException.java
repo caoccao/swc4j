@@ -226,7 +226,7 @@ public final class Swc4jByteCodeCompilerException extends Swc4jException {
         }
 
         var span = ast.getSpan();
-        if (span == null || span.getStart() < 0) {
+        if (span == null || span.getStart() < 0 || span.getLine() <= 0 || span.getColumn() <= 0) {
             return message;
         }
 

@@ -23,7 +23,7 @@ use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
-use swc_ecma_utils::find_pat_ids;
+use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
@@ -80,12 +80,9 @@ pub(crate) fn filter_assignments(
     ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !refers_to_type_only(&export.expr, types),
     ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !refers_to_type_only(&export.expr, types),
     ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.src.is_none() => {
-      if export.specifiers.is_empty() {
-        return emptied.keep_exports && !export.type_only;
-      }
       export.specifiers.retain(|specifier| !matches!(specifier,
         ExportSpecifier::Named(ExportNamedSpecifier { orig: ModuleExportName::Ident(id), .. }) if types.contains(&id.sym)));
-      !export.specifiers.is_empty()
+      !export.specifiers.is_empty() || (emptied.keep_exports && !export.type_only)
     }
     _ => true,
   });
@@ -414,36 +411,112 @@ fn push_import_equals(import: TsImportEqualsDecl, body: &mut Vec<ModuleItem>, un
   }
 }
 
-/// SWC supplies the namespace receiver, including for dotted namespaces.
-/// Only rewrite statements generated for exported aliases. An explicit
-/// assignment to the prototype setter must retain its original semantics.
+/// SWC preserves declaration spans on generated statements and the child name on namespace initializers.
 pub(crate) struct NamespaceExports<'a> {
   pub spans: &'a HashSet<Span>,
+  pub children: &'a HashSet<Span>,
+  pub patterns: &'a HashSet<Span>,
   pub unresolved: SyntaxContext,
 }
 
 impl VisitMut for NamespaceExports<'_> {
-  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
-    if let Stmt::Expr(statement) = stmt
-      && self.spans.contains(&statement.span)
-      && let Expr::Assign(assign) = &mut *statement.expr
-      && let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &mut assign.left
-      && target.prop.is_ident_with("__proto__")
+  fn visit_mut_bin_expr(&mut self, bin: &mut BinExpr) {
+    bin.visit_mut_children_with(self);
+    // A nested namespace or enum may merge with an own member, never an inherited object.
+    if bin.op == BinaryOp::LogicalOr
+      && bin.span.is_dummy()
+      && let Expr::Member(member) = &*bin.left
+      && let MemberProp::Ident(name) = &member.prop
+      && self.children.contains(&name.span)
+      && bin.right.is_assign()
     {
-      *stmt = define_proto_export(
-        *target.obj.take(),
-        *assign.right.take(),
+      let own = ident("Object", DUMMY_SP, self.unresolved)
+        .make_member("getOwnPropertyDescriptor".into())
+        .as_call(
+          DUMMY_SP,
+          vec![member.obj.clone().as_arg(), Str::from(name.sym.clone()).as_arg()],
+        );
+      let define = define_property(
+        *member.obj.clone(),
+        name.sym.clone(),
+        ObjectLit::default().into(),
         self.unresolved,
-        statement.span,
       );
-    } else {
-      stmt.visit_mut_children_with(self);
+      *bin.right = define.make_member(name.clone()).into();
+      *bin.left = own.make_bin(BinaryOp::LogicalAnd, *bin.left.take());
+    }
+  }
+
+  fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
+    stmt.visit_mut_children_with(self);
+    if self.spans.contains(&stmt.span) {
+      if let Expr::Seq(seq) = &mut *stmt.expr {
+        for expr in &mut seq.exprs {
+          self.define_export(expr, false);
+        }
+      } else {
+        self.define_export(&mut stmt.expr, false);
+      }
+    }
+  }
+
+  fn visit_mut_member_expr(&mut self, member: &mut MemberExpr) {
+    member.visit_mut_children_with(self);
+    // A destructuring target must remain assignable. Create the own slot when the target is evaluated.
+    if let MemberProp::Ident(name) = &member.prop
+      && name.sym == "__proto__"
+      && self.patterns.contains(&name.span)
+    {
+      *member.obj = define_property(
+        *member.obj.take(),
+        name.sym.clone(),
+        *Expr::undefined(DUMMY_SP),
+        self.unresolved,
+      );
     }
   }
 }
 
-/// An assignment to exports.__proto__ would call the inherited setter.
+impl NamespaceExports<'_> {
+  fn define_export(&self, expr: &mut Expr, reverse: bool) {
+    let Expr::Assign(assign) = expr else { return };
+    let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &mut assign.left else {
+      return;
+    };
+    if let MemberProp::Computed(key) = &mut target.prop {
+      // Numeric enum members use the result of the inner assignment for the reverse mapping.
+      if key.expr.is_assign() {
+        self.define_export(&mut key.expr, true);
+        return;
+      }
+      if !matches!(&*key.expr, Expr::Lit(Lit::Str(s)) if s.value == "__proto__") {
+        return;
+      }
+    } else if !target.prop.is_ident_with("__proto__") {
+      return;
+    }
+    let define = define_property(
+      *target.obj.take(),
+      "__proto__".into(),
+      *assign.right.take(),
+      self.unresolved,
+    );
+    *expr = if reverse {
+      define.make_member("__proto__".into()).into()
+    } else {
+      define
+    };
+  }
+}
+
 fn define_proto_export(receiver: Expr, value: Expr, unresolved: SyntaxContext, span: Span) -> Stmt {
+  Stmt::Expr(ExprStmt {
+    span,
+    expr: Box::new(define_property(receiver, "__proto__".into(), value, unresolved)),
+  })
+}
+
+fn define_property(receiver: Expr, name: Atom, value: Expr, unresolved: SyntaxContext) -> Expr {
   let property = |name: &str, value: Expr| {
     PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
       key: PropName::Ident(IdentName::new(name.into(), DUMMY_SP)),
@@ -460,18 +533,10 @@ fn define_proto_export(receiver: Expr, value: Expr, unresolved: SyntaxContext, s
     ],
   };
   let define = member(ident("Object", DUMMY_SP, unresolved), "defineProperty".into(), DUMMY_SP);
-  Stmt::Expr(ExprStmt {
-    span,
-    expr: Box::new(Expr::Call(CallExpr {
-      callee: Callee::Expr(Box::new(Expr::Member(define))),
-      args: vec![
-        receiver.into(),
-        Expr::Lit(Lit::Str("__proto__".into())).into(),
-        Expr::Object(descriptor).into(),
-      ],
-      ..Default::default()
-    })),
-  })
+  define.as_call(
+    DUMMY_SP,
+    vec![receiver.as_arg(), Str::from(name).as_arg(), descriptor.as_arg()],
+  )
 }
 
 /// `A.B.C` as an expression.

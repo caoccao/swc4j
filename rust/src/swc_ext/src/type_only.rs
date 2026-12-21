@@ -264,28 +264,57 @@ impl Symbols {
     (0, name.clone())
   }
 
-  /// Follow aliases at any segment. Unknown external members and cycles
-  /// are not evidence that a name has no value.
-  fn is_type(&self, mut key: Key) -> bool {
-    let mut pending = Vec::new();
-    let mut seen = HashSet::new();
-    loop {
-      if self.values.contains(&key) {
-        let (Some(exports), Some(member)) = (self.namespaces.get(&key), pending.pop()) else {
-          return false;
-        };
-        key = (*exports, member);
-      } else if let Some((block, target)) = self.aliases.get(&key) {
-        if !seen.insert(key) {
-          return false;
+  /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
+  fn resolve(&self, key: Key, cache: &mut HashMap<Key, Target>) -> Target {
+    enum Step {
+      Lookup(Key),
+      Member(Atom),
+      Finish(Key),
+    }
+    let mut steps = vec![Step::Lookup(key)];
+    let mut result = Target::Value;
+    while let Some(step) = steps.pop() {
+      match step {
+        Step::Lookup(key) => {
+          result = if self.values.contains(&key) {
+            self
+              .namespaces
+              .get(&key)
+              .copied()
+              .map_or(Target::Value, Target::Namespace)
+          } else if let Some(&known) = cache.get(&key) {
+            known
+          } else if let Some((block, path)) = self.aliases.get(&key) {
+            cache.insert(key.clone(), Target::Value);
+            steps.push(Step::Finish(key));
+            steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
+            steps.push(Step::Lookup(self.lookup(*block, &path[0])));
+            continue;
+          } else if self.types.contains(&key) {
+            Target::Type
+          } else {
+            Target::Value
+          };
         }
-        pending.extend(target[1..].iter().rev().cloned());
-        key = self.lookup(*block, &target[0]);
-      } else {
-        return self.types.contains(&key);
+        Step::Member(name) => {
+          if let Target::Namespace(exports) = result {
+            steps.push(Step::Lookup((exports, name)));
+          }
+        }
+        Step::Finish(key) => {
+          cache.insert(key, result);
+        }
       }
     }
+    result
   }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+  Type,
+  Value,
+  Namespace(usize),
 }
 
 /// Top-level names that have no runtime representation after merging.
@@ -295,11 +324,12 @@ pub(crate) fn type_only_names(body: &[ModuleItem]) -> HashSet<Atom> {
   let mut hoisted = HoistedVars(vec![]);
   body.visit_with(&mut hoisted);
   symbols.values.extend(hoisted.0.into_iter().map(|id| (0, id.sym)));
+  let mut cache = HashMap::new();
   symbols
     .types
     .iter()
     .chain(symbols.aliases.keys())
-    .filter(|key| key.0 == 0 && symbols.is_type((*key).clone()))
+    .filter(|key| key.0 == 0 && symbols.resolve((*key).clone(), &mut cache) == Target::Type)
     .map(|key| key.1.clone())
     .collect()
 }
@@ -354,4 +384,29 @@ impl Visit for HoistedVars {
   fn visit_setter_prop(&mut self, _: &SetterProp) {}
 
   fn visit_ts_module_decl(&mut self, _: &TsModuleDecl) {}
+}
+
+#[test]
+fn test_alias_cache() {
+  let key = |n: usize| (0, Atom::from(format!("T{n}")));
+  for chained in [false, true] {
+    let mut symbols = Symbols::default();
+    symbols.types.insert(key(0));
+    for n in 1..=4000 {
+      let target = if chained { n - 1 } else { 0 };
+      symbols.aliases.insert(key(n), (0, vec![key(target).1]));
+    }
+    let mut cache = HashMap::new();
+    for n in (1..=4000).rev() {
+      assert!(symbols.resolve(key(n), &mut cache) == Target::Type);
+      if n == 4000 {
+        assert_eq!(cache.len(), if chained { 4000 } else { 1 });
+        // A completed target must be reusable without walking the chain again.
+        if chained {
+          symbols.aliases.clear();
+        }
+      }
+    }
+    assert_eq!(cache.len(), 4000);
+  }
 }

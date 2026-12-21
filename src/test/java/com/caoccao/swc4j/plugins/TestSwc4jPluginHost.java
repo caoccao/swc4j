@@ -65,6 +65,23 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testAsciiJsxNamesAndRawText() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Tsx).setAsciiOnly(true).setKeepComments(true).setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Tsx).setCaptureAst(true);
+        for (boolean minify : new boolean[]{true, false}) {
+            transform.setMinify(minify);
+            var code = swc4j.transform("<div data-中文=\"x\" é=\"é\" a:名={read()} 标记>é</div>", transform).getCode();
+            assertThat(code.chars().allMatch(c -> c < 128)).as(code).isTrue();
+            assertThat(code).containsOnlyOnce("read()");
+            var program = swc4j.parse(code, parse).getProgram();
+            assertThat(program.find(Swc4jAstStr.class)).extracting(Swc4jAstStr::getValue).containsExactly("data-中文", "x", "é", "é", "a:名", "标记");
+            var raw = swc4j.transform("const result = tag`é`; /* é */", transform).getCode();
+            assertThat(raw).contains("`é`", "/* é */");
+            assertThat(swc4j.parse(raw, parse).getProgram().find(Swc4jAstTplElement.class).get(0).getRaw()).isEqualTo("é");
+        }
+    }
+
+    @Test
     public void testGeneratedMapLineTerminators() throws Swc4jCoreException {
         var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.JavaScript).setMinify(false).setSourceMap(Swc4jSourceMapOption.Separate);
         var transpile = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.Separate);
@@ -339,6 +356,34 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
                     } else {
                         String key = value == 0 ? "0" : value == -2 ? "-2" : "-Infinity";
                         assertThat(output).contains("\"" + key + "\"");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPluginNegativeSignatureKeys() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.TypeScript).setCaptureAst(true);
+        for (double value : new double[]{-2, -0.0, Double.NEGATIVE_INFINITY}) {
+            String name = value == 0 ? "0" : value == -2 ? "-2" : "-Infinity";
+            transform.setPluginHost(program -> {
+                for (var n : program.find(Swc4jAstNumber.class)) {
+                    n.setValue(value).setRaw(null);
+                }
+                return true;
+            });
+            for (boolean minify : new boolean[]{true, false}) {
+                transform.setMinify(minify);
+                for (String member : new String[]{"2: string", "2(): void", "get 2(): number", "set 2(v: number)", "[2]: string"}) {
+                    var code = swc4j.transform("type T = { " + member + " }", transform).getCode();
+                    var program = swc4j.parse(code, parse).getProgram();
+                    if (member.startsWith("[")) {
+                        assertThat(code).contains("[");
+                        assertThat(program.find(Swc4jAstStr.class)).isEmpty();
+                    } else {
+                        assertThat(program.find(Swc4jAstStr.class)).extracting(Swc4jAstStr::getValue).containsExactly(name);
                     }
                 }
             }

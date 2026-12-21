@@ -23,7 +23,7 @@ use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
+use swc_ecma_utils::{ExprFactory, IdentUsageFinder, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
@@ -154,7 +154,7 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 /// - Unless `verbatim_module_syntax` is set, a specifier that the code uses
 ///   only in types, e.g. `Foo` in `let x: Foo`, is removed too, as the
 ///   TypeScript transform removes it. A specifier that the code does not use
-///   at all is kept, so that a REPL can use it later.
+///   at all is kept, so that a REPL can use it later. Preserved phase imports keep their required binding.
 /// - An import or re-export with only specifiers of types is removed as well,
 ///   unless `emptied` keeps it, which keeps `await import("m")` as the
 ///   TypeScript transform keeps it.
@@ -165,9 +165,9 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 /// first statement after the directives is wrapped in parentheses, so that it
 /// does not become a directive.
 pub(crate) struct ImportsToVarDecls<'a> {
-  pub comments: Option<&'a SingleThreadedComments>,
+  pub comments: Option<(&'a SingleThreadedComments, &'a mut Vec<Comment>)>,
   pub emptied: EmptiedDeclarations,
-  pub unresolved: SyntaxContext,
+  pub error: &'a Expr,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
 }
@@ -178,8 +178,8 @@ impl VisitMut for ImportsToVarDecls<'_> {
     // An explicit type import disappears here, before SWC can use it
     // to recognize an erased default export.
     let types = type_only_names(&module.body);
-    if let Some(comments) = self.comments {
-      self.move_import_comments(module, comments, &types);
+    if let Some((comments, pending)) = self.comments.take() {
+      self.move_import_comments(module, comments, pending);
     }
     let mut loads = vec![];
     let mut body = Vec::with_capacity(module.body.len());
@@ -205,12 +205,17 @@ impl VisitMut for ImportsToVarDecls<'_> {
             |specifier: &ExportSpecifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only);
           if !type_only && (!is_emptied(&specifiers, is_type_only) || self.emptied.keep_exports) {
             let names = specifiers.iter().filter_map(|specifier| match specifier {
-              ExportSpecifier::Named(named) if !named.is_type_only => Some(named.orig.atom().into_owned()),
-              ExportSpecifier::Default(_) => Some("default".into()),
+              ExportSpecifier::Named(named) if !named.is_type_only => {
+                Some((named.orig.atom().into_owned(), named.span))
+              }
+              ExportSpecifier::Default(default) => Some(("default".into(), default.exported.span)),
               _ => None,
             });
             let value = await_import(*src, with, ImportPhase::Evaluation, span);
-            loads.push(expression_statement(check_exports(value, names, self.unresolved), span));
+            loads.push(expression_statement(
+              check_exports(value, names, self.error, span),
+              span,
+            ));
           }
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) if refers_to_type_only(&export.expr, &types) => {}
@@ -223,37 +228,18 @@ impl VisitMut for ImportsToVarDecls<'_> {
 }
 
 impl ImportsToVarDecls<'_> {
-  fn remove_specifier(&self, specifier: &ImportSpecifier) -> bool {
-    matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)
-      || self.type_uses.contains(&specifier.local().to_id())
-  }
-
-  fn remove_import(&self, import: &ImportDecl) -> bool {
-    import.type_only || (!self.emptied.keep_imports && is_emptied(&import.specifiers, |s| self.remove_specifier(s)))
-  }
-
-  // Skip declarations that cannot carry comments after type and export removal.
-  fn is_erased(&self, item: &ModuleItem, types: &HashSet<Atom>) -> bool {
-    match item {
-      ModuleItem::Stmt(Stmt::Decl(decl)) => crate::type_only::is_type_only_decl(decl),
-      ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => {
-        export.src.is_none()
-          || export.type_only
-          || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export))
-      }
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => refers_to_type_only(&export.expr, types),
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(ExportDefaultDecl {
-        decl: DefaultDecl::Fn(FnExpr { ident: None, .. }),
-        ..
-      })) => true,
-      ModuleItem::ModuleDecl(declaration) => crate::type_only::is_type_only_declaration(declaration),
-      _ => false,
+  fn import_to_statement(&self, mut import: ImportDecl) -> Option<Stmt> {
+    if self.remove_import(&import) {
+      return None;
     }
+    if import.phase == ImportPhase::Evaluation || !self.emptied.keep_imports {
+      import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
+    }
+    Some(import_to_statement(import, self.error))
   }
 
-  /// Comments on syntax that disappears must move with the generated load.
-  /// Index comment positions once, including those on braces and commas.
-  fn move_import_comments(&self, module: &Module, comments: &SingleThreadedComments, types: &HashSet<Atom>) {
+  /// Keep detached comments until TypeScript has removed declarations such as inlined const enums.
+  fn move_import_comments(&self, module: &Module, comments: &SingleThreadedComments, pending: &mut Vec<Comment>) {
     let mut positions = {
       let (leading, trailing) = comments.borrow_all();
       leading.keys().chain(trailing.keys()).copied().collect::<Vec<_>>()
@@ -263,69 +249,120 @@ impl ImportsToVarDecls<'_> {
     }
     positions.sort_unstable();
     positions.dedup();
-    let mut pending = Vec::<Comment>::new();
-    let mut last = module.span;
     for item in &module.body {
       let span = item.span();
       if span.is_dummy() {
         continue;
       }
-      if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item {
-        let remove = self.remove_import(import);
-        let start = positions.partition_point(|pos| *pos < span.lo);
-        for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
-          if !remove && (pos == span.lo || pos == span.hi || pos >= import.src.span.lo) {
-            continue;
-          }
-          let mut attached = comments.take_leading(pos).unwrap_or_default();
-          attached.extend(comments.take_trailing(pos).unwrap_or_default());
-          if !remove
-            && let Some(local) = import
-              .specifiers
-              .iter()
-              .find(|s| !self.remove_specifier(s) && s.span().lo <= pos && pos <= s.span().hi)
-          {
-            comments.add_leading_comments(local.local().span.lo, attached);
-          } else {
-            pending.extend(attached);
-          }
+      let (src, remove, import) = match item {
+        ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
+          (import.src.span, self.remove_import(import), Some(import))
         }
-        if remove {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => {
+          let Some(src) = &export.src else { continue };
+          (
+            src.span,
+            export.type_only || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export)),
+            None,
+          )
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => (export.src.span, export.type_only, None),
+        _ => continue,
+      };
+      let start = positions.partition_point(|pos| *pos < span.lo);
+      let mut leading = Vec::new();
+      for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
+        if !remove && (pos == span.lo || pos == span.hi || pos >= src.lo) {
           continue;
         }
-      } else if self.is_erased(item, types) {
-        continue;
+        let mut attached = comments.take_leading(pos).unwrap_or_default();
+        attached.extend(comments.take_trailing(pos).unwrap_or_default());
+        if remove {
+          pending.extend(attached);
+        } else if let Some(local) = import.and_then(|i| {
+          i.specifiers
+            .iter()
+            .find(|s| !self.remove_specifier(s) && s.span().lo <= pos && pos <= s.span().hi)
+        }) {
+          comments.add_leading_comments(local.local().span.lo, attached);
+        } else {
+          leading.extend(attached);
+        }
       }
-      if !pending.is_empty() {
-        // Namespace and enum initializers inherit the declaration span,
-        // while their synthetic exported var has no source location.
-        let target = match item {
-          ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))
-            if matches!(export.decl, Decl::TsModule(_) | Decl::TsEnum(_)) =>
-          {
-            export.decl.span().lo
-          }
-          _ => span.lo,
-        };
-        pending.extend(comments.take_leading(target).unwrap_or_default());
-        pending.sort_by_key(|comment| comment.span.lo);
-        comments.add_leading_comments(target, mem::take(&mut pending));
-      }
-      last = span;
-    }
-    if !pending.is_empty() {
-      pending.sort_by_key(|comment| comment.span.lo);
-      comments.add_trailing_comments(last.hi, pending);
+      attach_leading(comments, span, leading);
     }
   }
 
-  fn import_to_statement(&self, mut import: ImportDecl) -> Option<Stmt> {
-    if self.remove_import(&import) {
-      return None;
-    }
-    import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
-    Some(import_to_statement(import, self.unresolved))
+  fn remove_import(&self, import: &ImportDecl) -> bool {
+    import.type_only || (!self.emptied.keep_imports && is_emptied(&import.specifiers, |s| self.remove_specifier(s)))
   }
+
+  fn remove_specifier(&self, specifier: &ImportSpecifier) -> bool {
+    matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only)
+      || self.type_uses.contains(&specifier.local().to_id())
+  }
+}
+
+fn attach_leading(comments: &SingleThreadedComments, span: Span, mut leading: Vec<Comment>) {
+  if !leading.is_empty() {
+    leading.extend(comments.take_leading(span.lo).unwrap_or_default());
+    leading.sort_by_key(|c| c.span.lo);
+    comments.add_leading_comments(span.lo, leading);
+  }
+}
+
+pub(crate) fn restore_comments(module: &Module, comments: &SingleThreadedComments, mut pending: Vec<Comment>) {
+  if pending.is_empty() {
+    return;
+  }
+  // Generated loads precede other statements, so recover the source order.
+  let mut spans: Vec<_> = module
+    .body
+    .iter()
+    .map(Spanned::span)
+    .filter(|s| !s.is_dummy())
+    .collect();
+  spans.sort_by_key(|s| s.lo);
+  pending.sort_by_key(|c| c.span.lo);
+  let mut pending = pending.into_iter().peekable();
+  for &span in &spans {
+    let mut leading = vec![];
+    while pending.peek().is_some_and(|c| c.span.lo < span.lo) {
+      leading.push(pending.next().unwrap());
+    }
+    attach_leading(comments, span, leading);
+  }
+  if pending.peek().is_some() {
+    comments.add_trailing_comments(spans.last().unwrap_or(&module.span).hi, pending.collect());
+  }
+}
+
+/// Choose the constructor once, before hygiene can rename a top-level binding that a later REPL command reads.
+pub(crate) fn syntax_error(module: &Module, top_level: SyntaxContext, unresolved: SyntaxContext) -> Expr {
+  let bound = |name: &str| IdentUsageFinder::find(&Ident::new(name.into(), DUMMY_SP, top_level), module);
+  let host = |name: &str| Expr::Ident(Ident::new(name.into(), DUMMY_SP, unresolved));
+  if !bound("SyntaxError") {
+    return host("SyntaxError");
+  }
+  let global = if !bound("globalThis") {
+    host("globalThis")
+  } else {
+    // When both standard names are local, use the browser/worker or Node host object.
+    Expr::Cond(CondExpr {
+      span: DUMMY_SP,
+      test: Box::new(
+        Expr::Unary(UnaryExpr {
+          span: DUMMY_SP,
+          op: UnaryOp::TypeOf,
+          arg: Box::new(host("self")),
+        })
+        .make_bin(BinaryOp::EqEqEq, Str::from("undefined")),
+      ),
+      cons: Box::new(host("global")),
+      alt: Box::new(host("self")),
+    })
+  };
+  global.make_member("SyntaxError".into()).into()
 }
 
 /// Remove type references and, outside the REPL, unused assignments before
@@ -487,28 +524,33 @@ fn is_emptied<T>(specifiers: &[T], is_type_only: impl Fn(&T) -> bool) -> bool {
 /// Check membership before destructuring, since a present export can be
 /// undefined. A synchronous arrow keeps the namespace private and evaluates
 /// the load exactly once, including for a default plus namespace import.
-fn check_exports(value: Box<Expr>, names: impl Iterator<Item = Atom>, unresolved: SyntaxContext) -> Box<Expr> {
+fn check_exports(
+  value: Box<Expr>,
+  names: impl Iterator<Item = (Atom, Span)>,
+  error: &Expr,
+  declaration: Span,
+) -> Box<Expr> {
   let mut names = names.peekable();
   if names.peek().is_none() {
     return value;
   }
   let ns = Ident::new_private("ns".into(), DUMMY_SP);
   let mut stmts = vec![];
-  for name in names {
+  for (name, span) in names {
+    let span = if span.is_dummy() { declaration } else { span };
     let present = Str::from(name.clone()).make_bin(BinaryOp::In, ns.clone());
-    let error = Ident::new("SyntaxError".into(), DUMMY_SP, unresolved).into_new_expr(
-      DUMMY_SP,
-      Some(vec![Str::from(format!("Missing export '{name}'")).as_arg()]),
-    );
+    let error = error
+      .clone()
+      .into_new_expr(span, Some(vec![Str::from(format!("Missing export '{name}'")).as_arg()]));
     stmts.push(Stmt::If(IfStmt {
-      span: DUMMY_SP,
+      span,
       test: Box::new(Expr::Unary(UnaryExpr {
-        span: DUMMY_SP,
+        span,
         op: UnaryOp::Bang,
         arg: Box::new(present),
       })),
       cons: Box::new(Stmt::Throw(ThrowStmt {
-        span: DUMMY_SP,
+        span,
         arg: error.into(),
       })),
       alt: None,
@@ -523,7 +565,7 @@ fn check_exports(value: Box<Expr>, names: impl Iterator<Item = Atom>, unresolved
   Box::new(check.as_call(DUMMY_SP, vec![value.as_arg()]))
 }
 
-fn import_to_statement(import: ImportDecl, unresolved: SyntaxContext) -> Stmt {
+fn import_to_statement(import: ImportDecl, error: &Expr) -> Stmt {
   let span = import.span;
   let value = await_import(*import.src, import.with, import.phase, span);
   if import.specifiers.is_empty() {
@@ -539,16 +581,17 @@ fn import_to_statement(import: ImportDecl, unresolved: SyntaxContext) -> Stmt {
     return const_declaration(declarators, span);
   }
   let names = import.specifiers.iter().filter_map(|specifier| match specifier {
-    ImportSpecifier::Default(_) => Some("default".into()),
-    ImportSpecifier::Named(named) => Some(
+    ImportSpecifier::Default(default) => Some(("default".into(), default.span)),
+    ImportSpecifier::Named(named) => Some((
       named
         .imported
         .as_ref()
         .map_or_else(|| named.local.sym.clone(), |name| name.atom().into_owned()),
-    ),
+      named.span,
+    )),
     ImportSpecifier::Namespace(_) => None,
   });
-  let value = check_exports(value, names, unresolved);
+  let value = check_exports(value, names, error, span);
   let mut properties = Vec::new();
   let mut namespace = None;
   for specifier in &import.specifiers {

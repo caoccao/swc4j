@@ -66,85 +66,12 @@ public final class SourceMapUtils {
         this.names = SimpleList.immutableCopyOf(Objects.requireNonNull(names));
         nodesInLines = new ArrayList<>();
         segmentOffset = 0;
-        this.sourceContents = SimpleList.immutableCopyOf(Objects.requireNonNull(sourceContents));
         this.sourceFilePaths = SimpleList.immutableCopyOf(Objects.requireNonNull(sourceFilePaths));
-    }
-
-    /**
-     * Of source map utils.
-     *
-     * @param sourceMapString the source map string
-     * @return the source map utils
-     */
-    public static SourceMapUtils of(String sourceMapString) {
-        SimpleJsonUtils.JsonNode jsonNode = SimpleJsonUtils.parse(sourceMapString);
-        if (!jsonNode.isObject()) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: " + sourceMapString);
-        }
-        SimpleJsonUtils.JsonObjectNode jsonObjectNode = jsonNode.asObject();
-        SimpleJsonUtils.JsonNode versionJsonNode = jsonObjectNode.getNodeMap().get(VERSION);
-        if (versionJsonNode == null) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: version is not found");
-        }
-        if (!versionJsonNode.isNumber()) {
-            throw new IllegalArgumentException("Invalid JSON string: version is not a number");
-        }
-        if (!SUPPORTED_VERSION_SET.contains(versionJsonNode.asNumber().getValue())) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: version " + versionJsonNode.asNumber().getValue() + " is not found");
-        }
-        SimpleJsonUtils.JsonNode sourcesJsonNode = jsonObjectNode.getNodeMap().get(SOURCES);
-        if (sourcesJsonNode == null) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: sources is not found");
-        }
-        if (!sourcesJsonNode.isArray()) {
-            throw new IllegalArgumentException("Invalid JSON string: sources is not an array");
-        }
-        List<String> sources = sourcesJsonNode.asArray().getNodes().stream()
-                .map(node -> node.isText() ? node.asText().getValue() : null)
-                .toList();
-        SimpleJsonUtils.JsonNode sourcesContentJsonNode = jsonObjectNode.getNodeMap().get(SOURCES_CONTENT);
-        List<String> sourcesContent;
-        if (sourcesContentJsonNode == null) {
-            sourcesContent = Collections.nCopies(sources.size(), null);
-        } else {
-            if (!sourcesContentJsonNode.isArray()) {
-                throw new IllegalArgumentException("Invalid JSON string: sourcesContent is not an array");
-            }
-            sourcesContent = sourcesContentJsonNode.asArray().getNodes().stream().map(node -> {
-                if (node.isNull()) {
-                    return (String) null;
-                }
-                if (!node.isText()) {
-                    throw new IllegalArgumentException("Invalid JSON string: expected text or null in sourcesContent");
-                }
-                return node.asText().getValue();
-            }).toList();
-        }
-        SimpleJsonUtils.JsonNode namesJsonNode = jsonObjectNode.getNodeMap().get(NAMES);
-        if (namesJsonNode == null) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: names is not found");
-        }
-        if (!namesJsonNode.isArray()) {
-            throw new IllegalArgumentException("Invalid JSON string: names is not an array");
-        }
-        List<String> names = namesJsonNode.asArray().getNodes().stream()
-                .map(node -> node.isText() ? node.asText().getValue() : null)
-                .toList();
-        SimpleJsonUtils.JsonNode mappingsJsonNode = jsonObjectNode.getNodeMap().get(MAPPINGS);
-        if (mappingsJsonNode == null) {
-            throw new IllegalArgumentException(
-                    "Invalid JSON string: mappings is not found");
-        }
-        if (!mappingsJsonNode.isText()) {
-            throw new IllegalArgumentException("Invalid JSON string: mappings is not a text");
-        }
-        String mappings = mappingsJsonNode.asText().getValue();
-        return new SourceMapUtils(sources, sourcesContent, names, mappings);
+        Objects.requireNonNull(sourceContents);
+        int size = this.sourceFilePaths.size();
+        List<String> contents = new ArrayList<>(sourceContents.subList(0, Math.min(size, sourceContents.size())));
+        contents.addAll(Collections.nCopies(size - contents.size(), null));
+        this.sourceContents = Collections.unmodifiableList(contents);
     }
 
     private static int addDelta(int base, int delta, int line, int segment) {
@@ -196,6 +123,68 @@ public final class SourceMapUtils {
 
     private static IllegalArgumentException invalidMapping(int line, int segment, String message) {
         return new IllegalArgumentException("Invalid source map at generated line " + line + ", segment " + segment + ". " + message);
+    }
+
+    /**
+     * Of source map utils.
+     *
+     * @param sourceMapString the source map string
+     * @return the source map utils
+     */
+    public static SourceMapUtils of(String sourceMapString) {
+        SimpleJsonUtils.JsonNode jsonNode = SimpleJsonUtils.parse(sourceMapString);
+        if (!jsonNode.isObject()) {
+            throw new IllegalArgumentException(
+                    "Invalid JSON string: " + sourceMapString);
+        }
+        SimpleJsonUtils.JsonObjectNode jsonObjectNode = jsonNode.asObject();
+        SimpleJsonUtils.JsonNode versionJsonNode = jsonObjectNode.getNodeMap().get(VERSION);
+        if (versionJsonNode == null) {
+            throw new IllegalArgumentException(
+                    "Invalid JSON string: version is not found");
+        }
+        if (!versionJsonNode.isNumber()) {
+            throw new IllegalArgumentException("Invalid JSON string: version is not a number");
+        }
+        if (!SUPPORTED_VERSION_SET.contains(versionJsonNode.asNumber().getValue())) {
+            throw new IllegalArgumentException(
+                    "Invalid JSON string: version " + versionJsonNode.asNumber().getValue() + " is not found");
+        }
+        List<String> sources = readTable(jsonObjectNode, SOURCES, true);
+        List<String> sourcesContent = readTable(jsonObjectNode, SOURCES_CONTENT, false);
+        List<String> names = readTable(jsonObjectNode, NAMES, false);
+        SimpleJsonUtils.JsonNode mappingsJsonNode = jsonObjectNode.getNodeMap().get(MAPPINGS);
+        if (mappingsJsonNode == null) {
+            throw new IllegalArgumentException(
+                    "Invalid JSON string: mappings is not found");
+        }
+        if (!mappingsJsonNode.isText()) {
+            throw new IllegalArgumentException("Invalid JSON string: mappings is not a text");
+        }
+        String mappings = mappingsJsonNode.asText().getValue();
+        return new SourceMapUtils(sources, sourcesContent, names, mappings);
+    }
+
+    private static List<String> readTable(SimpleJsonUtils.JsonObjectNode object, String field, boolean required) {
+        SimpleJsonUtils.JsonNode table = object.getNodeMap().get(field);
+        if (table == null) {
+            if (required) {
+                throw new IllegalArgumentException("Invalid JSON string: " + field + " is not found");
+            }
+            return List.of();
+        }
+        if (!table.isArray()) {
+            throw new IllegalArgumentException("Invalid JSON string: " + field + " is not an array");
+        }
+        List<SimpleJsonUtils.JsonNode> entries = table.asArray().getNodes();
+        List<String> values = new ArrayList<>(entries.size());
+        for (SimpleJsonUtils.JsonNode entry : entries) {
+            if (!entry.isText() && !entry.isNull()) {
+                throw new IllegalArgumentException("Expected text or null in " + field + "[" + values.size() + "]");
+            }
+            values.add(entry.isNull() ? null : entry.asText().getValue());
+        }
+        return values;
     }
 
     private void decodeLine(String lineString) {
@@ -306,7 +295,11 @@ public final class SourceMapUtils {
                     if (lastNode.sourceFileIndex >= 0 && column >= lastNode.generatedPosition.column) {
                         node = SourceNode.of(lastNode);
                         node.generatedPosition.column = column;
-                        node.originalPosition.column += column - lastNode.generatedPosition.column;
+                        long originalColumn = (long) lastNode.originalPosition.column + (column - lastNode.generatedPosition.column);
+                        if (originalColumn > Integer.MAX_VALUE) {
+                            throw new IllegalArgumentException("Original column out of range at generated line " + line + ", column " + column);
+                        }
+                        node.originalPosition.column = (int) originalColumn;
                     }
                 }
             }
@@ -315,7 +308,7 @@ public final class SourceMapUtils {
     }
 
     /**
-     * Gets source contents. A null entry indicates that the map omitted that source text.
+     * Gets one entry per source file path. A null entry indicates that the map omitted that source text.
      *
      * @return the source contents
      */

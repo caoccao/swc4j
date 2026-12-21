@@ -17,10 +17,12 @@
 package com.caoccao.swc4j.exceptions;
 
 import com.caoccao.swc4j.BaseTestSuite;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
+import com.caoccao.swc4j.options.Swc4jParseOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.span.Swc4jSpan;
 import org.junit.jupiter.api.Test;
@@ -31,6 +33,21 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Tests for {@link Swc4jByteCodeCompilerException#getDetailedMessage()}.
  */
 public class TestSwc4jByteCodeCompilerException extends BaseTestSuite {
+
+    @Test
+    public void testDetailedMessageAfterPluginReplacement() throws Swc4jCoreException {
+        var options = new Swc4jParseOptions().setCaptureAst(true).setPluginHost(program -> {
+            var old = program.find(Swc4jAstNumber.class).get(0);
+            return old.getParent().replaceNode(old, Swc4jAstNumber.create(42));
+        });
+        for (String code : new String[]{"const a = 1;", "\uFEFFconst a = 1;"}) {
+            var program = swc4j.parse(code, options).getProgram();
+            var node = program.find(Swc4jAstNumber.class).get(0);
+            assertThat(node.getValue()).isEqualTo(42);
+            assertThat(new Swc4jByteCodeCompilerException(code, node, "issue").getDetailedMessage()).isEqualTo("issue");
+            assertThat(new Swc4jByteCodeCompilerException(code, program, "issue").getDetailedMessage()).contains("position 0, line 1, column 1");
+        }
+    }
 
     /**
      * Test detailed message with both source code and AST being null.

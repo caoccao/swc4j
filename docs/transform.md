@@ -8,7 +8,7 @@
 * Generate the source map
 * Inline source code in the source map
 * Keep the comments
-* Use only ascii characters
+* Escape non-ASCII characters where the syntax permits
 * Specify the target ES version
 * Update the AST via plugins on-the-fly
 
@@ -23,7 +23,9 @@ The following options are shared with [Parse](parse.md).
 
 ### ASCII Only
 
-Requests ASCII output. The generator uses numeric character references for non-ASCII characters in JSX text and quoted attributes so that reparsing preserves their values.
+With `asciiOnly=true`, the generator escapes non-ASCII characters in ordinary strings and uses numeric character references in JSX text and quoted attribute values. A JSX attribute with a non-ASCII name becomes a spread with a quoted property key so the result remains valid JSX.
+
+Tagged templates preserve their raw spelling because the tag can read `strings.raw`. For example, `` tag`é` `` keeps the literal character. Retained comments also keep their original text. If your destination requires ASCII bytes, check the final output before writing it.
 
 ### Emit Assert for Import Attributes
 

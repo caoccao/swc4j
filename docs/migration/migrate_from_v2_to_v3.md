@@ -25,7 +25,7 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * Removed the 24 swc crates that only deno_ast needed, such as `swc_bundler` and the `swc_ecma_compat_*` crates
 * Upgraded swc to the crates of swc_core v88.0.0, e.g. swc_ecma_parser v48.1.1 and swc_ecma_ast v31.0.1
   * The automatic JSX runtime removes an unused `React` import from TSX by default. JavaScript and JSX retain unused imports
-  * JSX directives such as `/** @jsx h */` count before any top-level statement, not only the first one. With the classic runtime, the factory they name is used and its import is kept. With the automatic runtime, `@jsx` and `@jsxFrag` there now fail, as they already did before the first statement. With precompilation, `@jsxRuntime classic` selects the classic factory for the whole file. A factory pragma alone can retain its import without disabling templates
+  * JSX directives such as `/** @jsx h */` count before any top-level statement, not only the first one. With the classic runtime, the factory they name is used and its import is kept. With the automatic runtime, `@jsx` and `@jsxFrag` there now fail, as they already did before the first statement. The last effective runtime directive wins. `@jsxRuntime classic` followed by `@jsxImportSource preact` selects automatic JSX with Preact and allows precompilation. Reversing the order selects the classic factory for the whole file. A factory pragma alone can retain its import without disabling templates
 
 ## Token Capture
 
@@ -39,6 +39,29 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * The cooked value of a template has one line feed for a CRLF, not two
   * JSX text keeps a CRLF in its value
   * A Unicode escape in JSX text, e.g. `<p>\u0061</p>`, now fails, as it already did without `captureTokens`. This is a bug in swc
+
+## Source Maps
+
+`SourceMapUtils` uses zero-based coordinates. A one-field segment starts an unmapped region, so `getNode()` can return `null`. An unnamed segment has `nameIndex == -1`. Omitted `names` gives an empty list. Missing source text is represented by a `null` entry for each affected source. Handle `IllegalArgumentException` both when reading the map and when looking up a position because mappings are decoded lazily.
+
+```java
+try {
+    var map = SourceMapUtils.of(json);
+    var node = map.getNode(line, column);
+    if (node != null) {
+        String source = map.getSourceContents().get(node.sourceFileIndex);
+        String name = node.nameIndex < 0 ? null : map.getNames().get(node.nameIndex);
+        if (source != null) {
+            System.out.println(source);
+        }
+        if (name != null) {
+            System.out.println(name);
+        }
+    }
+} catch (IllegalArgumentException e) {
+    System.err.println(e.getMessage());
+}
+```
 
 ## Fixes
 
@@ -67,7 +90,9 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * A tab in a code excerpt is shown as two spaces, as wide as the column counts it, so that the `~` is under the error
 * Fixed `import x = A.B.C` in CommonJS output, which lost its last name
 * ES output retains JavaScript value imports even when unused. An empty re-export such as `export {} from "m"` still loads the dependency. Preserved `import defer` and `import source` declarations keep their required bindings
-* Type erasure preserves directive boundaries at the top level and inside functions, including methods and arrows
+* Type erasure preserves directive boundaries at the top level, inside functions and in namespace wrappers
+* Nested namespaces and enums reuse only own members. Namespace exports and enum members named `__proto__` become own data properties
+* JSX transforms report a diagnostic for hyphenated component identifiers such as `<X-Y/>`. Lowercase custom elements such as `<my-tag/>` remain supported
 * Fixed TypeScript CommonJS modules
   * Forward references and closures resolve to the original alias. Merged and nested namespaces keep their value members. Type-only aliases and erased computed members no longer retain runtime loads
   * Side-effect imports load in source order after directives and before executable statements with either setting of `varDeclImports`. Explicit `require()` calls stay in place. Retained static import attributes, deferred imports and source imports produce a diagnostic
@@ -86,14 +111,15 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * By default, `.ts` and `.tsx` use CommonJS for an external `import x = require()` or `export =` that remains after type-only and unused assignments are removed. ES output, including the default for `.mts`, reports an error for assignments that survive import elision. An unused or solely type-referenced import assignment can therefore disappear without an error. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the ES diagnostic
   * `import x = require()`, aliases such as `import x = A.B`, and `export =` in a declaration file, such as `.d.ts`, produce no code, as the rest of the file does
 * Fixed `varDeclImports`
+  * Named and default imports and named re-exports now throw `SyntaxError` if a requested runtime export is missing. The dependency has already evaluated, but the caller's body has not run. An existing export whose value is `undefined` remains valid. See [variable imports](../transpile.md#var-decl-imports) for serial loading, snapshot bindings and the effect of a callable `then` export
   * ES variable imports require a host that supports `await`. A surviving `import.meta` produces a diagnostic because the resulting script has no module context
   * The specifiers of types, e.g. `type T` in `import { type T } from "m"`, and `export type` re-exports were loaded at runtime. They are removed, as without `varDeclImports`
   * An import after the statements that used it was loaded after them. Imports and re-exports are loaded in their order before the other statements
-  * `import defer` and `import source` lost their phase. They become `import.defer()` and `import.source()`
+  * `import defer` and `import source` lost their phase. They become `import.defer()` and `import.source()`. With `importsNotUsedAsValues=Preserve`, they also keep their bindings when used only in types
   * `import d, * as ns from "m"` imported the module twice
   * `export default class` without a name was removed with its static blocks and initializers. It is kept as a class expression, whose name is still `default`
   * `export default` of a name that is only a type, e.g. an interface, was kept as a read of the name. It is removed, as without `varDeclImports`
-  * A name that the code uses only in types, e.g. `Foo` in `let x: Foo`, was loaded. It is not, as without `varDeclImports`. A name that the code does not use at all is still loaded, so that a REPL can use it later
+  * Ordinary imports used only in types, e.g. `Foo` in `let x: Foo`, are removed unless `verbatimModuleSyntax` is enabled. A name that the code does not use at all is still loaded, so that a REPL can use it later
   * A string after an import, e.g. `"use server"`, became a directive when the import was moved before it or removed. It stays an expression
   * The loads had no positions in the source map, and the comments before and after an import were dropped. The loads have the positions of their declarations, and the comments stay before and after them
 * Fixed the precompile JSX transform
@@ -115,7 +141,7 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * A key after a spread, e.g. `<C {...p} key="k"/>`, lost to the key in the spread. Such an element is created with `createElement()`, as in the automatic runtime. A key without a value fails, as in the automatic runtime
   * JSX line trimming preserves entity-encoded spaces and tabs as well as nonbreaking spaces. Template folding retains unpaired surrogate code units in expressions
   * Dynamic children use the renderer’s normal child handling. Objects avoid premature string conversion, frozen and shared arrays keep their contents, and strings are escaped once
-  * The runtime handles form state, repeated props and boolean ARIA, data and enumerated attributes. Dynamic prop names are matched against the original JSX spelling, including names such as `xlink:href`
+  * The runtime handles form state, repeated props and boolean ARIA, data and enumerated attributes. Dynamic prop names are matched against the original JSX spelling, including names such as `xlink:href`. The renderer handles dynamic names that need translation, such as `htmlFor` and `className`. SVG-specific spelling applies inside SVG content and stops at HTML content under `foreignObject`
   * The children of a component keep their values, their types and their number, as in the automatic runtime, e.g. `<C>{1}{2}</C>` has `[1, 2]` instead of `"12"`. Elements and fragments passed to components as children or props retain their identity, including in arrays and conditional expressions
   * The props of a runtime call keep their JSX names, e.g. `className` and `onClick`. HTML names, such as `class`, are only in templates
   * An element with a `children` attribute is created by the runtime, which renders it as the content. It became an HTML attribute

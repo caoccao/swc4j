@@ -35,6 +35,41 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSourceMapUtils extends BaseTestSuite {
     @Test
+    public void testCheckedImportLocations() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setVarDeclImports(true).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String declaration : List.of("import missing from 'm';", "import { missing as m } from 'm';", "export { missing as m } from 'm';")) {
+            var output = swc4j.transpile("const a = 1;\n" + declaration + "\nrun();", options);
+            String[] lines = output.getCode().split("\n");
+            var map = SourceMapUtils.of(output.getSourceMap());
+            int checks = 0;
+            for (int line = 0; line < lines.length; ++line) {
+                for (String site : List.of("throw", "new SyntaxError")) {
+                    int column = lines[line].indexOf(site);
+                    if (column >= 0) {
+                        var node = map.getNode(line, column);
+                        assertThat(node).as(lines[line]).isNotNull();
+                        assertThat(node.originalPosition.line).isEqualTo(1);
+                        assertThat(node.originalPosition.column).isEqualTo(declaration.indexOf("missing"));
+                        ++checks;
+                    }
+                }
+            }
+            assertThat(checks).isEqualTo(2);
+        }
+    }
+
+    @Test
+    public void testColumnInterpolationOverflow() {
+        var map = new SourceMapUtils(List.of("a"), List.of(), List.of(), "AAA+/////D");
+        assertThat(map.getNode(0, 0).originalPosition.column).isEqualTo(Integer.MAX_VALUE);
+        assertThatThrownBy(() -> map.getNode(0, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(map.getNode(0, 0).originalPosition.column).isEqualTo(Integer.MAX_VALUE);
+        var small = new SourceMapUtils(List.of("a"), List.of(), List.of(), "AAAC");
+        assertThat(small.getNode(0, Integer.MAX_VALUE - 1).originalPosition.column).isEqualTo(Integer.MAX_VALUE);
+        assertThatThrownBy(() -> small.getNode(0, Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     public void testEmptyMaps() throws Swc4jCoreException {
         for (var mediaType : List.of(Swc4jMediaType.TypeScript, Swc4jMediaType.Dts)) {
             var options = new Swc4jTranspileOptions().setMediaType(mediaType).setSourceMap(Swc4jSourceMapOption.Separate);
@@ -114,6 +149,22 @@ public class TestSourceMapUtils extends BaseTestSuite {
         }
         var overflow = new SourceMapUtils(List.of("a"), List.of("x"), List.of(), "+/////D,C");
         assertThatThrownBy(() -> overflow.getNode(0, 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testInvalidTableEntries() {
+        for (String field : List.of("sources", "sourcesContent", "names")) {
+            for (String invalid : List.of("1", "{}", "[]", "false", "true")) {
+                String prefix = field.equals("sources") ? "" : "\"sources\":[\"a\",\"b\"],";
+                String json = """
+                        {"version":3,%s"%s":["ok",%s],"mappings":"AAAA"}
+                        """.formatted(prefix, field, invalid);
+                assertThatThrownBy(() -> SourceMapUtils.of(json)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining(field + "[1]");
+            }
+        }
+        assertThatThrownBy(() -> SourceMapUtils.of("""
+                {"version":3,"sources":[],"names":false,"mappings":""}
+                """)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -235,6 +286,27 @@ public class TestSourceMapUtils extends BaseTestSuite {
         assertThat(map.getNode(0, 4).originalPosition.column).isEqualTo(2);
         assertThat(map.getNode(0, 8)).isNull();
         assertThat(map.getNode(2, 0).originalPosition.column).isEqualTo(2);
+    }
+
+    @Test
+    public void testOptionalTables() {
+        var map = SourceMapUtils.of("""
+                {"version":3,"sources":["a"],"mappings":"AAAA"}
+                """);
+        assertThat(map.getNames()).isEmpty();
+        assertThat(map.getNode(0, 0).nameIndex).isEqualTo(-1);
+        var named = SourceMapUtils.of("""
+                {"version":3,"sources":["a"],"mappings":"AAAAA"}
+                """);
+        assertThatThrownBy(() -> named.getNode(0, 0)).isInstanceOf(IllegalArgumentException.class);
+        for (String content : List.of("[]", "[\"x\"]", "[\"x\",null]", "[\"x\",null,\"extra\"]")) {
+            var partial = SourceMapUtils.of("""
+                    {"version":3,"sources":["a","b"],"sourcesContent":%s,"mappings":"ACAA"}
+                    """.formatted(content));
+            assertThat(partial.getSourceContents()).hasSize(2);
+            assertThat(partial.getSourceContents().get(partial.getNode(0, 0).sourceFileIndex)).isNull();
+        }
+        assertThat(new SourceMapUtils(List.of("a", "b"), List.of("x"), List.of(), "").getSourceContents()).containsExactly("x", null);
     }
 
     @Test
