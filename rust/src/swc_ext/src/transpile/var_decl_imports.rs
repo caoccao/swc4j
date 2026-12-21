@@ -455,6 +455,13 @@ impl Visit for InferredNames<'_> {
 }
 
 impl Visit for Uses {
+  fn visit_expr(&mut self, expr: &Expr) {
+    // Computed property names in types resolve their expressions in the value namespace.
+    let inferred = mem::take(&mut self.inferred);
+    expr.visit_children_with(self);
+    self.inferred = inferred;
+  }
+
   fn visit_ident(&mut self, ident: &Ident) {
     if !self.inferred.contains(&ident.sym) {
       self.ids.insert(ident.to_id());

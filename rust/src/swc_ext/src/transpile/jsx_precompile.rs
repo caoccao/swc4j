@@ -893,7 +893,7 @@ impl JsxPrecompile {
         JSXElementChild::JSXText(text) => {
           let content = jsx_text_content(text);
           if !content.is_empty() {
-            values.push(argument(string_expr(content)));
+            values.push(argument(string_expr(content).with_span(text.span)));
           }
         }
         JSXElementChild::JSXExprContainer(JSXExprContainer {

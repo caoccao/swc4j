@@ -70,6 +70,16 @@ fn specifiers(item: &ModuleItem) -> Vec<Span> {
 }
 
 impl Declarations {
+  fn assertion(&mut self, span: Span, expr: &Expr) {
+    expr.visit_with(self);
+    let erased = if span.lo < expr.span_lo() {
+      span.with_hi(expr.span_lo() - BytePos(1))
+    } else {
+      span.with_lo(expr.span_hi() + BytePos(1))
+    };
+    self.annotations.push((self.owner, erased));
+  }
+
   pub fn capture(module: &Module, comments: &SingleThreadedComments, text: &str) -> Self {
     let (leading, trailing) = comments.borrow_all();
     let mut result = Self::default();
@@ -83,6 +93,7 @@ impl Declarations {
           .filter(|pos| pos.0 >= 2 && text.as_bytes().get(pos.0 as usize - 2) == Some(&b'{')),
       );
       result.braces.sort_unstable();
+      drop((leading, trailing));
       for item in &module.body {
         let (source, attributes) = match item {
           ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => (Some(&import.src), &import.with),
@@ -100,6 +111,11 @@ impl Declarations {
           if let Some(attrs) = attributes
             && !attrs.span.is_dummy()
           {
+            // The attribute object survives both static and variable imports, but the opening brace has no trailing emission site.
+            if let Some(notices) = comments.take_trailing(attrs.span.lo + BytePos(1)) {
+              let target = attrs.props.first().map_or(item.span(), Spanned::span);
+              attach_leading(comments, target, notices);
+            }
             retained.push(attrs.span.with_hi(attrs.span.hi - BytePos(1)));
           }
           result.specifiers.insert(item.span(), retained);
@@ -150,7 +166,7 @@ impl Declarations {
     };
     let mut moved = vec![];
     for (owner, mut range) in self.annotations {
-      if !owner.is_dummy() && range.lo <= range.hi {
+      if !owner.is_dummy() && !range.is_dummy() && range.lo <= range.hi {
         let mut notices = vec![];
         // A trailing comment on a statement without a semicolon still has a live anchor.
         if range.hi == owner.hi {
@@ -178,7 +194,15 @@ impl Declarations {
         if !variable_imports {
           for item in &module.body {
             if let Some(mut retained) = self.specifiers.remove(&item.span()) {
-              retained.extend(specifiers(item));
+              for span in specifiers(item) {
+                // Both names survive an alias but the anchors around 'as' do not.
+                if !span.is_dummy() && span.hi > span.lo + BytePos(1) {
+                  let mut notices = vec![];
+                  restore.collect(Span::new(span.lo + BytePos(1), span.hi - BytePos(1)), &mut notices);
+                  attach_leading(comments, span, notices);
+                }
+                retained.push(span);
+              }
               restore.specifiers(item.span(), retained);
             }
           }
@@ -206,6 +230,28 @@ impl Visit for Declarations {
   }
 
   fn visit_class(&mut self, class: &Class) {
+    if let Some(last) = class.implements.last() {
+      // Include the implements keyword and its trailing comments, excluding the executable superclass.
+      let start = class
+        .super_type_params
+        .as_deref()
+        .map(Spanned::span_hi)
+        .or_else(|| class.super_class.as_deref().map(Spanned::span_hi))
+        .or_else(|| class.type_params.as_deref().map(Spanned::span_hi))
+        .or_else(|| class.decorators.last().map(Spanned::span_hi))
+        .unwrap_or(class.span.lo);
+      self
+        .annotations
+        .push((self.owner, Span::new(start + BytePos(1), last.span.hi)));
+    }
+    if !class.span.is_dummy()
+      && class
+        .body
+        .iter()
+        .any(|member| matches!(member, ClassMember::ClassProp(_) | ClassMember::PrivateProp(_)))
+    {
+      self.blocks.entry(class.span).or_default();
+    }
     self.record_brace(class.span, class.body.first().map_or(class.span.hi, Spanned::span_lo));
     self.record(
       class.span,
@@ -243,16 +289,24 @@ impl Visit for Declarations {
   }
 
   fn visit_switch_case(&mut self, case: &SwitchCase) {
+    if !case.span.is_dummy()
+      && case
+        .cons
+        .iter()
+        .any(|stmt| matches!(stmt, Stmt::Break(_) | Stmt::Continue(_)))
+    {
+      self.blocks.entry(case.span).or_default();
+    }
     self.record(case.span, case.cons.iter().filter_map(erasable));
     case.visit_children_with(self);
   }
 
   fn visit_ts_as_expr(&mut self, assertion: &TsAsExpr) {
-    assertion.expr.visit_with(self);
-    self.annotations.push((
-      self.owner,
-      assertion.span.with_lo(assertion.expr.span_hi() + BytePos(1)),
-    ));
+    self.assertion(assertion.span, &assertion.expr);
+  }
+
+  fn visit_ts_const_assertion(&mut self, assertion: &TsConstAssertion) {
+    self.assertion(assertion.span, &assertion.expr);
   }
 
   fn visit_ts_module_block(&mut self, block: &TsModuleBlock) {
@@ -262,15 +316,27 @@ impl Visit for Declarations {
   }
 
   fn visit_ts_satisfies_expr(&mut self, assertion: &TsSatisfiesExpr) {
-    assertion.expr.visit_with(self);
-    self.annotations.push((
-      self.owner,
-      assertion.span.with_lo(assertion.expr.span_hi() + BytePos(1)),
-    ));
+    self.assertion(assertion.span, &assertion.expr);
+  }
+
+  fn visit_ts_this_param(&mut self, param: &TsThisParam) {
+    self.annotations.push((self.owner, param.span));
   }
 
   fn visit_ts_type_ann(&mut self, ann: &TsTypeAnn) {
     self.annotations.push((self.owner, ann.span));
+  }
+
+  fn visit_ts_type_assertion(&mut self, assertion: &TsTypeAssertion) {
+    self.assertion(assertion.span, &assertion.expr);
+  }
+
+  fn visit_ts_type_param_decl(&mut self, params: &TsTypeParamDecl) {
+    self.annotations.push((self.owner, params.span));
+  }
+
+  fn visit_ts_type_param_instantiation(&mut self, args: &TsTypeParamInstantiation) {
+    self.annotations.push((self.owner, args.span));
   }
 }
 
@@ -282,7 +348,9 @@ struct Restore<'a> {
 
 impl Restore<'_> {
   fn block(&mut self, span: Span, stmts: &[Stmt]) {
-    if let Some(declarations) = self.blocks.remove(&span) {
+    if !span.is_dummy()
+      && let Some(declarations) = self.blocks.remove(&span)
+    {
       self.list(
         Some(span.hi - BytePos(1)),
         span,
@@ -385,17 +453,11 @@ impl Visit for Restore<'_> {
 
   fn visit_class(&mut self, class: &Class) {
     if let Some(declarations) = self.blocks.remove(&class.span) {
-      // A notice before an erased member can be attached to the preceding field's semicolon.
+      // A field semicolon is not a trailing emission site, even when both fields survive.
       let mut pending = vec![];
-      let mut erased = declarations.iter().peekable();
-      for (i, member) in class.body.iter().enumerate() {
-        let span = member.span();
-        let next = class.body.get(i + 1).map_or(class.span.hi, Spanned::span_lo);
-        while erased.peek().is_some_and(|decl| decl.lo < span.hi) {
-          erased.next();
-        }
-        if !span.is_dummy() && erased.peek().is_some_and(|decl| decl.lo < next) {
-          pending.extend(self.comments.take_trailing(span.hi).unwrap_or_default());
+      for member in &class.body {
+        if matches!(member, ClassMember::ClassProp(_) | ClassMember::PrivateProp(_)) && !member.span().is_dummy() {
+          pending.extend(self.comments.take_trailing(member.span_hi()).unwrap_or_default());
         }
       }
       // Class and case lists have no emitted closing comment position. Use a surviving member or the enclosing declaration when the list is empty.
@@ -424,6 +486,14 @@ impl Visit for Restore<'_> {
         case.cons.iter().map(Spanned::span).collect(),
         vec![],
       );
+    }
+    // SWC omits leading comments on jump statements. The case label survives even if the jump is its only statement.
+    for stmt in &case.cons {
+      if matches!(stmt, Stmt::Break(_) | Stmt::Continue(_))
+        && let Some(notices) = self.comments.take_leading(stmt.span_lo())
+      {
+        attach_leading(self.comments, case.span, notices);
+      }
     }
     case.visit_children_with(self);
   }

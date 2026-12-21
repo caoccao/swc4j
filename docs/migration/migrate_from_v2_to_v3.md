@@ -25,7 +25,9 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * Removed the 24 swc crates that only deno_ast needed, such as `swc_bundler` and the `swc_ecma_compat_*` crates
 * Upgraded swc to the crates of swc_core v88.0.0, e.g. swc_ecma_parser v48.1.1 and swc_ecma_ast v31.0.1
   * The automatic JSX runtime removes an unused `React` import from TSX by default. JavaScript and JSX retain unused imports
-  * JSX directives such as `/** @jsx h */` count before any top-level statement, not only the first one. With the classic runtime, the factory they name is used and its import is kept. With the automatic runtime, `@jsx` and `@jsxFrag` there now fail, as they already did before the first statement. The last effective runtime directive wins. `@jsxRuntime classic` followed by `@jsxImportSource preact` selects automatic JSX with Preact and allows precompilation. Reversing the order selects the classic factory for the whole file. A factory pragma alone can retain its import without disabling templates
+  * JSX directives such as `/** @jsx h */` can appear before a later top-level statement. Within the effective directive group the last runtime choice wins. For example, `@jsxRuntime classic` followed by `@jsxImportSource preact` selects automatic JSX with Preact and allows precompilation. Reversing the order selects classic JSX
+  * Classic factories and fragments resolve in the lexical scope of each JSX site. A parameter named `h` can supply the factory, so ordinary TypeScript import elision can remove a shadowed import. Source maps point to the opening tag. A sole spread such as `<C {...props}>{child()}</C>` copies the props and reads their getters before evaluating the children. The factory receives a fresh object
+  * Invalid classic factory options and malformed factory directives produce diagnostics. Automatic JSX rejects `@jsx` and `@jsxFrag`. In development mode it also rejects explicit `__self` and `__source` attributes because it supplies them itself. A direct element or fragment used as a key is lowered to JavaScript
 
 ## Token Capture
 
@@ -106,6 +108,11 @@ try {
 * Type erasure preserves directive boundaries at the top level, inside functions and in namespace wrappers
 * Nested namespaces and enums reuse only own members. Namespace exports and enum members named `__proto__` become own data properties
 * JSX transforms report a diagnostic for hyphenated component identifiers such as `<X-Y/>`. Lowercase custom elements such as `<my-tag/>` remain supported
+* A qualified TypeScript alias such as `import V = A.x` can use an own static member or a function property assigned in the enclosing scope. If a namespace declares only a type named `x`, an inherited static alone leaves the alias erased. An ordinary expression such as `A.x` still follows the prototype chain
+* New namespace exports become own properties even when the base class has a setter. A nonconfigurable built-in such as an existing read-only `caller` can reject redefinition at runtime
+* Decorator helpers preserve user binding names and use the globals visible where the helpers run. Legacy metadata uses intrinsic constructors for primitive types and keeps references to user classes. When both `Reflect` and `globalThis` are shadowed at the helper, legacy decorators run without optional reflection hooks. If the transform cannot reach a required intrinsic such as `Map` or `Symbol` because both it and `globalThis` are shadowed, transpilation reports a diagnostic
+* With `keepComments`, notices on erased types, import punctuation, class fields, switch clauses and JSX delimiters can move to nearby surviving code. Folded JSX notices stay in the generated JavaScript outside the HTML template
+* With `varDeclImports`, a computed property name in an erased conditional type can use an imported value even if an inferred type has the same spelling. A type-only use can therefore remove the runtime load
 * Fixed TypeScript CommonJS modules
   * Forward references and closures resolve to the original alias. Merged and nested namespaces keep their value members. Type-only aliases and erased computed members no longer retain runtime loads
   * Side-effect imports load in source order after directives and before executable statements with either setting of `varDeclImports`. Explicit `require()` calls stay in place. Retained static import attributes, deferred imports and source imports produce a diagnostic

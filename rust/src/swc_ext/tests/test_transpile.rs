@@ -596,6 +596,91 @@ const c = _jsx("a", {
 }
 
 #[test]
+fn test_jsx_development_fields_and_keys() {
+  for development in [false, true] {
+    let run = |code: &str| {
+      transpile(
+        "a.tsx",
+        MediaType::Tsx,
+        code,
+        TranspileOptions {
+          jsx: Some(JsxRuntime::Automatic(JsxAutomaticOptions {
+            development,
+            import_source: None,
+          })),
+          ..Default::default()
+        },
+      )
+    };
+    for name in ["__self", "__source"] {
+      let js = run(&format!("<C><D {name}={{this}}/></C>;"));
+      assert!(js.contains(name), "{js}");
+      assert_eq!(development, js.contains("file:///a.tsx:1:7"), "{js}");
+    }
+    let js = run("<C __self={this} __source={here}/>;");
+    assert_eq!(
+      if development { 2 } else { 0 },
+      js.matches("already supplies").count(),
+      "{js}"
+    );
+    for attrs in [
+      "key=<D/>",
+      "key=<>Hi</>",
+      "key=<D/> key=<>Hi</>",
+      "{...p} key=<D/>",
+      "key=<>Hi</> {...p}",
+    ] {
+      let js = run(&format!("const v=<C {attrs}/>;"));
+      assert!(!js.contains('<') && !js.starts_with("error:"), "{js}");
+      assert_javascript(&js);
+    }
+  }
+}
+
+#[test]
+fn test_jsx_factory_validation() {
+  let run = |jsx, code: &str| {
+    transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      code,
+      TranspileOptions {
+        jsx,
+        ..Default::default()
+      },
+    )
+  };
+  for jsx in [
+    Some(JsxRuntime::default()),
+    Some(JsxRuntime::Automatic(Default::default())),
+    precompile(&[], &[], None).jsx,
+  ] {
+    for directive in ["@jsx a.", "@jsxFrag a.", "@jsx class"] {
+      let js = run(jsx.clone(), &format!("const a=1;\n/** {directive} */\nconst b=2;"));
+      assert!(
+        js.starts_with("error: Invalid @jsx") && js.contains("file:///a.tsx:2:1"),
+        "{js}"
+      );
+    }
+    assert!(run(jsx, "/** @jsx a. */ <C/>;").contains("file:///a.tsx:1:1"));
+  }
+  let classic = |factory: &str, fragment: &str| {
+    Some(JsxRuntime::Classic(JsxClassicOptions {
+      factory: factory.into(),
+      fragment_factory: fragment.into(),
+    }))
+  };
+  for bad in ["", "bad.", "h extra", "h;", "/* missing */"] {
+    for (jsx, option) in [(classic(bad, "F"), "factory"), (classic("h", bad), "fragmentFactory")] {
+      let js = run(jsx, "<C/>;");
+      assert!(js.starts_with("error:") && js.contains(option), "{bad} {js}");
+    }
+  }
+  let js = run(classic("UI.h /* ok */", "UI.F"), "<><C/></>;");
+  assert!(js.contains("UI.h(UI.F,") && js.contains("UI.h(C,"), "{js}");
+}
+
+#[test]
 fn test_jsx_directives_with_each_runtime() {
   // The directive is after the first statement, where it counts since swc_core 88.
   let code = "import \"side\";\n/** @jsx h */\nimport { h } from \"lib\";\nexport const el = <b/>;";
@@ -3158,6 +3243,34 @@ fn test_variable_reexport_comments() {
 }
 
 #[test]
+fn test_commonjs_namespace_locations() {
+  let run = |code| {
+    transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      code,
+      TranspileOptions {
+        module_kind: Some(ModuleKind::Cjs),
+        ..Default::default()
+      },
+    )
+  };
+  let js = run("namespace require {export type T=1;}\nnamespace require {export const x=1;}\nimport 'm';");
+  assert!(
+    js.contains("file:///a.ts:2:11") && !js.contains("file:///a.ts:1:"),
+    "{js}"
+  );
+  let js = run(
+    "export namespace Foo {export type T=1;}\nexport namespace Foo {export const x=1;}\nexport namespace Foo {export const y=2;}\nexport namespace Bar {export const y=2;}",
+  );
+  assert_eq!(js.matches("file:///a.ts:").count(), 2, "{js}");
+  assert!(
+    js.contains("file:///a.ts:2:1") && js.contains("file:///a.ts:4:1"),
+    "{js}"
+  );
+}
+
+#[test]
 fn test_commonjs_decorator_scope() {
   let run = |source: &str| transpile("a.cts", MediaType::Cts, source, Default::default());
   for class in [
@@ -3414,6 +3527,115 @@ fn test_jsx_runtime_binding_collisions() {
       );
       assert_javascript(&code);
     }
+  }
+}
+
+#[test]
+fn test_function_writes_and_computed_aliases() {
+  let run = |src: &str| transpile("a.ts", MediaType::TypeScript, src, Default::default());
+  for stmt in [
+    "const saved=F.x=42;",
+    "F.a=1,F.x=42;",
+    "void(F.x=42);",
+    "true ? F.x=42 : null;",
+    "{ F.x=42; }",
+    "if(true) F.x=42;",
+    "for(let i=0;i<1;i++) F.x=42;",
+  ] {
+    let js = run(&format!(
+      "function F(){{}} {stmt} namespace F{{export interface x{{}}}} import V=F.x;export=V+1;"
+    ));
+    assert_eq!(1, js.matches("const V = F.x;").count(), "{js}");
+    assert_eq!(1, js.matches("F.x = 42").count(), "{js}");
+  }
+  for path in ["N", "N.More"] {
+    let js = run(&format!(
+      "namespace {path}{{ export function F(){{}} }} {path}.F.x=42; namespace {path}{{export namespace F{{export interface x{{}}}}}} import V={path}.F.x;export=V+1;"
+    ));
+    assert!(js.contains(&format!("const V = {path}.F.x;")), "{js}");
+  }
+  for stmt in [
+    "{function F(){} F.x=42;}",
+    "function unused(){F.x=42;}",
+    "class X{f(){F.x=42;}}",
+  ] {
+    let js = run(&format!(
+      "function F(){{}} {stmt} namespace F{{export interface x{{}}}} import V=F.x;export=V;"
+    ));
+    assert!(!js.contains("module.exports"), "{js}");
+  }
+  for (decl, expr) in [
+    ("const k='x' satisfies string;", "k"),
+    ("const k='x'!;", "k"),
+    ("const k=<string>'x';", "k"),
+    ("enum K{key='x'}", "K.key"),
+    ("namespace K{export const key='x'}", "K.key"),
+    ("const K={key:'x'} as const;", "K.key"),
+    ("class K{static readonly key='x'}", "K.key"),
+  ] {
+    for value in ["x", "foo"] {
+      let decl = decl.replace("'x'", &format!("'{value}'"));
+      for owner in [
+        format!("function F(){{}}F[{expr}]=42;"),
+        format!("class F{{ static [{expr}]=42 }}"),
+      ] {
+        let js = run(&format!(
+          "{decl} {owner} namespace F{{export interface x{{}}}}import V=F.x;export=V;"
+        ));
+        assert_eq!(value == "x", js.contains("module.exports = V;"), "{js}");
+      }
+    }
+  }
+  let js = run(
+    "class A{ static [globalThis.Symbol.iterator](){} }namespace A{export interface name{}}import V=A.name;export=V;",
+  );
+  assert!(!js.contains("module.exports"), "{js}");
+}
+
+#[test]
+fn test_inherited_namespace_descriptors() {
+  let run = |src: &str| transpile("a.ts", MediaType::TypeScript, src, Default::default());
+  for base in [
+    "namespace N{export class P{#}} import B=N.P;class A extends B{}",
+    "namespace N{export class P{#}}class A extends N['P']{}",
+    "class P{#}class A extends (P as typeof P){}",
+    "class P{#}class A extends P!{}",
+    "class P{#}class A extends (P satisfies typeof P){}",
+    "const P=class{#};class A extends P{}",
+    "class P<T>{#} const B=P<number>;class A extends B{}",
+  ] {
+    let js = run(&format!(
+      "{} namespace A{{export interface name{{}}}}import V=A.name;export=V;",
+      base.replace('#', "")
+    ));
+    assert!(!js.contains("module.exports"), "{js}");
+    for accessor in ["static get x(){return 1;}", "static set x(v:number){}"] {
+      let js = run(&format!(
+        "{} namespace A{{export const x=42;}}export=A;",
+        base.replace('#', accessor)
+      ));
+      assert!(js.contains("defineProperty(A, \"x\""), "{js}");
+    }
+  }
+  let prefix = "class P{static set x(v:number){}}class B extends P{}class A extends B{}";
+  for body in [
+    "namespace Z{export const x=42;}namespace A{export import x=Z.x;}",
+    "namespace A{export const x=42;}namespace B{export const x=7;}",
+    "namespace B{export const x=7;}namespace A{export const x=42;}",
+    "declare namespace B{const x:number;}namespace A{export const x=42;}",
+  ] {
+    let js = run(&format!("{prefix}{body} export=A;"));
+    assert!(js.contains("defineProperty(A, \"x\""), "{js}");
+  }
+  let js = run(&format!(
+    "{prefix}namespace Z{{export interface x{{}}}}namespace A{{export import x=Z.x;}}export=A;"
+  ));
+  assert!(!js.contains("defineProperty") && !js.contains("A.x ="), "{js}");
+  for receiver in ["class F{}", "function F(){}"] {
+    let js = run(&format!(
+      "{receiver} namespace F{{export const caller=42;}}export=F.caller;"
+    ));
+    assert!(js.contains("defineProperty(F, \"caller\""), "{js}");
   }
 }
 
@@ -3709,6 +3931,62 @@ fn test_variable_import_alias_liveness() {
 }
 
 #[test]
+fn test_decorator_intrinsic_scopes() {
+  let run = |src: &str, decorators| {
+    transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      src,
+      TranspileOptions {
+        decorators,
+        ..Default::default()
+      },
+    )
+  };
+  let legacy = DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: true };
+  for unrelated in [
+    "function unused(Reflect, globalThis){}",
+    "interface Reflect{} type globalThis=unknown;",
+  ] {
+    let js = run(
+      &format!("{unrelated} function d(){{}} class C {{ @d f(x:string){{}} }} export=1;"),
+      legacy.clone(),
+    );
+    assert!(
+      js.contains("Reflect.metadata(") && js.contains("Reflect.decorate(") && !js.contains("Reflect1"),
+      "{js}"
+    );
+  }
+  let js = run(
+    "function d(){} class String{} class C { @d f(a:string,b:String,c:object,d:number,e:boolean,f:number[]){} } const Object=42,Number=1,Boolean=1,Array=1,Function=1; export=Object;",
+    legacy,
+  );
+  for name in ["Object", "Function", "Number", "String", "Boolean", "Array"] {
+    assert!(js.contains(&format!("globalThis.{name}")), "{js}");
+  }
+  assert!(js.contains("typeof String") && js.contains(": String,"), "{js}");
+  for name in ["Map", "Symbol", "Array", "TypeError", "Error"] {
+    let js = run(
+      &format!("function f({name},globalThis){{return eval('{name}');}}function dec(){{}} @dec class A {{}}"),
+      DecoratorsTranspileOption::Ecma,
+    );
+    assert!(js.contains(&format!("function f({name}, globalThis)")), "{js}");
+    let js = run(
+      &format!("const {name}=42,globalThis=7;function dec(){{}} @dec class A {{}}"),
+      DecoratorsTranspileOption::Ecma,
+    );
+    if name == "Array" {
+      assert!(js.contains("const Array = 42") && js.contains("[].constructor"), "{js}");
+    } else {
+      assert!(
+        js.starts_with("error: Decorator transform cannot access") && js.contains(name),
+        "{js}"
+      );
+    }
+  }
+}
+
+#[test]
 fn test_decorator_binding_collision() {
   for decorators in [
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: true },
@@ -3874,6 +4152,63 @@ fn test_classic_factory_scope_and_spreads() {
 }
 
 #[test]
+fn test_comments_on_erased_syntax_and_surviving_nodes() {
+  for var_decl_imports in [false, true] {
+    for (input, letters) in [
+      (
+        "import {type T,a /*! A */ as /*! B */ b} from 'm'; use(b); export {a /*! C */ as /*! D */ c} from 'm';",
+        "ABCD",
+      ),
+      ("import 'm' with { /*! A */ type:'json' };", "A"),
+      ("import 'm' with { /*! A */ type:'json' }", "A"),
+      ("import 'm' with { /*! A */ };", "A"),
+      (
+        "function f</*! A */ T>(x:T){return x;} const v=f</*! B */ Array</*! C */ number>>([]); const g=f</*! D */ string>;",
+        "ABCD",
+      ),
+      (
+        "class X extends base()</*! A */ string> implements /*! B */ I, /*! C */ J {}",
+        "ABC",
+      ),
+      (
+        "const a=1 as /*! A */ const; const b=</*! B */ number>x; function f(/*! C */ this:any, /*! D */ x:number){}",
+        "ABCD",
+      ),
+      (
+        "class X { x:number; /*! A */ y:number; /*! B */ } switch(a){case 1: /*! C */ break;}",
+        "ABC",
+      ),
+    ] {
+      let js = transpile_with(
+        "a.ts",
+        MediaType::TypeScript,
+        input,
+        TranspileOptions {
+          var_decl_imports,
+          ..Default::default()
+        },
+        EmitOptions {
+          inline_sources: false,
+          remove_comments: false,
+          source_map: SourceMapOption::None,
+        },
+      );
+      let mut previous = None;
+      for letter in letters.chars() {
+        let notice = format!("/*! {letter} */");
+        assert_eq!(1, js.matches(&notice).count(), "{input}\n{js}");
+        assert!(js.find(&notice) > previous, "{input}\n{js}");
+        previous = js.find(&notice);
+      }
+      if input.contains("base()") {
+        assert_eq!(1, js.matches("base()").count(), "{js}");
+      }
+      assert_javascript(&js);
+    }
+  }
+}
+
+#[test]
 fn test_erased_member_and_annotation_comments() {
   let cases = [
     ("class C {y=1; /*! a */declare x:string;}", "a"),
@@ -3957,6 +4292,50 @@ fn test_import_punctuation_comments() {
 }
 
 #[test]
+fn test_jsx_delimiter_comments() {
+  for jsx in [
+    Some(JsxRuntime::default()),
+    Some(JsxRuntime::Automatic(Default::default())),
+    precompile(&[], &[], None).jsx,
+  ] {
+    for input in [
+      "<C a={/*! A */ x}>{/*! B */}</C>",
+      "<C\n/*! A */ a={x} /*! B */ />",
+      "<C a=/*! A */ {x} /*! B */ />",
+      "<C>{/*! A */x}{/*! B */}</C>",
+      "<C a='x' /*! A */>{/*! B */}</C>",
+      "<C {...p} /*! A */>{/*! B */}</C>",
+      "<C key={x} /*! A */>{/*! B */}</C>",
+      "<p /*! A */ title='x' /*! B */ />",
+      "<><p /*! A */ title='x' /*! B */ /></>",
+      "<>{/*! A */}{/*! B */}</>",
+    ] {
+      let js = transpile_with(
+        "a.tsx",
+        MediaType::Tsx,
+        &format!("export default {input};"),
+        TranspileOptions {
+          jsx: jsx.clone(),
+          ..Default::default()
+        },
+        EmitOptions {
+          inline_sources: false,
+          remove_comments: false,
+          source_map: SourceMapOption::None,
+        },
+      );
+      assert_eq!(1, js.matches("/*! A */").count(), "{js}");
+      assert_eq!(1, js.matches("/*! B */").count(), "{js}");
+      assert!(js.find("/*! A */") < js.find("/*! B */"), "{js}");
+      if matches!(&jsx, Some(JsxRuntime::Precompile(_))) && input.starts_with("<>{") {
+        assert!(!js.contains("import") && js.contains("null"), "{js}");
+      }
+      assert_javascript(&js);
+    }
+  }
+}
+
+#[test]
 fn test_jsx_attribute_comments() {
   for jsx in [
     Some(JsxRuntime::default()),
@@ -3995,6 +4374,7 @@ fn test_variable_import_infer_scope() {
     ("T extends {x:infer X} ? X : never", true),
     ("T extends infer X ? X : X", false),
     ("T extends infer X ? typeof X : never", false),
+    ("T extends infer X ? { [X]: 1 } : never", false),
     ("T extends infer Y extends X ? Y : never", false),
     ("T extends X ? T : never", false),
   ] {

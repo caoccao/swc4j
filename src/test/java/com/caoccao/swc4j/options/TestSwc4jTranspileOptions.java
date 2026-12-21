@@ -88,6 +88,48 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testJsxDevelopmentMetadata() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx)
+                .setSourceMap(Swc4jSourceMapOption.None);
+        for (String prop : List.of("__self", "__source")) {
+            String code = "<C><D " + prop + "={this}/></C>;";
+            options.setJsx(Swc4jJsxRuntimeOption.Automatic(true, "preact"));
+            assertThatThrownBy(() -> swc4j.transpile(code, options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining(prop).hasMessageContaining(":1:7");
+            options.setJsx(Swc4jJsxRuntimeOption.Automatic(false, "preact"));
+            assertThat(swc4j.transpile(code, options).getCode()).contains(prop);
+        }
+        options.setJsx(Swc4jJsxRuntimeOption.Automatic(true, "preact"));
+        assertThat(swc4j.transpile("<C key=<D/>/>; <C key=<>Hi</>/>;", options).getCode())
+                .contains("_jsxDEV(D,", "_jsxDEV(_Fragment,").doesNotContain("<D", "<>");
+    }
+
+    @Test
+    public void testJsxFactoryValidation() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx)
+                .setSourceMap(Swc4jSourceMapOption.None);
+        for (var jsx : List.of(Swc4jJsxRuntimeOption.Classic(), Swc4jJsxRuntimeOption.Automatic(),
+                Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(), List.of(), List.of()))) {
+            options.setJsx(jsx);
+            for (String directive : List.of("@jsx a.", "@jsxFrag a.", "@jsx class")) {
+                String code = "const a = 1;\n/** " + directive + " */\nconst b = 2;";
+                assertThatThrownBy(() -> swc4j.transpile(code, options))
+                        .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("@jsx").hasMessageContaining(":2:1");
+            }
+        }
+        for (String value : List.of("", "bad.", "h extra")) {
+            options.setJsx(Swc4jJsxRuntimeOption.Classic().setFactory(value));
+            assertThatThrownBy(() -> swc4j.transpile("<C/>;", options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("factory");
+            options.setJsx(Swc4jJsxRuntimeOption.Classic().setFragmentFactory(value));
+            assertThatThrownBy(() -> swc4j.transpile("<C/>;", options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("fragmentFactory");
+        }
+        options.setJsx(Swc4jJsxRuntimeOption.Classic("UI.h", "UI.Fragment"));
+        assertThat(swc4j.transpile("<><C/></>;", options).getCode()).contains("UI.h(UI.Fragment,", "UI.h(C,");
+    }
+
+    @Test
     public void testJsxWithCustomJsxFactory() throws Swc4jCoreException {
         String code = """
                 import React from 'react';

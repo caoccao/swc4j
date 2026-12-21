@@ -149,6 +149,8 @@ pub(crate) fn to_commonjs_script(
     }
   };
   let mut diagnostics = vec![];
+  let mut namespace_exports = None;
+  let mut reported_exports = HashSet::new();
   let mut body = Vec::with_capacity(module.body.len());
   let mut loads = vec![];
   for item in module.body {
@@ -174,10 +176,31 @@ pub(crate) fn to_commonjs_script(
         (src, export.span, export.with)
       }
       ModuleItem::ModuleDecl(declaration) => {
-        diagnostics.push(diagnostic(
-          DiagnosticKind::Syntax(SyntaxError::ImportExportInScript),
-          export_span(&declaration, source),
-        ));
+        let kind = || DiagnosticKind::Syntax(SyntaxError::ImportExportInScript);
+        if declaration.span().is_dummy()
+          && let ModuleDecl::ExportDecl(ExportDecl {
+            decl: Decl::Var(var), ..
+          }) = &declaration
+        {
+          // SWC groups the synthetic variables from multiple namespaces into a single export.
+          let spans = namespace_exports.get_or_insert_with(|| namespace_spans(source, true));
+          for decl in &var.decls {
+            if let Some(id) = decl.name.as_ident()
+              && !reported_exports.insert(id.sym.clone())
+            {
+              continue;
+            }
+            let span = decl
+              .name
+              .as_ident()
+              .and_then(|id| spans.get(&id.sym))
+              .copied()
+              .unwrap_or(decl.span);
+            diagnostics.push(diagnostic(kind(), span));
+          }
+        } else {
+          diagnostics.push(diagnostic(kind(), declaration.span()));
+        }
         continue;
       }
     };
@@ -217,31 +240,38 @@ pub(crate) fn to_commonjs_script(
 
 /// TypeScript emits synthetic `var` bindings for namespaces. Recover the
 /// original export or name from the immutable, pre-transform program.
-fn namespace_span(name: &Atom, source: &ParsedSourceInner, exported: bool) -> Option<Span> {
-  source.program.as_module()?.body.iter().find_map(|item| {
-    let (namespace, span) = match item {
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
-        decl: Decl::TsModule(namespace),
-        span,
-      })) => (namespace, *span),
-      ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace))) if !exported => (namespace, namespace.span),
-      _ => return None,
-    };
-    let id = namespace.id.as_ident()?;
-    (&id.sym == name && !namespace.declare).then_some(if exported { span } else { id.span })
-  })
-}
-
-fn export_span(decl: &ModuleDecl, source: &ParsedSourceInner) -> Span {
-  if decl.span().is_dummy()
-    && let ModuleDecl::ExportDecl(ExportDecl {
-      decl: Decl::Var(var), ..
-    }) = decl
-    && let Some(id) = var.decls.first().and_then(|decl| decl.name.as_ident())
-  {
-    return namespace_span(&id.id.sym, source, true).unwrap_or(decl.span());
+fn namespace_spans(source: &ParsedSourceInner, exported: bool) -> HashMap<Atom, Span> {
+  let mut spans = HashMap::new();
+  let mut record = |namespace: &TsModuleDecl, export: Option<Span>| {
+    if let Some(id) = namespace.id.as_ident()
+      && crate::type_only::is_instantiated_namespace(namespace)
+    {
+      spans.entry(id.sym.clone()).or_insert(export.unwrap_or(id.span));
+    }
+  };
+  match &*source.program {
+    Program::Module(module) => {
+      for item in &module.body {
+        match item {
+          ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+            decl: Decl::TsModule(namespace),
+            span,
+          })) => record(namespace, exported.then_some(*span)),
+          ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace))) if !exported => record(namespace, None),
+          _ => {}
+        }
+      }
+    }
+    Program::Script(script) if !exported => {
+      for stmt in &script.body {
+        if let Stmt::Decl(Decl::TsModule(namespace)) = stmt {
+          record(namespace, None);
+        }
+      }
+    }
+    _ => {}
   }
-  decl.span()
+  spans
 }
 
 /// An async script host can execute await but has no module metadata.
@@ -332,7 +362,10 @@ pub(super) fn check_runtime_require(script: &Script, source: &ParsedSourceInner)
 
 fn reserved_binding(binding: Ident, source: &ParsedSourceInner) -> ParseDiagnostic {
   let span = if binding.span.is_dummy() {
-    namespace_span(&binding.sym, source, false).unwrap_or(binding.span)
+    namespace_spans(source, false)
+      .get(&binding.sym)
+      .copied()
+      .unwrap_or(binding.span)
   } else {
     binding.span
   };

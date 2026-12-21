@@ -430,7 +430,14 @@ fn run_passes(
   }
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
-  let jsx_directives = jsx.map(|_| react::JsxDirectives::from_module(source_map, comments, &module, marks.top_level));
+  if let Some(runtime) = jsx
+    && !super::jsx::validate_factories(&module, comments, runtime)?
+  {
+    // The diagnostic carries the source comment's span. Stop before SWC parses the invalid directive.
+    return Ok(Program::Module(module));
+  }
+  let mut jsx_directives =
+    jsx.map(|_| react::JsxDirectives::from_module(source_map, comments, &module, marks.top_level));
   // Honor the same file override during import analysis and emission.
   let classic = JsxRuntime::Classic(Default::default());
   let jsx = match (jsx, jsx_directives.as_ref().and_then(|d| d.runtime)) {
@@ -455,6 +462,15 @@ fn run_passes(
       Program::Module(module)
     };
     if !automatic {
+      // A pragma's comment span is useful for diagnostics, but the generated callee belongs to each JSX call.
+      if let Some(directives) = &mut jsx_directives {
+        for expr in [&mut directives.pragma, &mut directives.pragma_frag]
+          .into_iter()
+          .flatten()
+        {
+          Lrc::make_mut(expr).set_span(swc_common::DUMMY_SP);
+        }
+      }
       program.visit_mut_with(&mut jsx_syntax);
       program.mutate(react::react(
         source_map.clone(),
@@ -624,6 +640,9 @@ fn run_passes(
       marks.top_level,
     ));
   }
+  if options.decorators != DecoratorsTranspileOption::None {
+    host_names.protect_intrinsics(&mut program, SyntaxContext::empty().apply_mark(marks.top_level));
+  }
   if !syntax.hoisted.is_empty()
     || !syntax.property_exports.is_empty()
     || !syntax.children.is_empty()
@@ -650,6 +669,7 @@ fn run_passes(
   }
   if automatic {
     jsx_syntax.automatic = true;
+    jsx_syntax.development = react_options.development == Some(true);
     jsx_syntax.precompile = jsx.is_some_and(|jsx| jsx.precompile().is_some());
     program.visit_mut_with(&mut jsx_syntax);
     if !jsx_syntax.precompile && jsx_syntax.has_jsx {
@@ -735,6 +755,7 @@ fn run_passes(
   prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
   program.mutate((fixer(Some(comments)), hygiene()));
+  host_names.restore_globals(&mut program);
   // Apply the guard to the final statements, after stripping and fixing.
   if !syntax.directives.is_empty() {
     program.mutate(visit_mut_pass(GuardDirectives(syntax.directives)));

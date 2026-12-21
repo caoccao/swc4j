@@ -74,6 +74,28 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testClassicFactoryLocations() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setJsx(Swc4jJsxRuntimeOption.Classic())
+                .setKeepComments(true).setMediaType(Swc4jMediaType.Tsx).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String factory : List.of("h", "UI.h")) {
+            String source = "/** @jsx " + factory + " */\nconst a=<C/>;\nconst b=<B/>;\nconst c=<>Hi</>;\n" + factory + "(C);";
+            var output = swc4j.transpile(source, options);
+            var map = SourceMapUtils.of(output.getSourceMap());
+            String[] lines = output.getCode().split("\n");
+            int calls = 0;
+            for (int line = 0; line < lines.length; ++line) {
+                int column = lines[line].indexOf(factory + "(");
+                if (column >= 0) {
+                    var position = map.getNode(line, column).originalPosition;
+                    assertThat(position.line).isEqualTo(++calls);
+                    assertThat(position.column).isEqualTo(calls == 4 ? 0 : 8);
+                }
+            }
+            assertThat(calls).isEqualTo(4);
+        }
+    }
+
+    @Test
     public void testColumnInterpolationOverflow() {
         var map = new SourceMapUtils(List.of("a"), List.of(), List.of(), "AAA+/////D");
         assertThat(map.getNode(0, 0).originalPosition.column).isEqualTo(Integer.MAX_VALUE);
@@ -460,6 +482,32 @@ public class TestSourceMapUtils extends BaseTestSuite {
         assertThat(node).isNotNull();
         assertThat(node.generatedPosition.line).isEqualTo(2);
         assertThat(node.originalPosition.line).isEqualTo(2);
+    }
+
+    @Test
+    public void testPrecompileChildLocations() throws Swc4jCoreException {
+        var jsx = Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(), List.of(), List.of());
+        var options = new Swc4jTranspileOptions().setJsx(jsx).setMediaType(Swc4jMediaType.Tsx)
+                .setSourceMap(Swc4jSourceMapOption.Separate);
+        for (String children : List.of("Hello", "\n    line one\n    line two\n  ", "Hello{x}world")) {
+            String opening = "  <C msg=\"hello\" key=\"k\">";
+            var output = swc4j.transpile("export default (\n" + opening + children + "</C>\n);", options);
+            var map = SourceMapUtils.of(output.getSourceMap());
+            String[] lines = output.getCode().split("\n");
+            int checks = 0;
+            for (int line = 0; line < lines.length; ++line) {
+                for (String text : List.of("Hello", "line one line two", "world")) {
+                    int column = lines[line].indexOf("\"" + text + "\"");
+                    if (column >= 0) {
+                        var position = map.getNode(line, column).originalPosition;
+                        assertThat(position.line).isEqualTo(1);
+                        assertThat(position.column).isEqualTo(opening.length() + (text.equals("world") ? children.indexOf(text) : 0));
+                        ++checks;
+                    }
+                }
+            }
+            assertThat(checks).isEqualTo(children.contains("{x}") ? 2 : 1);
+        }
     }
 
     @Test

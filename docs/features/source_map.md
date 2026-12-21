@@ -174,7 +174,9 @@ SourceNode getNode(int line, int column)
 SourceNode getNode(SourcePosition position)
 ```
 
-Get the source mapping for a position in generated code (0-based). Returns `null` if no mapping exists for that position.
+Both methods use zero-based lines and columns. On the requested line, the decoder selects the last segment at or before the requested column. The last duplicate wins. A mapped segment adds the distance from its generated start to its original column. A one-field segment marks an unmapped region until the next mapping on that line.
+
+The decoder has no generated line lengths and does not check original text bounds. With mappings `"AAAA"` and original text `"x"`, `getNode(0, 100)` returns original column 100. Check the actual line and column against the source text before slicing it. Interpolation beyond `Integer.MAX_VALUE` throws `IllegalArgumentException`.
 
 **Accessor Methods:**
 
@@ -276,16 +278,11 @@ Invalid indices throw `IllegalArgumentException` with descriptive error messages
 
 ### Performance Characteristics
 
-- **Lazy parsing**: Mappings are parsed line-by-line on demand
-- **Cached results**: Parsed lines are cached for subsequent queries
-- **Incremental parsing**: Only parses up to the requested line
-- **Memory efficient**: Avoids parsing the entire mappings string upfront
+The first lookup decodes all lines through the requested line, including every segment of that line. Later lookups beyond the cache decode only the additional lines. A lookup at column 0 of a single-line bundle with 100,001 segments still decodes all 100,001 segments.
 
-**Time Complexity:**
-
-- First query for line N: O(N) - must parse lines 0 through N
-- Subsequent queries for line ≤ N: O(log M) - binary search in cached nodes (M = nodes per line)
-- Query for line > N: O(K) where K = number of new lines to parse
+* Decoding costs `O(C + S + L)` for the newly visited lines, where `C` counts encoded characters, `S` counts segments and `L` counts lines. Each out-of-order line with `M` segments also costs up to `O(M log M)` to sort.
+* Searching a cached line with `M` segments costs `O(log M)` by binary search. An empty line takes constant time.
+* In addition to the mappings string and source tables, the cache uses space proportional to the total number of decoded lines and segments, including unmapped markers.
 
 ## Common Patterns
 
@@ -336,31 +333,24 @@ if (node != null) {
 }
 ```
 
-### Pattern 3: Position Range Mapping
+### Pattern 3: Looking Up Range Endpoints
+
+Look up the two endpoints independently. A matching source file at both ends leaves the interior unknown.
 
 ```java
-/**
- * Map a range in generated code to original source.
- */
-public void mapRange(SourceMapUtils sourceMap, int startLine, int startCol, int endLine, int endCol) {
-    SourceNode startNode = sourceMap.getNode(startLine, startCol);
-    SourceNode endNode = sourceMap.getNode(endLine, endCol);
-
-    if (startNode != null && endNode != null) {
-        // Both start and end positions have mappings
-        if (startNode.sourceFileIndex == endNode.sourceFileIndex) {
-            // Range maps to single source file
-            System.out.printf("Range maps to %s from %d:%d to %d:%d%n",
-                sourceMap.getSourceFilePaths().get(startNode.sourceFileIndex),
-                startNode.originalPosition.line, startNode.originalPosition.column,
-                endNode.originalPosition.line, endNode.originalPosition.column);
-        } else {
-            // Range spans multiple source files
-            System.out.println("Range spans multiple source files");
-        }
+public void printEndpoint(SourceMapUtils map, int line, int column) {
+    SourceNode node = map.getNode(line, column);
+    if (node == null) {
+        System.out.printf("%d:%d is unmapped%n", line, column);
+    } else {
+        System.out.printf("%d:%d maps to %s at %d:%d%n", line, column,
+                map.getSourceFilePaths().get(node.sourceFileIndex),
+                node.originalPosition.line, node.originalPosition.column);
     }
 }
 ```
+
+With sources `["a", "b"]`, the mappings `"AAAA,CCAA,CDAA"` select `a`, `b`, then `a` at columns 0, 1 and 2. With `"AAAA,C,CAAA"`, the middle column is unmapped. In both examples, `printEndpoint(map, 0, 0)` and `printEndpoint(map, 0, 2)` report `a`. Mapping the entire range requires inspecting every intervening line and segment boundary and splitting at source changes and unmapped regions.
 
 ## Integration with swc4j
 
@@ -420,14 +410,12 @@ try {
 
 ### Position Not Found
 
+`getNode` returns `null` for a negative index, a missing line, a column before the first segment or a position in an explicitly unmapped region. Whitespace can inherit a mapping. A large column can also inherit one, even past the end of the line.
+
 ```java
 SourceNode node = sourceMap.getNode(line, column);
 if (node == null) {
-    // No mapping exists for this position
-    // This is normal for:
-    // - Positions in whitespace
-    // - Positions in generated code without source correspondence
-    // - Invalid positions (negative or beyond parsed content)
+    System.out.println("No source mapping for this position");
 }
 ```
 
