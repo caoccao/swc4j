@@ -15,7 +15,7 @@
 * limitations under the License.
 */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::Atom;
@@ -118,7 +118,11 @@ pub(crate) fn lower_assignments(
   }
   if let Some(TsExportAssignment { span, expr }) = export_assignment {
     references.insert("module");
-    let target = member(ident("module", DUMMY_SP, unresolved), "exports".into(), DUMMY_SP);
+    let target = member(
+      ident("module", span.shrink_to_lo(), unresolved),
+      "exports".into(),
+      span.shrink_to_lo(),
+    );
     module.body.push(assign(target, expr, span).into());
   }
   references
@@ -360,15 +364,17 @@ fn top_level_bindings(module: &Module) -> Vec<(Ident, bool)> {
 fn require_statement(src: Str, span: Span, unresolved: SyntaxContext) -> Stmt {
   Stmt::Expr(ExprStmt {
     span,
-    expr: Box::new(require_call(src, unresolved)),
+    expr: Box::new(require_call(src, span, unresolved)),
   })
 }
 
-fn require_call(src: Str, unresolved: SyntaxContext) -> Expr {
+fn require_call(src: Str, span: Span, unresolved: SyntaxContext) -> Expr {
+  // Map the loader start without taking the enclosing statement's trailing comments.
+  let span = span.shrink_to_lo();
   Expr::Call(CallExpr {
-    span: DUMMY_SP,
+    span,
     ctxt: SyntaxContext::empty(),
-    callee: Callee::Expr(Box::new(ident("require", DUMMY_SP, unresolved))),
+    callee: Callee::Expr(Box::new(ident("require", span, unresolved))),
     args: vec![ExprOrSpread {
       spread: None,
       expr: Box::new(Expr::Lit(Lit::Str(Str {
@@ -390,7 +396,7 @@ fn push_import_equals(
   let id = import.id;
   let init = match import.module_ref {
     TsModuleRef::TsEntityName(name) => entity_name_to_expr(name),
-    TsModuleRef::TsExternalModuleRef(module_ref) => require_call(module_ref.expr, unresolved),
+    TsModuleRef::TsExternalModuleRef(module_ref) => require_call(module_ref.expr, module_ref.span, unresolved),
   };
   body.push(
     Stmt::Decl(Decl::Var(Box::new(VarDecl {
@@ -411,12 +417,16 @@ fn push_import_equals(
     })))
     .into(),
   );
-  if import.is_export && id.sym == "__proto__" {
-    body.push(define_proto_export(ident("exports", DUMMY_SP, unresolved), id.span, Expr::Ident(id), object).into());
-  } else if import.is_export {
-    let exports = member(ident("exports", DUMMY_SP, unresolved), id.sym.clone(), id.span);
-    let value = Box::new(ident(id.sym.as_str(), id.span, id.ctxt));
-    body.push(assign(exports, value, DUMMY_SP).into());
+  if import.is_export {
+    let start = import.span.shrink_to_lo();
+    let receiver = ident("exports", start, unresolved);
+    let stmt = if id.sym == "__proto__" {
+      define_proto_export(receiver, id.span, Expr::Ident(id), object)
+    } else {
+      let exports = member(receiver, id.sym.clone(), id.span);
+      assign(exports, Box::new(Expr::Ident(id)), start)
+    };
+    body.push(stmt.into());
   }
 }
 
@@ -435,6 +445,7 @@ pub(crate) fn object_constructor(names: &HashSet<Atom>, unresolved: SyntaxContex
 /// SWC preserves declaration spans on generated statements and the child name on namespace initializers.
 pub(crate) struct NamespaceExports<'a> {
   pub spans: &'a HashSet<Span>,
+  pub hoisted_proto: &'a HashMap<Span, (usize, Span)>,
   pub children: &'a HashSet<Span>,
   pub patterns: &'a HashSet<Span>,
   pub object: &'a Expr,
@@ -503,11 +514,37 @@ impl VisitMut for NamespaceExports<'_> {
     }
   }
 
+  fn visit_mut_function(&mut self, function: &mut Function) {
+    function.visit_mut_children_with(self);
+    // SWC keeps the original module block span on the namespace wrapper.
+    if let Some(body) = &mut function.body
+      && let Some(&(directives, span)) = self.hoisted_proto.get(&body.span)
+      && let [param] = function.params.as_slice()
+      && let Pat::Ident(receiver) = &param.pat
+    {
+      let name = Atom::from("__proto__");
+      let receiver = Expr::Ident(receiver.id.clone());
+      let own = self
+        .object
+        .clone()
+        .with_span(span)
+        .make_member("getOwnPropertyDescriptor".into())
+        .as_call(span, vec![receiver.clone().as_arg(), Str::from(name.clone()).as_arg()]);
+      let define = define_property(receiver, name, *Expr::undefined(span), self.object, span);
+      body.stmts.insert(
+        directives.min(body.stmts.len()),
+        Stmt::Expr(ExprStmt {
+          span,
+          expr: Box::new(own.make_bin(BinaryOp::LogicalOr, define)),
+        }),
+      );
+    }
+  }
+
   fn visit_mut_member_expr(&mut self, member: &mut MemberExpr) {
     member.visit_mut_children_with(self);
     // A destructuring target must remain assignable. Create the own slot when the target is evaluated.
     if let MemberProp::Ident(name) = &member.prop
-      && name.sym == "__proto__"
       && self.patterns.contains(&name.span)
     {
       *member.obj = define_property(
@@ -527,7 +564,7 @@ impl NamespaceExports<'_> {
     let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &mut assign.left else {
       return;
     };
-    if let MemberProp::Computed(key) = &mut target.prop {
+    let name = if let MemberProp::Computed(key) = &mut target.prop {
       // Numeric enum members use the result of the inner assignment for the reverse mapping.
       if key.expr.is_assign() {
         self.define_export(&mut key.expr, true, span);
@@ -536,12 +573,17 @@ impl NamespaceExports<'_> {
       if !matches!(&*key.expr, Expr::Lit(Lit::Str(s)) if s.value == "__proto__") {
         return;
       }
-    } else if !target.prop.is_ident_with("__proto__") {
+      "__proto__".into()
+    } else if let MemberProp::Ident(id) = &target.prop
+      && matches!(id.sym.as_str(), "__proto__" | "name" | "length")
+    {
+      id.sym.clone()
+    } else {
       return;
-    }
+    };
     let define = define_property(
       *target.obj.take(),
-      "__proto__".into(),
+      name,
       *assign.right.take(),
       self.object,
       if target.prop.span().is_dummy() {
@@ -621,7 +663,7 @@ fn ident(name: &str, span: Span, ctxt: SyntaxContext) -> Expr {
 
 fn member(object: Expr, property: Atom, span: Span) -> MemberExpr {
   MemberExpr {
-    span: DUMMY_SP,
+    span: object.span(),
     obj: Box::new(object),
     prop: MemberProp::Ident(IdentName::new(property, span)),
   }
@@ -632,7 +674,7 @@ fn assign(target: MemberExpr, value: Box<Expr>, span: Span) -> Stmt {
   Stmt::Expr(ExprStmt {
     span,
     expr: Box::new(Expr::Assign(AssignExpr {
-      span: DUMMY_SP,
+      span: span.shrink_to_lo(),
       op: AssignOp::Assign,
       left: AssignTarget::Simple(SimpleAssignTarget::Member(target)),
       right: value,

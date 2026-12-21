@@ -16,6 +16,7 @@
 */
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -154,14 +155,9 @@ impl ParseDiagnostic {
     )
   }
 
-  /// The 1-based line and column of the start of the error.
-  fn position(&self) -> (usize, usize) {
-    line_and_column(&self.0.text, self.0.range.start)
-  }
-
   /// The lines of the error with `~` under the error, or `None` if the range
   /// does not fit the text. It does not panic.
-  fn snippet(&self) -> Option<String> {
+  fn snippet(&self, lines_index: &LineIndex<'_>) -> Option<String> {
     let text = &*self.0.text;
     let Range { start, end } = self.0.range.clone();
     let mut first = line_start(text, start)?;
@@ -175,7 +171,7 @@ impl ParseDiagnostic {
     let error_end = error_start + end.checked_sub(start)?;
     let lines = split_lines(shown);
     let last_index = lines.len() - 1;
-    let first_line_number = line_number(text, first);
+    let first_line_number = lines_index.line_number(first);
     let padding = " ".repeat((first_line_number + last_index).to_string().len());
     let mut entries = Vec::new();
     for (index, line) in lines.into_iter().enumerate() {
@@ -219,20 +215,24 @@ impl ParseDiagnostic {
     }
     Some(format!("{padding} |\n{}", entries.join("\n")))
   }
-}
 
-impl fmt::Display for ParseDiagnostic {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+  fn write(&self, f: &mut fmt::Formatter<'_>, lines: &LineIndex<'_>) -> fmt::Result {
     if !self.0.located {
       return write!(f, "SyntaxError: {}", self.0.kind.msg());
     }
-    let (line, column) = self.position();
+    let (line, column) = lines.position(self.0.range.start);
     writeln!(f, "SyntaxError: {}", self.0.kind.msg())?;
-    match self.snippet() {
+    match self.snippet(lines) {
       Some(snippet) => f.write_str(&snippet)?,
       None => f.write_str("The source code snippet is not available.")?,
     }
     write!(f, "\n    at {}:{}:{}", self.0.specifier, line, column)
+  }
+}
+
+impl fmt::Display for ParseDiagnostic {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.write(f, &LineIndex::new(&self.0.text))
   }
 }
 
@@ -244,11 +244,15 @@ pub struct ParseDiagnosticsError(pub Vec<ParseDiagnostic>);
 
 impl fmt::Display for ParseDiagnosticsError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut lines = LineIndex::new("");
     for (index, diagnostic) in self.0.iter().enumerate() {
       if index > 0 {
         f.write_str("\n\n")?;
       }
-      write!(f, "{diagnostic}")?;
+      if !std::ptr::eq(lines.text, diagnostic.0.text.as_ref()) {
+        lines = LineIndex::new(&diagnostic.0.text);
+      }
+      diagnostic.write(f, &lines)?;
     }
     Ok(())
   }
@@ -266,10 +270,45 @@ fn is_line_terminator(c: char) -> bool {
   matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// The 1-based number of the line that contains `pos`.
-fn line_number(text: &str, pos: usize) -> usize {
-  let before = text.get(..pos).unwrap_or(text);
-  before.matches(is_line_terminator).count() - before.matches("\r\n").count() + 1
+/// Build the line index once per source when formatting a batch of diagnostics.
+struct LineIndex<'a> {
+  text: &'a str,
+  starts: OnceCell<Vec<usize>>,
+}
+
+impl<'a> LineIndex<'a> {
+  fn line_number(&self, pos: usize) -> usize {
+    let starts = self.starts.get_or_init(|| {
+      let mut starts = vec![0];
+      let mut chars = self.text.char_indices().peekable();
+      while let Some((index, c)) = chars.next() {
+        if is_line_terminator(c) {
+          let mut next = index + c.len_utf8();
+          if c == '\r' && chars.next_if(|(_, next)| *next == '\n').is_some() {
+            next += 1;
+          }
+          starts.push(next);
+        }
+      }
+      starts
+    });
+    starts.partition_point(|start| *start <= pos)
+  }
+
+  fn new(text: &'a str) -> Self {
+    Self {
+      text,
+      starts: OnceCell::new(),
+    }
+  }
+
+  fn position(&self, pos: usize) -> (usize, usize) {
+    let pos = pos.min(self.text.len());
+    (
+      self.line_number(pos),
+      display_column(self.text, pos).unwrap_or_default() + 1,
+    )
+  }
 }
 
 /// The start of the line that contains `pos`, or `None` if `pos` is not in the text.
@@ -339,16 +378,6 @@ fn display_column(text: &str, pos: usize) -> Option<usize> {
   Some(display_width(text.get(line_start..pos)?))
 }
 
-/// The 1-based line and column of a position, where a tab counts as
-/// `TAB_WIDTH` columns.
-fn line_and_column(text: &str, pos: usize) -> (usize, usize) {
-  let pos = pos.min(text.len());
-  (
-    line_number(text, pos),
-    display_column(text, pos).unwrap_or_default() + 1,
-  )
-}
-
 /// Cuts a long line to the part around the error, marked with `...`, and
 /// moves the error columns along.
 fn cut_long_line(line: &str, from: usize, to: usize) -> Option<(String, usize, usize)> {
@@ -395,6 +424,7 @@ impl TransformDiagnostics {
   /// line. The position follows the rules of the syntax errors, so that every
   /// line terminator of JavaScript ends a line.
   pub fn check(&self, source_map: &SourceMap, text: &str) -> anyhow::Result<()> {
+    let lines = LineIndex::new(text);
     let messages: Vec<String> = self
       .0
       .lock()
@@ -402,7 +432,7 @@ impl TransformDiagnostics {
       .filter(|diagnostic| !matches!(diagnostic.level, Level::Help | Level::Note | Level::Warning))
       .map(|diagnostic| match diagnostic.span.primary_span() {
         Some(span) => {
-          let (line, column) = line_and_column(text, span_to_range(span).start);
+          let (line, column) = lines.position(span_to_range(span).start);
           format!(
             "{} at {}:{}:{}",
             diagnostic.message(),

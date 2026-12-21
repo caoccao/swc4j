@@ -40,6 +40,17 @@ swc4j v3.0.0 changes the group ID from `com.caoccao.javet` to `com.caoccao.swc4j
   * JSX text keeps a CRLF in its value
   * A Unicode escape in JSX text, e.g. `<p>\u0061</p>`, now fails, as it already did without `captureTokens`. This is a bug in swc
 
+## JSON Parsing
+
+`SimpleJsonUtils.parse()` now requires one complete JSON value with optional surrounding whitespace. It throws `IllegalArgumentException` for trailing data, unclosed arrays or objects, missing separators and raw control characters inside strings. This also applies to JSON read by `SourceMapUtils.of()`.
+
+Use a JSON escape for a newline inside a string. In Java source, double the backslash so the JSON parser receives `\n`.
+
+```java
+String json = "\"first\\nsecond\"";
+String value = SimpleJsonUtils.parse(json).asText().getValue();
+```
+
 ## Source Maps
 
 `SourceMapUtils` uses zero-based coordinates. A one-field segment starts an unmapped region, so `getNode()` can return `null`. An unnamed segment has `nameIndex == -1`. Omitted `names` gives an empty list. Missing source text is represented by a `null` entry for each affected source. Handle `IllegalArgumentException` both when reading the map and when looking up a position because mappings are decoded lazily.
@@ -149,5 +160,5 @@ try {
   * An element with a `children` attribute is created by the runtime, which renders it as the content. It became an HTML attribute
   * A number in a template is written as JavaScript writes it, e.g. `1e+30` and `0` for `-0`
   * A prop named `__proto__` is a prop. It set the prototype of the props
-  * In a CommonJS script, a binding of `require` is renamed, so that the runtime is loaded with the global `require`, as in the automatic runtime
+  * In CommonJS, a top-level binding of `require` conflicts with a generated JSX runtime load. Both automatic JSX and precompilation report the binding location when JSX survives type erasure
   * The calls had no positions in the source map. They have the positions of their JSX

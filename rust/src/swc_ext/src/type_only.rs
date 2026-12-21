@@ -122,17 +122,42 @@ struct Block {
 struct Symbols {
   types: HashSet<Key>,
   type_imports: HashSet<Key>,
-  class_scopes: HashSet<usize>,
+  classes: HashMap<Id, usize>,
+  bases: HashMap<usize, Id>,
+  constants: HashMap<Id, Atom>,
+  functions: HashMap<Id, usize>,
+  assignments: Vec<(Id, Atom)>,
+  static_members: HashSet<Key>,
   member_types: Vec<(Key, Span)>,
   unknown_statics: HashSet<usize>,
   values: HashSet<Key>,
-  aliases: HashMap<Key, (usize, Vec<Atom>)>,
+  aliases: HashMap<Key, (usize, Vec<Atom>, Span)>,
   namespaces: HashMap<Key, usize>,
   blocks: HashMap<usize, Block>,
   next_scope: usize,
 }
 
 impl Symbols {
+  fn assigned_member(&mut self, expr: &Expr) {
+    let Expr::Assign(assign) = expr.unwrap_parens() else {
+      return;
+    };
+    let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
+      return;
+    };
+    let Some(id) = member.obj.unwrap_parens().as_ident() else {
+      return;
+    };
+    let key = match &member.prop {
+      MemberProp::Ident(name) => Some(name.sym.clone()),
+      MemberProp::Computed(key) => self.property_name(&key.expr),
+      _ => None,
+    };
+    if let Some(key) = key {
+      self.assignments.push((id.to_id(), key));
+    }
+  }
+
   fn bindings(&mut self, scope: usize, decls: &[VarDeclarator]) {
     for declarator in decls {
       for id in find_pat_ids::<_, Ident>(&declarator.name) {
@@ -141,14 +166,21 @@ impl Symbols {
     }
   }
 
-  /// A class and a merged namespace share the same runtime object. Only known static names can rule out a type-only member.
+  /// A class and a merged namespace share the same runtime object.
   fn class(&mut self, scope: usize, id: &Ident, class: &Class) {
-    let name = (scope, id.sym.clone());
-    self.values.insert(name.clone());
-    let exports = self.exports(name);
-    self.class_scopes.insert(exports);
-    if class.super_class.is_some() {
-      self.unknown_statics.insert(exports);
+    let exports = self.value_scope(scope, id);
+    self.classes.insert(id.to_id(), exports);
+    self.static_members.insert((exports, "prototype".into()));
+    if let Some(base) = class.super_class.as_deref() {
+      match base.unwrap_parens() {
+        Expr::Ident(id) => {
+          self.bases.insert(exports, id.to_id());
+        }
+        Expr::Lit(Lit::Null(_)) => {}
+        _ => {
+          self.unknown_statics.insert(exports);
+        }
+      }
     }
     for member in &class.body {
       let key = match member {
@@ -164,16 +196,15 @@ impl Symbols {
         PropName::Ident(id) => id.sym.clone(),
         PropName::Str(s) => s.value.to_atom_lossy().into_owned(),
         PropName::Computed(computed) => {
-          if let Expr::Lit(Lit::Str(key)) = computed.expr.unwrap_parens() {
-            self.values.insert((exports, key.value.to_atom_lossy().into_owned()));
+          let Some(name) = self.property_name(&computed.expr) else {
+            self.unknown_statics.insert(exports);
             continue;
-          }
-          self.unknown_statics.insert(exports);
-          continue;
+          };
+          name
         }
         _ => continue,
       };
-      self.values.insert((exports, name));
+      self.static_members.insert((exports, name));
     }
   }
 
@@ -187,6 +218,10 @@ impl Symbols {
       };
       let decl = match item {
         ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
+        ModuleItem::Stmt(Stmt::Expr(stmt)) => {
+          self.assigned_member(&stmt.expr);
+          continue;
+        }
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
           match &export.decl {
@@ -195,7 +230,7 @@ impl Symbols {
             }
             DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => self.class(scope, id, class),
             DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
-              self.values.insert((scope, id.sym.clone()));
+              self.function(scope, id);
             }
             _ => {}
           }
@@ -229,7 +264,7 @@ impl Symbols {
             }
             target.push(entity_root(name).sym.clone());
             target.reverse();
-            self.aliases.insert(key, (block, target));
+            self.aliases.insert(key, (block, target, import.id.span));
           } else {
             self.values.insert(key);
           }
@@ -242,6 +277,9 @@ impl Symbols {
         Decl::TsTypeAlias(alias) => self.declare_type(scope, &alias.id),
         Decl::TsModule(namespace) => {
           if let TsModuleName::Ident(id) = &namespace.id {
+            if scope != 0 && !namespace.declare && !is_instantiated_namespace(namespace) {
+              self.member_types.push(((scope, id.sym.clone()), id.span));
+            }
             self.namespace(
               block,
               (scope, id.sym.clone()),
@@ -252,12 +290,23 @@ impl Symbols {
         }
         Decl::Class(class) => self.class(scope, &class.ident, &class.class),
         Decl::Fn(function) => {
-          self.values.insert((scope, function.ident.sym.clone()));
+          self.function(scope, &function.ident);
         }
         Decl::TsEnum(enumeration) => {
           self.values.insert((scope, enumeration.id.sym.clone()));
         }
-        Decl::Var(var) => self.bindings(scope, &var.decls),
+        Decl::Var(var) => {
+          self.bindings(scope, &var.decls);
+          if var.kind == VarDeclKind::Const {
+            for decl in &var.decls {
+              if let Pat::Ident(id) = &decl.name
+                && let Some(name) = decl.init.as_deref().and_then(|expr| self.property_name(expr))
+              {
+                self.constants.insert(id.to_id(), name);
+              }
+            }
+          }
+        }
         Decl::Using(using) => self.bindings(scope, &using.decls),
       }
     }
@@ -276,6 +325,31 @@ impl Symbols {
       self.next_scope += 1;
       self.next_scope
     })
+  }
+
+  fn function(&mut self, scope: usize, id: &Ident) {
+    let exports = self.value_scope(scope, id);
+    self.functions.insert(id.to_id(), exports);
+  }
+
+  /// Only a matching member or an unresolved base or key can override a declared type.
+  fn has_static_member(&self, (mut scope, name): Key) -> bool {
+    for _ in 0..=self.bases.len() {
+      if self.unknown_statics.contains(&scope) || self.static_members.contains(&(scope, name.clone())) {
+        return true;
+      }
+      let Some(base) = self.bases.get(&scope) else {
+        return false;
+      };
+      let Some(&parent) = self.classes.get(base) else {
+        return true;
+      };
+      scope = parent;
+      if self.values.contains(&(scope, name.clone())) {
+        return true;
+      }
+    }
+    false
   }
 
   /// Only the first name of an alias is a lexical lookup. Subsequent
@@ -327,6 +401,16 @@ impl Symbols {
     }
   }
 
+  fn property_name(&self, expr: &Expr) -> Option<Atom> {
+    match expr.unwrap_parens() {
+      Expr::Lit(Lit::Str(key)) => Some(key.value.to_atom_lossy().into_owned()),
+      Expr::Ident(id) => self.constants.get(&id.to_id()).cloned(),
+      Expr::TsConstAssertion(a) => self.property_name(&a.expr),
+      Expr::TsAs(a) => self.property_name(&a.expr),
+      _ => None,
+    }
+  }
+
   /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
   fn resolve(&self, key: Key, cache: &mut HashMap<Key, Target>) -> Target {
     enum Step {
@@ -347,13 +431,13 @@ impl Symbols {
               .map_or(Target::Value, Target::Namespace)
           } else if let Some(&known) = cache.get(&key) {
             known
-          } else if let Some((block, path)) = self.aliases.get(&key) {
+          } else if let Some((block, path, _)) = self.aliases.get(&key) {
             cache.insert(key.clone(), Target::Value);
             steps.push(Step::Finish(key));
             steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
             steps.push(Step::Lookup(self.lookup(*block, &path[0], path.len() > 1)));
             continue;
-          } else if self.types.contains(&key) && !self.unknown_statics.contains(&key.0) {
+          } else if self.types.contains(&key) {
             Target::Type
           } else {
             Target::Value
@@ -371,6 +455,12 @@ impl Symbols {
     }
     result
   }
+
+  fn value_scope(&mut self, scope: usize, id: &Ident) -> usize {
+    let name = (scope, id.sym.clone());
+    self.values.insert(name.clone());
+    self.exports(name)
+  }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,10 +470,24 @@ enum Target {
   Namespace(usize),
 }
 
-/// Top-level type names and the interface or type alias declarations which overlap static class members in a merged namespace.
+/// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
 pub(crate) fn resolve_names(body: &[ModuleItem]) -> (HashSet<Atom>, HashSet<Span>) {
   let mut symbols = Symbols::default();
   symbols.collect(body, 0, 0, false);
+  let mut merged = HashSet::new();
+  if !symbols.aliases.is_empty() {
+    for (id, name) in symbols.assignments.drain(..) {
+      if let Some(&scope) = symbols.functions.get(&id) {
+        symbols.static_members.insert((scope, name));
+      }
+    }
+    for (key, span) in std::mem::take(&mut symbols.member_types) {
+      if symbols.has_static_member(key.clone()) {
+        symbols.values.insert(key);
+        merged.insert(span);
+      }
+    }
+  }
   let mut hoisted = HoistedVars(vec![]);
   body.visit_with(&mut hoisted);
   symbols.values.extend(hoisted.0.into_iter().map(|id| (0, id.sym)));
@@ -395,18 +499,14 @@ pub(crate) fn resolve_names(body: &[ModuleItem]) -> (HashSet<Atom>, HashSet<Span
     .filter(|key| key.0 == 0 && symbols.resolve((*key).clone(), &mut cache) == Target::Type)
     .map(|key| key.1.clone())
     .collect();
-  if symbols.aliases.is_empty() {
-    return (types, HashSet::new());
+  // Erasing an overlapping namespace also hides its nested types from SWC. Keep aliases of those types erased, even alongside a live alias of the namespace itself.
+  if !merged.is_empty() {
+    for (key, (_, _, span)) in &symbols.aliases {
+      if key.0 != 0 && symbols.resolve(key.clone(), &mut cache) == Target::Type {
+        merged.insert(*span);
+      }
+    }
   }
-  let merged = symbols
-    .member_types
-    .into_iter()
-    .filter_map(|(key, span)| {
-      (symbols.class_scopes.contains(&key.0)
-        && (symbols.values.contains(&key) || symbols.unknown_statics.contains(&key.0)))
-      .then_some(span)
-    })
-    .collect();
   (types, merged)
 }
 
@@ -470,7 +570,9 @@ fn test_alias_cache() {
     symbols.types.insert(key(0));
     for n in 1..=4000 {
       let target = if chained { n - 1 } else { 0 };
-      symbols.aliases.insert(key(n), (0, vec![key(target).1]));
+      symbols
+        .aliases
+        .insert(key(n), (0, vec![key(target).1], swc_common::DUMMY_SP));
     }
     let mut cache = HashMap::new();
     for n in (1..=4000).rev() {

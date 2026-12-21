@@ -29,8 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::{Atom, Wtf8Atom, wtf8::Wtf8Buf};
-use swc_common::errors::HANDLER;
-use swc_common::{DUMMY_SP, Mark, Span, SyntaxContext};
+use swc_common::{DUMMY_SP, Mark, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::jsx::decode_jsx_entity;
 use swc_ecma_utils::number::ToJsString;
@@ -431,7 +430,7 @@ fn call(function: Ident, args: Vec<Expr>, span: Span) -> Expr {
 /// The value of a JSX attribute as an expression. JSX in it, such as
 /// `<Icon/>` in `icon=<Icon/>`, is converted afterwards with the rest of the
 /// new expression.
-fn attr_value_expr(value: &JSXAttrValue) -> Option<Expr> {
+pub(super) fn attr_value_expr(value: &JSXAttrValue) -> Option<Expr> {
   match value {
     JSXAttrValue::Str(string) => Some(attr_str_expr(string)),
     JSXAttrValue::JSXExprContainer(JSXExprContainer {
@@ -545,7 +544,7 @@ impl SourceNames {
       JSX_FUNCTION,
       TEMPLATE_FUNCTION,
     ] {
-      let sym = reserve(&mut self.reserved, name);
+      let sym = super::names::reserve(&mut self.reserved, name);
       self
         .locals
         .insert(name, Ident::new(sym, DUMMY_SP, SyntaxContext::empty()));
@@ -570,38 +569,6 @@ impl Visit for SourceNames {
   fn visit_ident(&mut self, ident: &Ident) {
     self.reserved.insert(ident.sym.clone());
     self.referenced.insert(ident.to_id());
-  }
-}
-
-fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
-  let mut candidate = Atom::from(name);
-  let mut suffix = 0;
-  while !names.insert(candidate.clone()) {
-    suffix += 1;
-    candidate = format!("{name}{suffix}").into();
-  }
-  candidate
-}
-
-/// Only generated imports remain after variable-import conversion. Rename SWC's private helper IDs before the second conversion and hygiene.
-pub(super) fn rename_runtime_imports(program: &mut Program, names: &mut HashSet<Atom>) {
-  let Some(module) = program.as_mut_module() else { return };
-  let mut entries = Vec::new();
-  for item in &module.body {
-    if let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item
-      && import.span.is_dummy()
-    {
-      for specifier in &import.specifiers {
-        let id = specifier.local();
-        if id.ctxt != SyntaxContext::empty() && names.contains(&id.sym) {
-          entries.push((id.to_id(), (reserve(names, &id.sym), id.ctxt)));
-        }
-      }
-    }
-  }
-  if !entries.is_empty() {
-    let renames = entries.into_iter().collect();
-    module.visit_mut_with(&mut swc_ecma_utils::IdentRenamer::new(&renames));
   }
 }
 
@@ -782,15 +749,11 @@ impl JsxPrecompile {
     true
   }
 
-  fn attr_call(&mut self, name: String, value: Expr) -> Expr {
+  fn attr_call(&mut self, name: String, value: Expr, span: Span) -> Expr {
     self.uses_attr = true;
     // jsxAttr can omit a value (including a ref). Evaluate the hook once
     // and add the separator only to a nonempty result.
-    let attr = call(
-      self.names.local(ATTR_FUNCTION),
-      vec![string_expr(name), value],
-      DUMMY_SP,
-    );
+    let attr = call(self.names.local(ATTR_FUNCTION), vec![string_expr(name), value], span);
     let result = Ident::new_private("attr".into(), DUMMY_SP);
     let spaced = string_expr(" ").make_bin(BinaryOp::Add, result.clone());
     result
@@ -803,12 +766,12 @@ impl JsxPrecompile {
   /// The template runtime treats plain slots as already escaped text. A
   /// child list delegates unknown values to normal rendering without eager
   /// coercion, global helpers or mutating the caller's arrays.
-  fn template_child(&mut self, value: Expr) -> Expr {
+  fn template_child(&mut self, value: Expr, span: Span) -> Expr {
     match value {
       Expr::Array(_) | Expr::Lit(Lit::Null(_) | Lit::Num(_) | Lit::BigInt(_)) => value,
       Expr::Lit(Lit::Str(_)) => {
         self.uses_escape = true;
-        call(self.names.local(ESCAPE_FUNCTION), vec![value], DUMMY_SP)
+        call(self.names.local(ESCAPE_FUNCTION), vec![value], span)
       }
       _ => Expr::Array(ArrayLit {
         span: DUMMY_SP,
@@ -865,9 +828,7 @@ impl JsxPrecompile {
       .iter()
       .skip_while(|attr| matches!(attr, JSXAttrOrSpread::JSXAttr(_)))
       .any(is_key);
-    // The key is the last argument, so it is evaluated after the props. If
-    // there are several, each one is evaluated and the last one is the key.
-    let mut keys = vec![];
+    let mut key = None;
     let mut props = vec![];
     for attr in attrs {
       let attr = match attr {
@@ -879,14 +840,6 @@ impl JsxPrecompile {
       };
       let name = prop_name(attr);
       let value = match &attr.value {
-        None if name == "key" => {
-          HANDLER.with(|handler| {
-            handler
-              .struct_span_err(attr.span, "The value of property 'key' should not be empty")
-              .emit()
-          });
-          continue;
-        }
         None => bool_expr(true),
         Some(value) => match attr_value_expr(value) {
           Some(value) => value,
@@ -894,7 +847,7 @@ impl JsxPrecompile {
         },
       };
       if name == "key" && !key_after_spread {
-        keys.push(Box::new(value));
+        key = Some(value);
       } else {
         props.push(key_value(prop_key(&name), value));
       }
@@ -908,14 +861,7 @@ impl JsxPrecompile {
       self.uses_create_element = true;
       return call(self.names.local(CREATE_ELEMENT_FUNCTION), args, element.span);
     }
-    match keys.len() {
-      0 => {}
-      1 => args.extend(keys.pop().map(|key| *key)),
-      _ => args.push(Expr::Seq(SeqExpr {
-        span: DUMMY_SP,
-        exprs: keys,
-      })),
-    }
+    args.extend(key);
     self.uses_jsx = true;
     call(self.names.local(JSX_FUNCTION), args, element.span)
   }
@@ -998,7 +944,7 @@ impl JsxPrecompile {
         Some(JSXAttrValue::JSXElement(element)) => Expr::JSXElement(element.clone()),
         Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment.clone()),
       };
-      let value = self.attr_call(jsx_name, value);
+      let value = self.attr_call(jsx_name, value, attr.span);
       parts.push_value(value);
       return;
     }
@@ -1016,7 +962,7 @@ impl JsxPrecompile {
       Some(JSXAttrValue::JSXExprContainer(_)) => return,
     };
     if name == "ref" {
-      let value = self.attr_call(name, value);
+      let value = self.attr_call(name, value, attr.span);
       parts.push_value(value);
       return;
     }
@@ -1030,7 +976,7 @@ impl JsxPrecompile {
       parts.push_str(&html_attribute(&name, &text));
       return;
     }
-    let value = self.attr_call(name, value);
+    let value = self.attr_call(name, value, attr.span);
     parts.push_value(value);
   }
 
@@ -1044,7 +990,7 @@ impl JsxPrecompile {
           if let Some(value) = content.as_str() {
             parts.push_str(&escape_html(value));
           } else {
-            parts.push_value(self.template_child(string_expr(content)));
+            parts.push_value(self.template_child(string_expr(content), text.span));
           }
         }
         JSXElementChild::JSXExprContainer(JSXExprContainer {
@@ -1057,10 +1003,10 @@ impl JsxPrecompile {
             if let Some(value) = string.value.as_str() {
               parts.push_str(&escape_html(value));
             } else {
-              parts.push_value(self.template_child(*expr.clone()));
+              parts.push_value(self.template_child(*expr.clone(), expr.span()));
             }
           }
-          value => parts.push_value(self.template_child(value.clone())),
+          value => parts.push_value(self.template_child(value.clone(), value.span())),
         },
         JSXElementChild::JSXElement(element) => self.write_element(element, parts, svg),
         JSXElementChild::JSXFragment(fragment) => self.write_children(&fragment.children, parts, svg),
@@ -1204,8 +1150,6 @@ impl JsxPrecompile {
             })
           })
           .collect();
-        // As in the automatic runtime, a binding of `require` in the file is
-        // renamed, so that it does not capture the global one.
         let require = Expr::Call(CallExpr {
           span: DUMMY_SP,
           ctxt: SyntaxContext::default(),

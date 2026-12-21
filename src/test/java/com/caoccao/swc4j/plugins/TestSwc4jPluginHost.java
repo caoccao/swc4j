@@ -83,6 +83,19 @@ public class TestSwc4jPluginHost extends BaseTestSuite {
     }
 
     @Test
+    public void testAsciiJsxSequenceAttribute() throws Swc4jCoreException {
+        var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Jsx).setAsciiOnly(true).setSourceMap(Swc4jSourceMapOption.None);
+        var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Jsx).setCaptureAst(true);
+        for (boolean minify : new boolean[]{true, false}) {
+            for (String last : new String[]{"b", "b()"}) {
+                String output = swc4j.transform("<X é={a(), " + last + "}/>", transform.setMinify(minify)).getCode();
+                assertThat(output.replace(" ", "")).contains("(a()," + last + ")");
+                assertThat(swc4j.parse(output, parse).getProgram()).isNotNull();
+            }
+        }
+    }
+
+    @Test
     public void testAsciiJsxTagAndKeyOrder() throws Swc4jCoreException {
         var transform = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.Tsx).setAsciiOnly(true).setSourceMap(Swc4jSourceMapOption.None);
         var parse = new Swc4jParseOptions().setMediaType(Swc4jMediaType.Tsx).setCaptureAst(true);

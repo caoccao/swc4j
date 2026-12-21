@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.utils;
 
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.stream.DoubleStream;
@@ -41,6 +42,34 @@ public class TestSimpleJsonUtils {
             assertThat(SimpleJsonUtils.parse(Boolean.toString(b))).isEqualTo(expectedJsonNode);
             assertThat(SimpleJsonUtils.parse("  " + b + "  ")).isEqualTo(expectedJsonNode);
         });
+    }
+
+    @Test
+    public void testCompleteDocument() {
+        for (String invalid : new String[]{"{}tail", "[] {}", "\"first\nsecond\"", "[", "{", "[1,]", "{\"a\":1,}", "[1 2]", "{\"a\" 1}"}) {
+            Assertions.assertThatThrownBy(() -> SimpleJsonUtils.parse(invalid)).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(SimpleJsonUtils.parse("\"first\\nsecond\"").asText().getValue()).isEqualTo("first\nsecond");
+    }
+
+    @Test
+    public void testDeepContainers() {
+        int depth = 5000;
+        for (String open : new String[]{"[", "{\"x\":", "[{\"x\":"}) {
+            String close = open.equals("[") ? "]" : open.startsWith("{") ? "}" : "}]";
+            String json = open.repeat(depth) + "0" + close.repeat(depth);
+            var node = SimpleJsonUtils.parse(json);
+            for (int i = 0; i < depth; ++i) {
+                if (open.startsWith("[")) {
+                    node = node.asArray().getNodes().get(0);
+                }
+                if (open.contains("{")) {
+                    node = node.asObject().getNodeMap().get("x");
+                }
+            }
+            assertThat(node.asNumber().getValue()).isEqualTo("0");
+            Assertions.assertThatThrownBy(() -> SimpleJsonUtils.parse(json.substring(0, json.length() - 1))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at " + (json.length() - 1));
+        }
     }
 
     @Test

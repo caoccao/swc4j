@@ -27,6 +27,7 @@ use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
+use super::comments::attach_leading;
 use crate::type_only::{entity_root, refers_to_type_only, resolve_names};
 
 /// Removes the local exports of a module, so that its code runs as a script.
@@ -325,84 +326,6 @@ impl ImportsToVarDecls<'_> {
   }
 }
 
-fn attach_leading(comments: &SingleThreadedComments, span: Span, mut leading: Vec<Comment>) {
-  if !leading.is_empty() {
-    leading.extend(comments.take_leading(span.lo).unwrap_or_default());
-    leading.sort_by_key(|c| c.span.lo);
-    comments.add_leading_comments(span.lo, leading);
-  }
-}
-
-/// Record the original declaration ranges before filtering assignments and stripping types. Leave comments attached until we know which declarations survived.
-pub(crate) fn declaration_spans(module: &Module, comments: &SingleThreadedComments) -> Vec<Span> {
-  let (leading, trailing) = comments.borrow_all();
-  if leading.is_empty() && trailing.is_empty() {
-    return vec![];
-  }
-  module
-    .body
-    .iter()
-    .filter_map(|item| match item {
-      ModuleItem::ModuleDecl(decl) if !decl.span().is_dummy() => Some(decl.span()),
-      _ => None,
-    })
-    .collect()
-}
-
-pub(crate) fn restore_comments(
-  program: &Program,
-  comments: &SingleThreadedComments,
-  declarations: Vec<Span>,
-  mut pending: Vec<Comment>,
-) {
-  if declarations.is_empty() && pending.is_empty() {
-    return;
-  }
-  // Generated loads precede other statements, so recover the source order.
-  let mut spans: Vec<_> = match program {
-    Program::Module(module) => module.body.iter().map(Spanned::span).collect(),
-    Program::Script(script) => script.body.iter().map(Spanned::span).collect(),
-  };
-  spans.retain(|span| !span.is_dummy());
-  spans.sort_by_key(|s| s.lo);
-  let surviving: HashSet<_> = spans.iter().map(|s| s.lo).collect();
-  let mut erased: Vec<_> = declarations
-    .into_iter()
-    .filter(|s| !surviving.contains(&s.lo))
-    .collect();
-  if !erased.is_empty() {
-    erased.sort_by_key(|s| s.lo);
-    let (mut leading, mut trailing) = comments.borrow_all_mut();
-    for map in [&mut leading, &mut trailing] {
-      map.retain(|&pos, list| {
-        let i = erased.partition_point(|span| span.lo <= pos);
-        let j = spans.partition_point(|span| span.lo <= pos);
-        if i > 0 && pos <= erased[i - 1].hi && (j == 0 || pos > spans[j - 1].hi) {
-          pending.append(list);
-          false
-        } else {
-          true
-        }
-      });
-    }
-  }
-  if pending.is_empty() {
-    return;
-  }
-  pending.sort_by_key(|c| c.span.lo);
-  let mut pending = pending.into_iter().peekable();
-  for &span in &spans {
-    let mut leading = vec![];
-    while pending.peek().is_some_and(|c| c.span.lo < span.lo) {
-      leading.push(pending.next().unwrap());
-    }
-    attach_leading(comments, span, leading);
-  }
-  if pending.peek().is_some() {
-    comments.add_trailing_comments(spans.last().unwrap_or(&program.span()).hi, pending.collect());
-  }
-}
-
 /// Choose a host reference that cannot rename a user binding in any scope.
 pub(crate) fn syntax_error(names: &HashSet<Atom>, unresolved: SyntaxContext) -> Expr {
   let bound = |name: &str| names.contains(&Atom::from(name));
@@ -410,28 +333,11 @@ pub(crate) fn syntax_error(names: &HashSet<Atom>, unresolved: SyntaxContext) -> 
   if !bound("SyntaxError") {
     return host("SyntaxError");
   }
-  let global = if !bound("globalThis") {
-    host("globalThis")
-  } else if bound("self") || bound("global") {
-    // No portable global name is available. Obtain the intrinsic SyntaxError only on the missing-export path, without evaluating source or accessing a shadowed binding.
-    return intrinsic_syntax_error();
-  } else {
-    // When both standard names are local, use the browser/worker or Node host object.
-    Expr::Cond(CondExpr {
-      span: DUMMY_SP,
-      test: Box::new(
-        Expr::Unary(UnaryExpr {
-          span: DUMMY_SP,
-          op: UnaryOp::TypeOf,
-          arg: Box::new(host("self")),
-        })
-        .make_bin(BinaryOp::EqEqEq, Str::from("undefined")),
-      ),
-      cons: Box::new(host("global")),
-      alt: Box::new(host("self")),
-    })
-  };
-  global.make_member("SyntaxError".into()).into()
+  if !bound("globalThis") {
+    return host("globalThis").make_member("SyntaxError".into()).into();
+  }
+  // An isolated realm need not have browser or Node host aliases.
+  intrinsic_syntax_error()
 }
 
 fn intrinsic_syntax_error() -> Expr {
@@ -533,6 +439,16 @@ struct Uses(HashSet<Id>);
 impl Visit for Uses {
   fn visit_ident(&mut self, ident: &Ident) {
     self.0.insert(ident.to_id());
+  }
+
+  fn visit_named_export(&mut self, export: &NamedExport) {
+    if export.src.is_none() {
+      for specifier in &export.specifiers {
+        if let ExportSpecifier::Named(named) = specifier {
+          named.orig.visit_with(self);
+        }
+      }
+    }
   }
 }
 

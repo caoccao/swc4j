@@ -21,6 +21,7 @@ import com.caoccao.swc4j.enums.Swc4jMediaType;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
+import com.caoccao.swc4j.options.Swc4jJsxRuntimeOption;
 import com.caoccao.swc4j.options.Swc4jTransformOptions;
 import com.caoccao.swc4j.options.Swc4jTranspileOptions;
 import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
@@ -68,6 +69,38 @@ public class TestSourceMapUtils extends BaseTestSuite {
         var small = new SourceMapUtils(List.of("a"), List.of(), List.of(), "AAAC");
         assertThat(small.getNode(0, Integer.MAX_VALUE - 1).originalPosition.column).isEqualTo(Integer.MAX_VALUE);
         assertThatThrownBy(() -> small.getNode(0, Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testCommonJsLocations() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript).setSourceMap(Swc4jSourceMapOption.Separate);
+        for (boolean variableImports : new boolean[]{true, false}) {
+            options.setVarDeclImports(variableImports);
+            for (String semi : List.of("", ";")) {
+                var output = swc4j.transpile("const a = 1;\nimport 'm'" + semi + "\nexport = a;", options);
+                var map = SourceMapUtils.of(output.getSourceMap());
+                for (int line : new int[]{0, 2}) {
+                    var position = map.getNode(line, 0).originalPosition;
+                    assertThat(position.line).isEqualTo(line == 0 ? 1 : 2);
+                    assertThat(position.column).isZero();
+                }
+                assertThat(map.getNode(0, "require(".length()).originalPosition.column).isEqualTo(7);
+                assertThat(map.getNode(2, "module.exports = ".length()).originalPosition.column).isEqualTo(9);
+            }
+            String alias = "export import foo = require('m');";
+            var output = swc4j.transpile(alias, options);
+            var map = SourceMapUtils.of(output.getSourceMap());
+            assertThat(map.getNode(0, output.getCode().indexOf("require")).originalPosition.column).isEqualTo(alias.indexOf("require"));
+            assertThat(map.getNode(1, 0).originalPosition.column).isZero();
+        }
+    }
+
+    @Test
+    public void testDeepExtension() {
+        String nested = "[".repeat(5000) + "0" + "]".repeat(5000);
+        String json = "{\"version\":3,\"sources\":[],\"mappings\":\"\",\"extension\":" + nested + "}";
+        assertThat(SourceMapUtils.of(json).getNode(0, 0)).isNull();
+        assertThatThrownBy(() -> SourceMapUtils.of(json.substring(0, json.length() - 2))).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -382,6 +415,26 @@ public class TestSourceMapUtils extends BaseTestSuite {
         assertThat(node).isNotNull();
         assertThat(node.generatedPosition.line).isEqualTo(2);
         assertThat(node.originalPosition.line).isEqualTo(2);
+    }
+
+    @Test
+    public void testPrecompileHelperLocations() throws Swc4jCoreException {
+        var jsx = Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(false, "preact"), List.of("title"), List.of());
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx).setJsx(jsx).setSourceMap(Swc4jSourceMapOption.Separate);
+        var output = swc4j.transpile("export default <div\n  ref={r}\n  title={t}\n>\n  {\"\\ud800\"}\n</div>", options);
+        var map = SourceMapUtils.of(output.getSourceMap());
+        String[] lines = output.getCode().split("\n");
+        int line = lines.length - 1;
+        String code = lines[line];
+        int[] columns = {code.indexOf("_jsxTemplate"), code.indexOf("_jsxAttr"), code.lastIndexOf("_jsxAttr"), code.indexOf("_jsxEscape")};
+        int[] expectedLines = {0, 1, 2, 4};
+        int[] expectedColumns = {15, 2, 2, 3};
+        for (int i = 0; i < columns.length; ++i) {
+            assertThat(columns[i]).as(code).isNotNegative();
+            var position = map.getNode(line, columns[i]).originalPosition;
+            assertThat(position.line).isEqualTo(expectedLines[i]);
+            assertThat(position.column).isEqualTo(expectedColumns[i]);
+        }
     }
 
     @Test

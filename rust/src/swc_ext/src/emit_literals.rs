@@ -119,6 +119,14 @@ impl VisitMut for EmitLiterals {
         Some(JSXAttrValue::JSXElement(element)) => Expr::JSXElement(element),
         Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment),
       };
+      // A property initializer accepts an assignment expression, so a sequence needs explicit grouping.
+      let value = match value {
+        Expr::Seq(seq) => Expr::Paren(ParenExpr {
+          span: seq.span,
+          expr: Box::new(Expr::Seq(seq)),
+        }),
+        other => other,
+      };
       *item = JSXAttrOrSpread::SpreadElement(SpreadElement {
         dot3_token: attr.span,
         expr: Box::new(Expr::Object(ObjectLit {

@@ -214,77 +214,70 @@ public final class SimpleJsonUtils {
     }
 
     /**
-     * Parse json node.
+     * Parses one complete JSON value with optional surrounding whitespace. Strings must escape control characters and every array and object must be closed. Nested containers are parsed on an explicit stack.
      *
-     * @param jsonString the json string
-     * @return the json node
+     * @param jsonString the JSON document
+     * @return the root JSON node
+     * @throws IllegalArgumentException if the document is malformed, incomplete or contains trailing data
+     * @throws NullPointerException if the document is null
      */
     public static JsonNode parse(String jsonString) {
         Objects.requireNonNull(jsonString);
         JsonParserContext context = new JsonParserContext();
-        JsonNode node = parse(jsonString, context, extractNextToken(jsonString, context));
+        JsonNode root = parseValue(extractNextToken(jsonString, context), context);
+        Deque<JsonNode> containers = new ArrayDeque<>();
+        if (root.isArray() || root.isObject()) {
+            containers.push(root);
+        }
+        while (!containers.isEmpty()) {
+            JsonNode parent = containers.peek();
+            JsonToken token = extractNextToken(jsonString, context);
+            boolean array = parent.isArray();
+            if (token == (array ? JsonToken.ARRAY_END : JsonToken.OBJECT_END)) {
+                containers.pop();
+                continue;
+            }
+            boolean first = array ? parent.asArray().getNodes().isEmpty() : parent.asObject().getNodeMap().isEmpty();
+            if (!first) {
+                if (token != JsonToken.COMMA) {
+                    throw new IllegalArgumentException("Invalid JSON string: expected ',' or '" + (array ? "]" : "}") + "' at " + context.getOffset());
+                }
+                token = extractNextToken(jsonString, context);
+            }
+            JsonNode child;
+            if (array) {
+                child = parseValue(token, context);
+                parent.asArray().getNodes().add(child);
+            } else {
+                if (token.getType() != JsonTokenType.Text) {
+                    throw new IllegalArgumentException("Invalid JSON string: expected a property name at " + context.getOffset());
+                }
+                if (extractNextToken(jsonString, context) != JsonToken.COLON) {
+                    throw new IllegalArgumentException("Invalid JSON string: expected ':' at " + context.getOffset());
+                }
+                child = parseValue(extractNextToken(jsonString, context), context);
+                parent.asObject().getNodeMap().put(token.getRawString(), child);
+            }
+            if (child.isArray() || child.isObject()) {
+                containers.push(child);
+            }
+        }
         if (extractNextToken(jsonString, context) != JsonToken.END_OF_FILE) {
             throw new IllegalArgumentException("Invalid JSON string: unexpected trailing data at " + context.getOffset());
         }
-        return node;
+        return root;
     }
 
-    private static JsonNode parse(String jsonString, JsonParserContext context, JsonToken jsonToken) {
-        return switch (jsonToken.getType()) {
-            case ArrayStart -> parseArray(jsonString, context);
-            case Boolean -> JsonBooleanNode.of(jsonToken);
+    private static JsonNode parseValue(JsonToken token, JsonParserContext context) {
+        return switch (token.getType()) {
+            case ArrayStart -> JsonArrayNode.of();
+            case Boolean -> JsonBooleanNode.of(token);
             case Null -> JsonNullNode.of();
-            case Number -> JsonNumberNode.of(jsonToken.getRawString());
-            case ObjectStart -> parseObject(jsonString, context);
-            case Text -> JsonTextNode.of(jsonToken.getRawString());
-            default -> throw new IllegalArgumentException(
-                    "Invalid JSON string: expected a value at " + context.getOffset());
+            case Number -> JsonNumberNode.of(token.getRawString());
+            case ObjectStart -> JsonObjectNode.of();
+            case Text -> JsonTextNode.of(token.getRawString());
+            default -> throw new IllegalArgumentException("Invalid JSON string: expected a value at " + context.getOffset());
         };
-    }
-
-    private static JsonArrayNode parseArray(String jsonString, JsonParserContext context) {
-        JsonArrayNode array = JsonArrayNode.of();
-        JsonToken token = extractNextToken(jsonString, context);
-        if (token == JsonToken.ARRAY_END) {
-            return array;
-        }
-        while (true) {
-            array.getNodes().add(parse(jsonString, context, token));
-            token = extractNextToken(jsonString, context);
-            if (token == JsonToken.ARRAY_END) {
-                return array;
-            }
-            if (token != JsonToken.COMMA) {
-                throw new IllegalArgumentException("Invalid JSON string: expected ',' or ']' at " + context.getOffset());
-            }
-            token = extractNextToken(jsonString, context);
-        }
-    }
-
-    private static JsonObjectNode parseObject(String jsonString, JsonParserContext context) {
-        JsonObjectNode object = JsonObjectNode.of();
-        JsonToken token = extractNextToken(jsonString, context);
-        if (token == JsonToken.OBJECT_END) {
-            return object;
-        }
-        while (true) {
-            if (token.getType() != JsonTokenType.Text) {
-                throw new IllegalArgumentException("Invalid JSON string: expected a property name at " + context.getOffset());
-            }
-            String propertyName = token.getRawString();
-            if (extractNextToken(jsonString, context) != JsonToken.COLON) {
-                throw new IllegalArgumentException("Invalid JSON string: expected ':' at " + context.getOffset());
-            }
-            object.getNodeMap().put(propertyName, parse(jsonString, context, extractNextToken(jsonString, context)));
-            token = extractNextToken(jsonString, context);
-            if (token == JsonToken.OBJECT_END) {
-                return object;
-            }
-            if (token != JsonToken.COMMA) {
-                throw new IllegalArgumentException("Invalid JSON string: expected ',' or '}' at " + context.getOffset());
-            }
-            token = extractNextToken(jsonString, context);
-        }
     }
 
     private static void skipWhiteSpaces(String jsonString, JsonParserContext context) {

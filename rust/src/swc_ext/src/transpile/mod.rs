@@ -16,7 +16,10 @@
 */
 
 mod cjs;
+mod comments;
+mod jsx;
 mod jsx_precompile;
+mod names;
 mod options;
 mod transpiler;
 mod var_decl_imports;
