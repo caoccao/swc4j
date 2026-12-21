@@ -1356,6 +1356,23 @@ fn test_jsx_commonjs_require_conflict() {
         "{js}"
       );
     }
+    for fragment in ["<></>", "<>{/* comment */}</>", "<><></></>"] {
+      let js = run(&format!(
+        "function require(){{return 42;}} {fragment}; export=require();"
+      ));
+      if matches!(jsx, Some(JsxRuntime::Precompile(_))) {
+        assert!(
+          js.contains("null;") && js.contains("module.exports = require();"),
+          "{js}"
+        );
+      } else {
+        assert!(js.contains("Duplicate identifier 'require'"), "{js}");
+      }
+    }
+    for expression in ["<C><></></C>", "[<></>]"] {
+      let js = run(&format!("function require(){{}} {expression}; export=require();"));
+      assert!(js.contains("Duplicate identifier 'require'"), "{js}");
+    }
     let js = run("function require() {} export = require();");
     assert!(
       js.contains("function require()") && js.contains("module.exports = require();"),
@@ -1426,6 +1443,19 @@ fn test_diagnostic_batches() {
       .enumerate()
       .map(|(i, sep)| format!("\t{}{sep}", input.replace("const a", &format!("const a{i}"))))
       .collect::<String>();
+    let prefix = "/*🌳é*/\t".repeat(80);
+    let compact = format!("x();\r\n{prefix}{input}");
+    let errors = transpile("a.tsx", MediaType::Tsx, &compact, options.clone());
+    assert!(
+      errors.ends_with(&format!("file:///a.tsx:2:{}", 80 * 8 + column - 2)),
+      "{errors}"
+    );
+    if !jsx {
+      assert!(
+        errors.contains(&format!("2 | ...*🌳é*/  {}export const a=1;", "/*🌳é*/  ".repeat(7))),
+        "{errors}"
+      );
+    }
     let errors = transpile("a.tsx", MediaType::Tsx, &code, options);
     for line in 1..=5 {
       assert_eq!(
@@ -3423,7 +3453,13 @@ fn test_namespace_merged_aliases_and_empty_statements() {
     }
     for declaration in [
       "class A {static y=42;} namespace A {export namespace y {export type T=number}}",
-      "class P {static y=42} class A extends P {} namespace A {export interface y{}}",
+      "class A {static y=42;} namespace A.y {export type T=number}",
+      "const A = () => 0; A.y=42; namespace A {export interface y{}}",
+      "const A = function(){}; A.y=42; namespace A {export interface y{}}",
+      "function A(){} A.x=(A.y=42); namespace A {export interface y{}}",
+      "function A(){} function B(){} B.x=A.y=42; namespace A {export interface y{}}",
+      "function A(){} A[`y`]=42; namespace A {export interface y{}}",
+      r"const k=`\x79`; class A {static [k]=42} namespace A {export interface y{}}",
       "const k='y'; class A {static [k]=42} namespace A {export interface y{}}",
       "function A(){} A.y=42; namespace A {export interface y{}}",
       "function A(){} A['y']=42; namespace A {export interface y{}}",
@@ -3437,6 +3473,10 @@ fn test_namespace_merged_aliases_and_empty_statements() {
     }
     for declaration in [
       "class P{} class A extends P {}",
+      "class P{static y=42} class A extends P {}",
+      "const A=()=>0; function f(A:any){ A.y=42; }",
+      "const A=function(){};",
+      "function A(){} function f(){A.y=42;}",
       "const k='other'; class A {static [k]=42;}",
       "function A(){} function f(A:any){A.y=42;}",
     ] {
@@ -3444,6 +3484,49 @@ fn test_namespace_merged_aliases_and_empty_statements() {
         "{declaration} namespace A {{export interface y{{}}}} import V=A.y; export=V;"
       ));
       assert!(!js.contains("module.exports") && !js.contains("const V"), "{js}");
+    }
+    for declaration in [
+      "class A {static [1]=42}",
+      "class A {static [-1]=42}",
+      "class A {static [+1]=42}",
+      "class A {static [-1n]=42}",
+      "class A {static [Symbol.iterator](){}}",
+      "class A {static [Symbol.for('name')]=42}",
+      "const k=Symbol(); class A {static [k]=42}",
+      "class A {static [`other`]=42}",
+      "namespace N {export class P{}} class A extends N.P {}",
+      "class P{} const Base=P; const Parent=Base; class A extends Parent {}",
+    ] {
+      let js = run(&format!(
+        "{declaration} namespace A {{export interface name{{}}}} import V=A.name; export=V;"
+      ));
+      assert!(!js.contains("module.exports") && !js.contains("const V"), "{js}");
+    }
+    for declaration in [
+      "const Symbol=()=> 'y'; class A {static [Symbol()]=42}",
+      "const Symbol={for:()=> 'y'}; class A {static [Symbol.for('key')]=42}",
+      "class A {static [`${dynamic}`]=42}",
+      "class A extends external() {}",
+      "class P{static y=0;} class A extends P {static y=42}",
+    ] {
+      let js = run(&format!(
+        "{declaration} namespace A {{export interface y{{}}}} import V=A.y; export=V;"
+      ));
+      assert!(
+        js.contains("module.exports = V;") && js.contains("const V = A.y;"),
+        "{js}"
+      );
+    }
+    let js = run("class P {static y=42} class A extends P {} namespace A {export interface y{}} export=A.y;");
+    assert!(js.contains("module.exports = A.y;"), "{js}");
+    let js =
+      run("class A {static x=42} namespace A.x {export interface T{}} import V=A.x; import T=A.x.T; export=V+1;");
+    assert!(js.contains("const V = A.x;") && !js.contains("const T"), "{js}");
+    for local in ["", "function F(){}"] {
+      let js = run(&format!(
+        "namespace N {{export function F(){{}}}} namespace N {{{local} F.y=42; export namespace F {{export interface y{{}}}}}} import V=N.F.y; export=V;"
+      ));
+      assert_eq!(local.is_empty(), js.contains("const V = N.F.y;"), "{js}");
     }
     let js = run("class A {} namespace A {export interface prototype{}} import V=A.prototype; export=V===A.prototype;");
     assert!(js.contains("const V = A.prototype;"), "{js}");
@@ -3516,6 +3599,33 @@ fn test_namespace_property_semantics() {
     ));
     for key in ["name", "length"] {
       assert!(js.contains(&format!("Object.defineProperty(N, \"{key}\"")), "{js}");
+    }
+  }
+  let js = run(
+    "function N(a,b){} namespace N {'use strict'; set(); export var length:number,name=42;function set(){length=41;}} namespace N {export var name:number;} export=N;",
+  );
+  assert!(
+    js.find("?.writable") < js.find("set();")
+      && js.matches("?.writable").count() == 3
+      && js.matches("N.name =").count() == 1,
+    "{js}"
+  );
+  for block in [
+    "namespace N.F {export const length=3,name='x';}",
+    "namespace N {export namespace F {export const length=3,name='x';}}",
+  ] {
+    let js = run(&format!("namespace N {{export function F(){{}}}} {block} export=N.F;"));
+    for key in ["name", "length"] {
+      assert!(js.contains(&format!("Object.defineProperty(F, \"{key}\"")), "{js}");
+    }
+  }
+  for accessor in ["static get x(){return 1;}", "static set x(v:number){calls++;}"] {
+    for own in ["", "static x=0;"] {
+      let js = run(&format!(
+        "class P{{{accessor}}} class A extends P{{{own}}} namespace A {{export const x=42, y=1;}} export=A;"
+      ));
+      assert_eq!(own.is_empty(), js.contains("Object.defineProperty(A, \"x\""), "{js}");
+      assert!(js.contains("A.y = 1"), "{js}");
     }
   }
   for value in ["42", "{ k:42 }"] {
@@ -3600,6 +3710,37 @@ fn test_variable_import_alias_liveness() {
 
 #[test]
 fn test_decorator_binding_collision() {
+  for decorators in [
+    DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: true },
+    DecoratorsTranspileOption::Ecma,
+  ] {
+    for global in ["", ", globalThis=3"] {
+      let js = transpile(
+        "a.ts",
+        MediaType::TypeScript,
+        &format!(
+          "const Object=42,Reflect=43{global}; const _initClass=44,_initClass1=45,_initProto=46;function dec(){{}} @dec class A {{@dec f(){{}}}}"
+        ),
+        TranspileOptions {
+          decorators: decorators.clone(),
+          var_decl_imports: true,
+          ..Default::default()
+        },
+      );
+      assert!(
+        js.contains("const Object = 42, Reflect = 43")
+          && js.contains("const _initClass = 44, _initClass1 = 45, _initProto = 46;"),
+        "{js}"
+      );
+      if decorators == DecoratorsTranspileOption::Ecma {
+        assert!(
+          js.contains("_initClass2();") && js.contains("_initProto1(this)"),
+          "{js}"
+        );
+      }
+      assert_javascript(&js);
+    }
+  }
   let js = transpile(
     "a.ts",
     MediaType::TypeScript,
@@ -3694,5 +3835,178 @@ fn test_variable_import_public_export_names() {
       );
       assert!(js.contains(expected), "{js}");
     }
+  }
+}
+
+#[test]
+fn test_classic_factory_scope_and_spreads() {
+  let options = TranspileOptions {
+    jsx: Some(JsxRuntime::default()),
+    ..Default::default()
+  };
+  for var_decl_imports in [false, true] {
+    let js = transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      "/** @jsx h\n * @jsxFrag F */ import { h,F } from 'm';type T=typeof h|typeof F;function f(h,F){return <><p/></>;}export const y=f(x=>x,42);",
+      TranspileOptions {
+        var_decl_imports,
+        ..options.clone()
+      },
+    );
+    assert!(
+      js.contains("function f(h, F)") && js.contains("h(F, null, h(") && !js.contains("import"),
+      "{js}"
+    );
+  }
+  for spread in ["p", "read()"] {
+    let js = transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      &format!("function f(React){{return <p {{...{spread}}}>{{i}}</p>;}}"),
+      options.clone(),
+    );
+    assert!(
+      js.contains("function f(React)") && js.contains(&format!("...{spread}")) && js.contains("}, i);"),
+      "{js}"
+    );
+  }
+}
+
+#[test]
+fn test_erased_member_and_annotation_comments() {
+  let cases = [
+    ("class C {y=1; /*! a */declare x:string;}", "a"),
+    ("namespace N {export const x: /*! a */string=foo();}", "a"),
+    ("class C {\n/*! a */constructor(x:string); constructor(x:any){} }", "a"),
+    (
+      "switch (s){case 1: /*! a */type T=string;\n/*! b */interface A{} run();\n/*! c */ type C=string; case 2: /*! d */type Y=any;default:\n/*! e */type Z=any;}",
+      "abcde",
+    ),
+    (
+      "class C { /*! a */declare x: string;\n/*! b */ declare z:string; y=42;\n/*! c */declare foo:string; }",
+      "abc",
+    ),
+    (
+      "abstract class C {\n/*! a */ abstract a():void;\n/*! b */ foo(x:number):number; foo(x:any){return x;} }",
+      "ab",
+    ),
+    (
+      "function f(){\n/*! a */ function g(x:number):number; function g(x:any){return x;} return g(42);}",
+      "a",
+    ),
+    (
+      "function f() { /*! a */ interface A {} return 42; } const a: /*! b */ string = 'hello'; const b = x as /*! c */ string;",
+      "abc",
+    ),
+    ("function f() { /*! a */ return 42; }\n/*! b */ const c = 1;", "ab"),
+  ];
+  for (input, letters) in cases {
+    let js = transpile_with(
+      "a.ts",
+      MediaType::TypeScript,
+      input,
+      Default::default(),
+      EmitOptions {
+        inline_sources: false,
+        remove_comments: false,
+        source_map: SourceMapOption::None,
+      },
+    );
+    let mut previous = None;
+    for letter in letters.chars() {
+      let notice = format!("/*! {letter} */");
+      assert_eq!(1, js.matches(&notice).count(), "{js}");
+      assert!(js.find(&notice) > previous, "{js}");
+      previous = js.find(&notice);
+    }
+  }
+}
+
+#[test]
+fn test_import_punctuation_comments() {
+  for var_decl_imports in [false, true] {
+    for specifiers in ["a", "a, type T", ""] {
+      for suffix in [
+        "\n/*! end */;",
+        " /*! end */;",
+        " with {type:'json'}\n/*! end */;",
+        " /*! end */\n",
+      ] {
+        let input = format!("import {{ /*! terms */ {specifiers} }} from 'm'{suffix}\nlog(a);");
+        let js = transpile_with(
+          "a.ts",
+          MediaType::TypeScript,
+          &input,
+          TranspileOptions {
+            var_decl_imports,
+            ..Default::default()
+          },
+          EmitOptions {
+            inline_sources: false,
+            remove_comments: false,
+            source_map: SourceMapOption::None,
+          },
+        );
+        for notice in ["/*! terms */", "/*! end */"] {
+          assert_eq!(1, js.matches(notice).count(), "{input}\n{js}");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn test_jsx_attribute_comments() {
+  for jsx in [
+    Some(JsxRuntime::default()),
+    Some(JsxRuntime::Automatic(Default::default())),
+    precompile(&[], &[], None).jsx,
+  ] {
+    let js = transpile_with(
+      "a.tsx",
+      MediaType::Tsx,
+      "const a=<C first='a'\n/*! prop */second='b' />;const b=<C\n/*! one */key={1}\n/*! two */key={2}/>;const c=<C\n/*! single */key='x'/>;const d=<C {...p}\n/*! last */key={3}/>;const e=<C {...p} /*! spread */ key={4}/>;",
+      TranspileOptions {
+        jsx,
+        ..Default::default()
+      },
+      EmitOptions {
+        inline_sources: false,
+        remove_comments: false,
+        source_map: SourceMapOption::None,
+      },
+    );
+    let mut previous = None;
+    for key in ["prop", "one", "two", "single", "last", "spread"] {
+      let notice = format!("/*! {key} */");
+      assert_eq!(1, js.matches(&notice).count(), "{js}");
+      assert!(js.find(&notice) > previous, "{js}");
+      previous = js.find(&notice);
+    }
+  }
+}
+
+#[test]
+fn test_variable_import_infer_scope() {
+  for (conditional, keep) in [
+    ("T extends infer X ? X : never", true),
+    ("T extends infer U ? U : never", true),
+    ("T extends {x:infer X} ? X : never", true),
+    ("T extends infer X ? X : X", false),
+    ("T extends infer X ? typeof X : never", false),
+    ("T extends infer Y extends X ? Y : never", false),
+    ("T extends X ? T : never", false),
+  ] {
+    let js = transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("import {{X}} from 'm'; type Foo<T>={conditional};"),
+      TranspileOptions {
+        var_decl_imports: true,
+        ..Default::default()
+      },
+    );
+    assert_eq!(keep, js.contains("await import("), "{conditional}\n{js}");
   }
 }

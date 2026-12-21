@@ -43,8 +43,21 @@ public class TestSourceMapUtils extends BaseTestSuite {
             var output = swc4j.transpile("const a = 1;\n" + declaration + "\nrun();", options);
             String[] lines = output.getCode().split("\n");
             var map = SourceMapUtils.of(output.getSourceMap());
+            var start = map.getNode(0, 0).originalPosition;
+            assertThat(start.line).isEqualTo(1);
+            assertThat(start.column).isZero();
             int checks = 0;
             for (int line = 0; line < lines.length; ++line) {
+                int load = lines[line].indexOf("await import(");
+                if (load >= 0) {
+                    var position = map.getNode(line, load).originalPosition;
+                    assertThat(position.line).isEqualTo(1);
+                    assertThat(position.column).isZero();
+                    var literal = map.getNode(line, load + "await import(".length()).originalPosition;
+                    assertThat(literal.line).isEqualTo(1);
+                    assertThat(literal.column).isEqualTo(declaration.indexOf("'m'"));
+                    ++checks;
+                }
                 for (String site : List.of("throw", "new SyntaxError")) {
                     int column = lines[line].indexOf(site);
                     if (column >= 0) {
@@ -56,7 +69,7 @@ public class TestSourceMapUtils extends BaseTestSuite {
                     }
                 }
             }
-            assertThat(checks).isEqualTo(2);
+            assertThat(checks).isEqualTo(3);
         }
     }
 
@@ -87,11 +100,22 @@ public class TestSourceMapUtils extends BaseTestSuite {
                 assertThat(map.getNode(0, "require(".length()).originalPosition.column).isEqualTo(7);
                 assertThat(map.getNode(2, "module.exports = ".length()).originalPosition.column).isEqualTo(9);
             }
-            String alias = "export import foo = require('m');";
-            var output = swc4j.transpile(alias, options);
-            var map = SourceMapUtils.of(output.getSourceMap());
-            assertThat(map.getNode(0, output.getCode().indexOf("require")).originalPosition.column).isEqualTo(alias.indexOf("require"));
-            assertThat(map.getNode(1, 0).originalPosition.column).isZero();
+            for (String name : List.of("foo", "__proto__")) {
+                String alias = "export import " + name + " = require('m');";
+                var output = swc4j.transpile(alias, options);
+                var map = SourceMapUtils.of(output.getSourceMap());
+                assertThat(map.getNode(0, output.getCode().indexOf("require")).originalPosition.column).isEqualTo(alias.indexOf("require"));
+                for (int line : new int[]{0, 1}) {
+                    var position = map.getNode(line, 0).originalPosition;
+                    assertThat(position.line).isZero();
+                    assertThat(position.column).isZero();
+                }
+                if (name.equals("__proto__")) {
+                    var lines = output.getCode().split("\n");
+                    assertThat(map.getNode(1, lines[1].indexOf('"')).originalPosition.column).isEqualTo(alias.indexOf(name));
+                    assertThat(map.getNode(2, lines[2].indexOf(name)).originalPosition.column).isEqualTo(alias.indexOf(name));
+                }
+            }
         }
     }
 
@@ -172,6 +196,24 @@ public class TestSourceMapUtils extends BaseTestSuite {
     }
 
     @Test
+    public void testIntroductoryMap() {
+        var map = SourceMapUtils.of("""
+                {
+                  "version": 3,
+                  "sources": ["original.ts", "utils.ts"],
+                  "sourcesContent": ["const x = 1;", "export function fn() {}"],
+                  "names": ["myVar", "myFunc"],
+                  "mappings": "AAAA,SAAS,GAAG;ECAZ,OAAO"
+                }
+                """);
+        var node = map.getNode(1, 2);
+        assertThat(map.getSourceFilePaths().get(node.sourceFileIndex)).isEqualTo("utils.ts");
+        assertThat(node.originalPosition.line).isZero();
+        assertThat(node.originalPosition.column).isZero();
+        assertThat(map.getSourceContents().get(node.sourceFileIndex)).isEqualTo("export function fn() {}");
+    }
+
+    @Test
     public void testInvalidMappings() {
         for (String encoded : List.of("g", "AAAAg", "AA", "AAA", "AAAAAA", "Ā", "!", "gggggggA", "ggggggE", "D", "ADAA", "AADA", "AAAD", "AAAAD", "AAAAA")) {
             var map = new SourceMapUtils(List.of("a"), List.of("x"), List.of(), "AAAA;AAAA," + encoded);
@@ -207,6 +249,9 @@ public class TestSourceMapUtils extends BaseTestSuite {
         for (String end : List.of("}garbage", "}null", "", ",", ",}", ",\"names\":[\"x\",]}", ",\"names\":[", ",\"names\":[\"x\",", ",\"names\":[\"x\" \"y\"]}", ",\"names\":[\"x\ny\"]}", ",\"names\":[\"\\u+123\"]}")) {
             assertThatThrownBy(() -> SourceMapUtils.of(base + end)).as(end).isInstanceOf(IllegalArgumentException.class);
         }
+        Map.of("} true", 2, ", ]", 2, ",  ", 3, ", \"x\" 123}", 6, ", \"x\":[1,]}", 9).forEach((suffix, offset) ->
+                assertThatThrownBy(() -> SourceMapUtils.of(base + suffix)).as(suffix)
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageEndingWith(" at " + (base.length() + offset)));
         assertThat(SourceMapUtils.of(base + "} \t\r\n").getNode(0, 0).sourceFileIndex).isZero();
     }
 

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
-use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitWith};
 
 pub(super) fn attach_leading(comments: &SingleThreadedComments, span: Span, mut leading: Vec<Comment>) {
   if !leading.is_empty() {
@@ -35,13 +35,18 @@ pub(super) fn attach_leading(comments: &SingleThreadedComments, span: Span, mut 
 #[derive(Default)]
 pub(super) struct Declarations {
   blocks: HashMap<Span, Vec<Span>>,
-  specifiers: HashMap<Span, (usize, BytePos)>,
+  braces: Vec<BytePos>,
+  owner: Span,
+  annotations: Vec<(Span, Span)>,
+  specifiers: HashMap<Span, Vec<Span>>,
   top: Vec<Span>,
 }
 
 fn erasable(stmt: &Stmt) -> Option<Span> {
   if let Stmt::Decl(decl) = stmt
-    && (crate::type_only::is_type_only_decl(decl) || matches!(decl, Decl::TsEnum(e) if e.is_const))
+    && (crate::type_only::is_type_only_decl(decl)
+      || matches!(decl, Decl::TsEnum(e) if e.is_const)
+      || matches!(decl, Decl::Fn(f) if f.function.body.is_none()))
   {
     Some(decl.span())
   } else {
@@ -65,22 +70,39 @@ fn specifiers(item: &ModuleItem) -> Vec<Span> {
 }
 
 impl Declarations {
-  pub fn capture(module: &Module, comments: &SingleThreadedComments) -> Self {
+  pub fn capture(module: &Module, comments: &SingleThreadedComments, text: &str) -> Self {
     let (leading, trailing) = comments.borrow_all();
     let mut result = Self::default();
     if !leading.is_empty() || !trailing.is_empty() {
       result.top.extend(module.body.iter().filter_map(declaration));
+      // Same-line comments after an opening brace are attached to the brace itself. Class spans start at the declaration, so record the actual delimiter positions.
+      result.braces.extend(
+        trailing
+          .keys()
+          .copied()
+          .filter(|pos| pos.0 >= 2 && text.as_bytes().get(pos.0 as usize - 2) == Some(&b'{')),
+      );
+      result.braces.sort_unstable();
       for item in &module.body {
-        let (count, end) = match item {
-          ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => (import.specifiers.len(), import.src.span.lo),
-          ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => (
-            export.specifiers.len(),
-            export.src.as_ref().map_or(export.span.hi, |src| src.span.lo),
-          ),
+        let (source, attributes) = match item {
+          ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => (Some(&import.src), &import.with),
+          ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => (export.src.as_ref(), &export.with),
+          ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => (Some(&export.src), &export.with),
           _ => continue,
         };
-        if count > 0 && !item.span().is_dummy() {
-          result.specifiers.insert(item.span(), (count, end));
+        if !item.span().is_dummy() {
+          let mut retained = vec![];
+          if let Some(src) = source
+            && !src.span.is_dummy()
+          {
+            retained.push(src.span.with_hi(src.span.hi - BytePos(1)));
+          }
+          if let Some(attrs) = attributes
+            && !attrs.span.is_dummy()
+          {
+            retained.push(attrs.span.with_hi(attrs.span.hi - BytePos(1)));
+          }
+          result.specifiers.insert(item.span(), retained);
         }
       }
       module.visit_with(&mut result);
@@ -97,6 +119,14 @@ impl Declarations {
     }
   }
 
+  fn record_brace(&mut self, block: Span, end: BytePos) {
+    let i = self.braces.partition_point(|pos| *pos <= end);
+    if i > 0 && self.braces[i - 1] > block.lo {
+      let pos = self.braces[i - 1];
+      self.record(block, std::iter::once(Span::new(pos, pos)));
+    }
+  }
+
   pub fn restore(
     mut self,
     program: &Program,
@@ -104,7 +134,7 @@ impl Declarations {
     pending: Vec<Comment>,
     variable_imports: bool,
   ) {
-    if self.top.is_empty() && self.blocks.is_empty() && pending.is_empty() {
+    if self.top.is_empty() && self.blocks.is_empty() && self.annotations.is_empty() && pending.is_empty() {
       return;
     }
     let mut restore = Restore {
@@ -118,6 +148,27 @@ impl Declarations {
         positions
       },
     };
+    let mut moved = vec![];
+    for (owner, mut range) in self.annotations {
+      if !owner.is_dummy() && range.lo <= range.hi {
+        let mut notices = vec![];
+        // A trailing comment on a statement without a semicolon still has a live anchor.
+        if range.hi == owner.hi {
+          range.hi = range.hi - BytePos(1);
+        }
+        restore.collect(range, &mut notices);
+        if !notices.is_empty() {
+          moved.push(owner.lo);
+          attach_leading(comments, owner, notices);
+        }
+      }
+    }
+    // A namespace export may itself be replaced by an assignment with a later start.
+    if !moved.is_empty() {
+      restore.positions.extend(moved);
+      restore.positions.sort_unstable();
+      restore.positions.dedup();
+    }
     if !restore.blocks.is_empty() {
       program.visit_with(&mut restore);
     }
@@ -126,11 +177,9 @@ impl Declarations {
       Program::Module(module) => {
         if !variable_imports {
           for item in &module.body {
-            if let Some((count, end)) = self.specifiers.remove(&item.span()) {
-              let retained = specifiers(item);
-              if retained.len() < count {
-                restore.specifiers(item.span(), end, retained);
-              }
+            if let Some(mut retained) = self.specifiers.remove(&item.span()) {
+              retained.extend(specifiers(item));
+              restore.specifiers(item.span(), retained);
             }
           }
         }
@@ -138,8 +187,8 @@ impl Declarations {
       }
       Program::Script(script) => {
         for stmt in &script.body {
-          if let Some((_, end)) = self.specifiers.remove(&stmt.span()) {
-            restore.specifiers(stmt.span(), end, vec![]);
+          if let Some(retained) = self.specifiers.remove(&stmt.span()) {
+            restore.specifiers(stmt.span(), retained);
           }
         }
         script.body.iter().map(Spanned::span).collect()
@@ -150,21 +199,78 @@ impl Declarations {
 }
 
 impl Visit for Declarations {
-  noop_visit_type!();
-
   fn visit_block_stmt(&mut self, block: &BlockStmt) {
+    self.record_brace(block.span, block.span.lo + BytePos(1));
     self.record(block.span, block.stmts.iter().filter_map(erasable));
     block.visit_children_with(self);
   }
 
+  fn visit_class(&mut self, class: &Class) {
+    self.record_brace(class.span, class.body.first().map_or(class.span.hi, Spanned::span_lo));
+    self.record(
+      class.span,
+      class
+        .body
+        .iter()
+        .filter(|member| super::var_decl_imports::erased_member(member))
+        .map(Spanned::span),
+    );
+    class.visit_children_with(self);
+  }
+
+  fn visit_class_member(&mut self, member: &ClassMember) {
+    let parent = std::mem::replace(&mut self.owner, member.span());
+    member.visit_children_with(self);
+    self.owner = parent;
+  }
+
   fn visit_function_body(&mut self, body: &FunctionBody) {
+    self.record_brace(body.span, body.span.lo + BytePos(1));
     self.record(body.span, body.stmts.iter().filter_map(erasable));
     body.visit_children_with(self);
   }
 
+  fn visit_module_item(&mut self, item: &ModuleItem) {
+    let parent = std::mem::replace(&mut self.owner, item.span());
+    item.visit_children_with(self);
+    self.owner = parent;
+  }
+
+  fn visit_stmt(&mut self, stmt: &Stmt) {
+    let parent = std::mem::replace(&mut self.owner, stmt.span());
+    stmt.visit_children_with(self);
+    self.owner = parent;
+  }
+
+  fn visit_switch_case(&mut self, case: &SwitchCase) {
+    self.record(case.span, case.cons.iter().filter_map(erasable));
+    case.visit_children_with(self);
+  }
+
+  fn visit_ts_as_expr(&mut self, assertion: &TsAsExpr) {
+    assertion.expr.visit_with(self);
+    self.annotations.push((
+      self.owner,
+      assertion.span.with_lo(assertion.expr.span_hi() + BytePos(1)),
+    ));
+  }
+
   fn visit_ts_module_block(&mut self, block: &TsModuleBlock) {
+    self.record_brace(block.span, block.span.lo + BytePos(1));
     self.record(block.span, block.body.iter().filter_map(declaration));
     block.visit_children_with(self);
+  }
+
+  fn visit_ts_satisfies_expr(&mut self, assertion: &TsSatisfiesExpr) {
+    assertion.expr.visit_with(self);
+    self.annotations.push((
+      self.owner,
+      assertion.span.with_lo(assertion.expr.span_hi() + BytePos(1)),
+    ));
+  }
+
+  fn visit_ts_type_ann(&mut self, ann: &TsTypeAnn) {
+    self.annotations.push((self.owner, ann.span));
   }
 }
 
@@ -252,8 +358,9 @@ impl Restore<'_> {
     }
   }
 
-  fn specifiers(&self, declaration: Span, end: BytePos, mut retained: Vec<Span>) {
-    // Notices may attach to punctuation, including the opening brace. Only move anchors outside surviving specifiers and before the source literal.
+  fn specifiers(&self, declaration: Span, mut retained: Vec<Span>) {
+    // Punctuation can disappear even when the specifier list is unchanged. Leave the statement boundaries, retained specifiers and source literal in place.
+    let end = declaration.hi;
     retained.sort_by_key(|s| s.lo);
     let mut start = declaration.lo + BytePos(1);
     let mut pending = vec![];
@@ -276,8 +383,48 @@ impl Visit for Restore<'_> {
     block.visit_children_with(self);
   }
 
+  fn visit_class(&mut self, class: &Class) {
+    if let Some(declarations) = self.blocks.remove(&class.span) {
+      // A notice before an erased member can be attached to the preceding field's semicolon.
+      let mut pending = vec![];
+      let mut erased = declarations.iter().peekable();
+      for (i, member) in class.body.iter().enumerate() {
+        let span = member.span();
+        let next = class.body.get(i + 1).map_or(class.span.hi, Spanned::span_lo);
+        while erased.peek().is_some_and(|decl| decl.lo < span.hi) {
+          erased.next();
+        }
+        if !span.is_dummy() && erased.peek().is_some_and(|decl| decl.lo < next) {
+          pending.extend(self.comments.take_trailing(span.hi).unwrap_or_default());
+        }
+      }
+      // Class and case lists have no emitted closing comment position. Use a surviving member or the enclosing declaration when the list is empty.
+      self.list(
+        Some(class.body.last().map_or(class.span.lo, Spanned::span_lo)),
+        class.span,
+        declarations,
+        class.body.iter().map(Spanned::span).collect(),
+        pending,
+      );
+    }
+    class.visit_children_with(self);
+  }
+
   fn visit_function_body(&mut self, body: &FunctionBody) {
     self.block(body.span, &body.stmts);
     body.visit_children_with(self);
+  }
+
+  fn visit_switch_case(&mut self, case: &SwitchCase) {
+    if let Some(declarations) = self.blocks.remove(&case.span) {
+      self.list(
+        case.cons.is_empty().then_some(case.span.lo),
+        case.span,
+        declarations,
+        case.cons.iter().map(Spanned::span).collect(),
+        vec![],
+      );
+    }
+    case.visit_children_with(self);
   }
 }

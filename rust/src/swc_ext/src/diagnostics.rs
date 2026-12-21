@@ -158,53 +158,36 @@ impl ParseDiagnostic {
   /// The lines of the error with `~` under the error, or `None` if the range
   /// does not fit the text. It does not panic.
   fn snippet(&self, lines_index: &LineIndex<'_>) -> Option<String> {
-    let text = &*self.0.text;
     let Range { start, end } = self.0.range.clone();
-    let mut first = line_start(text, start)?;
-    let last = line_end(text, end)?;
-    // Show the previous lines while there is nothing but whitespace.
-    while text.get(first..last)?.trim().is_empty() && first > 0 {
-      first = line_start(text, previous_line_end(text, first)?)?;
+    lines_index.text.get(start..end)?;
+    let lines = lines_index.lines();
+    let start_line = lines_index.line_index(start);
+    let last = lines_index.line_index(end);
+    let mut first = start_line;
+    // Include the previous nonblank line when the entire diagnostic is on whitespace.
+    if lines[first..=last].iter().all(|line| line.blank) {
+      while first > 0 && lines[first].blank {
+        first -= 1;
+      }
     }
-    let shown = text.get(first..last)?;
-    let error_start = start.checked_sub(first)?;
-    let error_end = error_start + end.checked_sub(start)?;
-    let lines = split_lines(shown);
-    let last_index = lines.len() - 1;
-    let first_line_number = lines_index.line_number(first);
-    let padding = " ".repeat((first_line_number + last_index).to_string().len());
+    let padding = " ".repeat((last + 1).to_string().len());
     let mut entries = Vec::new();
-    for (index, line) in lines.into_iter().enumerate() {
-      let line_number = first_line_number + index;
-      let is_last = index == last_index;
-      // Show at most the first two lines, an ellipsis, and the last line.
-      if index >= 2 && !is_last {
-        if index == 2 {
+    for index in first..=last {
+      if index >= first + 2 && index < last {
+        if index == first + 2 {
           entries.push(format!("{padding} | ..."));
         }
         continue;
       }
-      // A tab is shown as spaces, as wide as the columns of the position
-      // count it, so that the underline is under the error.
-      let line = expand_tabs(line);
-      let mut from = if index == 0 {
-        display_column(shown, error_start)?
+      let line = &lines[index];
+      let line_number = index + 1;
+      let from = if index == first {
+        lines[start_line].column(start)?
       } else {
         0
       };
-      let mut to = if is_last {
-        display_column(shown, error_end)?
-      } else {
-        line.chars().count()
-      };
-      let shown_line = if line.chars().count() > MAX_LINE_CHARS {
-        let (cut_line, cut_from, cut_to) = cut_long_line(&line, from, to)?;
-        from = cut_from;
-        to = cut_to;
-        cut_line
-      } else {
-        line
-      };
+      let to = if index == last { line.column(end)? } else { line.width };
+      let (shown_line, from, to) = line.window(from, to);
       let underline = to.checked_sub(from)?.max(1);
       entries.push(format!(
         "{line_number:<width$} | {shown_line}\n{padding} | {}{}",
@@ -270,139 +253,129 @@ fn is_line_terminator(c: char) -> bool {
   matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// Store byte and display offsets together so both error positions and snippets can start near the requested column on long lines.
+struct Line<'a> {
+  start: usize,
+  text: &'a str,
+  width: usize,
+  blank: bool,
+  checkpoints: Vec<(usize, usize)>,
+}
+
+impl<'a> Line<'a> {
+  fn checkpoint(&self, index: usize) -> (usize, usize) {
+    if index == 0 {
+      (0, 0)
+    } else {
+      self.checkpoints[index - 1]
+    }
+  }
+
+  fn column(&self, pos: usize) -> Option<usize> {
+    let offset = pos.checked_sub(self.start)?;
+    let index = self.checkpoints.partition_point(|&(byte, _)| byte <= offset);
+    let (byte, column) = self.checkpoint(index);
+    Some(column + self.text.get(byte..offset)?.chars().map(char_width).sum::<usize>())
+  }
+
+  fn new(start: usize, text: &'a str) -> Self {
+    let mut width = 0;
+    let mut checkpoints = vec![];
+    for (byte, c) in text.char_indices() {
+      if width >= (checkpoints.len() + 1) * SHOWN_LINE_CHARS {
+        checkpoints.push((byte, width));
+      }
+      width += char_width(c);
+    }
+    Self {
+      start,
+      text,
+      width,
+      blank: text.trim().is_empty(),
+      checkpoints,
+    }
+  }
+
+  /// Expand tabs only within the selected display window, including a tab that straddles either boundary.
+  fn window(&self, from: usize, to: usize) -> (String, usize, usize) {
+    let cut = self.width > MAX_LINE_CHARS;
+    let skip = if cut && from > MIN_CUT_START {
+      (from - CHARS_BEFORE_ERROR).min(self.width - SHOWN_LINE_CHARS)
+    } else {
+      0
+    };
+    let count = if cut { SHOWN_LINE_CHARS } else { self.width };
+    let index = self.checkpoints.partition_point(|&(_, col)| col <= skip);
+    let (byte, column) = self.checkpoint(index);
+    let mut text = String::new();
+    if skip > 0 {
+      text.push_str("...");
+    }
+    let prefix = text.len();
+    text.extend(
+      self.text[byte..]
+        .chars()
+        .flat_map(|c| std::iter::repeat_n(if c == '\t' { ' ' } else { c }, char_width(c)))
+        .skip(skip - column)
+        .take(count),
+    );
+    if self.width > skip + count {
+      text.push_str("...");
+    }
+    (
+      text,
+      prefix + from.saturating_sub(skip),
+      prefix + to.saturating_sub(skip).min(count),
+    )
+  }
+}
+
+fn char_width(c: char) -> usize {
+  if c == '\t' { TAB_WIDTH } else { 1 }
+}
+
 /// Build the line index once per source when formatting a batch of diagnostics.
 struct LineIndex<'a> {
   text: &'a str,
-  starts: OnceCell<Vec<usize>>,
+  lines: OnceCell<Vec<Line<'a>>>,
 }
 
 impl<'a> LineIndex<'a> {
-  fn line_number(&self, pos: usize) -> usize {
-    let starts = self.starts.get_or_init(|| {
-      let mut starts = vec![0];
+  fn line_index(&self, pos: usize) -> usize {
+    self.lines().partition_point(|line| line.start <= pos) - 1
+  }
+
+  fn lines(&self) -> &[Line<'a>] {
+    self.lines.get_or_init(|| {
+      let mut lines = vec![];
+      let mut start = 0;
       let mut chars = self.text.char_indices().peekable();
       while let Some((index, c)) = chars.next() {
         if is_line_terminator(c) {
-          let mut next = index + c.len_utf8();
+          lines.push(Line::new(start, &self.text[start..index]));
+          start = index + c.len_utf8();
           if c == '\r' && chars.next_if(|(_, next)| *next == '\n').is_some() {
-            next += 1;
+            start += 1;
           }
-          starts.push(next);
         }
       }
-      starts
-    });
-    starts.partition_point(|start| *start <= pos)
+      lines.push(Line::new(start, &self.text[start..]));
+      lines
+    })
   }
 
   fn new(text: &'a str) -> Self {
     Self {
       text,
-      starts: OnceCell::new(),
+      lines: OnceCell::new(),
     }
   }
 
   fn position(&self, pos: usize) -> (usize, usize) {
     let pos = pos.min(self.text.len());
-    (
-      self.line_number(pos),
-      display_column(self.text, pos).unwrap_or_default() + 1,
-    )
+    let line = self.line_index(pos);
+    (line + 1, self.lines()[line].column(pos).unwrap_or_default() + 1)
   }
-}
-
-/// The start of the line that contains `pos`, or `None` if `pos` is not in the text.
-fn line_start(text: &str, pos: usize) -> Option<usize> {
-  let before = text.get(..pos)?;
-  Some(
-    before
-      .char_indices()
-      .rfind(|(_, c)| is_line_terminator(*c))
-      .map_or(0, |(index, c)| index + c.len_utf8()),
-  )
-}
-
-/// The end of the line that contains `pos`, without the line break, or `None`
-/// if `pos` is not in the text.
-fn line_end(text: &str, pos: usize) -> Option<usize> {
-  Some(
-    text
-      .get(pos..)?
-      .find(is_line_terminator)
-      .map_or(text.len(), |offset| pos + offset),
-  )
-}
-
-/// The end of the line before the line that starts at `line_start`, which is
-/// where its line break starts.
-fn previous_line_end(text: &str, line_start: usize) -> Option<usize> {
-  let before = text.get(..line_start)?;
-  if before.ends_with("\r\n") {
-    Some(line_start - 2)
-  } else {
-    before.char_indices().next_back().map(|(index, _)| index)
-  }
-}
-
-/// The lines of a text, without their line breaks.
-fn split_lines(text: &str) -> Vec<&str> {
-  let mut lines = Vec::new();
-  let mut start = 0;
-  let mut chars = text.char_indices().peekable();
-  while let Some((index, c)) = chars.next() {
-    if is_line_terminator(c) {
-      lines.push(&text[start..index]);
-      start = index + c.len_utf8();
-      if c == '\r' && chars.next_if(|(_, next)| *next == '\n').is_some() {
-        start += 1;
-      }
-    }
-  }
-  lines.push(&text[start..]);
-  lines
-}
-
-/// The width of a text, where a tab counts as `TAB_WIDTH` columns.
-fn display_width(text: &str) -> usize {
-  text.chars().map(|c| if c == '\t' { TAB_WIDTH } else { 1 }).sum()
-}
-
-/// A text with each tab replaced by `TAB_WIDTH` spaces.
-fn expand_tabs(text: &str) -> String {
-  text.replace('\t', &" ".repeat(TAB_WIDTH))
-}
-
-/// The width of the text between the start of the line and `pos`.
-fn display_column(text: &str, pos: usize) -> Option<usize> {
-  let line_start = line_start(text, pos)?;
-  Some(display_width(text.get(line_start..pos)?))
-}
-
-/// Cuts a long line to the part around the error, marked with `...`, and
-/// moves the error columns along.
-fn cut_long_line(line: &str, from: usize, to: usize) -> Option<(String, usize, usize)> {
-  let char_count = line.chars().count();
-  let skip = if from > MIN_CUT_START {
-    (from - CHARS_BEFORE_ERROR).min(char_count - SHOWN_LINE_CHARS)
-  } else {
-    0
-  };
-  let mut from = from.checked_sub(skip)?;
-  let mut to = to.checked_sub(skip)?;
-  let code: String = line.chars().skip(skip).take(SHOWN_LINE_CHARS).collect();
-  let code_chars = code.chars().count();
-  let mut cut = String::new();
-  if skip > 0 {
-    cut.push_str("...");
-    from += 3;
-    to += 3;
-  }
-  cut.push_str(&code);
-  if char_count > skip + code_chars {
-    to = to.min(cut.chars().count());
-    cut.push_str("...");
-  }
-  Some((cut, from, to))
 }
 
 /// Collects the errors that swc's transforms report while transpiling.

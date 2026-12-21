@@ -28,7 +28,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
 use super::comments::attach_leading;
-use crate::type_only::{entity_root, refers_to_type_only, resolve_names};
+use crate::type_only::{entity_root, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
 /// Only the top-level items change:
@@ -169,6 +169,7 @@ pub(crate) struct ImportsToVarDecls<'a> {
   pub comments: Option<(&'a SingleThreadedComments, &'a mut Vec<Comment>)>,
   pub emptied: EmptiedDeclarations,
   pub error: &'a Expr,
+  pub types: &'a HashSet<Atom>,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
 }
@@ -176,9 +177,6 @@ pub(crate) struct ImportsToVarDecls<'a> {
 impl VisitMut for ImportsToVarDecls<'_> {
   fn visit_mut_module(&mut self, module: &mut Module) {
     let directives = self.directives.min(module.body.len());
-    // An explicit type import disappears here, before SWC can use it
-    // to recognize an erased default export.
-    let (types, _) = resolve_names(&module.body);
     if let Some((comments, pending)) = self.comments.take() {
       self.move_import_comments(module, comments, pending);
     }
@@ -222,13 +220,16 @@ impl VisitMut for ImportsToVarDecls<'_> {
               _ => None,
             });
             let value = await_import(*src, with, ImportPhase::Evaluation, span);
-            loads.push(expression_statement(
-              check_exports(value, names, self.error, span),
-              span,
-            ));
+            // Only a re-export starts with the validation call. An import already has a mapped declaration before its initializer.
+            let mut load = check_exports(value, names, self.error, span);
+            if let Expr::Call(call) = &mut *load {
+              call.span = span.shrink_to_lo();
+            }
+            loads.push(expression_statement(load, span));
           }
         }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) if refers_to_type_only(&export.expr, &types) => {}
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export))
+          if refers_to_type_only(&export.expr, self.types) => {}
         item => body.push(item),
       }
     }
@@ -264,19 +265,22 @@ impl ImportsToVarDecls<'_> {
       if span.is_dummy() {
         continue;
       }
-      let (src, remove, import) = match item {
+      let (src, attributes, remove, import) = match item {
         ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
-          (import.src.span, self.remove_import(import), Some(import))
+          (import.src.span, &import.with, self.remove_import(import), Some(import))
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => {
           let Some(src) = &export.src else { continue };
           (
             src.span,
+            &export.with,
             export.type_only || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export)),
             None,
           )
         }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => (export.src.span, export.type_only, None),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => {
+          (export.src.span, &export.with, export.type_only, None)
+        }
         _ => continue,
       };
       let start = positions.partition_point(|pos| *pos < span.lo);
@@ -294,7 +298,14 @@ impl ImportsToVarDecls<'_> {
       let mut ranges = ranges.into_iter().peekable();
       let mut leading = Vec::new();
       for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
-        if !remove && (pos == span.lo || pos == span.hi || pos >= src.lo) {
+        if !remove
+          && (pos == span.lo
+            || pos == span.hi
+            || (src.lo..=src.hi).contains(&pos)
+            || attributes
+              .as_ref()
+              .is_some_and(|attrs| (attrs.span.lo..attrs.span.hi).contains(&pos)))
+        {
           continue;
         }
         let mut attached = comments.take_leading(pos).unwrap_or_default();
@@ -378,12 +389,7 @@ fn intrinsic_syntax_error() -> Expr {
 
 /// Remove type references and, outside the REPL, unused assignments before
 /// selecting the module kind. Only a live alias keeps its target alive.
-pub(crate) fn imports_to_remove(
-  body: &[ModuleItem],
-  jsx_roots: &[Atom],
-  types: &HashSet<Atom>,
-  repl: bool,
-) -> HashSet<Id> {
+pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl: bool) -> HashSet<Id> {
   let mut all_uses = Uses::default();
   let mut values = ValueUses::default();
   for item in body {
@@ -391,11 +397,11 @@ pub(crate) fn imports_to_remove(
       ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => continue,
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
         if !repl {
-          all_uses.0.insert(import.id.to_id());
+          all_uses.ids.insert(import.id.to_id());
         }
         if let TsModuleRef::TsEntityName(name) = &import.module_ref {
           let root = entity_root(name).to_id();
-          all_uses.0.insert(root.clone());
+          all_uses.ids.insert(root.clone());
           if !import.is_type_only && !types.contains(&import.id.sym) {
             values.aliases.insert(import.id.to_id(), root);
           }
@@ -412,13 +418,10 @@ pub(crate) fn imports_to_remove(
   }
   // An unused alias kept as a REPL binding needs its initializer, whereas
   // a type-only chain must not pull in the module at its root.
-  let is_factory = |id: &Id| {
-    (values.has_jsx && jsx_roots.first() == Some(&id.0)) || (values.has_fragment && jsx_roots.get(1) == Some(&id.0))
-  };
   let mut live: Vec<_> = values
     .aliases
     .keys()
-    .filter(|id| !all_uses.0.contains(*id) || values.ids.contains(*id) || is_factory(id))
+    .filter(|id| !all_uses.ids.contains(*id) || values.ids.contains(*id))
     .cloned()
     .collect();
   while let Some(alias) = live.pop() {
@@ -428,17 +431,34 @@ pub(crate) fn imports_to_remove(
       live.push(root);
     }
   }
-  all_uses.0.retain(|id| !values.ids.contains(id) && !is_factory(id));
-  all_uses.0
+  all_uses.ids.retain(|id| !values.ids.contains(id));
+  all_uses.ids
 }
 
 /// The names in the code, including in types.
 #[derive(Default)]
-struct Uses(HashSet<Id>);
+struct Uses {
+  ids: HashSet<Id>,
+  inferred: Vec<Atom>,
+}
+
+/// An infer binding belongs only to its own conditional, even when the constraint contains nested conditional types.
+struct InferredNames<'a>(&'a mut Vec<Atom>);
+
+impl Visit for InferredNames<'_> {
+  fn visit_ts_conditional_type(&mut self, _: &TsConditionalType) {}
+
+  fn visit_ts_infer_type(&mut self, infer: &TsInferType) {
+    self.0.push(infer.type_param.name.sym.clone());
+    infer.type_param.constraint.visit_with(self);
+  }
+}
 
 impl Visit for Uses {
   fn visit_ident(&mut self, ident: &Ident) {
-    self.0.insert(ident.to_id());
+    if !self.inferred.contains(&ident.sym) {
+      self.ids.insert(ident.to_id());
+    }
   }
 
   fn visit_named_export(&mut self, export: &NamedExport) {
@@ -450,11 +470,37 @@ impl Visit for Uses {
       }
     }
   }
+
+  fn visit_ts_conditional_type(&mut self, conditional: &TsConditionalType) {
+    conditional.check_type.visit_with(self);
+    conditional.extends_type.visit_with(self);
+    let outer = self.inferred.len();
+    conditional
+      .extends_type
+      .visit_with(&mut InferredNames(&mut self.inferred));
+    conditional.true_type.visit_with(self);
+    self.inferred.truncate(outer);
+    conditional.false_type.visit_with(self);
+  }
+
+  fn visit_ts_infer_type(&mut self, infer: &TsInferType) {
+    infer.type_param.constraint.visit_with(self);
+  }
+
+  fn visit_ts_type_query(&mut self, query: &TsTypeQuery) {
+    // An inferred type does not bind a value referenced by typeof.
+    let inferred = mem::take(&mut self.inferred);
+    query.expr_name.visit_with(self);
+    self.inferred = inferred;
+    query.type_args.visit_with(self);
+  }
 }
 
-fn erased_member(member: &ClassMember) -> bool {
+pub(super) fn erased_member(member: &ClassMember) -> bool {
   match member {
     ClassMember::ClassProp(prop) => prop.declare || prop.is_abstract,
+    ClassMember::Constructor(constructor) => constructor.body.is_none(),
+    ClassMember::TsIndexSignature(_) => true,
     ClassMember::Method(method) => method.is_abstract || method.function.body.is_none(),
     ClassMember::AutoAccessor(accessor) => accessor.is_abstract,
     _ => false,
@@ -476,26 +522,15 @@ impl VisitMut for RemoveErasedMembers {
 struct ValueUses {
   aliases: HashMap<Id, Id>,
   ids: HashSet<Id>,
-  has_jsx: bool,
-  has_fragment: bool,
 }
 
 impl Visit for ValueUses {
   noop_visit_type!();
 
-  fn visit_ident(&mut self, ident: &Ident) {
-    self.ids.insert(ident.to_id());
-  }
-
-  fn visit_jsx_element(&mut self, element: &JSXElement) {
-    self.has_jsx = true;
-    element.visit_children_with(self);
-  }
-
-  fn visit_jsx_fragment(&mut self, fragment: &JSXFragment) {
-    self.has_jsx = true;
-    self.has_fragment = true;
-    fragment.visit_children_with(self);
+  fn visit_class_member(&mut self, member: &ClassMember) {
+    if !erased_member(member) {
+      member.visit_children_with(self);
+    }
   }
 
   fn visit_decl(&mut self, decl: &Decl) {
@@ -504,10 +539,8 @@ impl Visit for ValueUses {
     }
   }
 
-  fn visit_class_member(&mut self, member: &ClassMember) {
-    if !erased_member(member) {
-      member.visit_children_with(self);
-    }
+  fn visit_ident(&mut self, ident: &Ident) {
+    self.ids.insert(ident.to_id());
   }
 
   fn visit_named_export(&mut self, export: &NamedExport) {

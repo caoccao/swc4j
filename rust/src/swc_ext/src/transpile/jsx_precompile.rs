@@ -269,17 +269,17 @@ fn prop_name(attr: &JSXAttr) -> String {
 
 /// The key of a prop. `__proto__` is computed, because as a plain key it
 /// would set the prototype of the props instead.
-fn prop_key(name: &str) -> PropName {
+fn prop_key(name: &str, span: Span) -> PropName {
   if name == "__proto__" {
     PropName::Computed(ComputedPropName {
-      span: DUMMY_SP,
+      span,
       expr: Box::new(string_expr(name)),
     })
   } else if is_identifier(name) {
-    PropName::Ident(IdentName::new(name.into(), DUMMY_SP))
+    PropName::Ident(IdentName::new(name.into(), span))
   } else {
     PropName::Str(Str {
-      span: DUMMY_SP,
+      span,
       value: name.into(),
       raw: None,
     })
@@ -580,6 +580,7 @@ pub(crate) struct JsxPrecompile {
   template_index: usize,
   /// The templates in the order they are completed, with their numbers.
   templates: Vec<(usize, Vec<String>)>,
+  pub requires_runtime: bool,
   uses_jsx: bool,
   uses_fragment: bool,
   uses_template: bool,
@@ -607,6 +608,7 @@ impl JsxPrecompile {
       dynamic_props: dynamic_props.unwrap_or_default(),
       template_index: 0,
       templates: vec![],
+      requires_runtime: false,
       uses_jsx: false,
       uses_fragment: false,
       uses_template: false,
@@ -849,11 +851,11 @@ impl JsxPrecompile {
       if name == "key" && !key_after_spread {
         key = Some(value);
       } else {
-        props.push(key_value(prop_key(&name), value));
+        props.push(key_value(prop_key(&name, attr.name.span()), value));
       }
     }
     if let Some(children) = self.children_value(&element.children) {
-      props.push(key_value(prop_key("children"), children));
+      props.push(key_value(prop_key("children", DUMMY_SP), children));
     }
     // An empty object, as in the automatic runtime, which reads the props.
     let mut args = vec![element_type, Expr::Object(ObjectLit { span: DUMMY_SP, props })];
@@ -912,7 +914,7 @@ impl JsxPrecompile {
   fn fragment_child(&mut self, fragment: &JSXFragment) -> Expr {
     let props = self
       .children_value(&fragment.children)
-      .map(|children| key_value(prop_key("children"), children))
+      .map(|children| key_value(prop_key("children", DUMMY_SP), children))
       .into_iter()
       .collect();
     self.uses_fragment = true;
@@ -1290,11 +1292,9 @@ impl VisitMut for JsxPrecompile {
       .iter()
       .take_while(|statement| is_maybe_branch_directive(statement))
       .count();
-    let statements: Vec<Stmt> = self
-      .runtime_requires()
-      .into_iter()
-      .chain(self.template_declarations())
-      .collect();
+    let requires = self.runtime_requires();
+    self.requires_runtime = !requires.is_empty();
+    let statements: Vec<Stmt> = requires.into_iter().chain(self.template_declarations()).collect();
     script.body.splice(directives..directives, statements);
   }
 

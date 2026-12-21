@@ -199,7 +199,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 .setSourceMap(Swc4jSourceMapOption.None));
         assertThat(output).isNotNull();
         assertThat(output.getParseMode()).isEqualTo(Swc4jParseMode.Module);
-        assertThat(output.getCode()).isEqualTo("let a = 1; // Comment 2\n");
+        assertThat(output.getCode()).isEqualTo("/* Comment 1 */ let a = 1; // Comment 2\n");
         assertThat(output.getComments().getLeading().size()).isEqualTo(1);
         assertThat(output.getComments().getTrailing().size()).isEqualTo(1);
         List<Swc4jComment> comments = output.getComments().getLeading(23);

@@ -19,6 +19,7 @@ package com.caoccao.swc4j.utils;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.stream.DoubleStream;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -165,6 +166,13 @@ public class TestSimpleJsonUtils {
                   "mappings" : "AAAA,SAAS,IAAI,GAAE,MAAM,EAAE,GAAE,MAAM;EAC7B,OAAO,IAAE;AAAG"
                 }""");
         assertThat(jsonNode).isEqualTo(expectedJsonNode);
+    }
+
+    @Test
+    public void testStructuralErrorOffsets() {
+        Map.of("[1 22]", 3, "{} true", 3, "[1,]", 3, "[1 }", 3, "[1 ", 3, "{  ]", 3, "[1,\n  ", 6, "{\"x\" 123}", 5, "{} \"a\\nb\"", 3).forEach((input, offset) ->
+                Assertions.assertThatThrownBy(() -> SimpleJsonUtils.parse(input)).as(input)
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageEndingWith(" at " + offset));
     }
 
     @Test

@@ -149,7 +149,6 @@ pub(crate) fn to_commonjs_script(
     }
   };
   let mut diagnostics = vec![];
-  let bindings = top_level_bindings(&module);
   let mut body = Vec::with_capacity(module.body.len());
   let mut loads = vec![];
   for item in module.body {
@@ -192,14 +191,9 @@ pub(crate) fn to_commonjs_script(
     }
     loads.push(require_statement(*src, span, unresolved));
   }
-  for (binding, lexical) in bindings {
+  for (binding, lexical) in top_level_bindings(&body) {
     if references.contains(binding.sym.as_str()) || (lexical && WRAPPER_NAMES.contains(&binding.sym.as_str())) {
-      let span = if binding.span.is_dummy() {
-        namespace_span(&binding.sym, source, false).unwrap_or(binding.span)
-      } else {
-        binding.span
-      };
-      diagnostics.push(diagnostic(DiagnosticKind::ReservedCommonJsName(binding.sym), span));
+      diagnostics.push(reserved_binding(binding, source));
     }
   }
   let mut check = ModuleExpressions::default();
@@ -325,15 +319,45 @@ impl Visit for ModuleExpressions {
   }
 }
 
+/// A precompiled fragment can become null. Reserve the loader only after the precompiler has selected its runtime modules.
+pub(super) fn check_runtime_require(script: &Script, source: &ParsedSourceInner) -> Result<(), ParseDiagnosticsError> {
+  if let Some((binding, _)) = top_level_bindings(&script.body)
+    .into_iter()
+    .find(|(id, _)| id.sym == "require")
+  {
+    return Err(ParseDiagnosticsError(vec![reserved_binding(binding, source)]));
+  }
+  Ok(())
+}
+
+fn reserved_binding(binding: Ident, source: &ParsedSourceInner) -> ParseDiagnostic {
+  let span = if binding.span.is_dummy() {
+    namespace_span(&binding.sym, source, false).unwrap_or(binding.span)
+  } else {
+    binding.span
+  };
+  let diagnostic = ParseDiagnostic::new(
+    DiagnosticKind::ReservedCommonJsName(binding.sym),
+    span_to_range(span),
+    &source.specifier,
+    &source.text,
+  );
+  if span.is_dummy() {
+    diagnostic.without_location()
+  } else {
+    diagnostic
+  }
+}
+
 /// Collect surviving top-level bindings after type stripping. Block-scoped
 /// declarations only conflict at the top level, while var also crosses blocks.
-fn top_level_bindings(module: &Module) -> Vec<(Ident, bool)> {
+fn top_level_bindings(body: &[Stmt]) -> Vec<(Ident, bool)> {
   let mut bindings = vec![];
   let mut vars = HoistedVars(vec![]);
-  module.visit_with(&mut vars);
+  body.visit_with(&mut vars);
   bindings.extend(vars.0.into_iter().map(|id| (id, false)));
-  for item in &module.body {
-    let ModuleItem::Stmt(Stmt::Decl(decl)) = item else {
+  for item in body {
+    let Stmt::Decl(decl) = item else {
       continue;
     };
     let declarators = match decl {
@@ -421,7 +445,7 @@ fn push_import_equals(
     let start = import.span.shrink_to_lo();
     let receiver = ident("exports", start, unresolved);
     let stmt = if id.sym == "__proto__" {
-      define_proto_export(receiver, id.span, Expr::Ident(id), object)
+      define_proto_export(receiver, start, id, object)
     } else {
       let exports = member(receiver, id.sym.clone(), id.span);
       assign(exports, Box::new(Expr::Ident(id)), start)
@@ -444,8 +468,8 @@ pub(crate) fn object_constructor(names: &HashSet<Atom>, unresolved: SyntaxContex
 
 /// SWC preserves declaration spans on generated statements and the child name on namespace initializers.
 pub(crate) struct NamespaceExports<'a> {
-  pub spans: &'a HashSet<Span>,
-  pub hoisted_proto: &'a HashMap<Span, (usize, Span)>,
+  pub spans: &'a HashMap<Span, HashSet<Atom>>,
+  pub hoisted: &'a HashMap<Span, (usize, Vec<Ident>)>,
   pub children: &'a HashSet<Span>,
   pub patterns: &'a HashSet<Span>,
   pub object: &'a Expr,
@@ -503,7 +527,7 @@ impl VisitMut for NamespaceExports<'_> {
 
   fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
     stmt.visit_mut_children_with(self);
-    if self.spans.contains(&stmt.span) {
+    if self.spans.contains_key(&stmt.span) {
       if let Expr::Seq(seq) = &mut *stmt.expr {
         for expr in &mut seq.exprs {
           self.define_export(expr, false, stmt.span);
@@ -518,26 +542,36 @@ impl VisitMut for NamespaceExports<'_> {
     function.visit_mut_children_with(self);
     // SWC keeps the original module block span on the namespace wrapper.
     if let Some(body) = &mut function.body
-      && let Some(&(directives, span)) = self.hoisted_proto.get(&body.span)
+      && let Some((directives, slots)) = self.hoisted.get(&body.span)
       && let [param] = function.params.as_slice()
       && let Pat::Ident(receiver) = &param.pat
     {
-      let name = Atom::from("__proto__");
-      let receiver = Expr::Ident(receiver.id.clone());
-      let own = self
-        .object
-        .clone()
-        .with_span(span)
-        .make_member("getOwnPropertyDescriptor".into())
-        .as_call(span, vec![receiver.clone().as_arg(), Str::from(name.clone()).as_arg()]);
-      let define = define_property(receiver, name, *Expr::undefined(span), self.object, span);
-      body.stmts.insert(
-        directives.min(body.stmts.len()),
+      // A reopened var has no implicit assignment. Initialize only a missing slot or a read-only built-in before executing any statements in the wrapper.
+      let declarations = slots.iter().map(|id| {
+        let span = id.span;
+        let receiver = Expr::Ident(receiver.id.clone());
+        let own = self
+          .object
+          .clone()
+          .with_span(span)
+          .make_member("getOwnPropertyDescriptor".into())
+          .as_call(
+            span,
+            vec![receiver.clone().as_arg(), Str::from(id.sym.clone()).as_arg()],
+          );
+        let writable = Expr::OptChain(OptChainExpr {
+          span,
+          optional: true,
+          base: Box::new(OptChainBase::Member(own.make_member("writable".into()))),
+        });
+        let define = define_property(receiver, id.sym.clone(), *Expr::undefined(span), self.object, span);
         Stmt::Expr(ExprStmt {
           span,
-          expr: Box::new(own.make_bin(BinaryOp::LogicalOr, define)),
-        }),
-      );
+          expr: Box::new(writable.make_bin(BinaryOp::LogicalOr, define)),
+        })
+      });
+      let index = (*directives).min(body.stmts.len());
+      body.stmts.splice(index..index, declarations);
     }
   }
 
@@ -575,7 +609,7 @@ impl NamespaceExports<'_> {
       }
       "__proto__".into()
     } else if let MemberProp::Ident(id) = &target.prop
-      && matches!(id.sym.as_str(), "__proto__" | "name" | "length")
+      && self.spans.get(&span).is_some_and(|names| names.contains(&id.sym))
     {
       id.sym.clone()
     } else {
@@ -600,14 +634,19 @@ impl NamespaceExports<'_> {
   }
 }
 
-fn define_proto_export(receiver: Expr, span: Span, value: Expr, object: &Expr) -> Stmt {
+fn define_proto_export(receiver: Expr, span: Span, id: Ident, object: &Expr) -> Stmt {
+  let name = Str {
+    span: id.span,
+    value: id.sym.clone().into(),
+    raw: None,
+  };
   Stmt::Expr(ExprStmt {
     span,
-    expr: Box::new(define_property(receiver, "__proto__".into(), value, object, span)),
+    expr: Box::new(define_property(receiver, name, Expr::Ident(id), object, span)),
   })
 }
 
-fn define_property(receiver: Expr, name: Atom, value: Expr, object: &Expr, span: Span) -> Expr {
+fn define_property(receiver: Expr, name: impl Into<Str>, value: Expr, object: &Expr, span: Span) -> Expr {
   // A descriptor's "value" key must not give an anonymous member assignment a new inferred name.
   let value = if matches!(
     value.unwrap_parens(),
@@ -636,10 +675,7 @@ fn define_property(receiver: Expr, name: Atom, value: Expr, object: &Expr, span:
     ],
   };
   let define = object.clone().with_span(span).make_member("defineProperty".into());
-  define.as_call(
-    span,
-    vec![receiver.as_arg(), Str::from(name).as_arg(), descriptor.as_arg()],
-  )
+  define.as_call(span, vec![receiver.as_arg(), name.into().as_arg(), descriptor.as_arg()])
 }
 
 /// `A.B.C` as an expression.

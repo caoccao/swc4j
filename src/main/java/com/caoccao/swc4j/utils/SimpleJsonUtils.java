@@ -91,16 +91,14 @@ public final class SimpleJsonUtils {
     }
 
     private static JsonToken extractNextToken(String jsonString, JsonParserContext context) {
+        skipWhiteSpaces(jsonString, context);
+        context.tokenStart = context.getOffset();
         if (context.getOffset() >= jsonString.length()) {
             return JsonToken.END_OF_FILE;
         }
         final char c = jsonString.charAt(context.getOffset());
         final JsonToken jsonToken;
         switch (c) {
-            case ' ', '\t', '\r', '\n' -> {
-                skipWhiteSpaces(jsonString, context);
-                jsonToken = extractNextToken(jsonString, context);
-            }
             case '"' -> jsonToken = extractString(jsonString, context);
             case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' ->
                     jsonToken = extractNumber(jsonString, context);
@@ -240,7 +238,7 @@ public final class SimpleJsonUtils {
             boolean first = array ? parent.asArray().getNodes().isEmpty() : parent.asObject().getNodeMap().isEmpty();
             if (!first) {
                 if (token != JsonToken.COMMA) {
-                    throw new IllegalArgumentException("Invalid JSON string: expected ',' or '" + (array ? "]" : "}") + "' at " + context.getOffset());
+                    throw new IllegalArgumentException("Invalid JSON string: expected ',' or '" + (array ? "]" : "}") + "' at " + context.tokenStart);
                 }
                 token = extractNextToken(jsonString, context);
             }
@@ -250,10 +248,10 @@ public final class SimpleJsonUtils {
                 parent.asArray().getNodes().add(child);
             } else {
                 if (token.getType() != JsonTokenType.Text) {
-                    throw new IllegalArgumentException("Invalid JSON string: expected a property name at " + context.getOffset());
+                    throw new IllegalArgumentException("Invalid JSON string: expected a property name at " + context.tokenStart);
                 }
                 if (extractNextToken(jsonString, context) != JsonToken.COLON) {
-                    throw new IllegalArgumentException("Invalid JSON string: expected ':' at " + context.getOffset());
+                    throw new IllegalArgumentException("Invalid JSON string: expected ':' at " + context.tokenStart);
                 }
                 child = parseValue(extractNextToken(jsonString, context), context);
                 parent.asObject().getNodeMap().put(token.getRawString(), child);
@@ -263,7 +261,7 @@ public final class SimpleJsonUtils {
             }
         }
         if (extractNextToken(jsonString, context) != JsonToken.END_OF_FILE) {
-            throw new IllegalArgumentException("Invalid JSON string: unexpected trailing data at " + context.getOffset());
+            throw new IllegalArgumentException("Invalid JSON string: unexpected trailing data at " + context.tokenStart);
         }
         return root;
     }
@@ -276,15 +274,13 @@ public final class SimpleJsonUtils {
             case Number -> JsonNumberNode.of(token.getRawString());
             case ObjectStart -> JsonObjectNode.of();
             case Text -> JsonTextNode.of(token.getRawString());
-            default -> throw new IllegalArgumentException("Invalid JSON string: expected a value at " + context.getOffset());
+            default -> throw new IllegalArgumentException("Invalid JSON string: expected a value at " + context.tokenStart);
         };
     }
 
     private static void skipWhiteSpaces(String jsonString, JsonParserContext context) {
         final int length = jsonString.length();
         boolean hasMore = true;
-        // Skip the first white space.
-        context.addOffset(1);
         while (hasMore && context.getOffset() < length) {
             char c = jsonString.charAt(context.getOffset());
             switch (c) {
@@ -855,6 +851,7 @@ public final class SimpleJsonUtils {
 
     private static class JsonParserContext {
         private int offset;
+        private int tokenStart;
 
         /**
          * Instantiates a new Json parser context.

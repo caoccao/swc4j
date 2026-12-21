@@ -15,25 +15,86 @@
 * limitations under the License.
 */
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
+use swc_common::comments::{Comments, SingleThreadedComments};
 use swc_common::errors::HANDLER;
-use swc_common::{DUMMY_SP, Span};
+use swc_common::{BytePos, DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use super::jsx_precompile::attr_value_expr;
 
-#[derive(Default)]
-pub(super) struct JsxSyntax {
+/// Classic factories are inserted with the top-level mark. Resolve the lowered tree in its original lexical scopes, including when parsing already performed scope analysis.
+pub(super) struct ClearContexts;
+
+impl VisitMut for ClearContexts {
+  fn visit_mut_syntax_context(&mut self, ctxt: &mut SyntaxContext) {
+    *ctxt = SyntaxContext::empty();
+  }
+}
+
+pub(super) struct JsxSyntax<'a> {
+  comments: &'a SingleThreadedComments,
+  trailing: OnceCell<Vec<BytePos>>,
   pub automatic: bool,
   pub has_jsx: bool,
   pub precompile: bool,
   pub proto_attrs: HashSet<Span>,
 }
 
-impl VisitMut for JsxSyntax {
+impl<'a> JsxSyntax<'a> {
+  fn move_comments(&self, opening: &JSXOpeningElement, key_after_spread: bool) {
+    // A trailing comment after a JSX expression container or spread can belong to its closing brace. Extracted keys have no property left to carry a leading comment.
+    let trailing = self.trailing.get_or_init(|| {
+      let mut positions = self.comments.borrow_all().1.keys().copied().collect::<Vec<_>>();
+      positions.sort_unstable();
+      positions
+    });
+    let mut previous = opening.name.span_hi();
+    for item in &opening.attrs {
+      // Spread spans end at the expression, before the closing brace. Include anchors on that delimiter even when there is whitespace before it.
+      let start = trailing.partition_point(|pos| *pos < previous);
+      let mut leading = vec![];
+      for &pos in trailing[start..].iter().take_while(|pos| **pos < item.span_lo()) {
+        leading.extend(self.comments.take_trailing(pos).unwrap_or_default());
+      }
+      previous = item.span_hi();
+      if let JSXAttrOrSpread::JSXAttr(attr) = item {
+        let mut target = attr.name.span();
+        if self.automatic
+          && !key_after_spread
+          && matches!(&attr.name, JSXAttrName::Ident(id) if id.sym == "key")
+          && let Some(value) = &attr.value
+        {
+          leading.extend(self.comments.take_leading(target.lo).unwrap_or_default());
+          target = match value {
+            JSXAttrValue::JSXExprContainer(container) => container.expr.span(),
+            _ => value.span(),
+          };
+        }
+        super::comments::attach_leading(self.comments, target, leading);
+      } else {
+        super::comments::attach_leading(self.comments, item.span(), leading);
+      }
+    }
+  }
+
+  pub fn new(comments: &'a SingleThreadedComments) -> Self {
+    Self {
+      comments,
+      trailing: OnceCell::new(),
+      automatic: false,
+      has_jsx: false,
+      precompile: false,
+      proto_attrs: Default::default(),
+    }
+  }
+}
+
+impl VisitMut for JsxSyntax<'_> {
   fn visit_mut_jsx_fragment(&mut self, fragment: &mut JSXFragment) {
     self.has_jsx = true;
     fragment.visit_mut_children_with(self);
@@ -72,6 +133,7 @@ impl VisitMut for JsxSyntax {
       _ => {}
     }
     opening.visit_mut_children_with(self);
+    let single_classic_spread = !self.automatic && opening.attrs.len() == 1;
     let mut spread = false;
     let mut key_after_spread = false;
     let mut keys = 0;
@@ -79,12 +141,13 @@ impl VisitMut for JsxSyntax {
       match item {
         JSXAttrOrSpread::SpreadElement(s) => {
           spread = true;
-          if !self.precompile
-            && let Expr::Object(obj) = s.expr.unwrap_parens()
-            && obj.props.iter().any(needs_object_spread)
-          {
-            // SWC flattens a literal directly into props, or passes the only spread straight to a classic factory. Keep the copy that invokes getters and binds methods to their home object.
-            let span = obj.span;
+          let copy = match s.expr.unwrap_parens() {
+            Expr::Object(obj) => obj.props.iter().any(needs_object_spread),
+            _ => single_classic_spread,
+          };
+          if !self.precompile && copy {
+            // Copy own values before children are evaluated, even when SWC would pass the sole spread directly to a classic factory.
+            let span = s.expr.span();
             let source = std::mem::take(&mut s.expr);
             *s.expr = Expr::Object(ObjectLit {
               span,
@@ -122,6 +185,9 @@ impl VisitMut for JsxSyntax {
           }
         }
       }
+    }
+    if !opening.attrs.is_empty() {
+      self.move_comments(opening, key_after_spread);
     }
     // A key after a spread stays in the props for createElement. Otherwise all explicit keys are evaluated together as the last argument.
     if keys > 1 && !key_after_spread {

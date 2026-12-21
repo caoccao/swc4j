@@ -21,9 +21,9 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::Span;
+use swc_common::{Span, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::find_pat_ids;
+use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 /// Whether a module declaration only declares types, so that transpiling
@@ -118,15 +118,49 @@ struct Block {
   exports: usize,
 }
 
+#[derive(Clone)]
+enum PropertyKey {
+  String(Atom),
+  Symbol,
+}
+
+#[derive(Default)]
+pub(crate) struct ResolvedNames {
+  pub types: HashSet<Atom>,
+  pub merged_types: HashSet<Span>,
+  pub properties: NamespaceProperties,
+}
+
+/// Associate each physical block with the shared receiver of its namespace, including dotted declarations.
+#[derive(Default)]
+pub(crate) struct NamespaceProperties {
+  blocks: HashMap<Span, usize>,
+  constructors: HashSet<usize>,
+  inherited_accessors: HashSet<Key>,
+}
+
+impl NamespaceProperties {
+  pub fn needs_descriptor(&self, block: Span, name: &Atom) -> bool {
+    name == "__proto__"
+      || self.blocks.get(&block).is_some_and(|&scope| {
+        (self.constructors.contains(&scope) && matches!(name.as_str(), "name" | "length"))
+          || self.inherited_accessors.contains(&(scope, name.clone()))
+      })
+  }
+}
+
 #[derive(Default)]
 struct Symbols {
+  unresolved: SyntaxContext,
   types: HashSet<Key>,
   type_imports: HashSet<Key>,
-  classes: HashMap<Id, usize>,
-  bases: HashMap<usize, Id>,
-  constants: HashMap<Id, Atom>,
-  functions: HashMap<Id, usize>,
-  assignments: Vec<(Id, Atom)>,
+  classes: HashMap<Key, usize>,
+  bases: HashMap<usize, usize>,
+  accessors: HashSet<Key>,
+  properties: NamespaceProperties,
+  constants: HashMap<Id, PropertyKey>,
+  functions: HashSet<usize>,
+  assignments: Vec<(usize, Atom, Atom)>,
   static_members: HashSet<Key>,
   member_types: Vec<(Key, Span)>,
   unknown_statics: HashSet<usize>,
@@ -138,23 +172,25 @@ struct Symbols {
 }
 
 impl Symbols {
-  fn assigned_member(&mut self, expr: &Expr) {
-    let Expr::Assign(assign) = expr.unwrap_parens() else {
-      return;
-    };
-    let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
-      return;
-    };
-    let Some(id) = member.obj.unwrap_parens().as_ident() else {
-      return;
-    };
-    let key = match &member.prop {
-      MemberProp::Ident(name) => Some(name.sym.clone()),
-      MemberProp::Computed(key) => self.property_name(&key.expr),
-      _ => None,
-    };
-    if let Some(key) = key {
-      self.assignments.push((id.to_id(), key));
+  fn assigned_members(&mut self, block: usize, mut expr: &Expr) {
+    // Only descend into unconditional assignment chains, never a nested function or a short-circuited branch.
+    while let Expr::Assign(assign) = expr.unwrap_parens() {
+      if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left
+        && let Some(id) = member.obj.unwrap_parens().as_ident()
+      {
+        let name = match &member.prop {
+          MemberProp::Ident(name) => Some(PropertyKey::String(name.sym.clone())),
+          MemberProp::Computed(key) => self.property_name(&key.expr),
+          _ => None,
+        };
+        if let Some(PropertyKey::String(name)) = name {
+          self.assignments.push((block, id.sym.clone(), name));
+        }
+      }
+      if assign.op != AssignOp::Assign {
+        break;
+      }
+      expr = &assign.right;
     }
   }
 
@@ -167,19 +203,18 @@ impl Symbols {
   }
 
   /// A class and a merged namespace share the same runtime object.
-  fn class(&mut self, scope: usize, id: &Ident, class: &Class) {
+  fn class(&mut self, block: usize, scope: usize, id: &Ident, class: &Class) {
     let exports = self.value_scope(scope, id);
-    self.classes.insert(id.to_id(), exports);
+    self.properties.constructors.insert(exports);
+    self.classes.insert((scope, id.sym.clone()), exports);
     self.static_members.insert((exports, "prototype".into()));
-    if let Some(base) = class.super_class.as_deref() {
-      match base.unwrap_parens() {
-        Expr::Ident(id) => {
-          self.bases.insert(exports, id.to_id());
-        }
-        Expr::Lit(Lit::Null(_)) => {}
-        _ => {
-          self.unknown_statics.insert(exports);
-        }
+    if let Some(base) = class.super_class.as_deref()
+      && !matches!(base.unwrap_parens(), Expr::Lit(Lit::Null(_)))
+    {
+      if let Some(parent) = self.class_scope(block, base) {
+        self.bases.insert(exports, parent);
+      } else {
+        self.unknown_statics.insert(exports);
       }
     }
     for member in &class.body {
@@ -195,17 +230,40 @@ impl Symbols {
       let name = match key {
         PropName::Ident(id) => id.sym.clone(),
         PropName::Str(s) => s.value.to_atom_lossy().into_owned(),
-        PropName::Computed(computed) => {
-          let Some(name) = self.property_name(&computed.expr) else {
+        PropName::Computed(computed) => match self.property_name(&computed.expr) {
+          Some(PropertyKey::String(name)) => name,
+          Some(PropertyKey::Symbol) => continue,
+          None => {
             self.unknown_statics.insert(exports);
             continue;
-          };
-          name
-        }
-        _ => continue,
+          }
+        },
+        PropName::Num(n) => n.value.to_js_string().into(),
+        PropName::BigInt(n) => n.value.to_string().into(),
       };
-      self.static_members.insert((exports, name));
+      let key = (exports, name);
+      if matches!(member, ClassMember::Method(m) if m.kind != MethodKind::Method)
+        || matches!(member, ClassMember::AutoAccessor(_))
+      {
+        self.accessors.insert(key.clone());
+      }
+      self.static_members.insert(key);
     }
+  }
+
+  /// Class initializers run in source order. Store the resolved scope at each immutable alias so lookup never recurses through an alias chain or a cycle.
+  fn class_scope(&self, block: usize, expr: &Expr) -> Option<usize> {
+    let mut expr = expr.unwrap_parens();
+    let mut path = vec![];
+    while let Expr::Member(member) = expr {
+      path.push(member.prop.as_ident()?.sym.clone());
+      expr = member.obj.unwrap_parens();
+    }
+    let mut key = self.lookup(block, &expr.as_ident()?.sym, true);
+    for name in path.into_iter().rev() {
+      key = (*self.namespaces.get(&key)?, name);
+    }
+    self.classes.get(&key).copied()
   }
 
   fn collect(&mut self, body: &[ModuleItem], block: usize, exports: usize, ambient: bool) {
@@ -219,7 +277,7 @@ impl Symbols {
       let decl = match item {
         ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
         ModuleItem::Stmt(Stmt::Expr(stmt)) => {
-          self.assigned_member(&stmt.expr);
+          self.assigned_members(block, &stmt.expr);
           continue;
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
@@ -228,7 +286,7 @@ impl Symbols {
             DefaultDecl::TsInterfaceDecl(interface) => {
               self.types.insert((scope, interface.id.sym.clone()));
             }
-            DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => self.class(scope, id, class),
+            DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => self.class(block, scope, id, class),
             DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
               self.function(scope, id);
             }
@@ -288,7 +346,7 @@ impl Symbols {
             );
           }
         }
-        Decl::Class(class) => self.class(scope, &class.ident, &class.class),
+        Decl::Class(class) => self.class(block, scope, &class.ident, &class.class),
         Decl::Fn(function) => {
           self.function(scope, &function.ident);
         }
@@ -297,12 +355,17 @@ impl Symbols {
         }
         Decl::Var(var) => {
           self.bindings(scope, &var.decls);
-          if var.kind == VarDeclKind::Const {
-            for decl in &var.decls {
-              if let Pat::Ident(id) = &decl.name
-                && let Some(name) = decl.init.as_deref().and_then(|expr| self.property_name(expr))
-              {
+          for decl in &var.decls {
+            let (Pat::Ident(id), Some(init)) = (&decl.name, decl.init.as_deref()) else {
+              continue;
+            };
+            if matches!(init.unwrap_parens(), Expr::Fn(_) | Expr::Arrow(_)) {
+              self.function(scope, id);
+            } else if var.kind == VarDeclKind::Const {
+              if let Some(name) = self.property_name(init) {
                 self.constants.insert(id.to_id(), name);
+              } else if let Some(class) = self.class_scope(block, init) {
+                self.classes.insert((scope, id.sym.clone()), class);
               }
             }
           }
@@ -329,24 +392,26 @@ impl Symbols {
 
   fn function(&mut self, scope: usize, id: &Ident) {
     let exports = self.value_scope(scope, id);
-    self.functions.insert(id.to_id(), exports);
+    self.functions.insert(exports);
+    self.properties.constructors.insert(exports);
   }
 
-  /// Only a matching member or an unresolved base or key can override a declared type.
-  fn has_static_member(&self, (mut scope, name): Key) -> bool {
-    for _ in 0..=self.bases.len() {
-      if self.unknown_statics.contains(&scope) || self.static_members.contains(&(scope, name.clone())) {
-        return true;
-      }
-      let Some(base) = self.bases.get(&scope) else {
+  fn inherited_accessor(&self, key: &Key) -> bool {
+    let (mut scope, name) = (key.0, &key.1);
+    if self.static_members.contains(key) {
+      return false;
+    }
+    for _ in 0..self.bases.len() {
+      let Some(&base) = self.bases.get(&scope) else {
         return false;
       };
-      let Some(&parent) = self.classes.get(base) else {
-        return true;
-      };
-      scope = parent;
-      if self.values.contains(&(scope, name.clone())) {
-        return true;
+      scope = base;
+      let key = (scope, name.clone());
+      if self.static_members.contains(&key) {
+        return self.accessors.contains(&key);
+      }
+      if self.values.contains(&key) {
+        return false;
       }
     }
     false
@@ -388,8 +453,14 @@ impl Symbols {
     let block = self.next_scope;
     self.blocks.insert(block, Block { parent, exports });
     match body {
-      Some(TsNamespaceBody::TsModuleBlock(body)) => self.collect(&body.body, block, exports, ambient),
+      Some(TsNamespaceBody::TsModuleBlock(body)) => {
+        self.properties.blocks.insert(body.span, exports);
+        self.collect(&body.body, block, exports, ambient);
+      }
       Some(TsNamespaceBody::TsNamespaceDecl(child)) => {
+        if !child.declare && !is_instantiated_namespace_body(&child.body) {
+          self.member_types.push(((exports, child.id.sym.clone()), child.id.span));
+        }
         self.namespace(
           block,
           (exports, child.id.sym.clone()),
@@ -401,14 +472,54 @@ impl Symbols {
     }
   }
 
-  fn property_name(&self, expr: &Expr) -> Option<Atom> {
-    match expr.unwrap_parens() {
-      Expr::Lit(Lit::Str(key)) => Some(key.value.to_atom_lossy().into_owned()),
-      Expr::Ident(id) => self.constants.get(&id.to_id()).cloned(),
-      Expr::TsConstAssertion(a) => self.property_name(&a.expr),
-      Expr::TsAs(a) => self.property_name(&a.expr),
-      _ => None,
-    }
+  fn property_name(&self, expr: &Expr) -> Option<PropertyKey> {
+    let symbol =
+      |expr: &Expr| matches!(expr.unwrap_parens(), Expr::Ident(id) if id.sym == "Symbol" && id.ctxt == self.unresolved);
+    let name = match expr.unwrap_parens() {
+      Expr::Lit(Lit::Str(key)) => key.value.to_atom_lossy().into_owned(),
+      Expr::Lit(Lit::Num(key)) => key.value.to_js_string().into(),
+      Expr::Lit(Lit::BigInt(key)) => key.value.to_string().into(),
+      Expr::Unary(unary) => match (unary.op, unary.arg.unwrap_parens()) {
+        (UnaryOp::Minus, Expr::Lit(Lit::Num(key))) => (-key.value).to_js_string().into(),
+        (UnaryOp::Minus, Expr::Lit(Lit::BigInt(key))) => (-&*key.value).to_string().into(),
+        (UnaryOp::Plus, Expr::Lit(Lit::Num(key))) => key.value.to_js_string().into(),
+        _ => return None,
+      },
+      Expr::Tpl(tpl) if tpl.exprs.is_empty() => tpl.quasis.first()?.cooked.as_ref()?.to_atom_lossy().into_owned(),
+      Expr::Call(call) => {
+        let callee = call.callee.as_expr()?.unwrap_parens();
+        let registered = matches!(callee, Expr::Member(member) if symbol(&member.obj) && member.prop.as_ident().is_some_and(|id| id.sym == "for"));
+        return (symbol(callee) || registered).then_some(PropertyKey::Symbol);
+      }
+      Expr::Member(member)
+        if symbol(&member.obj)
+          && matches!(
+            member.prop.as_ident()?.sym.as_str(),
+            "asyncDispose"
+              | "asyncIterator"
+              | "dispose"
+              | "hasInstance"
+              | "isConcatSpreadable"
+              | "iterator"
+              | "match"
+              | "matchAll"
+              | "replace"
+              | "search"
+              | "species"
+              | "split"
+              | "toPrimitive"
+              | "toStringTag"
+              | "unscopables"
+          ) =>
+      {
+        return Some(PropertyKey::Symbol);
+      }
+      Expr::Ident(id) => return self.constants.get(&id.to_id()).cloned(),
+      Expr::TsConstAssertion(a) => return self.property_name(&a.expr),
+      Expr::TsAs(a) => return self.property_name(&a.expr),
+      _ => return None,
+    };
+    Some(PropertyKey::String(name))
   }
 
   /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
@@ -471,18 +582,32 @@ enum Target {
 }
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
-pub(crate) fn resolve_names(body: &[ModuleItem]) -> (HashSet<Atom>, HashSet<Span>) {
-  let mut symbols = Symbols::default();
+pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> ResolvedNames {
+  let mut symbols = Symbols {
+    unresolved,
+    ..Default::default()
+  };
   symbols.collect(body, 0, 0, false);
+  if !symbols.accessors.is_empty() {
+    for key in &symbols.values {
+      if symbols.inherited_accessor(key) {
+        symbols.properties.inherited_accessors.insert(key.clone());
+      }
+    }
+  }
   let mut merged = HashSet::new();
   if !symbols.aliases.is_empty() {
-    for (id, name) in symbols.assignments.drain(..) {
-      if let Some(&scope) = symbols.functions.get(&id) {
+    for (block, receiver, name) in std::mem::take(&mut symbols.assignments) {
+      let key = symbols.lookup(block, &receiver, true);
+      if let Some(&scope) = symbols.namespaces.get(&key)
+        && symbols.functions.contains(&scope)
+      {
         symbols.static_members.insert((scope, name));
       }
     }
     for (key, span) in std::mem::take(&mut symbols.member_types) {
-      if symbols.has_static_member(key.clone()) {
+      // TypeScript resolves a qualified alias against own declarations. Inherited statics remain accessible through ordinary expressions.
+      if symbols.unknown_statics.contains(&key.0) || symbols.static_members.contains(&key) {
         symbols.values.insert(key);
         merged.insert(span);
       }
@@ -507,7 +632,11 @@ pub(crate) fn resolve_names(body: &[ModuleItem]) -> (HashSet<Atom>, HashSet<Span
       }
     }
   }
-  (types, merged)
+  ResolvedNames {
+    types,
+    merged_types: merged,
+    properties: symbols.properties,
+  }
 }
 
 /// Whether an expression is a name that is only a type, or a member of one,

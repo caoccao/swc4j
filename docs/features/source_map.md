@@ -23,7 +23,7 @@ A source map is a JSON file with the following structure:
   "sources": ["original.ts", "utils.ts"],
   "sourcesContent": ["const x = 1;", "export function fn() {}"],
   "names": ["myVar", "myFunc"],
-  "mappings": "AAAA,SAAS,GAAG;EACZ,OAAO"
+  "mappings": "AAAA,SAAS,GAAG;ECAZ,OAAO"
 }
 ```
 
@@ -249,17 +249,20 @@ Example VLQ decoding:
 The source map specification allows `null` values in arrays to indicate missing or unavailable data. SourceMapUtils preserves these nulls to maintain correct index alignment:
 
 ```java
-// Source map with nulls
-{
-  "sources": ["file1.js", null, "file3.js"],
-  "sourcesContent": ["content1", null, "content3"]
-}
-
-// Accessing via index maintains alignment
-List<String> sources = sourceMap.getSourceFilePaths();
-sources.get(0);  // "file1.js"
-sources.get(1);  // null
-sources.get(2);  // "file3.js"
+var sourceMap = SourceMapUtils.of("""
+    {
+      "version": 3,
+      "sources": ["file1.js", null, "file3.js"],
+      "sourcesContent": ["content1", null, "content3"],
+      "mappings": ""
+    }
+    """);
+var sources = sourceMap.getSourceFilePaths();
+var contents = sourceMap.getSourceContents();
+System.out.println(sources.get(1));  // null
+System.out.println(contents.get(1)); // null
+System.out.println(sources.get(2));  // file3.js
+System.out.println(contents.get(2)); // content3
 ```
 
 ### Index Bounds Checking

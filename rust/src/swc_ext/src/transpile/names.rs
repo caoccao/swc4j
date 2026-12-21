@@ -18,11 +18,11 @@
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
-use swc_common::SyntaxContext;
+use swc_common::{DUMMY_SP, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_transforms_base::helpers::HELPERS;
-use swc_ecma_utils::{IdentRenamer, find_pat_ids};
-use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
+use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
   let mut candidate = Atom::from(name);
@@ -38,24 +38,20 @@ pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
 #[derive(Default)]
 pub(super) struct HostNames {
   pub names: HashSet<Atom>,
-  pub constructors: HashSet<Id>,
+  original: HashSet<Id>,
   unresolved: SyntaxContext,
 }
 
 impl Visit for HostNames {
-  fn visit_class_decl(&mut self, decl: &ClassDecl) {
-    self.constructors.insert(decl.ident.to_id());
-    decl.visit_children_with(self);
-  }
-
-  fn visit_fn_decl(&mut self, decl: &FnDecl) {
-    self.constructors.insert(decl.ident.to_id());
-    decl.visit_children_with(self);
-  }
-
   fn visit_ident(&mut self, id: &Ident) {
-    if id.sym.starts_with('_')
-      || (id.ctxt != self.unresolved && matches!(id.sym.as_str(), "Object" | "globalThis" | "SyntaxError"))
+    if id.sym.starts_with('_') {
+      self.original.insert(id.to_id());
+      self.names.insert(id.sym.clone());
+    } else if id.ctxt != self.unresolved
+      && matches!(
+        id.sym.as_str(),
+        "Object" | "globalThis" | "Reflect" | "SyntaxError" | "Symbol" | "Array" | "Map" | "TypeError" | "Error"
+      )
     {
       self.names.insert(id.sym.clone());
     }
@@ -67,6 +63,36 @@ impl HostNames {
     Self {
       unresolved,
       ..Default::default()
+    }
+  }
+
+  /// Use the original IDs to distinguish private decorator variables from source variables, including those declared inside functions.
+  pub fn protect_decorators(&mut self, program: &mut Program) {
+    let helper = HELPERS.with(|helpers| SyntaxContext::empty().apply_mark(helpers.mark()));
+    let mut vars = PrivateVariables::default();
+    if !self.original.is_empty() {
+      program.visit_with(&mut vars);
+    }
+    let mut renames = Vec::new();
+    for id in vars.0 {
+      if self.names.contains(&id.0) && !self.original.contains(&id) {
+        let name = reserve(&mut self.names, &id.0);
+        let ctxt = id.1;
+        renames.push((id, (name, ctxt)));
+      }
+    }
+    if !renames.is_empty() {
+      program.visit_mut_with(&mut IdentRenamer::new(&renames.into_iter().collect()));
+    }
+    let mut globals = HelperGlobals { helper, host: self };
+    if let Program::Module(module) = program {
+      for item in &mut module.body {
+        if let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) = item
+          && f.ident.ctxt == helper
+        {
+          f.function.visit_mut_with(&mut globals);
+        }
+      }
     }
   }
 
@@ -120,6 +146,52 @@ impl HostNames {
     if !renames.is_empty() {
       let renames = renames.into_iter().collect();
       program.visit_mut_with(&mut IdentRenamer::new(&renames));
+    }
+  }
+}
+
+#[derive(Default)]
+struct PrivateVariables(Vec<Id>);
+
+impl Visit for PrivateVariables {
+  fn visit_var_declarator(&mut self, decl: &VarDeclarator) {
+    if let Pat::Ident(id) = &decl.name
+      && id.sym.starts_with('_')
+      && id.ctxt != SyntaxContext::empty()
+    {
+      self.0.push(id.to_id());
+    }
+    decl.visit_children_with(self);
+  }
+}
+
+struct HelperGlobals<'a> {
+  helper: SyntaxContext,
+  host: &'a HostNames,
+}
+
+impl VisitMut for HelperGlobals<'_> {
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    let Expr::Ident(id) = expr else {
+      return expr.visit_mut_children_with(self);
+    };
+    if id.ctxt != self.helper || !self.host.names.contains(&id.sym) {
+      return;
+    }
+    if id.sym == "Object" {
+      *expr = super::cjs::object_constructor(&self.host.names, self.host.unresolved);
+    } else if matches!(
+      id.sym.as_str(),
+      "Reflect" | "Symbol" | "Array" | "Map" | "TypeError" | "Error"
+    ) {
+      if !self.host.names.contains(&Atom::from("globalThis")) {
+        *expr = Ident::new("globalThis".into(), DUMMY_SP, self.host.unresolved)
+          .make_member(id.sym.clone().into())
+          .into();
+      } else if id.sym == "Reflect" {
+        // With both names shadowed the optional reflection API is unavailable. Use the helper's own decorator loop.
+        *expr = *Expr::undefined(DUMMY_SP);
+      }
     }
   }
 }
