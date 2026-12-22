@@ -22,7 +22,7 @@ use swc_atoms::{Atom, Wtf8Atom};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
+use swc_ecma_utils::{ExprFactory, find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
@@ -298,7 +298,19 @@ fn intrinsic_syntax_error() -> Expr {
 pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl: bool) -> HashSet<Id> {
   let mut all_uses = Uses::default();
   let mut values = ValueUses::default();
+  let mut declared = vec![];
   for item in body {
+    match item {
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => declared.extend(declared_values(&export.decl)),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
+        DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
+          declared.push(id.to_id());
+        }
+        _ => {}
+      },
+      ModuleItem::Stmt(Stmt::Decl(decl)) => declared.extend(declared_values(decl)),
+      _ => {}
+    }
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => continue,
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
@@ -338,7 +350,23 @@ pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl
     }
   }
   all_uses.ids.retain(|id| !values.ids.contains(id));
+  // An import can only share its name with a value of the file if it is a type.
+  all_uses.ids.extend(declared);
   all_uses.ids
+}
+
+/// The names of the values that a declaration creates.
+fn declared_values(decl: &Decl) -> Vec<Id> {
+  match decl {
+    Decl::Class(class) if !class.declare => vec![class.ident.to_id()],
+    Decl::Fn(function) if !function.declare => vec![function.ident.to_id()],
+    Decl::TsEnum(enumeration) if !enumeration.declare => vec![enumeration.id.to_id()],
+    Decl::TsModule(namespace) if crate::type_only::is_instantiated_namespace(namespace) => {
+      namespace.id.as_ident().map(Ident::to_id).into_iter().collect()
+    }
+    Decl::Var(var) if !var.declare => find_pat_ids(&var.decls),
+    _ => vec![],
+  }
 }
 
 /// The names in the code, including in types.

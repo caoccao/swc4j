@@ -51,6 +51,52 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
+    public void testAliasesWithUnknownNamesAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        String nested = "namespace A { export class F { static [m.k] = 1 } export namespace F { export interface x {} } } "
+                + "const F = A.F; let count = 0; "
+                + "Object.defineProperty(A, 'F', { get() { if (++count > 1) throw Error('twice'); return F } }); ";
+        String types = "namespace F { export interface x {} export interface name {} export interface length {} } ";
+        String empty = "class F { static [m.k] = undefined } " + types;
+        String frozen = "class F { static [m.k] = 5 } Object.freeze(F); " + types;
+        String method = "class F { constructor(a: any, b = 1) {} static [m.k]() {} } " + types;
+        String pollution = "Object.defineProperty(Object.prototype, 'get', { get() { throw Error('inherited') } }); ";
+        // Each row has the name of the member, the code, and either the new value or the names of the exports.
+        for (List<String> row : List.of(
+                // The object is read once, whether it has the property or not.
+                List.of("x", nested + "import V = A.F.x; export = V;", "value 1"),
+                List.of("z", nested + "import V = A.F.x; export = V;", "exports "),
+                List.of("x", nested + "namespace N { export import V = A.F.x } export = N;", "value [object Object]"),
+                // The property counts, not its value.
+                List.of("x", empty + "import V = F.x; export = V;", "value undefined"),
+                List.of("z", empty + "import V = F.x; export = V;", "exports "),
+                List.of("x", empty + "export import V = F.x;", "exports V"),
+                List.of("z", empty + "export import V = F.x;", "exports "),
+                List.of("z", empty + "namespace N { export import V = F.x } import W = N.V; export = W;", "exports "),
+                List.of("x", empty + "namespace N { export import V = F.x } export import W = N.V;", "exports W"),
+                // Each function has a name and a length of its own.
+                List.of("name", frozen + "import V = F.name; export = V;", "value 5"),
+                List.of("length", frozen + "import V = F.length; export = V;", "value 5"),
+                List.of("z", method + "import V = F.name; export = V;", "exports "),
+                List.of("z", method + "import V = F.length; export = V;", "exports "),
+                List.of("z", method + pollution + "import V = F.name; export = V;", "exports "))) {
+            for (boolean scopeAnalysis : List.of(false, true)) {
+                String js = swc4j.transpile("import m = require('./m'); " + row.get(1),
+                        options.setScopeAnalysis(scopeAnalysis)).getCode();
+                try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                    String result = v8Runtime.getExecutor("const exports = {}, module = { exports };"
+                            + "(function(exports, module, require) {" + js + "\n})(exports, module, () => ({ k: '"
+                            + row.get(0) + "' }));"
+                            + "module.exports === exports ? 'exports ' + Object.keys(exports) : 'value ' + module.exports")
+                            .executeString();
+                    assertThat(result).as(js).isEqualTo(row.get(2));
+                }
+            }
+        }
+    }
+
+    @Test
     public void testCommonJsParseModes() throws Swc4jCoreException {
         String code = "import \"./dep7.mjs\";";
         for (var mediaType : List.of(Swc4jMediaType.Cjs, Swc4jMediaType.Cts)) {
@@ -343,6 +389,21 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "[42]",
                 classes + "(Object.prototype as any).get = () => 1; namespace A { export const x = 42 } export = [A.x];",
                 "[42]",
+                // Only the name and the length that a function has at first are replaced.
+                "function A() {} namespace A { export let name: string; export const set = () => { name = 'new' } } "
+                        + "Object.defineProperty(A, 'name', { value: 'kept' }); try { A.set() } catch {} export = [A.name];",
+                "[\"kept\"]",
+                "class A { constructor(a: any, b?: any) {} } "
+                        + "namespace A { export let length: number, name: string; export const set = () => { length = 9; name = 'new' } } "
+                        + "A.set(); export = [A.length, A.name];",
+                "[9,\"new\"]",
+                "class A { constructor(a: any) {} } namespace A { export let length: number; export const set = () => { length = 9 } } "
+                        + "Object.defineProperty(A, 'length', { value: 5 }); try { A.set() } catch {} export = [A.length];",
+                "[5]",
+                // A nested namespace uses an existing setter.
+                "namespace A { export const a = 1 } let v: any; Object.defineProperty(A, 'x', { set(x) { v = x } }); "
+                        + "namespace A { export namespace x { export const y = 1 } } export = [v.y];",
+                "[1]",
                 // An inherited getter does not run for a name that is not known.
                 "import m = require('./m'); class B { static get z() { throw Error('read') } } "
                         + "class F extends B { static [m.k]() {} } namespace F { export interface z {} } "
@@ -418,6 +479,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
             assertThat(swc4j.transpile(code, options.setModuleKind(Swc4jModuleKind.Cjs)).getCode())
                     .contains("require(\"react/jsx-runtime\")");
         }
+        // The output waits for the same value as the one of a module.
+        assertThat(swc4j.transpile("const a = (await(p)).id;\nconst view = <C/>;",
+                options.setModuleKind(Swc4jModuleKind.Auto)).getCode())
+                .contains("const a = (await p).id;");
+        assertThatThrownBy(() -> swc4j.transpile("var await = 1;\nconst view = <C/>;",
+                options.setVarDeclImports(true)))
+                .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("await import()").hasMessageContaining(":1:5");
+        options.setVarDeclImports(false);
         assertThatThrownBy(() -> swc4j.transpile("!();", options))
                 .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("Parenthesized expression cannot be empty")
                 .hasMessageContaining(":1:2");

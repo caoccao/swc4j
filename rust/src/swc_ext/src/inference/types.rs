@@ -179,6 +179,9 @@ pub(crate) enum Type {
   Number,
   /// The scope of a namespace, a class, a function, an interface or an object literal.
   Object(usize),
+  /// A type with the values of another one that TypeScript treats as neither a literal nor a primitive type, so that it
+  /// names nothing and stays in a union: `string & {}`, or the checked type of a conditional type in its true branch.
+  Opaque(Rc<Type>),
   /// Any other type. No value of it names a member.
   Other,
   /// The type parameter of a function whose body is read.
@@ -195,8 +198,17 @@ impl Type {
     match self {
       Self::Literal(_, Origin::Member { owner, .. }) => Self::Enum(*owner),
       Self::Literal(value, _) => value.base().unwrap_or_else(|| self.clone()),
+      Self::Opaque(ty) => ty.base(),
       Self::Union(types) => Self::union(types.iter().map(|ty| Some(ty.base()))).unwrap_or(Self::Any),
       ty => ty.clone(),
+    }
+  }
+
+  /// The type whose values an opaque one has.
+  pub fn plain(&self) -> &Type {
+    match self {
+      Self::Opaque(ty) => ty.plain(),
+      ty => ty,
     }
   }
 
@@ -236,7 +248,7 @@ impl Type {
 
   /// Whether all values are truthy or all are falsy.
   fn is_truthy(&self) -> Option<bool> {
-    match self {
+    match self.plain() {
       Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::NonPrimitive | Self::Object(_) | Self::Symbol => {
         Some(true)
       }
@@ -252,8 +264,8 @@ impl Type {
 
   /// Whether no value has both types. Objects can also exclude each other by their properties.
   pub fn is_disjoint(&self, other: &Type) -> bool {
-    match (self, other) {
-      (Self::Literal(..), Self::Literal(..)) => !self.is_same(other),
+    match (self.plain(), other.plain()) {
+      (a @ Self::Literal(..), b @ Self::Literal(..)) => !a.is_same(b),
       (Self::Literal(value, _), ty) | (ty, Self::Literal(value, _)) => match ty {
         Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => value.is_nullish(),
         Self::NonPrimitive | Self::Symbol => true,
@@ -263,7 +275,7 @@ impl Type {
       },
       (Self::Enum(_) | Self::Number | Self::String | Self::Symbol, Self::NonPrimitive)
       | (Self::NonPrimitive, Self::Enum(_) | Self::Number | Self::String | Self::Symbol) => true,
-      (Self::Number | Self::String | Self::Symbol, Self::Number | Self::String | Self::Symbol) => self != other,
+      (a @ (Self::Number | Self::String | Self::Symbol), b @ (Self::Number | Self::String | Self::Symbol)) => a != b,
       _ => false,
     }
   }
@@ -305,6 +317,7 @@ impl Type {
   pub fn is_same(&self, other: &Type) -> bool {
     match (self, other) {
       (Self::Literal(a, x), Self::Literal(b, y)) => a == b && x.owner() == y.owner(),
+      (Self::Opaque(a), Self::Opaque(b)) => a.is_same(b),
       (Self::Union(a), Self::Union(b)) => a.len() == b.len() && a.iter().all(|ty| other.has(ty)),
       (a, b) => a == b,
     }
@@ -376,13 +389,22 @@ impl Type {
 
   /// The type of the falsy values, e.g. of `a` as the result of `a && b`.
   pub fn falsy_values(&self) -> Type {
-    let members = self.with_truthiness(false);
+    let members = self.with_truthiness(false).without(|ty| matches!(ty, Self::Opaque(_)));
     let members = members.members().iter().map(|ty| match ty {
       Self::Number => Self::fixed(Literal::number(0.0)),
       Self::String => Self::string(""),
       ty => ty.clone(),
     });
     Self::from_members(members.collect())
+  }
+
+  /// The type without the wrapper that a conditional type adds, see `Opaque`.
+  pub fn unchecked(self) -> Type {
+    match self {
+      Self::Opaque(ty) if ty.is_unit() => (*ty).clone(),
+      Self::Union(types) => Self::Union(types.iter().cloned().map(Self::unchecked).collect()),
+      ty => ty,
+    }
   }
 
   /// Leaves out the members that a function selects.

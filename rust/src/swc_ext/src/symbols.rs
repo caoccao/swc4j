@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::{Span, SyntaxContext};
+use swc_common::{DUMMY_SP, Span, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
@@ -52,27 +52,58 @@ pub(crate) struct ResolvedNames {
   pub types: HashSet<Atom>,
   pub merged_types: HashSet<Span>,
   pub properties: NamespaceProperties,
-  /// The last names of aliases such as `import V = A.x`, for which it is not known whether `x` has a value.
-  pub possible_members: HashSet<Span>,
-  /// The top-level aliases that might have no value.
-  pub possible_values: HashSet<Atom>,
+  /// The last names of aliases such as `import V = A.x`, for which it is not known whether `x` has a value. A function
+  /// has some properties anyway, with these values.
+  pub possible_members: HashMap<Span, Option<Lit>>,
+  /// The top-level aliases that might have no value, and the ones that read the member for them.
+  pub possible_values: HashMap<Atom, Atom>,
 }
 
 /// Associate each physical block with the shared receiver of its namespace, including dotted declarations.
 #[derive(Default)]
 pub(crate) struct NamespaceProperties {
   blocks: HashMap<Span, usize>,
-  constructors: HashSet<usize>,
+  constructors: HashMap<usize, Constructor>,
   derived: HashSet<usize>,
 }
 
+/// A class or a function that a namespace can add properties to.
+#[derive(Default)]
+struct Constructor {
+  name: Atom,
+  /// The position of the name in the declaration.
+  span: Span,
+  /// The number of the arguments that it expects.
+  length: usize,
+}
+
 impl NamespaceProperties {
+  /// The first value of a property that the receiver of a namespace block has, because it is a function. Its name has the
+  /// position of the declaration, because SWC can still rename it.
+  pub fn built_in(&self, block: Span, name: &Atom) -> Option<Lit> {
+    self.built_in_of(*self.blocks.get(&block)?, name)
+  }
+
+  fn built_in_of(&self, scope: usize, name: &Atom) -> Option<Lit> {
+    let constructor = self.constructors.get(&scope)?;
+    match name.as_str() {
+      "name" => {
+        let name = Str::from(constructor.name.clone());
+        let span = constructor.span;
+        Some(Str { span, ..name }.into())
+      }
+      "length" => Some(Number::from(constructor.length as f64).into()),
+      name if is_function_property(name) => Some(Null { span: DUMMY_SP }.into()),
+      _ => None,
+    }
+  }
+
   /// Whether the receiver of a namespace block is also a class or a function.
   pub fn is_constructor(&self, block: Span) -> bool {
     self
       .blocks
       .get(&block)
-      .is_some_and(|scope| self.constructors.contains(scope))
+      .is_some_and(|scope| self.constructors.contains_key(scope))
   }
 
   /// Whether an assignment might not create an own property. A base class can
@@ -85,6 +116,26 @@ impl NamespaceProperties {
         .get(&block)
         .is_some_and(|scope| self.derived.contains(scope))
   }
+}
+
+/// The number of parameters before the first one that is optional at runtime.
+fn expected_arguments<'a>(params: impl IntoIterator<Item = &'a Pat>) -> usize {
+  let params = params.into_iter();
+  let params = params.filter(|pat| !matches!(pat, Pat::Ident(id) if id.sym == "this"));
+  params.take_while(|pat| !pat.is_assign() && !pat.is_rest()).count()
+}
+
+fn class_length(class: &Class) -> usize {
+  let constructor = class.body.iter().find_map(|member| match member {
+    ClassMember::Constructor(constructor) if constructor.body.is_some() => Some(constructor),
+    _ => None,
+  });
+  let params = constructor.iter().flat_map(|constructor| &constructor.params);
+  let is_expected = |param: &&ParamOrTsParamProp| match param {
+    ParamOrTsParamProp::Param(param) => !param.pat.is_assign() && !param.pat.is_rest(),
+    ParamOrTsParamProp::TsParamProp(param) => param.param.is_ident(),
+  };
+  params.take_while(is_expected).count()
 }
 
 /// The properties that each function has and that an assignment does not replace.
@@ -217,7 +268,6 @@ impl<'a> Symbols<'a> {
 
   /// A class and a merged namespace share the same runtime object.
   pub fn class(&mut self, block: usize, scope: usize, class: &'a Class) {
-    self.properties.constructors.insert(scope);
     self.statics.insert((scope, "prototype".into()));
     let instance = self.new_scope();
     if let Some(params) = &class.type_params {
@@ -316,14 +366,14 @@ impl<'a> Symbols<'a> {
             }
             DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => {
               let exports = self.value_scope(scope, id);
+              self.constructor(exports, id, class_length(class));
               self.class(block, exports, class);
             }
             DefaultDecl::Fn(FnExpr {
               ident: Some(id),
               function,
             }) => {
-              let owner = self.function(scope, id);
-              self.inference.signature(block, owner, FunctionBody::Function(function));
+              self.function(block, scope, id, FunctionBody::Function(function));
             }
             _ => {}
           }
@@ -399,13 +449,16 @@ impl<'a> Symbols<'a> {
         }
         Decl::Class(class) => {
           let exports = self.value_scope(scope, &class.ident);
+          self.constructor(exports, &class.ident, class_length(&class.class));
           self.class(block, exports, &class.class);
         }
         Decl::Fn(function) => {
-          let owner = self.function(scope, &function.ident);
-          self
-            .inference
-            .signature(block, owner, FunctionBody::Function(&function.function));
+          self.function(
+            block,
+            scope,
+            &function.ident,
+            FunctionBody::Function(&function.function),
+          );
         }
         Decl::TsEnum(enumeration) => {
           let owner = self.value_scope(scope, &enumeration.id);
@@ -427,8 +480,7 @@ impl<'a> Symbols<'a> {
             if let (Pat::Ident(id), Some(function)) = (&decl.name, function)
               && id.type_ann.is_none()
             {
-              let owner = self.function(scope, id);
-              self.inference.signature(block, owner, function);
+              self.function(block, scope, id, function);
             } else {
               self.declarator(block, Some(scope), decl, variable_kind(var.kind, is_exported));
             }
@@ -461,11 +513,18 @@ impl<'a> Symbols<'a> {
     scope
   }
 
-  fn function(&mut self, scope: usize, id: &Ident) -> usize {
+  fn constructor(&mut self, scope: usize, id: &Ident, length: usize) {
+    let (name, span) = (id.sym.clone(), id.span);
+    let constructor = Constructor { name, span, length };
+    self.properties.constructors.insert(scope, constructor);
+  }
+
+  /// The last declaration of an overloaded function is the one with a body.
+  fn function(&mut self, block: usize, scope: usize, id: &Ident, function: FunctionBody<'a>) {
     let exports = self.value_scope(scope, id);
     self.functions.insert(exports, scope);
-    self.properties.constructors.insert(exports);
-    exports
+    self.constructor(exports, id, expected_arguments(function.params()));
+    self.inference.signature(block, exports, function);
   }
 
   fn interface(&mut self, block: usize, interface: &'a TsInterfaceDecl) {
@@ -1099,7 +1158,7 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
   let mut merged = HashSet::new();
   let has_owners = |symbols: &Symbols| {
     let mut types = symbols.member_types.iter();
-    types.any(|(key, _)| symbols.properties.constructors.contains(&key.0))
+    types.any(|(key, _)| symbols.properties.constructors.contains_key(&key.0))
   };
   if !symbols.aliases.is_empty() && has_owners(&symbols) {
     crate::inference::find_members(&mut symbols, body);
@@ -1128,7 +1187,7 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     .map(|key| key.1.clone())
     .collect();
   // Erasing an overlapping namespace also hides its nested types from SWC. Keep aliases of those types erased, even alongside a live alias of the namespace itself.
-  let (mut possible_members, mut possible_values) = (HashSet::new(), HashSet::new());
+  let (mut possible_members, mut possible_values) = (HashMap::new(), HashMap::new());
   if !merged.is_empty() {
     for (key, alias) in &symbols.aliases {
       match symbols.resolve(key.clone(), &mut cache) {
@@ -1137,13 +1196,11 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
         }
         Target::Possible(_) => {
           if key.0 == 0 {
-            possible_values.insert(key.1.clone());
+            possible_values.insert(key.1.clone(), symbols.first_alias(key));
           }
-          if symbols
-            .member_of(alias, &mut cache)
-            .is_some_and(|member| symbols.possible_values.contains(&member))
-          {
-            possible_members.insert(alias.member);
+          // An exported alias of a namespace also exists only if its target does.
+          if let Some((scope, name)) = symbols.member_of(alias, &mut cache) {
+            possible_members.insert(alias.member, symbols.properties.built_in_of(scope, &name));
           }
         }
         _ => {}
@@ -1160,6 +1217,19 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
 }
 
 impl Symbols<'_> {
+  /// The alias at the start of a chain such as `import V = A.x; import W = V`.
+  fn first_alias<'k>(&'k self, mut key: &'k Key) -> Atom {
+    let mut visited = HashSet::new();
+    while visited.insert(key)
+      && let Some(Alias { path, .. }) = self.aliases.get(key)
+      && let [name] = path.as_slice()
+      && let Some((next, _)) = self.aliases.get_key_value(&(0, name.clone()))
+    {
+      key = next;
+    }
+    key.1.clone()
+  }
+
   /// The member of a namespace, class or function that an alias names directly.
   fn member_of(&self, alias: &Alias, cache: &mut HashMap<Key, Target>) -> Option<Key> {
     let [root, path @ .., name] = alias.path.as_slice() else {
@@ -1226,4 +1296,56 @@ fn test_alias_cache() {
     }
     assert_eq!(cache.len(), 4000);
   }
+}
+
+#[cfg(test)]
+fn condition_mentions(code: &str) -> usize {
+  let params = crate::ParseParams::new(
+    crate::ModuleSpecifier::parse("file:///a.ts").unwrap(),
+    code.into(),
+    crate::MediaType::TypeScript,
+  );
+  let params = crate::ParseParams {
+    scope_analysis: true,
+    ..params
+  };
+  let parsed = crate::parse(params, crate::ParseMode::Program, |program, _| program).unwrap();
+  let program = parsed.program();
+  let module = program.as_module().unwrap();
+  let mut symbols = Symbols {
+    unresolved: parsed
+      .0
+      .with_marks(|marks| SyntaxContext::empty().apply_mark(marks.unresolved)),
+    ..Default::default()
+  };
+  symbols.collect(&module.body, 0, 0, false);
+  crate::inference::find_members(&mut symbols, &module.body);
+  assert!(symbols.statics.iter().any(|(_, name)| name == "x"));
+  symbols.flow.mentions()
+}
+
+/// Repeated uses of constants do not multiply the work for the conditions.
+#[test]
+fn test_conditions_with_constants() {
+  let class =
+    "const k = 'x'; class F {static [k]() {}} namespace F {export interface x {}} import V = F.x; export = V;";
+  // Each constant uses the one before it many times.
+  let nested = |count: usize| {
+    let mut code = "function f(...args: boolean[]) {return args[0]} const a0 = true;".to_owned();
+    for level in 1..=10 {
+      let args = vec![format!("a{}", level - 1); count];
+      code += &format!("const a{level} = f({});", args.join(","));
+    }
+    condition_mentions(&format!("{code} if (a10) {{}} {class}"))
+  };
+  assert_eq!(nested(2), nested(40));
+  // Many conditions use a constant with a long value.
+  let repeated = |count: usize| {
+    let value = vec!["a"; count].join(" || ");
+    condition_mentions(&format!(
+      "const a = true; const b = {value}; {} {class}",
+      "if (b) {}".repeat(count)
+    ))
+  };
+  assert!(repeated(400) < repeated(200) * 2 + 10);
 }

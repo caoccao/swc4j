@@ -92,11 +92,12 @@ pub(crate) fn filter_assignments(
 /// Lower TypeScript assignments before the TypeScript pass can discard
 /// duplicates or change exported aliases to ES exports. Leave ES declarations
 /// for that pass to elide. Only generated references reserve wrapper names.
+/// `owns` has the variables that tell whether an alias has a value.
 pub(crate) fn lower_assignments(
   module: &mut Module,
   unresolved: SyntaxContext,
   object: &Expr,
-  possible_values: &HashSet<Atom>,
+  owns: &HashMap<Atom, Ident>,
 ) -> HashSet<&'static str> {
   let mut references = HashSet::new();
   let mut export_assignment = None;
@@ -109,7 +110,8 @@ pub(crate) fn lower_assignments(
         if import.is_export {
           references.insert("exports");
         }
-        push_import_equals(*import, &mut module.body, unresolved, object);
+        let own = owns.get(&import.id.sym);
+        push_import_equals(*import, &mut module.body, unresolved, object, own);
       }
       ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => {
         export_assignment = Some(export);
@@ -124,20 +126,24 @@ pub(crate) fn lower_assignments(
       "exports".into(),
       span.shrink_to_lo(),
     );
-    // Nothing is exported if the alias turns out to be only a type.
-    let value = expr.as_ident().filter(|id| possible_values.contains(&id.sym)).cloned();
-    let mut stmt = assign(target, expr, span);
-    if let Some(value) = value {
-      stmt = Stmt::If(IfStmt {
-        span,
-        test: Box::new(value.make_bin(BinaryOp::NotEqEq, *Expr::undefined(DUMMY_SP))),
-        cons: Box::new(stmt),
-        alt: None,
-      });
-    }
+    let own = expr.as_ident().and_then(|id| owns.get(&id.sym));
+    let stmt = export_if(own, assign(target, expr, span), span);
     module.body.push(stmt.into());
   }
   references
+}
+
+/// Nothing is exported if the alias turns out to be only a type.
+fn export_if(own: Option<&Ident>, export: Stmt, span: Span) -> Stmt {
+  match own {
+    Some(own) => Stmt::If(IfStmt {
+      span,
+      test: Box::new(own.clone().into()),
+      cons: Box::new(export),
+      alt: None,
+    }),
+    None => export,
+  }
 }
 
 const WRAPPER_NAMES: &[&str] = &["exports", "module", "require", "__filename", "__dirname"];
@@ -497,6 +503,7 @@ fn push_import_equals(
   body: &mut Vec<ModuleItem>,
   unresolved: SyntaxContext,
   object: &Expr,
+  own: Option<&Ident>,
 ) {
   let id = import.id;
   let init = match import.module_ref {
@@ -531,7 +538,7 @@ fn push_import_equals(
       let exports = member(receiver, id.sym.clone(), id.span);
       assign(exports, Box::new(Expr::Ident(id)), start)
     };
-    body.push(stmt.into());
+    body.push(export_if(own, stmt, start).into());
   }
 }
 

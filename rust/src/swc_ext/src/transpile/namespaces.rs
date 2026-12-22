@@ -45,19 +45,21 @@
 //!
 //! An existing property receives an ordinary assignment, so that it can be
 //! read-only. Only the ones that each function has, e.g. `name`, are
-//! replaced. The code does not use the iterator of arrays or inherited
-//! fields of the descriptors, which a program can change.
+//! replaced, unless the program changed them before. The code does not use
+//! the iterator of arrays or inherited fields of the descriptors, which a
+//! program can change.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::transpiler::TypeScriptSyntax;
+use crate::symbols::NamespaceProperties;
 
 /// The object that a namespace adds its exports to.
 struct Receiver {
@@ -77,6 +79,8 @@ pub(super) struct NamespaceExports<'a> {
   /// A name that the program does not use.
   exports: Atom,
   receivers: Vec<Receiver>,
+  /// Whether the generated code compares the name of a function.
+  pub has_names: bool,
 }
 
 impl<'a> NamespaceExports<'a> {
@@ -86,6 +90,7 @@ impl<'a> NamespaceExports<'a> {
       object,
       exports,
       receivers: vec![],
+      has_names: false,
     }
   }
 
@@ -154,15 +159,7 @@ impl VisitMut for NamespaceExports<'_> {
       && let Expr::Assign(assign) = &mut *bin.right
     {
       let span = name.span;
-      let own = self
-        .object
-        .clone()
-        .with_span(span)
-        .make_member("getOwnPropertyDescriptor".into())
-        .as_call(
-          span,
-          vec![member.obj.clone().as_arg(), Str::from(name.sym.clone()).as_arg()],
-        );
+      let own = own_descriptor(self.object, *member.obj.clone(), Str::from(name.sym.clone()), span);
       let is_redirected = match &mut assign.left {
         AssignTarget::Simple(SimpleAssignTarget::Member(target)) => self.redirect(target, true),
         _ => false,
@@ -175,7 +172,14 @@ impl VisitMut for NamespaceExports<'_> {
           self.object,
           span,
         );
-        *bin.right = define.make_member(name.clone()).into();
+        // An existing property can be read-only or have a setter.
+        *bin.right = CondExpr {
+          span,
+          test: Box::new(own.clone()),
+          cons: bin.right.take(),
+          alt: Box::new(define.make_member(name.clone()).into()),
+        }
+        .into();
       }
       // Read the own member once. Object(v) === v holds only for objects and functions, so configurable primitive slots such as a function's name and length are replaced.
       let value = Ident::new_private("value".into(), DUMMY_SP);
@@ -231,8 +235,9 @@ impl VisitMut for NamespaceExports<'_> {
         && let Some(body) = &mut function.body
         && !receiver.names.is_empty()
       {
+        self.has_names |= receiver.names.iter().any(|name| name == "name");
         let index = directives.min(body.stmts.len());
-        let stmts = create_exports(&object, &receiver, self.object);
+        let stmts = create_exports(&object, &receiver, self.object, &self.syntax.properties);
         body.stmts.splice(index..index, stmts);
       }
     } else {
@@ -249,7 +254,14 @@ impl VisitMut for NamespaceExports<'_> {
 }
 
 /// The object whose accessors create own properties of the namespace object. See the module documentation.
-fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, object: &Expr) -> [Stmt; 2] {
+fn create_exports(
+  receiver: &Ident,
+  Receiver {
+    block, exports, names, ..
+  }: &Receiver,
+  object: &Expr,
+  properties: &NamespaceProperties,
+) -> [Stmt; 2] {
   let [name, list, index, own, value] =
     ["name", "names", "i", "own", "value"].map(|name| Ident::new_private(name.into(), DUMMY_SP));
   let call = |method: &str, args| object.clone().make_member(method.into()).as_call(DUMMY_SP, args);
@@ -265,27 +277,17 @@ fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, 
     decls,
     ..Default::default()
   };
-  let descriptor = call(
-    "getOwnPropertyDescriptor",
-    vec![receiver.clone().as_arg(), name.clone().as_arg()],
-  );
-  // The properties that each function has are neither writable nor enumerable. An export replaces them.
+  let descriptor = own_descriptor(object, receiver.clone().into(), name.clone(), DUMMY_SP);
+  // An export replaces the properties that each function has.
   let mut is_assignable: Expr = own.clone().into();
-  let mut is_other_name: Option<Expr> = None;
-  for built_in in names.iter().filter(|name| crate::symbols::is_function_property(name)) {
-    let differs = name.clone().make_bin(BinaryOp::NotEqEq, Str::from(built_in.clone()));
-    is_other_name = Some(match is_other_name {
-      Some(others) => others.make_bin(BinaryOp::LogicalAnd, differs),
-      None => differs,
-    });
-  }
-  if let Some(is_other_name) = is_other_name {
-    let is_changed = own
+  for built_in in names {
+    let Some(value) = properties.built_in(*block, built_in) else {
+      continue;
+    };
+    let is_changed = name
       .clone()
-      .make_member("writable".into())
-      .make_bin(BinaryOp::NotEqEq, false)
-      .make_bin(BinaryOp::LogicalOr, own.clone().make_member("enumerable".into()))
-      .make_bin(BinaryOp::LogicalOr, is_other_name);
+      .make_bin(BinaryOp::NotEqEq, Str::from(built_in.clone()))
+      .make_bin(BinaryOp::LogicalOr, is_not_built_in(object, &own, value.into()));
     is_assignable = is_assignable.make_bin(BinaryOp::LogicalAnd, is_changed);
   }
   let define = define_property(
@@ -360,6 +362,80 @@ fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, 
       })),
     }),
   ]
+}
+
+/// `Object.getOwnPropertyDescriptor(receiver, name)`
+pub(super) fn own_descriptor(object: &Expr, receiver: Expr, name: impl Into<Expr>, span: Span) -> Expr {
+  let method = object
+    .clone()
+    .with_span(span)
+    .make_member("getOwnPropertyDescriptor".into());
+  method.as_call(span, vec![receiver.as_arg(), name.into().as_arg()])
+}
+
+/// Whether a descriptor differs from the one that a function has for `name` or `length` at first, which has this value
+/// and is neither writable nor enumerable. The prototype of the descriptor could add a field that it does not have.
+pub(super) fn is_not_built_in(object: &Expr, own: &Ident, value: Expr) -> Expr {
+  let flag = |name: &str| own.clone().make_member(name.into());
+  let null = Lit::Null(Null { span: DUMMY_SP });
+  object
+    .clone()
+    .make_member("setPrototypeOf".into())
+    .as_call(DUMMY_SP, vec![own.clone().as_arg(), null.as_arg()])
+    .make_member("value".into())
+    .make_bin(BinaryOp::NotEqEq, value)
+    .make_bin(BinaryOp::LogicalOr, flag("writable"))
+    .make_bin(BinaryOp::LogicalOr, flag("enumerable"))
+}
+
+/// Compares with the final names of the functions and classes. SWC can rename them after the code for them exists, which
+/// also changes their properties `name`.
+#[derive(Default)]
+pub(super) struct BuiltInNames(HashMap<Span, Atom>);
+
+impl BuiltInNames {
+  /// Find the names in the final program. The generated strings have the positions of the declarations.
+  pub fn update(program: &mut Program) {
+    let mut names = Self::default();
+    program.visit_with(&mut names);
+    program.visit_mut_with(&mut names);
+  }
+}
+
+impl Visit for BuiltInNames {
+  noop_visit_type!();
+
+  fn visit_class_decl(&mut self, class: &ClassDecl) {
+    self.0.insert(class.ident.span, class.ident.sym.clone());
+    class.visit_children_with(self);
+  }
+
+  fn visit_class_expr(&mut self, class: &ClassExpr) {
+    self.0.extend(class.ident.iter().map(|id| (id.span, id.sym.clone())));
+    class.visit_children_with(self);
+  }
+
+  fn visit_fn_decl(&mut self, function: &FnDecl) {
+    self.0.insert(function.ident.span, function.ident.sym.clone());
+    function.visit_children_with(self);
+  }
+
+  fn visit_fn_expr(&mut self, function: &FnExpr) {
+    self.0.extend(function.ident.iter().map(|id| (id.span, id.sym.clone())));
+    function.visit_children_with(self);
+  }
+}
+
+impl VisitMut for BuiltInNames {
+  noop_visit_mut_type!();
+
+  fn visit_mut_str(&mut self, value: &mut Str) {
+    if let Some(name) = self.0.get(&value.span)
+      && !value.span.is_dummy()
+    {
+      *value = Str::from(name.clone());
+    }
+  }
 }
 
 /// A property descriptor that ignores the fields of `Object.prototype`.

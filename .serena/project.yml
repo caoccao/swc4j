@@ -198,3 +198,12 @@ agent_interface:
 # number of minutes a language server can be idle before it is stopped to free memory.
 # Leave empty to inherit the global setting or set to 0 to disable idle shutdown for this project.
 ls_idle_shutdown_minutes:
+
+# strategy for synchronizing file-system changes made outside Serena with language servers.
+# Possible values:
+#  * unset: use the global setting or, if that is also unset, the recommended strategy (currently "full").
+#  * full: walk all project source files before symbolic operations and notify language servers of changes.
+#  * none: do not scan for file changes made outside Serena. Only use this for a checkout whose files
+#      are never changed or changed only through Serena; otherwise language-server results may become stale
+#      after editor, agent, git, shell or build operations.
+ls_file_system_sync_strategy:

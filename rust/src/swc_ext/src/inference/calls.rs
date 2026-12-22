@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::declarations::Signature;
+use super::declarations::{Property, Signature};
 use super::expressions::Context;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
@@ -73,18 +73,29 @@ impl Visit for UsedNames<'_> {
   }
 }
 
+/// The type parameters with these names that a type uses.
+fn used_names(ty: &TsType, names: &[Id]) -> Vec<Id> {
+  let mut used = UsedNames { names, used: vec![] };
+  ty.visit_with(&mut used);
+  used.used
+}
+
+fn uses_any(ty: &TsType, names: &[Id]) -> bool {
+  !names.is_empty() && !used_names(ty, names).is_empty()
+}
+
 impl<'a> Symbols<'a> {
   pub(super) fn call(&mut self, block: usize, call: &'a CallExpr, context: &Context) -> Option<Type> {
     let Callee::Expr(callee) = &call.callee else {
       return None;
     };
-    match self.expression_type(block, callee)? {
+    match self.expression_type(block, callee)?.plain() {
       Type::Any => Some(Type::Any),
-      Type::Function(function) => self.call_signature(block, function, call, context),
-      Type::Global(name) => self.call_global(block, &name, call, context),
-      Type::Method(list, name) => self.call_method(block, list, &name, &call.args),
+      Type::Function(function) => self.call_signature(block, *function, call, context),
+      Type::Global(name) => self.call_global(block, name, call, context),
+      Type::Method(list, name) => self.call_method(block, *list, name, call),
       Type::Object(scope) => {
-        let signatures = self.inference.signatures(scope).to_vec();
+        let signatures = self.inference.signatures(*scope).to_vec();
         // The implementation of an overloaded function is not visible.
         let is_overload = |function: &usize| self.inference.functions[*function].body.is_none();
         let overloads: Vec<_> = signatures.iter().copied().filter(is_overload).collect();
@@ -93,6 +104,21 @@ impl<'a> Symbols<'a> {
           return self.call_overload(block, &candidates, call);
         };
         self.call_signature(block, *function, call, context)
+      }
+      Type::Union(types) => {
+        // The members of a union can have the same method, e.g. two literal types.
+        let is_plain = |functions: &[Signature], ty: &Type| matches!(ty, Type::Function(function) if functions[*function].type_params.is_none());
+        if !types.iter().all(|ty| is_plain(&self.inference.functions, ty)) {
+          return None;
+        }
+        let results: Vec<_> = types
+          .iter()
+          .map(|ty| match ty {
+            Type::Function(function) => self.return_type(*function),
+            _ => None,
+          })
+          .collect();
+        Type::union(results)
       }
       // The methods of primitive values.
       Type::Literal(..) | Type::Number | Type::Other | Type::String => Some(Type::Other),
@@ -195,10 +221,19 @@ impl<'a> Symbols<'a> {
     type_params: &'a TsTypeParamDecl,
   ) -> Vec<Option<Type>> {
     let (scope, block, args) = (signature.block, site.block, site.args);
-    let is_whole_result = |id: &Id| signature.annotation.is_none_or(|ty| has_whole(ty, id));
     let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
+    // The parameters that the result can be itself keep the literal types of the arguments.
+    let whole: Vec<_> = names
+      .iter()
+      .map(|id| signature.annotation.is_none_or(|ty| self.is_whole(scope, ty, id)))
+      .collect();
     let mut found = Candidates::new();
-    let is_constant = type_params.params.iter().any(|param| param.is_const);
+    // An argument for `const T` is read like one with `as const`.
+    let constants = type_params.params.iter().filter(|param| param.is_const);
+    self
+      .inference
+      .const_params
+      .extend(constants.map(|param| param.name.to_id()));
     let constraints: Vec<_> = type_params
       .params
       .iter()
@@ -207,12 +242,13 @@ impl<'a> Symbols<'a> {
     // A parameter with a primitive constraint keeps the literal types of properties and elements.
     let expected: Vec<_> = constraints
       .iter()
+      .zip(&whole)
       .zip(&names)
-      .map(|(constraint, name)| match (&site.result, constraint) {
+      .map(|((constraint, is_whole), name)| match (&site.result, constraint) {
+        _ if self.inference.const_params.contains(name) => Some(Type::Parameter(name.clone())),
+        (_, Some(Some(ty))) if has_primitive(ty) => Some(expected_literals(ty)),
         // The place for the result says more about it.
-        (Some(result), _) if !matches!(result, Type::Any | Type::Unknown) && is_whole_result(name) => {
-          Some(result.clone())
-        }
+        (Some(result), _) if !matches!(result, Type::Any | Type::Unknown) && *is_whole => Some(result.clone()),
         (_, Some(ty)) => ty.as_ref().map(expected_literals),
         (_, None) => Some(Type::Unknown),
       })
@@ -236,32 +272,25 @@ impl<'a> Symbols<'a> {
         }
         continue;
       }
+      let Some(arg) = args.get(index) else { continue };
       let expected = self.type_of(expected_scope, annotation);
-      let context = Context {
-        is_constant,
-        expected: Some(expected),
-        ..Default::default()
-      };
-      let ty = match args.get(index) {
-        Some(ExprOrSpread { spread: None, expr }) if param.is_optional => {
-          let ty = self.expression(block, expr, &context);
-          ty.map(|ty| ty.without(super::declarations::is_undefined))
-        }
-        Some(ExprOrSpread { spread: None, expr }) => self.expression(block, expr, &context),
+      let mut ty = match arg.spread {
         Some(_) => None,
-        None => continue,
+        None => self.initializer(block, &arg.expr, Some(expected), false),
       };
+      if param.is_optional {
+        ty = ty.map(|ty| ty.without(super::declarations::is_undefined));
+      }
       self.infer(scope, annotation, ty.as_ref(), &names, true, &mut found);
     }
     let mut args = vec![];
-    for (((param, name), constraint), expected) in type_params.params.iter().zip(names).zip(constraints).zip(expected) {
+    let params = type_params.params.iter().zip(names).zip(whole);
+    for ((((param, name), is_whole_result), constraint), expected) in params.zip(constraints).zip(expected) {
       // Whether the place for a value asks for a literal type.
       let keeps_literals = expected.is_some_and(|ty| ty.members().iter().any(Type::is_unit));
       let is_primitive = match &constraint {
-        Some(Some(ty)) => {
-          let is_primitive = |ty: &Type| matches!(ty, Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String);
-          ty.members().iter().any(is_primitive)
-        }
+        _ if param.is_const => true,
+        Some(Some(ty)) => has_primitive(ty),
         Some(None) => true,
         None => false,
       };
@@ -275,7 +304,7 @@ impl<'a> Symbols<'a> {
         }
         continue;
       };
-      let widens = !is_primitive && candidates.iter().all(|candidate| candidate.is_whole) && !is_whole_result(&name);
+      let widens = !is_primitive && candidates.iter().all(|candidate| candidate.is_whole) && !is_whole_result;
       let has_several = candidates.len() > 1;
       let ty = Type::union(candidates.into_iter().map(|candidate| {
         let ty = candidate.ty?;
@@ -287,15 +316,68 @@ impl<'a> Symbols<'a> {
           ty
         })
       }));
-      let kinds = ty.as_ref().map_or(0, |ty| {
-        let mut kinds: Vec<_> = ty.members().iter().map(|ty| ty.base()).collect();
-        kinds.dedup();
-        kinds.len()
-      });
       // Only literals of the same kind combine to a union.
-      args.push(ty.filter(|_| !has_several || kinds <= 1));
+      args.push(ty.filter(|ty| !has_several || super::library::has_one_base(ty)));
     }
     args
+  }
+
+  /// Whether a result can be the type parameter itself, also through an alias such as `type Identity<T> = T`. It then
+  /// keeps the literal types of the arguments.
+  fn is_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
+    self
+      .nested(|symbols| Some(symbols.nested_whole(block, ty, id)))
+      .unwrap_or_default()
+  }
+
+  fn nested_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
+    match ty {
+      TsType::TsConditionalType(ty) => {
+        // `T extends U ? T : never` has another type than `T` in its true branch.
+        let is_checked = matches!(&*ty.check_type, TsType::TsTypeRef(TsTypeRef {
+          type_name: TsEntityName::Ident(name),
+          ..
+        }) if name.to_id() == *id);
+        (!is_checked && self.is_whole(block, &ty.true_type, id)) || self.is_whole(block, &ty.false_type, id)
+      }
+      TsType::TsParenthesizedType(ty) => self.is_whole(block, &ty.type_ann, id),
+      TsType::TsTypePredicate(ty) => {
+        let annotation = ty.type_ann.as_ref();
+        annotation.is_some_and(|annotation| self.is_whole(block, &annotation.type_ann, id))
+      }
+      TsType::TsTypeRef(reference) => {
+        let Some(name) = reference.type_name.as_ident() else {
+          return false;
+        };
+        if name.to_id() == *id {
+          return true;
+        }
+        let args = reference.type_params.as_ref().map_or(&[][..], |args| &args.params);
+        if !args.iter().any(|arg| uses_any(arg, std::slice::from_ref(id))) {
+          return false;
+        }
+        if let Some((parent, alias)) = self.type_alias(block, &reference.type_name) {
+          // A recursive alias has no end.
+          let params = alias.type_params.iter().flat_map(|params| &params.params);
+          return self.inference.spend().is_some()
+            && params.zip(args).any(|(param, arg)| {
+              self.is_whole(block, arg, id) && self.is_whole(parent, &alias.type_ann, &param.name.to_id())
+            });
+        }
+        matches!(name.sym.as_str(), "Awaited" | "Exclude" | "NoInfer" | "NonNullable")
+          && self.is_unresolved(name)
+          && self.is_global_type(block, &name.sym)
+          && self.is_whole(block, &args[0], id)
+      }
+      TsType::TsUnionOrIntersectionType(ty) => {
+        let types = match ty {
+          TsUnionOrIntersectionType::TsIntersectionType(ty) => &ty.types,
+          TsUnionOrIntersectionType::TsUnionType(ty) => &ty.types,
+        };
+        types.iter().any(|ty| self.is_whole(block, ty, id))
+      }
+      _ => false,
+    }
   }
 
   /// Match the type of an argument with the annotation of its parameter.
@@ -308,12 +390,12 @@ impl<'a> Symbols<'a> {
     is_whole: bool,
     found: &mut Candidates,
   ) {
-    let mut used = UsedNames { names, used: vec![] };
-    annotation.visit_with(&mut used);
-    if used.used.is_empty() {
+    let used = used_names(annotation, names);
+    if used.is_empty() {
       return;
     }
     let mut parts: Vec<(&'a TsType, Option<Type>)> = vec![];
+    let mut is_missing = false;
     match (annotation, ty) {
       (TsType::TsInferType(infer), ty) => {
         let id = infer.type_param.name.to_id();
@@ -352,15 +434,17 @@ impl<'a> Symbols<'a> {
         };
         let rest: Vec<_> = union.types.iter().filter(|ty| !is_nullish(ty)).collect();
         if let [rest] = rest.as_slice() {
-          return self.infer(scope, rest, Some(&ty.without_nullish()), names, is_whole, found);
+          return self.infer(
+            scope,
+            rest,
+            Some(&ty.without_nullish().unchecked()),
+            names,
+            is_whole,
+            found,
+          );
         }
         // The type parameter gets the members that the other types do not have.
-        let is_used = |ty: &TsType| {
-          let mut used = UsedNames { names, used: vec![] };
-          ty.visit_with(&mut used);
-          !used.used.is_empty()
-        };
-        let (generic, others): (Vec<_>, Vec<_>) = union.types.iter().partition(|ty| is_used(ty));
+        let (generic, others): (Vec<_>, Vec<_>) = union.types.iter().partition(|ty| uses_any(ty, names));
         if let [generic] = generic.as_slice() {
           let others: Vec<_> = others.into_iter().map(|ty| self.type_of(scope, ty)).collect();
           let is_other = |ty: &Type| others.iter().flatten().any(|other| other.has(ty));
@@ -404,7 +488,16 @@ impl<'a> Symbols<'a> {
             && let Expr::Ident(id) = &*prop.key
             && !prop.computed
           {
-            parts.push((&annotation.type_ann, self.member(ty, &id.sym)));
+            // Nothing follows from a property that the argument does not have.
+            let property = match ty.plain() {
+              Type::Object(scope) => self.find_property(*scope, &id.sym),
+              ty => self.member(ty, &id.sym).map_or(Property::Unknown, Property::Known),
+            };
+            match property {
+              Property::Known(ty) => parts.push((&annotation.type_ann, Some(ty))),
+              Property::Missing => is_missing = true,
+              Property::Unknown => parts.push((&annotation.type_ann, None)),
+            }
           }
         }
       }
@@ -427,8 +520,8 @@ impl<'a> Symbols<'a> {
       self.infer(scope, part, ty.as_ref(), names, false, found);
     }
     // The parts that this does not follow make the parameters unknown.
-    if parts.is_empty() {
-      for id in used.used {
+    if parts.is_empty() && !is_missing {
+      for id in used {
         let candidate = Candidate {
           ty: None,
           is_result: false,
@@ -440,19 +533,10 @@ impl<'a> Symbols<'a> {
   }
 }
 
-/// Whether a result is the type parameter itself or a union with it. It then keeps the literal types of the arguments.
-fn has_whole(ty: &TsType, id: &Id) -> bool {
-  match ty {
-    TsType::TsParenthesizedType(ty) => has_whole(&ty.type_ann, id),
-    TsType::TsTypeRef(TsTypeRef {
-      type_name: TsEntityName::Ident(name),
-      ..
-    }) => name.to_id() == *id,
-    TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
-      union.types.iter().any(|ty| has_whole(ty, id))
-    }
-    _ => false,
-  }
+/// Whether a constraint such as `T extends string` keeps the literal types of the arguments.
+fn has_primitive(constraint: &Type) -> bool {
+  let is_primitive = |ty: &Type| matches!(ty, Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String);
+  constraint.members().iter().any(is_primitive)
 }
 
 /// A type that stands for a constraint when a literal asks whether its type stays.

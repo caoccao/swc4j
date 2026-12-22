@@ -28,7 +28,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::declarations::{Field, FunctionBody, Kind, Names, Shape, concatenate};
+use super::declarations::{Field, FunctionBody, Names, Shape, concatenate};
 use super::flow::address;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::Symbols;
@@ -90,6 +90,25 @@ impl<'a> Symbols<'a> {
   }
 
   fn nested_expression(&mut self, block: usize, expr: &'a Expr, context: &Context) -> Option<Type> {
+    // A literal for `const T` is read like one with `as const`. The type of a name stays the same.
+    let is_literal = matches!(
+      expr,
+      Expr::Array(_) | Expr::Lit(_) | Expr::Object(_) | Expr::Tpl(_) | Expr::Unary(_)
+    );
+    if is_literal
+      && !context.is_constant
+      && let Some(Some(expected)) = &context.expected
+      && expected
+        .members()
+        .iter()
+        .any(|ty| matches!(ty, Type::Parameter(id) if self.inference.const_params.contains(id)))
+    {
+      let context = Context {
+        is_constant: true,
+        ..Default::default()
+      };
+      return self.nested_expression(block, expr, &context).map(Type::fix);
+    }
     let literal = |value| {
       let origin = if context.is_constant {
         Origin::Fixed
@@ -174,9 +193,10 @@ impl<'a> Symbols<'a> {
       Expr::TsInstantiation(e) => self.expression(block, &e.expr, context),
       Expr::TsNonNull(e) => Some(self.expression(block, &e.expr, context)?.without_nullish()),
       Expr::TsSatisfies(e) => {
+        // The code around it only sees the resulting type.
         let context = Context {
           expected: Some(self.type_of(block, &e.type_ann)),
-          ..context.clone()
+          ..Default::default()
         };
         self.expression(block, &e.expr, &context)
       }
@@ -229,13 +249,19 @@ impl<'a> Symbols<'a> {
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
     let mut elements = vec![];
     let mut tail: Option<Option<Type>> = None;
+    let mut optional = 0;
     for element in &array.elems {
       let mut spread = false;
+      // Only the last elements can be missing.
+      optional = 0;
       let types = match element {
         Some(element) if element.spread.is_some() => {
           let source = self.expression(block, &element.expr, context);
           match source.as_ref().and_then(|ty| self.tuple_elements(ty)) {
-            Some(types) => types,
+            Some(types) => {
+              optional = source.map_or(0, |ty| self.optional_elements(&ty));
+              types
+            }
             None => {
               spread = true;
               vec![source.and_then(|ty| self.element(&ty))]
@@ -256,14 +282,10 @@ impl<'a> Symbols<'a> {
       }
     }
     let shape = if context.is_constant || context.is_tuple {
-      let fields = elements.into_iter().enumerate();
       Shape {
-        kind: Kind::Tuple,
-        names: fields
-          .map(|(index, ty)| (index.to_string().into(), Field::Known(ty)))
-          .collect(),
+        optional: if tail.is_some() { 0 } else { optional },
         tail,
-        ..Default::default()
+        ..Shape::tuple(elements)
       }
     } else {
       Shape::array(Type::union(elements.into_iter().chain(tail)))
@@ -355,7 +377,17 @@ impl<'a> Symbols<'a> {
               continue;
             }
             [Type::Other | Type::Any] => return Some(Type::Any),
-            _ => return None,
+            keys => {
+              // Several names, e.g. the possible lengths of a tuple.
+              let mut types = vec![];
+              for key in keys {
+                let Type::Literal(value, _) = key else { return None };
+                types.push(self.member(&ty, &value.name()?));
+              }
+              ty = Type::union(types)?;
+              reference = None;
+              continue;
+            }
           }
         }
         MemberProp::Ident(name) => name.sym.clone(),
@@ -409,7 +441,7 @@ impl<'a> Symbols<'a> {
     match self.expression_type(block, &new.callee)? {
       Type::Global(name) => {
         let args = new.args.as_deref().unwrap_or_default();
-        self.new_global(block, &name, args)
+        self.new_global(block, &name, args, new.type_args.as_deref())
       }
       Type::Object(scope) => self.class_instance(block, scope, new.type_args.as_deref()),
       _ => None,
@@ -606,7 +638,7 @@ impl<'a> Symbols<'a> {
 /// Whether a context keeps the literal types of a value.
 fn is_literal_of(ty: &Type, expected: &Type) -> bool {
   ty.members().iter().all(|ty| {
-    expected.members().iter().any(|expected| match (ty, expected) {
+    expected.members().iter().any(|expected| match (ty, expected.plain()) {
       (Type::Literal(a, _), Type::Literal(b, _)) => std::mem::discriminant(a) == std::mem::discriminant(b),
       (Type::Literal(_, origin), Type::Enum(owner)) => origin.owner() == Some(*owner),
       _ => false,

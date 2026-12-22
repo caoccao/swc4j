@@ -69,23 +69,27 @@ pub enum DiagnosticKind {
   /// A module expression in a script produced by varDeclImports.
   ImportMetaInScript,
   /// Syntax or a requested output spelling that cannot become valid JavaScript.
-  InvalidLiteral(&'static str),
-  /// Code that is only valid in a script, but the output imports the JSX runtime.
-  ScriptOnly(String),
+  Invalid(Cow<'static, str>),
+  /// Code that is only valid in a script, but the output loads the JSX runtime with `import` or `await import()`.
+  ScriptOnly { feature: String, is_module: bool },
 }
 
 impl DiagnosticKind {
   fn msg(&self) -> Cow<'static, str> {
     match self {
       DiagnosticKind::Syntax(error) => error.msg(),
-      DiagnosticKind::InvalidLiteral(message) => (*message).into(),
+      DiagnosticKind::Invalid(message) => message.clone(),
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }
-      DiagnosticKind::ScriptOnly(feature) => format!(
-        "{feature} is not allowed in an ES module, and the import of the JSX runtime makes the file one. CommonJS output loads the runtime with require()"
-      )
-      .into(),
+      DiagnosticKind::ScriptOnly { feature, is_module } => {
+        let reason = if *is_module {
+          "in an ES module, and the import of the JSX runtime makes the file one"
+        } else {
+          "at the top level, because the JSX runtime is loaded with await import() there"
+        };
+        format!("{feature} is not allowed {reason}. CommonJS output loads the runtime with require()").into()
+      }
       DiagnosticKind::ImportMetaInScript => "import.meta cannot be used with varDeclImports".into(),
       DiagnosticKind::ModuleOnly(feature) => format!("{feature} cannot be used in CommonJS output").into(),
       DiagnosticKind::DuplicateExportAssignment => "Duplicate identifier 'export='.".into(),
@@ -139,26 +143,53 @@ impl ParseDiagnostic {
     self.0.range.clone()
   }
 
-  /// Whether this error prevents transpiling. The other errors are ones
-  /// that the parser recovers from.
+  /// Whether this error prevents transpiling, because the output would not be
+  /// valid JavaScript. The parser also recovers from errors in types, which
+  /// disappear, and reports some valid code, such as a static accessor named
+  /// `constructor`, `await` in a parameter decorator, or a label in a static
+  /// block. `output_syntax` checks more.
   pub(crate) fn is_fatal(&self) -> bool {
     let DiagnosticKind::Syntax(kind) = &self.0.kind else {
       return true;
     };
     matches!(
       kind,
-      SyntaxError::EmptyParenExpr
+      SyntaxError::ArgumentsInClassField
+        | SyntaxError::AwaitInFunction
+        | SyntaxError::ConstDeclarationsRequireInitialization
+        | SyntaxError::DuplicateConstructor
+        | SyntaxError::DuplicatedRegExpFlags(..)
+        | SyntaxError::EmptyParenExpr
         | SyntaxError::Expected(..)
+        | SyntaxError::ExportBindingIsString
+        | SyntaxError::GetterParam
+        | SyntaxError::IllegalLanguageModeDirective
         | SyntaxError::InitRequiredForUsingDecl
+        | SyntaxError::InvalidNameInUsingDecl
+        | SyntaxError::LabelledGeneratorOrAsync
         | SyntaxError::LegacyDecimal
         | SyntaxError::LegacyOctal
+        | SyntaxError::NonLastRestParam
         | SyntaxError::NullishCoalescingWithLogicalOp
+        | SyntaxError::PrivateConstructor
+        | SyntaxError::ReservedWordInObjShorthandOrPat
+        | SyntaxError::RestPatInSetter
         | SyntaxError::TS1003
         | SyntaxError::TS1005
+        | SyntaxError::TS1048
         | SyntaxError::TS1085
+        | SyntaxError::TS1105
+        | SyntaxError::TS1107
         | SyntaxError::TS1109
+        | SyntaxError::TS1115
+        | SyntaxError::TS1116
         | SyntaxError::TS2406
+        | SyntaxError::TooManyVarInForInHead
+        | SyntaxError::UnicodeEscapeInRegExpFlags
+        | SyntaxError::UnknownRegExpFlags
         | SyntaxError::UnterminatedStrLit
+        | SyntaxError::UsingDeclNotAllowedForForInLoop
+        | SyntaxError::VarInitializerInForInHead
     )
   }
 

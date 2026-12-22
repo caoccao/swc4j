@@ -367,7 +367,7 @@ pub fn parse(
     )
     .map_err(|(span, message)| {
       ParseDiagnostic::new(
-        DiagnosticKind::InvalidLiteral(message),
+        DiagnosticKind::Invalid(message.into()),
         span_to_range(span),
         &specifier,
         &text,

@@ -17,15 +17,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
-use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
+use swc_common::{BytePos, DUMMY_SP, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Program, Stmt,
-  TsImportEqualsDecl, TsModuleRef,
+  Decl, ExportDecl, Expr, FunctionBody, Ident, ImportDecl, ImportPhase, Lit, Module, ModuleDecl, ModuleItem, Program,
+  Stmt, TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
@@ -65,28 +65,40 @@ impl ParsedSource {
       options.verbatim_module_syntax = true;
     }
     let source_map = crate::source_map_for(&source.specifier, &source.text);
-    // The output of a declaration file is empty, and so are its comments.
-    let comments = if source.media_type.is_declaration() {
-      SingleThreadedComments::default()
-    } else {
-      source.comments.for_emit()
-    };
     let source_comments = if emit_options.remove_comments || source.media_type.is_declaration() {
       vec![]
     } else {
       source.comments.for_emit_vec()
     };
     let annotations = annotated_positions(&source.text, &source_comments);
-    let diagnostics = TransformDiagnostics::default();
-    let program = source.with_marks(|marks| {
-      HANDLER.set(&diagnostics.handler(), || {
-        HELPERS.set(&Helpers::new(false), || {
-          let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
-          run_passes(source, &options, &source_map, &comments, annotated, marks)
+    let run = |awaits: bool| -> Result<_> {
+      // The output of a declaration file is empty, and so are its comments.
+      let comments = if source.media_type.is_declaration() {
+        SingleThreadedComments::default()
+      } else {
+        source.comments.for_emit()
+      };
+      let diagnostics = TransformDiagnostics::default();
+      let program = source.with_marks(|marks| {
+        HANDLER.set(&diagnostics.handler(), || {
+          HELPERS.set(&Helpers::new(false), || {
+            let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
+            run_passes(source, &options, &source_map, &comments, annotated, marks, awaits)
+          })
         })
-      })
-    })?;
-    diagnostics.check(&source_map, &source.text)?;
+      })?;
+      let Some((program, loads_runtime)) = program else {
+        return Ok(None);
+      };
+      diagnostics.check(&source_map, &source.text)?;
+      super::output_syntax::check(&program, source, loads_runtime)?;
+      Ok(Some((program, comments)))
+    };
+    // Only the passes find out whether the output of a script loads something, so that `await (x)` waits.
+    let (program, comments) = match run(false)? {
+      Some(output) => output,
+      None => run(true)?.context("The output of a script has no top-level await")?,
+    };
     place_annotations(&source.program, &annotations, &program, &comments);
     emit(&program, &comments, &source_comments, &source_map, emit_options)
   }
@@ -426,6 +438,10 @@ impl VisitMut for GuardDirectives {
   }
 }
 
+fn has_module_declaration(program: &Program) -> bool {
+  matches!(program, Program::Module(module) if module.body.iter().any(ModuleItem::is_module_decl))
+}
+
 fn into_module(program: Program) -> Module {
   match program {
     Program::Module(module) => module,
@@ -437,6 +453,8 @@ fn into_module(program: Program) -> Module {
   }
 }
 
+/// Returns the program, and whether it is a script that can load the JSX runtime. Returns nothing if the output of a
+/// script can await at the top level, and the script uses the name `await`. It has to run again with `awaits` then.
 fn run_passes(
   source: &ParsedSourceInner,
   options: &TranspileOptions,
@@ -444,22 +462,24 @@ fn run_passes(
   comments: &SingleThreadedComments,
   annotated: HashSet<BytePos>,
   marks: &Marks,
-) -> Result<Program> {
+  awaits: bool,
+) -> Result<Option<(Program, bool)>> {
   let mut program = (*source.program).clone();
   let script = program.is_script();
-  if super::block_functions::keep_in_blocks(&mut program) && source.scope_analysis {
-    program.visit_mut_with(&mut super::jsx::ClearContexts);
-    marks.resolve(&mut program);
+  if awaits {
+    program.visit_mut_with(&mut super::top_level_await::TopLevelAwait);
   }
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
   }
   let mut module = into_module(program);
+  // SWC also stores a script with an alias such as `import K = N.k` as a module.
+  let is_script = !module.body.iter().any(super::block_functions::is_es_declaration);
   if source.media_type.is_declaration() {
     check_parse_diagnostics(source, options.module_kind.unwrap_or(ModuleKind::Esm))?;
     module.body.clear();
     module.shebang = None;
-    return Ok(Program::Module(module));
+    return Ok(Some((Program::Module(module), false)));
   }
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
@@ -468,7 +488,7 @@ fn run_passes(
   if let Some(runtime) = jsx {
     // The diagnostic carries the span of the comment.
     let Some((directives, classic)) = super::jsx::read_factories(&module, comments, runtime, marks.top_level)? else {
-      return Ok(Program::Module(module));
+      return Ok(Some((Program::Module(module), false)));
     };
     jsx_directives = Some(directives);
     factories = Some(classic);
@@ -527,6 +547,7 @@ fn run_passes(
     module = into_module(program);
   }
   let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
+  let block_functions = super::block_functions::BlockFunctions::find(&module, unresolved);
   let mut host_names = super::names::HostNames::new(unresolved);
   if options.var_decl_imports
     || source.media_type.is_typed()
@@ -641,8 +662,30 @@ fn run_passes(
   } else {
     Default::default()
   };
+  // The variables that tell whether the aliases in exports have a value.
+  let mut owns = HashMap::new();
+  if kind == ModuleKind::Cjs && !possible_values.is_empty() {
+    for item in &module.body {
+      let name = match item {
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if import.is_export => &import.id.sym,
+        ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => match &*export.expr {
+          Expr::Ident(id) => &id.sym,
+          _ => continue,
+        },
+        _ => continue,
+      };
+      if let Some(first) = possible_values.get(name) {
+        let own = owns.get(first).cloned().unwrap_or_else(|| {
+          let name = super::names::reserve(&mut host_names.names, "_own");
+          Ident::new_private(name, DUMMY_SP)
+        });
+        owns.insert(first.clone(), own.clone());
+        owns.insert(name.clone(), own);
+      }
+    }
+  }
   let mut references = if kind == ModuleKind::Cjs {
-    cjs::lower_assignments(module, unresolved, &object, &possible_values)
+    cjs::lower_assignments(module, unresolved, &object, &owns)
   } else {
     Default::default()
   };
@@ -700,15 +743,25 @@ fn run_passes(
     program.visit_mut_with(&mut super::possible_aliases::PossibleAliases {
       members: &possible_members,
       object: &object,
+      owns: &owns,
+      receiver: super::names::reserve(&mut host_names.names, "_object"),
     });
   }
   if options.decorators != DecoratorsTranspileOption::None {
-    host_names.protect_intrinsics(&mut program, kind == ModuleKind::Esm);
+    // The output of a script can also run as one, unless the options ask for a module.
+    let is_module = kind == ModuleKind::Esm && (!is_script || options.module_kind.is_some());
+    host_names.protect_intrinsics(&mut program, is_module);
   }
+  // Whether the generated code compares the name of a function.
+  let mut has_names = possible_members
+    .values()
+    .flatten()
+    .any(|value| matches!(value, Lit::Str(_)));
   if !syntax.blocks.is_empty() || !syntax.proto_members.is_empty() {
     let exports = super::names::reserve(&mut host_names.names, "_exports");
     let mut exports = super::namespaces::NamespaceExports::new(&syntax, &object, exports);
     program.visit_mut_with(&mut exports);
+    has_names |= exports.has_names;
   }
   // Neither import defer nor import source has a binding-free ES form.
   if !phase_imports.is_empty() && kind == ModuleKind::Esm {
@@ -782,11 +835,20 @@ fn run_passes(
       marks.unresolved,
     ));
   }
-  if !jsx_syntax.proto_attrs.is_empty() {
-    program.visit_mut_with(&mut super::jsx::ProtoAttributes(&jsx_syntax.proto_attrs));
+  if !jsx_syntax.special_attrs.is_empty() {
+    program.visit_mut_with(&mut super::jsx::SpecialAttributes(&jsx_syntax.special_attrs));
   }
   if jsx.is_some() || options.decorators != DecoratorsTranspileOption::None {
     host_names.rename_helpers(&mut program);
+  }
+  // The import of the JSX runtime turns a script into a module, or into the body of an async function.
+  if !awaits
+    && is_script
+    && automatic
+    && has_module_declaration(&program)
+    && super::top_level_await::has_await(&source.program)
+  {
+    return Ok(None);
   }
   if jsx.is_some()
     && let Some(error) = &import_error
@@ -801,14 +863,17 @@ fn run_passes(
   }
   let factories = factories.as_ref().filter(|_| !automatic);
   super::jsx::check_references(&program, &jsx_syntax, factories, kind == ModuleKind::Esm);
-  super::output_syntax::check(&program, source, script && jsx.is_some())?;
   prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
+  block_functions.unite(&mut program);
   program.mutate((fixer(Some(comments)), hygiene()));
+  if has_names {
+    super::namespaces::BuiltInNames::update(&mut program);
+  }
   host_names.restore_globals(&mut program);
   // Apply the guard to the final statements, after stripping and fixing.
   if !syntax.directives.is_empty() {
     program.mutate(visit_mut_pass(GuardDirectives(syntax.directives)));
   }
-  Ok(program)
+  Ok(Some((program, is_script && automatic)))
 }

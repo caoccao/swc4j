@@ -735,16 +735,470 @@ fn test_alias_with_unrelated_names() {
 }
 
 #[test]
+fn test_alias_keys_from_callbacks() {
+  check_aliases(&[
+    (
+      r#"const k = ["x"].filter(v => v === "x")[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = ["x"].find(v => v === "x")!; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = ["x"].findLast(v => v === "x")!; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = ["x"].filter((v): boolean => v === "x")[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = ["x"].filter(v => v !== "z")[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = ["x"].filter(Boolean)[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = ["x"].filter(function (v) {return v === "x"})[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = ["x"].filter(v => {if (v === "x") return true; return false})[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = [1].map<"x">(() => "x")[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = [1].map<string>(() => "x" as const)[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = [1].map(() => "x")[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = [1].flatMap(() => ["x" as const])[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = (["x"] as const).reduce((a, b) => a); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = (["x" as "x" | "z"] as const).reduce((a, b) => a); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = (["x"] as const).reduceRight((a, b) => a); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = ["x"].reduce((a, b) => a, "x" as const); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = [1].reduce<"x">(a => a, "x"); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = [["x"] as const].flat()[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = [...(["x"] as const).values()][0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = Array.from([1], () => "x" as const)[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_from_maps() {
+  check_aliases(&[
+    (
+      r#"const k = new Map([["a", "x"]] as const).get("a")!; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = new Map([["a", "x"]]).get("a")!; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = new Map<string, "x">().get("a")!; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const m: ReadonlyMap<string, "x"> = new Map(); const k = [...m.values()][0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = [...new Map([["x", 1]] as const).keys()][0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = [...new Set<"x">().values()][0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_from_tuple_lengths() {
+  check_aliases(&[
+    (
+      r#"const a = [1] as const; const k = (["z", "x"] as const)[a.length]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const a = [1]; const k = (["z", "x"] as const)[a.length]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = (["x", "z"] as const)[([] as const).length]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const a: [1?] = []; const k = (["x", "z"] as const)[a.length]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const a: [1?] = []; const k = (["x", "x"] as const)[a.length]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const a: [1, ...1[]] = [1]; const k = (["z", "x"] as const)[a.length]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const a = [1] as const; const k = "x" as typeof a.length extends 1 ? "x" : "z"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = "x" as [1, 2] extends [1] ? "z" : "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_from_object_functions() {
+  check_aliases(&[
+    (
+      r#"const k = Object.assign([], ["x"] as const)[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = Object.assign({}, ["x"] as const)[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = Object.assign(["z"], ["x"] as const)[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = Object.assign([], ["x"])[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = Object.freeze({a: "x"}).a; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = Object.freeze({a: "x"} satisfies {a: string}).a; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const o = {a: "x"}; const k = Object.freeze(o).a; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k = Object.freeze({a: "x"} satisfies {a: "x" | "z"}).a; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_open_strings() {
+  check_aliases(&[
+    (
+      r#"const o = {key: "x"} satisfies {key: "x" | (string & {})}; const k = o.key; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const o = {key: "x"} satisfies {key: "x" | string}; const k = o.key; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const o = {key: "x"} satisfies {key: string & {}}; const k = o.key; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"const k: Extract<"x" | (string & {}), "x"> = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (r#"const k = "x" as "x" & {}; class F {static [k]() {}}"#, "x", true),
+    (
+      r#"const k = "x" as "x" & (string & {}); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = "x" as "x" | (string & {}); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_conditional_types() {
+  check_aliases(&[
+    (
+      r#"type K = "x" extends string ? "x" : "z"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"type K = "x"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = "a" extends string ? "x" : "z"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = "x" extends "x" ? "x" : "z"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = "x" extends unknown ? "x" : "z"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = "x" extends number ? "z" : "x"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = ["x"] extends [string] ? "x" : "z"; const k: K = "x"; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"type K = "x" extends string ? {k: "x"} : 1; const o: K = {k: "x"}; const k = o.k; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"type K<T> = T extends string ? T : never; const k: K<"x"> = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K<T> = "x" extends string ? "x" : T; const k: K<1> = "x"; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type K = "x" extends string ? "x" : "z"; const k = "x" as K & string; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"type A = {k: "x"}; type K = A extends object ? A : never; const k = (null! as K).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type D<A> = A extends {k: infer U} ? U : "x"; const k = null! as D<1[]>; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_nested_intersections() {
+  check_aliases(&[
+    (
+      r#"const k = (null! as ({k: "x"; q: 1} & {q: 2}) & {q: never}).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = (null! as {q: never} & ({k: "x"; q: 1} & {q: 2})).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"const k = (null! as {k: "x"; q: 1} & {q: 2} & {q: never}).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type I = {k: "x"; q: 1} & {q: 2}; const k = (null! as I & {q: never}).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type I<T> = {k: T; q: 1} & {q: 2}; const k = (null! as I<"x"> & {q: never}).k; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_from_generic_calls() {
+  check_aliases(&[
+    (
+      r#"type I<T> = T; function id<T>(v: T): I<T> {return v} const k = id("x"); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type I<T> = T; function id<T>(v: T): I<T> {return v} const k = id(id("x")); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type I<T> = T; type J<T> = I<I<T>>; function id<T>(v: T): J<T> {return v} const k = id("x"); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"type L<T> = T[]; function f<T>(v: T): L<T> {return [v]} const k = f("x")[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"type C<T> = T extends string ? T : never; function f<T>(v: T): C<T> {return v as any} const k = f("x"); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"function f<T>(v: T): Exclude<T, 1> {return v as any} const k = f("x"); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"function f<T>(v: T): NonNullable<T> {return v!} const k = f("x"); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"function f<T, const U = 0>(v: T): T[] {return [v]} const k = f("x")[0]; class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"function f<const T, U = 0>(v: T): T[] {return [v]} const k = f("x")[0]; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"function f<const T, U>(v: {a: T; b: U}): U {return v.b} const k = f({a: "z", b: "x"}); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"function f<const T, U>(v: {a: T; b: U}): T {return v.a} const k = f({a: "x", b: "z"}); class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+    (
+      r#"function f<const T>(v: {a: T}): T {return v.a} const s = "x"; const k = f({a: s}); class F {static [k]() {}}"#,
+      "x",
+      false,
+    ),
+    (
+      r#"function f<T extends "x" | "z">(v: {a: T}): T {return v.a} let k = f({a: "x"}) satisfies string; class F {static [k]() {}}"#,
+      "x",
+      true,
+    ),
+  ]);
+}
+
+#[test]
 fn test_alias_with_unknown_names() {
   let import = "import {k} from './k'; class B {static get x() {throw 1}} class F extends B {static [k]() {}} namespace F {export interface x {}}";
-  let read = "Object.getOwnPropertyDescriptor(F, \"x\") ? F.x : void 0;";
-  // No inherited getter runs.
+  let own = "Object.getOwnPropertyDescriptor(F, \"x\")";
+  // No inherited getter runs. An ES module has to export something.
   for (rest, expected) in [
-    ("import V = F.x; export default V;", format!("const V = {read}")),
-    ("export import V = F.x;", format!("export const V = {read}")),
+    (
+      "import V = F.x; export default V;",
+      format!("const V = {own} ? F.x : void 0;"),
+    ),
+    (
+      "export import V = F.x;",
+      format!("export const V = {own} ? F.x : void 0;"),
+    ),
     (
       "namespace N {export import V = F.x} import W = N.V; export {W};",
-      format!("N.V = {read}"),
+      format!("if ({own}) N.V = F.x;"),
+    ),
+    (
+      "namespace N {export import V = F.x} import W = N.V; export {W};",
+      "const W = Object.getOwnPropertyDescriptor(N, \"V\") ? N.V : void 0;".into(),
     ),
     (
       "namespace N {import V = F.x; export const v = V}",
@@ -755,8 +1209,63 @@ fn test_alias_with_unknown_names() {
     assert!(js.contains(&expected), "{rest}\n{js}");
   }
   let js = transpile(&format!("const Object = 1; {import} import V = F.x; export default V;"));
+  assert!(js.contains(&format!("globalThis.{own} ? F.x : void 0;")), "{js}");
+}
+
+#[test]
+fn test_alias_with_unknown_names_in_commonjs() {
+  let class = "import m = require('m'); class F {static [m.k]() {}} namespace F {export interface x {}}";
+  let own = "_own = Object.getOwnPropertyDescriptor(F, \"x\"), V = _own ? F.x : void 0;";
+  // The export depends on the property, not on its value.
+  for (rest, expected) in [
+    (
+      "import V = F.x; export = V;",
+      format!("const {own}\nif (_own) module.exports = V;"),
+    ),
+    (
+      "export import V = F.x;",
+      format!("const {own}\nif (_own) exports.V = V;"),
+    ),
+    (
+      "eval('V'); import V = F.x; export = V;",
+      format!("var {own}\nif (_own) module.exports = V;"),
+    ),
+    (
+      "const _own = 1; import V = F.x; export = V;",
+      "if (_own1) module.exports = V;".into(),
+    ),
+  ] {
+    let js = transpile(&format!("{class} {rest}"));
+    assert!(js.contains(&expected), "{rest}\n{js}");
+  }
+  let js = transpile(&format!("{class} export import __proto__ = F.x;"));
   assert!(
-    js.contains("globalThis.Object.getOwnPropertyDescriptor(F, \"x\") ? F.x : void 0;"),
+    js.contains("if (_own) Object.defineProperty(exports, \"__proto__\""),
+    "{js}"
+  );
+  // A getter can return another object each time, so the object is only read once.
+  let class = class
+    .replace("namespace F", "export namespace F")
+    .replace("class F", "namespace A {export class F")
+    + "}";
+  for (rest, expected) in [
+    (
+      "import V = A.F.x; export = V;",
+      "const _object = A.F, _own = Object.getOwnPropertyDescriptor(_object, \"x\"), V = _own ? _object.x : void 0;",
+    ),
+    (
+      "namespace N {export import V = A.F.x} export = N;",
+      "const _object = A.F;\n    if (Object.getOwnPropertyDescriptor(_object, \"x\")) N.V = _object.x;",
+    ),
+  ] {
+    let js = transpile(&format!("{class} {rest}"));
+    assert!(js.contains(expected), "{rest}\n{js}");
+  }
+  let js = transpile(
+    "import {k} from './k'; namespace A {export class F {static [k]() {}} export namespace F {export interface x {}}} import V = A.F.x; export {V};",
+  );
+  assert!(
+    js.contains("const V = ((_object)=>Object.getOwnPropertyDescriptor(_object, \"x\") ? _object.x : void 0)(A.F);"),
     "{js}"
   );
 }

@@ -225,8 +225,11 @@ pub(crate) enum Kind {
   Class,
   /// All bases describe the same object.
   Intersection,
+  /// Its elements are pairs of keys and values.
+  Map,
   /// An object literal, its type, or an interface.
   Object,
+  Set,
   Tuple,
 }
 
@@ -246,6 +249,8 @@ pub(crate) struct Shape<'a> {
   pub is_open: bool,
   pub kind: Kind,
   pub names: BTreeMap<Atom, Field<'a>>,
+  /// The number of the last elements of a tuple that can be missing.
+  pub optional: usize,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Option<Type>>,
 }
@@ -259,9 +264,40 @@ impl<'a> Shape<'a> {
     }
   }
 
+  pub fn is_list(&self) -> bool {
+    matches!(self.kind, Kind::Array | Kind::Tuple)
+  }
+
+  /// An object that something can iterate, whose other members are not known.
+  pub fn iterable(element: Option<Type>) -> Self {
+    Self {
+      element: Some(element),
+      is_open: true,
+      ..Default::default()
+    }
+  }
+
   pub fn object() -> Self {
     Self {
       kind: Kind::Object,
+      ..Default::default()
+    }
+  }
+
+  pub fn set(element: Option<Type>) -> Self {
+    Self {
+      kind: Kind::Set,
+      ..Self::iterable(element)
+    }
+  }
+
+  pub fn tuple(elements: impl IntoIterator<Item = Option<Type>>) -> Self {
+    let elements = elements.into_iter().enumerate();
+    Self {
+      kind: Kind::Tuple,
+      names: elements
+        .map(|(index, ty)| (index.to_string().into(), Field::Known(ty)))
+        .collect(),
       ..Default::default()
     }
   }
@@ -360,6 +396,10 @@ pub(crate) struct Inference<'a> {
   /// Whether an object is assignable to another one.
   pub(super) assignable: HashMap<(usize, usize), Option<bool>>,
   assigned: HashMap<Node, Option<Type>>,
+  /// The checked types of the conditional types around some scopes.
+  pub(super) checked: HashMap<usize, Type>,
+  /// The type parameters such as `const T`.
+  pub(super) const_params: HashSet<Id>,
   depth: usize,
   enum_members: HashMap<usize, Vec<Type>>,
   enums: HashMap<usize, Vec<(usize, &'a TsEnumDecl)>>,
@@ -1018,7 +1058,7 @@ impl<'a> Symbols<'a> {
 
   /// The type of a member, which can come from a base class or an interface.
   pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
-    match ty {
+    match ty.plain() {
       Type::Any | Type::Auto => Some(Type::Any),
       Type::Function(_) => function_member(name),
       Type::Global(global) => self.global_member(global, name),
@@ -1029,14 +1069,13 @@ impl<'a> Symbols<'a> {
         Type::union(types)
       }
       ty if ty.is_nullish() => None,
-      Type::Enum(_)
-      | Type::Literal(..)
-      | Type::Method(..)
-      | Type::NonPrimitive
-      | Type::Number
-      | Type::Other
-      | Type::String
-      | Type::Symbol => Some(Type::Other),
+      ty @ (Type::Literal(..) | Type::Number | Type::String) => {
+        let base = ty.base();
+        Some(self.primitive_member(&base, name))
+      }
+      Type::Enum(_) | Type::Method(..) | Type::NonPrimitive | Type::Opaque(_) | Type::Other | Type::Symbol => {
+        Some(Type::Other)
+      }
     }
   }
 
@@ -1065,8 +1104,15 @@ impl<'a> Symbols<'a> {
       match shape.kind {
         Kind::Array if is_index => return shape.element.clone(),
         Kind::Tuple if shape.tail.is_some() && is_index => return shape.tail.clone(),
+        Kind::Tuple if name == "length" && shape.tail.is_none() && !shape.is_open => {
+          let lengths = shape.names.len() - shape.optional..=shape.names.len();
+          return Some(Type::union(
+            lengths.map(|length| Some(Type::fixed(Literal::number(length as f64)))),
+          ));
+        }
         Kind::Array | Kind::Tuple if name == "length" => return Some(Some(Type::Number)),
-        Kind::Array | Kind::Tuple if super::library::is_list_method(name) => {
+        Kind::Map | Kind::Set if name == "size" => return Some(Some(Type::Number)),
+        kind if super::library::is_method(kind, name) => {
           return Some(Some(Type::Method(scope, name.clone())));
         }
         _ => {}
@@ -1190,13 +1236,49 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// A member of an intersection has all types that its parts give it.
+  /// The type of a property that an object declares by its name, not by an index signature or as an element of an array.
+  pub(super) fn explicit_property(&mut self, scope: usize, name: &Atom) -> Property {
+    let is_index = name.parse::<usize>().is_ok();
+    let mut is_indexed = false;
+    for scope in self.lineage(scope) {
+      let Some(shape) = self.inference.shapes.get(&scope) else {
+        continue;
+      };
+      if shape.names.contains_key(name) {
+        return self.find_property(scope, name);
+      }
+      is_indexed |= shape.index.is_some() || (is_index && shape.is_list());
+    }
+    if is_indexed {
+      Property::Missing
+    } else {
+      self.find_property(scope, name)
+    }
+  }
+
+  /// A member of an intersection has all types that its parts give it. An index only counts if no part has its name.
   fn shared_property(&mut self, scope: usize, name: &Atom) -> Property {
+    match self.combined_property(scope, name, Self::explicit_property) {
+      Property::Missing => self.combined_property(scope, name, Self::find_property),
+      property => property,
+    }
+  }
+
+  fn combined_property(
+    &mut self,
+    scope: usize,
+    name: &Atom,
+    find: impl Fn(&mut Self, usize, &Atom) -> Property,
+  ) -> Property {
     let mut shared: Option<Type> = None;
     for part in self.parts(scope) {
-      match self.find_property(part, name) {
+      match find(self, part, name) {
         Property::Known(ty) => {
           let ty = match shared {
+            // A call uses the first of several methods, but one of the arrays can be `readonly`.
+            Some(known @ Type::Method(..)) if matches!(ty, Type::Method(..)) => {
+              (!super::library::is_mutating(name)).then_some(known)
+            }
             Some(known) => self.intersection([Some(known), Some(ty)]),
             None => Some(ty),
           };
@@ -1247,7 +1329,11 @@ impl<'a> Symbols<'a> {
           ClassMember::AutoAccessor(accessor) => (&accessor.type_ann, accessor.value.as_deref(), false),
           ClassMember::ClassProp(prop) => {
             if let Some(annotation) = &prop.type_ann {
-              let ty = self.type_of(block, &annotation.type_ann);
+              let mut ty = self.type_of(block, &annotation.type_ann);
+              if annotation.type_ann.is_ts_conditional_type() {
+                // TypeScript applies the type of `this` to such a member, which reads the type again.
+                ty = ty.map(Type::unchecked);
+              }
               return optional(ty, prop.is_optional);
             }
             (&prop.type_ann, prop.value.as_deref(), prop.readonly)
@@ -1328,7 +1414,9 @@ impl<'a> Symbols<'a> {
   }
 
   pub(super) fn copy_object(&mut self, ty: &Type, includes: impl Fn(&Atom) -> bool) -> Option<Type> {
-    let Type::Object(scope) = ty else { return None };
+    let Type::Object(scope) = ty.plain() else {
+      return None;
+    };
     let shape = self.copyable_shape(*scope)?;
     let names = shape.names.iter().filter(|(name, _)| includes(name));
     let shape = Shape {
@@ -1343,8 +1431,8 @@ impl<'a> Symbols<'a> {
 
   /// The properties of an object that is copied into another one.
   pub(super) fn spread(&mut self, source: Option<Type>, shape: &mut Shape<'a>, is_constant: bool) {
-    let source = match source {
-      Some(Type::Object(scope)) => self.copyable_shape(scope),
+    let source = match source.as_ref().map(Type::plain) {
+      Some(Type::Object(scope)) => self.copyable_shape(*scope),
       _ => None,
     };
     let Some(source) = source else {
@@ -1390,7 +1478,7 @@ impl<'a> Symbols<'a> {
 
   /// The type of each value that `for...of` reads.
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
-    let scope = match ty {
+    let scope = match ty.plain() {
       Type::Any | Type::Auto => return Some(Type::Any),
       Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
       Type::Object(scope) => *scope,
@@ -1423,7 +1511,9 @@ impl<'a> Symbols<'a> {
 
   /// The types of all elements of a tuple, if it has a fixed length.
   pub(super) fn tuple_elements(&mut self, ty: &Type) -> Option<Vec<Option<Type>>> {
-    let Type::Object(scope) = ty else { return None };
+    let Type::Object(scope) = ty.plain() else {
+      return None;
+    };
     let shape = self.inference.shapes.get(scope)?;
     if shape.kind != Kind::Tuple || shape.is_open || shape.tail.is_some() || shape.names.len() > MAX_TYPES {
       return None;
@@ -1432,9 +1522,19 @@ impl<'a> Symbols<'a> {
     Some(names.iter().map(|name| self.property(*scope, name)).collect())
   }
 
+  /// The number of the last elements of a tuple that can be missing.
+  pub(super) fn optional_elements(&self, ty: &Type) -> usize {
+    match ty.plain() {
+      Type::Object(scope) => self.inference.shapes.get(scope).map_or(0, |shape| shape.optional),
+      _ => 0,
+    }
+  }
+
   /// The elements of an array after the first ones.
   fn rest(&mut self, ty: &Type, start: usize) -> Option<Type> {
-    let Type::Object(scope) = ty else { return None };
+    let Type::Object(scope) = ty.plain() else {
+      return None;
+    };
     let shape = self.inference.shapes.get(scope)?;
     match shape.kind {
       Kind::Array => Some(ty.clone()),
@@ -1447,6 +1547,7 @@ impl<'a> Symbols<'a> {
           is_open: shape.is_open,
           kind: Kind::Tuple,
           names: names.collect(),
+          optional: shape.optional.min(shape.names.len().saturating_sub(start)),
           tail: shape.tail.clone(),
           ..Default::default()
         };
@@ -1708,13 +1809,12 @@ impl<'a> Symbols<'a> {
         let Pat::Ident(id) = body.params().get(index).copied()? else {
           return Some((index, None));
         };
-        let [returned] = flow.returns.as_slice() else {
-          return None;
+        let is_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
+        let ends = !is_expr && flow.end != UNREACHABLE;
+        let returned = match flow.returns.as_slice() {
+          [returned] if !flow.returns_nothing && !ends => *returned,
+          _ => return Some((index, None)),
         };
-        if flow.returns_nothing || flow.end != UNREACHABLE && !matches!(body, FunctionBody::Arrow(_)) {
-          return Some((index, None));
-        }
-        let returned = *returned;
         let ty = self.refined_type(signature.block, &id.to_id(), returned)?;
         Some((index, ty))
       }

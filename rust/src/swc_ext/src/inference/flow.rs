@@ -24,8 +24,9 @@
 //! namespace and initialized class field has paths of its own. The body of a
 //! function is only read when its result matters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
@@ -202,7 +203,15 @@ pub(crate) struct Graph<'a> {
   /// The assignments in each `try` block or handler by their variables.
   pub thrown: Vec<HashMap<Id, Vec<Node>>>,
   assigned: Mentions,
+  /// The variables that the value of each constant in a condition tests.
+  constants: HashMap<Id, HashSet<Id>>,
+  /// The constants that stand for a condition about a variable, such as `const isX = k === "x"`.
+  dependents: HashMap<(Id, Part), Vec<Id>>,
   tested: Mentions,
+  /// The conditions that use a constant about a variable, for the variables that something reads.
+  tested_by_constants: HashMap<(usize, Id, Part), Rc<[Node]>>,
+  /// The same for a list of constants, which many variables can share.
+  tested_constants: HashMap<(usize, Vec<Id>), Rc<[Node]>>,
 }
 
 impl Default for Graph<'_> {
@@ -227,7 +236,11 @@ impl Default for Graph<'_> {
       switches: vec![],
       thrown: vec![],
       assigned: HashMap::new(),
+      constants: HashMap::new(),
+      dependents: HashMap::new(),
       tested: HashMap::new(),
+      tested_by_constants: HashMap::new(),
+      tested_constants: HashMap::new(),
     }
   }
 }
@@ -275,13 +288,53 @@ impl<'a> Graph<'a> {
   /// Record that a condition tests a variable.
   pub fn add_tested(&mut self, id: Id, part: Part, node: Node) {
     let container = self.steps[node].container;
-    if part != Part::All {
-      self.tested.entry((container, id.clone(), part)).or_default().push(node);
+    for part in with_all(part) {
+      let nodes = self.tested.entry((container, id.clone(), part)).or_default();
+      if nodes.last() != Some(&node) {
+        nodes.push(node);
+      }
     }
-    let nodes = self.tested.entry((container, id, Part::All)).or_default();
-    if nodes.last() != Some(&node) {
-      nodes.push(node);
+  }
+
+  /// Record that the value of a constant tests variables.
+  pub fn add_constant(&mut self, constant: &Id, tested: Vec<(Id, Part)>) {
+    for (id, part) in tested {
+      for part in with_all(part) {
+        let constants = self.dependents.entry((id.clone(), part)).or_default();
+        if constants.last() != Some(constant) {
+          constants.push(constant.clone());
+        }
+      }
+      self.constants.entry(constant.clone()).or_default().insert(id);
     }
+  }
+
+  /// Whether the value of a constant still has to be read. Each one is read once, however many conditions use it.
+  pub fn is_new_constant(&mut self, constant: &Id) -> bool {
+    let is_new = !self.constants.contains_key(constant);
+    self.constants.entry(constant.clone()).or_default();
+    is_new
+  }
+
+  /// The variables that an expression tests, including the ones behind constants.
+  pub fn tested_variables(&self, tested: Vec<(Id, Part)>) -> HashSet<Id> {
+    let mut next: Vec<_> = tested.into_iter().map(|(id, _)| id).collect();
+    let mut found = HashSet::new();
+    while let Some(id) = next.pop() {
+      if !found.contains(&id) {
+        next.extend(self.constants.get(&id).into_iter().flatten().cloned());
+        found.insert(id);
+      }
+    }
+    found
+  }
+
+  /// The number of entries for the variables in conditions.
+  #[cfg(test)]
+  pub fn mentions(&self) -> usize {
+    let tested: usize = self.tested.values().map(Vec::len).sum();
+    let dependents: usize = self.dependents.values().map(Vec::len).sum();
+    tested + dependents
   }
 
   pub fn finish_loop(&mut self, node: Node) {
@@ -309,10 +362,58 @@ impl<'a> Graph<'a> {
     }
   }
 
-  fn is_tested(&self, container: usize, (id, path): &Reference, range: Range<Node>) -> bool {
-    let has = |part| {
-      let nodes = self.tested.get(&(container, id.clone(), part));
-      nodes.is_some_and(|nodes| !nodes_in(nodes, &range).is_empty())
+  /// The conditions that use a constant about a variable. Nothing adds steps to a container that something reads.
+  fn constant_conditions(&mut self, key: &(usize, Id, Part)) -> Rc<[Node]> {
+    if let Some(nodes) = self.tested_by_constants.get(key) {
+      return nodes.clone();
+    }
+    let (container, id, part) = key;
+    let mut found = HashSet::new();
+    let mut next: Vec<&Id> = self
+      .dependents
+      .get(&(id.clone(), part.clone()))
+      .into_iter()
+      .flatten()
+      .collect();
+    while let Some(constant) = next.pop() {
+      if found.insert(constant) {
+        next.extend(
+          self
+            .dependents
+            .get(&(constant.clone(), Part::All))
+            .into_iter()
+            .flatten(),
+        );
+      }
+    }
+    let mut constants: Vec<Id> = found.into_iter().cloned().collect();
+    constants.sort_unstable();
+    let shared = (*container, constants);
+    let nodes = match self.tested_constants.get(&shared) {
+      Some(nodes) => nodes.clone(),
+      None => {
+        let mentions = shared.1.iter().map(|id| (*container, id.clone(), Part::All));
+        let mut nodes: Vec<Node> = mentions
+          .filter_map(|mention| self.tested.get(&mention))
+          .flatten()
+          .copied()
+          .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let nodes: Rc<[Node]> = nodes.into();
+        self.tested_constants.insert(shared, nodes.clone());
+        nodes
+      }
+    };
+    self.tested_by_constants.insert(key.clone(), nodes.clone());
+    nodes
+  }
+
+  fn is_tested(&mut self, container: usize, (id, path): &Reference, range: Range<Node>) -> bool {
+    let mut has = |part| {
+      let key = (container, id.clone(), part);
+      let is_tested = |nodes: &[Node]| !nodes_in(nodes, &range).is_empty();
+      self.tested.get(&key).is_some_and(|nodes| is_tested(nodes)) || is_tested(&self.constant_conditions(&key))
     };
     match path.first() {
       Some(name) => has(Part::Member(name.clone())) || has(Part::Computed),
@@ -321,7 +422,7 @@ impl<'a> Graph<'a> {
   }
 
   /// The step before this one, or before the statement that it completes, if it does not affect a variable. An assignment to it in the same sequence comes first.
-  pub fn previous(&self, node: Node, reference: &Reference) -> Option<Node> {
+  pub fn previous(&mut self, node: Node, reference: &Reference) -> Option<Node> {
     let step = &self.steps[node];
     let range = match step.event {
       Event::Assignment { .. } | Event::Call(..) => {
@@ -338,9 +439,12 @@ impl<'a> Graph<'a> {
       Event::Loop(_) => node + 1..step.bound,
       Event::Start | Event::Unreachable => return None,
     };
-    let is_affected = self.is_tested(step.container, reference, range.clone())
-      || self.last_assigned(step.container, reference, range, |_| true).is_some();
-    (!is_affected).then_some(step.before)
+    let (container, before) = (step.container, step.before);
+    let is_affected = self
+      .last_assigned(container, reference, range.clone(), |_| true)
+      .is_some()
+      || self.is_tested(container, reference, range);
+    (!is_affected).then_some(before)
   }
 }
 
@@ -353,6 +457,12 @@ pub(crate) fn reference_expr(mut expr: &Expr) -> &Expr {
       _ => return expr,
     };
   }
+}
+
+/// A member is also a part of the whole variable.
+fn with_all(part: Part) -> impl Iterator<Item = Part> {
+  let other = (part != Part::All).then_some(part);
+  other.into_iter().chain([Part::All])
 }
 
 /// The part of a sorted list that is in a range.

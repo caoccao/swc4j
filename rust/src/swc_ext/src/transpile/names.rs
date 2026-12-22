@@ -25,7 +25,6 @@ use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::jsx::has_use_strict;
-use crate::symbols::for_each_child;
 use crate::type_only::HoistedVars;
 
 pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
@@ -283,7 +282,7 @@ impl HelperGlobals<'_> {
     }
     names.extend(vars.0.iter().map(Ident::to_id));
     if !self.strict {
-      names.extend(block_functions(stmts));
+      names.extend(super::block_functions::hoisted(stmts));
     }
     names
   }
@@ -327,26 +326,6 @@ fn block_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
     _ => None,
   });
   decls.flat_map(declared_names).collect()
-}
-
-/// Outside of strict mode, a function in a block can also assign a variable of the enclosing function. `block_functions` changes the ones for which another declaration prevents this.
-fn block_functions<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
-  fn collect(stmt: &Stmt, names: &mut Vec<Id>) {
-    for_each_child(stmt, &mut |stmt| {
-      if let Stmt::Decl(Decl::Fn(function)) = stmt
-        && !function.function.is_async
-        && !function.function.is_generator
-      {
-        names.push(function.ident.to_id());
-      }
-      collect(stmt, names);
-    });
-  }
-  let mut names = vec![];
-  for stmt in stmts {
-    collect(stmt, &mut names);
-  }
-  names
 }
 
 fn head_names(head: &ForHead) -> Vec<Id> {

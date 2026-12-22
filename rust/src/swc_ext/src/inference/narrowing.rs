@@ -32,7 +32,7 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::builder::{MAX_ALIASES, is_logical_assignment};
+use super::builder::is_logical_assignment;
 use super::declarations::{Property, Value, VariableKind, is_undefined, pattern_annotation};
 use super::flow::{Assigned, Event, Node, Paths, Place, Reference, Test, UNREACHABLE, reference_expr};
 use super::types::{Literal, Type};
@@ -40,6 +40,10 @@ use crate::symbols::{MemberName, Symbols, computed_name};
 
 /// A result that depends on no unfinished loop.
 pub(super) const FINAL: usize = usize::MAX;
+/// Each of these many steps without an effect remembers the last one that has an effect.
+const SKIPPED_STEPS: usize = 32;
+/// A constant such as `const isX = k === "x"` can stand for a condition, up to this depth.
+const MAX_ALIASES: usize = 5;
 
 /// The type of a variable at a position.
 #[derive(Clone)]
@@ -114,14 +118,25 @@ struct Partial {
   reachable: HashMap<Node, (bool, usize)>,
 }
 
+/// A constant whose value is a condition, the variable with its declared and its current type, whether the condition
+/// holds, and how many constants lead to this one.
+type ConstantTest = (Id, usize, Option<Type>, Option<Type>, bool, usize);
+
+/// The narrower types, and the outermost unfinished loops that they depend on.
+type ConstantTests = HashMap<ConstantTest, (Option<Type>, usize)>;
+
 /// What is known about the variables at the positions that were read.
 #[derive(Default)]
 pub(crate) struct FlowTypes {
   clauses: HashMap<usize, Rc<[Clause]>>,
+  /// What the constants in conditions tell about a variable.
+  constants: ConstantTests,
   exhaustive: HashMap<usize, Option<bool>>,
   /// Whether an unfinished loop got another type in the current round.
   has_changed: bool,
   known: HashMap<(Node, usize), Known>,
+  /// The same for the condition that is being read, if it depends on an unfinished loop or a `finally` block.
+  partial_constants: ConstantTests,
   loops: Vec<Loop>,
   /// The outermost unfinished loop that the current result depends on.
   origin: Option<usize>,
@@ -140,6 +155,7 @@ pub(crate) struct FlowTypes {
 impl FlowTypes {
   pub fn forget(&mut self) {
     self.clauses.clear();
+    self.constants.clear();
     self.exhaustive.clear();
     self.known.clear();
     self.started.clear();
@@ -361,7 +377,9 @@ impl<'a> Symbols<'a> {
       node = previous;
     }
     if passed.len() > 1 {
-      let passed = passed.into_iter().map(|passed| ((passed, query.index), node));
+      // Some of them are enough to find the way again.
+      let passed = passed.into_iter().step_by(SKIPPED_STEPS);
+      let passed = passed.map(|passed| ((passed, query.index), node));
       self.flow_types.skipped.extend(passed);
     }
     node
@@ -858,7 +876,7 @@ impl<'a> Symbols<'a> {
           && pattern_annotation(variable.pat).is_none()
         {
           // `const isX = k === "x"` stands for its condition if `k` cannot change.
-          let narrowed = self.narrow(query, ty.clone(), variable.block, init, holds, depth + 1);
+          let narrowed = self.narrow_constant(query, ty.clone(), (id, variable.block, init), holds, depth);
           if narrowed == ty {
             return self.narrow_truthiness(query, ty, block, expr, holds);
           }
@@ -885,6 +903,41 @@ impl<'a> Symbols<'a> {
       }) => self.narrow(query, ty, block, arg, !holds, depth),
       _ => ty,
     }
+  }
+
+  /// Read the value of a constant once for the same variable, because others can use it many times.
+  fn narrow_constant(
+    &mut self,
+    query: &Query,
+    ty: Option<Type>,
+    (id, block, init): (Id, usize, &'a Expr),
+    holds: bool,
+    depth: usize,
+  ) -> Option<Type> {
+    let test = (id, query.index, query.declared.clone(), ty.clone(), holds, depth);
+    let types = &self.flow_types;
+    if let Some((known, origin)) = types
+      .constants
+      .get(&test)
+      .or_else(|| types.partial_constants.get(&test))
+      .cloned()
+    {
+      self.flow_types.depend(origin);
+      return known;
+    }
+    let outer = (depth == 0).then(|| std::mem::take(&mut self.flow_types.partial_constants));
+    let (narrowed, origin) = self.track(|symbols| symbols.narrow(query, ty, block, init, holds, depth + 1));
+    let types = &mut self.flow_types;
+    let known = (narrowed.clone(), origin);
+    if origin == FINAL && types.selections.is_empty() {
+      types.constants.insert(test, known);
+    } else {
+      types.partial_constants.insert(test, known);
+    }
+    if let Some(outer) = outer {
+      types.partial_constants = outer;
+    }
+    narrowed
   }
 
   /// Whether nothing assigns a variable after its declaration.
@@ -1088,7 +1141,7 @@ impl<'a> Symbols<'a> {
           return ty;
         }
         let ty = ty?;
-        let has_objects = |ty: &Type| !matches!(ty, Type::Literal(..) | Type::Number | Type::String);
+        let has_objects = |ty: &Type| !matches!(ty.plain(), Type::Literal(..) | Type::Number | Type::String);
         if ty.members().iter().any(has_objects) {
           return None;
         }
@@ -1186,7 +1239,7 @@ impl<'a> Symbols<'a> {
     }
     let (left, right) = (self.expand(left), self.expand(right));
     left.iter().any(|left| {
-      right.iter().any(|right| match (left, right) {
+      right.iter().any(|right| match (left.plain(), right.plain()) {
         (Type::Literal(a, x), Type::Literal(b, y)) => {
           a == b && (x.owner().is_none() || y.owner().is_none() || x.owner() == y.owner())
         }
@@ -1273,7 +1326,7 @@ impl<'a> Symbols<'a> {
   fn narrow_type_name(&mut self, ty: Option<Type>, name: &str, holds: bool) -> Option<Type> {
     let mut members = vec![];
     for ty in self.expand(&ty?) {
-      let known = match &ty {
+      let known = match ty.plain() {
         Type::Function(_) => "function",
         Type::Literal(value, _) => value.type_name(),
         Type::Number => "number",
@@ -1365,7 +1418,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The members of a type that belong to another type, or that do not.
-  fn narrow_to(&mut self, ty: Option<Type>, expected: Type, holds: bool) -> Option<Type> {
+  pub(super) fn narrow_to(&mut self, ty: Option<Type>, expected: Type, holds: bool) -> Option<Type> {
     let Some(ty) = ty else {
       return holds.then_some(expected);
     };
@@ -1707,7 +1760,7 @@ fn narrow_reference(
   } else {
     ty.without(|ty| {
       matches!(
-        ty,
+        ty.plain(),
         Type::Enum(_) | Type::Function(_) | Type::Number | Type::Object(_) | Type::String
       ) || matches!(ty, Type::Literal(value, _) if !value.is_nullish())
     })

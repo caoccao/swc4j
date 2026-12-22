@@ -36,9 +36,6 @@ use super::flow::{
 };
 use crate::symbols::{ClassKey, MemberName, Symbols, computed_name};
 
-/// A constant such as `const isX = k === "x"` can stand for a condition, up to this depth.
-pub(super) const MAX_ALIASES: usize = 5;
-
 /// A declaration in the order of the program. Types are read in this order, so that references to earlier ones do not nest.
 pub(crate) enum Declaration<'a> {
   Assignment(Node),
@@ -306,43 +303,54 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   /// The variables that a condition can tell something about.
-  fn tested(&self, expr: &'a Expr, depth: usize, found: &mut Vec<(Id, Part)>) {
+  fn tested(&self, expr: &'a Expr, found: &mut Vec<(Id, Part)>) {
     match reference_expr(expr) {
       Expr::Assign(assign) => {
         if let AssignTarget::Simple(target) = &assign.left {
           found.extend(self.target_key(target));
         }
-        self.tested(&assign.right, depth, found);
+        self.tested(&assign.right, found);
       }
       Expr::Bin(_) => {
         let mut expr = expr;
         while let Expr::Bin(bin) = reference_expr(expr) {
-          self.tested(&bin.right, depth, found);
+          self.tested(&bin.right, found);
           expr = &bin.left;
         }
-        self.tested(expr, depth, found);
+        self.tested(expr, found);
       }
       Expr::Call(call) => {
-        call.args.iter().for_each(|arg| self.tested(&arg.expr, depth, found));
+        call.args.iter().for_each(|arg| self.tested(&arg.expr, found));
         if let Callee::Expr(callee) = &call.callee {
-          self.tested(callee, depth, found);
+          self.tested(callee, found);
         }
       }
       Expr::Seq(seq) => {
         if let Some(expr) = seq.exprs.last() {
-          self.tested(expr, depth, found);
+          self.tested(expr, found);
         }
       }
-      Expr::Unary(unary) => self.tested(&unary.arg, depth, found),
-      expr => {
-        let Some((id, part)) = self.key(expr) else { return };
-        if depth < MAX_ALIASES
-          && part == Part::All
-          && let Some(Value::Expr(init)) = self.symbols.constant_value(&id)
-        {
-          self.tested(init, depth + 1, found);
-        }
-        found.push((id, part));
+      Expr::Unary(unary) => self.tested(&unary.arg, found),
+      expr => found.extend(self.key(expr)),
+    }
+  }
+
+  /// A constant such as `const isX = k === "x"` can stand for a condition. Read the values of the ones that a condition
+  /// uses, and of the ones that these use.
+  fn constants(&mut self, tested: &[(Id, Part)]) {
+    let of = |tested: &[(Id, Part)]| {
+      let whole = tested.iter().filter(|(_, part)| *part == Part::All);
+      whole.map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    };
+    let mut constants = of(tested);
+    while let Some(id) = constants.pop() {
+      if let Some(Value::Expr(init)) = self.symbols.constant_value(&id)
+        && self.symbols.flow.is_new_constant(&id)
+      {
+        let mut tested = vec![];
+        self.tested(init, &mut tested);
+        constants.extend(of(&tested));
+        self.symbols.flow.add_constant(&id, tested);
       }
     }
   }
@@ -368,7 +376,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         if let AssignTarget::Simple(target) = &assign.left {
           found.extend(self.target_key(target));
         }
-        self.tested(&assign.right, 0, &mut found);
+        self.tested(&assign.right, &mut found);
       }
       Test::Expr(expr) => {
         if let Expr::Lit(Lit::Bool(value)) = expr
@@ -376,7 +384,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         {
           return if value.value == holds { before } else { UNREACHABLE };
         }
-        self.tested(expr, 0, &mut found);
+        self.tested(expr, &mut found);
       }
       Test::Target(target) => found.extend(self.target_key(target)),
     }
@@ -389,6 +397,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       is_presence,
     };
     let node = self.step(event, before, UNREACHABLE);
+    self.constants(&found);
     for (id, part) in found {
       self.symbols.flow.add_tested(id, part, node);
     }
@@ -954,8 +963,9 @@ impl<'s, 'a> Builder<'s, 'a> {
     self.has_effects = true;
     self.current = self.step(Event::Call(call, function), self.current, UNREACHABLE);
     let mut found = vec![];
-    call.args.iter().for_each(|arg| self.tested(&arg.expr, 0, &mut found));
-    for (id, _) in found {
+    call.args.iter().for_each(|arg| self.tested(&arg.expr, &mut found));
+    self.constants(&found);
+    for id in self.symbols.flow.tested_variables(found) {
       self.symbols.flow.add_assigned(id, Part::All, self.current);
     }
   }
@@ -1364,10 +1374,11 @@ impl<'s, 'a> Builder<'s, 'a> {
     let mut found = vec![];
     if matches!(stmt.discriminant.unwrap_parens(), Expr::Lit(Lit::Bool(value)) if value.value) {
       let tests = stmt.cases.iter().filter_map(|case| case.test.as_deref());
-      tests.for_each(|test| self.tested(test, 0, &mut found));
+      tests.for_each(|test| self.tested(test, &mut found));
     } else {
-      self.tested(&stmt.discriminant, 0, &mut found);
+      self.tested(&stmt.discriminant, &mut found);
     }
+    self.constants(&found);
     let clause = |this: &mut Self, clauses| {
       if start == UNREACHABLE {
         return start;

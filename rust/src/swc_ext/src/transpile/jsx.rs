@@ -30,6 +30,7 @@ use swc_ecma_utils::{find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::jsx_precompile::attr_value_expr;
+use super::output_syntax::{has_import_arguments, has_legacy_escape, is_prototype};
 
 /// A factory of the classic runtime. It is an expression, but not valid everywhere.
 struct Factory {
@@ -115,8 +116,9 @@ impl Visit for FactorySyntax {
 
   fn visit_call_expr(&mut self, call: &CallExpr) {
     // SWC's parser accepts any arguments.
-    self.unsupported |= call.callee.is_import()
-      && (!(1..=2).contains(&call.args.len()) || call.args.iter().any(|arg| arg.spread.is_some()));
+    if let Callee::Import(import) = &call.callee {
+      self.unsupported |= !has_import_arguments(import, &call.args);
+    }
     call.visit_children_with(self);
   }
 
@@ -138,16 +140,9 @@ impl Visit for FactorySyntax {
   }
 
   fn visit_object_lit(&mut self, object: &ObjectLit) {
-    let is_prototype = |prop: &&PropOrSpread| match prop {
-      PropOrSpread::Prop(prop) => match &**prop {
-        Prop::KeyValue(pair) => match &pair.key {
-          PropName::Ident(id) => id.sym == "__proto__",
-          PropName::Str(s) => s.value == "__proto__",
-          _ => false,
-        },
-        _ => false,
-      },
-      PropOrSpread::Spread(_) => false,
+    let is_prototype = |prop: &&PropOrSpread| {
+      let prop = prop.as_prop().and_then(|prop| prop.as_key_value());
+      prop.is_some_and(|pair| is_prototype(&pair.key))
     };
     self.unsupported |= object.props.iter().filter(is_prototype).count() > 1;
     object.visit_children_with(self);
@@ -159,6 +154,10 @@ impl Visit for FactorySyntax {
 
   fn visit_regex(&mut self, _: &Regex) {
     self.unsupported = true;
+  }
+
+  fn visit_str(&mut self, value: &Str) {
+    self.sloppy |= value.raw.as_ref().is_some_and(|raw| has_legacy_escape(raw));
   }
 
   fn visit_unary_expr(&mut self, unary: &UnaryExpr) {
@@ -174,6 +173,15 @@ impl Visit for FactorySyntax {
 fn report(span: Span, message: &str) {
   HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
 }
+
+/// The operators that no description starts with. Others, such as in `h - the factory`, only count if all of the text is
+/// an expression.
+const OPERATORS: &[&str] = &[
+  "!=", "%", "&&", "&=", "*=", "+", "-=", "/=", "<", "=", ">", "?.", "??", "^", "|=", "||",
+];
+
+/// The text after a name rarely has more brackets.
+const MAX_BRACKETS: usize = 10;
 
 const DIRECTIVES: &[&str] = &["@jsx", "@jsxFrag", "@jsxImportSource", "@jsxRuntime"];
 
@@ -254,30 +262,37 @@ fn read_factory(words: &[&str], is_fragment: bool) -> Result<Factory, String> {
   let Some(factory) = factory else {
     return Err(name.to_owned());
   };
-  if let Some(next) = words.get(1)
-    && !next.starts_with(Ident::is_valid_start)
-  {
-    let text = words.join(" ");
-    let is_member = next.starts_with('.') && next[1..].starts_with(|c| c == '#' || Ident::is_valid_start(c));
-    if is_member || continues_name(&text, name.len(), next) {
-      return Err(text);
-    }
+  let text = words.join(" ");
+  if continues_name(&text, name.len()) {
+    return Err(text);
   }
   Ok(factory)
 }
 
-/// Whether the text after a name belongs to the expression, e.g. `h () note` or `h + x note`, but not `h (see README)`.
-fn continues_name(text: &str, length: usize, next: &str) -> bool {
-  let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
-  let mut parser = Parser::new(Default::default(), input, None);
-  parser.allow_module_syntax();
-  // This reads the longest expression at the start.
-  let Ok(expr) = parser.parse_expr() else { return false };
-  // A comment after the name does not extend it.
-  let is_longer = expr.span_hi().0 as usize > length + 1;
-  // These also separate a name from its description, e.g. `h - the factory`.
-  let is_separator = next.starts_with(['-', ',', '/', '&', '|', '*']);
-  is_longer && (!is_separator || (parser.input().cur() == Token::Eof && parser.take_errors().is_empty()))
+/// Whether the text after a name belongs to the expression, e.g. `h () note` or `h || x note`, but not `h (see README)`.
+fn continues_name(text: &str, length: usize) -> bool {
+  let rest = text[length..].trim_start();
+  // A word or a comment starts a description.
+  if rest.is_empty() || rest.starts_with(Ident::is_valid_start) || rest.starts_with("//") || rest.starts_with("/*") {
+    return false;
+  }
+  let is_expression = |text: &str| Factory::parse(text).is_some();
+  // Anything can follow brackets, so only the text in them counts.
+  let close = match rest.chars().next() {
+    Some('(') => ')',
+    Some('[') => ']',
+    Some('`') => '`',
+    _ => {
+      // A name can follow the dot of `h . x`, but not the one of a sentence or an ellipsis.
+      let member = rest.strip_prefix('.').map(str::trim_start);
+      return member.is_some_and(|name| name.starts_with(|c| c == '#' || Ident::is_valid_start(c)))
+        || OPERATORS.iter().any(|operator| rest.starts_with(operator))
+        || is_expression(text);
+    }
+  };
+  let start = text.len() - rest.len();
+  let mut ends = rest.match_indices(close).filter(|(end, _)| *end > 0).take(MAX_BRACKETS);
+  ends.any(|(end, _)| is_expression(&text[..start + end + 1]))
 }
 
 /// The classic factories in effect.
@@ -298,7 +313,7 @@ pub(super) fn read_factories(
     let factory = Factory::parse(value).filter(|factory| !factory.syntax.unsupported);
     factory.ok_or_else(|| {
       anyhow::anyhow!(
-        "Invalid JSX {name} option. Expected a complete JavaScript expression without assignments, '++', '--', 'delete', function bodies, classes, regular expressions and spread arguments of import(). Declare a function in the source and use its name instead."
+        "Invalid JSX {name} option. Expected a complete JavaScript expression without assignments, '++', '--', 'delete', function bodies, classes, regular expressions, spread arguments of import() and options of import.source(). Declare a function in the source and use its name instead."
       )
     })
   };
@@ -675,7 +690,8 @@ pub(super) struct JsxSyntax {
   pub development: bool,
   pub has_jsx: bool,
   pub precompile: bool,
-  pub proto_attrs: HashSet<Span>,
+  /// The attributes whose names are no identifiers in an object literal: `__proto__` and names such as `a:b`.
+  pub special_attrs: HashSet<Span>,
 }
 
 impl VisitMut for JsxSyntax {
@@ -765,9 +781,19 @@ impl VisitMut for JsxSyntax {
           }
         }
         JSXAttrOrSpread::JSXAttr(attr) => {
+          // The automatic transform would drop the position of a name such as `a:b`, but not the one of an identifier.
+          if let JSXAttrName::JSXNamespacedName(name) = &attr.name
+            && self.automatic
+            && !self.precompile
+          {
+            let text = format!("{}:{}", name.ns.sym, name.name.sym);
+            self.special_attrs.insert(name.span);
+            attr.name = JSXAttrName::Ident(IdentName::new(text.into(), name.span));
+            continue;
+          }
           let JSXAttrName::Ident(id) = &attr.name else { continue };
           if id.sym == "__proto__" && !self.precompile {
-            self.proto_attrs.insert(id.span);
+            self.special_attrs.insert(id.span);
           }
           if self.automatic && id.sym == "key" {
             if matches!(
@@ -850,18 +876,21 @@ fn needs_object_spread(prop: &PropOrSpread) -> bool {
 }
 
 /// Only keys originating from explicit JSX attributes are data properties. Keep JavaScript prototype initializers intact.
-pub(super) struct ProtoAttributes<'a>(pub &'a HashSet<Span>);
+pub(super) struct SpecialAttributes<'a>(pub &'a HashSet<Span>);
 
-impl VisitMut for ProtoAttributes<'_> {
+impl VisitMut for SpecialAttributes<'_> {
   fn visit_mut_prop_name(&mut self, name: &mut PropName) {
     if let PropName::Ident(id) = name
-      && id.sym == "__proto__"
       && self.0.contains(&id.span)
     {
-      *name = PropName::Computed(ComputedPropName {
-        span: id.span,
-        expr: Box::new(Str::from(id.sym.clone()).into()),
-      });
+      let span = id.span;
+      let text = Str::from(id.sym.clone());
+      *name = if id.sym == "__proto__" {
+        let expr = Box::new(text.into());
+        PropName::Computed(ComputedPropName { span, expr })
+      } else {
+        PropName::Str(Str { span, ..text })
+      };
     } else {
       name.visit_mut_children_with(self);
     }

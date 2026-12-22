@@ -193,9 +193,16 @@ impl Comments for PrintedComments<'_> {
 }
 
 /// The annotations of Rollup, esbuild and Terser, which read them anywhere in a comment.
+const ANNOTATIONS: &[&str] = &["INLINE", "KEY", "MANGLE_PROP", "NOINLINE", "NO_SIDE_EFFECTS", "PURE"];
+
 fn is_annotation(comment: &Comment) -> bool {
+  has_annotation(comment, ANNOTATIONS)
+}
+
+/// Whether a comment has one of these annotations, e.g. `#__PURE__` or `@__PURE__`, but not `__PURE__` or `#__PURE__LY`.
+fn has_annotation(comment: &Comment, names: &[&str]) -> bool {
   let is_known = |text: &str| {
-    ["INLINE", "KEY", "MANGLE_PROP", "NOINLINE", "NO_SIDE_EFFECTS", "PURE"]
+    names
       .iter()
       .filter_map(|name| text.strip_prefix(name)?.strip_prefix("__"))
       .any(|rest| !rest.starts_with(Ident::is_valid_continue))
@@ -286,10 +293,11 @@ pub(crate) fn place_annotations(
   for (pos, mut list) in placed {
     let known = leading.entry(pos).or_default();
     // The JSX transform adds an annotation of its own. Print one of them, and rather the one with more to say.
-    let is_generated = |comment: &Comment| comment.span.is_dummy() && comment.text.contains("__PURE__");
+    let is_pure = |comment: &Comment| has_annotation(comment, &["PURE"]);
+    let is_generated = |comment: &Comment| comment.span.is_dummy() && is_pure(comment);
     if known.iter().any(is_generated) {
       list.retain(|comment| !is_plain_pure(comment));
-      if list.iter().any(|comment| comment.text.contains("__PURE__")) {
+      if list.iter().any(is_pure) {
         known.retain(|comment| !is_generated(comment));
       }
     }
