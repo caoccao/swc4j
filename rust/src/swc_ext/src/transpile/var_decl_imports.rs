@@ -23,7 +23,7 @@ use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
-use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
 use crate::type_only::{entity_root, refers_to_type_only};
@@ -427,6 +427,55 @@ impl VisitMut for RemoveErasedMembers {
   fn visit_mut_class(&mut self, class: &mut Class) {
     class.body.retain(|member| !erased_member(member));
     class.visit_mut_children_with(self);
+  }
+}
+
+/// Marks the fields without runtime code, whose computed keys the ES decorator transform would evaluate.
+#[derive(Default)]
+pub(crate) struct MarkErasedFields {
+  ambient: bool,
+}
+
+impl VisitMut for MarkErasedFields {
+  noop_visit_mut_type!();
+
+  fn visit_mut_class(&mut self, class: &mut Class) {
+    for member in &mut class.body {
+      if !self.ambient && !erased_member(member) {
+        continue;
+      }
+      match member {
+        ClassMember::AutoAccessor(AutoAccessor {
+          key: Key::Public(key),
+          is_abstract,
+          is_static,
+          span,
+          type_ann,
+          ..
+        }) => {
+          *member = ClassMember::ClassProp(ClassProp {
+            declare: true,
+            is_abstract: *is_abstract,
+            is_static: *is_static,
+            key: key.take(),
+            span: *span,
+            type_ann: type_ann.take(),
+            ..Default::default()
+          });
+        }
+        ClassMember::ClassProp(prop) => prop.declare = true,
+        _ => {}
+      }
+    }
+    let ambient = mem::replace(&mut self.ambient, false);
+    class.visit_mut_children_with(self);
+    self.ambient = ambient;
+  }
+
+  fn visit_mut_class_decl(&mut self, class: &mut ClassDecl) {
+    let ambient = mem::replace(&mut self.ambient, class.declare);
+    class.visit_mut_children_with(self);
+    self.ambient = ambient;
   }
 }
 

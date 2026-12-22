@@ -16,9 +16,11 @@
 */
 
 mod cjs;
+mod early_aliases;
 mod jsx;
 mod jsx_precompile;
 mod names;
+mod namespaces;
 mod options;
 mod transpiler;
 mod var_decl_imports;

@@ -23,9 +23,14 @@
 //! at every one, e.g. at the braces of an object. So the first run records
 //! where the generator can print a comment, and which ones it prints. Each
 //! remaining comment goes to the next such position for a second run.
+//!
+//! An annotation such as `#__PURE__` allows an optimizer to remove the call
+//! after it. So it is only printed right before the code that it precedes in
+//! the source, and dropped with it. See `Annotations`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::mem::Discriminant;
 
 use swc_common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
 use swc_common::{BytePos, Spanned};
@@ -118,8 +123,15 @@ impl<'a> PrintedComments<'a> {
 
   fn take(&self, site: Site, list: Option<Vec<Comment>>) -> Option<Vec<Comment>> {
     let mut log = self.log.borrow_mut();
+    let is_program = log.sites.is_empty();
     log.sites.push(site);
     let mut list = list?;
+    if is_program {
+      // The first statement can come from somewhere else.
+      let (annotations, others) = list.into_iter().partition(is_annotation);
+      list = others;
+      self.comments.add_leading_comments(site.pos, annotations);
+    }
     list.retain(|comment| comment.span.is_dummy() || log.printed.insert(comment.span.lo));
     log.lists.push((site, list.clone()));
     Some(list)
@@ -180,11 +192,219 @@ impl Comments for PrintedComments<'_> {
   }
 }
 
-/// An annotation such as `#__PURE__` describes the call after it, and must not
-/// move to another one.
+/// The annotations of Rollup, esbuild and Terser, which read them anywhere in a comment.
 fn is_annotation(comment: &Comment) -> bool {
-  let text = comment.text.trim_start();
-  text.starts_with("#__") || text.starts_with("@__")
+  let is_known = |text: &str| {
+    ["INLINE", "KEY", "MANGLE_PROP", "NOINLINE", "NO_SIDE_EFFECTS", "PURE"]
+      .iter()
+      .filter_map(|name| text.strip_prefix(name)?.strip_prefix("__"))
+      .any(|rest| !rest.starts_with(Ident::is_valid_continue))
+  };
+  let text = &comment.text;
+  ["#__", "@__"]
+    .iter()
+    .any(|prefix| text.split(prefix).skip(1).any(is_known))
+}
+
+/// Attaches the annotations of the source to the same code in the final
+/// program. Other code can start at the same position, such as the program
+/// itself or the function call of a namespace, so the kinds of the nodes count.
+pub(crate) fn place_annotations(
+  source: &Program,
+  text: &str,
+  source_comments: &[Comment],
+  program: &Program,
+  comments: &SingleThreadedComments,
+) {
+  let annotations: Vec<_> = source_comments
+    .iter()
+    .filter(|comment| is_annotation(comment))
+    .collect();
+  if annotations.is_empty() {
+    return;
+  }
+  {
+    let (mut leading, mut trailing) = comments.borrow_all_mut();
+    for map in [&mut leading, &mut trailing] {
+      map.retain(|_, list| {
+        list.retain(|comment| comment.span.is_dummy() || !is_annotation(comment));
+        !list.is_empty()
+      });
+    }
+  }
+  let ends: HashMap<_, _> = source_comments
+    .iter()
+    .map(|comment| (comment.span.lo, comment.span.hi))
+    .collect();
+  // The next token after a comment, other comments and white space.
+  let next_token = |comment: &Comment| {
+    let mut pos = comment.span.hi;
+    loop {
+      let rest = text.get(pos.0 as usize - 1..)?;
+      let token = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+      pos = pos + BytePos((rest.len() - token.len()) as u32);
+      match ends.get(&pos) {
+        Some(end) => pos = *end,
+        None => return (!token.is_empty()).then_some(pos),
+      }
+    }
+  };
+  let targets: Vec<_> = annotations.into_iter().map(|c| (c, next_token(c))).collect();
+  let mut before = Annotated::new(targets.iter().filter_map(|(_, pos)| *pos));
+  source.visit_with(&mut before);
+  let mut after = Annotated::new(before.kinds.keys().copied());
+  program.visit_with(&mut after);
+  for (comment, pos) in targets {
+    let Some(pos) = pos else { continue };
+    let survives = |pos: &BytePos| match (before.kinds.get(pos), after.kinds.get(pos)) {
+      (Some(before), Some(after)) => {
+        // Never describe generated code, e.g. of a decorator helper.
+        let is_generated = [Kind::Binding, Kind::Call]
+          .iter()
+          .any(|kind| after.contains(kind) && !before.contains(kind));
+        !is_generated && before.iter().any(|kind| after.contains(kind))
+      }
+      _ => false,
+    };
+    let Some(pos) = [Some(pos), before.moves.get(&pos).copied()]
+      .into_iter()
+      .flatten()
+      .find(survives)
+    else {
+      continue;
+    };
+    // The JSX transform adds an annotation of its own.
+    let is_known = comments.with_leading(pos, |list| {
+      let mut list = list.iter();
+      list.any(|known| known.span.is_dummy() && known.text.contains("__PURE__") && comment.text.contains("__PURE__"))
+    });
+    if !is_known {
+      comments.add_leading(pos, comment.clone());
+    }
+  }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+  Binding,
+  Call,
+  Class,
+  Declaration(Discriminant<ModuleDecl>),
+  Expr(Discriminant<Expr>),
+  Function,
+  Key,
+  Stmt(Discriminant<Stmt>),
+  Variable,
+}
+
+/// The nodes that start at some positions.
+struct Annotated {
+  kinds: HashMap<BytePos, Vec<Kind>>,
+  /// Parentheses, type assertions and `export` can disappear before the annotated node.
+  moves: HashMap<BytePos, BytePos>,
+}
+
+impl Annotated {
+  fn new(positions: impl Iterator<Item = BytePos>) -> Self {
+    Self {
+      kinds: positions.map(|pos| (pos, vec![])).collect(),
+      moves: HashMap::new(),
+    }
+  }
+
+  fn add(&mut self, pos: BytePos, kind: Kind) {
+    if let Some(kinds) = self.kinds.get_mut(&pos) {
+      kinds.push(kind);
+    }
+  }
+
+  fn add_exported(&mut self, pos: BytePos, node: &impl Spanned, kind: Kind) {
+    self.add(pos, kind);
+    self.move_to(pos, node.span_lo());
+  }
+
+  fn move_to(&mut self, from: BytePos, to: BytePos) {
+    if from != to && self.kinds.contains_key(&from) {
+      self.moves.insert(from, to);
+      self.kinds.entry(to).or_default();
+    }
+  }
+}
+
+fn expression_kind(expr: &Expr) -> Kind {
+  match expr {
+    Expr::Arrow(_) | Expr::Fn(_) => Kind::Function,
+    Expr::Call(_) | Expr::JSXElement(_) | Expr::JSXFragment(_) | Expr::New(_) | Expr::TaggedTpl(_) => Kind::Call,
+    Expr::Class(_) => Kind::Class,
+    Expr::OptChain(chain) if chain.base.is_call() => Kind::Call,
+    expr => Kind::Expr(std::mem::discriminant(expr)),
+  }
+}
+
+fn declaration_kind(decl: &Decl) -> Option<Kind> {
+  match decl {
+    Decl::Class(_) => Some(Kind::Class),
+    Decl::Fn(_) => Some(Kind::Function),
+    Decl::Var(_) => Some(Kind::Variable),
+    _ => None,
+  }
+}
+
+impl Visit for Annotated {
+  noop_visit_type!();
+
+  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+    self.add(id.span.lo, Kind::Binding);
+  }
+
+  fn visit_decl(&mut self, decl: &Decl) {
+    if let Some(kind) = declaration_kind(decl) {
+      self.add(decl.span_lo(), kind);
+    }
+    decl.visit_children_with(self);
+  }
+
+  fn visit_expr(&mut self, expr: &Expr) {
+    let pos = expr.span_lo();
+    self.add(pos, expression_kind(expr));
+    if self.kinds.contains_key(&pos) {
+      let inner = crate::type_only::value_expr(expr);
+      if !matches!(expression_kind(inner), Kind::Expr(_)) {
+        self.move_to(pos, inner.span_lo());
+      }
+    }
+    expr.visit_children_with(self);
+  }
+
+  fn visit_module_decl(&mut self, decl: &ModuleDecl) {
+    let pos = decl.span_lo();
+    match decl {
+      ModuleDecl::ExportDecl(export) => {
+        if let Some(kind) = declaration_kind(&export.decl) {
+          self.add_exported(pos, &export.decl, kind);
+        }
+      }
+      ModuleDecl::ExportDefaultDecl(export) => match &export.decl {
+        DefaultDecl::Class(class) => self.add_exported(pos, class, Kind::Class),
+        DefaultDecl::Fn(function) => self.add_exported(pos, function, Kind::Function),
+        DefaultDecl::TsInterfaceDecl(_) => {}
+      },
+      decl => self.add(pos, Kind::Declaration(std::mem::discriminant(decl))),
+    }
+    decl.visit_children_with(self);
+  }
+
+  fn visit_prop_name(&mut self, name: &PropName) {
+    self.add(name.span_lo(), Kind::Key);
+    name.visit_children_with(self);
+  }
+
+  fn visit_stmt(&mut self, stmt: &Stmt) {
+    if !stmt.is_decl() {
+      self.add(stmt.span_lo(), Kind::Stmt(std::mem::discriminant(stmt)));
+    }
+    stmt.visit_children_with(self);
+  }
 }
 
 fn has_line_break(comment: &Comment) -> bool {

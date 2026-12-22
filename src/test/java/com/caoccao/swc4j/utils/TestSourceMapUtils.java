@@ -332,9 +332,13 @@ public class TestSourceMapUtils extends BaseTestSuite {
             var output = swc4j.transpile("namespace A {\n" + declaration + "\n}", options);
             String[] lines = output.getCode().split("\n");
             var map = SourceMapUtils.of(output.getSourceMap());
+            // The code that creates the accessors of _exports has no location.
+            var sites = declaration.contains("__proto__")
+                    ? List.of("__proto__ = ", "42")
+                    : List.of("Object.defineProperty", "Object.getOwnPropertyDescriptor", "42");
             int checks = 0;
             for (int line = 0; line < lines.length; ++line) {
-                for (String site : List.of("Object.defineProperty", "Object.getOwnPropertyDescriptor", "42")) {
+                for (String site : sites) {
                     int column = lines[line].indexOf(site);
                     if (column >= 0) {
                         var node = map.getNode(line, column);
@@ -346,7 +350,7 @@ public class TestSourceMapUtils extends BaseTestSuite {
                     }
                 }
             }
-            assertThat(checks).isEqualTo(declaration.contains("__proto__") ? 2 : 3);
+            assertThat(checks).isEqualTo(sites.size());
         }
     }
 

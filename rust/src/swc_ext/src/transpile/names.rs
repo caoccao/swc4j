@@ -24,6 +24,8 @@ use swc_ecma_transforms_base::helpers::HELPERS;
 use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
+use super::jsx::has_use_strict;
+use crate::symbols::for_each_child;
 use crate::type_only::HoistedVars;
 
 pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
@@ -125,23 +127,39 @@ impl HostNames {
   }
 
   /// Runs after type erasure, so that only the bindings that exist at runtime can shadow a global. The injected helper definitions see the top-level ones. Metadata arguments also see those around the decorated class.
-  pub fn protect_intrinsics(&mut self, program: &mut Program, top_level: SyntaxContext) {
+  pub fn protect_intrinsics(&mut self, program: &mut Program, is_module: bool) {
     if self.names.iter().all(|name| name.starts_with('_')) {
       return;
     }
     let helper = HELPERS.with(|helpers| SyntaxContext::empty().apply_mark(helpers.mark()));
-    let bindings = swc_ecma_utils::collect_decls_with_ctxt::<Id, _>(program, top_level);
     let mut globals = HelperGlobals {
       helper,
       host: self,
       visible: HashMap::new(),
       in_helper: false,
       metadata: false,
+      strict: is_module || has_use_strict(top_level_stmts(program)),
       conflicts: HashSet::new(),
     };
-    globals.with_scope(bindings.into_iter().collect(), |globals| {
-      program.visit_mut_with(globals);
-    });
+    let mut names = globals.body_names(top_level_stmts(program));
+    if let Program::Module(module) = program {
+      for item in &module.body {
+        match item {
+          ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => names.extend(declared_names(&export.decl)),
+          ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
+            DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
+              names.push(id.to_id());
+            }
+            _ => {}
+          },
+          ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
+            names.extend(import.specifiers.iter().map(|specifier| specifier.local().to_id()));
+          }
+          _ => {}
+        }
+      }
+    }
+    globals.with_scope(names, |globals| program.visit_mut_with(globals));
   }
 
   /// Preserve the spelling of user bindings, including names observed by direct eval or a later REPL input.
@@ -232,12 +250,42 @@ struct HelperGlobals<'a> {
   visible: HashMap<Atom, usize>,
   in_helper: bool,
   metadata: bool,
+  strict: bool,
   conflicts: HashSet<Atom>,
 }
 
 impl HelperGlobals<'_> {
   fn is_visible(&self, name: &Atom) -> bool {
     self.visible.get(name).is_some_and(|count| *count > 0)
+  }
+
+  /// The default value of a parameter cannot see the declarations of the body.
+  fn function<P>(&mut self, params: &mut P, body: &mut Vec<Stmt>)
+  where
+    P: VisitMutWith<Self> + VisitWith<swc_ecma_utils::DestructuringFinder<Id>>,
+  {
+    let parent = self.strict;
+    self.strict |= has_use_strict(&*body);
+    self.with_scope(find_pat_ids(&*params), |this| {
+      params.visit_mut_with(this);
+      let names = this.body_names(&*body);
+      this.with_scope(names, |this| body.visit_mut_with(this));
+    });
+    self.strict = parent;
+  }
+
+  /// The names that a function declares, including `var` in its nested blocks.
+  fn body_names<'a>(&self, stmts: impl IntoIterator<Item = &'a Stmt> + Clone) -> Vec<Id> {
+    let mut names = block_names(stmts.clone());
+    let mut vars = HoistedVars(vec![]);
+    for stmt in stmts.clone() {
+      stmt.visit_with(&mut vars);
+    }
+    names.extend(vars.0.iter().map(Ident::to_id));
+    if !self.strict {
+      names.extend(block_functions(stmts));
+    }
+    names
   }
 
   fn with_scope(&mut self, mut names: Vec<Id>, visit: impl FnOnce(&mut Self)) {
@@ -254,33 +302,50 @@ impl HelperGlobals<'_> {
   }
 }
 
-/// The names that the statements of a block declare for all of it.
-fn block_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
-  let mut names = vec![];
-  for stmt in stmts {
-    match stmt {
-      Stmt::Decl(Decl::Class(class)) => names.push(class.ident.to_id()),
-      Stmt::Decl(Decl::Fn(function)) => names.push(function.ident.to_id()),
-      Stmt::Decl(Decl::Using(using)) => names.extend(find_pat_ids::<_, Id>(&using.decls)),
-      Stmt::Decl(Decl::Var(var)) => names.extend(find_pat_ids::<_, Id>(&var.decls)),
-      _ => {}
-    }
-  }
-  names
+fn top_level_stmts(program: &Program) -> impl Iterator<Item = &Stmt> + Clone {
+  let (items, stmts) = match program {
+    Program::Module(module) => (&module.body[..], &[][..]),
+    Program::Script(script) => (&[][..], &script.body[..]),
+  };
+  items.iter().filter_map(ModuleItem::as_stmt).chain(stmts)
 }
 
-/// The names that a function declares, including `var` in its nested blocks.
-fn function_names<'a, P>(params: &P, stmts: impl IntoIterator<Item = &'a Stmt> + Copy) -> Vec<Id>
-where
-  P: VisitWith<swc_ecma_utils::DestructuringFinder<Id>>,
-{
-  let mut names: Vec<Id> = find_pat_ids(params);
-  names.extend(block_names(stmts));
-  let mut vars = HoistedVars(vec![]);
-  for stmt in stmts {
-    stmt.visit_with(&mut vars);
+fn declared_names(decl: &Decl) -> Vec<Id> {
+  match decl {
+    Decl::Class(class) => vec![class.ident.to_id()],
+    Decl::Fn(function) => vec![function.ident.to_id()],
+    Decl::Using(using) => find_pat_ids(&using.decls),
+    Decl::Var(var) => find_pat_ids(&var.decls),
+    _ => vec![],
   }
-  names.extend(vars.0.iter().map(Ident::to_id));
+}
+
+/// The names that the statements of a block declare for all of it.
+fn block_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
+  let decls = stmts.into_iter().filter_map(|stmt| match stmt {
+    Stmt::Decl(decl) => Some(decl),
+    _ => None,
+  });
+  decls.flat_map(declared_names).collect()
+}
+
+/// Outside of strict mode, a function in a block can also assign a variable of the enclosing function. Whether another declaration prevents this depends on the engine, so all of them count.
+fn block_functions<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
+  fn collect(stmt: &Stmt, names: &mut Vec<Id>) {
+    for_each_child(stmt, &mut |stmt| {
+      if let Stmt::Decl(Decl::Fn(function)) = stmt
+        && !function.function.is_async
+        && !function.function.is_generator
+      {
+        names.push(function.ident.to_id());
+      }
+      collect(stmt, names);
+    });
+  }
+  let mut names = vec![];
+  for stmt in stmts {
+    collect(stmt, &mut names);
+  }
   names
 }
 
@@ -294,11 +359,15 @@ fn head_names(head: &ForHead) -> Vec<Id> {
 
 impl VisitMut for HelperGlobals<'_> {
   fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
-    let names = match &*arrow.body {
-      ArrowFunctionBody::FunctionBody(body) => function_names(&arrow.params, &body.stmts),
-      ArrowFunctionBody::Expr(_) => find_pat_ids(&arrow.params),
-    };
-    self.with_scope(names, |this| arrow.visit_mut_children_with(this));
+    match &mut *arrow.body {
+      ArrowFunctionBody::Expr(expr) => {
+        self.with_scope(find_pat_ids(&arrow.params), |this| {
+          arrow.params.visit_mut_with(this);
+          expr.visit_mut_with(this);
+        });
+      }
+      ArrowFunctionBody::FunctionBody(body) => self.function(&mut arrow.params, &mut body.stmts),
+    }
   }
 
   fn visit_mut_block_stmt(&mut self, block: &mut BlockStmt) {
@@ -325,10 +394,18 @@ impl VisitMut for HelperGlobals<'_> {
     self.with_scope(names, |this| class.visit_mut_children_with(this));
   }
 
+  fn visit_mut_class(&mut self, class: &mut Class) {
+    class.decorators.visit_mut_with(self);
+    let parent = std::mem::replace(&mut self.strict, true);
+    class.super_class.visit_mut_with(self);
+    class.body.visit_mut_with(self);
+    self.strict = parent;
+  }
+
   fn visit_mut_constructor(&mut self, constructor: &mut Constructor) {
-    let stmts = constructor.body.as_ref().map_or(&[][..], |body| &body.stmts);
-    let names = function_names(&constructor.params, stmts);
-    self.with_scope(names, |this| constructor.visit_mut_children_with(this));
+    let mut stmts = vec![];
+    let body = constructor.body.as_mut().map_or(&mut stmts, |body| &mut body.stmts);
+    self.function(&mut constructor.params, body);
   }
 
   fn visit_mut_expr(&mut self, expr: &mut Expr) {
@@ -415,19 +492,21 @@ impl VisitMut for HelperGlobals<'_> {
   }
 
   fn visit_mut_function(&mut self, function: &mut Function) {
-    let stmts = function.body.as_ref().map_or(&[][..], |body| &body.stmts);
-    let names = function_names(&function.params, stmts);
-    self.with_scope(names, |this| function.visit_mut_children_with(this));
+    function.decorators.visit_mut_with(self);
+    let mut stmts = vec![];
+    let body = function.body.as_mut().map_or(&mut stmts, |body| &mut body.stmts);
+    self.function(&mut function.params, body);
   }
 
   fn visit_mut_static_block(&mut self, block: &mut StaticBlock) {
-    let names = function_names(&Vec::<Pat>::new(), &block.body.stmts);
-    self.with_scope(names, |this| block.visit_mut_children_with(this));
+    let names = self.body_names(&block.body.stmts);
+    self.with_scope(names, |this| block.body.stmts.visit_mut_with(this));
   }
 
   fn visit_mut_switch_stmt(&mut self, stmt: &mut SwitchStmt) {
+    stmt.discriminant.visit_mut_with(self);
     let names = block_names(stmt.cases.iter().flat_map(|case| &case.cons));
-    self.with_scope(names, |this| stmt.visit_mut_children_with(this));
+    self.with_scope(names, |this| stmt.cases.visit_mut_with(this));
   }
 }
 

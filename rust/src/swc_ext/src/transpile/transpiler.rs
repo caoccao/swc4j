@@ -35,7 +35,7 @@ use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
 use swc_ecma_utils::is_maybe_branch_directive;
-use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, visit_mut_pass};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type, visit_mut_pass};
 use swc_visit::Optional;
 
 use super::{
@@ -43,6 +43,7 @@ use super::{
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
+use crate::emit_comments::place_annotations;
 use crate::emit_literals::prepare_for_emit;
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
@@ -64,7 +65,12 @@ impl ParsedSource {
       options.verbatim_module_syntax = true;
     }
     let source_map = crate::source_map_for(&source.specifier, &source.text);
-    let comments = source.comments.for_emit();
+    // The output of a declaration file is empty, and so are its comments.
+    let comments = if source.media_type.is_declaration() {
+      SingleThreadedComments::default()
+    } else {
+      source.comments.for_emit()
+    };
     let diagnostics = TransformDiagnostics::default();
     let program = source.with_marks(|marks| {
       HANDLER.set(&diagnostics.handler(), || {
@@ -74,12 +80,12 @@ impl ParsedSource {
       })
     })?;
     diagnostics.check(&source_map, &source.text)?;
-    // The output of a declaration file is empty, and so are its comments.
     let source_comments = if emit_options.remove_comments || source.media_type.is_declaration() {
       vec![]
     } else {
       source.comments.for_emit_vec()
     };
+    place_annotations(&source.program, &source.text, &source_comments, &program, &comments);
     emit(&program, &comments, &source_comments, &source_map, emit_options)
   }
 }
@@ -126,12 +132,12 @@ fn check_parse_diagnostics(source: &ParsedSourceInner, module_kind: ModuleKind) 
 }
 
 fn react_options(jsx: Option<&JsxRuntime>) -> react::Options {
-  let classic = jsx.and_then(JsxRuntime::classic);
   let automatic = jsx.and_then(JsxRuntime::automatic);
   #[allow(deprecated)]
   react::Options {
-    pragma: classic.map(|classic| classic.factory.clone().into()),
-    pragma_frag: classic.map(|classic| classic.fragment_factory.clone().into()),
+    // The directives hold the factories.
+    pragma: None,
+    pragma_frag: None,
     // Spread props with `Object.assign()` instead of a helper.
     use_builtins: Some(true),
     runtime: matches!(jsx, Some(JsxRuntime::Automatic(_))).then_some(react::Runtime::Automatic),
@@ -149,82 +155,97 @@ fn react_options(jsx: Option<&JsxRuntime>) -> react::Options {
 /// Retain the source locations needed to repair namespace exports before
 /// hygiene and directive boundaries after the fixer.
 #[derive(Default)]
-struct TypeScriptSyntax {
+pub(super) struct TypeScriptSyntax {
+  /// The body of each namespace and the number of its directives.
+  pub blocks: HashMap<Span, usize>,
+  /// The names of nested namespaces and enums.
+  pub children: HashSet<Span>,
+  pub properties: crate::symbols::NamespaceProperties,
+  /// The enum members named `__proto__`.
+  pub proto_members: HashSet<Span>,
+  /// The names in the declarations and assignments of a namespace.
+  pub writes: HashSet<Span>,
   directives: HashMap<Span, usize>,
-  property_exports: HashMap<Span, HashSet<Atom>>,
-  children: HashSet<Span>,
-  property_patterns: HashSet<Span>,
+  in_namespace: bool,
   merged_types: HashSet<Span>,
-  namespace: Option<(Span, usize)>,
-  properties: crate::type_only::NamespaceProperties,
-  slots: HashMap<Span, cjs::NamespaceSlots>,
 }
 
 impl TypeScriptSyntax {
-  fn needs_descriptor(&self, name: &Atom) -> bool {
-    self
-      .namespace
-      .is_some_and(|(span, _)| self.properties.needs_descriptor(span, name))
+  fn add_writes(&mut self, target: &impl VisitWith<WrittenNames>) {
+    if self.in_namespace {
+      let mut names = WrittenNames(vec![]);
+      target.visit_with(&mut names);
+      self.writes.extend(names.0);
+    }
   }
+}
+
+/// The variables that an assignment or a pattern writes, without the ones that it reads.
+struct WrittenNames(Vec<Span>);
+
+impl Visit for WrittenNames {
+  noop_visit_type!();
+
+  fn visit_binding_ident(&mut self, id: &swc_ecma_ast::BindingIdent) {
+    self.0.push(id.span);
+  }
+
+  fn visit_expr(&mut self, expr: &Expr) {
+    if let Expr::Ident(id) = crate::type_only::value_expr(expr) {
+      self.0.push(id.span);
+    }
+  }
+
+  fn visit_assign_pat(&mut self, pat: &swc_ecma_ast::AssignPat) {
+    pat.left.visit_with(self);
+  }
+
+  fn visit_assign_pat_prop(&mut self, prop: &swc_ecma_ast::AssignPatProp) {
+    self.0.push(prop.key.span);
+  }
+
+  fn visit_member_expr(&mut self, _: &swc_ecma_ast::MemberExpr) {}
+
+  fn visit_prop_name(&mut self, _: &swc_ecma_ast::PropName) {}
 }
 
 impl VisitMut for TypeScriptSyntax {
   noop_visit_mut_type!();
 
+  fn visit_mut_assign_expr(&mut self, assign: &mut swc_ecma_ast::AssignExpr) {
+    self.add_writes(&assign.left);
+    assign.visit_mut_children_with(self);
+  }
+
   fn visit_mut_export_decl(&mut self, export: &mut swc_ecma_ast::ExportDecl) {
-    if self.namespace.is_none() {
-      return export.visit_mut_children_with(self);
-    }
-    match &mut export.decl {
-      Decl::TsModule(namespace) => {
-        if let Some(id) = namespace.id.as_ident() {
-          self.children.insert(id.span);
+    if self.in_namespace {
+      match &export.decl {
+        Decl::Class(class) => {
+          self.writes.insert(class.ident.span);
         }
-      }
-      Decl::TsEnum(enumeration) => {
-        self.children.insert(enumeration.id.span);
-      }
-      Decl::Fn(f) if self.needs_descriptor(&f.ident.sym) => {
-        self
-          .property_exports
-          .entry(export.span)
-          .or_default()
-          .insert(f.ident.sym.clone());
-      }
-      Decl::Class(c) if self.needs_descriptor(&c.ident.sym) => {
-        self
-          .property_exports
-          .entry(export.span)
-          .or_default()
-          .insert(c.ident.sym.clone());
-      }
-      Decl::Var(var) if !var.declare => {
-        for decl in &var.decls {
-          let simple = decl.name.is_ident();
-          for id in swc_ecma_utils::find_pat_ids::<_, swc_ecma_ast::Ident>(&decl.name) {
-            if !self.needs_descriptor(&id.sym) {
-              continue;
-            }
-            if var.kind == swc_ecma_ast::VarDeclKind::Var || decl.init.is_none() {
-              // Nothing assigns the export here, or a hoisted function can do so earlier.
-              if let Some((span, directives)) = self.namespace {
-                self
-                  .slots
-                  .entry(span)
-                  .or_insert_with(|| cjs::NamespaceSlots::new(directives))
-                  .insert(id.sym);
-              }
-            } else if simple {
-              self.property_exports.entry(var.span).or_default().insert(id.sym);
-            } else {
-              self.property_patterns.insert(id.span);
-            }
+        Decl::Fn(function) => {
+          self.writes.insert(function.ident.span);
+        }
+        Decl::TsEnum(enumeration) => {
+          self.children.insert(enumeration.id.span);
+        }
+        Decl::TsModule(namespace) => {
+          if let Some(id) = namespace.id.as_ident() {
+            self.children.insert(id.span);
           }
         }
+        Decl::Var(var) => var.decls.iter().for_each(|decl| self.add_writes(&decl.name)),
+        _ => {}
       }
-      _ => {}
     }
     export.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_for_head(&mut self, head: &mut swc_ecma_ast::ForHead) {
+    if let swc_ecma_ast::ForHead::Pat(pat) = head {
+      self.add_writes(pat);
+    }
+    head.visit_mut_children_with(self);
   }
 
   fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
@@ -242,7 +263,7 @@ impl VisitMut for TypeScriptSyntax {
   fn visit_mut_prop(&mut self, prop: &mut swc_ecma_ast::Prop) {
     use swc_ecma_ast::{ComputedPropName, KeyValueProp, Prop, PropName, Str};
     // SWC expands namespace shorthands to key-value pairs. A bare __proto__ key would set the prototype.
-    if self.namespace.is_some()
+    if self.in_namespace
       && let Prop::Shorthand(id) = prop
       && id.sym == "__proto__"
     {
@@ -264,22 +285,14 @@ impl VisitMut for TypeScriptSyntax {
       TsEnumMemberId::Ident(id) => id.sym == "__proto__",
       TsEnumMemberId::Str(s) => s.value == "__proto__",
     } {
-      self
-        .property_exports
-        .entry(member.span)
-        .or_default()
-        .insert("__proto__".into());
+      self.proto_members.insert(member.span);
     }
     member.visit_mut_children_with(self);
   }
 
   fn visit_mut_ts_import_equals_decl(&mut self, alias: &mut TsImportEqualsDecl) {
-    if alias.is_export && self.needs_descriptor(&alias.id.sym) {
-      self
-        .property_exports
-        .entry(alias.span)
-        .or_default()
-        .insert(alias.id.sym.clone());
+    if alias.is_export {
+      self.writes.insert(alias.id.span);
     }
   }
 
@@ -331,9 +344,10 @@ impl VisitMut for TypeScriptSyntax {
       })
       .into();
     }
-    let parent = self.namespace.replace((block.span, count));
+    self.blocks.insert(block.span, count);
+    let parent = std::mem::replace(&mut self.in_namespace, true);
     block.visit_mut_children_with(self);
-    self.namespace = parent;
+    self.in_namespace = parent;
   }
 
   fn visit_mut_ts_namespace_body(&mut self, body: &mut swc_ecma_ast::TsNamespaceBody) {
@@ -351,8 +365,14 @@ impl VisitMut for TypeScriptSyntax {
   }
 
   fn visit_mut_ts_namespace_decl(&mut self, decl: &mut swc_ecma_ast::TsNamespaceDecl) {
+    self.blocks.insert(decl.span, 0);
     self.children.insert(decl.id.span);
     decl.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_update_expr(&mut self, update: &mut swc_ecma_ast::UpdateExpr) {
+    self.add_writes(&update.arg);
+    update.visit_mut_children_with(self);
   }
 }
 
@@ -436,16 +456,16 @@ fn run_passes(
   }
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
+  let mut jsx_directives = None;
   let mut factories = None;
   if let Some(runtime) = jsx {
-    factories = super::jsx::read_factories(&module, comments, runtime)?;
-    if factories.is_none() {
-      // The diagnostic carries the source comment's span. Stop before SWC parses the invalid directive.
+    // The diagnostic carries the span of the comment.
+    let Some((directives, classic)) = super::jsx::read_factories(&module, comments, runtime, marks.top_level)? else {
       return Ok(Program::Module(module));
-    }
+    };
+    jsx_directives = Some(directives);
+    factories = Some(classic);
   }
-  let mut jsx_directives =
-    jsx.map(|_| react::JsxDirectives::from_module(source_map, comments, &module, marks.top_level));
   // Honor the same file override during import analysis and emission.
   let classic = JsxRuntime::Classic(Default::default());
   let jsx = match (jsx, jsx_directives.as_ref().and_then(|d| d.runtime)) {
@@ -463,7 +483,6 @@ fn run_passes(
   } else {
     source_map.clone()
   };
-  let mut invalid_factories = None;
   let automatic = jsx_directives.as_ref().and_then(|d| d.runtime).map_or_else(
     || jsx.is_some_and(|jsx| jsx.automatic().is_some()),
     |runtime| runtime == react::Runtime::Automatic,
@@ -480,18 +499,8 @@ fn run_passes(
       Program::Module(module)
     };
     if !automatic {
-      // Reserved words depend on the module kind, which import elision can change.
-      if let Some(factories) = factories {
-        invalid_factories = Some([false, true].map(|module| factories.invalid_site(&program, module)));
-      }
-      // A pragma's comment span is useful for diagnostics, but the generated callee belongs to each JSX call.
-      if let Some(directives) = &mut jsx_directives {
-        for expr in [&mut directives.pragma, &mut directives.pragma_frag]
-          .into_iter()
-          .flatten()
-        {
-          Lrc::make_mut(expr).set_span(swc_common::DUMMY_SP);
-        }
+      if let (Some(directives), Some(factories)) = (&mut jsx_directives, &factories) {
+        factories.insert_into(directives);
       }
       program.visit_mut_with(&mut jsx_syntax);
       program.mutate(react::react(
@@ -503,6 +512,9 @@ fn run_passes(
         marks.unresolved,
       ));
       program.visit_mut_with(&mut super::jsx::ClearContexts);
+      if factories.as_ref().is_some_and(super::jsx::Factories::is_restricted) {
+        program.visit_mut_with(&mut super::jsx::MarkCalls(&mut jsx_syntax));
+      }
     }
     marks.resolve(&mut program);
     module = into_module(program);
@@ -520,6 +532,9 @@ fn run_passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
+  if options.decorators == DecoratorsTranspileOption::Ecma {
+    module.visit_mut_with(&mut var_decl_imports::MarkErasedFields::default());
+  }
   let mut program = Program::Module(module).apply((
     Optional::new(
       decorators::decorators(decorators::Config {
@@ -555,12 +570,12 @@ fn run_passes(
         }))
     )
   });
-  let crate::type_only::ResolvedNames {
+  let crate::symbols::ResolvedNames {
     types,
     merged_types,
     properties,
   } = if has_assignments || has_namespace || options.var_decl_imports {
-    crate::type_only::resolve_names(&module.body, unresolved)
+    crate::symbols::resolve_names(&module.body, unresolved)
   } else {
     Default::default()
   };
@@ -581,11 +596,6 @@ fn run_passes(
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
-  if let Some(sites) = invalid_factories
-    && let Some((span, message)) = &sites[usize::from(kind == ModuleKind::Esm)]
-  {
-    HANDLER.with(|handler| handler.struct_span_err(*span, message).emit());
-  }
   // An explicitly empty re-export still evaluates its source. SWC can
   // otherwise erase it along with specifier lists emptied by type removal.
   let mut phase_imports = HashMap::new();
@@ -612,6 +622,11 @@ fn run_passes(
     }
   }
   let object = cjs::object_constructor(&host_names.names, unresolved);
+  let early_aliases = if has_assignments || has_namespace {
+    super::early_aliases::find(module)
+  } else {
+    Default::default()
+  };
   let mut references = if kind == ModuleKind::Cjs {
     cjs::lower_assignments(module, unresolved, &object)
   } else {
@@ -664,21 +679,16 @@ fn run_passes(
       marks.top_level,
     ));
   }
-  if options.decorators != DecoratorsTranspileOption::None {
-    host_names.protect_intrinsics(&mut program, SyntaxContext::empty().apply_mark(marks.top_level));
+  if !early_aliases.is_empty() {
+    program.visit_mut_with(&mut super::early_aliases::EarlyAliases(early_aliases));
   }
-  if !syntax.slots.is_empty()
-    || !syntax.property_exports.is_empty()
-    || !syntax.children.is_empty()
-    || !syntax.property_patterns.is_empty()
-  {
-    program.mutate(visit_mut_pass(cjs::NamespaceExports {
-      spans: &syntax.property_exports,
-      slots: &syntax.slots,
-      children: &syntax.children,
-      patterns: &syntax.property_patterns,
-      object: &object,
-    }));
+  if options.decorators != DecoratorsTranspileOption::None {
+    host_names.protect_intrinsics(&mut program, kind == ModuleKind::Esm);
+  }
+  if !syntax.blocks.is_empty() || !syntax.proto_members.is_empty() {
+    let exports = super::names::reserve(&mut host_names.names, "_exports");
+    let mut exports = super::namespaces::NamespaceExports::new(&syntax, &object, exports);
+    program.visit_mut_with(&mut exports);
   }
   // Neither import defer nor import source has a binding-free ES form.
   if !phase_imports.is_empty() && kind == ModuleKind::Esm {
@@ -752,7 +762,7 @@ fn run_passes(
     ));
   }
   if !jsx_syntax.proto_attrs.is_empty() {
-    program.visit_mut_with(&mut super::jsx::ProtoAttributes(jsx_syntax.proto_attrs));
+    program.visit_mut_with(&mut super::jsx::ProtoAttributes(&jsx_syntax.proto_attrs));
   }
   if jsx.is_some() || options.decorators != DecoratorsTranspileOption::None {
     host_names.rename_helpers(&mut program);
@@ -768,6 +778,8 @@ fn run_passes(
       directives,
     }));
   }
+  let factories = factories.as_ref().filter(|_| !automatic);
+  super::jsx::check_references(&program, &jsx_syntax, factories, kind == ModuleKind::Esm);
   prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
   program.mutate((fixer(Some(comments)), hygiene()));
