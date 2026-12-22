@@ -31,6 +31,7 @@ mod emit_literals;
 mod inference;
 mod media_type;
 mod parse;
+mod single_visits;
 mod skipped_lines;
 pub mod swc;
 mod symbols;

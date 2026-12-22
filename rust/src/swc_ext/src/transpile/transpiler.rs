@@ -38,6 +38,7 @@ use swc_ecma_utils::is_maybe_branch_directive;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type, visit_mut_pass};
 use swc_visit::Optional;
 
+use super::output_syntax::{LetParens, Output};
 use super::{
   DecoratorsTranspileOption, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile, var_decl_imports,
 };
@@ -89,7 +90,7 @@ impl ParsedSource {
         source.comments.for_emit()
       };
       let diagnostics = TransformDiagnostics::default();
-      let program = source.with_marks(|marks| {
+      let output = source.with_marks(|marks| {
         HANDLER.set(&diagnostics.handler(), || {
           HELPERS.set(&Helpers::new(false), || {
             let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
@@ -97,14 +98,18 @@ impl ParsedSource {
           })
         })
       })?;
-      let Some((mut program, loads_runtime)) = program else {
+      let Some(mut output) = output else {
         return Ok(None);
       };
       diagnostics.check(&source_map, &source.text)?;
-      if super::output_syntax::check(&program, source, loads_runtime)? {
-        program.visit_mut_with(&mut BaseClassParens);
+      let missing_parens = super::output_syntax::check(&output, source)?;
+      if missing_parens.base_classes {
+        output.program.visit_mut_with(&mut BaseClassParens);
       }
-      Ok(Some((program, comments)))
+      if missing_parens.variables {
+        output.program.visit_mut_with(&mut LetParens);
+      }
+      Ok(Some((output.program, comments)))
     };
     let (program, comments) = match run()? {
       Some(output) => output,
@@ -470,8 +475,8 @@ fn into_module(program: Program) -> Module {
   }
 }
 
-/// Returns the program, and whether it is a script that can load the JSX runtime. Returns nothing if the output of a
-/// script can await at the top level, and the script uses the name `await` there, unless `keep_names` is set.
+/// Returns nothing if the output of a script can await at the top level, and the script uses the name `await` there,
+/// unless `keep_names` is set.
 fn run_passes(
   source: &ParsedSourceInner,
   options: &TranspileOptions,
@@ -480,7 +485,7 @@ fn run_passes(
   annotated: HashSet<BytePos>,
   marks: &Marks,
   keep_names: bool,
-) -> Result<Option<(Program, bool)>> {
+) -> Result<Option<Output>> {
   let mut program = (*source.program).clone();
   let script = program.is_script();
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
@@ -493,7 +498,7 @@ fn run_passes(
     check_parse_diagnostics(source, options.module_kind.unwrap_or(ModuleKind::Esm))?;
     module.body.clear();
     module.shebang = None;
-    return Ok(Some((Program::Module(module), false)));
+    return Ok(Some(Output::new(Program::Module(module))));
   }
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
@@ -502,7 +507,7 @@ fn run_passes(
   if let Some(runtime) = jsx {
     // The diagnostic carries the span of the comment.
     let Some((directives, classic)) = super::jsx::read_factories(&module, comments, runtime, marks.top_level)? else {
-      return Ok(Some((Program::Module(module), false)));
+      return Ok(Some(Output::new(Program::Module(module))));
     };
     jsx_directives = Some(directives);
     factories = Some(classic);
@@ -578,9 +583,6 @@ fn run_passes(
   if legacy_decorators.is_some() {
     decorator_calls.mark(&mut module);
   }
-  if options.decorators == DecoratorsTranspileOption::Ecma {
-    super::es_decorators::transform(&mut module);
-  }
   let mut program = Program::Module(module).apply((
     Optional::new(
       decorators::decorators(decorators::Config {
@@ -593,7 +595,7 @@ fn run_passes(
     inject_helpers(marks.top_level),
   ));
   decorator_calls.restore(&mut program);
-  if options.decorators != DecoratorsTranspileOption::None {
+  if legacy_decorators.is_some() {
     host_names.protect_decorators(&mut program);
   }
   let module = program.as_mut_module().unwrap();
@@ -760,12 +762,18 @@ fn run_passes(
       shared: vec![],
     });
   }
+  if options.decorators == DecoratorsTranspileOption::Ecma {
+    // The types are gone, so that everything before this point knows the original classes.
+    super::es_decorators::transform(program.as_mut_module().unwrap());
+    program.mutate(inject_helpers(marks.top_level));
+    host_names.protect_decorators(&mut program);
+  }
+  // The output of a script can also run as one, unless the options ask for a module. Without its imports, a module runs
+  // in an async function, which has its own strictness.
+  let is_module = kind == ModuleKind::Esm && !options.var_decl_imports;
   if options.decorators != DecoratorsTranspileOption::None {
-    // The output of a script can also run as one, unless the options ask for a module. Without its imports, a module runs
-    // in an async function, which has its own strictness.
-    let is_module =
-      kind == ModuleKind::Esm && !options.var_decl_imports && (!is_script || options.module_kind.is_some());
-    host_names.protect_intrinsics(&mut program, is_module);
+    let is_strict = is_module && (!is_script || options.module_kind.is_some());
+    host_names.protect_intrinsics(&mut program, is_strict);
   }
   // Whether the generated code compares the name of a function.
   let mut has_names = possible_aliases
@@ -889,5 +897,12 @@ fn run_passes(
   if !syntax.directives.is_empty() {
     program.mutate(visit_mut_pass(GuardDirectives(syntax.directives)));
   }
-  Ok(Some((program, is_script && automatic)))
+  // Code with a top-level `await` can also be the body of an async function.
+  let is_module =
+    is_module && (!is_script || source.is_forced_module || super::output_syntax::has_import_meta(&program));
+  Ok(Some(Output {
+    program,
+    is_module,
+    loads_runtime: is_script && automatic,
+  }))
 }

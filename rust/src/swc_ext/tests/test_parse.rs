@@ -505,3 +505,84 @@ fn test_await_before_line_break() {
   let class = export.as_export_decl().unwrap().decl.as_class().unwrap();
   assert_eq!(class.class.body.len(), 2);
 }
+
+/// The line break after `await` only ends a name. The token before the name tells which one it is.
+#[test]
+fn test_await_names_before_line_breaks() {
+  let run = |name: &str, media_type, code: &str, capture_tokens| {
+    let source = parse_text(name, media_type, code, capture_tokens)?;
+    let emit = EmitOptions {
+      inline_sources: false,
+      remove_comments: true,
+      source_map: SourceMapOption::None,
+    };
+    let output = source.transpile(&Default::default(), &emit);
+    let output = output.map_err(|error| error.to_string())?;
+    Ok::<_, String>(output.text.split_whitespace().collect::<Vec<_>>().join(" "))
+  };
+  for line_break in ["\n", "\r\n", " // comment\n", " /* \n */ ", "\u{2028}"] {
+    for (code, expected) in [
+      ("export const r = [...await|p];", "[ ...await p ]"),
+      ("export const r = { ...await|p };", "{ ...await p }"),
+      ("export const r = f(...await|p, await|q);", "f(...await p, await q)"),
+      (
+        "export const r = [ // text.\n await|p];",
+        "export const r = [ await p ];",
+      ),
+      (
+        "class A { await|x = 1 } export const r = await|p;",
+        "class A { await; x = 1; } export const r = await p;",
+      ),
+      (
+        "class A { static await|static x = 1 } f(await|p); export {};",
+        "class A { static await; static x = 1; } f(await p);",
+      ),
+      (
+        "class A { x = 1; await|['k'] = 2; m() {} } class B { await|*g() {} } export const r = await|p;",
+        "class A { x = 1; await; ['k'] = 2; m() {} } class B { await; *g() {} } export const r = await p;",
+      ),
+      (
+        "o./*a*/await|++o.await; export const r = await|p;",
+        "o.await; ++o.await; export const r = await p;",
+      ),
+      ("o?.await|f(await|p); export {};", "o?.await; f(await p);"),
+      (
+        "export const r = `${await|p}${{ await: [await|q] }.await|}`;",
+        "`${await p}${{ await: [ await q ] }.await}`",
+      ),
+      (
+        "export const r = (await|/a/g).source;",
+        "export const r = (await /a/g).source;",
+      ),
+    ] {
+      let code = code.replace('|', line_break);
+      for capture_tokens in [false, true] {
+        let js = run("a.mjs", MediaType::Mjs, &code, capture_tokens).unwrap();
+        assert!(js.contains(expected), "{code}\n{js}");
+      }
+    }
+    // The members of types have no value either.
+    let code =
+      "interface I { await|x: 1; y: { await|z: 1 } } type T = { await|w: 1 }; export const r = await|(p as I);";
+    let js = run("a.mts", MediaType::Mts, &code.replace('|', line_break), false);
+    assert_eq!("export const r = await p;", js.unwrap());
+    // A script can have a function or a list with this name, whose expression goes on.
+    for (code, expected) in [
+      ("const r = await|(42);", "const r = await(42);"),
+      ("const r = await|[0];", "const r = await[0];"),
+      ("const r = await|`text`;", "const r = await`text`;"),
+      ("const r = await|.name;", "const r = await.name;"),
+      ("f(await|(1), 2);", "f(await(1), 2);"),
+      ("await|f();", "await; f();"),
+      ("class A { await|x = 1 }", "class A { await; x = 1; }"),
+    ] {
+      let code = code.replace('|', line_break);
+      for capture_tokens in [false, true] {
+        for (name, media_type) in [("a.js", MediaType::JavaScript), ("a.ts", MediaType::TypeScript)] {
+          let js = run(name, media_type, &code, capture_tokens).unwrap();
+          assert_eq!(expected, js, "{code}");
+        }
+      }
+    }
+  }
+}

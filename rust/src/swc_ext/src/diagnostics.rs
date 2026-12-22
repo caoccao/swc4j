@@ -442,7 +442,8 @@ impl TransformDiagnostics {
       .iter()
       .filter(|diagnostic| !matches!(diagnostic.level, Level::Help | Level::Note | Level::Warning))
       .map(|diagnostic| match diagnostic.span.primary_span() {
-        Some(span) => {
+        // Generated code and the nodes of a plugin have no position.
+        Some(span) if !span.is_dummy() => {
           let (line, column) = lines.position(span_to_range(span).start);
           format!(
             "{} at {}:{}:{}",
@@ -452,7 +453,7 @@ impl TransformDiagnostics {
             column
           )
         }
-        None => diagnostic.message(),
+        _ => diagnostic.message(),
       })
       .collect();
     if messages.is_empty() {

@@ -32,8 +32,8 @@ use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
-  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, Parameter, Shape, TypeName, Value, Variable,
-  VariableKind, pattern_annotation, variable_names,
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, TypeName, Value,
+  Variable, VariableKind, pattern_annotation, variable_names,
 };
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
@@ -350,6 +350,9 @@ impl<'a> Symbols<'a> {
             self.statics.insert((scope, name.clone()));
           }
           let is_setter = matches!(member, ClassMember::Method(method) if method.kind == MethodKind::Setter);
+          if is_number_name(key) {
+            shape.numbers.insert(name.clone(), NumberKey::Number);
+          }
           shape.add_accessor(name, Field::Class(block, member), is_setter);
         }
         MemberName::Entity(expr) => {
@@ -900,6 +903,13 @@ pub(crate) fn member_name(key: &PropName) -> MemberName<'_> {
     PropName::Num(value) => value.value.to_js_string().into(),
     PropName::Str(value) => value.value.to_atom_lossy().into_owned(),
   })
+}
+
+fn is_number_name(key: &PropName) -> bool {
+  match key {
+    PropName::Computed(key) => matches!(&*key.expr, Expr::Lit(Lit::Num(_))),
+    key => key.is_num(),
+  }
 }
 
 pub(crate) fn computed_name(expr: &Expr) -> MemberName<'_> {

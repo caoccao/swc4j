@@ -15,27 +15,27 @@
 * limitations under the License.
 */
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
-use swc_common::{BytePos, GLOBALS, Globals, Mark, SyntaxContext};
+use swc_common::{BytePos, GLOBALS, Globals, Mark, Spanned};
 use swc_ecma_ast::{
-  AssignTarget, BindingIdent, ClassDecl, ClassExpr, Decl, EsVersion, FnDecl, FnExpr, ForHead, Ident, Module,
-  ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
+  Decl, EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
 };
 use swc_ecma_parser::error::{Error, SyntaxError};
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
-use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
+use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
+use crate::single_visits::SingleVisits;
 use crate::skipped_lines::fix_skipped_lines;
-use crate::tokens::{Captured, CapturingTokens, TokenAndSpan, finish_tokens};
-use crate::transpile::{has_invalid_code, has_top_level_await_name};
+use crate::tokens::{Captured, CapturingTokens, JoinedAwaits, TokenAndSpan, finish_tokens};
+use crate::transpile::{NestedAwaitNames, has_invalid_code, has_top_level_await_name};
 use crate::type_only::is_type_only_declaration;
 use crate::{MediaType, ParsedComments};
 
@@ -116,98 +116,14 @@ impl Marks {
   pub(crate) fn resolve(&self, program: &mut Program) {
     let mut bindings = ImportBindings::default();
     program.visit_mut_with(&mut bindings);
+    let mut parts = SingleVisits::default();
+    program.visit_mut_with(&mut parts);
     program.mutate(resolver(self.unresolved, self.top_level, true));
-    program.visit_mut_with(&mut BaseClassNames);
+    parts.restore();
+    program.visit_mut_with(&mut parts);
     if bindings.added {
       bindings.remove = true;
       program.visit_mut_with(&mut bindings);
-    }
-  }
-}
-
-/// The name of a class expression also belongs to its base class, e.g. in `class A extends f(() => A) {}`. SWC looks for
-/// it around the class.
-struct BaseClassNames;
-
-impl VisitMut for BaseClassNames {
-  noop_visit_mut_type!();
-
-  fn visit_mut_class_expr(&mut self, class: &mut ClassExpr) {
-    class.visit_mut_children_with(self);
-    if let (Some(id), Some(base)) = (&class.ident, &mut class.class.super_class) {
-      let mut declared = DeclaredNames {
-        name: &id.sym,
-        contexts: vec![],
-      };
-      base.visit_with(&mut declared);
-      let contexts = declared.contexts;
-      base.visit_mut_with(&mut BaseClassName { id, contexts });
-    }
-  }
-}
-
-/// The scopes that declare a name again.
-struct DeclaredNames<'a> {
-  name: &'a Atom,
-  contexts: Vec<SyntaxContext>,
-}
-
-impl DeclaredNames<'_> {
-  fn add(&mut self, id: &Ident) {
-    if id.sym == *self.name {
-      self.contexts.push(id.ctxt);
-    }
-  }
-}
-
-impl Visit for DeclaredNames<'_> {
-  noop_visit_type!();
-
-  /// The names on the left of an assignment are uses, too.
-  fn visit_assign_target(&mut self, _: &AssignTarget) {}
-
-  fn visit_binding_ident(&mut self, id: &BindingIdent) {
-    self.add(id);
-  }
-
-  fn visit_class_decl(&mut self, class: &ClassDecl) {
-    self.add(&class.ident);
-    class.visit_children_with(self);
-  }
-
-  fn visit_class_expr(&mut self, class: &ClassExpr) {
-    class.ident.iter().for_each(|id| self.add(id));
-    class.visit_children_with(self);
-  }
-
-  fn visit_fn_decl(&mut self, function: &FnDecl) {
-    self.add(&function.ident);
-    function.visit_children_with(self);
-  }
-
-  fn visit_for_head(&mut self, head: &ForHead) {
-    if !head.is_pat() {
-      head.visit_children_with(self);
-    }
-  }
-
-  fn visit_fn_expr(&mut self, function: &FnExpr) {
-    function.ident.iter().for_each(|id| self.add(id));
-    function.visit_children_with(self);
-  }
-}
-
-struct BaseClassName<'a> {
-  id: &'a Ident,
-  contexts: Vec<SyntaxContext>,
-}
-
-impl VisitMut for BaseClassName<'_> {
-  noop_visit_mut_type!();
-
-  fn visit_mut_ident(&mut self, id: &mut Ident) {
-    if id.sym == self.id.sym && !self.contexts.contains(&id.ctxt) {
-      id.ctxt = self.id.ctxt;
     }
   }
 }
@@ -279,21 +195,34 @@ pub(crate) struct ParsedSourceInner {
   pub module_diagnostics: Vec<ParseDiagnostic>,
   /// Whether a plugin changed a file with the name `await`, so that its text differs from the program.
   is_changed: bool,
+  /// Whether the parse mode or the media type makes the file a module, whatever its code is.
+  pub is_forced_module: bool,
 }
 
 impl ParsedSourceInner {
+  /// See `ParsedSource::compute_is_script()`.
+  pub fn is_script(&self) -> bool {
+    match &*self.program {
+      Program::Module(module) => self.media_type.is_typed() && is_commonjs_module(module, self.media_type),
+      Program::Script(_) => true,
+    }
+  }
+
   /// Runs `f` with the globals and marks of this file.
   pub fn with_marks<T>(&self, f: impl FnOnce(&Marks) -> T) -> T {
     GLOBALS.set(&self.globals, || f(&self.marks))
   }
 
   /// Reads a script again with the rules of a module, where `await (x)` waits for `x` instead of calling a function. It
-  /// stays a script. Returns nothing if a module cannot have this code.
+  /// stays a script. The functions in it keep their names `await`, which an async function around them allows. Returns
+  /// nothing if a module cannot have the other code.
   pub fn with_top_level_await(&self) -> Option<ParsedSourceInner> {
     if self.is_changed {
       return None;
     }
-    let reading = read(&self.text, self.media_type, ParseMode::Module, false);
+    let mut nested = NestedAwaitNames::find(&self.program);
+    let text = nested.hide(&self.text);
+    let reading = read(&text, self.media_type, ParseMode::Module, false);
     let ParserOutput {
       program,
       errors,
@@ -319,6 +248,7 @@ impl ParsedSourceInner {
       }
       program => program,
     };
+    program.visit_mut_with(&mut nested);
     fix_skipped_lines(&mut program, &self.text);
     if self.scope_analysis {
       self.with_marks(|marks| marks.resolve(&mut program));
@@ -336,6 +266,7 @@ impl ParsedSourceInner {
       diagnostics: self.diagnostics.clone(),
       module_diagnostics: self.module_diagnostics.clone(),
       is_changed: false,
+      is_forced_module: self.is_forced_module,
     })
   }
 }
@@ -388,10 +319,7 @@ impl ParsedSource {
   /// `import x = require()` or `export =` as modules, although they are
   /// CommonJS scripts.
   pub fn compute_is_script(&self) -> bool {
-    match self.program_ref() {
-      ProgramRef::Script(_) => true,
-      ProgramRef::Module(module) => self.media_type().is_typed() && is_commonjs_module(module, self.media_type()),
-    }
+    self.0.is_script()
   }
 }
 
@@ -451,6 +379,8 @@ fn run_parser<I: Tokens>(parser: &mut Parser<I>, parse_mode: ParseMode) -> Resul
 
 /// What the parser made of a text.
 struct Reading {
+  /// The bracket around a name `await` that the parser could not read as an operator, see `JoinedAwaits`.
+  await_name: Option<BytePos>,
   output: Result<ParserOutput, Error>,
   comments: SingleThreadedComments,
   has_split_await: bool,
@@ -458,16 +388,28 @@ struct Reading {
 }
 
 impl Reading {
-  fn new(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens: bool, join_awaits: bool) -> Self {
+  fn new(
+    text: &str,
+    media_type: MediaType,
+    parse_mode: ParseMode,
+    capture_tokens: bool,
+    joining: Option<JoinedAwaits>,
+  ) -> Self {
     let comments = SingleThreadedComments::default();
     let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
     let lexer = Lexer::new(media_type.syntax(), ES_VERSION, input, Some(&comments));
-    let mut parser = Parser::new_from(CapturingTokens::new(lexer, capture_tokens, join_awaits));
+    let mut parser = Parser::new_from(CapturingTokens::new(lexer, capture_tokens, joining));
     let output = run_parser(&mut parser, parse_mode);
     let tokens = &mut parser.input_mut().iter;
+    let error = match &output {
+      Ok(output) => output.errors.first(),
+      Err(error) => Some(error),
+    };
+    let await_name = error.and_then(|error| tokens.bracket_of_name(error.span().lo));
     let (has_split_await, tokens) = (tokens.has_split_await(), tokens.take());
     drop(parser);
     Self {
+      await_name,
       output,
       comments,
       has_split_await,
@@ -476,22 +418,47 @@ impl Reading {
   }
 }
 
-/// The parser takes `await` at the end of a line for a name, although a module has no such name. Its code is read again
-/// then. In `class A { await }` it is the name of a field, so the first reading stays if the second one fails.
+/// The bodies of classes and types with a member `await` that `read_module()` finds.
+const MAX_AWAIT_NAMES: usize = 32;
+
+/// The parser takes `await` at the end of a line for a name that ends its expression, although it is an operator in a
+/// module, and the next line can continue the expression in a script. Such code is read again.
 fn read(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens: bool) -> Reading {
-  let reading = Reading::new(text, media_type, parse_mode, capture_tokens, false);
+  let reading = Reading::new(text, media_type, parse_mode, capture_tokens, None);
   let has_name = || match &reading.output {
-    Ok(output) => output.program.is_module() && has_top_level_await_name(&output.program),
+    Ok(output) => has_top_level_await_name(&output.program),
     Err(_) => true,
   };
   // The output of `.cts` files is a script.
-  if reading.has_split_await && parse_mode != ParseMode::Script && media_type != MediaType::Cts && has_name() {
-    let module = Reading::new(text, media_type, ParseMode::Module, capture_tokens, true);
-    if module.output.is_ok() {
-      return module;
+  if !reading.has_split_await || parse_mode == ParseMode::Script || media_type == MediaType::Cts || !has_name() {
+    return reading;
+  }
+  let is_module = reading.output.as_ref().is_ok_and(|output| output.program.is_module());
+  if parse_mode == ParseMode::Program && !is_module {
+    let script = Reading::new(text, media_type, ParseMode::Script, capture_tokens, None);
+    let known = reading.output.as_ref().map_or(0, |output| output.errors.len());
+    if script.output.as_ref().is_ok_and(|output| output.errors.len() <= known) {
+      return script;
+    }
+    if reading.output.is_ok() {
+      return reading;
     }
   }
-  reading
+  read_module(text, media_type, capture_tokens).unwrap_or(reading)
+}
+
+/// Reads a module in which the operand of `await` can follow on the next line. In `class A { await }` it is the name of
+/// a field, which ends there.
+fn read_module(text: &str, media_type: MediaType, capture_tokens: bool) -> Option<Reading> {
+  let mut names = HashSet::new();
+  loop {
+    let joining = JoinedAwaits::new(names.clone());
+    let reading = Reading::new(text, media_type, ParseMode::Module, capture_tokens, Some(joining));
+    match reading.await_name {
+      Some(name) if names.len() < MAX_AWAIT_NAMES && names.insert(name) => {}
+      _ => return reading.output.is_ok().then_some(reading),
+    }
+  }
 }
 
 /// Parses a file. `post_process` may change the program before scope
@@ -579,5 +546,6 @@ pub fn parse(
     marks,
     scope_analysis,
     is_changed,
+    is_forced_module: parse_mode == ParseMode::Module,
   })))
 }

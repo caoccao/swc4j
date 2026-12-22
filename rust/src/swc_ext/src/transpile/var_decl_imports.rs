@@ -19,13 +19,15 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::{Atom, Wtf8Atom};
+use swc_common::errors::HANDLER;
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, find_pat_ids, is_maybe_branch_directive};
-use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
+use super::output_syntax::invalid_attribute;
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
@@ -470,7 +472,7 @@ impl Visit for Uses {
   }
 }
 
-pub(super) fn erased_member(member: &ClassMember) -> bool {
+fn erased_member(member: &ClassMember) -> bool {
   match member {
     ClassMember::ClassProp(prop) => prop.declare || prop.is_abstract,
     ClassMember::Constructor(constructor) => constructor.body.is_none(),
@@ -488,55 +490,6 @@ impl VisitMut for RemoveErasedMembers {
   fn visit_mut_class(&mut self, class: &mut Class) {
     class.body.retain(|member| !erased_member(member));
     class.visit_mut_children_with(self);
-  }
-}
-
-/// Marks the fields without runtime code, whose computed keys the ES decorator transform would evaluate.
-#[derive(Default)]
-pub(crate) struct MarkErasedFields {
-  ambient: bool,
-}
-
-impl VisitMut for MarkErasedFields {
-  noop_visit_mut_type!();
-
-  fn visit_mut_class(&mut self, class: &mut Class) {
-    for member in &mut class.body {
-      if !self.ambient && !erased_member(member) {
-        continue;
-      }
-      match member {
-        ClassMember::AutoAccessor(AutoAccessor {
-          key: Key::Public(key),
-          is_abstract,
-          is_static,
-          span,
-          type_ann,
-          ..
-        }) => {
-          *member = ClassMember::ClassProp(ClassProp {
-            declare: true,
-            is_abstract: *is_abstract,
-            is_static: *is_static,
-            key: key.take(),
-            span: *span,
-            type_ann: type_ann.take(),
-            ..Default::default()
-          });
-        }
-        ClassMember::ClassProp(prop) => prop.declare = true,
-        _ => {}
-      }
-    }
-    let ambient = mem::replace(&mut self.ambient, false);
-    class.visit_mut_children_with(self);
-    self.ambient = ambient;
-  }
-
-  fn visit_mut_class_decl(&mut self, class: &mut ClassDecl) {
-    let ambient = mem::replace(&mut self.ambient, class.declare);
-    class.visit_mut_children_with(self);
-    self.ambient = ambient;
   }
 }
 
@@ -758,6 +711,10 @@ fn await_import(
     }))),
   }];
   if let Some(mut attributes) = attributes {
+    // An object could have such attributes.
+    if let Some((span, message)) = invalid_attribute(&attributes) {
+      HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
+    }
     // A colon-form __proto__ would set the prototype instead of passing
     // an own property to the host's import attribute validation.
     for property in &mut attributes.props {

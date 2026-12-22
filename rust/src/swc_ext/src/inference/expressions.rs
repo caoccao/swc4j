@@ -28,7 +28,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::declarations::{Field, FunctionBody, Names, Shape, concatenate};
+use super::declarations::{Field, FunctionBody, Names, NumberKey, Shape, concatenate};
 use super::flow::address;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::Symbols;
@@ -483,7 +483,11 @@ impl<'a> Symbols<'a> {
             continue;
           }
           match self.object_key(block, key) {
-            Names::Known(name) => name,
+            Names::Known(name) => {
+              let is_number = self.is_number_key(block, key);
+              shape.declare_key(&name, is_number.then_some(NumberKey::Number));
+              name
+            }
             // This adds an index signature.
             Names::None => {
               shape.is_open = true;

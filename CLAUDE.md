@@ -167,6 +167,15 @@ Tests are organized by feature:
 - `src/test/java/com/caoccao/swc4j/tutorials/`: Tutorial examples
 - Performance tests are tagged with `@Tag("performance")` and excluded from default test run
 
+### Memory Limit
+
+Testing must never use more than 4 GB of memory. This is a hard limit without exceptions.
+
+- It covers everything that runs for a test at the same time, counted together: Gradle and its daemon, the test JVMs, Cargo, rustc, the test binaries, and any script or tool that checks the output.
+- Enforce it instead of estimating it. Watch the memory of the whole process tree, and stop all of it before it reaches the limit.
+- Do not run test suites, fuzzers or corpus comparisons in parallel if they could exceed the limit together. Lower the number of threads, workers and jobs, and the heap sizes, first.
+- Test code whose cost can grow exponentially, such as deeply nested input, only at small sizes.
+
 ## Version Management
 
 Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To change version:

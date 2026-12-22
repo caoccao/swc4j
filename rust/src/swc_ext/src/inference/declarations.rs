@@ -252,6 +252,34 @@ pub(crate) enum Kind {
   Tuple,
 }
 
+/// The names that an index signature covers.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum IndexKeys<'a> {
+  /// The type in the signature.
+  Annotated(usize, &'a TsType),
+  /// The strings of a mapped type such as `Record<string, 1>`. Its `keyof` has no numbers, unlike the one of a signature.
+  MappedStrings,
+  Numbers,
+  /// Some strings, e.g. the ones of a template literal type.
+  SomeStrings,
+  #[default]
+  Strings,
+}
+
+impl IndexKeys<'_> {
+  pub fn has_strings(self) -> bool {
+    matches!(self, Self::MappedStrings | Self::Strings)
+  }
+}
+
+/// The name of a property that a number declares.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum NumberKey {
+  Number,
+  /// The number becomes a string if a spread or a rest element changes whether the property is `readonly`.
+  Unclear,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Shape<'a> {
   pub bases: Vec<(usize, Base<'a>)>,
@@ -260,6 +288,8 @@ pub(crate) struct Shape<'a> {
   pub element: Option<Option<Type>>,
   /// The type of a member with any other name.
   pub index: Option<Field<'a>>,
+  /// The names that the index signature covers.
+  pub index_keys: IndexKeys<'a>,
   /// Whether it has a member with a symbol as its name.
   pub has_symbols: bool,
   /// Whether it is the type of the objects of a class.
@@ -270,6 +300,8 @@ pub(crate) struct Shape<'a> {
   /// Whether it belongs to an interface, which declares each of its members.
   pub is_interface: bool,
   pub names: BTreeMap<Atom, Field<'a>>,
+  /// The names that a number declares. `keyof` has the number then, which is another type than the string.
+  pub numbers: BTreeMap<Atom, NumberKey>,
   /// The properties that can be missing.
   pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
@@ -349,6 +381,9 @@ impl<'a> Shape<'a> {
           if matches!(member, TsTypeElement::TsPropertySignature(prop) if prop.optional) {
             self.optionals.insert(name.clone());
           }
+          if matches!(&**key, Expr::Lit(Lit::Num(_))) {
+            self.numbers.insert(name.clone(), NumberKey::Number);
+          }
           self.add_accessor(name, field, member.is_ts_setter_signature());
         }
         MemberName::Entity(key) => self.computed.push((block, key, field)),
@@ -362,10 +397,36 @@ impl<'a> Shape<'a> {
       self.has_symbols = true;
       return;
     }
-    // An object can have several of them, e.g. for strings and numbers.
     let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
-    self.is_open |= self.index.is_some();
+    let keys = index_annotation(signature);
+    let is_number =
+      |keys: &TsType| matches!(keys, TsType::TsKeywordType(keys) if keys.kind == TsKeywordTypeKind::TsNumberKeyword);
+    if self.index.is_some() {
+      // An object can have several of them. The one for strings also covers the numbers.
+      self.is_open = true;
+      if keys.is_some_and(is_number) {
+        return;
+      }
+    }
     self.index = Some(Field::Mapped(block, annotation, false));
+    if let Some(keys) = keys {
+      self.index_keys = IndexKeys::Annotated(block, keys);
+    }
+  }
+
+  /// The type of all members that `string` or `number` name. A signature for strings also covers the numbers.
+  pub fn set_index(&mut self, keys: &Type, field: Field<'a>) {
+    let is_number = *keys == Type::Number;
+    let has_strings = self.index.is_some() && self.index_keys.has_strings();
+    let has_numbers = self.index.is_some() && self.index_keys == IndexKeys::Numbers;
+    self.index_keys = match (is_number, *keys == Type::Any || has_numbers || has_strings) {
+      (true, false) => IndexKeys::Numbers,
+      (false, false) => IndexKeys::MappedStrings,
+      _ => IndexKeys::Strings,
+    };
+    if !is_number || !has_strings {
+      self.index = Some(field);
+    }
   }
 
   /// The setter of an accessor does not hide the type of its getter.
@@ -375,6 +436,14 @@ impl<'a> Shape<'a> {
     }
   }
 
+  /// The last declaration of a name tells whether it is a number.
+  pub fn declare_key(&mut self, name: &Atom, number: Option<NumberKey>) {
+    match number {
+      Some(number) => self.numbers.insert(name.clone(), number),
+      None => self.numbers.remove(name),
+    };
+  }
+
   /// A name or a spread that is not known can replace each earlier member.
   pub fn invalidate(&mut self) {
     self.names.clear();
@@ -382,14 +451,21 @@ impl<'a> Shape<'a> {
   }
 }
 
+fn index_annotation(signature: &TsIndexSignature) -> Option<&TsType> {
+  match signature.params.first() {
+    Some(TsFnParam::Ident(id)) => id.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+    _ => None,
+  }
+}
+
 fn has_symbol_key(signature: &TsIndexSignature) -> bool {
-  let annotation = match signature.params.first() {
-    Some(TsFnParam::Ident(id)) => &id.type_ann,
-    _ => return false,
-  };
-  annotation.as_ref().is_some_and(|annotation| {
-    matches!(&*annotation.type_ann, TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsSymbolKeyword)
+  index_annotation(signature).is_some_and(|annotation| {
+    matches!(annotation, TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsSymbolKeyword)
   })
+}
+
+fn is_number_literal(ty: &Type) -> bool {
+  matches!(ty.plain(), Type::Literal(Literal::Number(_), _))
 }
 
 /// What a result belongs to.
@@ -1360,15 +1436,20 @@ impl<'a> Symbols<'a> {
     };
     for (block, expr, field) in std::mem::take(&mut shape.computed) {
       let names = self.declaration(|symbols| {
-        let is_symbol = symbols.expression_type(block, expr) == Some(Type::Symbol);
-        Some((symbols.names(block, expr), is_symbol))
+        let ty = symbols.expression_type(block, expr);
+        Some((symbols.names(block, expr), ty))
       });
       let Some(shape) = self.inference.shapes.get_mut(&scope) else {
         return;
       };
       match names {
-        Some((Names::Known(name), _)) => shape.add_accessor(name, field, false),
-        Some((Names::None, is_symbol)) => shape.has_symbols |= is_symbol,
+        Some((Names::Known(name), ty)) => {
+          if ty.is_some_and(|ty| is_number_literal(&ty)) {
+            shape.numbers.insert(name.clone(), NumberKey::Number);
+          }
+          shape.add_accessor(name, field, false);
+        }
+        Some((Names::None, ty)) => shape.has_symbols |= ty == Some(Type::Symbol),
         _ => shape.is_open = true,
       }
     }
@@ -1475,7 +1556,13 @@ impl<'a> Symbols<'a> {
     let shape = Shape {
       has_symbols: shape.has_symbols,
       index: shape.index.clone(),
+      index_keys: shape.index_keys,
       is_open: shape.is_open,
+      numbers: shape
+        .numbers
+        .keys()
+        .map(|name| (name.clone(), NumberKey::Unclear))
+        .collect(),
       names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
       ..Shape::object()
     };
@@ -1497,10 +1584,12 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|(name, field)| (name.clone(), field.clone()))
       .collect();
+    let numbers = source.numbers.clone();
     if is_open {
       shape.invalidate();
     }
     for (name, field) in fields {
+      shape.declare_key(&name, numbers.contains_key(&name).then_some(NumberKey::Unclear));
       let ty = match field {
         Field::Known(ty) => ty,
         field => self.declaration(|symbols| symbols.field(field)),
@@ -1773,6 +1862,19 @@ impl<'a> Symbols<'a> {
           Names::OneOf(names)
         }
       }
+    }
+  }
+
+  /// Whether a number names a property.
+  pub(super) fn is_number_key(&mut self, block: usize, key: &'a PropName) -> bool {
+    match key {
+      PropName::Computed(key) => match &*key.expr {
+        Expr::Lit(value) => value.is_num(),
+        expr => self
+          .expression_type(block, expr)
+          .is_some_and(|ty| is_number_literal(&ty)),
+      },
+      key => key.is_num(),
     }
   }
 

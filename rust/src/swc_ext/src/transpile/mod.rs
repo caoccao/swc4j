@@ -32,4 +32,4 @@ mod transpiler;
 mod var_decl_imports;
 
 pub use options::*;
-pub(crate) use top_level_await::{has_invalid_code, has_top_level_await_name};
+pub(crate) use top_level_await::{NestedAwaitNames, has_invalid_code, has_top_level_await_name};

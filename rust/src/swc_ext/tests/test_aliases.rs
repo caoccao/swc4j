@@ -21,6 +21,10 @@
 use swc_ext::*;
 
 fn transpile(code: &str) -> String {
+  transpile_with(code, &Default::default())
+}
+
+fn transpile_with(code: &str, options: &TranspileOptions) -> String {
   let params = ParseParams::new(
     ModuleSpecifier::parse("file:///a.ts").unwrap(),
     code.to_owned(),
@@ -32,7 +36,7 @@ fn transpile(code: &str) -> String {
     remove_comments: true,
     source_map: SourceMapOption::None,
   };
-  match parsed.transpile(&Default::default(), &emit) {
+  match parsed.transpile(options, &emit) {
     Ok(emitted) => emitted.text,
     Err(error) => format!("error: {error}"),
   }
@@ -2199,4 +2203,515 @@ fn test_many_aliases_of_unknown_members() {
     repeat(count, &|i| format!("export import X{} = X{i};", i + 1))
   ));
   assert_eq!(js.matches("if (_own1) exports.X").count(), count + 1, "{js}");
+}
+
+/// `keyof` tells a number from the string with the same text, although both name the same property.
+#[test]
+fn test_alias_keys_with_number_keys() {
+  check_keys(&[
+    (
+      r#"const obj = { "0": "x" } as const; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"const obj = { "0": "x" } as const; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const obj = { 0: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj = { 0: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj = { [0]: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj = { [0]: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj = { ["0"]: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const obj = { ["0"]: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"const n = 0; const obj = { [n]: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const n = 0; const obj = { [n]: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const n = "0"; const obj = { [n]: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const n = "0"; const obj = { [n]: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"const obj = { a: "x" } as const; const k = Reflect.get(obj, "a");"#,
+      true,
+    ),
+    (
+      r#"const obj = { 1.5: "x" } as const; const k = Reflect.get(obj, 1.5);"#,
+      true,
+    ),
+    (
+      r#"const obj = { 1.5: "x" } as const; const k = Reflect.get(obj, "1.5");"#,
+      false,
+    ),
+    (
+      r#"const obj = { "1.50": "x" } as const; const k = Reflect.get(obj, "1.50");"#,
+      true,
+    ),
+    (r#"const obj = ["x"] as const; const k = Reflect.get(obj, 0);"#, true),
+    (r#"const obj = ["x"] as const; const k = Reflect.get(obj, "0");"#, true),
+    (r#"const obj: "x"[] = ["x"]; const k = Reflect.get(obj, 0);"#, true),
+    (r#"const obj: "x"[] = ["x"]; const k = Reflect.get(obj, "0");"#, false),
+    (
+      r#"const obj: { [n: number]: "x" } = ["x"]; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: { [n: number]: "x" } = ["x"]; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj: { [n: number]: "x" } = ["x"]; const k = Reflect.get(obj, "a");"#,
+      false,
+    ),
+    (
+      r#"const obj: { [n: string]: "x" } = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: { [n: string]: "x" } = { 0: "x" }; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const obj: Record<number, "x"> = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: Record<number, "x"> = { 0: "x" }; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj: Record<0, "x"> = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: Record<0, "x"> = { 0: "x" }; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj: Record<"0", "x"> = { 0: "x" }; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const obj: Record<"0", "x"> = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"const obj: Record<string, "x"> = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"interface I { 0: "x" } declare const obj: I; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"interface I { 0: "x" } declare const obj: I; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"interface I { "0": "x" } declare const obj: I; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"interface I { "0": "x" } interface J extends I {} declare const obj: J; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"interface I { 0: "x" } interface J extends I {} declare const obj: J; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"interface I { 0: string } interface J extends I { "0": "x" } declare const obj: J; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"interface I { 0: string } interface J extends I { "0": "x" } declare const obj: J; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"class A { 0 = "x" as const } const obj = new A(); const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"class A { 0 = "x" as const } const obj = new A(); const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"class A { "0" = "x" as const } const obj = new A(); const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"class A { static 0 = "x" as const } const k = Reflect.get(A, 0);"#,
+      true,
+    ),
+    (
+      r#"class A { static 0 = "x" as const } const k = Reflect.get(A, "0");"#,
+      false,
+    ),
+    (
+      r#"class A { static a = "x" as const } const k = Reflect.get(A, "a");"#,
+      true,
+    ),
+    (
+      r#"const a = { "0": "x" } as const; const obj = { ...a } as const; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const a = { 0: "z" } as const; const obj = { ...a, "0": "x" } as const; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const a = { 0: "z" } as const; const obj = { ...a, "0": "x" } as const; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"const obj: Partial<{ 0: "x" }> = { 0: "x" }; const k = Reflect.get(obj, 0)!;"#,
+      true,
+    ),
+    (
+      r#"const obj: Pick<{ 0: "x"; 1: "z" }, 0> = { 0: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: Pick<{ 0: "x"; 1: "z" }, 0> = { 0: "x" }; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj: { [K in 0 | 1]: "x" } = ["x", "x"]; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"const obj: { [K in 0 | 1]: "x" } = ["x", "x"]; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (
+      r#"const obj: { [K in "0" | "1"]: "x" } = ["x", "x"]; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"const obj = { "0": "x", "1": "z" } as const; const i = 0 as 0 | "0"; const k = Reflect.get(obj, i);"#,
+      false,
+    ),
+    (
+      r#"enum E { a = 0 } const obj = { [E.a]: "x" } as const; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"enum E { a = 0 } const obj = { [E.a]: "x" } as const; const k = Reflect.get(obj, E.a);"#,
+      true,
+    ),
+    (
+      r#"enum E { a = 0 } const obj = { [E.a]: "x" } as const; const k = Reflect.get(obj, "0");"#,
+      false,
+    ),
+    (r#"const obj = { "0": "x", a: "z" } as const; const k = obj[0];"#, true),
+    (
+      r#"type K = keyof { 0: 1 }; const n: K = 0; const a = { 0: "x" } as const; const k = a[n];"#,
+      true,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ 0: 1 }, 0>;"#,
+      true,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ 0: 1 }, "0">;"#,
+      false,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ "0": 1 }, "0">;"#,
+      true,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ "0": 1 }, 0>;"#,
+      false,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ [n: number]: 1 }, 0>;"#,
+      true,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ [n: number]: 1 }, "a">;"#,
+      false,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<{ [n: string]: 1 }, "a">;"#,
+      true,
+    ),
+    (
+      r#"declare const obj: Record<string | number, "x">; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"declare const obj: Record<string | number, "x">; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { [K in string]: "x" }; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { [K in string]: "x" }; const k = Reflect.get(obj, 0);"#,
+      false,
+    ),
+    (
+      r#"declare const obj: { [K in keyof { [n: string]: 1 }]: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { 0: "x"; [n: string]: "x" }; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { "0": "x"; [n: number]: "x" }; const k = Reflect.get(obj, "0");"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { "0": "x"; [n: number]: "x" }; const k = Reflect.get(obj, 0);"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { a: "x"; [n: number]: "x" }; const k = Reflect.get(obj, "a");"#,
+      true,
+    ),
+    (
+      r#"declare const obj: { a: "x"; [n: number]: "x" }; const k = Reflect.get(obj, "b");"#,
+      false,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<Record<string, 1>, 0>;"#,
+      false,
+    ),
+    (
+      r#"type G<T, P> = P extends keyof T ? "x" : "z"; declare const k: G<Record<string, 1>, "a">;"#,
+      true,
+    ),
+    (
+      r#"type K = { [P in keyof { 0: 1 }]: P }[0]; declare const o: { 0: "x" }; declare const i: K; const k = o[i];"#,
+      true,
+    ),
+    (r#"declare const k: `${keyof { x: 1 }}`;"#, true),
+    (
+      r#"type T = { [P in keyof { 0: 1; 1: 1 } as P extends number ? "x" : "z"]: 1 }; declare const k: keyof T;"#,
+      true,
+    ),
+    (
+      r#"type T = { [P in keyof { "0": 1 } as P extends number ? "x" : "z"]: 1 }; declare const k: keyof T;"#,
+      false,
+    ),
+    (r#"enum E { a = "x" } const k = Reflect.get(E, "a");"#, true),
+    (r#"const k = Reflect.get("abc" as any, 0);"#, false),
+    (r#"const k = Reflect.get([["x"]] as const, 0)[0];"#, true),
+    (
+      r#"declare const o: { a: "x" } & { b: 1 }; const k = Reflect.get(o, "a");"#,
+      true,
+    ),
+  ]);
+}
+
+/// `Object.values()` only knows the types of an index signature for all strings, or of a list.
+#[test]
+fn test_alias_keys_with_index_signatures() {
+  check_keys(&[
+    (
+      r#"interface A { [n: number]: "x" } const a: A = { 0: "x" }; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length: number } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length: 1 } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length: string } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length?: number } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; readonly length: number; b: "z" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface L { length: number } interface A extends L { [n: number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface L { [n: number]: "x" } interface A extends L { length: number } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface L { [n: number]: "x" } interface A extends L {} declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: string]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface L { [n: string]: "x" } interface A extends L {} declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: `data-${string}`]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: string]: "x"; [m: number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [m: number]: "x"; [n: string]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: string]: "x" | "z"; [m: number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: symbol]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: string | number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"type S = string; interface A { [n: S]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"type S = number; interface A { [n: S]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"type A = { [n: number]: "x" }; declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"type A = { [n: `data-${string}`]: "x" }; declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"type A = { [n: number]: "x"; b: "x" }; declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"type A = { [n: number]: "x"; length: number }; declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"class A { [n: number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"class A { [n: string]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"class A { [n: number]: "x"; length = 1 } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: number]: "x" } const a: A = { 0: "x" }; const k = Object.entries(a)[0][1];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: string]: "x" } const a: A = { 0: "x" }; const k = Object.entries(a)[0][1];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length: number } declare const a: A; const k = Object.entries(a)[0][1];"#,
+      true,
+    ),
+    (
+      r#"interface A { [n: `d-${string}`]: "x" } declare const a: A; const k = Object.entries(a)[0][1];"#,
+      false,
+    ),
+    (
+      r#"declare const a: Record<number, "x">; const k = Object.values(a)[0];"#,
+      true,
+    ),
+    (
+      r#"declare const a: Record<string, "x">; const k = Object.values(a)[0];"#,
+      true,
+    ),
+  ]);
+}
+
+/// The decorators of a class change its code, but not its names and its members.
+#[test]
+fn test_aliases_of_decorated_classes() {
+  let options = TranspileOptions {
+    decorators: DecoratorsTranspileOption::Ecma,
+    ..Default::default()
+  };
+  for (code, is_value) in [
+    ("class F { @d() static x = 42; }", true),
+    ("const k = \"x\"; class F { @d static [k] = 42; }", true),
+    ("const k = \"x\"; class F { @d() static accessor [k] = 42; }", true),
+    ("class F { @d() static \"x\"() {} }", true),
+    ("@d class F { static x = 42; }", true),
+    ("@d class F { static #x = 1; static get x() { return this.#x; } }", true),
+    ("@d class F { static y = 42; }", false),
+    ("@d class F { @d x = 42; }", false),
+    ("class F { @d [(d, \"x\")] = 42; }", false),
+  ] {
+    let code = format!("{code} namespace F {{ export interface x {{}} }} import V = F.x; export = V;");
+    let js = transpile_with(&code, &options);
+    let expected = "const V = F.x;\nmodule.exports = V;\n";
+    assert_eq!(is_value, js.ends_with(expected), "{code}\n{js}");
+    assert_eq!(is_value, js.contains("module.exports"), "{code}\n{js}");
+  }
+  // A class and a namespace with values share one variable.
+  for (code, expected) in [
+    (
+      "@d class F { static y = 42; } namespace F { export const x = F.y; } export = F;",
+      "(function(F) {\n  F.x = F.y;\n})(F || (F = {}));\nmodule.exports = F;\n",
+    ),
+    (
+      "namespace N { export @d class C { static a = 1; } export const b = C.a; } export = N.b;",
+      "  N.C = C;\n  N.b = C.a;\n})(N || (N = {}));\nmodule.exports = N.b;\nvar N;\n",
+    ),
+    (
+      "@d class F { static x = 42; } namespace F { export interface P {} } import V = F.P; export = V;",
+      "  return _class;\n})();\n",
+    ),
+    (
+      "@d class F { static x = 42; } function f(F: any) { return F; } import V = F.x; export = f(V);",
+      "const V = F.x;\nmodule.exports = f(V);\n",
+    ),
+  ] {
+    let js = transpile_with(code, &options);
+    assert!(js.ends_with(expected), "{code}\n{js}");
+  }
 }

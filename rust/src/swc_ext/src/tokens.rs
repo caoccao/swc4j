@@ -15,7 +15,7 @@
 * limitations under the License.
 */
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::{Atom, Wtf8Atom};
@@ -83,25 +83,73 @@ pub(crate) struct CapturingTokens<I> {
   inner: I,
   capture: bool,
   captured: Vec<Captured>,
-  /// Whether the parser sees no line break after `await`.
-  join_awaits: bool,
-  /// The starts of the tokens on another line than the `await` before them.
-  split_awaits: HashSet<BytePos>,
+  joining: Option<JoinedAwaits>,
+  /// The starts of the tokens on another line than the `await` before them, and the start of that `await`.
+  split_awaits: HashMap<BytePos, BytePos>,
+}
+
+/// Hides the line break after each `await` that is an operator from the parser.
+#[derive(Clone)]
+pub(crate) struct JoinedAwaits {
+  /// The brackets around names, e.g. the ones of a class with a field `await`.
+  names: HashSet<BytePos>,
+  tokens: BTreeMap<BytePos, Token>,
+}
+
+impl JoinedAwaits {
+  pub fn new(names: HashSet<BytePos>) -> Self {
+    Self {
+      names,
+      tokens: BTreeMap::new(),
+    }
+  }
+
+  /// The start of the innermost bracket around a position.
+  fn bracket(&self, position: BytePos) -> BytePos {
+    let mut depth = 0;
+    for (start, token) in self.tokens.range(..position).rev() {
+      match token {
+        Token::LBrace | Token::LBracket | Token::LParen | Token::TemplateHead | Token::DollarLBrace if depth == 0 => {
+          return *start;
+        }
+        Token::LBrace | Token::LBracket | Token::LParen | Token::TemplateHead | Token::DollarLBrace => depth -= 1,
+        Token::RBrace | Token::RBracket | Token::RParen | Token::TemplateTail => depth += 1,
+        // It ends an expression and starts the next one.
+        Token::TemplateMiddle if depth == 0 => return *start,
+        _ => {}
+      }
+    }
+    BytePos(0)
+  }
+
+  /// `o.await` and `#await` are names.
+  fn is_operator(&self, position: BytePos) -> bool {
+    let previous = self.tokens.range(..position).next_back();
+    !previous.is_some_and(|(_, token)| matches!(token, Token::Dot | Token::Hash | Token::OptionalChain))
+      && (self.names.is_empty() || !self.names.contains(&self.bracket(position)))
+  }
 }
 
 impl<I: Tokens> CapturingTokens<I> {
-  pub fn new(inner: I, capture: bool, join_awaits: bool) -> Self {
+  pub fn new(inner: I, capture: bool, joining: Option<JoinedAwaits>) -> Self {
     CapturingTokens {
       inner,
       capture,
       captured: vec![],
-      join_awaits,
-      split_awaits: HashSet::new(),
+      joining,
+      split_awaits: HashMap::new(),
     }
   }
 
   pub fn has_split_await(&self) -> bool {
     !self.split_awaits.is_empty()
+  }
+
+  /// The bracket around an `await` whose operand the parser rejected, because it is the next member of a class or a
+  /// type.
+  pub fn bracket_of_name(&self, error: BytePos) -> Option<BytePos> {
+    let position = self.split_awaits.get(&error)?;
+    self.joining.as_ref().map(|joining| joining.bracket(*position))
   }
 
   pub fn take(&mut self) -> Vec<Captured> {
@@ -114,15 +162,17 @@ impl<I: Tokens> CapturingTokens<I> {
     }
     if next.token == Token::Await {
       let end = next.span.hi;
-      let before = self.inner.read_string(Span::new(BytePos(1), next.span.lo));
       let after = self.inner.read_string(Span::new(end, self.inner.end_pos()));
       let space = &after[..skip_space(after, 0)];
-      // The name of a property ends an expression.
-      if space.contains(is_line_terminator) && !before.trim_end().ends_with('.') {
-        self.split_awaits.insert(end + BytePos(space.len() as u32));
+      if space.contains(is_line_terminator) {
+        let start = own_start(self.inner.read_string(next.span), next.span.lo);
+        self.split_awaits.insert(end + BytePos(space.len() as u32), start);
       }
     }
-    let is_joined = self.join_awaits && self.split_awaits.contains(&next.span.lo);
+    let Some(joining) = &mut self.joining else { return next };
+    joining.tokens.insert(next.span.lo, next.token);
+    let position = self.split_awaits.get(&next.span.lo);
+    let is_joined = position.is_some_and(|position| joining.is_operator(*position));
     SwcTokenAndSpan {
       had_line_break: next.had_line_break && !is_joined,
       ..next

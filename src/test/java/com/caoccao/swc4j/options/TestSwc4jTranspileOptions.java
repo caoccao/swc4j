@@ -170,7 +170,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "x,@x,inner",
                 // Names stay, and a class sees its own name.
                 "const X = @d class { @d static a = () => 1; b = () => 1; @d c() {} }; l(X.name); l(new X().b.name);",
-                "@a,@c,@X,X,b",
+                "@c,@a,@X,X,b",
                 "let f; const X = @d class Y { [(f = () => Y, 'a')]() {} }; l(String(f() === X));",
                 "@Y,true",
                 "@d class C { static inner = @d class { @d m() {} }; } l(C.inner.name);",
@@ -212,6 +212,107 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         }
         assertThatThrownBy(() -> swc4j.transpile("const Symbol = 1, globalThis = 2;" + code, options))
                 .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("'Symbol'");
+    }
+
+    @Test
+    public void testDecoratorSemanticsWithEcmaDecorators() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
+        String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; "
+                + "const d = () => {}, save = (_, c) => { access = c.access; }; let access; "
+                + "const add = text => (_, c) => { c.addInitializer(function () { l(text); }); }; "
+                + "const attempt = f => { try { return f(); } catch (e) { return e.name; } };\n";
+        Map<String, String> codes = SimpleMap.of(
+                // Each evaluation of a class has its own state, also in the head of a loop.
+                "let i = 0; const all = []; const n = i => () => () => i; "
+                        + "while (i < 2 && all.push(class { @n(i) x; })) i++; all.map(C => new C().x);",
+                "0,1",
+                // The name of a class has no value before the decorators ran, and does not change afterwards.
+                "attempt(() => { @d class A { [(() => A)()]() {} } });",
+                "ReferenceError",
+                "@d class A { f() { return A; } } const B = A; A = 1; new B().f() === B;",
+                "true",
+                // The decorators are read before the base class and the keys.
+                "let e = () => { l(1); }; @e class A extends (e = () => { l(2); }, Object) {} log;",
+                "1",
+                "attempt(() => { class C { @later m() {} [l('key')]() {} } const later = d; }) + log;",
+                "ReferenceError",
+                // The static code belongs to the final class.
+                "const A = @(C => class extends C {}) class { static x = 1; static #y = 2; static #m() { return this.#y; } "
+                        + "static { this.y = this; this.z = this.#m(); } }; [Object.hasOwn(A, 'x'), A.y === A, A.z];",
+                "true,true,2",
+                "@d class A { static { this.y = new.target; } } typeof A.y;",
+                "undefined",
+                "class P { static get n() { return this.name; } } "
+                        + "@(C => class B extends C {}) class A extends P { static x = super.n; } A.x;",
+                "B",
+                // The base class can use the name, and another private member with the same name.
+                "let f; class O { #p = g => { f = g; return Object; }; make() { return @d class A extends (this.#p(() => A)) { "
+                        + "static #p = 7; static get() { return A.#p; } }; } } const R = new O().make(); [R.get(), f() === R];",
+                "7,true",
+                // The context has the key of the property.
+                "const n = (_, c) => { l(typeof c.name + c.name); }; class C { @n [(1)]() {} @n ['a'] = 1; } log;",
+                "string1,stringa",
+                // Initializers run before the first field, or after their own field.
+                "const n = (_, c) => { c.addInitializer(function () { this.n = 42; }); }; "
+                        + "class C { @n m() {} #x = this.n; read() { return this.#x; } } new C().read();",
+                "42",
+                "class C { @add('init') x = l('x'); y = l('y'); @add('static init') static z = l('z'); static { l('block'); } } "
+                        + "new C(); log;",
+                "z,static init,block,x,init,y",
+                "class P { constructor() { return P.only ??= {}; } } class C extends P { @add('init') m() {} } "
+                        + "new C(); new C(); log;",
+                "init,init",
+                // The access goes through the object.
+                "class C { @save #x() { return 42; } } [attempt(() => access.get({})), access.get(new C()).name];",
+                "TypeError,#x",
+                "class C { @save #x = 42; } [access.has(new C()), access.has({}), access.get(new C())];",
+                "true,false,42",
+                "class C { @save get x() { return 1; } } access.get({ x: 42 });",
+                "42",
+                // A decorator is called as a method of its object.
+                "const o = { d() { l(this === o); }, get e() { l('get'); return this.d; } }; "
+                        + "class C { @o.d m() {} @(l('o', o).e) n() {} } log;",
+                "o,get,true,true",
+                // A private method stays a method.
+                "class B { m() { return 42; } } class A extends B { @d #m() { return super.m(); } get f() { return this.#m; } "
+                        + "test() { return [this.#m(), this.f.name, Object.hasOwn(this.f, 'prototype')]; } } new A().test();",
+                "42,#m,false",
+                // Each of several methods with one name has its own decorators.
+                "const n = v => { l(v()); }; class C { @n x() { return 1; } @n ['x']() { return 2; } } [log, new C().x()];",
+                "1,2,2",
+                "const n = v => { l(v()); }; class C { @n get x() { return 1; } x() { return 2; } } [log, new C().x()];",
+                "1,2",
+                // Names stay.
+                "let count = 0; const o = { [(count++, 'C')]: @d class {}, [Symbol('s')]: @d class {} }; "
+                        + "[o.C.name, o[Object.getOwnPropertySymbols(o)[0]].name, count];",
+                "C,[s],1",
+                "class C { @d x = () => 1; @d static y = class {}; @d #z = function () {}; z() { return this.#z.name; } } "
+                        + "[new C().x.name, C.y.name, new C().z()];",
+                "x,y,#z",
+                // A decorator can only return a function, and only add initializers while it runs.
+                "[1, null, {}].map(r => attempt(() => { class C { @(() => r) m() {} } }));",
+                "TypeError,TypeError,TypeError",
+                "let context; class C { @((_, c) => { context = c; }) m() {} } attempt(() => context.addInitializer(d));",
+                "TypeError",
+                // The proposal for metadata needs a symbol from the program.
+                "Symbol.metadata ??= Symbol('metadata'); const n = (_, c) => { c.metadata[c.name] = c.kind; }; "
+                        + "class A { @n x; } class B extends A { @n static accessor y; } const m = B[Symbol.metadata]; "
+                        + "[m.y, m.x, Object.keys(m)];",
+                "accessor,field,y",
+                // The parts of a class can wait and yield.
+                "function* f() { return @(yield 1, d) class extends (yield 2, Object) { @(yield 3, d) [yield 4]() {} }; } "
+                        + "const i = f(); while (!i.next('k').done) l('yield'); log;",
+                "yield,yield,yield,yield");
+        for (var entry : codes.entrySet()) {
+            String js = swc4j.transpile(prefix + entry.getKey(), options).getCode();
+            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                // A list has brackets and spaces.
+                String result = v8Runtime.getExecutor(js).executeObject().toString();
+                assertThat(result.replaceAll("[\\[\\] ]", "")).as(js)
+                        .isEqualTo(entry.getValue().replaceAll("[\\[\\] ]", ""));
+            }
+        }
     }
 
     @Test

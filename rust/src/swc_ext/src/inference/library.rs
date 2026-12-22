@@ -21,8 +21,9 @@
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
+use swc_ecma_utils::number::ToJsString;
 
-use super::declarations::{Base, Field, Kind, Property, Shape, Signature};
+use super::declarations::{Base, Field, IndexKeys, Kind, NumberKey, Property, Shape, Signature};
 use super::expressions::Context;
 use super::types::{Literal, Origin, Type};
 use crate::symbols::Symbols;
@@ -190,15 +191,22 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// `Reflect.get()` has the type of the property, or `any` if the object has no such property.
+  /// `Reflect.get()` has the type of the property, or `any` if `keyof` the object does not have the type of the key.
   fn reflected_type(&mut self, object: &Type, key: &Type) -> Option<Type> {
     match (object.plain(), key) {
       (Type::Any, _) => Some(Type::Any),
-      (Type::Object(scope), Type::Literal(key, _)) => match self.find_property(*scope, &key.name()?) {
-        Property::Known(ty) => Some(ty),
-        Property::Missing => Some(Type::Any),
-        Property::Unknown => None,
-      },
+      (Type::Object(scope), Type::Literal(key, _)) => {
+        let name = key.name()?;
+        let ty = match self.find_property(*scope, &name) {
+          Property::Known(ty) => ty,
+          Property::Missing => return Some(Type::Any),
+          Property::Unknown => return None,
+        };
+        match self.has_key(*scope, &name, matches!(key, Literal::Number(_)))? {
+          true => Some(ty),
+          false => Some(Type::Any),
+        }
+      }
       (Type::Object(scope), Type::Number | Type::String) => {
         let shape = self.inference.shapes.get(scope)?;
         let is_closed = shape.kind == Kind::Object && !shape.is_open && shape.index.is_none() && shape.bases.is_empty();
@@ -206,6 +214,41 @@ impl<'a> Symbols<'a> {
       }
       _ => None,
     }
+  }
+
+  /// Whether `keyof` an object with a property has the number or the string that names it.
+  fn has_key(&mut self, scope: usize, name: &Atom, is_number: bool) -> Option<bool> {
+    let is_index = name.parse::<f64>().is_ok_and(|value| value.to_js_string() == **name);
+    let mut declared = None;
+    for scope in self.lineage(scope) {
+      let shape = self.inference.shapes.get(&scope)?;
+      match shape.kind {
+        Kind::Array if is_index => return Some(is_number),
+        Kind::Intersection if is_index => return None,
+        Kind::Tuple if is_index => return Some(is_number || shape.names.contains_key(name)),
+        _ => {}
+      }
+      if declared.is_none() && shape.names.contains_key(name) {
+        declared = Some(match shape.numbers.get(name) {
+          Some(NumberKey::Number) => is_number,
+          Some(NumberKey::Unclear) => return None,
+          None => !is_number,
+        });
+      }
+      let is_indexed = match self.read_index_keys(scope) {
+        Some(IndexKeys::MappedStrings) => !is_number,
+        Some(IndexKeys::Numbers) => is_number,
+        Some(IndexKeys::Strings) => true,
+        Some(_) => return None,
+        None => continue,
+      };
+      if is_indexed || declared == Some(true) {
+        return Some(true);
+      }
+      declared = Some(false);
+    }
+    // Other names, e.g. the ones of an enum, are strings.
+    Some(declared.unwrap_or(!is_number))
   }
 
   /// The type of all properties of an object. The ones of an interface or a class only count if it has an index signature,
@@ -230,15 +273,30 @@ impl<'a> Symbols<'a> {
     }
     if is_class || is_interface || shape.is_interface || shape.is_instance {
       let mut is_open = false;
-      let mut index = None;
+      let mut numbers = None;
       for scope in self.lineage(scope) {
+        let keys = self.read_index_keys(scope);
         let shape = self.inference.shapes.get(&scope)?;
         is_open |= shape.is_open || shape.bases.iter().any(|(_, base)| matches!(base, Base::Unknown));
-        index = index.or(shape.index.clone());
+        match keys {
+          Some(keys) if keys.has_strings() => {
+            let index = shape.index.clone()?;
+            return self.declaration(|symbols| symbols.field(index));
+          }
+          Some(IndexKeys::Numbers) if numbers.is_none() => numbers = shape.index.clone(),
+          _ => {}
+        }
       }
-      return match index {
-        Some(index) => self.declaration(|symbols| symbols.field(index)),
-        None => (!is_open).then_some(Type::Any),
+      if is_open {
+        return None;
+      }
+      // An object with numbers for its keys and a `length` counts as a list.
+      return match (numbers, self.explicit_property(scope, &"length".into())) {
+        (Some(_), Property::Unknown) => None,
+        (Some(index), Property::Known(length)) if self.is_assignable(&length, &Type::Number)? => {
+          self.declaration(|symbols| symbols.field(index))
+        }
+        _ => Some(Type::Any),
       };
     }
     if shape.is_open || !shape.bases.is_empty() || (shape.kind != Kind::Object && !is_enum) {

@@ -269,9 +269,23 @@ fn read_factory(words: &[&str], is_fragment: bool) -> Result<Factory, String> {
 /// Whether the text after a name belongs to the expression, e.g. `h () note` or `h || x note`, but not `h (see README)`.
 fn continues_name(text: &str, length: usize) -> bool {
   let rest = text[length..].trim_start();
-  // A word or a comment starts a description.
-  if rest.is_empty() || rest.starts_with(Ident::is_valid_start) || rest.starts_with("//") || rest.starts_with("/*") {
+  if rest.is_empty() || rest.starts_with("//") || rest.starts_with("/*") {
     return false;
+  }
+  // Another word starts a description, and so does `in` in `h in the file`.
+  if rest.starts_with(Ident::is_valid_start) {
+    let word = rest.split(|c| !Ident::is_valid_continue(c)).next();
+    let end = match word {
+      // The parser only reads `in` inside of other code. Its operand is the one of any operator.
+      Some("in") => {
+        let start = text.len() - rest.len();
+        expression_end(&format!("{}&&{}", &text[..start], &rest[2..]))
+      }
+      Some("instanceof") => expression_end(text),
+      _ => return false,
+    };
+    let rest = text[end..].trim_start();
+    return end > length && (word == Some("instanceof") || !rest.starts_with(Ident::is_valid_start));
   }
   // Anything can follow brackets or a conditional expression, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) || (rest.starts_with('?') && !rest.starts_with("?.") && !rest.starts_with("??"))
@@ -302,14 +316,54 @@ fn expression_end(text: &str) -> usize {
       },
       Err(error) => error.span(),
     };
-    // The brackets around the error are no part of the expression.
-    let end = (error.lo.0 as usize - 1).min(rest.len());
-    let Some(start) = rest.get(..end).and_then(|text| text.rfind(['(', '[', '`'])) else {
-      return 0;
-    };
-    rest = rest[..start].trim_end();
+    // An invalid target of an assignment starts with the expression.
+    let end = if error.lo.0 > 1 { error.lo } else { error.hi };
+    let end = (end.0.max(1) as usize - 1).min(rest.len());
+    let before = rest.get(..end).unwrap_or(rest).trim_end();
+    let brackets = Brackets::read(before);
+    rest = match (brackets.open, brackets.closed) {
+      // The brackets around the error are no part of the expression.
+      (Some(start), _) => &before[..start],
+      // The expression before an operator without an operand, e.g. in `h () ||`.
+      (None, Some((_, end))) if end < rest.trim_end().len() => &before[..end],
+      (None, Some((start, _))) => &before[..start],
+      (None, None) => return 0,
+    }
+    .trim_end();
   }
   text.len()
+}
+
+/// The last brackets in a text.
+struct Brackets {
+  /// The start of the innermost ones that do not end.
+  open: Option<usize>,
+  closed: Option<(usize, usize)>,
+}
+
+impl Brackets {
+  fn read(text: &str) -> Self {
+    let mut open: Vec<(usize, char)> = vec![];
+    let mut closed = None;
+    for (index, c) in text.char_indices() {
+      match c {
+        '`' if open.last().is_some_and(|(_, last)| *last == '`') => {
+          closed = open.pop().map(|(start, _)| (start, index + 1));
+        }
+        '(' | '[' | '`' => open.push((index, c)),
+        ')' | ']' => {
+          if let Some((start, _)) = open.pop() {
+            closed = Some((start, index + 1));
+          }
+        }
+        _ => {}
+      }
+    }
+    Self {
+      open: open.last().map(|(start, _)| *start),
+      closed,
+    }
+  }
 }
 
 /// The classic factories in effect.

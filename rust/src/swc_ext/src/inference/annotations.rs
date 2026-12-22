@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, CacheKey, Field, Kind, Property, Shape, TypeName, is_undefined};
+use super::declarations::{Base, CacheKey, Field, IndexKeys, Kind, NumberKey, Property, Shape, TypeName, is_undefined};
 use super::flow::address;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::{Key, Symbols};
@@ -36,7 +36,10 @@ use crate::type_only::entity_root;
 struct Keys<'a> {
   has_symbols: bool,
   index: Option<Field<'a>>,
+  index_keys: IndexKeys<'a>,
   names: Vec<Atom>,
+  /// The names that a number declares.
+  numbers: BTreeMap<Atom, NumberKey>,
 }
 
 impl<'a> Symbols<'a> {
@@ -653,9 +656,11 @@ impl<'a> Symbols<'a> {
             if is_optional {
               shape.optionals.insert(name.clone());
             }
+            let is_number = matches!(value, Literal::Number(_));
+            shape.declare_key(&name, is_number.then_some(NumberKey::Number));
             shape.names.insert(name, field.clone());
           }
-          Type::Number | Type::String => shape.index = Some(field.clone()),
+          ty @ (Type::Number | Type::String) => shape.set_index(&ty, field.clone()),
           Type::Symbol => shape.has_symbols = true,
           // TypeScript finds no name in such a type.
           Type::Opaque(_) => {}
@@ -675,27 +680,57 @@ impl<'a> Symbols<'a> {
     self.declaration(|symbols| symbols.field(index))
   }
 
+  /// Find out which names the index signature of an object covers.
+  pub(super) fn read_index_keys(&mut self, scope: usize) -> Option<IndexKeys<'a>> {
+    let shape = self.inference.shapes.get(&scope)?;
+    let IndexKeys::Annotated(block, annotation) = shape.index_keys else {
+      return shape.index.is_some().then_some(shape.index_keys);
+    };
+    let keys = match self.type_of(block, annotation) {
+      Some(ty) if ty.has(&Type::String) => IndexKeys::Strings,
+      Some(Type::Number) => IndexKeys::Numbers,
+      _ => IndexKeys::SomeStrings,
+    };
+    let shape = self.inference.shapes.get_mut(&scope)?;
+    shape.index_keys = keys;
+    Some(keys)
+  }
+
   /// All names of the members of an object, if they are known.
   fn keys(&mut self, scope: usize) -> Option<Keys<'a>> {
     let mut keys = Keys {
       has_symbols: false,
       index: None,
+      index_keys: IndexKeys::default(),
       names: vec![],
+      numbers: BTreeMap::new(),
     };
     let mut scopes = vec![scope];
     let mut count = 0;
     while let Some(scope) = scopes.pop() {
       count += 1;
       self.read_computed(scope);
+      self.read_index_keys(scope);
       let shape = self.inference.shapes.get(&scope)?;
       let is_static = shape.kind == Kind::Class && !shape.is_instance;
       if count > MAX_TYPES || shape.is_open || is_static || shape.is_list() {
         return None;
       }
       keys.has_symbols |= shape.has_symbols;
-      keys.index = keys.index.or(shape.index.clone());
-      let names = shape.names.iter().filter(|(_, field)| is_public(field));
-      keys.names.extend(names.map(|(name, _)| name.clone()));
+      if shape.index.is_some() && (keys.index.is_none() || !keys.index_keys.has_strings()) {
+        keys.index = shape.index.clone();
+        keys.index_keys = shape.index_keys;
+      }
+      let names: Vec<_> = shape.names.iter().filter(|(_, field)| is_public(field)).collect();
+      // The nearest declaration of a name counts.
+      for (name, _) in &names {
+        if let Some(number) = shape.numbers.get(*name)
+          && !keys.names.contains(*name)
+        {
+          keys.numbers.insert((*name).clone(), *number);
+        }
+      }
+      keys.names.extend(names.iter().map(|(name, _)| (*name).clone()));
       if keys.names.len() > MAX_TYPES {
         return None;
       }
@@ -720,9 +755,20 @@ impl<'a> Symbols<'a> {
           return Type::union([Some(Type::Number), Some(Type::Symbol)]);
         }
         let keys = self.keys(*scope)?;
-        let mut types: Vec<_> = keys.names.into_iter().map(|name| Some(Type::string(name))).collect();
+        let numbers = keys.numbers;
+        let names = keys.names.into_iter().map(|name| match numbers.get(&name) {
+          Some(NumberKey::Number) => name.parse().ok().map(|value| Type::fixed(Literal::number(value))),
+          Some(NumberKey::Unclear) => None,
+          None => Some(Type::string(name)),
+        });
+        let mut types: Vec<_> = names.collect();
         if keys.index.is_some() {
-          types.extend([Some(Type::String), Some(Type::Number)]);
+          match keys.index_keys {
+            IndexKeys::MappedStrings => types.push(Some(Type::String)),
+            IndexKeys::Numbers => types.push(Some(Type::Number)),
+            IndexKeys::SomeStrings => return None,
+            _ => types.extend([Some(Type::String), Some(Type::Number)]),
+          }
         }
         if keys.has_symbols {
           types.push(Some(Type::Symbol));
@@ -835,6 +881,8 @@ impl<'a> Symbols<'a> {
           optionals,
           has_symbols: keys.has_symbols && name != "Pick",
           index: keys.index,
+          index_keys: keys.index_keys,
+          numbers: keys.numbers,
           names: names.collect(),
           ..Shape::object()
         };
@@ -847,9 +895,14 @@ impl<'a> Symbols<'a> {
         let mut shape = Shape::object();
         for key in self.expand(&first?) {
           match key {
-            Type::Literal(key, _) => drop(shape.names.insert(key.name()?, value.clone())),
+            Type::Literal(key, _) => {
+              let name = key.name()?;
+              let is_number = matches!(key, Literal::Number(_));
+              shape.declare_key(&name, is_number.then_some(NumberKey::Number));
+              shape.names.insert(name, value.clone());
+            }
             Type::Symbol => shape.has_symbols = true,
-            Type::Any | Type::Number | Type::String => shape.index = Some(value.clone()),
+            ty @ (Type::Any | Type::Number | Type::String) => shape.set_index(&ty, value.clone()),
             _ => return None,
           }
         }

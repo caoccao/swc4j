@@ -232,14 +232,10 @@ impl HostNames {
 struct PrivateVariables(Vec<Id>);
 
 impl Visit for PrivateVariables {
-  fn visit_var_declarator(&mut self, decl: &VarDeclarator) {
-    if let Pat::Ident(id) = &decl.name
-      && id.sym.starts_with('_')
-      && id.ctxt != SyntaxContext::empty()
-    {
+  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+    if id.sym.starts_with('_') && id.ctxt != SyntaxContext::empty() {
       self.0.push(id.to_id());
     }
-    decl.visit_children_with(self);
   }
 }
 

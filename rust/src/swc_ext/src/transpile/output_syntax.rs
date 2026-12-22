@@ -26,33 +26,66 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
+use swc_common::util::take::Take;
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::find_pat_ids;
-use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::jsx::has_use_strict;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::emit_literals::is_bare_base;
 use crate::parse::ParsedSourceInner;
 
-/// Fails if no JavaScript engine accepts the program. `loads_runtime` tells that the source is a script, and only the
-/// JSX runtime can turn it into a module. Returns whether a base class needs parentheses that SWC does not print.
-pub(super) fn check(
-  program: &Program,
-  source: &ParsedSourceInner,
-  loads_runtime: bool,
-) -> Result<bool, ParseDiagnosticsError> {
-  // The parser drops a parameter such as `...a` in `(...a, b) => 1`, so only its error tells about it.
+/// The output of the transforms.
+pub(super) struct Output {
+  pub program: Program,
+  /// Whether it runs as an ES module, even if no declaration tells so.
+  pub is_module: bool,
+  /// Whether the source is a script that only the JSX runtime can turn into a module.
+  pub loads_runtime: bool,
+}
+
+impl Output {
+  /// An empty output, or one that an error replaces.
+  pub fn new(program: Program) -> Self {
+    Self {
+      program,
+      is_module: false,
+      loads_runtime: false,
+    }
+  }
+}
+
+/// The parentheses that SWC does not print.
+#[derive(Default)]
+pub(super) struct MissingParens {
+  /// Around a base class such as `() => {}`.
+  pub base_classes: bool,
+  /// Around the variable `let` at the start of a statement or a loop head.
+  pub variables: bool,
+}
+
+/// Fails if no JavaScript engine accepts the program.
+pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<MissingParens, ParseDiagnosticsError> {
+  let Output {
+    program,
+    is_module,
+    loads_runtime,
+  } = output;
+  // The parser drops a parameter such as `...a` in `(...a, b) => 1` and the comma in `(...a,) => 1`, so only its errors
+  // tell about them.
   let is_misplaced = |error: &&ParseDiagnostic| {
-    matches!(error.kind(), DiagnosticKind::Syntax(SyntaxError::TS1014))
-      && !is_in_signature(&source.program, BytePos(error.range().start as u32 + 1))
+    matches!(
+      error.kind(),
+      DiagnosticKind::Syntax(SyntaxError::CommaAfterRestElement | SyntaxError::TS1014)
+    ) && !is_in_signature(&source.program, BytePos(error.range().start as u32 + 1))
   };
   if let Some(error) = source.diagnostics.iter().find(is_misplaced) {
     return Err(ParseDiagnosticsError(vec![error.clone()]));
   }
-  let mut syntax = Syntax::new(program);
+  let mut syntax = Syntax::new(program, *is_module);
   program.visit_with(&mut syntax);
   if syntax.has_await {
     for id in std::mem::take(&mut syntax.await_names) {
@@ -61,7 +94,7 @@ pub(super) fn check(
   }
   let is_module = syntax.is_module;
   let Some((span, error)) = syntax.errors.into_iter().min_by_key(|(span, _)| span.lo) else {
-    return Ok(syntax.has_bare_base);
+    return Ok(syntax.missing_parens);
   };
   let kind = match error {
     Invalid::Expression => {
@@ -74,7 +107,7 @@ pub(super) fn check(
       DiagnosticKind::Syntax(SyntaxError::TS1109)
     }
     Invalid::Syntax(message) => DiagnosticKind::Invalid(message.into()),
-    Invalid::InModule(feature) if loads_runtime => DiagnosticKind::ScriptOnly {
+    Invalid::InModule(feature) if *loads_runtime => DiagnosticKind::ScriptOnly {
       feature,
       // Without an import, the runtime is loaded with `await import()`.
       is_module,
@@ -90,6 +123,23 @@ pub(super) fn check(
   } else {
     error
   }]))
+}
+
+/// Whether the program only runs as an ES module because of `import.meta`.
+pub(super) fn has_import_meta(program: &Program) -> bool {
+  let mut meta = ImportMeta(false);
+  program.visit_with(&mut meta);
+  meta.0
+}
+
+struct ImportMeta(bool);
+
+impl Visit for ImportMeta {
+  noop_visit_type!();
+
+  fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
+    self.0 |= expr.kind == MetaPropKind::ImportMeta;
+  }
 }
 
 /// Whether a position belongs to a type or a function without a body, which have no code.
@@ -160,6 +210,202 @@ pub(super) fn has_legacy_escape(raw: &str) -> bool {
     }
   }
   false
+}
+
+const INVALID_ESCAPE: &str = "Invalid Unicode or hexadecimal escape sequence";
+
+/// Whether a string has an escape sequence such as `\u{1_2}`, which the parser accepts.
+fn has_invalid_escape(raw: &str) -> bool {
+  let is_hex = |text: Option<&str>| text.is_some_and(|text| text.chars().all(|c| c.is_ascii_hexdigit()));
+  let mut rest = raw;
+  while let Some(index) = rest.find('\\') {
+    rest = &rest[index + 1..];
+    let is_valid = if let Some(code) = rest.strip_prefix("u{") {
+      let digits = code.split('}').next();
+      is_hex(digits) && digits.is_some_and(|code| u32::from_str_radix(code, 16).is_ok_and(|code| code <= 0x10ffff))
+    } else if let Some(code) = rest.strip_prefix('u') {
+      is_hex(code.get(..4))
+    } else if let Some(code) = rest.strip_prefix('x') {
+      is_hex(code.get(..2))
+    } else {
+      true
+    };
+    if !is_valid {
+      return true;
+    }
+    // A backslash can escape another one.
+    let mut chars = rest.chars();
+    chars.next();
+    rest = chars.as_str();
+  }
+  false
+}
+
+/// The first import attribute that no engine accepts. `import()` takes an object with any of them.
+pub(super) fn invalid_attribute(attributes: &ObjectLit) -> Option<(Span, &'static str)> {
+  let mut names = HashSet::new();
+  attributes.props.iter().find_map(|prop| {
+    let PropOrSpread::Prop(prop) = prop else {
+      return Some((prop.span(), "An import attribute needs a name"));
+    };
+    let Prop::KeyValue(KeyValueProp { key, value }) = &**prop else {
+      return Some((prop.span(), "An import attribute needs a value"));
+    };
+    let name = match key {
+      PropName::Ident(id) => id.sym.clone().into(),
+      PropName::Str(name) => name.value.clone(),
+      _ => {
+        return Some((
+          key.span(),
+          "The name of an import attribute must be an identifier or a string",
+        ));
+      }
+    };
+    if !names.insert(name) {
+      return Some((key.span(), "Another import attribute has the same name"));
+    }
+    (!matches!(&**value, Expr::Lit(Lit::Str(_))))
+      .then(|| (value.span(), "The value of an import attribute must be a string"))
+  })
+}
+
+/// The expression that a member, a call or an operator starts with.
+fn first_operand(expr: &Expr) -> Option<&Expr> {
+  Some(match expr {
+    Expr::Assign(AssignExpr {
+      left: AssignTarget::Simple(SimpleAssignTarget::Member(member)),
+      ..
+    }) => &member.obj,
+    Expr::Bin(bin) => &bin.left,
+    Expr::Call(call) => call.callee.as_expr()?,
+    Expr::Cond(cond) => &cond.test,
+    Expr::Member(member) => &member.obj,
+    Expr::OptChain(chain) => match &*chain.base {
+      OptChainBase::Call(call) => &call.callee,
+      OptChainBase::Member(member) => &member.obj,
+    },
+    Expr::Seq(seq) => seq.exprs.first()?,
+    Expr::TaggedTpl(template) => &template.tag,
+    Expr::Update(update) if !update.prefix => &update.arg,
+    _ => return None,
+  })
+}
+
+/// Whether the text of an expression starts with the variable `let`, and with `let[` if `in_bracket` is set.
+fn starts_with_let(mut expr: &Expr, in_bracket: bool) -> bool {
+  loop {
+    let has_bracket = match expr {
+      Expr::Assign(AssignExpr {
+        left: AssignTarget::Simple(SimpleAssignTarget::Member(member)),
+        ..
+      })
+      | Expr::Member(member) => member.prop.is_computed(),
+      _ => false,
+    };
+    let Some(first) = first_operand(expr) else {
+      return !in_bracket && expr.is_ident_ref_to("let");
+    };
+    if first.is_ident_ref_to("let") {
+      return !in_bracket || has_bracket;
+    }
+    expr = first;
+  }
+}
+
+fn head_starts_with_let(head: &ForHead, in_bracket: bool) -> bool {
+  match head {
+    ForHead::Pat(pat) => match &**pat {
+      Pat::Expr(expr) => starts_with_let(expr, in_bracket),
+      Pat::Ident(id) => !in_bracket && id.sym == "let",
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+/// `(let)[0] = 1` and `for ((let) of [1]) {}`. Only code that is not strict has this variable.
+pub(super) struct LetParens;
+
+impl LetParens {
+  fn wrap(expr: &mut Expr) {
+    if expr.is_ident_ref_to("let") {
+      *expr = ParenExpr {
+        span: expr.span(),
+        expr: Box::new(expr.take()),
+      }
+      .into();
+      return;
+    }
+    let first = match expr {
+      Expr::Assign(AssignExpr {
+        left: AssignTarget::Simple(SimpleAssignTarget::Member(member)),
+        ..
+      }) => &mut member.obj,
+      Expr::Bin(bin) => &mut bin.left,
+      Expr::Call(CallExpr {
+        callee: Callee::Expr(callee),
+        ..
+      }) => callee,
+      Expr::Cond(cond) => &mut cond.test,
+      Expr::Member(member) => &mut member.obj,
+      Expr::OptChain(chain) => match &mut *chain.base {
+        OptChainBase::Call(call) => &mut call.callee,
+        OptChainBase::Member(member) => &mut member.obj,
+      },
+      Expr::Seq(seq) => match seq.exprs.first_mut() {
+        Some(first) => first,
+        None => return,
+      },
+      Expr::TaggedTpl(template) => &mut template.tag,
+      Expr::Update(update) if !update.prefix => &mut update.arg,
+      _ => return,
+    };
+    Self::wrap(first);
+  }
+
+  fn wrap_head(head: &mut ForHead, in_bracket: bool) {
+    if head_starts_with_let(head, in_bracket)
+      && let ForHead::Pat(pat) = head
+    {
+      let mut expr = match &mut **pat {
+        Pat::Expr(expr) => expr.take(),
+        Pat::Ident(id) => Box::new(id.id.take().into()),
+        _ => return,
+      };
+      Self::wrap(&mut expr);
+      **pat = Pat::Expr(expr);
+    }
+  }
+}
+
+impl VisitMut for LetParens {
+  noop_visit_mut_type!();
+
+  fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
+    if starts_with_let(&stmt.expr, true) {
+      Self::wrap(&mut stmt.expr);
+    }
+    stmt.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_for_in_stmt(&mut self, stmt: &mut ForInStmt) {
+    Self::wrap_head(&mut stmt.left, true);
+    stmt.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
+    Self::wrap_head(&mut stmt.left, false);
+    stmt.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_for_stmt(&mut self, stmt: &mut ForStmt) {
+    if let Some(VarDeclOrExpr::Expr(init)) = &mut stmt.init
+      && starts_with_let(init, true)
+    {
+      Self::wrap(init);
+    }
+    stmt.visit_mut_children_with(self);
+  }
 }
 
 enum Invalid {
@@ -233,21 +479,20 @@ struct Syntax {
   context: Context,
   errors: Vec<(Span, Invalid)>,
   has_await: bool,
-  /// Whether a class has a base class such as `() => {}`, which needs parentheses.
-  has_bare_base: bool,
   is_module: bool,
   /// The labels around the current position in the same function, and whether each of them belongs to a loop.
   labels: Vec<(Atom, bool)>,
+  missing_parens: MissingParens,
   /// The private names of the classes around the current position.
   privates: Vec<HashSet<Atom>>,
   scopes: Vec<Scope>,
 }
 
 impl Syntax {
-  fn new(program: &Program) -> Self {
+  fn new(program: &Program, is_module: bool) -> Self {
     let (is_module, is_strict) = match program {
       Program::Module(module) => (
-        module.body.iter().any(ModuleItem::is_module_decl),
+        is_module || module.body.iter().any(ModuleItem::is_module_decl),
         has_use_strict(module.body.iter().map_while(ModuleItem::as_stmt)),
       ),
       Program::Script(script) => (false, has_use_strict(&script.body)),
@@ -276,9 +521,9 @@ impl Syntax {
       },
       errors: vec![],
       has_await: false,
-      has_bare_base: false,
       is_module,
       labels: vec![],
+      missing_parens: MissingParens::default(),
       privates: vec![],
       scopes: vec![Scope {
         // The functions of a module are lexical declarations.
@@ -304,6 +549,29 @@ impl Syntax {
   fn reserved_name(&mut self, id: &Ident) {
     let feature = format!("The name '{}'", id.sym);
     self.errors.push((id.span, Invalid::InModule(feature)));
+  }
+
+  /// An escape sequence can put any character into a name.
+  fn check_name(&mut self, name: &Atom, span: Span) {
+    let mut chars = name.chars();
+    if !chars.next().is_some_and(Ident::is_valid_start) || !chars.all(Ident::is_valid_continue) {
+      self.add(span, format!("'{}' is not a valid name", name.escape_debug()));
+    }
+  }
+
+  /// `using`, `let` and `const` have a rule of their own for the name `let`.
+  fn declare_lexical(&mut self, pat: &Pat) {
+    self.declare_pat(pat, Declaration::Lexical);
+    if let Some(id) = find_pat_ids::<_, Ident>(pat).iter().find(|id| id.sym == "let") {
+      self.add(id.span, "'let', 'const' and 'using' cannot declare the name 'let'");
+    }
+  }
+
+  /// The keys and the values of `with { type: "json" }`.
+  fn attributes(&mut self, attributes: Option<&ObjectLit>) {
+    if let Some((span, message)) = attributes.and_then(invalid_attribute) {
+      self.add(span, message);
+    }
   }
 
   /// A declared or assigned name.
@@ -552,6 +820,7 @@ impl Syntax {
         ClassMember::PrivateProp(prop) => (&prop.key, MethodKind::Method, prop.is_static),
         _ => continue,
       };
+      self.check_name(&name.name, name.span);
       let is_pair = |known: MethodKind| {
         matches!(
           (known, kind),
@@ -653,6 +922,15 @@ impl Visit for Syntax {
     expr.visit_children_with(self);
   }
 
+  /// A private name is only an operand on the left of `in`.
+  fn visit_bin_expr(&mut self, bin: &BinExpr) {
+    match &*bin.left {
+      Expr::PrivateName(name) if bin.op == BinaryOp::In => name.visit_with(self),
+      left => left.visit_with(self),
+    }
+    bin.right.visit_with(self);
+  }
+
   fn visit_binding_ident(&mut self, id: &BindingIdent) {
     self.target(id);
     id.visit_children_with(self);
@@ -714,7 +992,7 @@ impl Visit for Syntax {
 
   fn visit_class(&mut self, class: &Class) {
     class.decorators.visit_with(self);
-    self.has_bare_base |= class.super_class.as_deref().is_some_and(is_bare_base);
+    self.missing_parens.base_classes |= class.super_class.as_deref().is_some_and(is_bare_base);
     self.with_context(self.class_context(), |this| {
       class.super_class.visit_with(this);
       let names = this.private_names(class);
@@ -782,6 +1060,10 @@ impl Visit for Syntax {
     stmt.test.visit_with(self);
   }
 
+  fn visit_export_all(&mut self, export: &ExportAll) {
+    self.attributes(export.with.as_deref());
+  }
+
   fn visit_export_default_decl(&mut self, export: &ExportDefaultDecl) {
     match &export.decl {
       DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
@@ -790,6 +1072,19 @@ impl Visit for Syntax {
       _ => {}
     }
     export.visit_children_with(self);
+  }
+
+  fn visit_expr(&mut self, expr: &Expr) {
+    if let Expr::PrivateName(name) = expr {
+      self.add(name.span, "A private name can only be on the left of 'in'");
+    }
+    expr.visit_children_with(self);
+  }
+
+  /// `let [` starts a declaration.
+  fn visit_expr_stmt(&mut self, stmt: &ExprStmt) {
+    self.missing_parens.variables |= starts_with_let(&stmt.expr, true);
+    stmt.visit_children_with(self);
   }
 
   fn visit_fn_decl(&mut self, function: &FnDecl) {
@@ -831,6 +1126,7 @@ impl Visit for Syntax {
         self.add(decl.init.span(), format!("{feature} is not allowed after a pattern"));
       }
     }
+    self.missing_parens.variables |= head_starts_with_let(&stmt.left, true);
     self.with_scope(false, |this| {
       stmt.left.visit_with(this);
       stmt.right.visit_with(this);
@@ -839,6 +1135,7 @@ impl Visit for Syntax {
   }
 
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
+    self.missing_parens.variables |= head_starts_with_let(&stmt.left, false);
     if stmt.is_await {
       self.awaits(stmt.span);
     }
@@ -850,6 +1147,9 @@ impl Visit for Syntax {
   }
 
   fn visit_for_stmt(&mut self, stmt: &ForStmt) {
+    if let Some(VarDeclOrExpr::Expr(init)) = &stmt.init {
+      self.missing_parens.variables |= starts_with_let(init, true);
+    }
     self.with_scope(false, |this| {
       stmt.init.visit_with(this);
       stmt.test.visit_with(this);
@@ -864,6 +1164,7 @@ impl Visit for Syntax {
   }
 
   fn visit_ident(&mut self, id: &Ident) {
+    self.check_name(&id.sym, id.span);
     match id.sym.as_str() {
       "arguments" if !self.context.has_arguments => self.add(id.span, "A field and a static block have no 'arguments'"),
       "await" => match self.context.await_name {
@@ -882,6 +1183,10 @@ impl Visit for Syntax {
     }
   }
 
+  fn visit_ident_name(&mut self, id: &IdentName) {
+    self.check_name(&id.sym, id.span);
+  }
+
   fn visit_if_stmt(&mut self, stmt: &IfStmt) {
     stmt.test.visit_with(self);
     for branch in std::iter::once(&stmt.cons).chain(&stmt.alt) {
@@ -897,6 +1202,7 @@ impl Visit for Syntax {
   }
 
   fn visit_import_decl(&mut self, import: &ImportDecl) {
+    self.attributes(import.with.as_deref());
     for specifier in &import.specifiers {
       let id = specifier.local();
       self.target(id);
@@ -909,6 +1215,9 @@ impl Visit for Syntax {
   fn visit_invalid(&mut self, invalid: &swc_ecma_ast::Invalid) {
     self.errors.push((invalid.span, Invalid::Expression));
   }
+
+  /// A name in JSX can have hyphens.
+  fn visit_jsx_attr_name(&mut self, _: &JSXAttrName) {}
 
   /// The name of an element is a string or was already checked.
   fn visit_jsx_element_name(&mut self, _: &JSXElementName) {}
@@ -949,6 +1258,7 @@ impl Visit for Syntax {
 
   /// Any word can be the name of an export.
   fn visit_named_export(&mut self, export: &NamedExport) {
+    self.attributes(export.with.as_deref());
     for specifier in &export.specifiers {
       if let ExportSpecifier::Named(ExportNamedSpecifier {
         orig: ModuleExportName::Ident(id),
@@ -1001,6 +1311,7 @@ impl Visit for Syntax {
   }
 
   fn visit_private_name(&mut self, name: &PrivateName) {
+    self.check_name(&name.name, name.span);
     if !self.privates.iter().any(|names| names.contains(&name.name)) {
       self.add(
         name.span,
@@ -1043,8 +1354,12 @@ impl Visit for Syntax {
   }
 
   fn visit_str(&mut self, value: &Str) {
-    if value.raw.as_ref().is_some_and(|raw| has_legacy_escape(raw)) {
+    let Some(raw) = &value.raw else { return };
+    if has_legacy_escape(raw) {
       self.sloppy(value.span, "An octal escape sequence, \\8 or \\9");
+    }
+    if has_invalid_escape(raw) {
+      self.add(value.span, INVALID_ESCAPE);
     }
   }
 
@@ -1078,6 +1393,9 @@ impl Visit for Syntax {
         quasi.span,
         "A template cannot have an octal escape sequence, \\8 or \\9",
       );
+    }
+    if let Some(quasi) = template.quasis.iter().find(|quasi| has_invalid_escape(&quasi.raw)) {
+      self.add(quasi.span, INVALID_ESCAPE);
     }
     template.visit_children_with(self);
   }
@@ -1114,23 +1432,17 @@ impl Visit for Syntax {
       self.awaits(using.span);
     }
     for decl in &using.decls {
-      self.declare_pat(&decl.name, Declaration::Lexical);
+      self.declare_lexical(&decl.name);
     }
     using.visit_children_with(self);
   }
 
   fn visit_var_decl(&mut self, var: &VarDecl) {
-    let declaration = if var.kind == VarDeclKind::Var {
-      Declaration::Var
-    } else {
-      Declaration::Lexical
-    };
     for decl in &var.decls {
-      self.declare_pat(&decl.name, declaration);
-      if declaration == Declaration::Lexical
-        && let Some(id) = find_pat_ids::<_, Ident>(&decl.name).iter().find(|id| id.sym == "let")
-      {
-        self.add(id.span, "'let' and 'const' cannot declare the name 'let'");
+      if var.kind == VarDeclKind::Var {
+        self.declare_pat(&decl.name, Declaration::Var);
+      } else {
+        self.declare_lexical(&decl.name);
       }
     }
     var.visit_children_with(self);
