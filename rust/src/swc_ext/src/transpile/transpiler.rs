@@ -22,7 +22,7 @@ use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
-use swc_common::{SourceMap, Span, SyntaxContext};
+use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
   Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, Module, ModuleDecl, ModuleItem, Program, Stmt,
   TsImportEqualsDecl, TsModuleRef,
@@ -43,7 +43,7 @@ use super::{
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
-use crate::emit_comments::place_annotations;
+use crate::emit_comments::{annotated_positions, place_annotations};
 use crate::emit_literals::prepare_for_emit;
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
@@ -71,21 +71,23 @@ impl ParsedSource {
     } else {
       source.comments.for_emit()
     };
-    let diagnostics = TransformDiagnostics::default();
-    let program = source.with_marks(|marks| {
-      HANDLER.set(&diagnostics.handler(), || {
-        HELPERS.set(&Helpers::new(false), || {
-          run_passes(source, &options, &source_map, &comments, marks)
-        })
-      })
-    })?;
-    diagnostics.check(&source_map, &source.text)?;
     let source_comments = if emit_options.remove_comments || source.media_type.is_declaration() {
       vec![]
     } else {
       source.comments.for_emit_vec()
     };
-    place_annotations(&source.program, &source.text, &source_comments, &program, &comments);
+    let annotations = annotated_positions(&source.text, &source_comments);
+    let diagnostics = TransformDiagnostics::default();
+    let program = source.with_marks(|marks| {
+      HANDLER.set(&diagnostics.handler(), || {
+        HELPERS.set(&Helpers::new(false), || {
+          let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
+          run_passes(source, &options, &source_map, &comments, annotated, marks)
+        })
+      })
+    })?;
+    diagnostics.check(&source_map, &source.text)?;
+    place_annotations(&source.program, &annotations, &program, &comments);
     emit(&program, &comments, &source_comments, &source_map, emit_options)
   }
 }
@@ -440,10 +442,15 @@ fn run_passes(
   options: &TranspileOptions,
   source_map: &Lrc<SourceMap>,
   comments: &SingleThreadedComments,
+  annotated: HashSet<BytePos>,
   marks: &Marks,
 ) -> Result<Program> {
   let mut program = (*source.program).clone();
   let script = program.is_script();
+  if super::block_functions::keep_in_blocks(&mut program) && source.scope_analysis {
+    program.visit_mut_with(&mut super::jsx::ClearContexts);
+    marks.resolve(&mut program);
+  }
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
   }
@@ -535,6 +542,10 @@ fn run_passes(
   if options.decorators == DecoratorsTranspileOption::Ecma {
     module.visit_mut_with(&mut var_decl_imports::MarkErasedFields::default());
   }
+  let mut decorator_calls = super::decorator_calls::DecoratorCalls::new(annotated);
+  if legacy_decorators.is_some() {
+    decorator_calls.mark(&mut module);
+  }
   let mut program = Program::Module(module).apply((
     Optional::new(
       decorators::decorators(decorators::Config {
@@ -550,6 +561,7 @@ fn run_passes(
     ),
     inject_helpers(marks.top_level),
   ));
+  decorator_calls.restore(&mut program);
   if options.decorators != DecoratorsTranspileOption::None {
     host_names.protect_decorators(&mut program);
   }
@@ -574,6 +586,8 @@ fn run_passes(
     types,
     merged_types,
     properties,
+    possible_members,
+    possible_values,
   } = if has_assignments || has_namespace || options.var_decl_imports {
     crate::symbols::resolve_names(&module.body, unresolved)
   } else {
@@ -623,12 +637,12 @@ fn run_passes(
   }
   let object = cjs::object_constructor(&host_names.names, unresolved);
   let early_aliases = if has_assignments || has_namespace {
-    super::early_aliases::find(module)
+    super::early_aliases::find(module, unresolved)
   } else {
     Default::default()
   };
   let mut references = if kind == ModuleKind::Cjs {
-    cjs::lower_assignments(module, unresolved, &object)
+    cjs::lower_assignments(module, unresolved, &object, &possible_values)
   } else {
     Default::default()
   };
@@ -682,6 +696,12 @@ fn run_passes(
   if !early_aliases.is_empty() {
     program.visit_mut_with(&mut super::early_aliases::EarlyAliases(early_aliases));
   }
+  if !possible_members.is_empty() {
+    program.visit_mut_with(&mut super::possible_aliases::PossibleAliases {
+      members: &possible_members,
+      object: &object,
+    });
+  }
   if options.decorators != DecoratorsTranspileOption::None {
     host_names.protect_intrinsics(&mut program, kind == ModuleKind::Esm);
   }
@@ -716,11 +736,12 @@ fn run_passes(
       references,
       directives,
       unresolved,
+      &jsx_syntax.calls,
     )?);
   } else {
     if variable_imports {
       program.mutate(visit_mut_pass(var_decl_imports::StripExports));
-      cjs::check_script_import_meta(program.as_module().unwrap(), source)?;
+      cjs::check_script_import_meta(program.as_module().unwrap(), source, &jsx_syntax.calls)?;
     }
     // Type erasure can expose a string even in ordinary output.
     var_decl_imports::guard_directive(
@@ -780,6 +801,7 @@ fn run_passes(
   }
   let factories = factories.as_ref().filter(|_| !automatic);
   super::jsx::check_references(&program, &jsx_syntax, factories, kind == ModuleKind::Esm);
+  super::output_syntax::check(&program, source, script && jsx.is_some())?;
   prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
   program.mutate((fixer(Some(comments)), hygiene()));

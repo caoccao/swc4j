@@ -135,7 +135,8 @@ public class TestSourceMapUtils extends BaseTestSuite {
                 if (name.equals("__proto__")) {
                     var lines = output.getCode().split("\n");
                     assertThat(map.getNode(1, lines[1].indexOf('"')).originalPosition.column).isEqualTo(alias.indexOf(name));
-                    assertThat(map.getNode(2, lines[2].indexOf(name)).originalPosition.column).isEqualTo(alias.indexOf(name));
+                    assertThat(lines[2]).isEqualTo("  __proto__: null,");
+                    assertThat(map.getNode(3, lines[3].indexOf(name)).originalPosition.column).isEqualTo(alias.indexOf(name));
                 }
             }
         }

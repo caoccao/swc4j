@@ -113,6 +113,13 @@ impl Visit for FactorySyntax {
     expr.visit_children_with(self);
   }
 
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    // SWC's parser accepts any arguments.
+    self.unsupported |= call.callee.is_import()
+      && (!(1..=2).contains(&call.args.len()) || call.args.iter().any(|arg| arg.spread.is_some()));
+    call.visit_children_with(self);
+  }
+
   fn visit_class(&mut self, _: &Class) {
     self.unsupported = true;
   }
@@ -123,6 +130,11 @@ impl Visit for FactorySyntax {
 
   fn visit_ident(&mut self, id: &Ident) {
     self.restricted |= id.sym == "arguments" || id.is_reserved_in_strict_mode(true);
+  }
+
+  /// CommonJS and scripts have no `import.meta`.
+  fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
+    self.restricted |= expr.kind == MetaPropKind::ImportMeta;
   }
 
   fn visit_object_lit(&mut self, object: &ObjectLit) {
@@ -247,14 +259,25 @@ fn read_factory(words: &[&str], is_fragment: bool) -> Result<Factory, String> {
   {
     let text = words.join(" ");
     let is_member = next.starts_with('.') && next[1..].starts_with(|c| c == '#' || Ident::is_valid_start(c));
-    // A comment after the name does not extend it.
-    let end = name.len() + 1;
-    let is_expression = Factory::parse(&text).is_some_and(|factory| factory.expr.span_hi().0 as usize > end);
-    if is_member || is_expression {
+    if is_member || continues_name(&text, name.len(), next) {
       return Err(text);
     }
   }
   Ok(factory)
+}
+
+/// Whether the text after a name belongs to the expression, e.g. `h () note` or `h + x note`, but not `h (see README)`.
+fn continues_name(text: &str, length: usize, next: &str) -> bool {
+  let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
+  let mut parser = Parser::new(Default::default(), input, None);
+  parser.allow_module_syntax();
+  // This reads the longest expression at the start.
+  let Ok(expr) = parser.parse_expr() else { return false };
+  // A comment after the name does not extend it.
+  let is_longer = expr.span_hi().0 as usize > length + 1;
+  // These also separate a name from its description, e.g. `h - the factory`.
+  let is_separator = next.starts_with(['-', ',', '/', '&', '|', '*']);
+  is_longer && (!is_separator || (parser.input().cur() == Token::Eof && parser.take_errors().is_empty()))
 }
 
 /// The classic factories in effect.
@@ -275,7 +298,7 @@ pub(super) fn read_factories(
     let factory = Factory::parse(value).filter(|factory| !factory.syntax.unsupported);
     factory.ok_or_else(|| {
       anyhow::anyhow!(
-        "Invalid JSX {name} option. Expected a complete JavaScript expression without assignments, function bodies, classes and regular expressions."
+        "Invalid JSX {name} option. Expected a complete JavaScript expression without assignments, '++', '--', 'delete', function bodies, classes, regular expressions and spread arguments of import(). Declare a function in the source and use its name instead."
       )
     })
   };
@@ -502,7 +525,8 @@ impl Visit for GeneratedReferences<'_> {
       context.strict |= has_use_strict(&body.stmts);
     }
     self.with_context(context, |this| arrow.params.visit_with(this));
-    context.await_reserved = self.context.await_reserved;
+    // The restriction of a static block or of parameters does not apply to the body.
+    context.await_reserved = self.module;
     context.awaits = arrow.is_async;
     context.yield_reserved = false;
     self.with_context(context, |this| arrow.body.visit_with(this));
@@ -728,7 +752,8 @@ impl VisitMut for JsxSyntax {
           };
           if !self.precompile && copy {
             // Copy own values before children are evaluated, even when SWC would pass the sole spread directly to a classic factory.
-            let span = s.expr.span();
+            // The object starts at the dots, so that it does not take the comments of its source.
+            let span = s.dot3_token.shrink_to_lo();
             let source = std::mem::take(&mut s.expr);
             *s.expr = Expr::Object(ObjectLit {
               span,

@@ -25,17 +25,28 @@
 //! looks at the object only then:
 //!
 //! ```js
-//! const _exports = {};
-//! for (const name of ["x"]) Object.defineProperty(_exports, name, {
-//!   get: () => A[name],
-//!   set: (value) => {
-//!     const own = Object.getOwnPropertyDescriptor(A, name);
-//!     if (own && (own.writable || own.set)) A[name] = value;
-//!     else Object.defineProperty(A, name, { value: value, enumerable: true, writable: true, configurable: true });
-//!   }
-//! });
+//! const _exports = {}, names = ["x"];
+//! for (let i = 0; i < names.length; i++) {
+//!   const name = names[i];
+//!   Object.defineProperty(_exports, name, {
+//!     __proto__: null,
+//!     get: () => A[name],
+//!     set: (value) => {
+//!       const own = Object.getOwnPropertyDescriptor(A, name);
+//!       if (own) A[name] = value;
+//!       else Object.defineProperty(A, name, {
+//!         __proto__: null, value: value, enumerable: true, writable: true, configurable: true
+//!       });
+//!     }
+//!   });
+//! }
 //! _exports.x = 42;
 //! ```
+//!
+//! An existing property receives an ordinary assignment, so that it can be
+//! read-only. Only the ones that each function has, e.g. `name`, are
+//! replaced. The code does not use the iterator of arrays or inherited
+//! fields of the descriptors, which a program can change.
 
 use std::collections::HashSet;
 
@@ -239,30 +250,44 @@ impl VisitMut for NamespaceExports<'_> {
 
 /// The object whose accessors create own properties of the namespace object. See the module documentation.
 fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, object: &Expr) -> [Stmt; 2] {
-  let [name, own, value] = ["name", "own", "value"].map(|name| Ident::new_private(name.into(), DUMMY_SP));
+  let [name, list, index, own, value] =
+    ["name", "names", "i", "own", "value"].map(|name| Ident::new_private(name.into(), DUMMY_SP));
   let call = |method: &str, args| object.clone().make_member(method.into()).as_call(DUMMY_SP, args);
   let property = || receiver.clone().computed_member(name.clone());
-  let declare = |id: &Ident, init: Option<Expr>| VarDecl {
-    kind: VarDeclKind::Const,
-    decls: vec![VarDeclarator {
-      span: DUMMY_SP,
-      name: id.clone().into(),
-      init: init.map(Box::new),
-      definite: false,
-    }],
+  let declarator = |id: &Ident, init: Expr| VarDeclarator {
+    span: DUMMY_SP,
+    name: id.clone().into(),
+    init: Some(Box::new(init)),
+    definite: false,
+  };
+  let declare = |kind, decls| VarDecl {
+    kind,
+    decls,
     ..Default::default()
   };
   let descriptor = call(
     "getOwnPropertyDescriptor",
     vec![receiver.clone().as_arg(), name.clone().as_arg()],
   );
-  let is_assignable = own.clone().make_bin(
-    BinaryOp::LogicalAnd,
-    own
+  // The properties that each function has are neither writable nor enumerable. An export replaces them.
+  let mut is_assignable: Expr = own.clone().into();
+  let mut is_other_name: Option<Expr> = None;
+  for built_in in names.iter().filter(|name| crate::symbols::is_function_property(name)) {
+    let differs = name.clone().make_bin(BinaryOp::NotEqEq, Str::from(built_in.clone()));
+    is_other_name = Some(match is_other_name {
+      Some(others) => others.make_bin(BinaryOp::LogicalAnd, differs),
+      None => differs,
+    });
+  }
+  if let Some(is_other_name) = is_other_name {
+    let is_changed = own
       .clone()
       .make_member("writable".into())
-      .make_bin(BinaryOp::LogicalOr, own.clone().make_member("set".into())),
-  );
+      .make_bin(BinaryOp::NotEqEq, false)
+      .make_bin(BinaryOp::LogicalOr, own.clone().make_member("enumerable".into()))
+      .make_bin(BinaryOp::LogicalOr, is_other_name);
+    is_assignable = is_assignable.make_bin(BinaryOp::LogicalAnd, is_changed);
+  }
   let define = define_property(
     receiver.clone().into(),
     name.clone(),
@@ -271,7 +296,7 @@ fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, 
     DUMMY_SP,
   );
   let write = vec![
-    declare(&own, Some(descriptor)).into(),
+    declare(VarDeclKind::Const, vec![declarator(&own, descriptor)]).into(),
     Stmt::If(IfStmt {
       span: DUMMY_SP,
       test: Box::new(is_assignable),
@@ -296,27 +321,54 @@ fn create_exports(receiver: &Ident, Receiver { exports, names, .. }: &Receiver, 
     })),
     ..Default::default()
   };
-  let accessor = ObjectLit {
-    span: DUMMY_SP,
-    props: vec![key_value("get", getter.into()), key_value("set", setter.into())],
-  };
+  let accessor = descriptor_object(vec![key_value("get", getter.into()), key_value("set", setter.into())]);
   let define = call(
     "defineProperty",
     vec![exports.clone().as_arg(), name.clone().as_arg(), accessor.as_arg()],
   );
-  let names = names.iter().map(|name| Some(Str::from(name.clone()).as_arg()));
+  let elems = names.iter().map(|name| Some(Str::from(name.clone()).as_arg()));
+  let elems = ArrayLit {
+    span: DUMMY_SP,
+    elems: elems.collect(),
+  };
+  let declarators = vec![
+    declarator(exports, ObjectLit::default().into()),
+    declarator(&list, elems.into()),
+  ];
+  let next = UpdateExpr {
+    span: DUMMY_SP,
+    op: UpdateOp::PlusPlus,
+    prefix: false,
+    arg: Box::new(index.clone().into()),
+  };
+  let current = declarator(&name, list.clone().computed_member(index.clone()).into());
   [
-    declare(exports, Some(ObjectLit::default().into())).into(),
-    Stmt::ForOf(ForOfStmt {
-      left: ForHead::VarDecl(Box::new(declare(&name, None))),
-      right: Box::new(Expr::Array(ArrayLit {
-        span: DUMMY_SP,
-        elems: names.collect(),
+    declare(VarDeclKind::Const, declarators).into(),
+    Stmt::For(ForStmt {
+      span: DUMMY_SP,
+      init: Some(VarDeclOrExpr::VarDecl(Box::new(declare(
+        VarDeclKind::Let,
+        vec![declarator(&index, 0.into())],
+      )))),
+      test: Some(Box::new(
+        index.make_bin(BinaryOp::Lt, list.make_member("length".into())),
+      )),
+      update: Some(Box::new(next.into())),
+      body: Box::new(Stmt::Block(BlockStmt {
+        stmts: vec![declare(VarDeclKind::Const, vec![current]).into(), define.into_stmt()],
+        ..Default::default()
       })),
-      body: Box::new(define.into_stmt()),
-      ..Default::default()
     }),
   ]
+}
+
+/// A property descriptor that ignores the fields of `Object.prototype`.
+fn descriptor_object(props: Vec<PropOrSpread>) -> ObjectLit {
+  let prototype = key_value("__proto__", Lit::Null(Null { span: DUMMY_SP }).into());
+  ObjectLit {
+    span: DUMMY_SP,
+    props: std::iter::once(prototype).chain(props).collect(),
+  }
 }
 
 fn key_value(name: &str, value: Expr) -> PropOrSpread {
@@ -326,7 +378,7 @@ fn key_value(name: &str, value: Expr) -> PropOrSpread {
   })))
 }
 
-/// `Object.defineProperty(receiver, name, { value: value, enumerable: true, writable: true, configurable: true })`
+/// `Object.defineProperty(receiver, name, { __proto__: null, value: value, enumerable: true, writable: true, configurable: true })`
 pub(super) fn define_property(receiver: Expr, name: impl Into<Expr>, value: Expr, object: &Expr, span: Span) -> Expr {
   // A descriptor's "value" key must not give an anonymous member assignment a new inferred name.
   let value = if matches!(
@@ -340,15 +392,12 @@ pub(super) fn define_property(receiver: Expr, name: impl Into<Expr>, value: Expr
   } else {
     value
   };
-  let descriptor = ObjectLit {
-    span: DUMMY_SP,
-    props: vec![
-      key_value("value", value),
-      key_value("enumerable", true.into()),
-      key_value("writable", true.into()),
-      key_value("configurable", true.into()),
-    ],
-  };
+  let descriptor = descriptor_object(vec![
+    key_value("value", value),
+    key_value("enumerable", true.into()),
+    key_value("writable", true.into()),
+    key_value("configurable", true.into()),
+  ]);
   let define = object.clone().with_span(span).make_member("defineProperty".into());
   define.as_call(span, vec![receiver.as_arg(), name.into().as_arg(), descriptor.as_arg()])
 }

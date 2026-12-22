@@ -15,13 +15,17 @@
 * limitations under the License.
 */
 
+mod block_functions;
 mod cjs;
+mod decorator_calls;
 mod early_aliases;
 mod jsx;
 mod jsx_precompile;
 mod names;
 mod namespaces;
 mod options;
+mod output_syntax;
+mod possible_aliases;
 mod transpiler;
 mod var_decl_imports;
 

@@ -1,0 +1,1854 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! The declarations of a program and the objects that they describe.
+//!
+//! Each declaration is only read when a name needs it, and once. Reading one
+//! inside of another nests, and generic types can use each other several
+//! times, so both have limits. A type beyond them is unknown. What a limit
+//! interrupts is read again later, so that the result does not depend on
+//! which other declarations a file has.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
+use swc_atoms::Atom;
+use swc_ecma_ast::*;
+use swc_ecma_utils::find_pat_ids;
+use swc_ecma_utils::number::JsNumber;
+
+use super::builder::Declaration;
+use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
+use super::narrowing::FINAL;
+use super::types::{Literal, MAX_TYPES, Origin, Type};
+use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
+
+/// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
+const MAX_KEY_LENGTH: usize = 1000;
+/// References to later declarations nest. Earlier ones are already known.
+const MAX_DEPTH: usize = 20;
+/// An expression that nests deeper has an unknown type, so that the stack does not overflow.
+const MAX_NESTING: usize = 100;
+/// The number of generic types and computed objects that one declaration can use.
+const MAX_WORK: usize = 200;
+
+/// A declared name.
+pub(crate) enum Binding<'a> {
+  Alias(usize, &'a TsEntityName),
+  /// The scope of a namespace, a class, an enum or a function.
+  Object(usize),
+  Variable(usize),
+}
+
+pub(crate) enum TypeName<'a> {
+  Alias(usize, &'a TsTypeAliasDecl),
+  Interface(usize),
+  /// The type parameter of a function whose body is read.
+  Parameter,
+}
+
+/// Where a variable gets its type from.
+#[derive(Clone, Copy)]
+pub(crate) enum Value<'a> {
+  /// The elements of an array in `for...of`.
+  Element(&'a Expr),
+  Expr(&'a Expr),
+  /// The keys of an object in `for...in`.
+  Key,
+  None,
+  /// A parameter. The function can get its type from the code around it.
+  Parameter {
+    is_contextual: bool,
+  },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum VariableKind {
+  Const,
+  /// A parameter or a private `let`, whose value a function can rely on after the last assignment.
+  Local,
+  Other,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Variable<'a> {
+  pub block: usize,
+  pub pat: &'a Pat,
+  pub value: Value<'a>,
+  pub kind: VariableKind,
+}
+
+/// The code of a function.
+#[derive(Clone, Copy)]
+pub(crate) enum FunctionBody<'a> {
+  Arrow(&'a ArrowExpr),
+  Function(&'a Function),
+}
+
+impl<'a> FunctionBody<'a> {
+  pub fn address(self) -> usize {
+    match self {
+      Self::Arrow(arrow) => address(arrow),
+      Self::Function(function) => address(function),
+    }
+  }
+
+  fn has_body(self) -> bool {
+    match self {
+      Self::Arrow(_) => true,
+      Self::Function(function) => function.body.is_some(),
+    }
+  }
+
+  /// An async function or a generator returns an object.
+  fn is_deferred(self) -> bool {
+    match self {
+      Self::Arrow(arrow) => arrow.is_async || arrow.is_generator,
+      Self::Function(function) => function.is_async || function.is_generator,
+    }
+  }
+
+  pub fn params(self) -> Vec<&'a Pat> {
+    match self {
+      Self::Arrow(arrow) => arrow.params.iter().collect(),
+      Self::Function(function) => function.params.iter().map(|param| &param.pat).collect(),
+    }
+  }
+
+  pub fn return_type(self) -> Option<&'a TsType> {
+    let annotation = match self {
+      Self::Arrow(arrow) => &arrow.return_type,
+      Self::Function(function) => &function.return_type,
+    };
+    annotation.as_ref().map(|annotation| &*annotation.type_ann)
+  }
+
+  pub fn type_params(self) -> Option<&'a TsTypeParamDecl> {
+    match self {
+      Self::Arrow(arrow) => arrow.type_params.as_deref(),
+      Self::Function(function) => function.type_params.as_deref(),
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(crate) struct Parameter<'a> {
+  pub name: Option<Atom>,
+  pub annotation: Option<&'a TsType>,
+  pub is_optional: bool,
+  pub is_rest: bool,
+}
+
+impl<'a> Parameter<'a> {
+  pub fn new(pat: &'a Pat) -> Self {
+    let (name, is_optional) = match pat {
+      Pat::Assign(assign) => (assign.left.as_ident(), true),
+      Pat::Ident(id) => (Some(id), id.optional),
+      _ => (None, false),
+    };
+    Self {
+      name: name.map(|id| id.sym.clone()),
+      annotation: pattern_annotation(pat),
+      is_optional,
+      is_rest: pat.is_rest(),
+    }
+  }
+
+  pub fn of_type(param: &'a TsFnParam) -> Self {
+    let (id, annotation) = match param {
+      TsFnParam::Array(pat) => (None, &pat.type_ann),
+      TsFnParam::Ident(id) => (Some(id), &id.type_ann),
+      TsFnParam::Object(pat) => (None, &pat.type_ann),
+      TsFnParam::Rest(pat) => (None, &pat.type_ann),
+    };
+    Self {
+      name: id.map(|id| id.sym.clone()),
+      annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
+      is_optional: id.is_some_and(|id| id.optional),
+      is_rest: param.is_rest(),
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(crate) struct Signature<'a> {
+  pub block: usize,
+  pub annotation: Option<&'a TsType>,
+  pub body: Option<FunctionBody<'a>>,
+  pub params: Vec<Parameter<'a>>,
+  pub type_params: Option<&'a TsTypeParamDecl>,
+  pub result: Option<Option<Type>>,
+}
+
+/// A member of an object. Its type is inferred when it is needed.
+#[derive(Clone)]
+pub(crate) enum Field<'a> {
+  Class(usize, &'a ClassMember),
+  Known(Option<Type>),
+  /// A property of a mapped type, and whether it is optional.
+  Mapped(usize, Option<&'a TsType>, bool),
+  Parameter(usize, Option<&'a TsTypeAnn>),
+  /// A property of another object, which `Partial` or `Required` can change.
+  Property(usize, Atom, Option<bool>),
+  Signature(usize, &'a TsTypeElement),
+}
+
+/// Where an object gets more members from.
+#[derive(Clone, Copy)]
+pub(crate) enum Base<'a> {
+  Class(&'a Expr),
+  /// The objects that a base class creates.
+  Instance(&'a Expr, Option<&'a TsTypeParamInstantiation>),
+  Interface(&'a TsExprWithTypeArgs),
+  Object(usize),
+  Unknown,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Kind {
+  Array,
+  #[default]
+  Class,
+  /// All bases describe the same object.
+  Intersection,
+  /// An object literal, its type, or an interface.
+  Object,
+  Tuple,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Shape<'a> {
+  pub bases: Vec<(usize, Base<'a>)>,
+  pub computed: Vec<(usize, &'a Expr, Field<'a>)>,
+  /// The union of all elements of an array or a tuple.
+  pub element: Option<Option<Type>>,
+  /// The type of a member with any other name.
+  pub index: Option<Field<'a>>,
+  /// Whether it has a member with a symbol as its name.
+  pub has_symbols: bool,
+  /// Whether it is the type of the objects of a class.
+  pub is_instance: bool,
+  /// It can have members that are not known.
+  pub is_open: bool,
+  pub kind: Kind,
+  pub names: BTreeMap<Atom, Field<'a>>,
+  /// The elements of a tuple after the ones with a known position.
+  pub tail: Option<Option<Type>>,
+}
+
+impl<'a> Shape<'a> {
+  pub fn array(element: Option<Type>) -> Self {
+    Self {
+      element: Some(element),
+      kind: Kind::Array,
+      ..Default::default()
+    }
+  }
+
+  pub fn object() -> Self {
+    Self {
+      kind: Kind::Object,
+      ..Default::default()
+    }
+  }
+
+  pub fn add_signatures(&mut self, block: usize, members: &'a [TsTypeElement]) {
+    self.kind = Kind::Object;
+    for member in members {
+      let (key, computed) = match member {
+        TsTypeElement::TsGetterSignature(getter) => (&getter.key, getter.computed),
+        TsTypeElement::TsMethodSignature(method) => (&method.key, method.computed),
+        TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
+        TsTypeElement::TsSetterSignature(setter) => (&setter.key, setter.computed),
+        TsTypeElement::TsIndexSignature(signature) => {
+          // An object can have several of them, e.g. for numbers and symbols.
+          let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
+          self.is_open |= self.index.is_some();
+          self.index = Some(Field::Mapped(block, annotation, false));
+          continue;
+        }
+        _ => continue,
+      };
+      let field = Field::Signature(block, member);
+      let name = match &**key {
+        Expr::Ident(id) if !computed => MemberName::Known(id.sym.clone()),
+        key => computed_name(key),
+      };
+      match name {
+        MemberName::Known(name) => self.add_accessor(name, field, member.is_ts_setter_signature()),
+        MemberName::Entity(key) => self.computed.push((block, key, field)),
+        MemberName::Other => {}
+      }
+    }
+  }
+
+  /// The setter of an accessor does not hide the type of its getter.
+  pub fn add_accessor(&mut self, name: Atom, field: Field<'a>, is_setter: bool) {
+    if !(is_setter && self.names.contains_key(&name)) {
+      self.names.insert(name, field);
+    }
+  }
+
+  /// A name or a spread that is not known can replace each earlier member.
+  pub fn invalidate(&mut self) {
+    self.names.clear();
+    self.is_open = true;
+  }
+}
+
+/// What a result belongs to.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) enum CacheKey {
+  Alias(Id),
+  Annotation((usize, usize)),
+  Assignable((usize, usize)),
+  Assigned(Node),
+  Base(usize, usize),
+  Declared(Id),
+  Enum(usize),
+  Field(usize, Atom),
+  Folded(Id),
+  Function(usize),
+  Instance(Instance),
+  Pattern(usize),
+}
+
+/// What to put back when a result is forgotten.
+enum Unread<'a> {
+  Base(usize, Base<'a>),
+  Field(Field<'a>),
+  None,
+}
+
+/// A generic type and its arguments.
+pub(super) type Instance = (Id, Vec<Option<Type>>);
+
+#[derive(Default)]
+pub(crate) struct Inference<'a> {
+  pub bindings: HashMap<Id, Binding<'a>>,
+  /// The type parameters of the classes.
+  pub class_params: HashMap<usize, &'a TsTypeParamDecl>,
+  pub exported: HashMap<Key, Id>,
+  pub exported_types: HashMap<Key, Id>,
+  pub instances: HashMap<usize, usize>,
+  pub interfaces: HashMap<usize, Vec<(usize, &'a TsInterfaceDecl)>>,
+  /// The end of the last statement that assigns each variable.
+  pub last_assignments: HashMap<Id, swc_common::BytePos>,
+  pub shapes: HashMap<usize, Shape<'a>>,
+  /// The arguments of generic types by the scope of each use.
+  pub type_arguments: HashMap<usize, HashMap<Id, Option<Type>>>,
+  pub type_names: HashMap<Id, TypeName<'a>>,
+  pub variables: Vec<Variable<'a>>,
+  pub variable_names: Vec<Rc<[Id]>>,
+  pub(super) alias_types: HashMap<Id, Option<Type>>,
+  pub(super) annotations: HashMap<(usize, usize), Option<Type>>,
+  pub(super) applied: HashMap<Instance, Option<Type>>,
+  /// Whether an object is assignable to another one.
+  pub(super) assignable: HashMap<(usize, usize), Option<bool>>,
+  assigned: HashMap<Node, Option<Type>>,
+  depth: usize,
+  enum_members: HashMap<usize, Vec<Type>>,
+  enums: HashMap<usize, Vec<(usize, &'a TsEnumDecl)>>,
+  /// The enum whose initializers are being read.
+  enumeration: Option<usize>,
+  folded: HashMap<Id, Option<Literal>>,
+  function_indices: HashMap<usize, usize>,
+  pub(super) functions: Vec<Signature<'a>>,
+  /// The first values of the variables.
+  initial: HashMap<Id, Option<Type>>,
+  /// Whether the current declaration needs too much work.
+  is_exhausted: bool,
+  /// Whether something nests too deeply in the current declaration.
+  is_too_deep: bool,
+  nesting: usize,
+  /// The types of the parts of a destructured value.
+  parts: HashMap<usize, HashMap<usize, Option<Type>>>,
+  signatures: HashMap<usize, Vec<usize>>,
+  types: HashMap<Id, Option<Type>>,
+  /// The outermost unfinished loop that the last declaration depends on.
+  origin: usize,
+  /// The results that depend on an unfinished loop.
+  provisional: HashMap<CacheKey, usize>,
+  /// The results that depend on an unfinished loop or that a limit interrupted. They are read again later.
+  unsettled: Vec<(CacheKey, Unread<'a>)>,
+  work: usize,
+}
+
+impl<'a> Inference<'a> {
+  pub(super) fn add_signature(&mut self, signature: Signature<'a>) -> usize {
+    self.functions.push(signature);
+    self.functions.len() - 1
+  }
+
+  /// The signature of a function, which is the same wherever it is read.
+  pub(super) fn add_function(&mut self, block: usize, function: FunctionBody<'a>) -> usize {
+    if let Some(index) = self.function_indices.get(&function.address()) {
+      return *index;
+    }
+    let index = self.add_signature(Signature {
+      block,
+      annotation: function.return_type(),
+      body: function.has_body().then_some(function),
+      params: function.params().into_iter().map(Parameter::new).collect(),
+      type_params: function.type_params(),
+      result: function.is_deferred().then_some(Some(Type::Other)),
+    });
+    self.function_indices.insert(function.address(), index);
+    index
+  }
+
+  /// The return type that a function declares.
+  pub(super) fn annotation(&self, function: usize) -> Option<&'a TsType> {
+    self.functions[function].annotation
+  }
+
+  pub fn enumeration(&mut self, block: usize, scope: usize, enumeration: &'a TsEnumDecl) {
+    self.enums.entry(scope).or_default().push((block, enumeration));
+  }
+
+  /// Whether a scope belongs to an enum.
+  pub(super) fn is_enum(&self, scope: usize) -> bool {
+    self.enums.contains_key(&scope)
+  }
+
+  /// Forget the unsettled results since a position.
+  pub(super) fn forget(&mut self, start: usize) {
+    for (key, source) in self.unsettled.split_off(start) {
+      self.provisional.remove(&key);
+      match (key, source) {
+        (CacheKey::Alias(id), _) => drop(self.alias_types.remove(&id)),
+        (CacheKey::Annotation(key), _) => drop(self.annotations.remove(&key)),
+        (CacheKey::Assignable(key), _) => drop(self.assignable.remove(&key)),
+        (CacheKey::Assigned(node), _) => drop(self.assigned.remove(&node)),
+        (CacheKey::Base(scope, index), Unread::Base(block, base)) => {
+          if let Some(shape) = self.shapes.get_mut(&scope) {
+            shape.bases[index] = (block, base);
+          }
+        }
+        (CacheKey::Declared(id), _) => {
+          self.types.remove(&id);
+          self.initial.remove(&id);
+        }
+        (CacheKey::Enum(scope), _) => drop(self.enum_members.remove(&scope)),
+        (CacheKey::Field(scope, name), Unread::Field(field)) => {
+          if let Some(shape) = self.shapes.get_mut(&scope) {
+            shape.names.insert(name, field);
+          }
+        }
+        (CacheKey::Folded(id), _) => drop(self.folded.remove(&id)),
+        (CacheKey::Function(function), _) => self.functions[function].result = None,
+        (CacheKey::Instance(key), _) => drop(self.applied.remove(&key)),
+        (CacheKey::Pattern(index), _) => drop(self.parts.remove(&index)),
+        (CacheKey::Base(..) | CacheKey::Field(..), _) => {}
+      }
+    }
+  }
+
+  /// The results since a position no longer depend on a finished loop, or only on the loops around it.
+  pub(super) fn settle(&mut self, start: usize, origin: usize) {
+    for (key, _) in &self.unsettled[start..] {
+      if origin == FINAL {
+        self.provisional.remove(key);
+      } else if let Some(known) = self.provisional.get_mut(key) {
+        *known = origin.min(*known);
+      }
+    }
+    if origin == FINAL && !self.is_exhausted && !self.is_too_deep {
+      self.unsettled.truncate(start);
+    }
+  }
+
+  pub(super) fn set_too_deep(&mut self) {
+    self.is_too_deep = true;
+  }
+
+  pub(super) fn unsettled_count(&self) -> usize {
+    self.unsettled.len()
+  }
+
+  /// Count a generic type or a computed object.
+  pub(super) fn spend(&mut self) -> Option<()> {
+    if self.work == 0 {
+      self.is_exhausted = true;
+      return None;
+    }
+    self.work -= 1;
+    Some(())
+  }
+
+  pub fn signature(&mut self, block: usize, scope: usize, function: FunctionBody<'a>) {
+    let function = self.add_function(block, function);
+    self.signatures.entry(scope).or_default().push(function);
+  }
+
+  /// The declarations of a function, which are its overloads and its implementation.
+  pub fn signatures(&self, scope: usize) -> &[usize] {
+    self.signatures.get(&scope).map_or(&[], Vec::as_slice)
+  }
+
+  /// Store the fact that the last declaration might have another result later.
+  fn unsettle(&mut self, key: CacheKey, source: Unread<'a>) {
+    if self.origin != FINAL {
+      self.provisional.insert(key.clone(), self.origin);
+    }
+    if self.is_exhausted || self.is_too_deep || self.origin != FINAL {
+      self.unsettled.push((key, source));
+    }
+  }
+}
+
+/// The members that a computed name declares.
+pub(crate) enum Names {
+  Known(Atom),
+  None,
+  /// One of them, depending on a condition that is not known.
+  OneOf(Vec<Atom>),
+  Unknown,
+}
+
+impl<'a> Symbols<'a> {
+  /// Read a declaration once, with its own share of the work. It then has the same type for all of its uses.
+  pub(super) fn declaration<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    if self.inference.depth == MAX_DEPTH {
+      self.inference.is_too_deep = true;
+      self.inference.origin = FINAL;
+      return None;
+    }
+    let start = self.inference.unsettled_count();
+    let work = std::mem::replace(&mut self.inference.work, MAX_WORK);
+    let is_exhausted = std::mem::replace(&mut self.inference.is_exhausted, false);
+    self.inference.depth += 1;
+    let (value, origin) = self.track(read);
+    self.inference.origin = origin;
+    self.inference.depth -= 1;
+    self.inference.work = work;
+    if self.inference.is_exhausted && !self.inference.is_too_deep {
+      self.inference.forget(start);
+    }
+    self.inference.is_exhausted = is_exhausted;
+    value
+  }
+
+  /// Use a stored result, which can depend on an unfinished loop.
+  pub(super) fn recall(&mut self, key: &CacheKey) {
+    if !self.inference.provisional.is_empty()
+      && let Some(origin) = self.inference.provisional.get(key)
+    {
+      self.flow_types.depend(*origin);
+    }
+  }
+
+  /// Read a declaration or a computed name that no other one is waiting for.
+  pub fn request<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+    self.inference.is_exhausted = false;
+    self.inference.is_too_deep = false;
+    self.inference.work = MAX_WORK;
+    let value = read(self);
+    self.inference.forget(0);
+    if self.inference.is_too_deep {
+      self.flow_types.forget();
+    }
+    value
+  }
+
+  /// Read the next declaration of the program. Its type stays unknown if it is too complex.
+  pub fn read_declaration(&mut self, declaration: &Declaration<'a>) {
+    match declaration {
+      Declaration::Assignment(node) => {
+        let node = *node;
+        self.request(|symbols| symbols.written_type(node));
+        self.inference.assigned.entry(node).or_default();
+      }
+      Declaration::Class(scope) => {
+        let Some(shape) = self.inference.shapes.get(scope) else {
+          return;
+        };
+        let is_field = |field: &Field| matches!(field, Field::Class(_, ClassMember::ClassProp(_)));
+        let names = shape.names.iter().filter(|(_, field)| is_field(field));
+        for name in names.map(|(name, _)| name.clone()).collect::<Vec<_>>() {
+          self.request(|symbols| symbols.property(*scope, &name));
+        }
+      }
+      Declaration::Enum(scope) => self.request(|symbols| symbols.read_enum(*scope)),
+      Declaration::Key(..) => {}
+      Declaration::Variable(index) => {
+        let index = *index;
+        self.request(|symbols| symbols.read_variable(index));
+        for id in self.inference.variable_names[index].iter() {
+          self.inference.types.entry(id.clone()).or_default();
+        }
+      }
+    }
+  }
+
+  /// Read a part of an expression or a type, unless it is too deep.
+  pub(super) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    if self.inference.nesting == MAX_NESTING {
+      self.inference.is_too_deep = true;
+      return None;
+    }
+    self.inference.nesting += 1;
+    let value = read(self);
+    self.inference.nesting -= 1;
+    value
+  }
+
+  /// The declaration of a name. A name in a namespace can refer to an export
+  /// of its other declarations, which SWC does not resolve.
+  pub fn binding(&self, block: usize, id: &Ident) -> Option<Id> {
+    let key = id.to_id();
+    if self.inference.bindings.contains_key(&key) {
+      return Some(key);
+    }
+    if !self.is_unresolved(id) {
+      return None;
+    }
+    self.inference.exported.get(&self.lookup(block, &id.sym, true)).cloned()
+  }
+
+  /// The function that a call refers to by the names of declarations. TypeScript only looks at these for calls that end a path or assert something.
+  pub(super) fn declared_function(&mut self, block: usize, callee: &'a Expr) -> Option<usize> {
+    let mut names = vec![];
+    let mut expr = callee.unwrap_parens();
+    let root = loop {
+      match expr {
+        Expr::Ident(id) => break id,
+        Expr::Member(MemberExpr {
+          obj,
+          prop: MemberProp::Ident(name),
+          ..
+        }) => {
+          names.push(&name.sym);
+          expr = obj.unwrap_parens();
+        }
+        _ => return None,
+      }
+    };
+    let mut scope = match self.binding(block, root) {
+      Some(id) => match self.inference.bindings.get(&id)? {
+        Binding::Object(scope) => *scope,
+        Binding::Variable(index) if names.is_empty() => {
+          let variable = self.inference.variables[*index];
+          let TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(function)) =
+            pattern_annotation(variable.pat)?
+          else {
+            return None;
+          };
+          return Some(self.function_signature(variable.block, function));
+        }
+        _ => return None,
+      },
+      None if self.is_unresolved(root) => self.object(&self.lookup(block, &root.sym, true))?,
+      None => return None,
+    };
+    while let Some(name) = names.pop() {
+      if names.is_empty()
+        && let Some(Field::Class(block, ClassMember::Method(method))) = self
+          .inference
+          .shapes
+          .get(&scope)
+          .and_then(|shape| shape.names.get(name))
+      {
+        let (block, function) = (*block, &method.function);
+        return Some(self.inference.add_function(block, FunctionBody::Function(function)));
+      }
+      scope = self.object(&(scope, name.clone()))?;
+    }
+    match self.inference.signatures(scope) {
+      [function] => Some(*function),
+      _ => None,
+    }
+  }
+
+  /// The signature of a function type.
+  pub(super) fn function_signature(&mut self, block: usize, function: &'a TsFnType) -> usize {
+    self.inference.add_signature(Signature {
+      block,
+      annotation: Some(&function.type_ann.type_ann),
+      body: None,
+      params: function.params.iter().map(Parameter::of_type).collect(),
+      type_params: function.type_params.as_deref(),
+      result: None,
+    })
+  }
+
+  /// The value of a constant without a type annotation.
+  pub fn constant_value(&self, id: &Id) -> Option<Value<'a>> {
+    let variable = self.variable_of(id)?;
+    let is_constant = variable.kind == VariableKind::Const && pattern_annotation(variable.pat).is_none();
+    is_constant.then_some(variable.value)
+  }
+
+  pub(super) fn variable_of(&self, id: &Id) -> Option<&Variable<'a>> {
+    self.variable_index(id).map(|index| &self.inference.variables[index])
+  }
+
+  pub fn variable_index(&self, id: &Id) -> Option<usize> {
+    match self.inference.bindings.get(id)? {
+      Binding::Variable(index) => Some(*index),
+      _ => None,
+    }
+  }
+
+  /// The type of a declared name, without the effect of assignments.
+  pub fn declared(&mut self, id: &Id) -> Option<Type> {
+    if let Some(ty) = self.inference.types.get(id).cloned() {
+      self.recall(&CacheKey::Declared(id.clone()));
+      return ty;
+    }
+    match self.inference.bindings.get(id)? {
+      Binding::Alias(block, name) => {
+        let (block, name) = (*block, *name);
+        self.inference.types.insert(id.clone(), None);
+        let ty = self.declaration(|symbols| symbols.entity(block, name));
+        self.inference.types.insert(id.clone(), ty.clone());
+        self.inference.unsettle(CacheKey::Declared(id.clone()), Unread::None);
+        ty
+      }
+      Binding::Object(scope) => Some(Type::Object(*scope)),
+      Binding::Variable(index) => {
+        self.read_variable(*index);
+        self.inference.types.get(id).cloned().flatten()
+      }
+    }
+  }
+
+  /// The type of the first value of a variable.
+  pub(super) fn initial(&mut self, id: &Id) -> Option<Type> {
+    self.declared(id);
+    self.inference.initial.get(id).cloned().flatten()
+  }
+
+  /// Infer the types of all names of a declaration.
+  pub fn read_variable(&mut self, index: usize) {
+    let variable = self.inference.variables[index];
+    let ids = &self.inference.variable_names[index];
+    if ids.first().is_none_or(|id| self.inference.types.contains_key(id)) {
+      return;
+    }
+    // A cycle has no type.
+    let ids = ids.clone();
+    self.inference.types.extend(ids.iter().map(|id| (id.clone(), None)));
+    self.declaration(|symbols| {
+      symbols.infer_variable(variable);
+      Some(())
+    });
+    for id in ids.iter() {
+      self.inference.unsettle(CacheKey::Declared(id.clone()), Unread::None);
+    }
+  }
+
+  fn infer_variable(&mut self, variable: Variable<'a>) {
+    let block = variable.block;
+    let value = match variable.value {
+      Value::Element(expr) => Some(self.element_type(block, expr)),
+      Value::Expr(expr) => {
+        let expected = pattern_annotation(variable.pat).map(|annotation| self.type_of(block, annotation));
+        Some(self.initializer(block, expr, expected, !variable.pat.is_ident()))
+      }
+      Value::Key => Some(Some(Type::String)),
+      Value::None => None,
+      Value::Parameter { is_contextual } => {
+        if let Pat::Assign(assign) = variable.pat {
+          let value = self.initializer(block, &assign.right, None, !assign.left.is_ident());
+          return self.bind_pattern(
+            block,
+            &assign.left,
+            Source {
+              annotated: None,
+              value: Some(value),
+            },
+            false,
+          );
+        }
+        let mut source = Source {
+          annotated: Some((!is_contextual).then_some(Type::Any)),
+          value: None,
+        };
+        if let Pat::Rest(rest) = variable.pat {
+          if let Some(annotation) = &rest.type_ann {
+            source.annotated = Some(self.type_of(block, &annotation.type_ann));
+          }
+          return self.bind_pattern(block, &rest.arg, source, false);
+        }
+        if let Pat::Ident(BindingIdent { id, type_ann }) = variable.pat
+          && id.optional
+          && let Some(annotation) = type_ann
+        {
+          let ty = Type::optional(self.type_of(block, &annotation.type_ann));
+          return self.bind_name(
+            id,
+            Source {
+              annotated: Some(ty),
+              value: None,
+            },
+            false,
+          );
+        }
+        return self.bind_pattern(block, variable.pat, source, false);
+      }
+    };
+    let source = Source { annotated: None, value };
+    self.bind_pattern(block, variable.pat, source, variable.kind == VariableKind::Const);
+  }
+
+  /// Give each name of a pattern the type of its part of the value.
+  fn bind_pattern(&mut self, block: usize, pat: &'a Pat, source: Source, constant: bool) {
+    let source = match pattern_annotation(pat) {
+      Some(annotation) => Source {
+        annotated: Some(self.type_of(block, annotation)),
+        ..source
+      },
+      None => source,
+    };
+    match pat {
+      Pat::Array(array) => {
+        for (index, pat) in array.elems.iter().enumerate() {
+          let Some(pat) = pat else { continue };
+          let source = if let Pat::Rest(rest) = pat {
+            let source = source.map(|ty| self.rest(ty, index));
+            self.bind_pattern(block, &rest.arg, source, constant);
+            continue;
+          } else {
+            source.map(|ty| self.element_at(ty, index))
+          };
+          self.bind_pattern(block, pat, source, constant);
+        }
+      }
+      Pat::Assign(assign) => {
+        let source = self.with_default(block, source, &assign.right);
+        self.bind_pattern(block, &assign.left, source, constant);
+      }
+      Pat::Ident(id) => self.bind_name(id, source, constant),
+      Pat::Object(object) => {
+        let mut names = HashSet::new();
+        for prop in &object.props {
+          match prop {
+            ObjectPatProp::Assign(assign) => {
+              let name = &assign.key.sym;
+              names.insert(name.clone());
+              let mut source = source.map(|ty| self.member(ty, name));
+              if let Some(default) = assign.value.as_deref() {
+                source = self.with_default(block, source, default);
+              }
+              self.bind_name(&assign.key, source, constant);
+            }
+            ObjectPatProp::KeyValue(pair) => {
+              let source = match self.object_key(block, &pair.key) {
+                Names::Known(name) => {
+                  let source = source.map(|ty| self.member(ty, &name));
+                  names.insert(name);
+                  source
+                }
+                _ => source.map(|_| None),
+              };
+              self.bind_pattern(block, &pair.value, source, constant);
+            }
+            ObjectPatProp::Rest(rest) => {
+              let source = source.map(|ty| self.copy_object(ty, |name| !names.contains(name)));
+              self.bind_pattern(block, &rest.arg, source, constant);
+            }
+          }
+        }
+      }
+      Pat::Expr(_) | Pat::Invalid(_) | Pat::Rest(_) => {}
+    }
+  }
+
+  fn bind_name(&mut self, id: &Ident, source: Source, constant: bool) {
+    let declared = match (&source.annotated, &source.value) {
+      (Some(annotated), _) => annotated.clone(),
+      (None, Some(Some(ty))) if !constant && ty.is_nullish() => Some(Type::Auto),
+      (None, Some(ty)) if constant => ty.clone(),
+      (None, Some(ty)) => ty.clone().map(Type::widen),
+      (None, None) if constant => Some(Type::Other),
+      (None, None) => Some(Type::Auto),
+    };
+    let value = source.value.unwrap_or_else(|| Some(Type::fixed(Literal::Undefined)));
+    self.inference.initial.insert(id.to_id(), value);
+    self.inference.types.insert(id.to_id(), declared);
+  }
+
+  /// The type of a part of a pattern with a default value.
+  fn with_default(&mut self, block: usize, source: Source, default: &'a Expr) -> Source {
+    let default = self.expression_type(block, default);
+    Source {
+      annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(is_undefined))),
+      value: Some(match source.value {
+        Some(Some(ty)) => Type::union([Some(ty.without(is_undefined)), default]),
+        Some(None) => None,
+        None => default,
+      }),
+    }
+  }
+
+  /// The value that an assignment writes.
+  pub(super) fn assigned_type(&mut self, node: Node, value: Assigned<'a>, expected: Option<Type>) -> Option<Type> {
+    let block = self.flow.steps[node].block;
+    let read = |symbols: &mut Self| symbols.declaration(|symbols| symbols.value_type(block, value, expected));
+    let read = match self.selected_value(node, read) {
+      Ok(ty) => return ty,
+      Err(read) => read,
+    };
+    if let Some(ty) = self.inference.assigned.get(&node).cloned() {
+      self.recall(&CacheKey::Assigned(node));
+      return ty;
+    }
+    // The value can depend on this assignment in a loop, which then limits it.
+    let ty = read(self);
+    self.inference.assigned.insert(node, ty.clone());
+    self.inference.unsettle(CacheKey::Assigned(node), Unread::None);
+    ty
+  }
+
+  fn value_type(&mut self, block: usize, value: Assigned<'a>, expected: Option<Type>) -> Option<Type> {
+    match value {
+      Assigned::Compound | Assigned::Declared => None,
+      Assigned::Deleted => Some(Type::fixed(Literal::Undefined)),
+      Assigned::Element(expr) => self.element_type(block, expr),
+      Assigned::Key => Some(Type::String),
+      Assigned::Pattern(index, target) => {
+        if !self.inference.parts.contains_key(&index) {
+          let parts = self.declaration(|symbols| Some(symbols.read_pattern(index)));
+          self.inference.parts.insert(index, parts.unwrap_or_default());
+          self.inference.unsettle(CacheKey::Pattern(index), Unread::None);
+        }
+        self.recall(&CacheKey::Pattern(index));
+        self.inference.parts[&index].get(&target).cloned().flatten()
+      }
+      Assigned::Value(expr) => self.initializer(block, expr, Some(expected), false),
+    }
+  }
+
+  /// The types of the targets of a destructuring assignment by their addresses.
+  fn read_pattern(&mut self, index: usize) -> HashMap<usize, Option<Type>> {
+    let pattern = &self.flow.patterns[index];
+    let (block, targets, value) = (pattern.block, pattern.targets, pattern.value);
+    let source = match value {
+      Assigned::Value(expr) => self.destructured_type(block, expr),
+      value => self.value_type(block, value, None),
+    };
+    let mut parts = HashMap::new();
+    match targets {
+      Targets::Assign(AssignTargetPat::Array(array)) => self.array_parts(block, &mut parts, array, source),
+      Targets::Assign(AssignTargetPat::Object(object)) => self.object_parts(block, &mut parts, object, source),
+      Targets::Assign(AssignTargetPat::Invalid(_)) => {}
+      Targets::Pat(pat) => self.pattern_parts(block, &mut parts, pat, source),
+    }
+    parts
+  }
+
+  fn array_parts(&mut self, block: usize, parts: &mut Parts, array: &'a ArrayPat, ty: Option<Type>) {
+    for (position, pat) in array.elems.iter().enumerate() {
+      match pat {
+        Some(Pat::Rest(rest)) => {
+          let ty = ty.as_ref().and_then(|ty| self.rest(ty, position));
+          self.pattern_parts(block, parts, &rest.arg, ty);
+        }
+        Some(pat) => {
+          let ty = ty.as_ref().and_then(|ty| self.element_at(ty, position));
+          self.pattern_parts(block, parts, pat, ty);
+        }
+        None => {}
+      }
+    }
+  }
+
+  fn object_parts(&mut self, block: usize, parts: &mut Parts, object: &'a ObjectPat, ty: Option<Type>) {
+    for prop in &object.props {
+      match prop {
+        ObjectPatProp::Assign(assign) => {
+          let mut ty = ty.as_ref().and_then(|ty| self.member(ty, &assign.key.sym));
+          if let Some(default) = assign.value.as_deref() {
+            ty = self.or_default(block, ty, default);
+          }
+          parts.insert(address(&assign.key.id), ty);
+        }
+        ObjectPatProp::KeyValue(pair) => {
+          let ty = match self.object_key(block, &pair.key) {
+            Names::Known(name) => ty.as_ref().and_then(|ty| self.member(ty, &name)),
+            _ => None,
+          };
+          self.pattern_parts(block, parts, &pair.value, ty);
+        }
+        ObjectPatProp::Rest(rest) => self.pattern_parts(block, parts, &rest.arg, None),
+      }
+    }
+  }
+
+  fn pattern_parts(&mut self, block: usize, parts: &mut Parts, pat: &'a Pat, ty: Option<Type>) {
+    match pat {
+      Pat::Array(array) => self.array_parts(block, parts, array, ty),
+      Pat::Assign(assign) => {
+        let ty = self.or_default(block, ty, &assign.right);
+        self.pattern_parts(block, parts, &assign.left, ty);
+      }
+      Pat::Expr(expr) => drop(parts.insert(address(&**expr), ty)),
+      Pat::Ident(id) => drop(parts.insert(address(&id.id), ty)),
+      Pat::Object(object) => self.object_parts(block, parts, object, ty),
+      Pat::Rest(rest) => self.pattern_parts(block, parts, &rest.arg, ty),
+      Pat::Invalid(_) => {}
+    }
+  }
+
+  fn or_default(&mut self, block: usize, ty: Option<Type>, default: &'a Expr) -> Option<Type> {
+    let default = self.expression_type(block, default);
+    Type::union([Some(ty?.without(is_undefined)), default])
+  }
+
+  pub(super) fn shape(&mut self, shape: Shape<'a>) -> Type {
+    let scope = self.new_scope();
+    self.inference.shapes.insert(scope, shape);
+    Type::Object(scope)
+  }
+
+  /// The type of a member, which can come from a base class or an interface.
+  pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
+    match ty {
+      Type::Any | Type::Auto => Some(Type::Any),
+      Type::Function(_) => function_member(name),
+      Type::Global(global) => self.global_member(global, name),
+      Type::Object(scope) => self.property(*scope, name),
+      Type::Parameter(_) | Type::Unknown => None,
+      Type::Union(types) => {
+        let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
+        Type::union(types)
+      }
+      ty if ty.is_nullish() => None,
+      Type::Enum(_)
+      | Type::Literal(..)
+      | Type::Method(..)
+      | Type::NonPrimitive
+      | Type::Number
+      | Type::Other
+      | Type::String
+      | Type::Symbol => Some(Type::Other),
+    }
+  }
+
+  fn own_property(&mut self, scope: usize, name: &Atom) -> Option<Option<Type>> {
+    self.read_enum(scope);
+    self.read_computed(scope);
+    if let Some(shape) = self.inference.shapes.get_mut(&scope) {
+      if let Some(field) = shape.names.get_mut(name) {
+        if let Field::Known(ty) = field {
+          let ty = ty.clone();
+          self.recall(&CacheKey::Field(scope, name.clone()));
+          return Some(ty);
+        }
+        // A cycle has no type.
+        let field = std::mem::replace(field, Field::Known(None));
+        let ty = self.declaration(|symbols| symbols.field(field.clone()));
+        if let Some(shape) = self.inference.shapes.get_mut(&scope) {
+          shape.names.insert(name.clone(), Field::Known(ty.clone()));
+        }
+        self
+          .inference
+          .unsettle(CacheKey::Field(scope, name.clone()), Unread::Field(field));
+        return Some(ty);
+      }
+      let is_index = name.parse::<usize>().is_ok();
+      match shape.kind {
+        Kind::Array if is_index => return shape.element.clone(),
+        Kind::Tuple if shape.tail.is_some() && is_index => return shape.tail.clone(),
+        Kind::Array | Kind::Tuple if name == "length" => return Some(Some(Type::Number)),
+        Kind::Array | Kind::Tuple if super::library::is_list_method(name) => {
+          return Some(Some(Type::Method(scope, name.clone())));
+        }
+        _ => {}
+      }
+    }
+    let key = (scope, name.clone());
+    if let Some(id) = self.inference.exported.get(&key).cloned() {
+      return Some(self.declared(&id));
+    }
+    if let Some(scope) = self.object(&key) {
+      return Some(Some(Type::Object(scope)));
+    }
+    self.is_declared(&key).then_some(None)
+  }
+
+  /// The scope of a base class or an interface.
+  pub(super) fn base(&mut self, scope: usize, index: usize) -> Option<usize> {
+    let shape = self.inference.shapes.get_mut(&scope)?;
+    let (block, base) = shape.bases[index];
+    // A cycle has no type.
+    shape.bases[index].1 = Base::Unknown;
+    let object = match base {
+      Base::Object(object) => {
+        shape.bases[index].1 = base;
+        self.recall(&CacheKey::Base(scope, index));
+        return Some(object);
+      }
+      Base::Unknown => return None,
+      base => self.declaration(|symbols| {
+        let ty = match base {
+          Base::Class(base) => symbols.expression_type(block, base)?,
+          Base::Instance(base, args) => {
+            let Type::Object(class) = symbols.expression_type(block, base)? else {
+              return None;
+            };
+            symbols.class_instance(block, class, args)?
+          }
+          Base::Interface(base) => symbols.heritage(block, base)?,
+          _ => return None,
+        };
+        match ty {
+          Type::Object(object) => Some(object),
+          _ => None,
+        }
+      }),
+    };
+    self
+      .inference
+      .unsettle(CacheKey::Base(scope, index), Unread::Base(block, base));
+    let shape = self.inference.shapes.get_mut(&scope)?;
+    shape.bases[index].1 = object.map_or(Base::Unknown, Base::Object);
+    object
+  }
+
+  /// All objects that describe the parts of an intersection.
+  pub(super) fn parts(&self, scope: usize) -> Vec<usize> {
+    match self.inference.shapes.get(&scope) {
+      Some(shape) if shape.kind == Kind::Intersection => {
+        let bases = shape.bases.iter().filter_map(|(_, base)| match base {
+          Base::Object(object) => Some(*object),
+          _ => None,
+        });
+        bases.collect()
+      }
+      _ => vec![scope],
+    }
+  }
+
+  /// What is known about a member of an object.
+  pub(super) fn find_property(&mut self, scope: usize, name: &Atom) -> Property {
+    let mut scopes = vec![scope];
+    let mut visited = HashSet::new();
+    let mut is_closed = true;
+    let mut is_callable = false;
+    while let Some(scope) = scopes.pop() {
+      if visited.len() == MAX_TYPES {
+        return Property::Unknown;
+      }
+      if !visited.insert(scope) {
+        continue;
+      }
+      if let Some(ty) = self.own_property(scope, name) {
+        return ty.map_or(Property::Unknown, Property::Known);
+      }
+      is_callable |= self.inference.instances.contains_key(&scope) || !self.inference.signatures(scope).is_empty();
+      let Some(shape) = self.inference.shapes.get(&scope) else {
+        is_closed = false;
+        continue;
+      };
+      if shape.is_open {
+        return Property::Unknown;
+      }
+      if let Some(index) = shape.index.clone() {
+        let ty = self.declaration(|symbols| symbols.field(index));
+        return ty.map_or(Property::Unknown, Property::Known);
+      }
+      if shape.kind == Kind::Intersection {
+        return self.shared_property(scope, name);
+      }
+      is_closed &= shape.kind != Kind::Class;
+      for index in (0..shape.bases.len()).rev() {
+        let Some(base) = self.base(scope, index) else {
+          return Property::Unknown;
+        };
+        scopes.push(base);
+      }
+    }
+    if is_callable && let Some(ty) = function_member(name) {
+      return Property::Known(ty);
+    }
+    match name.as_str() {
+      "constructor"
+      | "hasOwnProperty"
+      | "isPrototypeOf"
+      | "propertyIsEnumerable"
+      | "toLocaleString"
+      | "toString"
+      | "valueOf" => Property::Known(Type::Other),
+      _ if is_closed => Property::Missing,
+      _ => Property::Unknown,
+    }
+  }
+
+  /// A member of an intersection has all types that its parts give it.
+  fn shared_property(&mut self, scope: usize, name: &Atom) -> Property {
+    let mut shared: Option<Type> = None;
+    for part in self.parts(scope) {
+      match self.find_property(part, name) {
+        Property::Known(ty) => {
+          let ty = match shared {
+            Some(known) => self.intersection([Some(known), Some(ty)]),
+            None => Some(ty),
+          };
+          let Some(ty) = ty else { return Property::Unknown };
+          shared = Some(ty);
+        }
+        Property::Missing => {}
+        Property::Unknown => return Property::Unknown,
+      }
+    }
+    shared.map_or(Property::Missing, Property::Known)
+  }
+
+  pub(super) fn property(&mut self, scope: usize, name: &Atom) -> Option<Type> {
+    match self.find_property(scope, name) {
+      Property::Known(ty) => Some(ty),
+      Property::Missing => Some(Type::fixed(Literal::Undefined)),
+      Property::Unknown => None,
+    }
+  }
+
+  /// Find out which members the computed names of an object declare.
+  pub(super) fn read_computed(&mut self, scope: usize) {
+    let Some(shape) = self.inference.shapes.get_mut(&scope) else {
+      return;
+    };
+    for (block, expr, field) in std::mem::take(&mut shape.computed) {
+      let names = self.declaration(|symbols| {
+        let is_symbol = symbols.expression_type(block, expr) == Some(Type::Symbol);
+        Some((symbols.names(block, expr), is_symbol))
+      });
+      let Some(shape) = self.inference.shapes.get_mut(&scope) else {
+        return;
+      };
+      match names {
+        Some((Names::Known(name), _)) => shape.add_accessor(name, field, false),
+        Some((Names::None, is_symbol)) => shape.has_symbols |= is_symbol,
+        _ => shape.is_open = true,
+      }
+    }
+  }
+
+  pub(super) fn field(&mut self, field: Field<'a>) -> Option<Type> {
+    let optional = |ty: Option<Type>, optional: bool| if optional { Type::optional(ty) } else { ty };
+    match field {
+      Field::Class(block, member) => {
+        let (annotation, value, readonly) = match member {
+          ClassMember::AutoAccessor(accessor) => (&accessor.type_ann, accessor.value.as_deref(), false),
+          ClassMember::ClassProp(prop) => {
+            if let Some(annotation) = &prop.type_ann {
+              let ty = self.type_of(block, &annotation.type_ann);
+              return optional(ty, prop.is_optional);
+            }
+            (&prop.type_ann, prop.value.as_deref(), prop.readonly)
+          }
+          ClassMember::Method(method) => {
+            let body = FunctionBody::Function(&method.function);
+            // The arguments of a generic class only count in its annotations.
+            let function = if self.inference.type_arguments.contains_key(&block) {
+              self.inference.add_signature(Signature {
+                block,
+                annotation: body.return_type(),
+                body: Some(body),
+                params: body.params().into_iter().map(Parameter::new).collect(),
+                type_params: body.type_params(),
+                result: body.is_deferred().then_some(Some(Type::Other)),
+              })
+            } else {
+              self.inference.add_function(block, body)
+            };
+            return match method.kind {
+              MethodKind::Getter => self.return_type(function),
+              MethodKind::Method => Some(Type::Function(function)),
+              MethodKind::Setter => self.setter_type(block, method.function.params.first().map(|param| &param.pat)),
+            };
+          }
+          _ => return None,
+        };
+        if let Some(annotation) = annotation {
+          return self.type_of(block, &annotation.type_ann);
+        }
+        let ty = self.expression_type(block, value?)?;
+        Some(if readonly { ty } else { ty.widen() })
+      }
+      Field::Known(ty) => ty,
+      Field::Mapped(block, ty, is_optional) => optional(self.type_of(block, ty?), is_optional),
+      Field::Parameter(block, annotation) => self.type_of(block, &annotation?.type_ann),
+      Field::Property(scope, name, is_optional) => {
+        let ty = self.property(scope, &name);
+        match is_optional {
+          Some(true) => Type::optional(ty),
+          Some(false) => ty.map(|ty| ty.without(is_undefined)),
+          None => ty,
+        }
+      }
+      Field::Signature(block, member) => match member {
+        TsTypeElement::TsGetterSignature(getter) => self.type_of(block, &getter.type_ann.as_ref()?.type_ann),
+        TsTypeElement::TsMethodSignature(method) => {
+          let function = self.inference.add_signature(Signature {
+            block,
+            annotation: method.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            body: None,
+            params: method.params.iter().map(Parameter::of_type).collect(),
+            type_params: method.type_params.as_deref(),
+            result: None,
+          });
+          optional(Some(Type::Function(function)), method.optional)
+        }
+        TsTypeElement::TsPropertySignature(prop) => {
+          let ty = self.type_of(block, &prop.type_ann.as_ref()?.type_ann);
+          optional(ty, prop.optional)
+        }
+        TsTypeElement::TsSetterSignature(setter) => self.type_of(block, Parameter::of_type(&setter.param).annotation?),
+        _ => None,
+      },
+    }
+  }
+
+  /// A property with only a setter has the type of its parameter.
+  fn setter_type(&mut self, block: usize, param: Option<&'a Pat>) -> Option<Type> {
+    self.type_of(block, pattern_annotation(param?)?)
+  }
+
+  /// An object whose members a spread or a rest element can copy.
+  fn copyable_shape(&mut self, scope: usize) -> Option<&Shape<'a>> {
+    self.read_computed(scope);
+    let shape = self.inference.shapes.get(&scope)?;
+    (shape.kind == Kind::Object && shape.bases.is_empty() && shape.names.len() <= MAX_TYPES).then_some(shape)
+  }
+
+  pub(super) fn copy_object(&mut self, ty: &Type, includes: impl Fn(&Atom) -> bool) -> Option<Type> {
+    let Type::Object(scope) = ty else { return None };
+    let shape = self.copyable_shape(*scope)?;
+    let names = shape.names.iter().filter(|(name, _)| includes(name));
+    let shape = Shape {
+      has_symbols: shape.has_symbols,
+      index: shape.index.clone(),
+      is_open: shape.is_open,
+      names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
+      ..Shape::object()
+    };
+    Some(self.shape(shape))
+  }
+
+  /// The properties of an object that is copied into another one.
+  pub(super) fn spread(&mut self, source: Option<Type>, shape: &mut Shape<'a>, is_constant: bool) {
+    let source = match source {
+      Some(Type::Object(scope)) => self.copyable_shape(scope),
+      _ => None,
+    };
+    let Some(source) = source else {
+      return shape.invalidate();
+    };
+    let is_open = source.is_open || source.index.is_some();
+    let fields: Vec<_> = source
+      .names
+      .iter()
+      .map(|(name, field)| (name.clone(), field.clone()))
+      .collect();
+    if is_open {
+      shape.invalidate();
+    }
+    for (name, field) in fields {
+      let ty = match field {
+        Field::Known(ty) => ty,
+        field => self.declaration(|symbols| symbols.field(field)),
+      };
+      // An optional property can leave the earlier one.
+      let ty = match (&ty, shape.names.get(&name)) {
+        (Some(ty), Some(Field::Known(known))) if ty.members().iter().any(is_undefined) => {
+          Type::union([Some(ty.without(is_undefined)), known.clone()])
+        }
+        _ => ty,
+      };
+      let ty = if is_constant { ty } else { ty.map(Type::widen) };
+      shape.names.insert(name, Field::Known(ty));
+    }
+  }
+
+  /// The element at a position of a value that a pattern takes apart.
+  fn element_at(&mut self, ty: &Type, index: usize) -> Option<Type> {
+    if let Type::Union(types) = ty {
+      let types: Vec<_> = types.iter().map(|ty| self.element_at(ty, index)).collect();
+      return Type::union(types);
+    }
+    match ty {
+      Type::Literal(Literal::String(_), _) | Type::String => Some(Type::String),
+      ty => self.member(ty, &index.to_string().into()),
+    }
+  }
+
+  /// The type of each value that `for...of` reads.
+  pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
+    let scope = match ty {
+      Type::Any | Type::Auto => return Some(Type::Any),
+      Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
+      Type::Object(scope) => *scope,
+      Type::Union(types) => {
+        let types: Vec<_> = types.iter().map(|ty| self.element(ty)).collect();
+        return Type::union(types);
+      }
+      _ => return None,
+    };
+    let shape = self.inference.shapes.get(&scope)?;
+    if let Some(element) = &shape.element {
+      return element.clone();
+    }
+    if shape.kind != Kind::Tuple || shape.is_open {
+      return None;
+    }
+    let tail = shape.tail.clone();
+    let fields: Vec<_> = shape.names.values().cloned().collect();
+    let mut element = tail.unwrap_or_else(|| Some(Type::never()));
+    for field in fields {
+      if element.is_none() {
+        break;
+      }
+      let ty = self.declaration(|symbols| symbols.field(field));
+      element = Type::union([element, ty]);
+    }
+    self.inference.shapes.get_mut(&scope)?.element = Some(element.clone());
+    element
+  }
+
+  /// The types of all elements of a tuple, if it has a fixed length.
+  pub(super) fn tuple_elements(&mut self, ty: &Type) -> Option<Vec<Option<Type>>> {
+    let Type::Object(scope) = ty else { return None };
+    let shape = self.inference.shapes.get(scope)?;
+    if shape.kind != Kind::Tuple || shape.is_open || shape.tail.is_some() || shape.names.len() > MAX_TYPES {
+      return None;
+    }
+    let names: Vec<Atom> = (0..shape.names.len()).map(|index| index.to_string().into()).collect();
+    Some(names.iter().map(|name| self.property(*scope, name)).collect())
+  }
+
+  /// The elements of an array after the first ones.
+  fn rest(&mut self, ty: &Type, start: usize) -> Option<Type> {
+    let Type::Object(scope) = ty else { return None };
+    let shape = self.inference.shapes.get(scope)?;
+    match shape.kind {
+      Kind::Array => Some(ty.clone()),
+      Kind::Tuple if shape.names.len() <= MAX_TYPES => {
+        let names = (start..shape.names.len()).filter_map(|index| {
+          let field = shape.names.get(&Atom::from(index.to_string()))?;
+          Some(((index - start).to_string().into(), field.clone()))
+        });
+        let shape = Shape {
+          is_open: shape.is_open,
+          kind: Kind::Tuple,
+          names: names.collect(),
+          tail: shape.tail.clone(),
+          ..Default::default()
+        };
+        Some(self.shape(shape))
+      }
+      _ => None,
+    }
+  }
+
+  /// The single members of a type.
+  pub(super) fn expand(&mut self, ty: &Type) -> Vec<Type> {
+    let mut members = vec![];
+    for ty in ty.members() {
+      match ty {
+        Type::Enum(scope) => {
+          self.read_enum(*scope);
+          match self.inference.enum_members.get(scope) {
+            Some(values) if values.len() <= MAX_TYPES => members.extend(values.iter().cloned()),
+            _ => members.push(ty.clone()),
+          }
+        }
+        ty => members.push(ty.clone()),
+      }
+    }
+    members
+  }
+
+  pub(super) fn read_enum(&mut self, scope: usize) {
+    if self.inference.enum_members.contains_key(&scope) {
+      return;
+    }
+    let Some(enums) = self.inference.enums.get(&scope).cloned() else {
+      return;
+    };
+    self.inference.enum_members.insert(scope, vec![]);
+    self.inference.shapes.entry(scope).or_default();
+    let mut members = vec![];
+    self.declaration(|symbols| {
+      let parent = symbols.inference.enumeration.replace(scope);
+      let mut values = HashSet::new();
+      for (block, enumeration) in enums {
+        let mut next = Some(0.0);
+        for member in &enumeration.members {
+          let value = match member.init.as_deref() {
+            Some(init) => symbols.fold(block, init),
+            None => next.map(Literal::number),
+          };
+          next = match value {
+            Some(Literal::Number(value)) => Some(value.0 + 1.0),
+            _ => None,
+          };
+          // Members with the same value have the same type.
+          let is_new = values.insert(value.clone());
+          let origin = Origin::Member {
+            owner: scope,
+            fresh: true,
+          };
+          let ty = value.map_or(Type::Number, |value| Type::Literal(value, origin));
+          if is_new {
+            members.push(ty.clone().fix());
+          }
+          if let Some(shape) = symbols.inference.shapes.get_mut(&scope) {
+            shape.names.insert(enum_member_name(member), Field::Known(Some(ty)));
+          }
+        }
+      }
+      symbols.inference.enumeration = parent;
+      Some(())
+    });
+    self.inference.enum_members.insert(scope, members);
+    self.inference.unsettle(CacheKey::Enum(scope), Unread::None);
+  }
+
+  /// The value of a constant expression in an enum or a template.
+  pub(super) fn fold(&mut self, block: usize, mut expr: &'a Expr) -> Option<Literal> {
+    // A long concatenation nests on the left.
+    let mut operands = vec![];
+    while let Expr::Bin(BinExpr { op, left, right, .. }) = expr.unwrap_parens() {
+      operands.push((*op, right));
+      expr = left;
+    }
+    let mut value = match expr.unwrap_parens() {
+      Expr::Ident(id) => self.fold_name(block, id)?,
+      Expr::Lit(Lit::Num(value)) => Literal::number(value.value),
+      Expr::Lit(Lit::Str(value)) => Literal::String(value.value.to_atom_lossy().into_owned()),
+      expr @ Expr::Member(_) => match self.expression_type(block, expr)? {
+        Type::Literal(value, Origin::Member { .. }) => value,
+        _ => return None,
+      },
+      Expr::Tpl(template) => {
+        let mut parts = vec![];
+        for (index, quasi) in template.quasis.iter().enumerate() {
+          parts.push(quasi.cooked.as_ref()?.to_atom_lossy().into_owned());
+          if let Some(expr) = template.exprs.get(index) {
+            parts.push(self.nested(|symbols| symbols.fold(block, expr))?.name()?);
+          }
+        }
+        concatenate(parts)?
+      }
+      Expr::Unary(unary) => match (unary.op, self.nested(|symbols| symbols.fold(block, &unary.arg))?) {
+        (UnaryOp::Minus, Literal::Number(value)) => Literal::number(-value.0),
+        (UnaryOp::Plus, value @ Literal::Number(_)) => value,
+        (UnaryOp::Tilde, Literal::Number(value)) => Literal::number(*!JsNumber::from(value.0)),
+        _ => return None,
+      },
+      _ => return None,
+    };
+    for (op, operand) in operands.into_iter().rev() {
+      value = binary(op, value, self.nested(|symbols| symbols.fold(block, operand))?)?;
+    }
+    Some(value)
+  }
+
+  fn fold_name(&mut self, block: usize, id: &Ident) -> Option<Literal> {
+    if let Some(scope) = self.inference.enumeration
+      && let Some(Field::Known(ty)) = self.inference.shapes.get(&scope)?.names.get(&id.sym)
+    {
+      return match ty {
+        Some(Type::Literal(value, _)) => Some(value.clone()),
+        _ => None,
+      };
+    }
+    let Some(id) = self.binding(block, id) else {
+      return match id.sym.as_str() {
+        "Infinity" => Some(Literal::number(f64::INFINITY)),
+        "NaN" => Some(Literal::number(f64::NAN)),
+        _ => None,
+      }
+      .filter(|_| self.is_unresolved(id));
+    };
+    if let Some(value) = self.inference.folded.get(&id) {
+      return value.clone();
+    }
+    let Variable {
+      block,
+      pat: Pat::Ident(BindingIdent { type_ann: None, .. }),
+      value: Value::Expr(init),
+      kind: VariableKind::Const,
+    } = *self.variable_of(&id)?
+    else {
+      return None;
+    };
+    self.inference.folded.insert(id.clone(), None);
+    let enumeration = self.inference.enumeration.take();
+    let value = self.declaration(|symbols| symbols.fold(block, init));
+    self.inference.enumeration = enumeration;
+    self.inference.folded.insert(id.clone(), value.clone());
+    self.inference.unsettle(CacheKey::Folded(id), Unread::None);
+    value
+  }
+
+  /// The members that a computed name declares.
+  pub fn names(&mut self, block: usize, expr: &'a Expr) -> Names {
+    let Some(ty) = self.expression_type(block, expr) else {
+      return Names::Unknown;
+    };
+    let members = self.expand(&ty);
+    let name = |ty: &Type| match ty {
+      Type::Literal(value, _) => value.name(),
+      _ => None,
+    };
+    match members.as_slice() {
+      [Type::Parameter(_)] => Names::Unknown,
+      [ty] => name(ty).map_or(Names::None, Names::Known),
+      members => {
+        let names: Vec<_> = members.iter().filter_map(name).collect();
+        if names.is_empty() {
+          Names::None
+        } else {
+          Names::OneOf(names)
+        }
+      }
+    }
+  }
+
+  /// The name of a property in an object literal, whose key can be any expression.
+  pub(super) fn object_key(&mut self, block: usize, key: &'a PropName) -> Names {
+    match (member_name(key), key) {
+      (MemberName::Known(name), _) => Names::Known(name),
+      (_, PropName::Computed(computed)) => self.names(block, &computed.expr),
+      _ => Names::None,
+    }
+  }
+
+  /// Store a result that depends on the loops from `origin` on.
+  pub(super) fn unsettle(&mut self, key: CacheKey, origin: usize) {
+    self.inference.origin = origin;
+    self.inference.unsettle(key, Unread::None);
+  }
+
+  /// The result of a function without type parameters.
+  pub(super) fn return_type(&mut self, function: usize) -> Option<Type> {
+    let signature = &mut self.inference.functions[function];
+    if let Some(result) = signature.result.clone() {
+      self.recall(&CacheKey::Function(function));
+      return result;
+    }
+    // A recursive function has no type here.
+    signature.result = Some(None);
+    let (block, annotation, body) = (signature.block, signature.annotation, signature.body);
+    let result = self.declaration(|symbols| match (annotation, body) {
+      (Some(annotation), _) => symbols.type_of(block, annotation),
+      (None, Some(body)) => symbols.returned_type(block, body),
+      (None, None) => Some(Type::Any),
+    });
+    self.inference.functions[function].result = Some(result.clone());
+    self.inference.unsettle(CacheKey::Function(function), Unread::None);
+    result
+  }
+
+  /// Declare the variables in the body of a function and find out how it runs.
+  fn read_function(&mut self, block: usize, body: FunctionBody<'a>) {
+    if !self.flow.functions.contains_key(&body.address()) {
+      self.function_locals(block, body, None);
+      super::builder::Builder::new(self, block).function(body);
+    }
+  }
+
+  /// The types of the parameters without an annotation follow from the code that calls a function expression.
+  pub(super) fn give_arguments(&mut self, function: usize, types: &[Option<Type>]) {
+    let signature = &self.inference.functions[function];
+    let (block, Some(body)) = (signature.block, signature.body) else {
+      return;
+    };
+    self.read_function(block, body);
+    for (pat, ty) in body.params().into_iter().zip(types) {
+      if let Pat::Ident(BindingIdent { id, type_ann: None }) = pat {
+        self.inference.types.entry(id.to_id()).or_insert_with(|| ty.clone());
+      }
+    }
+  }
+
+  /// The parameter that a function tests, and the type for which it returns a truthy value. The inner option is none if it tells nothing about the type.
+  pub(super) fn tested_parameter(&mut self, function: usize, index: usize) -> Option<(usize, Option<Type>)> {
+    let signature = self.inference.functions[function].clone();
+    let param = signature.params.get(index)?;
+    match signature.annotation {
+      Some(TsType::TsTypePredicate(TsTypePredicate {
+        asserts: false,
+        param_name: TsThisTypeOrIdent::Ident(tested),
+        type_ann: Some(annotation),
+        ..
+      })) => {
+        if Some(&tested.sym) != param.name.as_ref() {
+          return Some((index, None));
+        }
+        if signature.type_params.is_some() {
+          return None;
+        }
+        let ty = self.type_of(signature.block, &annotation.type_ann)?;
+        Some((index, Some(ty)))
+      }
+      Some(_) => Some((index, None)),
+      None => {
+        // TypeScript infers that `v => v === "x"` is such a test.
+        let body = signature.body?;
+        self.read_function(signature.block, body);
+        let flow = self.flow.functions.get(&body.address())?;
+        let Pat::Ident(id) = body.params().get(index).copied()? else {
+          return Some((index, None));
+        };
+        let [returned] = flow.returns.as_slice() else {
+          return None;
+        };
+        if flow.returns_nothing || flow.end != UNREACHABLE && !matches!(body, FunctionBody::Arrow(_)) {
+          return Some((index, None));
+        }
+        let returned = *returned;
+        let ty = self.refined_type(signature.block, &id.to_id(), returned)?;
+        Some((index, ty))
+      }
+    }
+  }
+
+  /// The types that a function returns, before they get wider.
+  pub(super) fn returned_literal(&mut self, function: usize) -> Option<Type> {
+    let signature = &self.inference.functions[function];
+    if signature.annotation.is_some() {
+      return self.return_type(function);
+    }
+    let (block, body) = (signature.block, signature.body?);
+    self.read_function(block, body);
+    let returns = self.flow.functions.get(&body.address())?.returns.clone();
+    let types: Vec<_> = returns
+      .into_iter()
+      .map(|value| self.expression_type(block, value))
+      .collect();
+    Type::union(types)
+  }
+
+  /// The type that follows from the `return` statements of a function.
+  fn returned_type(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
+    self.read_function(block, body);
+    let flow = self.flow.functions.get(&body.address())?;
+    let (end, returns_nothing, returns) = (flow.end, flow.returns_nothing, flow.returns.clone());
+    let is_arrow_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
+    let returns_nothing = returns_nothing || (!is_arrow_expr && self.is_reachable(end));
+    if returns.is_empty() {
+      return Some(if returns_nothing { Type::Other } else { Type::never() });
+    }
+    let mut types: Vec<_> = returns
+      .into_iter()
+      .map(|value| self.expression_type(block, value))
+      .collect();
+    if returns_nothing {
+      types.push(Some(Type::fixed(Literal::Undefined)));
+    }
+    let ty = Type::union(types)?;
+    Some(if ty.is_unit() { ty.widen() } else { ty.fix() })
+  }
+}
+
+/// The types of the targets of a pattern by their addresses.
+type Parts = HashMap<usize, Option<Type>>;
+
+/// What is known about a member of an object.
+pub(super) enum Property {
+  Known(Type),
+  Missing,
+  Unknown,
+}
+
+/// The declared type and the first value of a variable or a part of a pattern. The inner option is an unknown type.
+struct Source {
+  annotated: Option<Option<Type>>,
+  value: Option<Option<Type>>,
+}
+
+impl Source {
+  fn map(&self, mut map: impl FnMut(&Type) -> Option<Type>) -> Self {
+    let mut map = |ty: &Option<Option<Type>>| ty.as_ref().map(|ty| ty.as_ref().and_then(&mut map));
+    Self {
+      annotated: map(&self.annotated),
+      value: map(&self.value),
+    }
+  }
+}
+
+pub(super) fn is_undefined(ty: &Type) -> bool {
+  matches!(ty, Type::Literal(Literal::Undefined, _))
+}
+
+pub(crate) fn pattern_annotation(pat: &Pat) -> Option<&TsType> {
+  let annotation = match pat {
+    Pat::Array(pat) => &pat.type_ann,
+    Pat::Assign(pat) => return pattern_annotation(&pat.left),
+    Pat::Ident(pat) => &pat.type_ann,
+    Pat::Object(pat) => &pat.type_ann,
+    Pat::Rest(pat) => &pat.type_ann,
+    _ => return None,
+  };
+  annotation.as_ref().map(|annotation| &*annotation.type_ann)
+}
+
+/// The members of each function.
+fn function_member(name: &str) -> Option<Type> {
+  match name {
+    "length" => Some(Type::Number),
+    "name" => Some(Type::String),
+    _ => None,
+  }
+}
+
+fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
+  let (Literal::Number(left), Literal::Number(right)) = (&left, &right) else {
+    return if op == BinaryOp::Add {
+      concatenate([left.name()?, right.name()?])
+    } else {
+      None
+    };
+  };
+  let (left, right) = (JsNumber::from(left.0), JsNumber::from(right.0));
+  let value = match op {
+    BinaryOp::Add => left + right,
+    BinaryOp::BitAnd => left & right,
+    BinaryOp::BitOr => left | right,
+    BinaryOp::BitXor => left ^ right,
+    BinaryOp::Div => left / right,
+    BinaryOp::Exp => left.pow(right),
+    BinaryOp::LShift => left << right,
+    BinaryOp::Mod => left % right,
+    BinaryOp::Mul => left * right,
+    BinaryOp::RShift => left >> right,
+    BinaryOp::Sub => left - right,
+    BinaryOp::ZeroFillRShift => left.unsigned_shr(right),
+    _ => return None,
+  };
+  Some(Literal::number(*value))
+}
+
+pub(super) fn concatenate(parts: impl IntoIterator<Item = Atom>) -> Option<Literal> {
+  let mut text = String::new();
+  for part in parts {
+    text.push_str(&part);
+    if text.len() > MAX_KEY_LENGTH {
+      return None;
+    }
+  }
+  Some(Literal::String(text.into()))
+}
+
+/// The names of a variable declaration in the order of the code.
+pub(crate) fn variable_names(pat: &Pat) -> std::rc::Rc<[Id]> {
+  find_pat_ids::<_, Id>(pat).into()
+}

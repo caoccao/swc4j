@@ -20,8 +20,8 @@
 //!
 //! TypeScript merges a class or a function with a namespace. If the namespace
 //! only declares a type `x`, a static member or an assigned property `x` still
-//! makes the alias a value. `flow` finds those members, and `literal_types`
-//! the names of computed ones.
+//! makes the alias a value. `inference` finds those members and the names of
+//! computed ones.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,7 +31,10 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use crate::literal_types::{Binding, Field, Inference, Shape, TypeName, Value, Variable};
+use crate::inference::{
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, Shape, TypeName, Value, Variable, VariableKind,
+  pattern_annotation, variable_names,
+};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
 /// A name and the scope that declares it. Scope zero is the program.
@@ -49,6 +52,10 @@ pub(crate) struct ResolvedNames {
   pub types: HashSet<Atom>,
   pub merged_types: HashSet<Span>,
   pub properties: NamespaceProperties,
+  /// The last names of aliases such as `import V = A.x`, for which it is not known whether `x` has a value.
+  pub possible_members: HashSet<Span>,
+  /// The top-level aliases that might have no value.
+  pub possible_values: HashSet<Atom>,
 }
 
 /// Associate each physical block with the shared receiver of its namespace, including dotted declarations.
@@ -81,7 +88,7 @@ impl NamespaceProperties {
 }
 
 /// The properties that each function has and that an assignment does not replace.
-fn is_function_property(name: &str) -> bool {
+pub(crate) fn is_function_property(name: &str) -> bool {
   matches!(name, "name" | "length" | "caller" | "arguments")
 }
 
@@ -91,7 +98,7 @@ pub(crate) struct Symbols<'a> {
   types: HashSet<Key>,
   type_imports: HashSet<Key>,
   values: HashSet<Key>,
-  aliases: HashMap<Key, (usize, Vec<Atom>, &'a Ident)>,
+  aliases: HashMap<Key, Alias<'a>>,
   namespaces: HashMap<Key, usize>,
   blocks: HashMap<usize, Block>,
   block_scopes: HashMap<Span, usize>,
@@ -107,16 +114,29 @@ pub(crate) struct Symbols<'a> {
   computed_statics: HashSet<usize>,
   /// Those with a member whose name has an unknown type.
   unknown_statics: HashSet<usize>,
+  /// The names of members that may exist, depending on a type that is not known.
+  possible_statics: HashSet<Key>,
+  /// The types whose names may also belong to a member.
+  possible_values: HashSet<Key>,
+  pub flow: Graph<'a>,
+  pub flow_types: FlowTypes,
   pub inference: Inference<'a>,
+}
+
+struct Alias<'a> {
+  block: usize,
+  id: &'a Ident,
+  /// The position of the last name.
+  member: Span,
+  path: Vec<Atom>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ClassKey<'a> {
   pub block: usize,
   pub expr: &'a Expr,
-  /// TypeScript reads the name as a part of the method or the initializer, where assignments before the class do not count.
-  pub is_isolated: bool,
-  pub is_method: bool,
+  /// Whether it is the property of an assignment such as `F[k] = 1`.
+  pub is_assigned: bool,
 }
 
 impl<'a> Symbols<'a> {
@@ -129,13 +149,13 @@ impl<'a> Symbols<'a> {
       Stmt::For(ForStmt {
         init: Some(VarDeclOrExpr::VarDecl(var)),
         ..
-      }) => self.variables(block, None, &var.decls, var.kind),
+      }) => self.variables(block, None, var, false),
       Stmt::ForIn(ForInStmt {
         left: ForHead::VarDecl(var),
         ..
       }) => {
         for decl in &var.decls {
-          self.variable(block, None, &decl.name, Value::Key, var.kind == VarDeclKind::Const);
+          self.variable(block, None, &decl.name, Value::Key, variable_kind(var.kind, false));
         }
       }
       Stmt::ForOf(ForOfStmt {
@@ -145,8 +165,8 @@ impl<'a> Symbols<'a> {
         ..
       }) => {
         for decl in &var.decls {
-          let constant = var.kind == VarDeclKind::Const;
-          self.variable(block, None, &decl.name, Value::Element(right), constant);
+          let kind = variable_kind(var.kind, false);
+          self.variable(block, None, &decl.name, Value::Element(right), kind);
         }
       }
       _ => {}
@@ -167,7 +187,9 @@ impl<'a> Symbols<'a> {
           _ => self.new_scope(),
         };
         self.bind(&function.ident, Binding::Object(scope));
-        self.inference.signature(block, scope, &function.function);
+        self
+          .inference
+          .signature(block, scope, FunctionBody::Function(&function.function));
       }
       Decl::TsEnum(enumeration) => {
         let scope = match self.inference.bindings.get(&enumeration.id.to_id()) {
@@ -184,7 +206,7 @@ impl<'a> Symbols<'a> {
           .type_names
           .insert(alias.id.to_id(), TypeName::Alias(block, alias));
       }
-      Decl::Var(var) => self.variables(block, None, &var.decls, var.kind),
+      Decl::Var(var) => self.variables(block, None, var, false),
       Decl::TsModule(_) | Decl::Using(_) => {}
     }
   }
@@ -198,21 +220,25 @@ impl<'a> Symbols<'a> {
     self.properties.constructors.insert(scope);
     self.statics.insert((scope, "prototype".into()));
     let instance = self.new_scope();
-    let mut shapes = [Shape::new(block), Shape::new(block)];
+    if let Some(params) = &class.type_params {
+      self.inference.class_params.insert(scope, params);
+    }
+    let mut shapes = [Shape::default(), Shape::default()];
     if let Some(base) = class.super_class.as_deref()
       && !matches!(base.unwrap_parens(), Expr::Lit(Lit::Null(_)))
     {
       self.properties.derived.insert(scope);
-      shapes[0].bases.push(Value::Expr(base));
-      shapes[1].bases.push(Value::Instance(base));
+      shapes[0].bases.push((block, Base::Class(base)));
+      let args = class.super_type_params.as_deref();
+      shapes[1].bases.push((block, Base::Instance(base, args)));
     }
     for member in &class.body {
-      let (key, is_static, is_method) = match member {
+      let (key, is_static) = match member {
         ClassMember::AutoAccessor(accessor) => match &accessor.key {
-          swc_ecma_ast::Key::Public(key) => (key, accessor.is_static, false),
+          swc_ecma_ast::Key::Public(key) => (key, accessor.is_static),
           swc_ecma_ast::Key::Private(_) => continue,
         },
-        ClassMember::ClassProp(prop) => (&prop.key, prop.is_static && !prop.is_abstract, false),
+        ClassMember::ClassProp(prop) => (&prop.key, prop.is_static && !prop.is_abstract),
         ClassMember::Constructor(constructor) => {
           for param in &constructor.params {
             if let ParamOrTsParamProp::TsParamProp(param) = param {
@@ -230,7 +256,7 @@ impl<'a> Symbols<'a> {
           }
           continue;
         }
-        ClassMember::Method(method) => (&method.key, method.is_static, true),
+        ClassMember::Method(method) => (&method.key, method.is_static),
         _ => continue,
       };
       let shape = &mut shapes[usize::from(!is_static)];
@@ -239,11 +265,8 @@ impl<'a> Symbols<'a> {
           if is_static {
             self.statics.insert((scope, name.clone()));
           }
-          // The setter of an accessor does not hide the type of its getter.
           let is_setter = matches!(member, ClassMember::Method(method) if method.kind == MethodKind::Setter);
-          if !(is_setter && shape.names.contains_key(&name)) {
-            shape.names.insert(name, Field::Class(block, member));
-          }
+          shape.add_accessor(name, Field::Class(block, member), is_setter);
         }
         MemberName::Entity(expr) => {
           if is_static {
@@ -251,13 +274,10 @@ impl<'a> Symbols<'a> {
             keys.push(ClassKey {
               block,
               expr,
-              is_isolated: is_method
-                || matches!(member, ClassMember::ClassProp(prop) if prop.value.is_some())
-                || matches!(member, ClassMember::AutoAccessor(accessor) if accessor.value.is_some()),
-              is_method,
+              is_assigned: false,
             });
           }
-          shape.computed.push((expr, Field::Class(block, member)));
+          shape.computed.push((block, expr, Field::Class(block, member)));
         }
         MemberName::Other => {
           if is_static {
@@ -266,7 +286,8 @@ impl<'a> Symbols<'a> {
         }
       }
     }
-    let [statics, members] = shapes;
+    let [statics, mut members] = shapes;
+    members.is_instance = true;
     self.inference.shapes.insert(scope, statics);
     self.inference.shapes.insert(instance, members);
     self.inference.instances.insert(scope, instance);
@@ -302,7 +323,7 @@ impl<'a> Symbols<'a> {
               function,
             }) => {
               let owner = self.function(scope, id);
-              self.inference.signature(block, owner, function);
+              self.inference.signature(block, owner, FunctionBody::Function(function));
             }
             _ => {}
           }
@@ -332,13 +353,23 @@ impl<'a> Symbols<'a> {
             self.inference.exported.insert(key.clone(), import.id.to_id());
             let mut target = vec![];
             let mut name = name;
+            let member = match name {
+              TsEntityName::Ident(id) => id.span,
+              TsEntityName::TsQualifiedName(qualified) => qualified.right.span,
+            };
             while let TsEntityName::TsQualifiedName(q) = name {
               target.push(q.right.sym.clone());
               name = &q.left;
             }
             target.push(entity_root(name).sym.clone());
             target.reverse();
-            self.aliases.insert(key, (block, target, &import.id));
+            let alias = Alias {
+              block,
+              id: &import.id,
+              member,
+              path: target,
+            };
+            self.aliases.insert(key, alias);
           } else {
             self.values.insert(key);
           }
@@ -372,7 +403,9 @@ impl<'a> Symbols<'a> {
         }
         Decl::Fn(function) => {
           let owner = self.function(scope, &function.ident);
-          self.inference.signature(block, owner, &function.function);
+          self
+            .inference
+            .signature(block, owner, FunctionBody::Function(&function.function));
         }
         Decl::TsEnum(enumeration) => {
           let owner = self.value_scope(scope, &enumeration.id);
@@ -384,14 +417,20 @@ impl<'a> Symbols<'a> {
           self.inference.enumeration(block, owner, enumeration);
         }
         Decl::Var(var) => {
+          let is_exported = scope != block;
           for decl in &var.decls {
-            if let (Pat::Ident(id), Some(init)) = (&decl.name, decl.init.as_deref())
-              && matches!(init, Expr::Fn(_) | Expr::Arrow(_))
+            let function = match decl.init.as_deref() {
+              Some(Expr::Arrow(arrow)) => Some(FunctionBody::Arrow(arrow)),
+              Some(Expr::Fn(function)) => Some(FunctionBody::Function(&function.function)),
+              _ => None,
+            };
+            if let (Pat::Ident(id), Some(function)) = (&decl.name, function)
+              && id.type_ann.is_none()
             {
               let owner = self.function(scope, id);
-              self.inference.expression_signature(block, owner, init);
+              self.inference.signature(block, owner, function);
             } else {
-              self.variables(block, Some(scope), std::slice::from_ref(decl), var.kind);
+              self.declarator(block, Some(scope), decl, variable_kind(var.kind, is_exported));
             }
           }
         }
@@ -436,13 +475,15 @@ impl<'a> Symbols<'a> {
       _ => self.new_scope(),
     };
     self.inference.type_names.insert(id, TypeName::Interface(scope));
+    self
+      .inference
+      .interfaces
+      .entry(scope)
+      .or_default()
+      .push((block, interface));
     let shape = self.inference.shapes.entry(scope).or_default();
-    shape.block = block;
-    // A type parameter would need a substitution.
-    shape.open |= interface.type_params.is_some();
-    shape
-      .bases
-      .extend(interface.extends.iter().map(|base| Value::Interface(&base.expr)));
+    let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
+    shape.bases.extend(bases);
     shape.add_signatures(block, &interface.body.body);
   }
 
@@ -561,11 +602,71 @@ impl<'a> Symbols<'a> {
   }
 
   /// The computed names of the static members of a class.
-  pub fn class_keys(&self, class: &Ident) -> (usize, Vec<ClassKey<'a>>) {
-    match self.inference.bindings.get(&class.to_id()) {
-      Some(Binding::Object(scope)) => (*scope, self.class_keys.get(scope).cloned().unwrap_or_default()),
-      _ => (0, vec![]),
+  pub fn class_keys(&self, scope: usize) -> Vec<ClassKey<'a>> {
+    self.class_keys.get(&scope).cloned().unwrap_or_default()
+  }
+
+  /// The object of a class, an enum or a function.
+  pub fn declared_object(&self, id: &Ident) -> Option<usize> {
+    match self.inference.bindings.get(&id.to_id())? {
+      Binding::Object(scope) => Some(*scope),
+      _ => None,
     }
+  }
+
+  /// Declare the parameters and the variables of a function whose body is read.
+  pub fn function_locals(&mut self, block: usize, function: FunctionBody<'a>, args: Option<&'a [ExprOrSpread]>) {
+    for param in function.type_params().iter().flat_map(|params| &params.params) {
+      self
+        .inference
+        .type_names
+        .entry(param.name.to_id())
+        .or_insert(TypeName::Parameter);
+    }
+    for (index, pat) in function.params().into_iter().enumerate() {
+      let arg = args.and_then(|args| args.get(index));
+      let value = match arg {
+        Some(ExprOrSpread { spread: None, expr }) if pattern_annotation(pat).is_none() && pat.is_ident() => {
+          Value::Expr(expr)
+        }
+        _ => Value::Parameter {
+          is_contextual: args.is_some() || self.flow.positions.contains_key(&function.address()),
+        },
+      };
+      self.variable(block, None, pat, value, VariableKind::Local);
+    }
+    match function {
+      FunctionBody::Arrow(arrow) => {
+        if let ArrowFunctionBody::FunctionBody(body) = &*arrow.body {
+          self.block_locals(block, &body.stmts);
+        }
+      }
+      FunctionBody::Function(function) => {
+        if let Some(body) = &function.body {
+          self.block_locals(block, &body.stmts);
+        }
+      }
+    }
+  }
+
+  pub fn block_locals(&mut self, block: usize, stmts: &'a [Stmt]) {
+    stmts.iter().for_each(|stmt| self.block_declarations(block, stmt));
+  }
+
+  /// The scope around a namespace block or around the arguments of a generic type.
+  pub fn parent_block(&self, block: usize) -> Option<usize> {
+    self.blocks.get(&block).map(|scope| scope.parent)
+  }
+
+  /// A scope for the arguments of a generic type.
+  pub fn type_scope(&mut self, parent: usize) -> usize {
+    let scope = self.new_scope();
+    self.blocks.insert(scope, Block { parent, exports: scope });
+    scope
+  }
+
+  pub fn add_possible_static(&mut self, scope: usize, name: Atom) {
+    self.possible_statics.insert((scope, name));
   }
 
   pub fn add_static(&mut self, scope: usize, name: Atom) {
@@ -600,12 +701,14 @@ impl<'a> Symbols<'a> {
               .map_or(Target::Value, Target::Namespace)
           } else if let Some(known) = cache.get(&key) {
             known.clone()
-          } else if let Some((block, path, _)) = self.aliases.get(&key) {
+          } else if let Some(Alias { block, path, .. }) = self.aliases.get(&key) {
             cache.insert(key.clone(), Target::Value);
             steps.push(Step::Finish(key));
             steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
             steps.push(Step::Lookup(self.lookup(*block, &path[0], path.len() > 1)));
             continue;
+          } else if self.possible_values.contains(&key) {
+            Target::Possible(key)
           } else if self.types.contains(&key) {
             Target::Type(key)
           } else {
@@ -613,8 +716,11 @@ impl<'a> Symbols<'a> {
           };
         }
         Step::Member(name) => {
-          if let Target::Namespace(exports) = result {
-            steps.push(Step::Lookup((exports, name)));
+          match result {
+            Target::Namespace(exports) => steps.push(Step::Lookup((exports, name))),
+            // Only a type can have another type as its member.
+            Target::Possible(key) => result = Target::Type(key),
+            Target::Type(_) | Target::Value => {}
           }
         }
         Step::Finish(key) => {
@@ -633,29 +739,46 @@ impl<'a> Symbols<'a> {
     exports
   }
 
-  fn variable(&mut self, block: usize, scope: Option<usize>, pat: &'a Pat, value: Value<'a>, constant: bool) {
+  fn variable(&mut self, block: usize, scope: Option<usize>, pat: &'a Pat, value: Value<'a>, kind: VariableKind) {
     let index = self.inference.variables.len();
     self.inference.variables.push(Variable {
       block,
       pat,
       value,
-      constant,
+      kind,
     });
-    for id in find_pat_ids::<_, Ident>(pat) {
-      self.bind(&id, Binding::Variable(index));
+    let names = variable_names(pat);
+    for id in names.iter() {
+      let binding = Binding::Variable(index);
+      self.inference.bindings.entry(id.clone()).or_insert(binding);
       if let Some(scope) = scope {
-        let key = (scope, id.sym.clone());
-        self.inference.exported.insert(key.clone(), id.to_id());
+        let key = (scope, id.0.clone());
+        self.inference.exported.insert(key.clone(), id.clone());
         self.values.insert(key);
       }
     }
+    self.inference.variable_names.push(names);
   }
 
-  fn variables(&mut self, block: usize, scope: Option<usize>, decls: &'a [VarDeclarator], kind: VarDeclKind) {
-    for decl in decls {
-      let value = decl.init.as_deref().map_or(Value::None, Value::Expr);
-      self.variable(block, scope, &decl.name, value, kind == VarDeclKind::Const);
-    }
+  fn declarator(&mut self, block: usize, scope: Option<usize>, decl: &'a VarDeclarator, kind: VariableKind) {
+    let value = decl.init.as_deref().map_or(Value::None, Value::Expr);
+    self.variable(block, scope, &decl.name, value, kind);
+  }
+
+  fn variables(&mut self, block: usize, scope: Option<usize>, var: &'a VarDecl, is_exported: bool) {
+    let kind = variable_kind(var.kind, is_exported);
+    var
+      .decls
+      .iter()
+      .for_each(|decl| self.declarator(block, scope, decl, kind));
+  }
+}
+
+fn variable_kind(kind: VarDeclKind, is_exported: bool) -> VariableKind {
+  match kind {
+    VarDeclKind::Const => VariableKind::Const,
+    VarDeclKind::Let if !is_exported => VariableKind::Local,
+    _ => VariableKind::Other,
   }
 }
 
@@ -743,50 +866,227 @@ pub(crate) fn for_each_child<'a>(stmt: &'a Stmt, visit: &mut impl FnMut(&'a Stmt
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
+  Namespace(usize),
+  /// A type with the name of a member that may exist.
+  Possible(Key),
   /// The type itself, after following the aliases.
   Type(Key),
   Value,
-  Namespace(usize),
 }
 
-/// The names that the program uses as values. An export such as `export = V` also accepts a type.
-#[derive(Default)]
-struct ValueUses {
-  ids: HashSet<Id>,
-  members: HashSet<Atom>,
+/// The aliases that the program uses as values. An export such as `export = V` also accepts a type.
+struct ValueUses<'s, 'a> {
+  symbols: &'s Symbols<'a>,
+  /// The aliases by the names of their declarations.
+  aliases: HashMap<Id, Key>,
+  block: usize,
+  cache: HashMap<Key, Target>,
+  used: HashSet<Key>,
 }
 
-impl Visit for ValueUses {
+impl<'s, 'a> ValueUses<'s, 'a> {
+  fn new(symbols: &'s Symbols<'a>) -> Self {
+    let aliases = symbols.aliases.iter();
+    Self {
+      symbols,
+      aliases: aliases.map(|(key, alias)| (alias.id.to_id(), key.clone())).collect(),
+      block: 0,
+      cache: HashMap::new(),
+      used: HashSet::new(),
+    }
+  }
+
+  /// The alias that a name refers to. SWC can leave the reference unresolved.
+  fn alias(&self, id: &Ident) -> Option<Key> {
+    if let Some(key) = self.aliases.get(&id.to_id()) {
+      return Some(key.clone());
+    }
+    if !self.symbols.is_unresolved(id) {
+      return None;
+    }
+    let key = self.symbols.lookup(self.block, &id.sym, true);
+    self.symbols.aliases.contains_key(&key).then_some(key)
+  }
+
+  /// The namespace that a name refers to.
+  fn namespace(&mut self, id: &Ident) -> Option<usize> {
+    if let Some(Binding::Object(scope)) = self.symbols.inference.bindings.get(&id.to_id()) {
+      return Some(*scope);
+    }
+    let key = match self.alias(id) {
+      Some(key) => key,
+      None if self.symbols.is_unresolved(id) => self.symbols.lookup(self.block, &id.sym, true),
+      None => return None,
+    };
+    self.exports(key)
+  }
+
+  fn exports(&mut self, key: Key) -> Option<usize> {
+    match self.symbols.resolve(key, &mut self.cache) {
+      Target::Namespace(scope) => Some(scope),
+      _ => None,
+    }
+  }
+
+  /// Follow a chain such as `A.B.V` from its root, and visit the rest of the expression.
+  fn chain(&mut self, mut expr: &Expr) {
+    let mut names = vec![];
+    let root = loop {
+      let member = match expr {
+        Expr::Member(member) => member,
+        Expr::OptChain(OptChainExpr { base, .. }) if base.is_member() => match &**base {
+          OptChainBase::Member(member) => member,
+          OptChainBase::Call(_) => break expr,
+        },
+        Expr::Paren(e) => {
+          expr = &e.expr;
+          continue;
+        }
+        _ => break expr,
+      };
+      names.push(match &member.prop {
+        MemberProp::Computed(key) => {
+          key.visit_with(self);
+          match computed_name(&key.expr) {
+            MemberName::Known(name) => Some(name),
+            _ => None,
+          }
+        }
+        MemberProp::Ident(name) => Some(name.sym.clone()),
+        MemberProp::PrivateName(_) => None,
+      });
+      expr = &member.obj;
+    };
+    let Expr::Ident(id) = root else {
+      return root.visit_with(self);
+    };
+    id.visit_with(self);
+    let mut scope = self.namespace(id);
+    for name in names.into_iter().rev() {
+      let (Some(exports), Some(name)) = (scope, name) else {
+        return;
+      };
+      scope = self.member((exports, name));
+    }
+  }
+
+  /// The use of a member of a namespace. Returns the namespace that it is.
+  fn member(&mut self, key: Key) -> Option<usize> {
+    if self.symbols.aliases.contains_key(&key) {
+      self.used.insert(key.clone());
+    }
+    self.exports(key)
+  }
+
+  /// `{ V } = N` reads members of a namespace.
+  fn pattern(&mut self, props: &[ObjectPatProp], value: &Expr) {
+    let Expr::Ident(id) = value.unwrap_parens() else {
+      return;
+    };
+    let Some(exports) = self.namespace(id) else { return };
+    for prop in props {
+      let name = match prop {
+        ObjectPatProp::Assign(assign) => assign.key.sym.clone(),
+        ObjectPatProp::KeyValue(pair) => match member_name(&pair.key) {
+          MemberName::Known(name) => name,
+          _ => continue,
+        },
+        ObjectPatProp::Rest(_) => continue,
+      };
+      self.member((exports, name));
+    }
+  }
+
+  /// Whether an exported expression can be a type: a name, or a member of a namespace. An interface has no members, so `V.length` needs a value.
+  fn is_type_name(&mut self, mut expr: &Expr) -> bool {
+    let mut names = vec![];
+    while let Expr::Member(MemberExpr {
+      obj,
+      prop: MemberProp::Ident(name),
+      ..
+    }) = expr
+    {
+      names.push(&name.sym);
+      expr = obj;
+    }
+    let Expr::Ident(id) = expr else { return false };
+    let Some(root) = self.alias(id) else {
+      let scope = if names.is_empty() { None } else { self.namespace(id) };
+      return scope.is_none_or(|scope| self.is_type_path(Target::Namespace(scope), names));
+    };
+    let target = self.symbols.resolve(root, &mut self.cache);
+    self.is_type_path(target, names)
+  }
+
+  /// Whether each of the names, from the last one on, is a member of a namespace.
+  fn is_type_path(&mut self, mut target: Target, names: Vec<&Atom>) -> bool {
+    for name in names.into_iter().rev() {
+      target = match target {
+        Target::Namespace(scope) => self.symbols.resolve((scope, name.clone()), &mut self.cache),
+        Target::Possible(key) | Target::Type(key) => match self.symbols.object(&key) {
+          Some(scope) => self.symbols.resolve((scope, name.clone()), &mut self.cache),
+          None => return false,
+        },
+        Target::Value => return true,
+      };
+    }
+    true
+  }
+}
+
+impl Visit for ValueUses<'_, '_> {
   noop_visit_type!();
+
+  fn visit_assign_expr(&mut self, assign: &AssignExpr) {
+    if let AssignTarget::Pat(AssignTargetPat::Object(pat)) = &assign.left {
+      self.pattern(&pat.props, &assign.right);
+    }
+    assign.visit_children_with(self);
+  }
 
   fn visit_binding_ident(&mut self, _: &BindingIdent) {}
 
   fn visit_export_default_expr(&mut self, export: &ExportDefaultExpr) {
-    if !is_entity(&export.expr) {
+    if !self.is_type_name(&export.expr) {
       export.visit_children_with(self);
     }
   }
 
   fn visit_export_specifiers(&mut self, _: &[ExportSpecifier]) {}
 
-  fn visit_ident(&mut self, id: &Ident) {
-    self.ids.insert(id.to_id());
+  fn visit_expr(&mut self, expr: &Expr) {
+    match expr {
+      Expr::Member(_) => self.chain(expr),
+      Expr::OptChain(chain) if chain.base.is_member() => self.chain(expr),
+      _ => expr.visit_children_with(self),
+    }
   }
 
-  fn visit_member_prop(&mut self, prop: &MemberProp) {
-    if let MemberProp::Ident(name) = prop {
-      self.members.insert(name.sym.clone());
-    }
-    prop.visit_children_with(self);
+  fn visit_ident(&mut self, id: &Ident) {
+    self.used.extend(self.alias(id));
   }
 
   fn visit_ts_export_assignment(&mut self, export: &TsExportAssignment) {
-    if !is_entity(&export.expr) {
+    if !self.is_type_name(&export.expr) {
       export.visit_children_with(self);
     }
   }
 
   fn visit_ts_import_equals_decl(&mut self, _: &TsImportEqualsDecl) {}
+
+  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
+    let block = self.symbols.namespace_block(body).unwrap_or(self.block);
+    let parent = std::mem::replace(&mut self.block, block);
+    body.visit_children_with(self);
+    self.block = parent;
+  }
+
+  fn visit_var_declarator(&mut self, decl: &VarDeclarator) {
+    if let (Pat::Object(pat), Some(init)) = (&decl.name, &decl.init) {
+      self.pattern(&pat.props, init);
+    }
+    decl.visit_children_with(self);
+  }
 }
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
@@ -802,12 +1102,16 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     types.any(|(key, _)| symbols.properties.constructors.contains(&key.0))
   };
   if !symbols.aliases.is_empty() && has_owners(&symbols) {
-    crate::flow::find_members(&mut symbols, body);
+    crate::inference::find_members(&mut symbols, body);
     symbols.add_used_types(body);
     for (key, span) in std::mem::take(&mut symbols.member_types) {
-      // TypeScript resolves a qualified alias against own declarations. Inherited statics remain accessible through ordinary expressions. An unknown own name can be the one of the type, so keep the alias. It is hardly one that each function has.
-      if symbols.statics.contains(&key) || (symbols.unknown_statics.contains(&key.0) && !is_function_property(&key.1)) {
+      // TypeScript resolves a qualified alias against own declarations. Inherited statics remain accessible through ordinary expressions.
+      if symbols.statics.contains(&key) {
         symbols.values.insert(key);
+        merged.insert(span);
+      } else if symbols.unknown_statics.contains(&key.0) || symbols.possible_statics.contains(&key) {
+        // The alias stays, and the generated code looks for the member.
+        symbols.possible_values.insert(key);
         merged.insert(span);
       }
     }
@@ -824,10 +1128,25 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     .map(|key| key.1.clone())
     .collect();
   // Erasing an overlapping namespace also hides its nested types from SWC. Keep aliases of those types erased, even alongside a live alias of the namespace itself.
+  let (mut possible_members, mut possible_values) = (HashSet::new(), HashSet::new());
   if !merged.is_empty() {
-    for (key, (_, _, id)) in &symbols.aliases {
-      if key.0 != 0 && matches!(symbols.resolve(key.clone(), &mut cache), Target::Type(_)) {
-        merged.insert(id.span);
+    for (key, alias) in &symbols.aliases {
+      match symbols.resolve(key.clone(), &mut cache) {
+        Target::Type(_) if key.0 != 0 => {
+          merged.insert(alias.id.span);
+        }
+        Target::Possible(_) => {
+          if key.0 == 0 {
+            possible_values.insert(key.1.clone());
+          }
+          if symbols
+            .member_of(alias, &mut cache)
+            .is_some_and(|member| symbols.possible_values.contains(&member))
+          {
+            possible_members.insert(alias.member);
+          }
+        }
+        _ => {}
       }
     }
   }
@@ -835,30 +1154,45 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     types,
     merged_types: merged,
     properties: symbols.properties,
+    possible_members,
+    possible_values,
   }
 }
 
 impl Symbols<'_> {
+  /// The member of a namespace, class or function that an alias names directly.
+  fn member_of(&self, alias: &Alias, cache: &mut HashMap<Key, Target>) -> Option<Key> {
+    let [root, path @ .., name] = alias.path.as_slice() else {
+      return None;
+    };
+    let mut target = self.resolve(self.lookup(alias.block, root, true), cache);
+    for name in path {
+      let Target::Namespace(scope) = target else { return None };
+      target = self.resolve((scope, name.clone()), cache);
+    }
+    match target {
+      Target::Namespace(scope) => Some((scope, name.clone())),
+      _ => None,
+    }
+  }
+
   /// A program can only use an alias as a value if its target is one. This settles the names that the inference does not know.
   fn add_used_types(&mut self, body: &[ModuleItem]) {
     if self.computed_statics.is_empty() {
       return;
     }
-    let mut uses = ValueUses::default();
+    let mut uses = ValueUses::new(self);
     body.visit_with(&mut uses);
-    let mut cache = HashMap::new();
-    let mut used = vec![];
-    for (key, (_, _, id)) in &self.aliases {
-      // SWC can leave a reference to an alias unresolved.
-      let ids = [id.to_id(), (id.sym.clone(), self.unresolved)];
-      if (ids.iter().any(|id| uses.ids.contains(id)) || uses.members.contains(&key.1))
-        && let Target::Type(target) = self.resolve(key.clone(), &mut cache)
+    let ValueUses { mut cache, used, .. } = uses;
+    let mut types = vec![];
+    for key in used {
+      if let Target::Type(target) = self.resolve(key, &mut cache)
         && self.computed_statics.contains(&target.0)
       {
-        used.push(target);
+        types.push(target);
       }
     }
-    self.statics.extend(used);
+    self.statics.extend(types);
   }
 }
 
@@ -871,7 +1205,13 @@ fn test_alias_cache() {
     symbols.types.insert(key(0));
     for n in 1..=4000 {
       let target = if chained { n - 1 } else { 0 };
-      symbols.aliases.insert(key(n), (0, vec![key(target).1], &id));
+      let alias = Alias {
+        block: 0,
+        id: &id,
+        member: id.span,
+        path: vec![key(target).1],
+      };
+      symbols.aliases.insert(key(n), alias);
     }
     let mut cache = HashMap::new();
     for n in (1..=4000).rev() {

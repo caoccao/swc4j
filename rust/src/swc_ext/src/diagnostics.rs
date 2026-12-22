@@ -68,8 +68,10 @@ pub enum DiagnosticKind {
   ModuleOnly(&'static str),
   /// A module expression in a script produced by varDeclImports.
   ImportMetaInScript,
-  /// A requested output spelling cannot preserve the original syntax.
+  /// Syntax or a requested output spelling that cannot become valid JavaScript.
   InvalidLiteral(&'static str),
+  /// Code that is only valid in a script, but the output imports the JSX runtime.
+  ScriptOnly(String),
 }
 
 impl DiagnosticKind {
@@ -80,6 +82,10 @@ impl DiagnosticKind {
       DiagnosticKind::ReservedCommonJsName(name) => {
         format!("Duplicate identifier '{name}'. Compiler reserves name '{name}' in top level scope of a module.").into()
       }
+      DiagnosticKind::ScriptOnly(feature) => format!(
+        "{feature} is not allowed in an ES module, and the import of the JSX runtime makes the file one. CommonJS output loads the runtime with require()"
+      )
+      .into(),
       DiagnosticKind::ImportMetaInScript => "import.meta cannot be used with varDeclImports".into(),
       DiagnosticKind::ModuleOnly(feature) => format!("{feature} cannot be used in CommonJS output").into(),
       DiagnosticKind::DuplicateExportAssignment => "Duplicate identifier 'export='.".into(),
@@ -141,7 +147,8 @@ impl ParseDiagnostic {
     };
     matches!(
       kind,
-      SyntaxError::Expected(..)
+      SyntaxError::EmptyParenExpr
+        | SyntaxError::Expected(..)
         | SyntaxError::InitRequiredForUsingDecl
         | SyntaxError::LegacyDecimal
         | SyntaxError::LegacyOctal

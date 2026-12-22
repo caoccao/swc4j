@@ -329,7 +329,7 @@ fn block_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
   decls.flat_map(declared_names).collect()
 }
 
-/// Outside of strict mode, a function in a block can also assign a variable of the enclosing function. Whether another declaration prevents this depends on the engine, so all of them count.
+/// Outside of strict mode, a function in a block can also assign a variable of the enclosing function. `block_functions` changes the ones for which another declaration prevents this.
 fn block_functions<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Id> {
   fn collect(stmt: &Stmt, names: &mut Vec<Id>) {
     for_each_child(stmt, &mut |stmt| {

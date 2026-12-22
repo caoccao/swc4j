@@ -16,17 +16,21 @@
 
 package com.caoccao.swc4j.options;
 
+import com.caoccao.javet.interop.V8Host;
+import com.caoccao.javet.interop.V8Runtime;
 import com.caoccao.swc4j.BaseTestSuite;
 import com.caoccao.swc4j.comments.Swc4jComment;
 import com.caoccao.swc4j.comments.Swc4jCommentKind;
 import com.caoccao.swc4j.enums.Swc4jImportsNotUsedAsValues;
 import com.caoccao.swc4j.enums.Swc4jMediaType;
+import com.caoccao.swc4j.enums.Swc4jModuleKind;
 import com.caoccao.swc4j.enums.Swc4jParseMode;
 import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
 import com.caoccao.swc4j.exceptions.Swc4jCoreException;
 import com.caoccao.swc4j.outputs.Swc4jTranspileOutput;
 import com.caoccao.swc4j.tokens.Swc4jToken;
 import com.caoccao.swc4j.tokens.Swc4jTokenType;
+import com.caoccao.swc4j.utils.SimpleMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -34,7 +38,12 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -138,7 +147,17 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("@jsx").hasMessageContaining(":2:1");
             }
         }
-        for (String value : List.of("", "bad.", "h extra", "function() { return h }", "(a, a) => a", "delete h")) {
+        for (String directive : List.of("h () note", "h + x trailing", "h . x note", "h [x] text")) {
+            options.setJsx(Swc4jJsxRuntimeOption.Classic());
+            assertThatThrownBy(() -> swc4j.transpile("/** @jsx " + directive + " */ <C/>;", options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("'" + directive + "'");
+        }
+        for (String directive : List.of("h (see README)", "h - the factory")) {
+            assertThat(swc4j.transpile("/** @jsx " + directive + " */ <C/>;", options).getCode())
+                    .contains("h(C, null)");
+        }
+        for (String value : List.of("", "bad.", "h extra", "function() { return h }", "(a, a) => a", "delete h",
+                "(i++, h)", "import(...a)")) {
             options.setJsx(Swc4jJsxRuntimeOption.Classic().setFactory(value));
             assertThatThrownBy(() -> swc4j.transpile("<C/>;", options))
                     .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("factory");
@@ -163,6 +182,15 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         assertThat(swc4j.transpile("export declare class A { [render(<C/>)]: T }", options).getCode()).isEmpty();
         assertThat(swc4j.transpile("export async function f() { return <C/>; }", options).getCode())
                 .contains("(await h)(C, null)");
+        for (String value : List.of("await h", "import.meta.h")) {
+            options.setModuleKind(Swc4jModuleKind.Cjs).setJsx(Swc4jJsxRuntimeOption.Classic().setFactory(value));
+            assertThatThrownBy(() -> swc4j.transpile("const a = 1;\nconst el = <C/>;", options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("CommonJS").hasMessageContaining(":2:12");
+        }
+        options.setJsx(Swc4jJsxRuntimeOption.Classic().setFactory("await"));
+        assertThat(swc4j.transpile("class A { static { (() => <C/>)() } }", options).getCode())
+                .contains("await(C, null)");
+        options.setModuleKind(Swc4jModuleKind.Auto);
         options.setJsx(Swc4jJsxRuntimeOption.Classic("UI.h", "UI.Fragment"));
         assertThat(swc4j.transpile("<><C/></>;", options).getCode()).contains("UI.h(UI.Fragment,", "UI.h(C,");
     }
@@ -249,7 +277,17 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
             options.setJsx(jsx);
             assertThat(swc4j.transpile("const v = <C k={/*#__PURE__*/ f()}>{/*@__PURE__*/ g()}</C>;", options).getCode())
                     .contains("/*#__PURE__*/ f()", "/*@__PURE__*/ g()");
+            assertThat(swc4j.transpile("const v = <C {.../*#__PURE__*/ props()}/>;", options).getCode())
+                    .contains(".../*#__PURE__*/ props()");
+            assertThat(swc4j.transpile("const v = /*! @license MIT @__PURE__ */ <C/>;", options).getCode())
+                    .contains("/*! @license MIT @__PURE__ */").doesNotContain("#__PURE__");
         }
+        assertThat(swc4j.transpile("const v = o./*@__MANGLE_PROP__*/p;", options).getCode())
+                .contains("o./*@__MANGLE_PROP__*/ p");
+        options.setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true));
+        assertThat(swc4j.transpile("class A { @d(/*#__PURE__*/ f()) m() {} }", options).getCode())
+                .contains("d(/*#__PURE__*/ f())");
+        options.setDecorators(Swc4jDecoratorsTranspileOption.None());
         assertThat(swc4j.transpile("/*#__PURE__*/ type T = number; work();", options).getCode())
                 .isEqualTo("work();\n");
         assertThat(swc4j.transpile("type T = /*@__license MIT*/ number; work();", options).getCode())
@@ -285,6 +323,49 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testNamespaceExportsAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        String classes = "class B {} class A extends B {} ";
+        Map<String, String> codes = SimpleMap.of(
+                // A later assignment keeps a property read-only, and a getter.
+                classes + "namespace A { export let x = 1; export const update = (v: number) => x = v; } "
+                        + "Object.defineProperty(A, 'x', { writable: false }); try { A.update(2) } catch {} export = [A.x];",
+                "[1]",
+                classes + "namespace A { export let x = 1; export const update = (v: number) => x = v; } "
+                        + "Object.defineProperty(A, 'x', { get() { return 5 } }); try { A.update(2) } catch {} export = [A.x];",
+                "[5]",
+                // The program can change the iterator of arrays and the fields that descriptors inherit.
+                classes + "let calls = 0; Array.prototype[Symbol.iterator] = function() { calls++; return [].values() }; "
+                        + "namespace A { export let x = 1 } export = [A.x, calls];",
+                "[1,0]",
+                classes + "(Object.prototype as any).value = 1; namespace A { export const x = 42 } export = [A.x];",
+                "[42]",
+                classes + "(Object.prototype as any).get = () => 1; namespace A { export const x = 42 } export = [A.x];",
+                "[42]",
+                // An inherited getter does not run for a name that is not known.
+                "import m = require('./m'); class B { static get z() { throw Error('read') } } "
+                        + "class F extends B { static [m.k]() {} } namespace F { export interface z {} } "
+                        + "import V = F.z; export = V;",
+                "{}",
+                "import m = require('./m'); class F { static [m.k] = [7] } namespace F { export interface x {} } "
+                        + "import V = F.x; export = V;",
+                "[7]",
+                // Direct `eval()` reads each name around it.
+                "namespace K { export const b = 1 } const a = eval('typeof k'); import k = K.b; export = [a, k];",
+                "[\"undefined\",1]");
+        for (var entry : codes.entrySet()) {
+            String js = swc4j.transpile(entry.getKey(), options).getCode();
+            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                String result = v8Runtime.getExecutor("const module = { exports: {} };"
+                        + "(function(module, require) {" + js + "\n})(module, () => ({ k: 'x' }));"
+                        + "JSON.stringify(module.exports)").executeString();
+                assertThat(result).as(js).isEqualTo(entry.getValue());
+            }
+        }
+    }
+
+    @Test
     public void testNamespaceMembers() throws Swc4jCoreException {
         tsModuleTranspileOptions.setKeepComments(false).setSourceMap(Swc4jSourceMapOption.None);
         String types = " namespace F { export interface x {} } import V = F.x; export default V;";
@@ -306,6 +387,40 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         assertThat(swc4j.transpile("const a = typeof k; namespace K { export const b = 1; } import k = K.b; a + k;",
                 tsModuleTranspileOptions).getCode())
                 .contains("var k = K.b;");
+    }
+
+    @Test
+    public void testRepeatedInput() throws Swc4jCoreException {
+        // Each call reads the fields of the type in its own order.
+        String fields = IntStream.range(0, 150).mapToObj(i -> "p" + i + ": Id<T>").collect(Collectors.joining("; "));
+        String code = "type Id<T> = T; type G<T> = {" + fields + "}; const o = {p0: 'z'} as G<'z'>;"
+                + "class B {static get x() {throw Error()}} class F extends B {static [o.p0]() {}}"
+                + "namespace F {export interface x {}} import V = F.x; export = V;";
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.Separate);
+        Set<String> outputs = new HashSet<>();
+        for (int i = 0; i < 50; i++) {
+            Swc4jTranspileOutput output = swc4j.transpile(code, options.setScopeAnalysis(i % 2 == 0));
+            assertThat(output.getCode()).doesNotContain("F.x");
+            outputs.add(output.getCode() + output.getSourceMap());
+        }
+        assertThat(outputs).hasSize(1);
+    }
+
+    @Test
+    public void testScriptWithJsxRuntimeImport() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Jsx)
+                .setJsx(Swc4jJsxRuntimeOption.Automatic()).setSourceMap(Swc4jSourceMapOption.None);
+        for (String script : List.of("function f() { return await() }", "function f(a, a) {}", "with (o) { f() }")) {
+            String code = script + "\nconst view = <C/>;";
+            assertThatThrownBy(() -> swc4j.transpile(code, options.setModuleKind(Swc4jModuleKind.Auto)))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("ES module").hasMessageContaining(":1:");
+            assertThat(swc4j.transpile(code, options.setModuleKind(Swc4jModuleKind.Cjs)).getCode())
+                    .contains("require(\"react/jsx-runtime\")");
+        }
+        assertThatThrownBy(() -> swc4j.transpile("!();", options))
+                .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("Parenthesized expression cannot be empty")
+                .hasMessageContaining(":1:2");
     }
 
     /**

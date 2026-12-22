@@ -1,0 +1,1560 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! Builds the graph of `flow` from the statements of a program.
+//!
+//! This follows the binder of TypeScript, because its paths decide the types,
+//! not the ones at runtime. For example, assignments in a class field do not
+//! count after the class, and the ones in a static block do. It also finds
+//! the computed members of classes and the assigned properties of functions,
+//! e.g. `F[k] = 1`.
+
+use std::collections::HashMap;
+
+use swc_atoms::Atom;
+use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::declarations::{FunctionBody, Value};
+use super::flow::{
+  Assigned, Event, FunctionFlow, Node, Part, Paths, Pattern, Place, Switch, Targets, Test, UNREACHABLE, address,
+  reference_expr,
+};
+use crate::symbols::{ClassKey, MemberName, Symbols, computed_name};
+
+/// A constant such as `const isX = k === "x"` can stand for a condition, up to this depth.
+pub(super) const MAX_ALIASES: usize = 5;
+
+/// A declaration in the order of the program. Types are read in this order, so that references to earlier ones do not nest.
+pub(crate) enum Declaration<'a> {
+  Assignment(Node),
+  Class(usize),
+  Enum(usize),
+  /// A computed member of a class or a function.
+  Key(usize, ClassKey<'a>),
+  Variable(usize),
+}
+
+/// A position that several paths can lead to.
+struct Label {
+  paths: Paths,
+  before: Node,
+  first: Node,
+}
+
+#[derive(Clone, Copy)]
+enum Next {
+  Label(usize),
+  Loop(Node),
+  None,
+}
+
+/// A statement that `break` or `continue` can leave.
+struct Target {
+  is_block: bool,
+  labels: Vec<Atom>,
+  exit: usize,
+  next: Next,
+}
+
+pub(crate) struct Builder<'s, 'a> {
+  pub symbols: &'s mut Symbols<'a>,
+  pub declarations: Vec<Declaration<'a>>,
+  block: usize,
+  container: usize,
+  current: Node,
+  /// Whether an assignment declares a property here.
+  declares: bool,
+  /// Whether an expression had an assignment or a call that can change a type.
+  has_effects: bool,
+  exception_target: Option<usize>,
+  function: FunctionFlow<'a>,
+  labels: Vec<Label>,
+  return_target: Option<usize>,
+  targets: Vec<Target>,
+}
+
+impl<'s, 'a> Builder<'s, 'a> {
+  pub fn new(symbols: &'s mut Symbols<'a>, block: usize) -> Self {
+    Self {
+      symbols,
+      declarations: vec![],
+      block,
+      container: 0,
+      current: UNREACHABLE,
+      declares: false,
+      has_effects: false,
+      exception_target: None,
+      function: Default::default(),
+      labels: vec![],
+      return_target: None,
+      targets: vec![],
+    }
+  }
+
+  /// Read the statements outside of functions.
+  pub fn program(&mut self, body: &'a [ModuleItem]) {
+    self.current = self.symbols.flow.add_container(self.block, None, 0);
+    self.declares = true;
+    self.items(body);
+  }
+
+  /// Read the body of a function that is not called at once.
+  pub fn function(&mut self, function: FunctionBody<'a>) {
+    let outer = self.symbols.flow.positions.get(&function.address()).copied();
+    let parent = outer.map_or(0, |outer| self.symbols.flow.steps[outer].container);
+    self.current = self.symbols.flow.add_container(self.block, outer, parent);
+    self.container = self.symbols.flow.containers.len() - 1;
+    self.function_body(function);
+    self.function.end = self.current;
+    let flow = std::mem::take(&mut self.function);
+    self.symbols.flow.functions.insert(function.address(), flow);
+  }
+
+  fn function_body(&mut self, function: FunctionBody<'a>) {
+    for pat in function.params() {
+      self.declare(pat);
+      let (before, first) = (self.current, self.symbols.flow.steps.len());
+      if let Pat::Assign(assign) = pat {
+        self.expression(&assign.right);
+      }
+      self.pattern(pat);
+      if self.current != before {
+        let label = self.label_from(before, first);
+        self.add(label, before);
+        self.add(label, self.current);
+        self.current = self.finish(label);
+      }
+    }
+    match function {
+      FunctionBody::Arrow(arrow) => match &*arrow.body {
+        ArrowFunctionBody::Expr(expr) => {
+          self.expression(expr);
+          self.function.returns.push(expr);
+        }
+        ArrowFunctionBody::FunctionBody(body) => self.statements(&body.stmts),
+      },
+      FunctionBody::Function(function) => {
+        if let Some(body) = &function.body {
+          self.statements(&body.stmts);
+        }
+      }
+    }
+  }
+
+  /// A function that is called at once runs with the code around it. Its assignments declare nothing.
+  fn called_function(&mut self, function: FunctionBody<'a>, args: &'a [ExprOrSpread]) {
+    self.symbols.function_locals(self.block, function, Some(args));
+    let parent = std::mem::take(&mut self.function);
+    let is_arrow_expr = matches!(function, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
+    let end = self.immediate(|this| {
+      this.function_body(function);
+      this.current
+    });
+    let mut flow = std::mem::replace(&mut self.function, parent);
+    flow.end = if is_arrow_expr { UNREACHABLE } else { end };
+    self.symbols.flow.functions.insert(function.address(), flow);
+  }
+
+  /// Code in a function or a static block that runs at once. Returns the end of its last statement.
+  fn immediate(&mut self, run: impl FnOnce(&mut Self) -> Node) -> Node {
+    let label = self.label();
+    let declares = std::mem::replace(&mut self.declares, false);
+    let targets = std::mem::take(&mut self.targets);
+    let return_target = self.return_target.replace(label);
+    let exception_target = self.exception_target.take();
+    let end = run(self);
+    self.exception_target = exception_target;
+    self.return_target = return_target;
+    self.targets = targets;
+    self.declares = declares;
+    self.add(label, self.current);
+    self.current = self.finish(label);
+    end
+  }
+
+  /// Code whose assignments do not count outside of it, such as a namespace or a class field with a value.
+  fn isolated(&mut self, run: impl FnOnce(&mut Self)) {
+    let parent = self.container;
+    let current = self.current;
+    self.current = self.symbols.flow.add_container(self.block, None, parent);
+    self.container = self.symbols.flow.containers.len() - 1;
+    let targets = std::mem::take(&mut self.targets);
+    let return_target = self.return_target.take();
+    let exception_target = self.exception_target.take();
+    run(self);
+    self.exception_target = exception_target;
+    self.return_target = return_target;
+    self.targets = targets;
+    self.container = parent;
+    self.current = current;
+  }
+
+  fn record<T>(&mut self, node: &T) {
+    self.symbols.flow.positions.insert(address(node), self.current);
+  }
+
+  fn step(&mut self, event: Event<'a>, before: Node, bound: Node) -> Node {
+    self
+      .symbols
+      .flow
+      .add_step(event, self.block, self.container, before, bound)
+  }
+
+  fn label(&mut self) -> usize {
+    self.label_from(self.current, self.symbols.flow.steps.len())
+  }
+
+  /// A label for a statement that started earlier, with the step before it and its first one.
+  fn label_from(&mut self, before: Node, first: Node) -> usize {
+    self.labels.push(Label {
+      paths: Default::default(),
+      before,
+      first,
+    });
+    self.labels.len() - 1
+  }
+
+  fn add(&mut self, label: usize, node: Node) {
+    let nodes = &mut self.labels[label].paths.nodes;
+    if node != UNREACHABLE && nodes.last() != Some(&node) {
+      nodes.push(node);
+    }
+  }
+
+  fn finish(&mut self, label: usize) -> Node {
+    let Label { paths, before, first } = &mut self.labels[label];
+    let (paths, before, first) = (std::mem::take(paths), *before, *first);
+    match paths.nodes.as_slice() {
+      [] => UNREACHABLE,
+      [node] if paths.thrown.is_empty() => *node,
+      _ => self.step(Event::Branch(paths), before, first),
+    }
+  }
+
+  fn assignment(&mut self, target: Place<'a>, value: Assigned<'a>) {
+    let key = match &target {
+      Place::Expr(expr) => self.key(expr),
+      Place::Id(id) => Some((id.clone(), Part::All)),
+      Place::Member(member) => self.member_key(member),
+    };
+    let Some((id, part)) = key else { return };
+    if self.current == UNREACHABLE {
+      return;
+    }
+    self.has_effects = true;
+    self.current = self.step(Event::Assignment { target, value }, self.current, UNREACHABLE);
+    if let Some(label) = self.exception_target
+      && let Some(thrown) = self.labels[label].paths.thrown.first()
+    {
+      let thrown = &mut self.symbols.flow.thrown[*thrown];
+      thrown.entry(id.clone()).or_default().push(self.current);
+    }
+    self.symbols.flow.add_assigned(id, part, self.current);
+    self.declarations.push(Declaration::Assignment(self.current));
+  }
+
+  /// The variable and the first member that an expression refers to.
+  fn key(&self, expr: &Expr) -> Option<(Id, Part)> {
+    match reference_expr(expr) {
+      Expr::Ident(id) => Some((self.symbols.binding(self.block, id)?, Part::All)),
+      Expr::Member(member) => self.member_key(member),
+      Expr::OptChain(chain) => match &*chain.base {
+        OptChainBase::Member(member) => self.member_key(member),
+        OptChainBase::Call(_) => None,
+      },
+      _ => None,
+    }
+  }
+
+  fn member_key(&self, mut member: &MemberExpr) -> Option<(Id, Part)> {
+    loop {
+      member = match reference_expr(&member.obj) {
+        Expr::Ident(id) => {
+          let part = match &member.prop {
+            MemberProp::Computed(key) => match computed_name(&key.expr) {
+              MemberName::Known(name) => Part::Member(name),
+              _ => Part::Computed,
+            },
+            MemberProp::Ident(name) => Part::Member(name.sym.clone()),
+            MemberProp::PrivateName(_) => return None,
+          };
+          return Some((self.symbols.binding(self.block, id)?, part));
+        }
+        Expr::Member(member) => member,
+        Expr::OptChain(chain) => match &*chain.base {
+          OptChainBase::Member(member) => member,
+          OptChainBase::Call(_) => return None,
+        },
+        _ => return None,
+      };
+    }
+  }
+
+  /// The variables that a condition can tell something about.
+  fn tested(&self, expr: &'a Expr, depth: usize, found: &mut Vec<(Id, Part)>) {
+    match reference_expr(expr) {
+      Expr::Assign(assign) => {
+        if let AssignTarget::Simple(target) = &assign.left {
+          found.extend(self.target_key(target));
+        }
+        self.tested(&assign.right, depth, found);
+      }
+      Expr::Bin(_) => {
+        let mut expr = expr;
+        while let Expr::Bin(bin) = reference_expr(expr) {
+          self.tested(&bin.right, depth, found);
+          expr = &bin.left;
+        }
+        self.tested(expr, depth, found);
+      }
+      Expr::Call(call) => {
+        call.args.iter().for_each(|arg| self.tested(&arg.expr, depth, found));
+        if let Callee::Expr(callee) = &call.callee {
+          self.tested(callee, depth, found);
+        }
+      }
+      Expr::Seq(seq) => {
+        if let Some(expr) = seq.exprs.last() {
+          self.tested(expr, depth, found);
+        }
+      }
+      Expr::Unary(unary) => self.tested(&unary.arg, depth, found),
+      expr => {
+        let Some((id, part)) = self.key(expr) else { return };
+        if depth < MAX_ALIASES
+          && part == Part::All
+          && let Some(Value::Expr(init)) = self.symbols.constant_value(&id)
+        {
+          self.tested(init, depth + 1, found);
+        }
+        found.push((id, part));
+      }
+    }
+  }
+
+  fn target_key(&self, target: &SimpleAssignTarget) -> Option<(Id, Part)> {
+    match target {
+      SimpleAssignTarget::Ident(id) => Some((self.symbols.binding(self.block, id)?, Part::All)),
+      SimpleAssignTarget::Member(member) => self.member_key(member),
+      SimpleAssignTarget::Paren(e) => self.key(&e.expr),
+      SimpleAssignTarget::TsNonNull(e) => self.key(&e.expr),
+      _ => None,
+    }
+  }
+
+  /// A step for a condition that tells something about a variable.
+  fn test(&mut self, before: Node, test: Test<'a>, holds: bool, is_presence: bool) -> Node {
+    if before == UNREACHABLE {
+      return before;
+    }
+    let mut found = vec![];
+    match test {
+      Test::Assign(assign) => {
+        if let AssignTarget::Simple(target) = &assign.left {
+          found.extend(self.target_key(target));
+        }
+        self.tested(&assign.right, 0, &mut found);
+      }
+      Test::Expr(expr) => {
+        if let Expr::Lit(Lit::Bool(value)) = expr
+          && !is_presence
+        {
+          return if value.value == holds { before } else { UNREACHABLE };
+        }
+        self.tested(expr, 0, &mut found);
+      }
+      Test::Target(target) => found.extend(self.target_key(target)),
+    }
+    if found.is_empty() {
+      return before;
+    }
+    let event = Event::Condition {
+      test,
+      holds,
+      is_presence,
+    };
+    let node = self.step(event, before, UNREACHABLE);
+    for (id, part) in found {
+      self.symbols.flow.add_tested(id, part, node);
+    }
+    node
+  }
+
+  /// Follow a condition to the code that runs if it is true or if it is false.
+  fn condition(&mut self, condition: &'a Expr, truthy: usize, falsy: usize, is_presence: bool) {
+    let expr = condition.unwrap_parens();
+    match expr {
+      Expr::Assign(assign) if is_logical_assignment(assign.op) => self.logical_assignment(assign, truthy, falsy),
+      Expr::Bin(bin) if bin.op.may_short_circuit() => self.logical(expr, truthy, falsy),
+      Expr::OptChain(_) => {
+        self.expression(expr);
+        let mut roots = vec![];
+        let mut part = expr;
+        loop {
+          part = match part {
+            Expr::Call(CallExpr {
+              callee: Callee::Expr(callee),
+              ..
+            }) => callee,
+            Expr::Member(member) => &member.obj,
+            Expr::OptChain(chain) => {
+              let object = match &*chain.base {
+                OptChainBase::Call(call) => &*call.callee,
+                OptChainBase::Member(member) => &*member.obj,
+              };
+              if chain.optional {
+                roots.push(object);
+              }
+              object
+            }
+            Expr::Paren(e) => &e.expr,
+            Expr::TsNonNull(e) => &e.expr,
+            _ => break,
+          };
+        }
+        let mut node = self.current;
+        for root in roots.into_iter().rev() {
+          let missing = self.test(node, Test::Expr(root), false, true);
+          self.add(falsy, missing);
+          node = self.test(node, Test::Expr(root), true, true);
+        }
+        let (holds, fails) = [true, false]
+          .map(|holds| self.test(node, Test::Expr(expr), holds, is_presence))
+          .into();
+        self.add(truthy, holds);
+        self.add(falsy, fails);
+      }
+      Expr::Unary(UnaryExpr {
+        op: UnaryOp::Bang, arg, ..
+      }) if is_logical(arg) => self.condition(arg, falsy, truthy, false),
+      _ => {
+        self.expression(expr);
+        let (holds, fails) = [true, false]
+          .map(|holds| self.test(self.current, Test::Expr(expr), holds, is_presence))
+          .into();
+        self.add(truthy, holds);
+        self.add(falsy, fails);
+      }
+    }
+  }
+
+  /// Follow a chain such as `a && b || c`, which nests on the left.
+  fn logical(&mut self, expr: &'a Expr, truthy: usize, falsy: usize) {
+    let (first, operands) = left_operands(expr, true);
+    let mut targets = (truthy, falsy);
+    let mut rest = vec![];
+    let mut is_presence = false;
+    for (op, operand) in operands.into_iter().rev() {
+      let next = self.label();
+      rest.push((next, operand, targets, is_presence));
+      is_presence = op == BinaryOp::NullishCoalescing;
+      targets = if op == BinaryOp::LogicalAnd {
+        (next, targets.1)
+      } else {
+        (targets.0, next)
+      };
+    }
+    self.condition(first, targets.0, targets.1, is_presence);
+    for (next, operand, targets, _) in rest.into_iter().rev() {
+      self.current = self.finish(next);
+      self.condition(operand, targets.0, targets.1, false);
+    }
+  }
+
+  /// `a ||= b` only evaluates and assigns `b` if `a` is falsy, and so on.
+  fn logical_assignment(&mut self, assign: &'a AssignExpr, truthy: usize, falsy: usize) {
+    let AssignTarget::Simple(target) = &assign.left else {
+      return;
+    };
+    self.target_expressions(target);
+    let next = self.label();
+    let is_presence = assign.op == AssignOp::NullishAssign;
+    let (holds, fails) = [true, false]
+      .map(|holds| self.test(self.current, Test::Target(target), holds, is_presence))
+      .into();
+    if assign.op == AssignOp::AndAssign {
+      self.add(next, holds);
+      self.add(falsy, fails);
+    } else {
+      self.add(truthy, holds);
+      self.add(next, fails);
+    }
+    self.current = self.finish(next);
+    self.expression(&assign.right);
+    self.assign_target(target, Assigned::Value(&assign.right));
+    let (holds, fails) = [true, false]
+      .map(|holds| self.test(self.current, Test::Assign(assign), holds, false))
+      .into();
+    self.add(truthy, holds);
+    self.add(falsy, fails);
+  }
+
+  /// An expression with several paths. They only matter afterwards if one of them assigns something.
+  fn branches(&mut self, run: impl FnOnce(&mut Self, usize)) {
+    let before = self.current;
+    let label = self.label();
+    let had_effects = std::mem::replace(&mut self.has_effects, false);
+    run(self, label);
+    self.current = if self.has_effects { self.finish(label) } else { before };
+    self.has_effects |= had_effects;
+  }
+
+  fn assign_target(&mut self, target: &'a SimpleAssignTarget, value: Assigned<'a>) {
+    match target {
+      SimpleAssignTarget::Ident(id) => {
+        if let Some(id) = self.symbols.binding(self.block, id) {
+          self.assignment(Place::Id(id), value);
+        }
+      }
+      SimpleAssignTarget::Member(member) => self.assignment(Place::Member(member), value),
+      SimpleAssignTarget::Paren(e) => self.assignment(Place::Expr(&e.expr), value),
+      SimpleAssignTarget::TsNonNull(e) => self.assignment(Place::Expr(&e.expr), value),
+      _ => {}
+    }
+  }
+
+  /// Assign the parts of a value to the targets of a pattern.
+  fn assign_pattern(&mut self, targets: Targets<'a>, value: Assigned<'a>) {
+    let index = self.symbols.flow.patterns.len();
+    self.symbols.flow.patterns.push(Pattern {
+      block: self.block,
+      targets,
+      value,
+    });
+    match targets {
+      Targets::Assign(AssignTargetPat::Array(array)) => self.assign_array(array, index),
+      Targets::Assign(AssignTargetPat::Object(object)) => self.assign_object(object, index),
+      Targets::Assign(AssignTargetPat::Invalid(_)) => {}
+      Targets::Pat(pat) => self.assign_part(pat, index),
+    }
+  }
+
+  fn assign_array(&mut self, array: &'a ArrayPat, index: usize) {
+    array
+      .elems
+      .iter()
+      .flatten()
+      .for_each(|pat| self.assign_part(pat, index));
+  }
+
+  fn assign_object(&mut self, object: &'a ObjectPat, index: usize) {
+    for prop in &object.props {
+      match prop {
+        ObjectPatProp::Assign(assign) => {
+          if let Some(id) = self.symbols.binding(self.block, &assign.key) {
+            self.assignment(Place::Id(id), Assigned::Pattern(index, address(&assign.key.id)));
+          }
+        }
+        ObjectPatProp::KeyValue(pair) => self.assign_part(&pair.value, index),
+        ObjectPatProp::Rest(rest) => self.assign_part(&rest.arg, index),
+      }
+    }
+  }
+
+  fn assign_part(&mut self, pat: &'a Pat, index: usize) {
+    match pat {
+      Pat::Array(array) => self.assign_array(array, index),
+      Pat::Assign(assign) => self.assign_part(&assign.left, index),
+      Pat::Expr(expr) => self.assignment(Place::Expr(expr), Assigned::Pattern(index, address(&**expr))),
+      Pat::Ident(id) => {
+        if let Some(name) = self.symbols.binding(self.block, id) {
+          self.assignment(Place::Id(name), Assigned::Pattern(index, address(&id.id)));
+        }
+      }
+      Pat::Object(object) => self.assign_object(object, index),
+      Pat::Rest(rest) => self.assign_part(&rest.arg, index),
+      Pat::Invalid(_) => {}
+    }
+  }
+
+  /// Visit the initializers of a class, which run with the class declaration.
+  fn class(&mut self, class: &'a Class, is_expr: bool) {
+    if let Some(base) = &class.super_class {
+      self.expression(base);
+    }
+    let declares = std::mem::replace(&mut self.declares, false);
+    for member in &class.body {
+      match member {
+        ClassMember::AutoAccessor(accessor) => {
+          let key = match &accessor.key {
+            Key::Private(_) => None,
+            Key::Public(key) => Some(key),
+          };
+          self.field(key, accessor.type_ann.as_deref(), accessor.value.as_deref());
+        }
+        ClassMember::ClassProp(prop) => self.field(Some(&prop.key), prop.type_ann.as_deref(), prop.value.as_deref()),
+        ClassMember::Method(method) => {
+          if is_expr {
+            self.record(&*method.function);
+          }
+          if let PropName::Computed(key) = &method.key {
+            self.isolated(|this| this.expression(&key.expr));
+          }
+        }
+        ClassMember::PrivateProp(prop) => self.field(None, prop.type_ann.as_deref(), prop.value.as_deref()),
+        ClassMember::StaticBlock(block) => {
+          self.symbols.block_locals(self.block, &block.body.stmts);
+          self.immediate(|this| {
+            this.statements(&block.body.stmts);
+            this.current
+          });
+        }
+        _ => {}
+      }
+    }
+    self.declares = declares;
+  }
+
+  /// A field with a value has paths of its own, also for its name.
+  fn field(&mut self, key: Option<&'a PropName>, annotation: Option<&'a TsTypeAnn>, value: Option<&'a Expr>) {
+    let visit = |this: &mut Self| {
+      this.annotation(annotation);
+      if let Some(PropName::Computed(key)) = key {
+        this.expression(&key.expr);
+      }
+      if let Some(value) = value {
+        this.expression(value);
+      }
+    };
+    if value.is_some() {
+      self.isolated(visit);
+    } else {
+      visit(self);
+    }
+  }
+
+  fn declaration(&mut self, decl: &'a Decl) {
+    match decl {
+      Decl::Class(class) => self.class_declaration(&class.ident, &class.class),
+      Decl::Fn(_) => {}
+      Decl::TsEnum(enumeration) => {
+        let initializers = enumeration.members.iter().filter_map(|member| member.init.as_deref());
+        initializers.for_each(|init| self.expression(init));
+        if let Some(scope) = self.symbols.declared_object(&enumeration.id) {
+          self.declarations.push(Declaration::Enum(scope));
+        }
+      }
+      Decl::TsInterface(interface) => self.annotation(Some(&interface.body)),
+      Decl::TsModule(namespace) => {
+        if let Some(body) = &namespace.body {
+          self.namespace(body);
+        }
+      }
+      Decl::TsTypeAlias(alias) => self.annotation(Some(&*alias.type_ann)),
+      Decl::Using(using) => using.decls.iter().for_each(|decl| self.variable(decl)),
+      Decl::Var(var) => var.decls.iter().for_each(|decl| self.variable(decl)),
+    }
+  }
+
+  fn class_declaration(&mut self, id: &'a Ident, class: &'a Class) {
+    self.class(class, false);
+    if let Some(scope) = self.symbols.declared_object(id) {
+      let keys = self.symbols.class_keys(scope).into_iter();
+      self.declarations.extend(keys.map(|key| Declaration::Key(scope, key)));
+      self.declarations.push(Declaration::Class(scope));
+    }
+  }
+
+  /// The names of a type query such as `typeof k` have a position too.
+  fn annotation<T: VisitWith<TypeQueries>>(&mut self, node: Option<&T>) {
+    if let Some(node) = node {
+      let mut queries = TypeQueries::default();
+      node.visit_with(&mut queries);
+      for name in queries.0 {
+        self.symbols.flow.positions.insert(name, self.current);
+      }
+    }
+  }
+
+  fn annotations(&mut self, args: Option<&'a TsTypeParamInstantiation>) {
+    self.annotation(args);
+  }
+
+  /// Remember where a variable is declared.
+  fn declare(&mut self, pat: &'a Pat) {
+    for id in swc_ecma_utils::find_pat_ids::<_, Id>(pat) {
+      self.symbols.flow.declared_in.insert(id, self.container);
+    }
+  }
+
+  fn variable(&mut self, decl: &'a VarDeclarator) {
+    self.declare(&decl.name);
+    self.pattern(&decl.name);
+    if let Some(init) = &decl.init {
+      self.expression(init);
+    }
+    self.declared(&decl.name, decl.init.is_some());
+  }
+
+  /// The names of a declaration, which has a value or is the head of a loop.
+  fn declared(&mut self, pat: &'a Pat, has_value: bool) {
+    let ids = swc_ecma_utils::find_pat_ids::<_, Id>(pat);
+    if let Some(index) = ids.first().and_then(|id| self.symbols.variable_index(id)) {
+      self.declarations.push(Declaration::Variable(index));
+    }
+    if has_value {
+      ids
+        .into_iter()
+        .for_each(|id| self.assignment(Place::Id(id), Assigned::Declared));
+    }
+  }
+
+  /// Visit the default values and the computed names of a pattern.
+  fn pattern(&mut self, pat: &'a Pat) {
+    match pat {
+      Pat::Array(array) => {
+        self.annotation(array.type_ann.as_deref());
+        array.elems.iter().flatten().for_each(|pat| self.element(pat));
+      }
+      Pat::Assign(assign) => self.pattern(&assign.left),
+      Pat::Expr(expr) => self.expression(expr),
+      Pat::Ident(id) => self.annotation(id.type_ann.as_deref()),
+      Pat::Object(object) => {
+        self.annotation(object.type_ann.as_deref());
+        for prop in &object.props {
+          match prop {
+            ObjectPatProp::Assign(assign) => self.default_value(assign.value.as_deref()),
+            ObjectPatProp::KeyValue(pair) => {
+              if let PropName::Computed(key) = &pair.key {
+                self.expression(&key.expr);
+              }
+              self.element(&pair.value);
+            }
+            ObjectPatProp::Rest(rest) => self.pattern(&rest.arg),
+          }
+        }
+      }
+      Pat::Rest(rest) => self.pattern(&rest.arg),
+      Pat::Invalid(_) => {}
+    }
+  }
+
+  fn element(&mut self, pat: &'a Pat) {
+    if let Pat::Assign(assign) = pat {
+      self.default_value(Some(&assign.right));
+    }
+    self.pattern(pat);
+  }
+
+  /// A default value might not run.
+  fn default_value(&mut self, value: Option<&'a Expr>) {
+    let Some(value) = value else { return };
+    self.branches(|this, label| {
+      this.add(label, this.current);
+      this.expression(value);
+      this.add(label, this.current);
+    });
+  }
+
+  // Expressions nest deeply, so the larger parts have functions of their own to keep the stack small.
+  fn expression(&mut self, expr: &'a Expr) {
+    match expr {
+      Expr::Array(array) => {
+        let elements = array.elems.iter().flatten();
+        elements.for_each(|element| self.expression(&element.expr));
+      }
+      Expr::Arrow(arrow) => self.record(arrow),
+      Expr::Assign(assign) => self.assign_expression(assign),
+      Expr::Await(e) => self.expression(&e.arg),
+      Expr::Bin(_) => self.binary(expr),
+      Expr::Call(call) => self.call(call),
+      Expr::Class(class) => self.class(&class.class, true),
+      Expr::Cond(cond) => self.conditional(cond),
+      Expr::Fn(function) => self.record(&*function.function),
+      Expr::Ident(id) => self.record(id),
+      Expr::Member(_) => self.member_chain(expr),
+      Expr::New(new) => {
+        self.expression(&new.callee);
+        self.annotations(new.type_args.as_deref());
+        self.arguments(new.args.as_deref().unwrap_or_default());
+      }
+      Expr::Object(object) => self.object(object),
+      Expr::OptChain(chain) => self.optional_chain(chain),
+      Expr::Paren(e) => self.expression(&e.expr),
+      Expr::Seq(seq) => {
+        for expr in &seq.exprs {
+          self.expression(expr);
+          self.effects(expr);
+        }
+      }
+      Expr::TaggedTpl(template) => {
+        self.expression(&template.tag);
+        template.tpl.exprs.iter().for_each(|expr| self.expression(expr));
+      }
+      Expr::Tpl(template) => template.exprs.iter().for_each(|expr| self.expression(expr)),
+      Expr::TsAs(e) => {
+        self.expression(&e.expr);
+        self.annotation(Some(&*e.type_ann));
+      }
+      Expr::TsConstAssertion(e) => self.expression(&e.expr),
+      Expr::TsInstantiation(e) => {
+        self.expression(&e.expr);
+        self.annotations(Some(&e.type_args));
+      }
+      Expr::TsNonNull(e) => self.expression(&e.expr),
+      Expr::TsSatisfies(e) => {
+        self.expression(&e.expr);
+        self.annotation(Some(&*e.type_ann));
+      }
+      Expr::TsTypeAssertion(e) => {
+        self.annotation(Some(&*e.type_ann));
+        self.expression(&e.expr);
+      }
+      Expr::Unary(unary) => {
+        self.expression(&unary.arg);
+        if unary.op == UnaryOp::Delete && reference_expr(&unary.arg).is_member() {
+          self.assignment(Place::Expr(&unary.arg), Assigned::Deleted);
+        }
+      }
+      Expr::Update(update) => {
+        self.expression(&update.arg);
+        self.assignment(Place::Expr(&update.arg), Assigned::Compound);
+      }
+      Expr::Yield(e) => {
+        if let Some(arg) = &e.arg {
+          self.expression(arg);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn arguments(&mut self, args: &'a [ExprOrSpread]) {
+    args.iter().for_each(|arg| self.expression(&arg.expr));
+  }
+
+  #[inline(never)]
+  fn assign_expression(&mut self, assign: &'a AssignExpr) {
+    if is_logical_assignment(assign.op) {
+      return self.branches(|this, label| this.logical_assignment(assign, label, label));
+    }
+    let property = self.assigned_property(assign);
+    match &assign.left {
+      AssignTarget::Pat(AssignTargetPat::Array(array)) => {
+        array.elems.iter().flatten().for_each(|pat| self.element(pat));
+      }
+      AssignTarget::Pat(AssignTargetPat::Object(object)) => {
+        for prop in &object.props {
+          match prop {
+            ObjectPatProp::Assign(assign) => self.default_value(assign.value.as_deref()),
+            ObjectPatProp::KeyValue(pair) => self.element(&pair.value),
+            ObjectPatProp::Rest(rest) => self.pattern(&rest.arg),
+          }
+        }
+      }
+      AssignTarget::Pat(AssignTargetPat::Invalid(_)) => {}
+      AssignTarget::Simple(target) => self.target_expressions(target),
+    }
+    self.declarations.extend(property);
+    self.expression(&assign.right);
+    match (&assign.left, assign.op) {
+      (AssignTarget::Pat(pat), _) => self.assign_pattern(Targets::Assign(pat), Assigned::Value(&assign.right)),
+      (AssignTarget::Simple(target), AssignOp::Assign) => self.assign_target(target, Assigned::Value(&assign.right)),
+      (AssignTarget::Simple(target), _) => self.assign_target(target, Assigned::Compound),
+    }
+  }
+
+  /// The property that an assignment adds to a function.
+  fn assigned_property(&mut self, assign: &'a AssignExpr) -> Option<Declaration<'a>> {
+    let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
+      return None;
+    };
+    if !self.declares || assign.op != AssignOp::Assign || is_void(&assign.right) {
+      return None;
+    }
+    let scope = self.symbols.assigned_function(self.block, &member.obj)?;
+    let name = match &member.prop {
+      MemberProp::Computed(key) => match computed_name(&key.expr) {
+        MemberName::Known(name) => name,
+        MemberName::Entity(expr) => {
+          let key = ClassKey {
+            block: self.block,
+            expr,
+            is_assigned: true,
+          };
+          return Some(Declaration::Key(scope, key));
+        }
+        MemberName::Other => {
+          self.symbols.add_computed_static(scope);
+          return None;
+        }
+      },
+      MemberProp::Ident(name) => name.sym.clone(),
+      MemberProp::PrivateName(_) => return None,
+    };
+    self.symbols.add_static(scope, name);
+    None
+  }
+
+  #[inline(never)]
+  fn binary(&mut self, expr: &'a Expr) {
+    let is_logical = matches!(expr, Expr::Bin(bin) if bin.op.may_short_circuit());
+    if is_logical {
+      return self.branches(|this, label| this.logical(expr, label, label));
+    }
+    let (first, operands) = left_operands(expr, false);
+    self.expression(first);
+    operands.into_iter().for_each(|(_, operand)| self.expression(operand));
+  }
+
+  #[inline(never)]
+  fn call(&mut self, call: &'a CallExpr) {
+    self.annotations(call.type_args.as_deref());
+    let function = match &call.callee {
+      Callee::Expr(callee) => match callee.unwrap_parens() {
+        Expr::Arrow(arrow) if !arrow.is_async && !arrow.is_generator => Some(FunctionBody::Arrow(arrow)),
+        Expr::Fn(FnExpr { function, .. }) if !function.is_async && !function.is_generator => {
+          Some(FunctionBody::Function(function))
+        }
+        _ => {
+          self.expression(callee);
+          None
+        }
+      },
+      _ => None,
+    };
+    self.arguments(&call.args);
+    if let Some(function) = function {
+      self.called_function(function, &call.args);
+    }
+  }
+
+  /// A call as a statement can end the path, or assert something about its arguments.
+  fn effects(&mut self, expr: &'a Expr) {
+    let Expr::Call(call) = expr else { return };
+    let Callee::Expr(callee) = &call.callee else { return };
+    if self.current == UNREACHABLE {
+      return;
+    }
+    let Some(function) = self.symbols.declared_function(self.block, callee) else {
+      return;
+    };
+    match self.symbols.inference.annotation(function) {
+      Some(TsType::TsTypePredicate(predicate)) if predicate.asserts => {}
+      Some(TsType::TsKeywordType(keyword)) if keyword.kind == TsKeywordTypeKind::TsNeverKeyword => {
+        return self.end_path();
+      }
+      _ => return,
+    }
+    self.has_effects = true;
+    self.current = self.step(Event::Call(call, function), self.current, UNREACHABLE);
+    let mut found = vec![];
+    call.args.iter().for_each(|arg| self.tested(&arg.expr, 0, &mut found));
+    for (id, _) in found {
+      self.symbols.flow.add_assigned(id, Part::All, self.current);
+    }
+  }
+
+  #[inline(never)]
+  fn conditional(&mut self, cond: &'a CondExpr) {
+    self.branches(|this, label| {
+      let mut cond = cond;
+      loop {
+        let truthy = this.label();
+        let falsy = this.label();
+        this.condition(&cond.test, truthy, falsy, false);
+        this.current = this.finish(truthy);
+        this.expression(&cond.cons);
+        this.add(label, this.current);
+        this.current = this.finish(falsy);
+        match &*cond.alt {
+          Expr::Cond(alternate) => cond = alternate,
+          alternate => {
+            this.expression(alternate);
+            this.add(label, this.current);
+            break;
+          }
+        }
+      }
+    });
+  }
+
+  fn member_chain(&mut self, mut expr: &'a Expr) {
+    let mut keys = vec![];
+    while let Expr::Member(member) = expr {
+      self.record(member);
+      if let MemberProp::Computed(key) = &member.prop {
+        keys.push(&key.expr);
+      }
+      expr = &member.obj;
+    }
+    self.expression(expr);
+    keys.into_iter().rev().for_each(|key| self.expression(key));
+  }
+
+  /// The rest of an optional chain might not run.
+  #[inline(never)]
+  fn optional_chain(&mut self, chain: &'a OptChainExpr) {
+    if let OptChainBase::Member(member) = &*chain.base {
+      self.record(member);
+    }
+    self.branches(|this, label| {
+      match &*chain.base {
+        OptChainBase::Call(call) => {
+          this.expression(&call.callee);
+          this.add(label, this.current);
+          this.arguments(&call.args);
+        }
+        OptChainBase::Member(member) => {
+          this.expression(&member.obj);
+          this.add(label, this.current);
+          if let MemberProp::Computed(key) = &member.prop {
+            this.expression(&key.expr);
+          }
+        }
+      }
+      this.add(label, this.current);
+    });
+  }
+
+  #[inline(never)]
+  fn object(&mut self, object: &'a ObjectLit) {
+    // Assignments inside of an object literal declare nothing.
+    let declares = std::mem::replace(&mut self.declares, false);
+    for prop in &object.props {
+      let prop = match prop {
+        PropOrSpread::Prop(prop) => &**prop,
+        PropOrSpread::Spread(spread) => {
+          self.expression(&spread.expr);
+          continue;
+        }
+      };
+      let key = match prop {
+        Prop::Assign(_) => continue,
+        Prop::Getter(getter) => {
+          self.record(&*getter.function);
+          &getter.key
+        }
+        Prop::KeyValue(pair) => &pair.key,
+        Prop::Method(method) => {
+          self.record(&*method.function);
+          &method.key
+        }
+        Prop::Setter(setter) => &setter.key,
+        Prop::Shorthand(id) => {
+          self.record(id);
+          continue;
+        }
+      };
+      if let PropName::Computed(key) = key {
+        self.expression(&key.expr);
+      }
+      if let Prop::KeyValue(pair) = prop {
+        self.expression(&pair.value);
+      }
+    }
+    self.declares = declares;
+  }
+
+  fn target_expressions(&mut self, target: &'a SimpleAssignTarget) {
+    let expr = match target {
+      SimpleAssignTarget::Member(member) => {
+        self.record(member);
+        self.expression(&member.obj);
+        if let MemberProp::Computed(key) = &member.prop {
+          self.expression(&key.expr);
+        }
+        return;
+      }
+      SimpleAssignTarget::Paren(e) => &e.expr,
+      SimpleAssignTarget::TsAs(e) => &e.expr,
+      SimpleAssignTarget::TsNonNull(e) => &e.expr,
+      SimpleAssignTarget::TsSatisfies(e) => &e.expr,
+      SimpleAssignTarget::TsTypeAssertion(e) => &e.expr,
+      _ => return,
+    };
+    self.expression(expr);
+  }
+
+  fn items(&mut self, items: &'a [ModuleItem]) {
+    for item in items {
+      match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => self.declaration(&export.decl),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
+          if let DefaultDecl::Class(class) = &export.decl {
+            match &class.ident {
+              Some(id) => self.class_declaration(id, &class.class),
+              None => self.class(&class.class, false),
+            }
+          }
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => self.expression(&export.expr),
+        ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => self.expression(&export.expr),
+        ModuleItem::ModuleDecl(_) => {}
+        ModuleItem::Stmt(stmt) => self.statement(stmt),
+      }
+    }
+  }
+
+  /// A namespace is a function of its own, so nothing is known about outer variables.
+  fn namespace(&mut self, body: &'a TsNamespaceBody) {
+    let body = match body {
+      TsNamespaceBody::TsModuleBlock(body) => body,
+      TsNamespaceBody::TsNamespaceDecl(child) => return self.namespace(&child.body),
+    };
+    if let Some(block) = self.symbols.namespace_block(body) {
+      let parent = std::mem::replace(&mut self.block, block);
+      self.isolated(|this| this.items(&body.body));
+      self.block = parent;
+    }
+  }
+
+  fn statement(&mut self, stmt: &'a Stmt) {
+    self.labeled_statement(stmt, vec![]);
+  }
+
+  fn statements(&mut self, stmts: &'a [Stmt]) {
+    stmts.iter().for_each(|stmt| self.statement(stmt));
+  }
+
+  /// Visit the body of a statement that `break` can leave.
+  fn body(&mut self, body: &'a Stmt, labels: Vec<Atom>, exit: usize, next: Next) {
+    self.targets.push(Target {
+      is_block: matches!(next, Next::None),
+      labels,
+      exit,
+      next,
+    });
+    self.statement(body);
+    self.targets.pop();
+  }
+
+  fn start_loop(&mut self) -> Option<Node> {
+    if self.current == UNREACHABLE {
+      return None;
+    }
+    let before = self.current;
+    self.current = self.step(Event::Loop(vec![before]), before, UNREACHABLE);
+    Some(self.current)
+  }
+
+  /// Another path to the start of a loop.
+  fn repeat(&mut self, node: Option<Node>, path: Node) {
+    if let Some(node) = node
+      && path != UNREACHABLE
+      && let Event::Loop(paths) = &mut self.symbols.flow.steps[node].event
+      && paths.last() != Some(&path)
+    {
+      paths.push(path);
+    }
+  }
+
+  /// The paths of a label repeat a loop.
+  fn repeat_label(&mut self, node: Option<Node>, label: usize) {
+    for path in std::mem::take(&mut self.labels[label].paths).nodes {
+      self.repeat(node, path);
+    }
+  }
+
+  fn finish_loop(&mut self, node: Option<Node>, exit: usize) {
+    self.current = self.finish(exit);
+    if let Some(node) = node {
+      self.symbols.flow.finish_loop(node);
+    }
+  }
+
+  fn labeled_statement(&mut self, stmt: &'a Stmt, labels: Vec<Atom>) {
+    match stmt {
+      Stmt::Block(block) => self.statements(&block.stmts),
+      Stmt::Break(stmt) => {
+        let label = stmt.label.as_ref();
+        let target = self.targets.iter().rev().find(|target| match label {
+          Some(label) => target.labels.contains(&label.sym),
+          None => !target.is_block,
+        });
+        if let Some(target) = target {
+          self.add(target.exit, self.current);
+        }
+        self.end_path();
+      }
+      Stmt::Continue(stmt) => {
+        let label = stmt.label.as_ref();
+        let target = self.targets.iter().rev().find(|target| match (label, target.next) {
+          (Some(label), _) => target.labels.contains(&label.sym),
+          (None, Next::Label(_) | Next::Loop(_)) => !target.is_block,
+          (None, Next::None) => false,
+        });
+        match target.map(|target| target.next) {
+          Some(Next::Label(label)) => self.add(label, self.current),
+          Some(Next::Loop(node)) => self.repeat(Some(node), self.current),
+          Some(Next::None) | None => {}
+        }
+        self.end_path();
+      }
+      Stmt::Decl(decl) => self.declaration(decl),
+      Stmt::DoWhile(stmt) => self.do_while_statement(stmt, labels),
+      Stmt::Expr(stmt) => {
+        self.expression(&stmt.expr);
+        self.effects(&stmt.expr);
+      }
+      Stmt::For(stmt) => self.for_statement(stmt, labels),
+      Stmt::ForIn(stmt) => self.for_each(&stmt.left, &stmt.right, Assigned::Key, &stmt.body, labels),
+      Stmt::ForOf(stmt) => {
+        let value = Assigned::Element(&stmt.right);
+        self.for_each(&stmt.left, &stmt.right, value, &stmt.body, labels);
+      }
+      Stmt::If(stmt) => self.if_statement(stmt),
+      Stmt::Labeled(stmt) => {
+        let mut labels = labels;
+        labels.push(stmt.label.sym.clone());
+        if matches!(
+          &*stmt.body,
+          Stmt::DoWhile(_) | Stmt::For(_) | Stmt::ForIn(_) | Stmt::ForOf(_) | Stmt::Labeled(_) | Stmt::While(_)
+        ) {
+          self.labeled_statement(&stmt.body, labels);
+        } else {
+          let exit = self.label();
+          self.body(&stmt.body, labels, exit, Next::None);
+          self.add(exit, self.current);
+          self.current = self.finish(exit);
+        }
+      }
+      Stmt::Return(stmt) => {
+        match &stmt.arg {
+          Some(arg) => {
+            self.expression(arg);
+            self.function.returns.push(arg);
+          }
+          None => self.function.returns_nothing = true,
+        }
+        if let Some(label) = self.return_target {
+          self.add(label, self.current);
+        }
+        self.end_path();
+      }
+      Stmt::Switch(stmt) => self.switch(stmt),
+      Stmt::Throw(stmt) => {
+        self.expression(&stmt.arg);
+        self.end_path();
+      }
+      Stmt::Try(stmt) => self.try_statement(stmt),
+      Stmt::While(stmt) => self.while_statement(stmt, labels),
+      Stmt::With(stmt) => {
+        self.expression(&stmt.obj);
+        self.statement(&stmt.body);
+      }
+      Stmt::Debugger(_) | Stmt::Empty(_) => {}
+    }
+  }
+
+  fn end_path(&mut self) {
+    self.has_effects = true;
+    self.current = UNREACHABLE;
+  }
+
+  fn do_while_statement(&mut self, stmt: &'a DoWhileStmt, labels: Vec<Atom>) {
+    let start = self.start_loop();
+    let next = self.label();
+    let exit = self.label();
+    self.body(&stmt.body, labels, exit, Next::Label(next));
+    self.add(next, self.current);
+    self.current = self.finish(next);
+    let truthy = self.label();
+    self.condition(&stmt.test, truthy, exit, false);
+    self.repeat_label(start, truthy);
+    self.finish_loop(start, exit);
+  }
+
+  fn for_statement(&mut self, stmt: &'a ForStmt, labels: Vec<Atom>) {
+    match &stmt.init {
+      Some(VarDeclOrExpr::Expr(init)) => self.expression(init),
+      Some(VarDeclOrExpr::VarDecl(var)) => var.decls.iter().for_each(|decl| self.variable(decl)),
+      None => {}
+    }
+    let start = self.start_loop();
+    let exit = self.label();
+    let next = self.label();
+    if let Some(test) = &stmt.test {
+      let truthy = self.label();
+      self.condition(test, truthy, exit, false);
+      self.current = self.finish(truthy);
+    }
+    self.body(&stmt.body, labels, exit, Next::Label(next));
+    self.add(next, self.current);
+    self.current = self.finish(next);
+    if let Some(update) = &stmt.update {
+      self.expression(update);
+    }
+    self.repeat(start, self.current);
+    self.finish_loop(start, exit);
+  }
+
+  /// `for...of` and `for...in` can skip the body or repeat it.
+  fn for_each(&mut self, left: &'a ForHead, right: &'a Expr, value: Assigned<'a>, body: &'a Stmt, labels: Vec<Atom>) {
+    self.expression(right);
+    let start = self.start_loop();
+    let exit = self.label();
+    self.add(exit, self.current);
+    match left {
+      ForHead::Pat(pat) => {
+        self.pattern(pat);
+        match &**pat {
+          Pat::Ident(id) => {
+            if let Some(id) = self.symbols.binding(self.block, id) {
+              self.assignment(Place::Id(id), value);
+            }
+          }
+          Pat::Expr(expr) => self.assignment(Place::Expr(expr), value),
+          pat => self.assign_pattern(Targets::Pat(pat), value),
+        }
+      }
+      ForHead::UsingDecl(using) => using.decls.iter().for_each(|decl| self.head(&decl.name)),
+      ForHead::VarDecl(var) => var.decls.iter().for_each(|decl| self.head(&decl.name)),
+    }
+    self.body(body, labels, exit, start.map_or(Next::Label(exit), Next::Loop));
+    self.repeat(start, self.current);
+    self.finish_loop(start, exit);
+  }
+
+  /// The declaration in the head of a loop.
+  fn head(&mut self, pat: &'a Pat) {
+    self.declare(pat);
+    self.pattern(pat);
+    self.declared(pat, true);
+  }
+
+  #[inline(never)]
+  fn if_statement(&mut self, mut stmt: &'a IfStmt) {
+    let label = self.label();
+    loop {
+      let truthy = self.label();
+      let falsy = self.label();
+      self.condition(&stmt.test, truthy, falsy, false);
+      self.current = self.finish(truthy);
+      self.statement(&stmt.cons);
+      self.add(label, self.current);
+      self.current = self.finish(falsy);
+      match stmt.alt.as_deref() {
+        Some(Stmt::If(alternate)) => stmt = alternate,
+        Some(alternate) => {
+          self.statement(alternate);
+          break;
+        }
+        None => break,
+      }
+    }
+    self.add(label, self.current);
+    self.current = self.finish(label);
+  }
+
+  fn switch(&mut self, stmt: &'a SwitchStmt) {
+    self.expression(&stmt.discriminant);
+    let (start, first_step) = (self.current, self.symbols.flow.steps.len());
+    let exit = self.label();
+    let switch = self.symbols.flow.switches.len();
+    self.symbols.flow.switches.push(Switch {
+      block: self.block,
+      stmt,
+    });
+    let mut found = vec![];
+    if matches!(stmt.discriminant.unwrap_parens(), Expr::Lit(Lit::Bool(value)) if value.value) {
+      let tests = stmt.cases.iter().filter_map(|case| case.test.as_deref());
+      tests.for_each(|test| self.tested(test, 0, &mut found));
+    } else {
+      self.tested(&stmt.discriminant, 0, &mut found);
+    }
+    let clause = |this: &mut Self, clauses| {
+      if start == UNREACHABLE {
+        return start;
+      }
+      let node = this.step(Event::Switch { switch, clauses }, start, UNREACHABLE);
+      for (id, part) in found.iter().cloned() {
+        this.symbols.flow.add_tested(id, part, node);
+      }
+      node
+    };
+    self.targets.push(Target {
+      is_block: false,
+      labels: vec![],
+      exit,
+      next: Next::None,
+    });
+    let mut previous = UNREACHABLE;
+    let mut first = 0;
+    for (index, case) in stmt.cases.iter().enumerate() {
+      self.current = start;
+      if let Some(test) = &case.test {
+        self.expression(test);
+      }
+      if case.cons.is_empty() && index + 1 < stmt.cases.len() {
+        self.current = previous;
+        continue;
+      }
+      // The previous clause can continue here.
+      let label = self.label_from(start, first_step);
+      let entry = if found.is_empty() {
+        start
+      } else {
+        clause(self, first..index + 1)
+      };
+      self.add(label, entry);
+      self.add(label, previous);
+      self.current = self.finish(label);
+      self.statements(&case.cons);
+      previous = self.current;
+      first = index + 1;
+    }
+    self.targets.pop();
+    self.add(exit, if stmt.cases.is_empty() { start } else { previous });
+    if stmt.cases.iter().all(|case| case.test.is_some()) {
+      let unmatched = clause(self, 0..0);
+      self.add(exit, unmatched);
+    }
+    self.current = self.finish(exit);
+  }
+
+  fn try_statement(&mut self, stmt: &'a TryStmt) {
+    let (before, first) = (self.current, self.symbols.flow.steps.len());
+    let normal = self.label();
+    let returned = self.label();
+    let return_target = self.return_target;
+    let exception_target = self.exception_target;
+    if stmt.finalizer.is_some() {
+      self.return_target = Some(returned);
+    }
+    let mut thrown = self.exceptions();
+    self.statements(&stmt.block.stmts);
+    self.add(normal, self.current);
+    if let Some(handler) = &stmt.handler {
+      self.current = self.finish(thrown);
+      thrown = self.exceptions();
+      if let Some(param) = &handler.param {
+        self.declare(param);
+        self.pattern(param);
+      }
+      self.statements(&handler.body.stmts);
+      self.add(normal, self.current);
+    }
+    self.return_target = return_target;
+    self.exception_target = exception_target;
+    let Some(finalizer) = &stmt.finalizer else {
+      self.current = self.finish(normal);
+      return;
+    };
+    let [normal, thrown, returned] = [normal, thrown, returned].map(|label| self.labels[label].paths.clone());
+    let mut paths = normal.clone();
+    paths.extend(&thrown);
+    paths.extend(&returned);
+    let label = if paths.is_empty() {
+      UNREACHABLE
+    } else {
+      self.step(Event::Branch(paths), before, first)
+    };
+    self.current = label;
+    self.statements(&finalizer.stmts);
+    let end = self.current;
+    if end == UNREACHABLE {
+      return;
+    }
+    let leave = |this: &mut Self, paths: Paths| this.step(Event::Reduced { label, paths, end }, before, first);
+    if let Some(target) = self.return_target
+      && !returned.is_empty()
+    {
+      let node = leave(self, returned);
+      self.add(target, node);
+    }
+    if let Some(target) = self.exception_target
+      && !thrown.is_empty()
+    {
+      let node = leave(self, thrown);
+      self.add(target, node);
+    }
+    self.current = if normal.is_empty() {
+      UNREACHABLE
+    } else {
+      leave(self, normal)
+    };
+  }
+
+  /// The label that each assignment from here on can lead to.
+  fn exceptions(&mut self) -> usize {
+    let label = self.label();
+    self.add(label, self.current);
+    self.symbols.flow.thrown.push(HashMap::new());
+    let index = self.symbols.flow.thrown.len() - 1;
+    self.labels[label].paths.thrown.push(index);
+    self.exception_target = Some(label);
+    label
+  }
+
+  fn while_statement(&mut self, stmt: &'a WhileStmt, labels: Vec<Atom>) {
+    let start = self.start_loop();
+    let exit = self.label();
+    let truthy = self.label();
+    self.condition(&stmt.test, truthy, exit, false);
+    self.current = self.finish(truthy);
+    self.body(&stmt.body, labels, exit, start.map_or(Next::Label(truthy), Next::Loop));
+    self.repeat(start, self.current);
+    self.finish_loop(start, exit);
+  }
+}
+
+/// Splits a chain such as `a && b && c`, which nests on the left, into its first operand and the others.
+pub(super) fn left_operands(mut expr: &Expr, is_logical: bool) -> (&Expr, Vec<(BinaryOp, &Expr)>) {
+  let mut operands = vec![];
+  while let Expr::Bin(bin) = expr
+    && bin.op.may_short_circuit() == is_logical
+  {
+    operands.push((bin.op, &*bin.right));
+    expr = &bin.left;
+  }
+  operands.reverse();
+  (expr, operands)
+}
+
+/// Whether a condition has several parts.
+fn is_logical(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Bin(bin) => bin.op.may_short_circuit(),
+    Expr::Unary(UnaryExpr {
+      op: UnaryOp::Bang, arg, ..
+    }) => is_logical(arg),
+    _ => false,
+  }
+}
+
+pub(super) fn is_logical_assignment(op: AssignOp) -> bool {
+  matches!(op, AssignOp::AndAssign | AssignOp::NullishAssign | AssignOp::OrAssign)
+}
+
+/// `void 0` removes a property instead of declaring it.
+fn is_void(mut value: &Expr) -> bool {
+  while let Expr::Assign(AssignExpr {
+    op: AssignOp::Assign,
+    right,
+    ..
+  }) = value
+  {
+    value = right;
+  }
+  matches!(value, Expr::Unary(UnaryExpr { op: UnaryOp::Void, arg, .. })
+    if matches!(&**arg, Expr::Lit(Lit::Num(value)) if value.value == 0.0))
+}
+
+/// The addresses of the names in type queries.
+#[derive(Default)]
+struct TypeQueries(Vec<usize>);
+
+impl Visit for TypeQueries {
+  fn visit_ts_type_query(&mut self, query: &TsTypeQuery) {
+    if let TsTypeQueryExpr::TsEntityName(name) = &query.expr_name {
+      self.0.push(address(crate::type_only::entity_root(name)));
+    }
+    query.visit_children_with(self);
+  }
+}

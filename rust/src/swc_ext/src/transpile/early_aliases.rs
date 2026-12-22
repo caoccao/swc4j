@@ -21,20 +21,23 @@
 //! TypeScript declares them with `var`, so an early read gives `undefined`.
 //! SWC uses `const`, for which it fails. A function declaration can run as
 //! soon as something refers to it, and any other code when it is reached.
+//! `eval()` can read each alias, so all of them then use `var`.
 
 use std::collections::{HashMap, HashSet};
 
-use swc_common::{BytePos, Span};
+use swc_common::{BytePos, Span, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
-use crate::type_only::entity_root;
+use crate::type_only::{entity_root, value_expr};
 
-#[derive(Default)]
 struct References {
+  unresolved: SyntaxContext,
   aliases: Vec<(Id, Span)>,
   /// The names that each function declaration uses, and the functions that each namespace exports.
   functions: HashMap<Id, HashSet<Id>>,
+  /// Whether some code can read any name, which `eval()` does.
+  has_eval: bool,
   /// The innermost function declaration.
   function: Option<Id>,
   /// The namespaces around the current position.
@@ -81,6 +84,16 @@ impl References {
 
 impl Visit for References {
   noop_visit_type!();
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    // Only a call by this name reads local variables. `(0, eval)()` does not.
+    if let Callee::Expr(callee) = &call.callee
+      && let Expr::Ident(id) = value_expr(callee)
+    {
+      self.has_eval |= id.sym == "eval" && id.ctxt == self.unresolved;
+    }
+    call.visit_children_with(self);
+  }
 
   fn visit_export_decl(&mut self, export: &ExportDecl) {
     // The name of the namespace also gives access to the function.
@@ -140,11 +153,22 @@ impl References {
 }
 
 /// The spans of the aliases that need `var`.
-pub(super) fn find(module: &Module) -> HashSet<Span> {
-  let mut references = References::default();
+pub(super) fn find(module: &Module, unresolved: SyntaxContext) -> HashSet<Span> {
+  let mut references = References {
+    unresolved,
+    aliases: vec![],
+    functions: HashMap::new(),
+    has_eval: false,
+    function: None,
+    namespaces: vec![],
+    uses: HashMap::new(),
+  };
   module.visit_with(&mut references);
   if references.aliases.is_empty() {
     return HashSet::new();
+  }
+  if references.has_eval {
+    return references.aliases.into_iter().map(|(_, span)| span).collect();
   }
   references.follow_calls();
   let uses = &references.uses;

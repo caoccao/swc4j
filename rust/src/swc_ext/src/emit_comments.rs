@@ -206,20 +206,48 @@ fn is_annotation(comment: &Comment) -> bool {
     .any(|prefix| text.split(prefix).skip(1).any(is_known))
 }
 
+/// Whether a comment is only the annotation that the JSX transform also adds.
+fn is_plain_pure(comment: &Comment) -> bool {
+  matches!(comment.text.trim(), "#__PURE__" | "@__PURE__")
+}
+
+/// The annotations of a file in the order of the source, with the start of the next token after each of them.
+pub(crate) fn annotated_positions<'a>(text: &str, comments: &'a [Comment]) -> Vec<(&'a Comment, Option<BytePos>)> {
+  if !comments.iter().any(is_annotation) {
+    return vec![];
+  }
+  let mut comments: Vec<_> = comments.iter().collect();
+  comments.sort_unstable_by_key(|comment| comment.span.lo);
+  // Start at the end, because the next token of a comment is the one of a comment right after it.
+  let mut next: HashMap<BytePos, Option<BytePos>> = HashMap::with_capacity(comments.len());
+  let mut found = vec![];
+  for comment in comments.into_iter().rev() {
+    let pos = comment.span.hi;
+    let rest = text.get(pos.0 as usize - 1..).unwrap_or_default();
+    let token = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let start = pos + BytePos((rest.len() - token.len()) as u32);
+    let start = match next.get(&start) {
+      Some(known) => *known,
+      None => (!token.is_empty()).then_some(start),
+    };
+    next.insert(comment.span.lo, start);
+    if is_annotation(comment) {
+      found.push((comment, start));
+    }
+  }
+  found.reverse();
+  found
+}
+
 /// Attaches the annotations of the source to the same code in the final
 /// program. Other code can start at the same position, such as the program
 /// itself or the function call of a namespace, so the kinds of the nodes count.
 pub(crate) fn place_annotations(
   source: &Program,
-  text: &str,
-  source_comments: &[Comment],
+  annotations: &[(&Comment, Option<BytePos>)],
   program: &Program,
   comments: &SingleThreadedComments,
 ) {
-  let annotations: Vec<_> = source_comments
-    .iter()
-    .filter(|comment| is_annotation(comment))
-    .collect();
   if annotations.is_empty() {
     return;
   }
@@ -232,29 +260,12 @@ pub(crate) fn place_annotations(
       });
     }
   }
-  let ends: HashMap<_, _> = source_comments
-    .iter()
-    .map(|comment| (comment.span.lo, comment.span.hi))
-    .collect();
-  // The next token after a comment, other comments and white space.
-  let next_token = |comment: &Comment| {
-    let mut pos = comment.span.hi;
-    loop {
-      let rest = text.get(pos.0 as usize - 1..)?;
-      let token = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-      pos = pos + BytePos((rest.len() - token.len()) as u32);
-      match ends.get(&pos) {
-        Some(end) => pos = *end,
-        None => return (!token.is_empty()).then_some(pos),
-      }
-    }
-  };
-  let targets: Vec<_> = annotations.into_iter().map(|c| (c, next_token(c))).collect();
-  let mut before = Annotated::new(targets.iter().filter_map(|(_, pos)| *pos));
+  let mut before = Annotated::new(annotations.iter().filter_map(|(_, pos)| *pos));
   source.visit_with(&mut before);
   let mut after = Annotated::new(before.kinds.keys().copied());
   program.visit_with(&mut after);
-  for (comment, pos) in targets {
+  let mut placed: HashMap<BytePos, Vec<Comment>> = HashMap::new();
+  for (comment, pos) in annotations {
     let Some(pos) = pos else { continue };
     let survives = |pos: &BytePos| match (before.kinds.get(pos), after.kinds.get(pos)) {
       (Some(before), Some(after)) => {
@@ -266,21 +277,23 @@ pub(crate) fn place_annotations(
       }
       _ => false,
     };
-    let Some(pos) = [Some(pos), before.moves.get(&pos).copied()]
-      .into_iter()
-      .flatten()
-      .find(survives)
-    else {
-      continue;
-    };
-    // The JSX transform adds an annotation of its own.
-    let is_known = comments.with_leading(pos, |list| {
-      let mut list = list.iter();
-      list.any(|known| known.span.is_dummy() && known.text.contains("__PURE__") && comment.text.contains("__PURE__"))
-    });
-    if !is_known {
-      comments.add_leading(pos, comment.clone());
+    let positions = [Some(*pos), before.moves.get(pos).copied()];
+    if let Some(pos) = positions.into_iter().flatten().find(survives) {
+      placed.entry(pos).or_default().push((*comment).clone());
     }
+  }
+  let (mut leading, _) = comments.borrow_all_mut();
+  for (pos, mut list) in placed {
+    let known = leading.entry(pos).or_default();
+    // The JSX transform adds an annotation of its own. Print one of them, and rather the one with more to say.
+    let is_generated = |comment: &Comment| comment.span.is_dummy() && comment.text.contains("__PURE__");
+    if known.iter().any(is_generated) {
+      list.retain(|comment| !is_plain_pure(comment));
+      if list.iter().any(|comment| comment.text.contains("__PURE__")) {
+        known.retain(|comment| !is_generated(comment));
+      }
+    }
+    known.extend(list);
   }
 }
 
@@ -353,6 +366,11 @@ fn declaration_kind(decl: &Decl) -> Option<Kind> {
 impl Visit for Annotated {
   noop_visit_type!();
 
+  fn visit_assign_pat_prop(&mut self, prop: &AssignPatProp) {
+    self.add(prop.key.span.lo, Kind::Key);
+    prop.visit_children_with(self);
+  }
+
   fn visit_binding_ident(&mut self, id: &BindingIdent) {
     self.add(id.span.lo, Kind::Binding);
   }
@@ -376,6 +394,17 @@ impl Visit for Annotated {
     expr.visit_children_with(self);
   }
 
+  fn visit_jsx_attr_name(&mut self, name: &JSXAttrName) {
+    self.add(name.span_lo(), Kind::Key);
+  }
+
+  fn visit_member_prop(&mut self, prop: &MemberProp) {
+    if let MemberProp::Ident(name) = prop {
+      self.add(name.span.lo, Kind::Key);
+    }
+    prop.visit_children_with(self);
+  }
+
   fn visit_module_decl(&mut self, decl: &ModuleDecl) {
     let pos = decl.span_lo();
     match decl {
@@ -394,9 +423,24 @@ impl Visit for Annotated {
     decl.visit_children_with(self);
   }
 
+  /// The name of a shorthand is also the one of the property.
+  fn visit_prop(&mut self, prop: &Prop) {
+    if let Prop::Shorthand(id) = prop {
+      self.add(id.span.lo, Kind::Key);
+    }
+    prop.visit_children_with(self);
+  }
+
   fn visit_prop_name(&mut self, name: &PropName) {
     self.add(name.span_lo(), Kind::Key);
     name.visit_children_with(self);
+  }
+
+  fn visit_super_prop(&mut self, prop: &SuperProp) {
+    if let SuperProp::Ident(name) = prop {
+      self.add(name.span.lo, Kind::Key);
+    }
+    prop.visit_children_with(self);
   }
 
   fn visit_stmt(&mut self, stmt: &Stmt) {

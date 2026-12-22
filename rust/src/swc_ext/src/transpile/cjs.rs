@@ -96,6 +96,7 @@ pub(crate) fn lower_assignments(
   module: &mut Module,
   unresolved: SyntaxContext,
   object: &Expr,
+  possible_values: &HashSet<Atom>,
 ) -> HashSet<&'static str> {
   let mut references = HashSet::new();
   let mut export_assignment = None;
@@ -123,7 +124,18 @@ pub(crate) fn lower_assignments(
       "exports".into(),
       span.shrink_to_lo(),
     );
-    module.body.push(assign(target, expr, span).into());
+    // Nothing is exported if the alias turns out to be only a type.
+    let value = expr.as_ident().filter(|id| possible_values.contains(&id.sym)).cloned();
+    let mut stmt = assign(target, expr, span);
+    if let Some(value) = value {
+      stmt = Stmt::If(IfStmt {
+        span,
+        test: Box::new(value.make_bin(BinaryOp::NotEqEq, *Expr::undefined(DUMMY_SP))),
+        cons: Box::new(stmt),
+        alt: None,
+      });
+    }
+    module.body.push(stmt.into());
   }
   references
 }
@@ -139,6 +151,7 @@ pub(crate) fn to_commonjs_script(
   mut references: HashSet<&'static str>,
   directives: usize,
   unresolved: SyntaxContext,
+  elements: &HashMap<SyntaxContext, (Span, bool)>,
 ) -> Result<Script, ParseDiagnosticsError> {
   let diagnostic = |kind, span: Span| {
     let error = ParseDiagnostic::new(kind, span_to_range(span), &source.specifier, &source.text);
@@ -219,7 +232,7 @@ pub(crate) fn to_commonjs_script(
       diagnostics.push(reserved_binding(binding, source));
     }
   }
-  let mut check = ModuleExpressions::default();
+  let mut check = ModuleExpressions::new(elements);
   body.visit_with(&mut check);
   for (feature, span) in check.errors {
     diagnostics.push(diagnostic(DiagnosticKind::ModuleOnly(feature), span));
@@ -278,8 +291,9 @@ fn namespace_spans(source: &ParsedSourceInner, exported: bool) -> HashMap<Atom, 
 pub(crate) fn check_script_import_meta(
   module: &Module,
   source: &ParsedSourceInner,
+  elements: &HashMap<SyntaxContext, (Span, bool)>,
 ) -> Result<(), ParseDiagnosticsError> {
-  let mut check = ModuleExpressions::default();
+  let mut check = ModuleExpressions::new(elements);
   module.visit_with(&mut check);
   if let Some((_, span)) = check.errors.into_iter().find(|(feature, _)| *feature == "import.meta") {
     return Err(ParseDiagnosticsError(vec![ParseDiagnostic::new(
@@ -292,13 +306,35 @@ pub(crate) fn check_script_import_meta(
   Ok(())
 }
 
-#[derive(Default)]
-struct ModuleExpressions {
+struct ModuleExpressions<'a> {
+  /// The calls of the JSX elements with a factory that only some positions allow.
+  elements: &'a HashMap<SyntaxContext, (Span, bool)>,
+  /// The element whose factory is being visited. The factory has no position of its own.
+  element: Option<Span>,
   in_function: bool,
   errors: Vec<(&'static str, Span)>,
 }
 
-impl Visit for ModuleExpressions {
+impl<'a> ModuleExpressions<'a> {
+  fn new(elements: &'a HashMap<SyntaxContext, (Span, bool)>) -> Self {
+    Self {
+      elements,
+      element: None,
+      in_function: false,
+      errors: vec![],
+    }
+  }
+
+  fn add(&mut self, feature: &'static str, span: Span) {
+    let span = self.element.unwrap_or(span);
+    // Each element has the same factory, so the first one is enough.
+    if self.element.is_none() || !self.errors.iter().any(|(known, _)| *known == feature) {
+      self.errors.push((feature, span));
+    }
+  }
+}
+
+impl Visit for ModuleExpressions<'_> {
   noop_visit_type!();
 
   fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
@@ -309,14 +345,26 @@ impl Visit for ModuleExpressions {
 
   fn visit_await_expr(&mut self, expr: &AwaitExpr) {
     if !self.in_function {
-      self.errors.push(("Top-level await", expr.span));
+      self.add("Top-level await", expr.span);
     }
     expr.visit_children_with(self);
   }
 
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    let Some(&(element, is_fragment)) = self.elements.get(&call.ctxt) else {
+      return call.visit_children_with(self);
+    };
+    let count = usize::from(is_fragment).min(call.args.len());
+    let parent = self.element.replace(element);
+    call.callee.visit_with(self);
+    call.args[..count].visit_with(self);
+    self.element = parent;
+    call.args[count..].visit_with(self);
+  }
+
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
     if stmt.is_await && !self.in_function {
-      self.errors.push(("Top-level for await", stmt.span));
+      self.add("Top-level for await", stmt.span);
     }
     stmt.visit_children_with(self);
   }
@@ -337,13 +385,13 @@ impl Visit for ModuleExpressions {
 
   fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
     if expr.kind == MetaPropKind::ImportMeta {
-      self.errors.push(("import.meta", expr.span));
+      self.add("import.meta", expr.span);
     }
   }
 
   fn visit_using_decl(&mut self, decl: &UsingDecl) {
     if decl.is_await && !self.in_function {
-      self.errors.push(("Top-level await using", decl.span));
+      self.add("Top-level await using", decl.span);
     }
     decl.visit_children_with(self);
   }
