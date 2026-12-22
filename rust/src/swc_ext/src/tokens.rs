@@ -27,7 +27,7 @@ use swc_ecma_parser::unstable::{Token, TokenAndSpan as SwcTokenAndSpan, TokenFla
 use swc_ecma_parser::{Context, SyntaxFlags};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use crate::skipped_lines::{own_start, own_text_offset};
+use crate::skipped_lines::{is_line_terminator, own_start, own_text_offset, skip_space};
 
 /// A captured token. Its kind and value come from swc's lexer, with a few
 /// tokens split or renamed so that they match the tokens that swc4j reports:
@@ -83,15 +83,25 @@ pub(crate) struct CapturingTokens<I> {
   inner: I,
   capture: bool,
   captured: Vec<Captured>,
+  /// Whether the parser sees no line break after `await`.
+  join_awaits: bool,
+  /// The starts of the tokens on another line than the `await` before them.
+  split_awaits: HashSet<BytePos>,
 }
 
 impl<I: Tokens> CapturingTokens<I> {
-  pub fn new(inner: I, capture: bool) -> Self {
+  pub fn new(inner: I, capture: bool, join_awaits: bool) -> Self {
     CapturingTokens {
       inner,
       capture,
       captured: vec![],
+      join_awaits,
+      split_awaits: HashSet::new(),
     }
+  }
+
+  pub fn has_split_await(&self) -> bool {
+    !self.split_awaits.is_empty()
   }
 
   pub fn take(&mut self) -> Vec<Captured> {
@@ -99,9 +109,27 @@ impl<I: Tokens> CapturingTokens<I> {
   }
 
   fn record(&mut self, next: SwcTokenAndSpan) -> SwcTokenAndSpan {
-    if !self.capture {
-      return next;
+    if self.capture {
+      self.capture(next);
     }
+    if next.token == Token::Await {
+      let end = next.span.hi;
+      let before = self.inner.read_string(Span::new(BytePos(1), next.span.lo));
+      let after = self.inner.read_string(Span::new(end, self.inner.end_pos()));
+      let space = &after[..skip_space(after, 0)];
+      // The name of a property ends an expression.
+      if space.contains(is_line_terminator) && !before.trim_end().ends_with('.') {
+        self.split_awaits.insert(end + BytePos(space.len() as u32));
+      }
+    }
+    let is_joined = self.join_awaits && self.split_awaits.contains(&next.span.lo);
+    SwcTokenAndSpan {
+      had_line_break: next.had_line_break && !is_joined,
+      ..next
+    }
+  }
+
+  fn capture(&mut self, next: SwcTokenAndSpan) {
     let mut span = next.span;
     while let Some(last) = self.captured.last().filter(|last| last.span.hi > next.span.lo) {
       span.lo = span.lo.min(last.span.lo);
@@ -115,7 +143,6 @@ impl<I: Tokens> CapturingTokens<I> {
         had_line_break: next.had_line_break,
       });
     }
-    next
   }
 
   /// The start of the own text of a token that starts at `start`.

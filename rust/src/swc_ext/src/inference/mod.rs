@@ -30,8 +30,8 @@ mod narrowing;
 mod types;
 
 pub(crate) use declarations::{
-  Base, Binding, Field, FunctionBody, Inference, Shape, TypeName, Value, Variable, VariableKind, pattern_annotation,
-  variable_names,
+  Base, Binding, Field, FunctionBody, Inference, Parameter, Shape, TypeName, Value, Variable, VariableKind,
+  pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
 pub(crate) use members::find_members;

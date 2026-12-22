@@ -26,7 +26,7 @@ use swc_ecma_utils::{ExprFactory, find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
-use crate::type_only::{entity_root, refers_to_type_only};
+use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
 /// Only the top-level items change:
@@ -298,19 +298,7 @@ fn intrinsic_syntax_error() -> Expr {
 pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl: bool) -> HashSet<Id> {
   let mut all_uses = Uses::default();
   let mut values = ValueUses::default();
-  let mut declared = vec![];
   for item in body {
-    match item {
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => declared.extend(declared_values(&export.decl)),
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
-        DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
-          declared.push(id.to_id());
-        }
-        _ => {}
-      },
-      ModuleItem::Stmt(Stmt::Decl(decl)) => declared.extend(declared_values(decl)),
-      _ => {}
-    }
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => continue,
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
@@ -350,23 +338,68 @@ pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl
     }
   }
   all_uses.ids.retain(|id| !values.ids.contains(id));
-  // An import can only share its name with a value of the file if it is a type.
-  all_uses.ids.extend(declared);
+  all_uses.ids.extend(declared_values(body));
   all_uses.ids
 }
 
-/// The names of the values that a declaration creates.
-fn declared_values(decl: &Decl) -> Vec<Id> {
+/// The names of the values that a file declares, including the ones that it expects to exist. An import can only share
+/// its name with one of them if it is a type.
+pub(crate) fn declared_values(body: &[ModuleItem]) -> HashSet<Id> {
+  let mut vars = HoistedVars(vec![]);
+  body.visit_with(&mut vars);
+  let mut names: HashSet<_> = vars.0.iter().map(Ident::to_id).collect();
+  for item in body {
+    match item {
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => names.extend(values_of(&export.decl)),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
+        DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) | DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
+          names.insert(id.to_id());
+        }
+        _ => {}
+      },
+      ModuleItem::Stmt(Stmt::Decl(decl)) => names.extend(values_of(decl)),
+      _ => {}
+    }
+  }
+  names
+}
+
+fn values_of(decl: &Decl) -> Vec<Id> {
   match decl {
-    Decl::Class(class) if !class.declare => vec![class.ident.to_id()],
-    Decl::Fn(function) if !function.declare => vec![function.ident.to_id()],
-    Decl::TsEnum(enumeration) if !enumeration.declare => vec![enumeration.id.to_id()],
-    Decl::TsModule(namespace) if crate::type_only::is_instantiated_namespace(namespace) => {
+    Decl::Class(class) => vec![class.ident.to_id()],
+    Decl::Fn(function) => vec![function.ident.to_id()],
+    Decl::TsEnum(enumeration) => vec![enumeration.id.to_id()],
+    Decl::TsModule(namespace) if namespace.body.as_ref().is_some_and(is_instantiated_namespace_body) => {
       namespace.id.as_ident().map(Ident::to_id).into_iter().collect()
     }
-    Decl::Var(var) if !var.declare => find_pat_ids(&var.decls),
-    _ => vec![],
+    Decl::Using(using) => find_pat_ids(&using.decls),
+    Decl::Var(var) => find_pat_ids(&var.decls),
+    Decl::TsInterface(_) | Decl::TsModule(_) | Decl::TsTypeAlias(_) => vec![],
   }
+}
+
+/// Removes the imports of types whose names belong to values of the file. SWC only sees the values that a module
+/// declares at its top level, not a `var` in a block.
+pub(crate) fn remove_shadowed_imports(module: &mut Module, emptied: EmptiedDeclarations) {
+  let has_imports = module.body.iter().any(|item| {
+    matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.type_only && !import.specifiers.is_empty())
+  });
+  if !has_imports {
+    return;
+  }
+  let names = declared_values(&module.body);
+  if names.is_empty() {
+    return;
+  }
+  module.body.retain_mut(|item| match item {
+    ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.type_only && !import.specifiers.is_empty() => {
+      import
+        .specifiers
+        .retain(|specifier| !names.contains(&specifier.local().to_id()));
+      !import.specifiers.is_empty() || emptied.keep_imports
+    }
+    _ => true,
+  });
 }
 
 /// The names in the code, including in types.

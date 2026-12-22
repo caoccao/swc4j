@@ -32,8 +32,8 @@ use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
-  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, Shape, TypeName, Value, Variable, VariableKind,
-  pattern_annotation, variable_names,
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, Parameter, Shape, TypeName, Value, Variable,
+  VariableKind, pattern_annotation, variable_names,
 };
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
@@ -52,11 +52,22 @@ pub(crate) struct ResolvedNames {
   pub types: HashSet<Atom>,
   pub merged_types: HashSet<Span>,
   pub properties: NamespaceProperties,
-  /// The last names of aliases such as `import V = A.x`, for which it is not known whether `x` has a value. A function
-  /// has some properties anyway, with these values.
-  pub possible_members: HashMap<Span, Option<Lit>>,
-  /// The top-level aliases that might have no value, and the ones that read the member for them.
-  pub possible_values: HashMap<Atom, Atom>,
+  /// The aliases such as `import V = A.x`, for which it is not known whether `x` has a value, by the positions of their
+  /// last names.
+  pub possible_aliases: HashMap<Span, PossibleAlias>,
+  /// The positions of the top-level ones.
+  pub possible_names: HashMap<Atom, Span>,
+}
+
+/// An alias that might be only a type.
+pub(crate) struct PossibleAlias {
+  /// The alias that reads the member, which is another one for `W` in `import V = A.x; import W = V`.
+  pub source: Span,
+  pub in_namespace: bool,
+  /// Whether the object is only declared, so that it might not exist.
+  pub is_ambient: bool,
+  /// The value of a member that a function has at first, although the program does not declare it.
+  pub built_in: Option<Lit>,
 }
 
 /// Associate each physical block with the shared receiver of its namespace, including dotted declarations.
@@ -75,15 +86,21 @@ struct Constructor {
   span: Span,
   /// The number of the arguments that it expects.
   length: usize,
+  is_ambient: bool,
+  is_class: bool,
 }
 
 impl NamespaceProperties {
-  /// The first value of a property that the receiver of a namespace block has, because it is a function. Its name has the
-  /// position of the declaration, because SWC can still rename it.
-  pub fn built_in(&self, block: Span, name: &Atom) -> Option<Lit> {
-    self.built_in_of(*self.blocks.get(&block)?, name)
+  /// The first value of a property that an export replaces, because the receiver of a namespace block has it as a
+  /// function. A class and a function in strict mode have no own `caller` and `arguments`, and the ones of other
+  /// functions cannot change, so an existing property with such a name receives an ordinary assignment.
+  pub fn replaced_built_in(&self, block: Span, name: &Atom) -> Option<Lit> {
+    let is_replaced = matches!(name.as_str(), "name" | "length");
+    is_replaced.then(|| self.built_in_of(*self.blocks.get(&block)?, name))?
   }
 
+  /// The first value of a property that a function has. Its name has the position of the declaration, because SWC can
+  /// still rename it.
   fn built_in_of(&self, scope: usize, name: &Atom) -> Option<Lit> {
     let constructor = self.constructors.get(&scope)?;
     match name.as_str() {
@@ -93,7 +110,7 @@ impl NamespaceProperties {
         Some(Str { span, ..name }.into())
       }
       "length" => Some(Number::from(constructor.length as f64).into()),
-      name if is_function_property(name) => Some(Null { span: DUMMY_SP }.into()),
+      name if is_function_property(name) && !constructor.is_class => Some(Null { span: DUMMY_SP }.into()),
       _ => None,
     }
   }
@@ -169,6 +186,8 @@ pub(crate) struct Symbols<'a> {
   possible_statics: HashSet<Key>,
   /// The types whose names may also belong to a member.
   possible_values: HashSet<Key>,
+  /// The aliases of such types that run before the object exists, so that they cannot have a value.
+  unreachable: HashMap<Key, Key>,
   pub flow: Graph<'a>,
   pub flow_types: FlowTypes,
   pub inference: Inference<'a>,
@@ -272,6 +291,17 @@ impl<'a> Symbols<'a> {
     let instance = self.new_scope();
     if let Some(params) = &class.type_params {
       self.inference.class_params.insert(scope, params);
+      let mut constructors = class.body.iter().filter_map(|member| match member {
+        ClassMember::Constructor(constructor) => Some(constructor),
+        _ => None,
+      });
+      let constructor = match (constructors.next(), constructors.next()) {
+        (Some(constructor), None) => Some(constructor.params.iter().map(Parameter::of_constructor).collect()),
+        (None, _) if class.super_class.is_none() => Some(vec![]),
+        _ => None,
+      };
+      let constructor = constructor.map(|params| (block, params));
+      self.inference.constructors.insert(scope, constructor);
     }
     let mut shapes = [Shape::default(), Shape::default()];
     if let Some(base) = class.super_class.as_deref()
@@ -307,6 +337,10 @@ impl<'a> Symbols<'a> {
           continue;
         }
         ClassMember::Method(method) => (&method.key, method.is_static),
+        ClassMember::TsIndexSignature(signature) => {
+          shapes[usize::from(!signature.is_static)].add_index(block, signature);
+          continue;
+        }
         _ => continue,
       };
       let shape = &mut shapes[usize::from(!is_static)];
@@ -366,14 +400,14 @@ impl<'a> Symbols<'a> {
             }
             DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => {
               let exports = self.value_scope(scope, id);
-              self.constructor(exports, id, class_length(class));
+              self.constructor(exports, id, class_length(class), ambient, true);
               self.class(block, exports, class);
             }
             DefaultDecl::Fn(FnExpr {
               ident: Some(id),
               function,
             }) => {
-              self.function(block, scope, id, FunctionBody::Function(function));
+              self.function(block, scope, id, FunctionBody::Function(function), ambient);
             }
             _ => {}
           }
@@ -449,7 +483,8 @@ impl<'a> Symbols<'a> {
         }
         Decl::Class(class) => {
           let exports = self.value_scope(scope, &class.ident);
-          self.constructor(exports, &class.ident, class_length(&class.class));
+          let is_ambient = ambient || class.declare;
+          self.constructor(exports, &class.ident, class_length(&class.class), is_ambient, true);
           self.class(block, exports, &class.class);
         }
         Decl::Fn(function) => {
@@ -458,6 +493,7 @@ impl<'a> Symbols<'a> {
             scope,
             &function.ident,
             FunctionBody::Function(&function.function),
+            ambient || function.declare,
           );
         }
         Decl::TsEnum(enumeration) => {
@@ -480,7 +516,7 @@ impl<'a> Symbols<'a> {
             if let (Pat::Ident(id), Some(function)) = (&decl.name, function)
               && id.type_ann.is_none()
             {
-              self.function(block, scope, id, function);
+              self.function(block, scope, id, function, false);
             } else {
               self.declarator(block, Some(scope), decl, variable_kind(var.kind, is_exported));
             }
@@ -513,17 +549,22 @@ impl<'a> Symbols<'a> {
     scope
   }
 
-  fn constructor(&mut self, scope: usize, id: &Ident, length: usize) {
-    let (name, span) = (id.sym.clone(), id.span);
-    let constructor = Constructor { name, span, length };
+  fn constructor(&mut self, scope: usize, id: &Ident, length: usize, is_ambient: bool, is_class: bool) {
+    let constructor = Constructor {
+      name: id.sym.clone(),
+      span: id.span,
+      length,
+      is_ambient,
+      is_class,
+    };
     self.properties.constructors.insert(scope, constructor);
   }
 
   /// The last declaration of an overloaded function is the one with a body.
-  fn function(&mut self, block: usize, scope: usize, id: &Ident, function: FunctionBody<'a>) {
+  fn function(&mut self, block: usize, scope: usize, id: &Ident, function: FunctionBody<'a>, is_ambient: bool) {
     let exports = self.value_scope(scope, id);
     self.functions.insert(exports, scope);
-    self.constructor(exports, id, expected_arguments(function.params()));
+    self.constructor(exports, id, expected_arguments(function.params()), is_ambient, false);
     self.inference.signature(block, exports, function);
   }
 
@@ -758,6 +799,8 @@ impl<'a> Symbols<'a> {
               .get(&key)
               .copied()
               .map_or(Target::Value, Target::Namespace)
+          } else if let Some(target) = self.unreachable.get(&key) {
+            Target::Type(target.clone())
           } else if let Some(known) = cache.get(&key) {
             known.clone()
           } else if let Some(Alias { block, path, .. }) = self.aliases.get(&key) {
@@ -1178,6 +1221,9 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
   let mut hoisted = HoistedVars(vec![]);
   body.visit_with(&mut hoisted);
   symbols.values.extend(hoisted.0.into_iter().map(|id| (0, id.sym)));
+  if !symbols.possible_values.is_empty() {
+    symbols.unreachable = symbols.find_unreachable();
+  }
   let mut cache = HashMap::new();
   let types = symbols
     .types
@@ -1187,21 +1233,31 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     .map(|key| key.1.clone())
     .collect();
   // Erasing an overlapping namespace also hides its nested types from SWC. Keep aliases of those types erased, even alongside a live alias of the namespace itself.
-  let (mut possible_members, mut possible_values) = (HashMap::new(), HashMap::new());
+  let (mut possible_aliases, mut possible_names) = (HashMap::new(), HashMap::new());
   if !merged.is_empty() {
+    let mut sources = HashMap::new();
     for (key, alias) in &symbols.aliases {
       match symbols.resolve(key.clone(), &mut cache) {
         Target::Type(_) if key.0 != 0 => {
           merged.insert(alias.id.span);
         }
-        Target::Possible(_) => {
+        Target::Possible(member) => {
           if key.0 == 0 {
-            possible_values.insert(key.1.clone(), symbols.first_alias(key));
+            possible_names.insert(key.1.clone(), alias.member);
           }
           // An exported alias of a namespace also exists only if its target does.
-          if let Some((scope, name)) = symbols.member_of(alias, &mut cache) {
-            possible_members.insert(alias.member, symbols.properties.built_in_of(scope, &name));
-          }
+          let (scope, name) = symbols.member_of(alias, &mut cache).unwrap_or(member);
+          let possible = PossibleAlias {
+            source: symbols.source(key, &mut sources),
+            in_namespace: key.0 != 0,
+            is_ambient: symbols
+              .properties
+              .constructors
+              .get(&scope)
+              .is_some_and(|constructor| constructor.is_ambient),
+            built_in: symbols.properties.built_in_of(scope, &name),
+          };
+          possible_aliases.insert(alias.member, possible);
         }
         _ => {}
       }
@@ -1211,23 +1267,48 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     types,
     merged_types: merged,
     properties: symbols.properties,
-    possible_members,
-    possible_values,
+    possible_aliases,
+    possible_names,
   }
 }
 
 impl Symbols<'_> {
-  /// The alias at the start of a chain such as `import V = A.x; import W = V`.
-  fn first_alias<'k>(&'k self, mut key: &'k Key) -> Atom {
-    let mut visited = HashSet::new();
-    while visited.insert(key)
-      && let Some(Alias { path, .. }) = self.aliases.get(key)
-      && let [name] = path.as_slice()
-      && let Some((next, _)) = self.aliases.get_key_value(&(0, name.clone()))
-    {
-      key = next;
-    }
-    key.1.clone()
+  /// The position of the alias at the start of a chain such as `import V = A.x; import W = V`. Each link is read once.
+  fn source(&self, key: &Key, sources: &mut HashMap<Key, Span>) -> Span {
+    let mut links = vec![];
+    let mut key = key.clone();
+    let source = loop {
+      if let Some(source) = sources.get(&key) {
+        break *source;
+      }
+      let Some(Alias {
+        block, member, path, ..
+      }) = self.aliases.get(&key)
+      else {
+        break links.last().map_or(DUMMY_SP, |(_, member)| *member);
+      };
+      // The alias itself ends a chain that is a circle.
+      sources.insert(key.clone(), *member);
+      links.push((key, *member));
+      let [name] = path.as_slice() else { break *member };
+      key = self.lookup(*block, name, false);
+    };
+    sources.extend(links.into_iter().map(|(key, _)| (key, source)));
+    source
+  }
+
+  /// The aliases that might read a member of a class, but before the class exists. The read would always fail, so the
+  /// program can only mean the type. Function declarations exist earlier than their position.
+  fn find_unreachable(&self) -> HashMap<Key, Key> {
+    let mut cache = HashMap::new();
+    let aliases = self.aliases.iter().filter_map(|(key, alias)| {
+      let member = self.member_of(alias, &mut cache)?;
+      let owner = self.properties.constructors.get(&member.0)?;
+      let is_hoisted = !owner.is_class && alias.path.len() == 2;
+      let is_early = !owner.is_ambient && !is_hoisted && alias.member.lo < owner.span.lo;
+      (is_early && self.possible_values.contains(&member)).then(|| (key.clone(), member))
+    });
+    aliases.collect()
   }
 
   /// The member of a namespace, class or function that an alias names directly.
@@ -1248,7 +1329,7 @@ impl Symbols<'_> {
 
   /// A program can only use an alias as a value if its target is one. This settles the names that the inference does not know.
   fn add_used_types(&mut self, body: &[ModuleItem]) {
-    if self.computed_statics.is_empty() {
+    if self.computed_statics.is_empty() && self.unknown_statics.is_empty() && self.possible_statics.is_empty() {
       return;
     }
     let mut uses = ValueUses::new(self);
@@ -1257,7 +1338,9 @@ impl Symbols<'_> {
     let mut types = vec![];
     for key in used {
       if let Target::Type(target) = self.resolve(key, &mut cache)
-        && self.computed_statics.contains(&target.0)
+        && (self.computed_statics.contains(&target.0)
+          || self.unknown_statics.contains(&target.0)
+          || self.possible_statics.contains(&target))
       {
         types.push(target);
       }
@@ -1295,6 +1378,41 @@ fn test_alias_cache() {
       }
     }
     assert_eq!(cache.len(), 4000);
+  }
+}
+
+/// The first alias of a chain is found once for all of its links, also if the chain is a circle.
+#[test]
+fn test_alias_sources() {
+  let id = Ident::new("V".into(), DUMMY_SP, SyntaxContext::empty());
+  let span = |n: u32| Span::new(swc_common::BytePos(n + 1), swc_common::BytePos(n + 2));
+  let count = 4000;
+  for is_circle in [false, true] {
+    let mut symbols = Symbols::default();
+    for n in 0..count {
+      let path = match n {
+        0 if is_circle => vec![format!("V{}", count - 1)],
+        0 => vec!["F".into(), "x".into()],
+        n => vec![format!("V{}", n - 1)],
+      };
+      let alias = Alias {
+        block: 0,
+        id: &id,
+        member: span(n),
+        path: path.into_iter().map(Atom::from).collect(),
+      };
+      symbols.aliases.insert((0, format!("V{n}").into()), alias);
+    }
+    let mut sources = HashMap::new();
+    let last = (0, Atom::from(format!("V{}", count - 1)));
+    let first = symbols.source(&last, &mut sources);
+    assert_eq!(first, span(if is_circle { count - 1 } else { 0 }));
+    assert_eq!(sources.len(), count as usize);
+    symbols.aliases.clear();
+    for n in 0..count {
+      let source = symbols.source(&(0, format!("V{n}").into()), &mut sources);
+      assert_eq!(source, first);
+    }
   }
 }
 

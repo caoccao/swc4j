@@ -17,6 +17,7 @@
 
 use std::fmt::Write;
 
+use swc_common::util::take::Take;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_utils::number::ToJsString;
@@ -38,6 +39,30 @@ pub(crate) fn prepare_for_emit(
   };
   program.visit_mut_with(&mut literals);
   literals.error.map_or(Ok(()), Err)
+}
+
+/// Whether SWC prints a base class without the parentheses that it needs.
+pub(crate) fn is_bare_base(base: &Expr) -> bool {
+  matches!(base, Expr::Arrow(_) | Expr::Update(_))
+}
+
+/// `class A extends (() => {}) {}` always fails at runtime, but the code around it can still run.
+pub(crate) struct BaseClassParens;
+
+impl VisitMut for BaseClassParens {
+  fn visit_mut_class(&mut self, class: &mut Class) {
+    class.visit_mut_children_with(self);
+    if let Some(base) = &mut class.super_class
+      && is_bare_base(base)
+    {
+      let expr = base.take();
+      **base = ParenExpr {
+        span: expr.span(),
+        expr,
+      }
+      .into();
+    }
+  }
 }
 
 struct EmitLiterals {

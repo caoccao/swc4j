@@ -3831,7 +3831,7 @@ fn test_namespace_merged_aliases_and_empty_statements() {
     for (declaration, expected) in [
       (
         "import m = require('m'); class A {static [m.k]() {}}",
-        "const _own = Object.getOwnPropertyDescriptor(A, \"y\"), V = _own ? A.y : void 0;\nif (_own) module.exports = V;",
+        "const _object = A, _own = Object.getOwnPropertyDescriptor(_object, \"y\"), V = _own ? _object.y : void 0;\nif (_own) module.exports = V;",
       ),
       (
         "class P{static y=0;} class A extends P {static y=42}",
@@ -4519,21 +4519,61 @@ fn test_variable_imports_of_types_with_local_values() {
     ("enum P {a} f(P);", "var P ="),
     ("export namespace P {export const x = 1} f(P);", "var P;"),
     ("const {a: [P]} = f(P);", "[P]"),
+    // A `var` in a block belongs to the module.
+    ("if (true) {var P: P = 1} f(P);", "var P = 1;"),
+    ("for (var P: P = 1;;) f(P);", "var P = 1;"),
+    ("try {} catch {var P: P = 1} f(P);", "var P = 1;"),
+    ("l: switch (1) {case 1: var [P]: P[] = [1]} f(P);", "var [P] = "),
+    ("using P: P = r; f(P);", "using P = r;"),
+    ("await using P: P = r; f(P);", "await using P = r;"),
+    // The value exists elsewhere.
+    ("declare const P: P; f(P);", "f(P);"),
+    ("declare function P(x: P): P; f(P);", "f(P);"),
+    ("declare namespace P {const a: P} f(P);", "f(P);"),
+    ("export declare let P: P; f(P);", "f(P);"),
   ] {
     for import in ["{P}", "P", "* as P"] {
-      let options = TranspileOptions {
-        var_decl_imports: true,
-        ..Default::default()
-      };
-      let js = transpile(
-        "a.ts",
-        MediaType::TypeScript,
-        &format!("import {import} from './p'; {code}"),
-        options,
-      );
-      assert!(js.contains(expected) && !js.contains("./p"), "{js}");
+      for var_decl_imports in [false, true] {
+        let options = TranspileOptions {
+          var_decl_imports,
+          ..Default::default()
+        };
+        let js = transpile(
+          "a.ts",
+          MediaType::TypeScript,
+          &format!("import {import} from './p'; {code}"),
+          options,
+        );
+        assert!(js.contains(expected) && !js.contains("./p"), "{js}");
+      }
     }
   }
+  // Variables of other scopes do not matter.
+  for code in [
+    "{let P = 1} f(P);",
+    "(() => {var P = 1})(); f(P);",
+    "class C {static {var P = 1}} f(P);",
+    "namespace N {export declare const P: number} f(P);",
+  ] {
+    let js = transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("import {{P}} from './p'; {code}"),
+      Default::default(),
+    );
+    assert!(js.contains("import { P } from './p';"), "{js}");
+  }
+  let options = TranspileOptions {
+    imports_not_used_as_values: ImportsNotUsedAsValues::Preserve,
+    ..Default::default()
+  };
+  let js = transpile(
+    "a.ts",
+    MediaType::TypeScript,
+    "import {P} from './p'; {var P: P = 1}",
+    options,
+  );
+  assert!(js.starts_with("import './p';"), "{js}");
 }
 
 #[test]
@@ -4949,7 +4989,7 @@ fn test_alias_with_declared_and_unknown_members() {
     let js = run(&format!("{class} {types} import V = A.x; import W = V; export = W;"));
     assert!(
       js.contains(
-        "const _own = Object.getOwnPropertyDescriptor(A, \"x\"), V = _own ? A.x : void 0;\nconst W = V;\nif (_own) module.exports = W;"
+        "const _object = A, _own = Object.getOwnPropertyDescriptor(_object, \"x\"), V = _own ? _object.x : void 0;\nconst W = V;\nif (_own) module.exports = W;"
       ),
       "{js}"
     );
@@ -4957,7 +4997,7 @@ fn test_alias_with_declared_and_unknown_members() {
     if !class.contains("require") {
       let js = run(&format!("{class} {types} import V = A.x; export default V;"));
       assert!(
-        js.contains("\"x\") ? A.x : void 0;") && js.contains("export default V;"),
+        js.contains("\"x\") ? _object.x : void 0)(A);") && js.contains("export default V;"),
         "{js}"
       );
     }
@@ -5003,13 +5043,29 @@ fn test_alias_with_declared_and_unknown_members() {
     }
   }
   // Each function has a name, so an own property is not enough.
-  for (name, value) in [("name", "\"A\""), ("length", "2"), ("caller", "null")] {
+  let class = "class A {constructor(a, private b, c = 1) {} static [m.k]() {}}";
+  let function = "function A(a, b, c = 1) {} A[m.k] = 1;";
+  for (declaration, name, value) in [
+    (class, "name", Some("\"A\"")),
+    (class, "length", Some("2")),
+    // A class has no such property at first.
+    (class, "caller", None),
+    (function, "length", Some("2")),
+    (function, "caller", Some("null")),
+  ] {
     let js = run(&format!(
-      "import m = require('m'); class A {{constructor(a, private b, c = 1) {{}} static [m.k]() {{}}}} namespace A {{export interface {name} {{}}}} import V = A.{name}; export = V;"
+      "import m = require('m'); {declaration} namespace A {{export interface {name} {{}}}} import V = A.{name}; export = V;"
     ));
+    let own = format!("Object.getOwnPropertyDescriptor(_object, \"{name}\")");
+    let test = match value {
+      Some(value) => format!(
+        "((own)=>own && (Object.setPrototypeOf(own, null).value !== {value} || own.writable || own.enumerable))({own})"
+      ),
+      None => own,
+    };
     assert!(
       js.contains(&format!(
-        "((own)=>own && (Object.setPrototypeOf(own, null).value !== {value} || own.writable || own.enumerable))(Object.getOwnPropertyDescriptor(A, \"{name}\")), V = _own ? A.{name} : void 0;"
+        "const _object = A, _own = {test}, V = _own ? _object.{name} : void 0;"
       )),
       "{js}"
     );
@@ -5640,7 +5696,6 @@ fn test_jsx_factories_in_lowered_code() {
     ("obj.#p", &legacy, "class A {#p; @d($) m() {}}"),
     ("obj.#p", &legacy, "class A {#p; @d($) f = 1}"),
     ("obj.#p", &legacy, "class A {#p; constructor(@d($) a) {}}"),
-    ("obj.#p", &DecoratorsTranspileOption::Ecma, "class A {#p; [f($)] = 1}"),
   ] {
     let js = run(factory, decorators, ModuleKind::Esm, &code.replace('$', "<C/>"));
     let position = format!("a.tsx:1:{}", code.find('$').unwrap() + 1);
@@ -5661,6 +5716,11 @@ fn test_jsx_factories_in_lowered_code() {
       let js = run(factory, decorators, ModuleKind::Esm, code);
       assert!(!js.starts_with("error") && !js.contains("render"), "{js}");
     }
+  }
+  // The computed keys stay in the class, whose private names they can use.
+  for code in ["class A {#p; [f(<C/>)] = 1}", "class A {#p; @d [f(<C/>)] = 1}"] {
+    let js = run("obj.#p", &DecoratorsTranspileOption::Ecma, ModuleKind::Esm, code);
+    assert!(js.contains("f(obj.#p(C, null))"), "{js}");
   }
   // The parameters of an arrow function follow the rules of the function around it.
   for (code, valid) in [
@@ -6207,6 +6267,14 @@ fn test_jsx_directives_with_descriptions() {
     "h == x note",
     "h | x",
     "h ? x : y",
+    "h ? x : y note",
+    "h ? (x) : y (see README)",
+    "h ((((((((((x))))))))))",
+    "h (((((((((((x))))))))))) note",
+    "h [[[[[[[[[[[[x]]]]]]]]]]]] note",
+    "h (\")\") note",
+    "h (x) (see README)",
+    "h ? x : y (f (see README))",
   ] {
     let js = run(directive);
     assert!(js.starts_with("error: Invalid @jsx factory expression"), "{js}");
@@ -6224,6 +6292,9 @@ fn test_jsx_directives_with_descriptions() {
     "h | the factory",
     "h & the fragment",
     "h ? maybe",
+    "h ? see the docs : README",
+    "h (((((((((((see README)))))))))))",
+    "h [a (b] c)",
     "h in this file",
     "h - the factory",
     "h // the factory",
@@ -6582,6 +6653,16 @@ fn test_await_in_scripts_with_jsx_runtime_import() {
     "await (p, q);",
     "await + x * 2 - y;",
     "await - x;",
+    "await (p).x++;",
+    "a = 1 + await + x;",
+    "typeof await + x;",
+    "2 * await - x;",
+    "await /x/g;",
+    "await /[/]/.source;",
+    "const a = await\n++x;",
+    "const a = await // comment\r\n  p;",
+    "f(await\n  (p), 1);",
+    "await (p, q).r?.();",
     "f(await (await (p)));",
     "const o = { [await (p)]: await (q), m() {} };",
     "class A { [await (1)]() {} static [await (2)] = 1; }",
@@ -6606,7 +6687,7 @@ fn test_await_in_scripts_with_jsx_runtime_import() {
     ("await.x;", "1:1"),
     ("new await (p);", "1:5"),
     ("await (p).x = 1;", "1:1"),
-    ("await (p).x++;", "1:1"),
+    ("--await (p).x;", "1:3"),
     ("[await (p).x] = [1];", "1:2"),
     ("class A extends await (B) {}", "1:17"),
     ("var await = 1;", "1:5"),
@@ -6648,7 +6729,62 @@ fn test_await_in_scripts_with_jsx_runtime_import() {
       assert_eq!(!var_decl_imports, js.starts_with("error:"), "{js}");
     }
   }
+  // Code that needs a function around it cannot become a module.
+  for (code, message, position) in [
+    ("return <C/>;", "A 'return' statement outside of a function", "1:1"),
+    (
+      "const f = () => new.target; <C/>;",
+      "'new.target' outside of a function",
+      "1:17",
+    ),
+  ] {
+    for options in runtimes() {
+      let var_decl_imports = options.var_decl_imports;
+      let js = run(code, options);
+      assert_eq!(
+        !var_decl_imports,
+        js.contains(&format!(
+          "{message} is not allowed in an ES module, and the import of the JSX runtime"
+        )) && js.ends_with(&format!("a.jsx:{position}")),
+        "{js}"
+      );
+    }
+  }
+  // The default values of an arrow function follow the rules of the code around it.
+  for code in ["const f = (a = await(p)) => a;", "const f = ({ a = await(p) }) => a;"] {
+    for options in runtimes() {
+      let js = run(code, options);
+      assert!(js.contains("'await' is not possible here"), "{js}");
+    }
+  }
+  // An annotation stays with the call that it describes.
+  for (code, expected) in [
+    ("await(/*#__PURE__*/f(), g());", "await (/*#__PURE__*/ f(), g());"),
+    ("await(f(), /*#__PURE__*/g());", "await (f(), /*#__PURE__*/ g());"),
+    ("await(/*#__NOINLINE__*/f());", "await /*#__NOINLINE__*/ f();"),
+  ] {
+    let options = runtimes().next().unwrap();
+    let code = format!("{code} <C/>;");
+    let emit = EmitOptions {
+      inline_sources: false,
+      remove_comments: false,
+      source_map: SourceMapOption::None,
+    };
+    let js = transpile_with("a.jsx", MediaType::Jsx, &code, options, emit);
+    assert!(js.contains(expected), "{js}");
+  }
+  // Type arguments do not end the operand.
+  for options in runtimes() {
+    let code = "const r = await (f)<number>?.(); <C/>;";
+    let js = transpile("a.tsx", MediaType::Tsx, code, options);
+    assert!(js.contains("const r = await f?.();"), "{js}");
+  }
   // SWC stores a script with an alias as a module.
+  for runtime in runtimes() {
+    let code = "namespace N { export const a = f(); } import K = N.a; const r = await (K).x; <C/>;";
+    let js = transpile("a.tsx", MediaType::Tsx, code, runtime);
+    assert!(js.contains("const r = await K.x;"), "{js}");
+  }
   for runtime in runtimes() {
     let js = transpile(
       "a.tsx",
@@ -6798,6 +6934,55 @@ fn test_invalid_programs() {
     ("const [...a, b] = c;", "Rest element", "1:8"),
     ("/a/gg;", "regular expression flag", "1:1"),
     ("`\\8`;", "A template cannot have", "1:2"),
+    // The directive of a function applies to its name.
+    ("function yield() { 'use strict'; }", "The name 'yield'", "1:10"),
+    (
+      "(function implements() { 'use strict'; });",
+      "The name 'implements'",
+      "1:11",
+    ),
+    ("class A { get constructor() {} }", "A constructor cannot be", "1:15"),
+    ("class A { set 'constructor'(v) {} }", "A constructor cannot be", "1:15"),
+    ("class A { *constructor() {} }", "A constructor cannot be", "1:12"),
+    ("function f(...a, b) {}", "A rest parameter", "1:12"),
+    ("(...a, b) => 1;", "A rest parameter", "1:2"),
+    ("async (x, ...a, ...b) => 1;", "A rest parameter", "1:11"),
+    ("({ m(...a, b) {} });", "A rest parameter", "1:6"),
+    // The parameters of a function and the fields of a class cannot wait.
+    ("async function f(x = await 1) {}", "'await' is not possible", "1:22"),
+    ("async (x = await 1) => {};", "'await' is not possible", "1:12"),
+    (
+      "async function f() { (x = await 1) => x; }",
+      "'await' is not possible",
+      "1:27",
+    ),
+    ("class A { static { await(1); } }", "'await'", "1:20"),
+    ("function* g() { (x = yield) => x; }", "'yield'", "1:22"),
+    // A declaration needs a block around it.
+    ("if (a) class A {}", "A declaration needs a block", "1:8"),
+    ("if (a) b; else class A {}", "A declaration needs a block", "1:16"),
+    ("while (a) class A {}", "A declaration needs a block", "1:11"),
+    ("do class A {} while (a);", "A declaration needs a block", "1:4"),
+    (
+      "for (const a in b) l: function f() {}",
+      "A declaration needs a block",
+      "1:23",
+    ),
+    ("with (a) class A {}", "A declaration needs a block", "1:10"),
+    ("l: class A {}", "A declaration needs a block", "1:4"),
+    (
+      "switch (1) { case 1: using a = b; }",
+      "A 'using' declaration needs a block",
+      "1:22",
+    ),
+    ("for (var [a] = 1 in b) ;", "An initial value", "1:16"),
+    ("class A { static { return; } }", "'return'", "1:20"),
+    ("class A { static { arguments; } }", "'arguments'", "1:20"),
+    ("class A { x = () => arguments; }", "'arguments'", "1:21"),
+    ("for (;;) { () => { break; }; }", "'break'", "1:20"),
+    ("l: { continue l; }", "'continue'", "1:6"),
+    ("while (a) { class A { static { continue; } } }", "'continue'", "1:32"),
+    ("var \\u0062reak = 1;", "The keyword 'break'", "1:5"),
   ] {
     let js = run(code);
     assert!(
@@ -6828,9 +7013,47 @@ fn test_invalid_programs() {
     "String.raw`\\1 \\u`; f`\\8`;",
     "for (var i = 0 in {}) ;",
     "export { x as static, x as await, x as let }; let x; export * as default from 'm';",
+    "function yield() {} (function implements() {}); function f(...a) {} ((a, ...b) => 1); ({ m(...[a, b]) {} });",
+    "class A { static get constructor() {} static *constructor2() {} get ['constructor']() {} }",
+    "async function f(x = async () => await 1) { await x; class A { [await 1]() {} } for await (const y of x) ; }",
+    "function* g() { yield; class A { [yield]() {} } function* h(x = function* () { yield; }) {} }",
+    "async () => { await 1; }; async function f() { return () => async () => await 1; }",
+    "if (a) { class A {} } while (a) { const b = 1; } l: { class A {} } switch (1) { case 1: { using a = b; } }",
+    "for (;;) var x = 1; if (a) var y = 1; while (a) var z; l: var w; do var v = 1; while (a);",
+    "if (a) function f() {} l: function g() {} l: for (;;) { while (a) { continue l; } break l; }",
+    "class A { static { (function () { return arguments; })(); for (;;) { break; } x: { break x; } } }",
+    "return; new.target; () => new.target; function f() { return new.target; }",
+    "class A { x = new.target; static { new.target; } constructor() { return; } }",
+    "switch (1) { case 1: break; } for (const a of b) { switch (a) { case 1: continue; } }",
   ] {
     let js = run(code);
     assert!(!js.starts_with("error:"), "{code}\n{js}");
+  }
+  // A module has no function around it, but the body of an async function has one.
+  for (code, message, position) in [
+    (
+      "import 'a'; return;",
+      "A 'return' statement outside of a function",
+      "1:13",
+    ),
+    ("import 'a'; new.target;", "'new.target' outside of a function", "1:13"),
+    (
+      "import 'a'; () => { new.target; };",
+      "'new.target' outside of a function",
+      "1:21",
+    ),
+  ] {
+    let js = run(code);
+    assert!(
+      js.contains(message) && js.ends_with(&format!("at file:///a.js:{position}")),
+      "{js}"
+    );
+    let options = TranspileOptions {
+      var_decl_imports: true,
+      ..Default::default()
+    };
+    let js = transpile("a.js", MediaType::JavaScript, code, options);
+    assert!(!js.starts_with("error:"), "{js}");
   }
   // TypeScript code would only lose the import.
   let js = transpile(
@@ -6852,6 +7075,9 @@ fn test_invalid_programs() {
     "declare namespace N { let a: any; const b: any; let static: any; } declare const x: any; declare const x2; f();",
     "abstract class A { abstract get x(): any; abstract set x(v); abstract m(): void; abstract m(a: any): void; }",
     "class A { m(@d(await f()) a: any) {} }",
+    "function f(...a: any[], b: any): void; function f(...a: any[]) {} type T = (...a: any[], b: any) => void;",
+    "(a: (...a: any[], b: any) => void) => 1; interface I { m(...a: any[], b: any): void; new (...a: any[], b: any): I; }",
+    "if (f) interface I {} declare class C { get constructor(): any; }",
   ] {
     let options = TranspileOptions {
       decorators: DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
@@ -6871,4 +7097,166 @@ fn test_jsx_preserves_reserved_element_names() {
     Default::default(),
   );
   assert!(js.contains("<static let=\"1\"><public/></static>"), "{js}");
+}
+
+#[test]
+fn test_ecma_decorators_keep_classes_in_place() {
+  let run = |media_type, code: &str| {
+    let options = TranspileOptions {
+      decorators: DecoratorsTranspileOption::Ecma,
+      ..Default::default()
+    };
+    let js = transpile("a", media_type, code, options);
+    assert!(!js.starts_with("error"), "{code}\n{js}");
+    js
+  };
+  // Without decorators and accessors, nothing changes.
+  for code in [
+    "const f = (k)=>class {\n    [k()]() {}\n    \"a b\"() {}\n    1 = 1;\n    [x, y]() {}\n  };\n",
+    "async function f() {\n  return async (k)=>class {\n      [await k]() {}\n    };\n}\n",
+  ] {
+    let code = code.replace("[x, y]", "[(x, y)]");
+    assert_eq!(code, run(MediaType::JavaScript, &code));
+  }
+  // The keys of other classes stay the same, too.
+  let code = "class A { [a()]() {} 'b c' = 1; 2() {} [d]() {} } class B { @e() m() {} }";
+  let js = run(MediaType::JavaScript, code);
+  assert!(
+    js.contains("class A {\n  [a()]() {}\n  'b c' = 1;\n  2() {}\n  [d]() {}\n}")
+      && js.contains("[(_dec = e(), \"m\")]() {}"),
+    "{js}"
+  );
+  for (code, expected) in [
+    // A name that never changes needs no variable.
+    ("class A { @d m() {} }", &["        d,\n", "  m() {}"][..]),
+    (
+      "let d; class A { @d m() {} [d = 1]() {} }",
+      &["[(_dec = d, \"m\")]() {}", "[d = 1]() {}"],
+    ),
+    // The last key also evaluates the decorators of private members after it.
+    (
+      "class A { [k()]() {} @d() #x; }",
+      &["[(_computedKey = _to_property_key(k()), _dec = d(), _computedKey)]() {}"],
+    ),
+    ("class A { 1() {} @d() #x; }", &["[(_dec = d(), \"1\")]() {}"]),
+    (
+      "class A { @d() #x; }",
+      &["static [(_dec = d(), \"_\")];", "delete this._;"],
+    ),
+    // SWC moves the static fields to another class, which runs later.
+    (
+      "@d class A { @e() static [k()] = 1; m() {} }",
+      &["[(_dec = e(), _computedKey = _to_property_key(k()), \"m\")]() {}"],
+    ),
+    (
+      "class A { accessor [k()] = 1; }",
+      &["get [_computedKey = _to_property_key(k())]()", "set [_computedKey](_v)"],
+    ),
+    // Each evaluation of a class has its own variables.
+    ("const f = () => class { @d m() {} };", &["()=>{\n  var _initProto;"]),
+    (
+      "function f(a = class { @d m() {} }) {}",
+      &["(()=>{\n  var _initProto;", "[\"a\"]: class"],
+    ),
+    (
+      "class A { b = class { @d m() {} }; }",
+      &["var _initProto;", "[\"b\"]: class"],
+    ),
+    (
+      "for (;;) { class A { @d m() {} } }",
+      &["{\n  let _initProto;\n  class A"],
+    ),
+    ("for (;;) f(class { @d m() {} });", &["{\n  let _initProto;\n  f(class"]),
+    // Names stay.
+    ("const A = @d class {};", &["[\"A\"]: class"]),
+    (
+      "class A { @d m() {} f = () => 1; }",
+      &["f = (_initProto(this), ({\n    [\"f\"]: ()=>1\n  })[\"f\"]);"],
+    ),
+    (
+      "class A { @d m() {} [a()] = class { [b()]() {} }; }",
+      &[
+        "[_computedKey = _to_property_key(a())] = (_initProto(this), ({\n    [_computedKey]: class {\n      [b()]() {}",
+      ],
+    ),
+  ] {
+    let js = run(MediaType::JavaScript, code);
+    for expected in expected {
+      assert!(js.contains(expected), "{code} {expected}\n{js}");
+    }
+    assert_javascript(&js);
+  }
+  // Types have no code.
+  let js = run(
+    MediaType::TypeScript,
+    "class A { declare [a()]: 1; @d() m(): void {} m2(): void; m2() {} [b()]?: number; } export default @d class {}",
+  );
+  assert!(
+    !js.contains("a()") && js.contains("[b()];") && js.contains("class _default"),
+    "{js}"
+  );
+}
+
+#[test]
+fn test_base_classes() {
+  let run = |code: &str| transpile("a.js", MediaType::JavaScript, code, Default::default());
+  for (code, expected) in [
+    ("class A extends (() => {}) {}", "class A extends (()=>{}) {"),
+    ("(class extends (async (x) => x) {});", "extends (async (x)=>x) {"),
+    ("class A extends (a++) {}", "class A extends (a++) {"),
+    // The name of an expression also belongs to its base class.
+    (
+      "var A; f(class A extends f(() => A) { m() { return A; } });",
+      "class A extends f(()=>A) {",
+    ),
+    (
+      "var A; f(class A extends f((A) => A, function A() { A; }) { m() { return A; } });",
+      "extends f((A)=>A, function A() {\n  A;\n}) {",
+    ),
+  ] {
+    let js = run(code);
+    assert!(js.contains(expected), "{js}");
+  }
+}
+
+/// The text of a script is read again if its output becomes a module, which would undo the changes of a plugin.
+#[test]
+fn test_await_in_scripts_with_plugins() {
+  use swc_ext::swc::ast::{EmptyStmt, Program, Stmt};
+  let run = |is_changed: bool, code: &str| {
+    let params = ParseParams::new(
+      ModuleSpecifier::parse("file:///a.jsx").unwrap(),
+      code.into(),
+      MediaType::Jsx,
+    );
+    let plugin = |mut program: Program, _: &str| {
+      if is_changed && let Program::Script(script) = &mut program {
+        script.body.push(Stmt::Empty(EmptyStmt { span: script.span }));
+      }
+      program
+    };
+    let options = TranspileOptions {
+      jsx: Some(JsxRuntime::Automatic(Default::default())),
+      ..Default::default()
+    };
+    let emit = EmitOptions {
+      inline_sources: false,
+      remove_comments: false,
+      source_map: SourceMapOption::None,
+    };
+    let source = parse(params, ParseMode::Program, plugin).unwrap();
+    source.transpile(&options, &emit).map(|output| output.text)
+  };
+  let code = "await (p).x; <C/>;";
+  assert!(run(false, code).unwrap().contains("await p.x;"));
+  let error = run(true, code).unwrap_err().to_string();
+  assert!(
+    error.contains("The name 'await' is not allowed in an ES module"),
+    "{error}"
+  );
+  assert!(
+    run(true, &format!("export {{}}; {code}"))
+      .unwrap()
+      .contains("await p.x;")
+  );
 }

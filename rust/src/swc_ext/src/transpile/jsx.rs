@@ -180,9 +180,6 @@ const OPERATORS: &[&str] = &[
   "!=", "%", "&&", "&=", "*=", "+", "-=", "/=", "<", "=", ">", "?.", "??", "^", "|=", "||",
 ];
 
-/// The text after a name rarely has more brackets.
-const MAX_BRACKETS: usize = 10;
-
 const DIRECTIVES: &[&str] = &["@jsx", "@jsxFrag", "@jsxImportSource", "@jsxRuntime"];
 
 /// Reads the directives of the lines that start with one. Each has a value, and text can follow it.
@@ -276,23 +273,43 @@ fn continues_name(text: &str, length: usize) -> bool {
   if rest.is_empty() || rest.starts_with(Ident::is_valid_start) || rest.starts_with("//") || rest.starts_with("/*") {
     return false;
   }
-  let is_expression = |text: &str| Factory::parse(text).is_some();
-  // Anything can follow brackets, so only the text in them counts.
-  let close = match rest.chars().next() {
-    Some('(') => ')',
-    Some('[') => ']',
-    Some('`') => '`',
-    _ => {
-      // A name can follow the dot of `h . x`, but not the one of a sentence or an ellipsis.
-      let member = rest.strip_prefix('.').map(str::trim_start);
-      return member.is_some_and(|name| name.starts_with(|c| c == '#' || Ident::is_valid_start(c)))
-        || OPERATORS.iter().any(|operator| rest.starts_with(operator))
-        || is_expression(text);
-    }
-  };
-  let start = text.len() - rest.len();
-  let mut ends = rest.match_indices(close).filter(|(end, _)| *end > 0).take(MAX_BRACKETS);
-  ends.any(|(end, _)| is_expression(&text[..start + end + 1]))
+  // Anything can follow brackets or a conditional expression, so only the complete expression counts.
+  if rest.starts_with(['(', '[', '`']) || (rest.starts_with('?') && !rest.starts_with("?.") && !rest.starts_with("??"))
+  {
+    return expression_end(text) > length;
+  }
+  // A name can follow the dot of `h . x`, but not the one of a sentence or an ellipsis.
+  let member = rest.strip_prefix('.').map(str::trim_start);
+  member.is_some_and(|name| name.starts_with(|c| c == '#' || Ident::is_valid_start(c)))
+    || OPERATORS.iter().any(|operator| rest.starts_with(operator))
+    || Factory::parse(text).is_some()
+}
+
+/// No description has more brackets that are no part of an expression.
+const MAX_DESCRIPTIONS: usize = 100;
+
+/// The end of the expression at the start of a text. A description such as `(see README)` can follow it.
+fn expression_end(text: &str) -> usize {
+  let mut rest = text;
+  for _ in 0..MAX_DESCRIPTIONS {
+    let input = StringInput::new(rest, BytePos(1), BytePos(1 + rest.len() as u32));
+    let mut parser = Parser::new(Default::default(), input, None);
+    parser.allow_module_syntax();
+    let error = match parser.parse_expr() {
+      Ok(_) => match parser.take_errors().first() {
+        None => return parser.last_pos().0 as usize - 1,
+        Some(error) => error.span(),
+      },
+      Err(error) => error.span(),
+    };
+    // The brackets around the error are no part of the expression.
+    let end = (error.lo.0 as usize - 1).min(rest.len());
+    let Some(start) = rest.get(..end).and_then(|text| text.rfind(['(', '[', '`'])) else {
+      return 0;
+    };
+    rest = rest[..start].trim_end();
+  }
+  text.len()
 }
 
 /// The classic factories in effect.

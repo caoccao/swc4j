@@ -23,13 +23,14 @@
 //! interrupts is read again later, so that the result does not depend on
 //! which other declarations a file has.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
 use swc_ecma_utils::number::JsNumber;
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::builder::Declaration;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
@@ -168,6 +169,24 @@ impl<'a> Parameter<'a> {
     }
   }
 
+  /// A parameter of a constructor, which can also declare a property.
+  pub fn of_constructor(param: &'a ParamOrTsParamProp) -> Self {
+    let (id, is_optional) = match param {
+      ParamOrTsParamProp::Param(param) => return Self::new(&param.pat),
+      ParamOrTsParamProp::TsParamProp(param) => match &param.param {
+        TsParamPropParam::Assign(assign) => (assign.left.as_ident(), true),
+        TsParamPropParam::Ident(id) => (Some(id), id.optional),
+      },
+    };
+    let annotation = id.and_then(|id| id.type_ann.as_ref());
+    Self {
+      name: id.map(|id| id.sym.clone()),
+      annotation: annotation.map(|annotation| &*annotation.type_ann),
+      is_optional,
+      is_rest: false,
+    }
+  }
+
   pub fn of_type(param: &'a TsFnParam) -> Self {
     let (id, annotation) = match param {
       TsFnParam::Array(pat) => (None, &pat.type_ann),
@@ -248,7 +267,11 @@ pub(crate) struct Shape<'a> {
   /// It can have members that are not known.
   pub is_open: bool,
   pub kind: Kind,
+  /// Whether it belongs to an interface, which declares each of its members.
+  pub is_interface: bool,
   pub names: BTreeMap<Atom, Field<'a>>,
+  /// The properties that can be missing.
+  pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
   /// The elements of a tuple after the ones with a known position.
@@ -311,10 +334,7 @@ impl<'a> Shape<'a> {
         TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
         TsTypeElement::TsSetterSignature(setter) => (&setter.key, setter.computed),
         TsTypeElement::TsIndexSignature(signature) => {
-          // An object can have several of them, e.g. for numbers and symbols.
-          let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
-          self.is_open |= self.index.is_some();
-          self.index = Some(Field::Mapped(block, annotation, false));
+          self.add_index(block, signature);
           continue;
         }
         _ => continue,
@@ -325,11 +345,27 @@ impl<'a> Shape<'a> {
         key => computed_name(key),
       };
       match name {
-        MemberName::Known(name) => self.add_accessor(name, field, member.is_ts_setter_signature()),
+        MemberName::Known(name) => {
+          if matches!(member, TsTypeElement::TsPropertySignature(prop) if prop.optional) {
+            self.optionals.insert(name.clone());
+          }
+          self.add_accessor(name, field, member.is_ts_setter_signature());
+        }
         MemberName::Entity(key) => self.computed.push((block, key, field)),
         MemberName::Other => {}
       }
     }
+  }
+
+  pub fn add_index(&mut self, block: usize, signature: &'a TsIndexSignature) {
+    if has_symbol_key(signature) {
+      self.has_symbols = true;
+      return;
+    }
+    // An object can have several of them, e.g. for strings and numbers.
+    let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
+    self.is_open |= self.index.is_some();
+    self.index = Some(Field::Mapped(block, annotation, false));
   }
 
   /// The setter of an accessor does not hide the type of its getter.
@@ -344,6 +380,16 @@ impl<'a> Shape<'a> {
     self.names.clear();
     self.is_open = true;
   }
+}
+
+fn has_symbol_key(signature: &TsIndexSignature) -> bool {
+  let annotation = match signature.params.first() {
+    Some(TsFnParam::Ident(id)) => &id.type_ann,
+    _ => return false,
+  };
+  annotation.as_ref().is_some_and(|annotation| {
+    matches!(&*annotation.type_ann, TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsSymbolKeyword)
+  })
 }
 
 /// What a result belongs to.
@@ -378,6 +424,8 @@ pub(crate) struct Inference<'a> {
   pub bindings: HashMap<Id, Binding<'a>>,
   /// The type parameters of the classes.
   pub class_params: HashMap<usize, &'a TsTypeParamDecl>,
+  /// The scopes and the parameters of the constructors of the classes with type parameters, unless they are overloaded.
+  pub constructors: HashMap<usize, Option<(usize, Vec<Parameter<'a>>)>>,
   pub exported: HashMap<Key, Id>,
   pub exported_types: HashMap<Key, Id>,
   pub instances: HashMap<usize, usize>,
@@ -1060,6 +1108,11 @@ impl<'a> Symbols<'a> {
   pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
     match ty.plain() {
       Type::Any | Type::Auto => Some(Type::Any),
+      Type::Branded(primitive, scope) => match self.find_property(*scope, name) {
+        Property::Known(ty) => Some(ty),
+        Property::Missing => self.member(primitive, name),
+        Property::Unknown => None,
+      },
       Type::Function(_) => function_member(name),
       Type::Global(global) => self.global_member(global, name),
       Type::Object(scope) => self.property(*scope, name),
@@ -1774,8 +1827,16 @@ impl<'a> Symbols<'a> {
     };
     self.read_function(block, body);
     for (pat, ty) in body.params().into_iter().zip(types) {
-      if let Pat::Ident(BindingIdent { id, type_ann: None }) = pat {
-        self.inference.types.entry(id.to_id()).or_insert_with(|| ty.clone());
+      if pattern_annotation(pat).is_some() || pat.is_rest() {
+        continue;
+      }
+      let mut parts = HashMap::new();
+      self.pattern_parts(block, &mut parts, pat, ty.clone());
+      let mut variables = PatternVariables(vec![]);
+      pat.visit_with(&mut variables);
+      for (id, address) in variables.0 {
+        let ty = parts.get(&address).cloned().flatten();
+        self.inference.types.entry(id).or_insert(ty);
       }
     }
   }
@@ -1802,21 +1863,34 @@ impl<'a> Symbols<'a> {
       }
       Some(_) => Some((index, None)),
       None => {
-        // TypeScript infers that `v => v === "x"` is such a test.
+        // TypeScript infers that `v => v === "x"` is such a test, but not `v => v && v === "x"`, which can also return
+        // an empty string. Only the first parameter counts that it says something about.
         let body = signature.body?;
         self.read_function(signature.block, body);
         let flow = self.flow.functions.get(&body.address())?;
-        let Pat::Ident(id) = body.params().get(index).copied()? else {
-          return Some((index, None));
-        };
         let is_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
         let ends = !is_expr && flow.end != UNREACHABLE;
         let returned = match flow.returns.as_slice() {
           [returned] if !flow.returns_nothing && !ends => *returned,
           _ => return Some((index, None)),
         };
-        let ty = self.refined_type(signature.block, &id.to_id(), returned)?;
-        Some((index, ty))
+        let boolean = Type::boolean();
+        if !self.expression_type(signature.block, returned)?.is_same(&boolean) {
+          return Some((index, None));
+        }
+        for (position, pat) in body.params().into_iter().enumerate().take(index + 1) {
+          let Pat::Ident(id) = pat else { continue };
+          let id = id.to_id();
+          if self.declared(&id).is_some_and(|ty| ty.is_same(&boolean)) {
+            continue;
+          }
+          let ty = self.refined_type(signature.block, &id, returned)?;
+          if position == index || ty.is_some() {
+            // The literals in the condition are no values of the result.
+            return Some((index, ty.filter(|_| position == index).map(Type::fix)));
+          }
+        }
+        Some((index, None))
       }
     }
   }
@@ -1861,6 +1935,19 @@ impl<'a> Symbols<'a> {
 
 /// The types of the targets of a pattern by their addresses.
 type Parts = HashMap<usize, Option<Type>>;
+
+/// The variables of a pattern with the addresses of their names.
+struct PatternVariables(Vec<(Id, usize)>);
+
+impl Visit for PatternVariables {
+  noop_visit_type!();
+
+  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+    self.0.push((id.to_id(), address(&id.id)));
+  }
+
+  fn visit_expr(&mut self, _: &Expr) {}
+}
 
 /// What is known about a member of an object.
 pub(super) enum Property {

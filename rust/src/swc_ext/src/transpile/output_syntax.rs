@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::{Span, Spanned};
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::find_pat_ids;
@@ -34,15 +34,24 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::jsx::has_use_strict;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
+use crate::emit_literals::is_bare_base;
 use crate::parse::ParsedSourceInner;
 
 /// Fails if no JavaScript engine accepts the program. `loads_runtime` tells that the source is a script, and only the
-/// JSX runtime can turn it into a module.
+/// JSX runtime can turn it into a module. Returns whether a base class needs parentheses that SWC does not print.
 pub(super) fn check(
   program: &Program,
   source: &ParsedSourceInner,
   loads_runtime: bool,
-) -> Result<(), ParseDiagnosticsError> {
+) -> Result<bool, ParseDiagnosticsError> {
+  // The parser drops a parameter such as `...a` in `(...a, b) => 1`, so only its error tells about it.
+  let is_misplaced = |error: &&ParseDiagnostic| {
+    matches!(error.kind(), DiagnosticKind::Syntax(SyntaxError::TS1014))
+      && !is_in_signature(&source.program, BytePos(error.range().start as u32 + 1))
+  };
+  if let Some(error) = source.diagnostics.iter().find(is_misplaced) {
+    return Err(ParseDiagnosticsError(vec![error.clone()]));
+  }
   let mut syntax = Syntax::new(program);
   program.visit_with(&mut syntax);
   if syntax.has_await {
@@ -52,7 +61,7 @@ pub(super) fn check(
   }
   let is_module = syntax.is_module;
   let Some((span, error)) = syntax.errors.into_iter().min_by_key(|(span, _)| span.lo) else {
-    return Ok(());
+    return Ok(syntax.has_bare_base);
   };
   let kind = match error {
     Invalid::Expression => {
@@ -81,6 +90,53 @@ pub(super) fn check(
   } else {
     error
   }]))
+}
+
+/// Whether a position belongs to a type or a function without a body, which have no code.
+fn is_in_signature(program: &Program, position: BytePos) -> bool {
+  let mut signatures = Signatures {
+    position,
+    is_found: false,
+  };
+  program.visit_with(&mut signatures);
+  signatures.is_found
+}
+
+struct Signatures {
+  position: BytePos,
+  is_found: bool,
+}
+
+impl Signatures {
+  fn add(&mut self, span: Span) {
+    self.is_found |= span.lo <= self.position && self.position < span.hi;
+  }
+}
+
+impl Visit for Signatures {
+  fn visit_constructor(&mut self, constructor: &Constructor) {
+    if constructor.body.is_none() {
+      self.add(constructor.span);
+    }
+    constructor.visit_children_with(self);
+  }
+
+  fn visit_function(&mut self, function: &Function) {
+    if function.body.is_none() {
+      self.add(function.span);
+    }
+    function.visit_children_with(self);
+  }
+
+  fn visit_ts_type(&mut self, ty: &TsType) {
+    self.add(ty.span());
+    ty.visit_children_with(self);
+  }
+
+  fn visit_ts_type_element(&mut self, element: &TsTypeElement) {
+    self.add(element.span());
+    element.visit_children_with(self);
+  }
 }
 
 /// Whether a call of `import()` has the arguments that engines accept. `import.source()` takes no options.
@@ -135,6 +191,15 @@ enum AwaitName {
 #[derive(Clone, Copy)]
 struct Context {
   await_name: AwaitName,
+  /// Whether the function awaits or yields here. Its parameters do neither.
+  can_await: bool,
+  can_yield: bool,
+  can_break: bool,
+  can_continue: bool,
+  can_return: bool,
+  /// Fields and static blocks have no `arguments`.
+  has_arguments: bool,
+  has_new_target: bool,
   /// Whether `yield` is not a name outside of strict mode.
   in_generator: bool,
   strictness: Strictness,
@@ -168,9 +233,11 @@ struct Syntax {
   context: Context,
   errors: Vec<(Span, Invalid)>,
   has_await: bool,
+  /// Whether a class has a base class such as `() => {}`, which needs parentheses.
+  has_bare_base: bool,
   is_module: bool,
-  /// The labels around the current position in the same function.
-  labels: Vec<Atom>,
+  /// The labels around the current position in the same function, and whether each of them belongs to a loop.
+  labels: Vec<(Atom, bool)>,
   /// The private names of the classes around the current position.
   privates: Vec<HashSet<Atom>>,
   scopes: Vec<Scope>,
@@ -192,8 +259,16 @@ impl Syntax {
     };
     Self {
       await_names: vec![],
+      // A script can also be the body of a function, or of an async one.
       context: Context {
         await_name,
+        can_await: true,
+        can_yield: false,
+        can_break: false,
+        can_continue: false,
+        can_return: !is_module,
+        has_arguments: true,
+        has_new_target: !is_module,
         in_generator: false,
         strictness,
         super_call: false,
@@ -201,6 +276,7 @@ impl Syntax {
       },
       errors: vec![],
       has_await: false,
+      has_bare_base: false,
       is_module,
       labels: vec![],
       privates: vec![],
@@ -296,11 +372,37 @@ impl Syntax {
 
   /// A function has a scope with its parameters and the declarations of its body.
   fn function(&mut self, context: Context, params: Vec<&Pat>, is_unique: bool, stmts: &[Stmt]) {
+    self.function_with_params(context, context, params, is_unique, |this| stmts.visit_with(this));
+  }
+
+  /// The parameters of an arrow function follow the rules for names of the code around it.
+  fn function_with_params(
+    &mut self,
+    context: Context,
+    param_context: Context,
+    params: Vec<&Pat>,
+    is_unique: bool,
+    visit_body: impl FnOnce(&mut Self),
+  ) {
     let is_unique = is_unique || !params.iter().all(|pat| pat.is_ident());
     let labels = std::mem::take(&mut self.labels);
-    self.with_context(context, |this| {
-      this.with_scope(true, |this| {
-        for pat in params {
+    let param_context = Context {
+      can_await: false,
+      can_yield: false,
+      ..param_context
+    };
+    let last = params.len().saturating_sub(1);
+    self.with_scope(true, |this| {
+      this.with_context(param_context, |this| {
+        for (index, pat) in params.into_iter().enumerate() {
+          if let Pat::Rest(rest) = pat
+            && (index != last || rest.arg.is_assign())
+          {
+            this.add(
+              pat.span(),
+              "A rest parameter must be the last one and has no default value",
+            );
+          }
           for id in find_pat_ids::<_, Ident>(pat) {
             let is_new = this.scopes.last_mut().is_some_and(|scope| {
               let known = scope.names.insert(id.sym.clone(), Declaration::Var);
@@ -314,10 +416,28 @@ impl Syntax {
           }
           pat.visit_with(this);
         }
-        stmts.visit_with(this);
       });
+      this.with_context(context, visit_body);
     });
     self.labels = labels;
+  }
+
+  /// The rules of a function that has nothing from the code around it but its strictness and its names.
+  fn function_context(&self, is_async: bool, is_generator: bool, strictness: Strictness) -> Context {
+    Context {
+      await_name: self.await_name(is_async),
+      can_await: is_async,
+      can_yield: is_generator,
+      can_break: false,
+      can_continue: false,
+      can_return: true,
+      has_arguments: true,
+      has_new_target: true,
+      in_generator: is_generator,
+      strictness,
+      super_call: false,
+      super_member: false,
+    }
   }
 
   fn strictness_of(&self, stmts: &[Stmt]) -> Strictness {
@@ -331,24 +451,34 @@ impl Syntax {
     function.decorators.visit_with(self);
     let stmts = function.body.as_ref().map_or(&[][..], |body| &body.stmts);
     let context = Context {
-      await_name: self.await_name(function.is_async),
-      in_generator: function.is_generator,
-      strictness: self.strictness_of(stmts),
-      super_call: false,
       super_member: is_method,
+      ..self.function_context(function.is_async, function.is_generator, self.strictness_of(stmts))
     };
     let params = function.params.iter().map(|param| &param.pat).collect();
     self.function(context, params, is_method, stmts);
   }
 
-  fn named_function(&mut self, id: &Ident, function: &Function) {
+  /// The directives of a function also apply to its name. The code around a declaration and the function itself tell
+  /// whether an expression can have a name such as `await`.
+  fn named_function(&mut self, id: &Ident, function: &Function, context: Context) {
     let stmts = function.body.as_ref().map_or(&[][..], |body| &body.stmts);
     let context = Context {
       strictness: self.strictness_of(stmts),
-      ..self.context
+      ..context
     };
-    self.with_context(context, |this| this.target(id));
+    self.with_context(context, |this| {
+      this.target(id);
+      id.visit_with(this);
+    });
     self.plain_function(function, false);
+  }
+
+  /// Something at this position waits.
+  fn awaits(&mut self, span: Span) {
+    if !self.context.can_await {
+      self.add(span, "'await' is not possible here");
+    }
+    self.has_await |= self.context.await_name == AwaitName::TopLevel;
   }
 
   /// The rule for `await` in a function.
@@ -382,13 +512,30 @@ impl Syntax {
   /// The value of a field runs like a method.
   fn initializer(&mut self, value: &Option<Box<Expr>>) {
     let context = Context {
-      await_name: self.await_name(false),
-      in_generator: false,
-      super_call: false,
+      has_arguments: false,
       super_member: true,
-      ..self.context
+      ..self.function_context(false, false, self.context.strictness)
     };
     self.with_context(context, |this| this.with_scope(true, |this| value.visit_with(this)));
+  }
+
+  /// A loop, a branch or a label takes a statement, such as `var`, but no declaration, and no labeled one either.
+  fn single_statement(&mut self, stmt: &Stmt) {
+    if let Stmt::Decl(decl) = unlabeled(stmt)
+      && !decl.as_var().is_some_and(|var| var.kind == VarDeclKind::Var)
+    {
+      self.add(decl.span(), "A declaration needs a block here");
+    }
+  }
+
+  fn loop_body(&mut self, stmt: &Stmt) {
+    self.single_statement(stmt);
+    let context = Context {
+      can_break: true,
+      can_continue: true,
+      ..self.context
+    };
+    self.with_context(context, |this| stmt.visit_with(this));
   }
 
   /// The private names that a class declares. Only a getter and a setter can share one.
@@ -425,13 +572,25 @@ impl Syntax {
     names.into_keys().cloned().collect()
   }
 
-  fn static_name(&mut self, key: &PropName, is_static: bool) {
-    let is_prototype = match key {
-      PropName::Ident(id) => id.sym == "prototype",
-      PropName::Str(value) => value.value == "prototype",
+  /// The names that a member of a class cannot have. `is_method` excludes fields.
+  fn member_name(&mut self, key: &PropName, is_static: bool, is_method: bool) {
+    let has_name = |name: &str| match key {
+      PropName::Ident(id) => id.sym == name,
+      PropName::Str(value) => value.value == name,
       _ => false,
     };
-    if is_static && is_prototype {
+    if has_name("constructor") && !(is_static && is_method) {
+      // The parser reads an ordinary constructor as one.
+      self.add(
+        key.span(),
+        if is_method {
+          "A constructor cannot be a getter, a setter, a generator or an async function"
+        } else {
+          "A class cannot have a field with the name 'constructor'"
+        },
+      );
+    }
+    if is_static && has_name("prototype") {
       self.add(
         key.span(),
         "A class cannot have a static member with the name 'prototype'",
@@ -448,23 +607,31 @@ impl Visit for Syntax {
       ArrowFunctionBody::Expr(_) => &[][..],
       ArrowFunctionBody::FunctionBody(body) => &body.stmts,
     };
-    // The parameters follow the rules of the code around the function.
-    let await_name = self.context.await_name;
-    for id in find_pat_ids::<_, Ident>(&arrow.params) {
-      if id.sym == "await" && await_name == AwaitName::TopLevel {
-        self.await_names.push(id);
-      }
-    }
     let context = Context {
       await_name: self.await_name(arrow.is_async),
+      can_await: arrow.is_async,
+      can_yield: false,
+      can_break: false,
+      can_continue: false,
+      can_return: true,
       in_generator: false,
       strictness: self.strictness_of(stmts),
       ..self.context
     };
-    self.function(context, arrow.params.iter().collect(), true, stmts);
-    if let ArrowFunctionBody::Expr(expr) = &*arrow.body {
-      self.with_context(context, |this| expr.visit_with(this));
-    }
+    let param_context = Context {
+      await_name: if arrow.is_async {
+        AwaitName::Reserved
+      } else {
+        self.context.await_name
+      },
+      in_generator: self.context.in_generator,
+      ..context
+    };
+    let params = arrow.params.iter().collect();
+    self.function_with_params(context, param_context, params, true, |this| match &*arrow.body {
+      ArrowFunctionBody::Expr(expr) => expr.visit_with(this),
+      ArrowFunctionBody::FunctionBody(body) => body.stmts.visit_with(this),
+    });
   }
 
   fn visit_assign_pat_prop(&mut self, prop: &AssignPatProp) {
@@ -475,14 +642,14 @@ impl Visit for Syntax {
   fn visit_auto_accessor(&mut self, accessor: &AutoAccessor) {
     accessor.decorators.visit_with(self);
     if let Key::Public(key) = &accessor.key {
-      self.static_name(key, accessor.is_static);
+      self.member_name(key, accessor.is_static, false);
       key.visit_with(self);
     }
     self.initializer(&accessor.value);
   }
 
   fn visit_await_expr(&mut self, expr: &AwaitExpr) {
-    self.has_await |= self.context.await_name == AwaitName::TopLevel;
+    self.awaits(expr.span);
     expr.visit_children_with(self);
   }
 
@@ -520,6 +687,16 @@ impl Visit for Syntax {
     call.visit_children_with(self);
   }
 
+  fn visit_break_stmt(&mut self, stmt: &BreakStmt) {
+    let is_valid = match &stmt.label {
+      Some(label) => self.labels.iter().any(|(known, _)| *known == label.sym),
+      None => self.context.can_break,
+    };
+    if !is_valid {
+      self.add(stmt.span, "A 'break' statement has nothing to leave here");
+    }
+  }
+
   fn visit_catch_clause(&mut self, clause: &CatchClause) {
     self.with_scope(false, |this| {
       if let Some(pat) = &clause.param {
@@ -537,6 +714,7 @@ impl Visit for Syntax {
 
   fn visit_class(&mut self, class: &Class) {
     class.decorators.visit_with(self);
+    self.has_bare_base |= class.super_class.as_deref().is_some_and(is_bare_base);
     self.with_context(self.class_context(), |this| {
       class.super_class.visit_with(this);
       let names = this.private_names(class);
@@ -545,11 +723,9 @@ impl Visit for Syntax {
         if let ClassMember::Constructor(constructor) = member {
           let stmts = constructor.body.as_ref().map_or(&[][..], |body| &body.stmts);
           let context = Context {
-            await_name: this.await_name(false),
-            in_generator: false,
             super_call: class.super_class.is_some(),
             super_member: true,
-            ..this.context
+            ..this.function_context(false, false, this.context.strictness)
           };
           let params = constructor.params.iter().filter_map(|param| match param {
             ParamOrTsParamProp::Param(param) => Some(&param.pat),
@@ -576,16 +752,34 @@ impl Visit for Syntax {
   }
 
   fn visit_class_method(&mut self, method: &ClassMethod) {
-    self.static_name(&method.key, method.is_static);
+    self.member_name(&method.key, method.is_static, true);
     method.key.visit_with(self);
     self.plain_function(&method.function, true);
   }
 
   fn visit_class_prop(&mut self, prop: &ClassProp) {
     prop.decorators.visit_with(self);
-    self.static_name(&prop.key, prop.is_static);
+    self.member_name(&prop.key, prop.is_static, false);
     prop.key.visit_with(self);
     self.initializer(&prop.value);
+  }
+
+  fn visit_continue_stmt(&mut self, stmt: &ContinueStmt) {
+    let is_valid = match &stmt.label {
+      Some(label) => self
+        .labels
+        .iter()
+        .any(|(known, is_loop)| *known == label.sym && *is_loop),
+      None => self.context.can_continue,
+    };
+    if !is_valid {
+      self.add(stmt.span, "A 'continue' statement needs a loop around it");
+    }
+  }
+
+  fn visit_do_while_stmt(&mut self, stmt: &DoWhileStmt) {
+    self.loop_body(&stmt.body);
+    stmt.test.visit_with(self);
   }
 
   fn visit_export_default_decl(&mut self, export: &ExportDefaultDecl) {
@@ -610,8 +804,7 @@ impl Visit for Syntax {
       Declaration::Function
     };
     self.declare(&function.ident, declaration);
-    function.ident.visit_with(self);
-    self.named_function(&function.ident, &function.function);
+    self.named_function(&function.ident, &function.function, self.context);
   }
 
   fn visit_fn_expr(&mut self, function: &FnExpr) {
@@ -624,26 +817,45 @@ impl Visit for Syntax {
       in_generator: function.function.is_generator,
       ..self.context
     };
-    self.with_context(context, |this| id.visit_with(this));
-    self.named_function(id, &function.function);
+    self.named_function(id, &function.function, context);
   }
 
   fn visit_for_in_stmt(&mut self, stmt: &ForInStmt) {
     if let ForHead::VarDecl(var) = &stmt.left
-      && let Some(init) = var.decls.iter().find_map(|decl| decl.init.as_ref())
+      && let Some(decl) = var.decls.iter().find(|decl| decl.init.is_some())
     {
-      self.sloppy(init.span(), "An initial value in a for-in loop");
+      let feature = "An initial value in a for-in loop";
+      if decl.name.is_ident() {
+        self.sloppy(decl.init.span(), feature);
+      } else {
+        self.add(decl.init.span(), format!("{feature} is not allowed after a pattern"));
+      }
     }
-    self.with_scope(false, |this| stmt.visit_children_with(this));
+    self.with_scope(false, |this| {
+      stmt.left.visit_with(this);
+      stmt.right.visit_with(this);
+      this.loop_body(&stmt.body);
+    });
   }
 
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
-    self.has_await |= stmt.is_await && self.context.await_name == AwaitName::TopLevel;
-    self.with_scope(false, |this| stmt.visit_children_with(this));
+    if stmt.is_await {
+      self.awaits(stmt.span);
+    }
+    self.with_scope(false, |this| {
+      stmt.left.visit_with(this);
+      stmt.right.visit_with(this);
+      this.loop_body(&stmt.body);
+    });
   }
 
   fn visit_for_stmt(&mut self, stmt: &ForStmt) {
-    self.with_scope(false, |this| stmt.visit_children_with(this));
+    self.with_scope(false, |this| {
+      stmt.init.visit_with(this);
+      stmt.test.visit_with(this);
+      stmt.update.visit_with(this);
+      this.loop_body(&stmt.body);
+    });
   }
 
   fn visit_getter_prop(&mut self, getter: &GetterProp) {
@@ -653,6 +865,7 @@ impl Visit for Syntax {
 
   fn visit_ident(&mut self, id: &Ident) {
     match id.sym.as_str() {
+      "arguments" if !self.context.has_arguments => self.add(id.span, "A field and a static block have no 'arguments'"),
       "await" => match self.context.await_name {
         AwaitName::Allowed => {}
         AwaitName::Reserved if self.is_module => self.reserved_name(id),
@@ -663,14 +876,22 @@ impl Visit for Syntax {
       "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield" => {
         self.sloppy(id.span, format!("The name '{}'", id.sym));
       }
+      // Only an escape sequence can turn a keyword into a name.
+      _ if id.is_reserved() => self.add(id.span, format!("The keyword '{}' cannot be a name", id.sym)),
       _ => {}
     }
   }
 
   fn visit_if_stmt(&mut self, stmt: &IfStmt) {
     stmt.test.visit_with(self);
-    // `if (a) function f() {}` has a block of its own.
     for branch in std::iter::once(&stmt.cons).chain(&stmt.alt) {
+      match &**branch {
+        Stmt::Decl(Decl::Fn(function)) if !function.function.is_async && !function.function.is_generator => {
+          self.sloppy(function.ident.span, "A function without a block around it");
+        }
+        branch => self.single_statement(branch),
+      }
+      // `if (a) function f() {}` has a block of its own.
       self.with_scope(false, |this| branch.visit_with(this));
     }
   }
@@ -693,16 +914,32 @@ impl Visit for Syntax {
   fn visit_jsx_element_name(&mut self, _: &JSXElementName) {}
 
   fn visit_labeled_stmt(&mut self, stmt: &LabeledStmt) {
-    if let Stmt::Decl(Decl::Fn(function)) = &*stmt.body {
-      self.sloppy(function.ident.span, "A label of a function");
+    match &*stmt.body {
+      Stmt::Decl(Decl::Fn(function)) if !function.function.is_async && !function.function.is_generator => {
+        self.sloppy(function.ident.span, "A label of a function");
+      }
+      Stmt::Labeled(_) => {}
+      body => self.single_statement(body),
     }
     let label = &stmt.label;
-    if self.labels.contains(&label.sym) {
+    if self.labels.iter().any(|(known, _)| *known == label.sym) {
       self.add(label.span, format!("Label '{}' has already been declared", label.sym));
     }
-    self.labels.push(label.sym.clone());
-    stmt.visit_children_with(self);
+    let is_loop = matches!(
+      unlabeled(&stmt.body),
+      Stmt::DoWhile(_) | Stmt::For(_) | Stmt::ForIn(_) | Stmt::ForOf(_) | Stmt::While(_)
+    );
+    self.labels.push((label.sym.clone(), is_loop));
+    label.visit_with(self);
+    stmt.body.visit_with(self);
     self.labels.pop();
+  }
+
+  fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
+    if expr.kind == MetaPropKind::NewTarget && !self.context.has_new_target {
+      let feature = "'new.target' outside of a function";
+      self.errors.push((expr.span, Invalid::InModule(feature.into())));
+    }
   }
 
   fn visit_method_prop(&mut self, method: &MethodProp) {
@@ -777,6 +1014,18 @@ impl Visit for Syntax {
     self.initializer(&prop.value);
   }
 
+  fn visit_return_stmt(&mut self, stmt: &ReturnStmt) {
+    if !self.context.can_return {
+      let feature = "A 'return' statement outside of a function";
+      if self.context.has_new_target {
+        self.add(stmt.span, "A static block has no 'return' statement");
+      } else {
+        self.errors.push((stmt.span, Invalid::InModule(feature.into())));
+      }
+    }
+    stmt.visit_children_with(self);
+  }
+
   fn visit_setter_prop(&mut self, setter: &SetterProp) {
     setter.key.visit_with(self);
     self.plain_function(&setter.function, true);
@@ -785,10 +1034,10 @@ impl Visit for Syntax {
   fn visit_static_block(&mut self, block: &StaticBlock) {
     let context = Context {
       await_name: AwaitName::Reserved,
-      in_generator: false,
-      super_call: false,
+      can_return: false,
+      has_arguments: false,
       super_member: true,
-      ..self.context
+      ..self.function_context(false, false, self.context.strictness)
     };
     self.function(context, vec![], true, &block.body.stmts);
   }
@@ -808,7 +1057,18 @@ impl Visit for Syntax {
 
   fn visit_switch_stmt(&mut self, stmt: &SwitchStmt) {
     stmt.discriminant.visit_with(self);
-    self.with_scope(false, |this| stmt.cases.visit_with(this));
+    for case in &stmt.cases {
+      if let Some(using) = case.cons.iter().find_map(|stmt| stmt.as_decl()?.as_using()) {
+        self.add(using.span, "A 'using' declaration needs a block here");
+      }
+    }
+    let context = Context {
+      can_break: true,
+      ..self.context
+    };
+    self.with_context(context, |this| {
+      this.with_scope(false, |this| stmt.cases.visit_with(this))
+    });
   }
 
   fn visit_tpl(&mut self, template: &Tpl) {
@@ -850,7 +1110,9 @@ impl Visit for Syntax {
   }
 
   fn visit_using_decl(&mut self, using: &UsingDecl) {
-    self.has_await |= using.is_await && self.context.await_name == AwaitName::TopLevel;
+    if using.is_await {
+      self.awaits(using.span);
+    }
     for decl in &using.decls {
       self.declare_pat(&decl.name, Declaration::Lexical);
     }
@@ -865,14 +1127,40 @@ impl Visit for Syntax {
     };
     for decl in &var.decls {
       self.declare_pat(&decl.name, declaration);
+      if declaration == Declaration::Lexical
+        && let Some(id) = find_pat_ids::<_, Ident>(&decl.name).iter().find(|id| id.sym == "let")
+      {
+        self.add(id.span, "'let' and 'const' cannot declare the name 'let'");
+      }
     }
     var.visit_children_with(self);
   }
 
+  fn visit_while_stmt(&mut self, stmt: &WhileStmt) {
+    stmt.test.visit_with(self);
+    self.loop_body(&stmt.body);
+  }
+
   fn visit_with_stmt(&mut self, stmt: &WithStmt) {
     self.sloppy(stmt.span, "A 'with' statement");
+    self.single_statement(&stmt.body);
     stmt.visit_children_with(self);
   }
+
+  fn visit_yield_expr(&mut self, expr: &YieldExpr) {
+    if !self.context.can_yield {
+      self.add(expr.span, "'yield' is not possible here");
+    }
+    expr.visit_children_with(self);
+  }
+}
+
+/// The statement after all of its labels.
+fn unlabeled(mut stmt: &Stmt) -> &Stmt {
+  while let Stmt::Labeled(labeled) = stmt {
+    stmt = &labeled.body;
+  }
+  stmt
 }
 
 /// Whether a key such as `__proto__: value` sets the prototype.

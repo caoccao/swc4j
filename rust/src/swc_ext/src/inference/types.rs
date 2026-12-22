@@ -165,6 +165,8 @@ pub(crate) enum Type {
   Any,
   /// A variable without a type. Its type follows from the assignments.
   Auto,
+  /// A primitive type with the members of an object, e.g. `string & { a: 1 }`. It names nothing.
+  Branded(Rc<Type>, usize),
   /// All members of an enum.
   Enum(usize),
   /// An index of a signature.
@@ -265,6 +267,7 @@ impl Type {
   /// Whether no value has both types. Objects can also exclude each other by their properties.
   pub fn is_disjoint(&self, other: &Type) -> bool {
     match (self.plain(), other.plain()) {
+      (Self::Branded(primitive, _), ty) | (ty, Self::Branded(primitive, _)) => primitive.is_disjoint(ty),
       (a @ Self::Literal(..), b @ Self::Literal(..)) => !a.is_same(b),
       (Self::Literal(value, _), ty) | (ty, Self::Literal(value, _)) => match ty {
         Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => value.is_nullish(),
@@ -402,7 +405,11 @@ impl Type {
   pub fn unchecked(self) -> Type {
     match self {
       Self::Opaque(ty) if ty.is_unit() => (*ty).clone(),
-      Self::Union(types) => Self::Union(types.iter().cloned().map(Self::unchecked).collect()),
+      // The members can become the same.
+      Self::Union(types) => {
+        let members = types.iter().map(|ty| Some(ty.clone().unchecked()));
+        Self::union(members).unwrap_or(Self::Union(types))
+      }
       ty => ty,
     }
   }

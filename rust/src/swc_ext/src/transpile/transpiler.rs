@@ -16,21 +16,21 @@
 */
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
-use swc_common::{BytePos, DUMMY_SP, SourceMap, Span, SyntaxContext};
+use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  Decl, ExportDecl, Expr, FunctionBody, Ident, ImportDecl, ImportPhase, Lit, Module, ModuleDecl, ModuleItem, Program,
-  Stmt, TsImportEqualsDecl, TsModuleRef,
+  Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, Lit, Module, ModuleDecl, ModuleItem, Program, Stmt,
+  TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
 use swc_ecma_transforms_base::hygiene::hygiene;
-use swc_ecma_transforms_proposal::decorator_2022_03::decorator_2022_03;
 use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
@@ -44,7 +44,7 @@ use super::{
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
 use crate::emit_comments::{annotated_positions, place_annotations};
-use crate::emit_literals::prepare_for_emit;
+use crate::emit_literals::{BaseClassParens, prepare_for_emit};
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
 
@@ -55,6 +55,16 @@ impl ParsedSource {
   ///
   /// ES output rejects assignments that survive TypeScript elision. CommonJS rejects surviving ES value declarations and module-only expressions. Parser and transform errors include the source location.
   pub fn transpile(&self, options: &TranspileOptions, emit_options: &EmitOptions) -> Result<EmittedSourceText> {
+    self.transpile_with(options, emit_options, false)
+  }
+
+  /// `keep_names` tells that each `await` is what it seems to be. The remaining names are errors if they are invalid.
+  fn transpile_with(
+    &self,
+    options: &TranspileOptions,
+    emit_options: &EmitOptions,
+    keep_names: bool,
+  ) -> Result<EmittedSourceText> {
     let source = &*self.0;
     let mut options = options.clone();
     if !source.media_type.is_jsx() {
@@ -71,7 +81,7 @@ impl ParsedSource {
       source.comments.for_emit_vec()
     };
     let annotations = annotated_positions(&source.text, &source_comments);
-    let run = |awaits: bool| -> Result<_> {
+    let run = || -> Result<_> {
       // The output of a declaration file is empty, and so are its comments.
       let comments = if source.media_type.is_declaration() {
         SingleThreadedComments::default()
@@ -83,21 +93,28 @@ impl ParsedSource {
         HANDLER.set(&diagnostics.handler(), || {
           HELPERS.set(&Helpers::new(false), || {
             let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
-            run_passes(source, &options, &source_map, &comments, annotated, marks, awaits)
+            run_passes(source, &options, &source_map, &comments, annotated, marks, keep_names)
           })
         })
       })?;
-      let Some((program, loads_runtime)) = program else {
+      let Some((mut program, loads_runtime)) = program else {
         return Ok(None);
       };
       diagnostics.check(&source_map, &source.text)?;
-      super::output_syntax::check(&program, source, loads_runtime)?;
+      if super::output_syntax::check(&program, source, loads_runtime)? {
+        program.visit_mut_with(&mut BaseClassParens);
+      }
       Ok(Some((program, comments)))
     };
-    // Only the passes find out whether the output of a script loads something, so that `await (x)` waits.
-    let (program, comments) = match run(false)? {
+    let (program, comments) = match run()? {
       Some(output) => output,
-      None => run(true)?.context("The output of a script has no top-level await")?,
+      // Only the passes find out whether the output of a script loads something, so that `await (x)` waits.
+      None => {
+        return match source.with_top_level_await() {
+          Some(source) => ParsedSource(Arc::new(source)).transpile_with(&options, emit_options, true),
+          None => self.transpile_with(&options, emit_options, true),
+        };
+      }
     };
     place_annotations(&source.program, &annotations, &program, &comments);
     emit(&program, &comments, &source_comments, &source_map, emit_options)
@@ -454,7 +471,7 @@ fn into_module(program: Program) -> Module {
 }
 
 /// Returns the program, and whether it is a script that can load the JSX runtime. Returns nothing if the output of a
-/// script can await at the top level, and the script uses the name `await`. It has to run again with `awaits` then.
+/// script can await at the top level, and the script uses the name `await` there, unless `keep_names` is set.
 fn run_passes(
   source: &ParsedSourceInner,
   options: &TranspileOptions,
@@ -462,13 +479,10 @@ fn run_passes(
   comments: &SingleThreadedComments,
   annotated: HashSet<BytePos>,
   marks: &Marks,
-  awaits: bool,
+  keep_names: bool,
 ) -> Result<Option<(Program, bool)>> {
   let mut program = (*source.program).clone();
   let script = program.is_script();
-  if awaits {
-    program.visit_mut_with(&mut super::top_level_await::TopLevelAwait);
-  }
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
   }
@@ -560,12 +574,12 @@ fn run_passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
-  if options.decorators == DecoratorsTranspileOption::Ecma {
-    module.visit_mut_with(&mut var_decl_imports::MarkErasedFields::default());
-  }
   let mut decorator_calls = super::decorator_calls::DecoratorCalls::new(annotated);
   if legacy_decorators.is_some() {
     decorator_calls.mark(&mut module);
+  }
+  if options.decorators == DecoratorsTranspileOption::Ecma {
+    super::es_decorators::transform(&mut module);
   }
   let mut program = Program::Module(module).apply((
     Optional::new(
@@ -575,10 +589,6 @@ fn run_passes(
         use_define_for_class_fields: true,
       }),
       legacy_decorators.is_some(),
-    ),
-    Optional::new(
-      decorator_2022_03(),
-      options.decorators == DecoratorsTranspileOption::Ecma,
     ),
     inject_helpers(marks.top_level),
   ));
@@ -607,8 +617,8 @@ fn run_passes(
     types,
     merged_types,
     properties,
-    possible_members,
-    possible_values,
+    possible_aliases,
+    possible_names,
   } = if has_assignments || has_namespace || options.var_decl_imports {
     crate::symbols::resolve_names(&module.body, unresolved)
   } else {
@@ -662,9 +672,10 @@ fn run_passes(
   } else {
     Default::default()
   };
+  let mut descriptors = super::possible_aliases::Descriptors::new(&possible_aliases, &mut host_names.names);
   // The variables that tell whether the aliases in exports have a value.
   let mut owns = HashMap::new();
-  if kind == ModuleKind::Cjs && !possible_values.is_empty() {
+  if kind == ModuleKind::Cjs && !possible_names.is_empty() {
     for item in &module.body {
       let name = match item {
         ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if import.is_export => &import.id.sym,
@@ -674,12 +685,8 @@ fn run_passes(
         },
         _ => continue,
       };
-      if let Some(first) = possible_values.get(name) {
-        let own = owns.get(first).cloned().unwrap_or_else(|| {
-          let name = super::names::reserve(&mut host_names.names, "_own");
-          Ident::new_private(name, DUMMY_SP)
-        });
-        owns.insert(first.clone(), own.clone());
+      if let Some(alias) = possible_names.get(name).and_then(|span| possible_aliases.get(span)) {
+        let own = descriptors.add(alias.source, &mut host_names.names);
         owns.insert(name.clone(), own);
       }
     }
@@ -710,6 +717,11 @@ fn run_passes(
   {
     program.mutate(visit_mut_pass(var_decl_imports::RemoveErasedMembers));
   }
+  if !options.verbatim_module_syntax
+    && let Program::Module(module) = &mut program
+  {
+    var_decl_imports::remove_shadowed_imports(module, emptied);
+  }
   let mut syntax = TypeScriptSyntax {
     merged_types,
     properties,
@@ -739,24 +751,26 @@ fn run_passes(
   if !early_aliases.is_empty() {
     program.visit_mut_with(&mut super::early_aliases::EarlyAliases(early_aliases));
   }
-  if !possible_members.is_empty() {
+  if !possible_aliases.is_empty() {
     program.visit_mut_with(&mut super::possible_aliases::PossibleAliases {
-      members: &possible_members,
+      aliases: &possible_aliases,
+      descriptors: &descriptors,
       object: &object,
-      owns: &owns,
       receiver: super::names::reserve(&mut host_names.names, "_object"),
+      shared: vec![],
     });
   }
   if options.decorators != DecoratorsTranspileOption::None {
-    // The output of a script can also run as one, unless the options ask for a module.
-    let is_module = kind == ModuleKind::Esm && (!is_script || options.module_kind.is_some());
+    // The output of a script can also run as one, unless the options ask for a module. Without its imports, a module runs
+    // in an async function, which has its own strictness.
+    let is_module =
+      kind == ModuleKind::Esm && !options.var_decl_imports && (!is_script || options.module_kind.is_some());
     host_names.protect_intrinsics(&mut program, is_module);
   }
   // Whether the generated code compares the name of a function.
-  let mut has_names = possible_members
+  let mut has_names = possible_aliases
     .values()
-    .flatten()
-    .any(|value| matches!(value, Lit::Str(_)));
+    .any(|alias| matches!(alias.built_in, Some(Lit::Str(_))));
   if !syntax.blocks.is_empty() || !syntax.proto_members.is_empty() {
     let exports = super::names::reserve(&mut host_names.names, "_exports");
     let mut exports = super::namespaces::NamespaceExports::new(&syntax, &object, exports);
@@ -842,11 +856,11 @@ fn run_passes(
     host_names.rename_helpers(&mut program);
   }
   // The import of the JSX runtime turns a script into a module, or into the body of an async function.
-  if !awaits
+  if !keep_names
     && is_script
     && automatic
     && has_module_declaration(&program)
-    && super::top_level_await::has_await(&source.program)
+    && super::has_top_level_await_name(&source.program)
   {
     return Ok(None);
   }

@@ -62,6 +62,12 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         String frozen = "class F { static [m.k] = 5 } Object.freeze(F); " + types;
         String method = "class F { constructor(a: any, b = 1) {} static [m.k]() {} } " + types;
         String pollution = "Object.defineProperty(Object.prototype, 'get', { get() { throw Error('inherited') } }); ";
+        String proxy = "class F { static [m.k] = 42 } namespace F { export interface x {} } (F as any) = new Proxy(F, { "
+                + "getOwnPropertyDescriptor(t, p) { (F as any) = class { static x = 77 }; "
+                + "return Reflect.getOwnPropertyDescriptor(t, p) } }); ";
+        String ambient = "declare class F { static [m.k]: number } namespace F { export interface x {} } ";
+        String chain = "class F { static [m.k] = undefined } namespace F { export interface x {} } "
+                + "namespace N { export import V = F.x; export import W = V } export = Object.keys(N).join();";
         // Each row has the name of the member, the code, and either the new value or the names of the exports.
         for (List<String> row : List.of(
                 // The object is read once, whether it has the property or not.
@@ -80,7 +86,18 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("length", frozen + "import V = F.length; export = V;", "value 5"),
                 List.of("z", method + "import V = F.name; export = V;", "exports "),
                 List.of("z", method + "import V = F.length; export = V;", "exports "),
-                List.of("z", method + pollution + "import V = F.name; export = V;", "exports "))) {
+                List.of("z", method + pollution + "import V = F.name; export = V;", "exports "),
+                // Looking for the property can replace the class.
+                List.of("x", proxy + "import V = F.x; export = V;", "value 42"),
+                // An alias of an alias only exists if the first one does.
+                List.of("x", chain, "value V,W"),
+                List.of("z", chain, "value "),
+                List.of("z", "class F { static [m.k] = 1 } namespace F { export interface x {} } import V = F.x; "
+                        + "namespace N { export import W = V; export const own = Object.hasOwn(N, 'W') } export = N.own;", "value false"),
+                // The class is only declared, or comes later.
+                List.of("x", ambient + "import V = F.x; export = V;", "exports "),
+                List.of("z", "import V = F.x; class F { static [m.k] = 1 } namespace F { export interface x {} } export = V;",
+                        "exports "))) {
             for (boolean scopeAnalysis : List.of(false, true)) {
                 String js = swc4j.transpile("import m = require('./m'); " + row.get(1),
                         options.setScopeAnalysis(scopeAnalysis)).getCode();
@@ -92,6 +109,76 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                             .executeString();
                     assertThat(result).as(js).isEqualTo(row.get(2));
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testClassEvaluationWithEcmaDecorators() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
+        String prefix = "const log = [], l = (text, value = text) => { log.push(text); return value; }; "
+                + "const d = (value, context) => { log.push('@' + String(context.name)); }, e = text => l(text, d); "
+                + "const key = text => ({ toString() { return l('to ' + text, text); } });\n";
+        // Without decorators, the output behaves like the source, even if another class has some.
+        for (String code : List.of(
+                "const make = key => class { [key.toUpperCase()]() {} }; make('x').prototype.X.name;",
+                "class C { inner = class { [this.value()]() {} }; value() { return 'x'; } } Object.getOwnPropertyNames(new C().inner.prototype);",
+                "let count = 0; const C = false && class { [++count]() {} }; count;",
+                "let count = 0; const f = (C = class { [++count]() {} }) => count; [f(1), f(), f()];",
+                "class C extends l('base', Object) { [l('key')]() {} } log;",
+                "let x = 0; class C { [x]() {} [++x]() {} } Object.getOwnPropertyNames(C.prototype);",
+                "class C { [key('a')]() {} static [key('b')] = 1; [key('c')] = 1; } new C(); log;",
+                "class A { #x; test() { class B { #x; [(#x in this) ? 'yes' : 'no']() {} } return 'yes' in B.prototype; } } new A().test();",
+                "class C { #p; [(#p in {}) ? 'yes' : 'no']() {} } 'no' in C.prototype;",
+                "let name; try { const D = class X { [typeof X]() {} }; } catch (e) { name = e.name; } name;",
+                "let name; try { const D = class X extends (typeof X, Object) {}; } catch (e) { name = e.name; } name;",
+                "var X = 1, get, set, name; const D = class X extends (get = function () { return X; }, "
+                        + "set = function () { X = null; }, Object) {}; try { set(); } catch (e) { name = e.name; } [get() === D, name];",
+                "let result; (() => async k => class { [await k]() {} })()('x').then(C => { result = C; }); typeof result;")) {
+            for (String other : List.of("", "class Other { @d m() {} accessor a = 1; } log.length = 0;\n")) {
+                String js = swc4j.transpile(prefix + other + code, options).getCode();
+                try (V8Runtime source = V8Host.getV8Instance().createV8Runtime();
+                     V8Runtime output = V8Host.getV8Instance().createV8Runtime()) {
+                    assertThat(output.getExecutor(js).executeObject().toString()).as(js)
+                            .isEqualTo(source.getExecutor(prefix + code).executeObject().toString());
+                }
+            }
+        }
+        Map<String, String> codes = SimpleMap.of(
+                // The base class comes first, and then the decorators and the key of each member.
+                "@e('class') class C extends l('base', Object) { @e('1') a() {} @e('2') [key('b')]() {} [l('c')]() {} @e('3') #p; }",
+                "class,base,1,2,to b,c,3,@a,@b,@#p,@C",
+                "@d class C { @e('1') static [key('a')] = 1; @e('2') static #p = 1; [l('b')]() {} static c = l('c'); }",
+                "1,to a,2,b,@a,@#p,@C,c",
+                // Without a public member, the evaluation leaves no trace.
+                "class C { @e('1') #p; } l(Object.getOwnPropertyNames(C).join());",
+                "1,@#p,length,name,prototype",
+                "class C { accessor [key('a')] = 1; } const c = new C(); c.a = 2; l(String(c.a));",
+                "to a,2",
+                // A class that the program does not reach evaluates nothing.
+                "const C = false && @e('no') class { @e('no') [l('no')]() {} }; l('end');",
+                "end",
+                // Each evaluation has its own decorators.
+                "const add = text => (_, c) => c.addInitializer(() => l(text)); "
+                        + "const make = text => class { @(add(text)) m() {} }; const A = make('a'), B = make('b'); new A(); new B(); new A();",
+                "a,b,a",
+                "const add = text => (_, c) => c.addInitializer(() => l(text)); const all = []; "
+                        + "for (const text of ['a', 'b']) { class C { @(add(text)) m() {} } all.push(C); } all.forEach(C => new C());",
+                "a,b",
+                "class A { value = 'x'; inner = class { @(e(this.value)) [this.value]() {} }; } l(new A().inner.name);",
+                "x,@x,inner",
+                // Names stay, and a class sees its own name.
+                "const X = @d class { @d static a = () => 1; b = () => 1; @d c() {} }; l(X.name); l(new X().b.name);",
+                "@a,@c,@X,X,b",
+                "let f; const X = @d class Y { [(f = () => Y, 'a')]() {} }; l(String(f() === X));",
+                "@Y,true",
+                "@d class C { static inner = @d class { @d m() {} }; } l(C.inner.name);",
+                "@C,@m,@inner,inner");
+        for (var entry : codes.entrySet()) {
+            String js = swc4j.transpile(prefix + entry.getKey(), options).getCode();
+            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                assertThat(v8Runtime.getExecutor(js + "\nlog.join()").executeString()).as(js).isEqualTo(entry.getValue());
             }
         }
     }
@@ -400,6 +487,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "class A { constructor(a: any) {} } namespace A { export let length: number; export const set = () => { length = 9 } } "
                         + "Object.defineProperty(A, 'length', { value: 5 }); try { A.set() } catch {} export = [A.length];",
                 "[5]",
+                // A class has no property such as `caller` at first, so an existing one belongs to the program.
+                "class A {} Object.defineProperty(A, 'caller', { value: null, configurable: true }); let error: any; "
+                        + "namespace A { export let caller: any; export const set = () => { caller = 1 } } "
+                        + "try { A.set() } catch (e) { error = e } export = [A.caller, error.name];",
+                "[null,\"TypeError\"]",
+                "class A {} namespace A { export const caller = 1 } function F() {} namespace F { export const caller = 2 } "
+                        + "export = [A.caller, F.caller];",
+                "[1,2]",
                 // A nested namespace uses an existing setter.
                 "namespace A { export const a = 1 } let v: any; Object.defineProperty(A, 'x', { set(x) { v = x } }); "
                         + "namespace A { export namespace x { export const y = 1 } } export = [v.y];",

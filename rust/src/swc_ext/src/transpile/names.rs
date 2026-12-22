@@ -31,7 +31,8 @@ pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
   reserve_from(names, name, &mut 0)
 }
 
-fn reserve_from(names: &mut HashSet<Atom>, name: &str, next: &mut usize) -> Atom {
+/// `next` is the number after the last reserved name, so that many names do not search from the start each time.
+pub(super) fn reserve_from(names: &mut HashSet<Atom>, name: &str, next: &mut usize) -> Atom {
   loop {
     let candidate = if *next == 0 {
       Atom::from(name)

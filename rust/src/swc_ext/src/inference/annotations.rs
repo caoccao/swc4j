@@ -174,6 +174,15 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// A scope in which each type parameter stands for itself.
+  pub(super) fn parameter_scope(&mut self, block: usize, params: &'a TsTypeParamDecl) -> usize {
+    let types = params
+      .params
+      .iter()
+      .map(|param| Some(Type::Parameter(param.name.to_id())));
+    self.apply(block, params, &types.collect::<Vec<_>>())
+  }
+
   /// The parts of an intersection, also of the ones in it. Only all parts together tell whether they exclude each other.
   fn intersected_types(&mut self, block: usize, ty: &'a TsType, types: &mut Vec<Option<Type>>) {
     let is_read = self.nested(|symbols| symbols.nested_intersected_types(block, ty, types));
@@ -323,7 +332,10 @@ impl<'a> Symbols<'a> {
           return Some(Type::Object(scope));
         }
         self.instantiate(id.clone(), args, |symbols, args| {
-          let mut shape = Shape::object();
+          let mut shape = Shape {
+            is_interface: true,
+            ..Shape::object()
+          };
           for (block, interface) in declarations {
             let scope = match &interface.type_params {
               Some(params) => symbols.apply(block, params, args),
@@ -571,20 +583,14 @@ impl<'a> Symbols<'a> {
     let expected = self.type_of(scope, &conditional.extends_type)?;
     let (truthy, falsy) = (&conditional.true_type, &conditional.false_type);
     if scope == block {
-      // `["x"] extends [string]` tells the same.
-      let (mut check, mut extends) = (&*conditional.check_type, &*conditional.extends_type);
-      while let (TsType::TsTupleType(first), TsType::TsTupleType(second)) = (check, extends)
-        && let ([first], [second]) = (first.elem_types.as_slice(), second.elem_types.as_slice())
-      {
-        (check, extends) = (&first.ty, &second.ty);
-      }
+      let (check, extends) = checked_types(conditional);
       let (checked, expected) = (self.type_of(block, check)?, self.type_of(block, extends)?);
-      if !matches!(expected, Type::Any | Type::Unknown) && !expected.is_same(&checked) {
+      if is_constraint(&expected) && !expected.is_same(&checked) {
         scope = self.type_scope(block);
         self.inference.checked.insert(scope, checked);
       }
     }
-    if ty.is_any() && !matches!(expected, Type::Any | Type::Unknown) {
+    if ty.is_any() && is_constraint(&expected) {
       let types = [self.type_of(scope, truthy), self.type_of(block, falsy)];
       return Type::union(types);
     }
@@ -642,7 +648,13 @@ impl<'a> Symbols<'a> {
       let field = Field::Mapped(scope, mapped.type_ann.as_deref(), is_optional);
       for name in names {
         match name {
-          Type::Literal(value, _) => drop(shape.names.insert(value.name()?, field.clone())),
+          Type::Literal(value, _) => {
+            let name = value.name()?;
+            if is_optional {
+              shape.optionals.insert(name.clone());
+            }
+            shape.names.insert(name, field.clone());
+          }
           Type::Number | Type::String => shape.index = Some(field.clone()),
           Type::Symbol => shape.has_symbols = true,
           // TypeScript finds no name in such a type.
@@ -769,7 +781,8 @@ impl<'a> Symbols<'a> {
         Type::Object(scope) => self.instance(scope, vec![]),
         _ => None,
       },
-      "NonNullable" => Some(first?.without_nullish()),
+      // This is `T & {}`.
+      "NonNullable" => Some(first?.without_nullish().fix()),
       "Omit" | "Partial" | "Pick" | "Required" => {
         let scope = match first? {
           Type::Object(scope) => scope,
@@ -808,11 +821,18 @@ impl<'a> Symbols<'a> {
           "Required" => Some(false),
           _ => None,
         };
+        let mut optionals = BTreeSet::new();
+        for name in &names {
+          if is_optional.unwrap_or_else(|| self.is_optional(scope, name)) {
+            optionals.insert(name.clone());
+          }
+        }
         let names = names.into_iter().map(|key| {
           let field = Field::Property(scope, key.clone(), is_optional);
           (key, field)
         });
         let shape = Shape {
+          optionals,
           has_symbols: keys.has_symbols && name != "Pick",
           index: keys.index,
           names: names.collect(),
@@ -828,7 +848,8 @@ impl<'a> Symbols<'a> {
         for key in self.expand(&first?) {
           match key {
             Type::Literal(key, _) => drop(shape.names.insert(key.name()?, value.clone())),
-            Type::Any | Type::Number | Type::String | Type::Symbol => shape.index = Some(value.clone()),
+            Type::Symbol => shape.has_symbols = true,
+            Type::Any | Type::Number | Type::String => shape.index = Some(value.clone()),
             _ => return None,
           }
         }
@@ -837,6 +858,7 @@ impl<'a> Symbols<'a> {
       "ReturnType" => {
         let function = match first? {
           Type::Function(function) => function,
+          Type::Global(name) => return self.global_result(&name),
           Type::Object(scope) => *self.inference.signatures(scope).last()?,
           _ => return None,
         };
@@ -855,8 +877,13 @@ impl<'a> Symbols<'a> {
     let alternatives = self.alternatives(&types)?;
     let is_checked = |ty: &Type| matches!(ty, Type::Opaque(ty) if ty.is_unit());
     let is_opaque = types.iter().any(is_checked);
+    // The literal type of an expression stays if another type limits it.
+    let mut parts = types.iter().filter(|ty| !matches!(ty, Type::Unknown));
+    let first = parts.next();
+    let is_limited = parts.any(|ty| first.is_some_and(|first| !first.is_same(ty)));
     let types: Vec<_> = alternatives.into_iter().map(|parts| self.combine(parts)).collect();
     Type::union(types).map(|ty| {
+      let ty = if is_limited { ty.fix() } else { ty };
       if is_opaque && ty.is_unit() {
         Type::Opaque(ty.into())
       } else {
@@ -904,6 +931,10 @@ impl<'a> Symbols<'a> {
   /// Add a type to the parts of an intersection. Without a common value, the result is false.
   fn add_part(&mut self, parts: &mut Vec<Type>, ty: &Type) -> Option<bool> {
     let types = match ty.plain() {
+      Type::Branded(primitive, scope) => {
+        let objects = self.parts(*scope).into_iter().map(Type::Object);
+        std::iter::once((**primitive).clone()).chain(objects).collect()
+      }
       Type::Object(scope) => self.parts(*scope).into_iter().map(Type::Object).collect(),
       Type::Unknown => vec![],
       ty => vec![ty.clone()],
@@ -938,7 +969,7 @@ impl<'a> Symbols<'a> {
     }
     if parts
       .iter()
-      .any(|ty| matches!(ty, Type::Enum(_) | Type::Other | Type::Parameter(_)))
+      .any(|ty| matches!(ty, Type::Branded(..) | Type::Enum(_) | Type::Other | Type::Parameter(_)))
     {
       return None;
     }
@@ -953,10 +984,20 @@ impl<'a> Symbols<'a> {
       return Some(Type::never());
     }
     if let Some(ty) = parts.iter().find(|ty| is_primitive(ty)) {
-      // A branded primitive type names nothing.
-      let is_branded = objects.len() + 1 < parts.len() || !objects.iter().all(|scope| self.is_empty_object(*scope));
       return Some(match ty {
-        _ if is_branded => Type::Other,
+        // The members of a function are not all known.
+        _ if objects.len() + 1 < parts.len() => {
+          let shape = Shape {
+            is_open: true,
+            ..Default::default()
+          };
+          let scope = self.new_scope();
+          self.inference.shapes.insert(scope, shape);
+          Type::Branded(ty.clone().into(), scope)
+        }
+        _ if !objects.iter().all(|scope| self.is_empty_object(*scope)) => {
+          Type::Branded(ty.clone().into(), self.intersected_object(objects))
+        }
         // `string & {}` stays next to a literal type in a union.
         Type::Number | Type::String => Type::Opaque(ty.clone().into()),
         ty => ty.clone(),
@@ -965,12 +1006,21 @@ impl<'a> Symbols<'a> {
     if objects.len() < parts.len() {
       return None;
     }
+    Some(Type::Object(self.intersected_object(objects)))
+  }
+
+  fn intersected_object(&mut self, objects: Vec<usize>) -> usize {
+    if let [object] = objects.as_slice() {
+      return *object;
+    }
     let shape = Shape {
       bases: objects.into_iter().map(|part| (0, Base::Object(part))).collect(),
       kind: Kind::Intersection,
       ..Default::default()
     };
-    Some(self.shape(shape))
+    let scope = self.new_scope();
+    self.inference.shapes.insert(scope, shape);
+    scope
   }
 
   /// Whether objects have a property without a common value, so that no object can be all of them. As in TypeScript,
@@ -999,7 +1049,12 @@ impl<'a> Symbols<'a> {
     }
     names.retain(|name, count| *count > 1 || largest.iter().any(|shape| shape.names.contains_key(*name)));
     work += names.len() * objects.len();
-    let names: Vec<Atom> = names.into_keys().cloned().collect();
+    let mut names: Vec<Atom> = names.into_keys().cloned().collect();
+    // Tuples can also differ in their lengths, which are no names of their own.
+    let mut shapes = groups.iter().flatten().chain(&largest);
+    if shapes.any(|shape| shape.kind == Kind::Tuple) {
+      names.push("length".into());
+    }
     for _ in 0..work / MAX_TYPES {
       self.inference.spend()?;
     }
@@ -1046,6 +1101,14 @@ impl<'a> Symbols<'a> {
     scopes
   }
 
+  /// Whether an object can have no property with this name, although its type does.
+  pub(super) fn is_optional(&mut self, scope: usize, name: &Atom) -> bool {
+    let scopes = self.lineage(scope);
+    let mut shapes = scopes.iter().filter_map(|scope| self.inference.shapes.get(scope));
+    let shape = shapes.find(|shape| shape.names.contains_key(name));
+    shape.is_some_and(|shape| shape.optionals.contains(name))
+  }
+
   /// `{}`, which all values except null and undefined have.
   fn is_empty_object(&self, scope: usize) -> bool {
     self.inference.shapes.get(&scope).is_some_and(|shape| {
@@ -1074,6 +1137,18 @@ impl<'a> Symbols<'a> {
       (Type::Parameter(_), _) | (_, Type::Parameter(_)) => return None,
       (Type::Opaque(source), target) => return self.is_assignable(source, target),
       (source, Type::Opaque(target)) => return self.is_assignable(source, target),
+      (Type::Branded(primitive, scope), target)
+        if !matches!(target, Type::Branded(..) | Type::Enum(_) | Type::Union(_)) =>
+      {
+        let primitive = self.is_assignable(primitive, target);
+        return if primitive == Some(true) || !matches!(target, Type::Object(_)) {
+          primitive
+        } else {
+          self
+            .is_assignable(&Type::Object(*scope), target)
+            .filter(|is_assignable| *is_assignable)
+        };
+      }
       _ => {}
     }
     if let Type::Union(_) | Type::Enum(_) = source {
@@ -1181,7 +1256,7 @@ impl<'a> Symbols<'a> {
       (Type::NonPrimitive, _) | (_, Type::NonPrimitive) if source.is_disjoint(target) => Some(false),
       (Type::Other, Type::Other) => None,
       (Type::Other, Type::Literal(..) | Type::Number | Type::String) => None,
-      (_, Type::Other) => match source {
+      (_, Type::Branded(..) | Type::Other) => match source {
         Type::Literal(Literal::Number(_) | Literal::String(_), _) => Some(false),
         _ => None,
       },
@@ -1241,6 +1316,23 @@ impl<'a> Symbols<'a> {
     }
     result
   }
+}
+
+/// The type that a conditional type checks, and the one that it compares with. `[T] extends [string]` tells the same about
+/// `T` as `T extends string`.
+pub(super) fn checked_types(conditional: &TsConditionalType) -> (&TsType, &TsType) {
+  let (mut check, mut extends) = (&*conditional.check_type, &*conditional.extends_type);
+  while let (TsType::TsTupleType(first), TsType::TsTupleType(second)) = (check, extends)
+    && let ([first], [second]) = (first.elem_types.as_slice(), second.elem_types.as_slice())
+  {
+    (check, extends) = (&first.ty, &second.ty);
+  }
+  (check, extends)
+}
+
+/// Whether `T extends U` says something about `T`.
+pub(super) fn is_constraint(expected: &Type) -> bool {
+  !matches!(expected, Type::Any | Type::Unknown)
 }
 
 fn is_intersection(mut ty: &TsType) -> bool {

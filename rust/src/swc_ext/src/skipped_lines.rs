@@ -31,7 +31,7 @@ fn is_js_space(c: char) -> bool {
   c == '\u{FEFF}' || (c.is_whitespace() && c != '\u{85}')
 }
 
-fn is_line_terminator(c: char) -> bool {
+pub(crate) fn is_line_terminator(c: char) -> bool {
   matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
@@ -57,7 +57,7 @@ fn contains_skipped_line(text: &str) -> bool {
 }
 
 /// The offset in `text` after white space and comments, from `offset` on.
-fn skip_space(text: &str, mut offset: usize) -> usize {
+pub(crate) fn skip_space(text: &str, mut offset: usize) -> usize {
   loop {
     let rest = &text[offset..];
     if let Some(c) = rest.chars().next().filter(|c| is_js_space(*c)) {

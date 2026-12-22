@@ -19,6 +19,7 @@ mod block_functions;
 mod cjs;
 mod decorator_calls;
 mod early_aliases;
+mod es_decorators;
 mod jsx;
 mod jsx_precompile;
 mod names;
@@ -31,3 +32,4 @@ mod transpiler;
 mod var_decl_imports;
 
 pub use options::*;
+pub(crate) use top_level_await::{has_invalid_code, has_top_level_await_name};

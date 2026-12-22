@@ -278,10 +278,10 @@ fn create_exports(
     ..Default::default()
   };
   let descriptor = own_descriptor(object, receiver.clone().into(), name.clone(), DUMMY_SP);
-  // An export replaces the properties that each function has.
+  // An export replaces the name and the length that each function has.
   let mut is_assignable: Expr = own.clone().into();
   for built_in in names {
-    let Some(value) = properties.built_in(*block, built_in) else {
+    let Some(value) = properties.replaced_built_in(*block, built_in) else {
       continue;
     };
     let is_changed = name

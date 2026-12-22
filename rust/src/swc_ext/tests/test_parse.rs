@@ -458,3 +458,50 @@ fn test_tokens_after_merge_conflict_markers() {
   assert_eq!((Token::Ident, "=======\nb".to_owned(), "b".to_owned()), tokens[2]);
   assert_eq!((Token::Ident, ">>>>>>> c\nd".to_owned(), "d".to_owned()), tokens[4]);
 }
+
+/// In a module, `await` is no name, so its operand can follow on the next line.
+#[test]
+fn test_await_before_line_break() {
+  use swc_ext::swc::ast::{Expr, ModuleItem, Program, Stmt};
+  let parse = |code: &str, mode| {
+    let params = ParseParams::new(
+      ModuleSpecifier::parse("file:///a.js").unwrap(),
+      code.into(),
+      MediaType::JavaScript,
+    );
+    let params = ParseParams {
+      capture_tokens: true,
+      ..params
+    };
+    parse(params, mode, |program, _| program)
+  };
+  for (code, mode) in [
+    ("await\nb;", ParseMode::Module),
+    ("await // comment\r\nb; export {};", ParseMode::Program),
+    ("await /* \n */ b; export {};", ParseMode::Module),
+    // This is no valid script.
+    ("await\nb(await\nc);", ParseMode::Program),
+  ] {
+    let source = parse(code, mode).unwrap();
+    let program = source.program();
+    let Program::Module(module) = &*program else {
+      panic!("{code}");
+    };
+    let ModuleItem::Stmt(Stmt::Expr(stmt)) = &module.body[0] else {
+      panic!("{code}");
+    };
+    assert!(matches!(&*stmt.expr, Expr::Await(_)), "{code}");
+    // The tokens still tell about the line break.
+    assert!(source.tokens().unwrap()[1].had_line_break, "{code}");
+  }
+  // A script calls a function, and a class can have a field with this name.
+  let source = parse("await\nb;", ParseMode::Program).unwrap();
+  assert!(source.compute_is_script());
+  let source = parse("export class A { await\n b = 1; }", ParseMode::Program).unwrap();
+  let program = source.program();
+  let ModuleItem::ModuleDecl(export) = &program.as_module().unwrap().body[0] else {
+    panic!();
+  };
+  let class = export.as_export_decl().unwrap().decl.as_class().unwrap();
+  assert_eq!(class.class.body.len(), 2);
+}

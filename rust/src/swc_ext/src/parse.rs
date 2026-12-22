@@ -17,22 +17,25 @@
 
 use std::sync::Arc;
 
+use swc_atoms::Atom;
 use swc_common::comments::SingleThreadedComments;
 use swc_common::input::StringInput;
-use swc_common::{BytePos, GLOBALS, Globals, Mark};
+use swc_common::{BytePos, GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast::{
-  Decl, EsVersion, Module, ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
+  AssignTarget, BindingIdent, ClassDecl, ClassExpr, Decl, EsVersion, FnDecl, FnExpr, ForHead, Ident, Module,
+  ModuleDecl, ModuleItem, Program, Script, Stmt, TsModuleRef, VarDecl, VarDeclarator,
 };
 use swc_ecma_parser::error::{Error, SyntaxError};
 use swc_ecma_parser::input::Tokens;
 use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
 use crate::skipped_lines::fix_skipped_lines;
-use crate::tokens::{CapturingTokens, TokenAndSpan, finish_tokens};
+use crate::tokens::{Captured, CapturingTokens, TokenAndSpan, finish_tokens};
+use crate::transpile::{has_invalid_code, has_top_level_await_name};
 use crate::type_only::is_type_only_declaration;
 use crate::{MediaType, ParsedComments};
 
@@ -114,9 +117,97 @@ impl Marks {
     let mut bindings = ImportBindings::default();
     program.visit_mut_with(&mut bindings);
     program.mutate(resolver(self.unresolved, self.top_level, true));
+    program.visit_mut_with(&mut BaseClassNames);
     if bindings.added {
       bindings.remove = true;
       program.visit_mut_with(&mut bindings);
+    }
+  }
+}
+
+/// The name of a class expression also belongs to its base class, e.g. in `class A extends f(() => A) {}`. SWC looks for
+/// it around the class.
+struct BaseClassNames;
+
+impl VisitMut for BaseClassNames {
+  noop_visit_mut_type!();
+
+  fn visit_mut_class_expr(&mut self, class: &mut ClassExpr) {
+    class.visit_mut_children_with(self);
+    if let (Some(id), Some(base)) = (&class.ident, &mut class.class.super_class) {
+      let mut declared = DeclaredNames {
+        name: &id.sym,
+        contexts: vec![],
+      };
+      base.visit_with(&mut declared);
+      let contexts = declared.contexts;
+      base.visit_mut_with(&mut BaseClassName { id, contexts });
+    }
+  }
+}
+
+/// The scopes that declare a name again.
+struct DeclaredNames<'a> {
+  name: &'a Atom,
+  contexts: Vec<SyntaxContext>,
+}
+
+impl DeclaredNames<'_> {
+  fn add(&mut self, id: &Ident) {
+    if id.sym == *self.name {
+      self.contexts.push(id.ctxt);
+    }
+  }
+}
+
+impl Visit for DeclaredNames<'_> {
+  noop_visit_type!();
+
+  /// The names on the left of an assignment are uses, too.
+  fn visit_assign_target(&mut self, _: &AssignTarget) {}
+
+  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+    self.add(id);
+  }
+
+  fn visit_class_decl(&mut self, class: &ClassDecl) {
+    self.add(&class.ident);
+    class.visit_children_with(self);
+  }
+
+  fn visit_class_expr(&mut self, class: &ClassExpr) {
+    class.ident.iter().for_each(|id| self.add(id));
+    class.visit_children_with(self);
+  }
+
+  fn visit_fn_decl(&mut self, function: &FnDecl) {
+    self.add(&function.ident);
+    function.visit_children_with(self);
+  }
+
+  fn visit_for_head(&mut self, head: &ForHead) {
+    if !head.is_pat() {
+      head.visit_children_with(self);
+    }
+  }
+
+  fn visit_fn_expr(&mut self, function: &FnExpr) {
+    function.ident.iter().for_each(|id| self.add(id));
+    function.visit_children_with(self);
+  }
+}
+
+struct BaseClassName<'a> {
+  id: &'a Ident,
+  contexts: Vec<SyntaxContext>,
+}
+
+impl VisitMut for BaseClassName<'_> {
+  noop_visit_mut_type!();
+
+  fn visit_mut_ident(&mut self, id: &mut Ident) {
+    if id.sym == self.id.sym && !self.contexts.contains(&id.ctxt) {
+      id.ctxt = self.id.ctxt;
     }
   }
 }
@@ -186,12 +277,66 @@ pub(crate) struct ParsedSourceInner {
   pub diagnostics: Vec<ParseDiagnostic>,
   /// Errors that only count if the file is transpiled as a module.
   pub module_diagnostics: Vec<ParseDiagnostic>,
+  /// Whether a plugin changed a file with the name `await`, so that its text differs from the program.
+  is_changed: bool,
 }
 
 impl ParsedSourceInner {
   /// Runs `f` with the globals and marks of this file.
   pub fn with_marks<T>(&self, f: impl FnOnce(&Marks) -> T) -> T {
     GLOBALS.set(&self.globals, || f(&self.marks))
+  }
+
+  /// Reads a script again with the rules of a module, where `await (x)` waits for `x` instead of calling a function. It
+  /// stays a script. Returns nothing if a module cannot have this code.
+  pub fn with_top_level_await(&self) -> Option<ParsedSourceInner> {
+    if self.is_changed {
+      return None;
+    }
+    let reading = read(&self.text, self.media_type, ParseMode::Module, false);
+    let ParserOutput {
+      program,
+      errors,
+      module_errors,
+    } = reading.output.ok()?;
+    let known: Vec<_> = self.diagnostics.iter().chain(&self.module_diagnostics).collect();
+    let is_new = |error: Error| {
+      let error = ParseDiagnostic::from_error(error, &self.specifier, &self.text);
+      error.is_fatal() && !known.iter().any(|known| known.range() == error.range())
+    };
+    if has_invalid_code(&program) || errors.into_iter().chain(module_errors).any(is_new) {
+      return None;
+    }
+    let mut program = match program {
+      // SWC stores a script with an alias such as `import K = N.k` as a module.
+      Program::Module(Module { span, body, shebang }) if self.program.is_script() => {
+        let body: Option<_> = body.into_iter().map(ModuleItem::stmt).collect();
+        Program::Script(Script {
+          span,
+          body: body?,
+          shebang,
+        })
+      }
+      program => program,
+    };
+    fix_skipped_lines(&mut program, &self.text);
+    if self.scope_analysis {
+      self.with_marks(|marks| marks.resolve(&mut program));
+    }
+    Some(ParsedSourceInner {
+      specifier: self.specifier.clone(),
+      media_type: self.media_type,
+      text: self.text.clone(),
+      comments: ParsedComments::new(reading.comments),
+      program: Arc::new(program),
+      tokens: None,
+      globals: self.globals.clone(),
+      marks: Marks { ..self.marks },
+      scope_analysis: self.scope_analysis,
+      diagnostics: self.diagnostics.clone(),
+      module_diagnostics: self.module_diagnostics.clone(),
+      is_changed: false,
+    })
   }
 }
 
@@ -304,6 +449,51 @@ fn run_parser<I: Tokens>(parser: &mut Parser<I>, parse_mode: ParseMode) -> Resul
   })
 }
 
+/// What the parser made of a text.
+struct Reading {
+  output: Result<ParserOutput, Error>,
+  comments: SingleThreadedComments,
+  has_split_await: bool,
+  tokens: Vec<Captured>,
+}
+
+impl Reading {
+  fn new(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens: bool, join_awaits: bool) -> Self {
+    let comments = SingleThreadedComments::default();
+    let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
+    let lexer = Lexer::new(media_type.syntax(), ES_VERSION, input, Some(&comments));
+    let mut parser = Parser::new_from(CapturingTokens::new(lexer, capture_tokens, join_awaits));
+    let output = run_parser(&mut parser, parse_mode);
+    let tokens = &mut parser.input_mut().iter;
+    let (has_split_await, tokens) = (tokens.has_split_await(), tokens.take());
+    drop(parser);
+    Self {
+      output,
+      comments,
+      has_split_await,
+      tokens,
+    }
+  }
+}
+
+/// The parser takes `await` at the end of a line for a name, although a module has no such name. Its code is read again
+/// then. In `class A { await }` it is the name of a field, so the first reading stays if the second one fails.
+fn read(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens: bool) -> Reading {
+  let reading = Reading::new(text, media_type, parse_mode, capture_tokens, false);
+  let has_name = || match &reading.output {
+    Ok(output) => output.program.is_module() && has_top_level_await_name(&output.program),
+    Err(_) => true,
+  };
+  // The output of `.cts` files is a script.
+  if reading.has_split_await && parse_mode != ParseMode::Script && media_type != MediaType::Cts && has_name() {
+    let module = Reading::new(text, media_type, ParseMode::Module, capture_tokens, true);
+    if module.output.is_ok() {
+      return module;
+    }
+  }
+  reading
+}
+
 /// Parses a file. `post_process` may change the program before scope
 /// analysis, for example to run plugins. It receives the text that the spans
 /// of the program refer to, which is the text without a byte order mark.
@@ -327,12 +517,12 @@ pub fn parse(
   } = params;
   let text: Arc<str> = text.strip_prefix('\u{FEFF}').unwrap_or(&text).into();
   let parse_mode = parse_mode.for_media_type(media_type);
-  let comments = SingleThreadedComments::default();
-  let input = StringInput::new(&text, BytePos(1), BytePos(1 + text.len() as u32));
-  let lexer = Lexer::new(media_type.syntax(), ES_VERSION, input, Some(&comments));
-  let mut parser = Parser::new_from(CapturingTokens::new(lexer, capture_tokens));
-  let output = run_parser(&mut parser, parse_mode);
-  let captured = capture_tokens.then(|| parser.input_mut().iter.take());
+  let Reading {
+    output,
+    comments,
+    tokens: captured,
+    ..
+  } = read(&text, media_type, parse_mode, capture_tokens);
   let to_diagnostic = |error: Error| ParseDiagnostic::from_error(error, &specifier, &text);
   let ParserOutput {
     mut program,
@@ -348,13 +538,15 @@ pub fn parse(
     return Err(to_diagnostic(error.clone()));
   }
   fix_skipped_lines(&mut program, &text);
-  let tokens = captured.map(|captured| finish_tokens(&text, &program, captured));
+  let tokens = capture_tokens.then(|| finish_tokens(&text, &program, captured));
   let globals = Arc::new(Globals::new());
   let marks = GLOBALS.set(&globals, || Marks {
     unresolved: Mark::new(),
     top_level: Mark::fresh(Mark::root()),
   });
+  let original = (media_type.is_jsx() && has_top_level_await_name(&program)).then(|| program.clone());
   let mut program = post_process(program, &text);
+  let is_changed = original.is_some_and(|original| original != program);
   if scope_analysis {
     GLOBALS.set(&globals, || marks.resolve(&mut program));
   }
@@ -386,5 +578,6 @@ pub fn parse(
     globals,
     marks,
     scope_analysis,
+    is_changed,
   })))
 }

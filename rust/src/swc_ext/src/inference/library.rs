@@ -22,7 +22,7 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Kind, Shape, Signature};
+use super::declarations::{Base, Field, Kind, Property, Shape, Signature};
 use super::expressions::Context;
 use super::types::{Literal, Origin, Type};
 use crate::symbols::Symbols;
@@ -30,8 +30,8 @@ use crate::symbols::Symbols;
 /// A global name that no declaration shadows.
 pub(super) fn global(name: &str) -> Option<Type> {
   match name {
-    "Array" | "BigInt" | "Boolean" | "Date" | "JSON" | "Map" | "Math" | "Number" | "Object" | "Set" | "String"
-    | "Symbol" | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" | "globalThis"
+    "Array" | "BigInt" | "Boolean" | "Date" | "JSON" | "Map" | "Math" | "Number" | "Object" | "Reflect" | "Set"
+    | "String" | "Symbol" | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" | "globalThis"
     | "isFinite" | "isNaN" | "parseFloat" | "parseInt" | "structuredClone" => Some(Type::Global(name.into())),
     "Infinity" | "NaN" => Some(Type::Number),
     "undefined" => Some(Type::Literal(Literal::Undefined, Origin::Fresh)),
@@ -43,7 +43,9 @@ impl<'a> Symbols<'a> {
   /// A member of a global object, e.g. `Object.keys`.
   pub(super) fn global_member(&self, object: &str, name: &Atom) -> Option<Type> {
     match object {
-      "Array" | "Date" | "JSON" | "Object" | "String" => Some(Type::Global(format!("{object}.{name}").into())),
+      "Array" | "Date" | "JSON" | "Object" | "Reflect" | "String" => {
+        Some(Type::Global(format!("{object}.{name}").into()))
+      }
       "Math" | "Number" if name.starts_with(|c: char| c.is_ascii_uppercase()) => Some(Type::Number),
       "Math" | "Number" => Some(Type::Global(format!("{object}.{name}").into())),
       "Symbol" => match name.as_str() {
@@ -56,18 +58,8 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  pub(super) fn call_global(
-    &mut self,
-    block: usize,
-    name: &str,
-    call: &'a CallExpr,
-    context: &Context,
-  ) -> Option<Type> {
-    let args = call.args.as_slice();
-    if args.iter().any(|arg| arg.spread.is_some()) || call.type_args.is_some() {
-      return None;
-    }
-    let first = args.first().map(|arg| &*arg.expr);
+  /// The result of a global function if it does not depend on the arguments.
+  pub(super) fn global_result(&mut self, name: &str) -> Option<Type> {
     match name {
       "Array.isArray"
       | "Boolean"
@@ -80,6 +72,13 @@ impl<'a> Symbols<'a> {
       | "Object.isExtensible"
       | "Object.isFrozen"
       | "Object.isSealed"
+      | "Reflect.defineProperty"
+      | "Reflect.deleteProperty"
+      | "Reflect.has"
+      | "Reflect.isExtensible"
+      | "Reflect.preventExtensions"
+      | "Reflect.set"
+      | "Reflect.setPrototypeOf"
       | "isFinite"
       | "isNaN" => Some(Type::boolean()),
       "BigInt" => Some(Type::Other),
@@ -97,6 +96,43 @@ impl<'a> Symbols<'a> {
       "JSON.parse" | "Object.create" | "Object.getPrototypeOf" => Some(Type::Any),
       name if name.starts_with("Math.") => Some(Type::Number),
       "Object.getOwnPropertyNames" | "Object.keys" => Some(self.shape(Shape::array(Some(Type::String)))),
+      "Reflect.ownKeys" => {
+        let key = Type::union([Some(Type::String), Some(Type::Symbol)]);
+        Some(self.shape(Shape::array(key)))
+      }
+      "Symbol" => Some(Type::Symbol),
+      _ => None,
+    }
+  }
+
+  pub(super) fn call_global(
+    &mut self,
+    block: usize,
+    name: &str,
+    call: &'a CallExpr,
+    context: &Context,
+  ) -> Option<Type> {
+    let args = call.args.as_slice();
+    if name == "Array" {
+      return self.new_global(block, name, args, call.type_args.as_deref());
+    }
+    if args.iter().any(|arg| arg.spread.is_some()) {
+      return None;
+    }
+    if let Some(type_args) = &call.type_args {
+      return match (name, type_args.params.as_slice()) {
+        ("Array.from" | "Array.of" | "Object.values", [element]) | ("Array.from", [_, element]) => {
+          let element = self.type_of(block, element);
+          Some(self.shape(Shape::array(element)))
+        }
+        _ => None,
+      };
+    }
+    if let Some(result) = self.global_result(name) {
+      return Some(result);
+    }
+    let first = args.first().map(|arg| &*arg.expr);
+    match name {
       "Array.from" => {
         let mut element = self.element_type(block, first?);
         if let [_, callback, ..] = args {
@@ -109,7 +145,6 @@ impl<'a> Symbols<'a> {
         let element = Type::union(types).map(Type::widen);
         Some(self.shape(Shape::array(element)))
       }
-      "Symbol" => Some(Type::Symbol),
       "Object.assign" => {
         let types: Vec<_> = args.iter().map(|arg| self.expression_type(block, &arg.expr)).collect();
         self.intersection(types)
@@ -142,26 +177,98 @@ impl<'a> Symbols<'a> {
       | "Object.preventExtensions"
       | "Object.seal"
       | "structuredClone" => self.expression_type(block, first?),
+      "Reflect.get" => {
+        let object = self.expression_type(block, first?)?;
+        let key = self.expression_type(block, &args.get(1)?.expr)?;
+        let mut types = vec![];
+        for key in self.expand(&key) {
+          types.push(self.reflected_type(&object, &key));
+        }
+        Type::union(types)
+      }
       _ => None,
     }
   }
 
-  /// The type of all properties of an object.
+  /// `Reflect.get()` has the type of the property, or `any` if the object has no such property.
+  fn reflected_type(&mut self, object: &Type, key: &Type) -> Option<Type> {
+    match (object.plain(), key) {
+      (Type::Any, _) => Some(Type::Any),
+      (Type::Object(scope), Type::Literal(key, _)) => match self.find_property(*scope, &key.name()?) {
+        Property::Known(ty) => Some(ty),
+        Property::Missing => Some(Type::Any),
+        Property::Unknown => None,
+      },
+      (Type::Object(scope), Type::Number | Type::String) => {
+        let shape = self.inference.shapes.get(scope)?;
+        let is_closed = shape.kind == Kind::Object && !shape.is_open && shape.index.is_none() && shape.bases.is_empty();
+        is_closed.then_some(Type::Any)
+      }
+      _ => None,
+    }
+  }
+
+  /// The type of all properties of an object. The ones of an interface or a class only count if it has an index signature,
+  /// because another object of the type can have more of them.
   fn values(&mut self, ty: &Type) -> Option<Type> {
-    let Type::Object(scope) = ty.plain() else {
-      return None;
+    let scope = match ty.plain() {
+      Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
+      Type::Any | Type::Function(_) | Type::Literal(..) | Type::NonPrimitive | Type::Number | Type::Symbol => {
+        return (!ty.is_nullish()).then_some(Type::Any);
+      }
+      Type::Object(scope) => *scope,
+      _ => return None,
     };
-    self.read_computed(*scope);
-    let shape = self.inference.shapes.get(scope)?;
+    self.read_computed(scope);
+    self.read_enum(scope);
+    let is_enum = self.inference.is_enum(scope);
+    let is_class = self.inference.instances.contains_key(&scope);
+    let is_interface = self.inference.interfaces.contains_key(&scope);
+    let shape = self.inference.shapes.get(&scope)?;
     if shape.element.is_some() || shape.kind == Kind::Tuple {
       return self.element(ty);
     }
-    if shape.kind != Kind::Object || shape.is_open || !shape.bases.is_empty() || shape.names.is_empty() {
+    if is_class || is_interface || shape.is_interface || shape.is_instance {
+      let mut is_open = false;
+      let mut index = None;
+      for scope in self.lineage(scope) {
+        let shape = self.inference.shapes.get(&scope)?;
+        is_open |= shape.is_open || shape.bases.iter().any(|(_, base)| matches!(base, Base::Unknown));
+        index = index.or(shape.index.clone());
+      }
+      return match index {
+        Some(index) => self.declaration(|symbols| symbols.field(index)),
+        None => (!is_open).then_some(Type::Any),
+      };
+    }
+    if shape.is_open || !shape.bases.is_empty() || (shape.kind != Kind::Object && !is_enum) {
       return None;
     }
+    let (index, optionals) = (shape.index.clone(), shape.optionals.clone());
     let names: Vec<_> = shape.names.keys().cloned().collect();
-    let types: Vec<_> = names.iter().map(|name| self.property(*scope, name)).collect();
-    Type::union(types)
+    let mut types = vec![];
+    for name in names {
+      let ty = self.property(scope, &name);
+      types.push(if optionals.contains(&name) {
+        ty.map(|ty| ty.without(super::declarations::is_undefined))
+      } else {
+        ty
+      });
+    }
+    if let Some(index) = index {
+      types.push(self.declaration(|symbols| symbols.field(index)));
+    }
+    if is_enum {
+      // The object of an enum also has the names of its numbers.
+      let is_number = |ty: &Type| matches!(ty, Type::Literal(Literal::Number(_), _) | Type::Number);
+      if types.iter().flatten().any(is_number) {
+        types.push(Some(Type::String));
+      }
+    }
+    if types.is_empty() {
+      return Some(Type::Unknown);
+    }
+    Type::union(types).map(Type::fix)
   }
 
   /// A call of a method of an array, a tuple, a map or a set.
@@ -209,7 +316,7 @@ impl<'a> Symbols<'a> {
       "flat" => match first {
         None | Some(Expr::Lit(Lit::Num(Number { value: 1.0, .. }))) => {
           let element = self.element(&ty)?;
-          let element = self.flat_type(&element);
+          let element = self.flat_type(&element).map(Type::unchecked);
           Some(self.shape(Shape::array(element)))
         }
         _ => None,
@@ -221,8 +328,11 @@ impl<'a> Symbols<'a> {
         let element = match type_arg {
           Some(ty) => ty,
           None => {
+            // The type arguments of a generic method unwrap the parameter, but not the result.
             let element = self.element(&ty);
-            let result = self.callback_type(block, first?, &[element, Some(Type::Number)]);
+            let element = element.map(|ty| self.instantiated(ty));
+            let list = self.shape(Shape::array(element.clone()));
+            let result = self.callback_type(block, first?, &[element, Some(Type::Number), Some(list)]);
             if name == "flatMap" {
               result.and_then(|ty| self.flat_type(&ty))
             } else {
@@ -286,7 +396,49 @@ impl<'a> Symbols<'a> {
       return None;
     }
     self.give_arguments(function, args);
-    self.return_type(function).map(Type::unchecked)
+    self.return_type(function)
+  }
+
+  /// A type after the type arguments of a generic function applied to it, which also changes the elements of a list.
+  fn instantiated(&mut self, ty: Type) -> Type {
+    let members: Vec<_> = ty.members().iter().map(|ty| self.instantiated_member(ty)).collect();
+    if members.iter().all(Option::is_none) {
+      return ty;
+    }
+    let members = members.into_iter().zip(ty.members());
+    Type::from_members(members.map(|(new, ty)| new.unwrap_or_else(|| ty.clone())).collect())
+  }
+
+  /// The type after a change, if there is one.
+  fn instantiated_member(&mut self, ty: &Type) -> Option<Type> {
+    let scope = match ty {
+      Type::Opaque(ty) if ty.is_unit() => return Some((**ty).clone()),
+      Type::Object(scope) => *scope,
+      _ => return None,
+    };
+    self.nested(|symbols| {
+      let mut shape = symbols
+        .inference
+        .shapes
+        .get(&scope)
+        .filter(|shape| shape.is_list())?
+        .clone();
+      symbols.inference.spend()?;
+      let mut is_changed = false;
+      let mut change = |symbols: &mut Self, ty: Option<Type>| {
+        let new = symbols.instantiated(ty.clone()?);
+        is_changed |= Some(&new) != ty.as_ref();
+        Some(new)
+      };
+      shape.element = shape.element.map(|ty| change(symbols, ty));
+      shape.tail = shape.tail.map(|ty| change(symbols, ty));
+      let names: Vec<_> = shape.names.keys().cloned().collect();
+      for name in names {
+        let ty = symbols.property(scope, &name);
+        shape.names.insert(name, Field::Known(change(symbols, ty)));
+      }
+      is_changed.then(|| symbols.shape(shape))
+    })
   }
 
   /// The elements of the arrays in a type, and the other values themselves.
@@ -304,7 +456,7 @@ impl<'a> Symbols<'a> {
           }
         }
         Type::Opaque(_) | Type::Other | Type::Parameter(_) | Type::Unknown => None,
-        _ => Some(ty.clone()),
+        _ => Some(ty.clone().unchecked()),
       })
       .collect();
     Type::union(types)
@@ -338,10 +490,13 @@ impl<'a> Symbols<'a> {
       Type::Global(_) => return element,
       _ => return None,
     };
-    self.give_arguments(function, &[element.clone(), Some(Type::Number)]);
+    // The method is generic for a type guard, and not for another callback.
+    let param = element.clone().map(|ty| self.instantiated(ty));
+    let list = self.shape(Shape::array(param.clone()));
+    self.give_arguments(function, &[param.clone(), Some(Type::Number), Some(list)]);
     let (_, selected) = self.tested_parameter(function, 0)?;
     match (selected, &element) {
-      (Some(selected), Some(_)) => self.narrow_to(element, selected, true),
+      (Some(selected), Some(_)) => self.narrow_to(param, selected, true),
       // Values of an unknown type can only be equal to a single literal.
       (Some(selected), None) => Some(selected).filter(Type::is_unit),
       (None, _) => element,
@@ -366,6 +521,31 @@ impl<'a> Symbols<'a> {
     let types = type_args.map(|args| args.params.iter().map(|ty| self.type_of(block, ty)).collect::<Vec<_>>());
     match (name, types.as_deref(), args) {
       ("Array", Some([element]), _) => Some(self.shape(Shape::array(element.clone()))),
+      ("Array", None, args) => {
+        let mut types = vec![];
+        for arg in args {
+          types.push(match arg.spread {
+            Some(_) => self.element_type(block, &arg.expr),
+            None => self.expression_type(block, &arg.expr),
+          });
+        }
+        // A single number is the length.
+        let is_length = match types.as_slice() {
+          [] => true,
+          [ty] => {
+            let ty = ty.as_ref()?;
+            ty.is_any() || self.is_assignable(&ty.without(super::declarations::is_undefined), &Type::Number)?
+          }
+          _ => false,
+        };
+        let is_single = types.len() == 1;
+        let element = if is_length {
+          Some(Type::Any)
+        } else {
+          Type::union(types.into_iter().map(|ty| ty.map(Type::widen))).filter(|ty| is_single || has_one_base(ty))
+        };
+        Some(self.shape(Shape::array(element)))
+      }
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
         let context = Context {

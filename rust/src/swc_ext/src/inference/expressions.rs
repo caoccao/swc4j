@@ -170,7 +170,10 @@ impl<'a> Symbols<'a> {
         if let Some(value) = self.fold(block, expr) {
           return literal(value);
         }
-        if !context.is_constant {
+        // A place for literal types keeps the ones in the template.
+        let is_string = |ty: &Type| matches!(ty, Type::Literal(Literal::String(_), _));
+        let expected = context.expected.as_ref().and_then(Option::as_ref);
+        if !context.is_constant && !expected.is_some_and(|ty| ty.members().iter().any(is_string)) {
           return Some(Type::String);
         }
         let types: Vec<_> = template
@@ -443,7 +446,16 @@ impl<'a> Symbols<'a> {
         let args = new.args.as_deref().unwrap_or_default();
         self.new_global(block, &name, args, new.type_args.as_deref())
       }
-      Type::Object(scope) => self.class_instance(block, scope, new.type_args.as_deref()),
+      Type::Object(scope) => {
+        if new.type_args.is_none()
+          && let Some(Some((parent, params))) = self.inference.constructors.get(&scope).cloned()
+          && let Some(type_params) = self.inference.class_params.get(&scope).copied()
+        {
+          let args = self.constructor_arguments(block, new.args.as_deref(), parent, params, type_params)?;
+          return self.instance(scope, args);
+        }
+        self.class_instance(block, scope, new.type_args.as_deref())
+      }
       _ => None,
     }
   }
@@ -494,7 +506,13 @@ impl<'a> Symbols<'a> {
             .add_function(block, FunctionBody::Function(&getter.function));
           self.return_type(function)
         }
-        Prop::KeyValue(pair) if context.is_frozen => self.expression(block, &pair.value, &member).map(Type::fix),
+        Prop::KeyValue(pair) if context.is_frozen => {
+          let member = Context {
+            expected: Some(Some(Type::string(""))),
+            ..member
+          };
+          self.expression(block, &pair.value, &member).map(Type::fix)
+        }
         Prop::KeyValue(pair) => self.mutable(block, &pair.value, &member),
         Prop::Method(method) => Some(self.function_type(block, FunctionBody::Function(&method.function))),
         Prop::Setter(_) => {
@@ -559,10 +577,14 @@ impl<'a> Symbols<'a> {
     context: &Context,
   ) -> Option<Type> {
     for (op, operand) in operands.into_iter().rev() {
-      let left = ty?;
+      let mut left = ty?;
       if left.is_any() || left == Type::Unknown {
         ty = Some(left);
         continue;
+      }
+      if op != BinaryOp::NullishCoalescing && left.members().iter().any(|ty| matches!(ty, Type::Enum(_))) {
+        // Each member of an enum has its own value.
+        left = Type::from_members(self.expand(&left));
       }
       let is_nullish = |ty: &Type| ty.is_nullish() || *ty == Type::Other;
       let rest = match op {

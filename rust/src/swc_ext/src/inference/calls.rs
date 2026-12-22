@@ -22,7 +22,8 @@ use std::collections::HashMap;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::declarations::{Property, Signature};
+use super::annotations::{checked_types, is_constraint};
+use super::declarations::{Parameter, Property, Shape, Signature};
 use super::expressions::Context;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
@@ -42,6 +43,8 @@ pub(super) type Candidates = HashMap<Id, Vec<Candidate>>;
 struct CallSite<'a> {
   args: &'a [ExprOrSpread],
   block: usize,
+  /// Whether the result is an object of a class, which is never a type parameter itself.
+  is_instance: bool,
   /// The type of the place for the result, if there is one.
   result: Option<Type>,
 }
@@ -186,6 +189,7 @@ impl<'a> Symbols<'a> {
         let site = CallSite {
           args: &call.args,
           block,
+          is_instance: false,
           result: expected.map(|expected| expected.unwrap_or(Type::Unknown)),
         };
         self.infer_arguments(&site, &signature, type_params)
@@ -213,6 +217,33 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The type arguments of a class that follow from the arguments of its constructor.
+  pub(super) fn constructor_arguments(
+    &mut self,
+    block: usize,
+    args: Option<&'a [ExprOrSpread]>,
+    parent: usize,
+    params: Vec<Parameter<'a>>,
+    type_params: &'a TsTypeParamDecl,
+  ) -> Option<Vec<Option<Type>>> {
+    self.inference.spend()?;
+    let site = CallSite {
+      args: args.unwrap_or_default(),
+      block,
+      is_instance: true,
+      result: None,
+    };
+    let signature = Signature {
+      block: parent,
+      annotation: None,
+      body: None,
+      params,
+      type_params: Some(type_params),
+      result: None,
+    };
+    Some(self.infer_arguments(&site, &signature, type_params))
+  }
+
   /// The type arguments that follow from the arguments of a call.
   fn infer_arguments(
     &mut self,
@@ -223,9 +254,10 @@ impl<'a> Symbols<'a> {
     let (scope, block, args) = (signature.block, site.block, site.args);
     let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
     // The parameters that the result can be itself keep the literal types of the arguments.
+    let parameters = self.parameter_scope(scope, type_params);
     let whole: Vec<_> = names
       .iter()
-      .map(|id| signature.annotation.is_none_or(|ty| self.is_whole(scope, ty, id)))
+      .map(|id| !site.is_instance && signature.annotation.is_none_or(|ty| self.is_whole(parameters, ty, id)))
       .collect();
     let mut found = Candidates::new();
     // An argument for `const T` is read like one with `as const`.
@@ -258,6 +290,30 @@ impl<'a> Symbols<'a> {
       let Some(annotation) = param.annotation else { continue };
       if param.is_rest {
         let Some(rest) = args.get(index..) else { continue };
+        if let TsType::TsTypeRef(TsTypeRef {
+          type_name: TsEntityName::Ident(id),
+          type_params: None,
+          ..
+        }) = annotation
+          && names.contains(&id.to_id())
+          && rest.iter().all(|arg| arg.spread.is_none())
+        {
+          // The parameter stands for a tuple of all remaining arguments.
+          let expected = self.type_of(expected_scope, annotation);
+          let is_constant = matches!(expected, Some(Type::Parameter(_)));
+          let expected = expected.and_then(|ty| if is_constant { Some(ty) } else { self.element(&ty) });
+          let keeps_literals = is_constant || expected.as_ref().is_some_and(has_primitive);
+          let types: Vec<_> = rest
+            .iter()
+            .map(|arg| {
+              let ty = self.initializer(block, &arg.expr, Some(expected.clone()), false)?;
+              Some(if keeps_literals { ty.fix() } else { ty.widen() })
+            })
+            .collect();
+          let ty = self.shape(Shape::tuple(types));
+          self.infer(scope, annotation, Some(&ty), &names, true, &mut found);
+          continue;
+        }
         let element = match annotation {
           TsType::TsArrayType(array) if rest.iter().all(|arg| arg.spread.is_none()) => &*array.elem_type,
           _ => {
@@ -279,7 +335,8 @@ impl<'a> Symbols<'a> {
         None => self.initializer(block, &arg.expr, Some(expected), false),
       };
       if param.is_optional {
-        ty = ty.map(|ty| ty.without(super::declarations::is_undefined));
+        // The type of the parameter is a union with `undefined`.
+        ty = ty.map(|ty| ty.without(super::declarations::is_undefined).unchecked());
       }
       self.infer(scope, annotation, ty.as_ref(), &names, true, &mut found);
     }
@@ -323,7 +380,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// Whether a result can be the type parameter itself, also through an alias such as `type Identity<T> = T`. It then
-  /// keeps the literal types of the arguments.
+  /// keeps the literal types of the arguments. In the block, the type parameters stand for themselves.
   fn is_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
     self
       .nested(|symbols| Some(symbols.nested_whole(block, ty, id)))
@@ -333,12 +390,19 @@ impl<'a> Symbols<'a> {
   fn nested_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
     match ty {
       TsType::TsConditionalType(ty) => {
-        // `T extends U ? T : never` has another type than `T` in its true branch.
-        let is_checked = matches!(&*ty.check_type, TsType::TsTypeRef(TsTypeRef {
+        // `T extends U ? T : never` has another type than `T` in its true branch, unless `U` accepts anything.
+        let (check, extends) = checked_types(ty);
+        let is_checked = matches!(check, TsType::TsTypeRef(TsTypeRef {
           type_name: TsEntityName::Ident(name),
           ..
-        }) if name.to_id() == *id);
+        }) if name.to_id() == *id)
+          && self.type_of(block, extends).is_none_or(|ty| is_constraint(&ty));
         (!is_checked && self.is_whole(block, &ty.true_type, id)) || self.is_whole(block, &ty.false_type, id)
+      }
+      // A part of another type, e.g. `[T][0]`.
+      TsType::TsIndexedAccessType(_) => {
+        let ty = self.type_of(block, ty);
+        ty.is_some_and(|ty| ty.has(&Type::Parameter(id.clone())))
       }
       TsType::TsParenthesizedType(ty) => self.is_whole(block, &ty.type_ann, id),
       TsType::TsTypePredicate(ty) => {
@@ -358,11 +422,17 @@ impl<'a> Symbols<'a> {
         }
         if let Some((parent, alias)) = self.type_alias(block, &reference.type_name) {
           // A recursive alias has no end.
-          let params = alias.type_params.iter().flat_map(|params| &params.params);
-          return self.inference.spend().is_some()
-            && params.zip(args).any(|(param, arg)| {
-              self.is_whole(block, arg, id) && self.is_whole(parent, &alias.type_ann, &param.name.to_id())
-            });
+          let Some(params) = alias
+            .type_params
+            .as_deref()
+            .filter(|_| self.inference.spend().is_some())
+          else {
+            return false;
+          };
+          let scope = self.parameter_scope(parent, params);
+          return params.params.iter().zip(args).any(|(param, arg)| {
+            self.is_whole(block, arg, id) && self.is_whole(scope, &alias.type_ann, &param.name.to_id())
+          });
         }
         matches!(name.sym.as_str(), "Awaited" | "Exclude" | "NoInfer" | "NonNullable")
           && self.is_unresolved(name)

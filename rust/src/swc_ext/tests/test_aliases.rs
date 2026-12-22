@@ -57,6 +57,18 @@ fn check_aliases(rows: &[(&str, &str, bool)]) {
   }
 }
 
+/// Each row declares a key `k`, and tells whether its type is the literal type `"x"`. `K` starts a row with a key that has
+/// the checked type of a conditional type.
+fn check_keys(rows: &[(&str, bool)]) {
+  for (code, is_value) in rows {
+    let code = match code.strip_prefix("K ") {
+      Some(code) => format!("type K = \"x\" extends string ? \"x\" : \"y\"; const x: K = \"x\"; {code}"),
+      None => code.to_string(),
+    };
+    check_aliases(&[(&format!("{code} class F {{static [k]() {{}}}}"), "x", *is_value)]);
+  }
+}
+
 #[test]
 fn test_alias_keys_with_union_and_intersection_types() {
   check_aliases(&[
@@ -635,7 +647,7 @@ fn test_alias_in_large_file() {
     "z",
   );
   // If this is too complex, the generated code looks for the member.
-  assert!(js.contains("F.z") && js.contains("module.exports = V;"), "{js}");
+  assert!(js.contains("\"z\"") && js.contains("module.exports = V;"), "{js}");
   // These took quadratic or exponential time.
   let count = 4000;
   let names = |separator: &str| repeat(count, &|i| format!("k{i}{separator}"));
@@ -1181,24 +1193,22 @@ fn test_alias_keys_from_generic_calls() {
 #[test]
 fn test_alias_with_unknown_names() {
   let import = "import {k} from './k'; class B {static get x() {throw 1}} class F extends B {static [k]() {}} namespace F {export interface x {}}";
-  let own = "Object.getOwnPropertyDescriptor(F, \"x\")";
+  let own = |name: &str| format!("Object.getOwnPropertyDescriptor(_object, \"{name}\")");
+  let read = |object: &str, name: &str| format!("((_object)=>{} ? _object.{name} : void 0)({object});", own(name));
   // No inherited getter runs. An ES module has to export something.
   for (rest, expected) in [
     (
       "import V = F.x; export default V;",
-      format!("const V = {own} ? F.x : void 0;"),
+      format!("const V = {}", read("F", "x")),
     ),
+    ("export import V = F.x;", format!("export const V = {}", read("F", "x"))),
     (
-      "export import V = F.x;",
-      format!("export const V = {own} ? F.x : void 0;"),
+      "namespace N {export import V = F.x} import W = N.V; export {W};",
+      format!("const _object = F;\n    if ({}) N.V = _object.x;", own("x")),
     ),
     (
       "namespace N {export import V = F.x} import W = N.V; export {W};",
-      format!("if ({own}) N.V = F.x;"),
-    ),
-    (
-      "namespace N {export import V = F.x} import W = N.V; export {W};",
-      "const W = Object.getOwnPropertyDescriptor(N, \"V\") ? N.V : void 0;".into(),
+      format!("const W = {}", read("N", "V")),
     ),
     (
       "namespace N {import V = F.x; export const v = V}",
@@ -1209,13 +1219,13 @@ fn test_alias_with_unknown_names() {
     assert!(js.contains(&expected), "{rest}\n{js}");
   }
   let js = transpile(&format!("const Object = 1; {import} import V = F.x; export default V;"));
-  assert!(js.contains(&format!("globalThis.{own} ? F.x : void 0;")), "{js}");
+  assert!(js.contains(&format!("(_object)=>globalThis.{} ?", own("x"))), "{js}");
 }
 
 #[test]
 fn test_alias_with_unknown_names_in_commonjs() {
   let class = "import m = require('m'); class F {static [m.k]() {}} namespace F {export interface x {}}";
-  let own = "_own = Object.getOwnPropertyDescriptor(F, \"x\"), V = _own ? F.x : void 0;";
+  let own = "_object = F, _own = Object.getOwnPropertyDescriptor(_object, \"x\"), V = _own ? _object.x : void 0;";
   // The export depends on the property, not on its value.
   for (rest, expected) in [
     (
@@ -1268,4 +1278,925 @@ fn test_alias_with_unknown_names_in_commonjs() {
     js.contains("const V = ((_object)=>Object.getOwnPropertyDescriptor(_object, \"x\") ? _object.x : void 0)(A.F);"),
     "{js}"
   );
+}
+
+#[test]
+fn test_alias_keys_with_inferred_type_guards() {
+  check_keys(&[
+    (r#"const k = ["x"].filter(v => v && v === "x")[0];"#, false),
+    (r#"const k = ["x"].filter(v => !!v && v === "x")[0];"#, true),
+    (r#"const k = ["x"].filter(v => v === "x")[0];"#, true),
+    (r#"const k = ["x"].filter((v): boolean => v === "x")[0];"#, false),
+    (r#"const k = ["x"].filter((v): v is "x" => v === "x")[0];"#, true),
+    (r#"const k = ["x"].find(v => v && v === "x")!;"#, false),
+    (
+      r#"const k = (["x", "y"] as ("x" | "y")[]).filter(v => v && v === "x")[0];"#,
+      true,
+    ),
+    (
+      r#"const k = ["x", null].filter(v => v !== null && v === "x")[0];"#,
+      true,
+    ),
+    (
+      r#"const k = ["x", 1].filter(v => typeof v === "string" && v === "x")[0];"#,
+      true,
+    ),
+    (r#"const k = ["x"].filter(v => v === "x" || v === "x")[0];"#, true),
+    (r#"const k = ["x"].filter(v => v === "x" ? true : false)[0];"#, false),
+    (r#"const k = ["x"].filter(v => v === "x" ? 1 : 0)[0];"#, false),
+    (r#"const k = ["x"].filter(v => !(v !== "x"))[0];"#, true),
+    (
+      r#"function g(v: string) { return v && v === "x"; } declare const s: string; const k = g(s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"function g(v: string) { return v === "x"; } declare const s: string; const k = g(s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"function g(a: string, v: string) { return a === "z" && v === "x"; } declare const s: string; const k = g("z", s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"function g(a: string, v: string) { return v === "x"; } declare const s: string; const k = g("z", s) ? s : 1;"#,
+      false,
+    ),
+    (r#"const k = ["x"].filter(v => (v === "x") as boolean)[0];"#, false),
+    (r#"const k = ["x"].filter(v => (v === "x")!)[0];"#, true),
+    (
+      r#"const k = ["x"].filter(function (v) { return v && v === "x"; })[0];"#,
+      false,
+    ),
+    (
+      r#"const k = (["x", ""] as const).filter(v => v && v === "x")[0];"#,
+      false,
+    ),
+    (r#"const k = (["x", "y"] as const).filter(v => v !== "y")[0];"#, true),
+    (
+      r#"function g(a: boolean, v: string) { return a && v === "x"; } declare const s: string; const k = g(true, s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"function g(a: "z" | "y", v: "x" | "q") { return a === "z" && v === "x"; } declare const s: "x" | "q"; const k = g("z", s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"const g = (v: "x" | "z") => { return v === "x"; }; declare const s: "x" | "z"; const k = g(s) ? s : 1;"#,
+      false,
+    ),
+    (
+      r#"const g = (v: "x" | "z") => { if (v === "x") return true; return false; }; declare const s: "x" | "z"; const k = g(s) ? s : 1;"#,
+      false,
+    ),
+    (r#"const k = [`x`].filter(v => v === "x")[0];"#, true),
+    (r#"let k = [`x`].filter(v => v === "x")[0];"#, true),
+    (r#"let k = ["x"].filter(v => v === "x")[0];"#, true),
+    (r#"const a = [`x`]; const k = a.filter(v => v === "x")[0];"#, true),
+    (r#"const k = [`x`].find(v => v === "x")!;"#, true),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_flattened_lists() {
+  check_keys(&[
+    (r#"K const k = [x].flat()[0];"#, true),
+    (r#"K const k = [x].flatMap(v => [v])[0];"#, true),
+    (r#"K const k = [x].flatMap(v => v)[0];"#, true),
+    (r#"K const k = [[x]].flat()[0];"#, true),
+    (r#"K const k = [[x]].flat(1)[0];"#, true),
+    (r#"K const k = [[x], x].flat()[0];"#, true),
+    (r#"K const k = x;"#, false),
+    (r#"K const k = [x][0];"#, false),
+    (r#"K const k = [x].concat([x])[0];"#, false),
+    (r#"K const k = [x].slice()[0];"#, false),
+    (r#"K const k = [x].at(0)!;"#, false),
+    (r#"K const k = [x].find(v => v)!;"#, false),
+    (r#"K const k = [x].filter(v => v)[0];"#, false),
+    (r#"const x = "x" as string & {}; const k = [x].flat()[0];"#, false),
+    (r#"const k = ["x" as "x" | (string & {})].flat()[0];"#, false),
+    (r#"const k = [["x" as const]].flat()[0];"#, true),
+    (r#"const k = [["x" as const, 1 as const]].flat()[0];"#, false),
+    (r#"const k = [[["x" as const]]].flat()[0][0];"#, true),
+    (r#"const k = ["x" as const, ["x" as const]].flat()[0];"#, true),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_callbacks_and_checked_types() {
+  check_keys(&[
+    (r#"K const k = Array.from([x], v => v)[0];"#, false),
+    (r#"K const k = Array.from([x])[0];"#, false),
+    (r#"K const k = [x].map(v => v)[0];"#, true),
+    (r#"K const k = [x].map((v): K => v)[0];"#, false),
+    (r#"K const k = Array.from([x], (v): K => v)[0];"#, false),
+    (r#"K const k = Array.from([1], () => x)[0];"#, false),
+    (r#"K const k = [1].map(() => x)[0];"#, false),
+    (r#"K const k = [1].map(v => x)[0];"#, false),
+    (r#"K const k = Array.from([x], v => { return v; })[0];"#, false),
+    (r#"K const k = Array.from([x], (v, i) => v)[0];"#, false),
+    (r#"K const k = Array.from([x], v => [v])[0][0];"#, false),
+    (r#"K const k = [x].map(v => [v])[0][0];"#, true),
+    (r#"K const k = Array.from(new Set([x]), v => v)[0];"#, false),
+    (r#"K const k = Array.from([x], (v: K) => v)[0];"#, false),
+    (r#"K const k = Array.from([{ a: x }], v => v.a)[0];"#, false),
+    (r#"K const k = [{ a: x }].map(v => v.a)[0];"#, false),
+    (
+      r#"K function m<U>(f: () => U): U { return f(); } const k = m(() => x);"#,
+      false,
+    ),
+    (r#"K function m<T>(a: T): T { return a; } const k = m(x);"#, false),
+    (r#"K const f = () => x; const k = f();"#, false),
+    (r#"const k = Array.from(["x"], v => v)[0];"#, false),
+    (r#"const k = Array.from(["x" as const], v => v)[0];"#, true),
+    (r#"const k = Array.from(["x"] as const, v => v)[0];"#, true),
+    (r#"const k = Array.from([1], () => "x" as const)[0];"#, true),
+    (r#"const k = Array.from([1], () => "x")[0];"#, false),
+    (r#"const k = Array.from({ length: 1 }, () => "x" as const)[0];"#, true),
+    (
+      r#"const k = Array.from({ length: 1 }, (_, i) => "x" as const)[0];"#,
+      true,
+    ),
+    (r#"K const k = [1].flatMap(() => [x])[0];"#, false),
+    (r#"K const k = [1].flatMap(() => x)[0];"#, true),
+    (r#"K const k = [[x]].map(v => v[0])[0];"#, true),
+    (r#"K const k = [[x] as [K]].map(v => v[0])[0];"#, true),
+    (r#"K const k = [[x] as [K]].map(([v]) => v)[0];"#, true),
+    (r#"K const k = [[[x]]].map(v => v[0][0])[0];"#, true),
+    (r#"K const k = [x].filter(v => v === "x")[0];"#, false),
+    (r#"K const k = [x].reduce((a, b) => b);"#, false),
+    (r#"K const k = [x].reduce((a, b) => b, x);"#, false),
+    (r#"K const k = [x].reduce((a, b) => b, "x" as const);"#, false),
+    (r#"K const k = [x].map((v, i, a) => a[0])[0];"#, true),
+    (r#"K const k = [x].map((v: K) => v)[0];"#, false),
+    (r#"K const k = [x, null].map(v => v!)[0];"#, true),
+    (r#"K const k = [x].map(v => ({ a: v }))[0].a;"#, true),
+    (r#"K const k = [x].map(v => v).map(v => v)[0];"#, true),
+    (r#"K const k = [1].map(() => x).map(v => v)[0];"#, true),
+    (r#"K const k = [[x]].flatMap(v => v)[0];"#, true),
+    (r#"K const k = new Map([["a", x]]).get("a")!;"#, false),
+    (r#"K const k = [...new Set([x])][0];"#, false),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_limited_type_parameters() {
+  check_keys(&[
+    (
+      r#"function f<T>(s: T): NonNullable<T> { return s!; } const k = [f("x")][0];"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): NonNullable<T> { return s!; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): NonNullable<T> { return s!; } const k = { k: f("x") }.k;"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): NonNullable<T> { return s!; } let k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): NonNullable<T> { return s!; } function g<T>(v: T): [T] { return [v]; } const k = g(f("x"))[0];"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): T & {} { return s!; } const k = [f("x")][0];"#,
+      true,
+    ),
+    (r#"function f<T>(s: T): T & {} { return s!; } const k = f("x");"#, true),
+    (r#"function f<T>(s: T): T { return s; } const k = [f("x")][0];"#, false),
+    (r#"function f<T>(s: T): T { return s; } const k = f("x");"#, true),
+    (
+      r#"function f<T>(s: T): T | undefined { return s; } const k = [f("x")!][0];"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): Exclude<T, 1> { return s as any; } const k = [f("x")][0];"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): T & string { return s as any; } const k = [f("x")][0];"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): T & unknown { return s as any; } const k = [f("x")][0];"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): Awaited<T> { return s as any; } const k = [f("x")][0];"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): NonNullable<T> | null { return s!; } const k = [f("x")!][0];"#,
+      true,
+    ),
+    (
+      r#"function f<T extends string>(s: T): NonNullable<T> { return s!; } const k = [f("x")][0];"#,
+      true,
+    ),
+    (
+      r#"type NN<T> = T & {}; function f<T>(s: T): NN<T> { return s!; } const k = [f("x")][0];"#,
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_indexed_results() {
+  check_keys(&[
+    (r#"function f<T>(s: T): [T][0] { return s; } const k = f("x");"#, true),
+    (
+      r#"function f<T>(s: T): { x: T }["x"] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T, U>(s: T, u: U): [U, T][1] { return s; } const k = f("x", "z");"#,
+      true,
+    ),
+    (
+      r#"function f<T, U>(s: T, u: U): [U, T][0] { return u; } const k = f("x", "z");"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): T[][number] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T, U>(s: T, u: U): [T, U][number] { return s; } const k = f("x", "x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): { x?: T }["x"] { return s; } const k = f("x")!;"#,
+      true,
+    ),
+    (
+      r#"type P<T> = { x: T }; function f<T>(s: T): P<T>["x"] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"type P<T> = [T]; function f<T>(s: T): P<T>[0] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"interface P<T> { x: T } function f<T>(s: T): P<T>["x"] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): { x: T[] }["x"] { return [s]; } const k = f("x")[0];"#,
+      false,
+    ),
+    (
+      r#"function f<T, K extends "x">(s: T, i: K): { x: T }[K] { return s; } const k = f("x", "x");"#,
+      false,
+    ),
+    (r#"function f<T>(s: T): ([T])[0] { return s; } const k = f("x");"#, true),
+    (
+      r#"function f<T>(s: T): { a: { x: T } }["a"]["x"] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): Record<"x", T>["x"] { return s; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: { a: T }): { x: T }["x"] { return s.a; } const k = f({ a: "x" });"#,
+      false,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_conditional_results() {
+  check_keys(&[
+    (
+      r#"function f<T>(s: T): T extends unknown ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): T extends any ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): T extends string ? T : never { return s as any; } const k = f("x");"#,
+      false,
+    ),
+    (
+      r#"function f<T extends string>(s: T): T extends string ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): [T] extends [string] ? T : never { return s as any; } const k = f("x");"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): [T] extends [unknown] ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): T extends {} ? T : never { return s as any; } const k = f("x");"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): T extends infer U ? U : never { return s as any; } const k = f("x");"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): T extends infer U ? T : never { return s as any; } const k = f("x");"#,
+      false,
+    ),
+    (
+      r#"function f<T>(s: T): T extends number ? never : T { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): unknown extends T ? T : T { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"function f<T>(s: T): 1 extends 1 ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+    (
+      r#"type A = unknown; function f<T>(s: T): T extends A ? T : never { return s as any; } const k = f("x");"#,
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_conflicting_tuple_lengths() {
+  check_keys(&[
+    (
+      r#"const k = Object.assign(["x"] as const, ["x", "y"] as const)[0];"#,
+      false,
+    ),
+    (r#"const k = Object.assign(["x"] as const, ["x"] as const)[0];"#, true),
+    (
+      r#"const k = Object.assign(["x"] as const, ["x"] as ["x", "y"?])[0];"#,
+      true,
+    ),
+    (
+      r#"const k = Object.assign(["x"] as ["x"], ["x"] as ["x", ..."y"[]])[0];"#,
+      true,
+    ),
+    (r#"const k = (null! as ["x"] & ["x", "y"])[0];"#, false),
+    (r#"const k = (null! as ["x"] & ["x", "y"?])[0];"#, true),
+    (r#"const k = (null! as ["x"] & "x"[])[0];"#, true),
+    (r#"const k = (null! as ["x"] & { length: 2 })[0];"#, false),
+    (r#"const k = (null! as ["x"] & { length: 1 })[0];"#, true),
+    (
+      r#"const k = (null! as ["x", "y"?] & ["x", "y", "z", ...1[]])[0];"#,
+      true,
+    ),
+    (r#"const k = (null! as ["x", "y"?] & { length: 3 })[0];"#, false),
+    (r#"const k = (null! as "x"[] & { length: 3 })[0];"#, true),
+    (
+      r#"enum E { a, b } type T0 = ({ k: "x"; q: { a: "x" } } & { q?: () => 1; r: any }); declare const o: T0 & Partial<({ readonly q: "x"; r: "x" } & T0)> & { q: E.b }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"enum E { a, b } type T0 = { k: "x"; q: { a: "x" } }; declare const o: T0 & Partial<({ q: "x" } & T0)> & { q: E.b }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"enum E { a, b } type T0 = { k: "x"; q: { a: "x" } }; declare const o: T0 & { q: "x" & { a: "x" } } & { q: E.b }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"enum E { a, b } type T0 = { k: "x" }; declare const o: T0 & { q: "x" & { a: "x" } } & { q: E.b }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"enum E { a, b } type T0 = { k: "x" }; declare const o: T0 & { q?: "x" & { a: "x" } } & { q: E.b }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"enum E { a, b } type T0 = { k: "x" }; declare const o: T0 & { q: ("x" & { a: "x" }) | undefined } & { q: E.b & { a: "x" } }; const k = o["k"]!;"#,
+      true,
+    ),
+    (
+      r#"type T0 = { k: "x" }; declare const o: T0 & { q: "x" & { a: "x" } } & { q: "z" & { a: "x" } }; const k = o["k"]!;"#,
+      true,
+    ),
+    (
+      r#"type T0 = { k: "x" }; declare const o: T0 & { q: { a: "x" } } & { q: () => 1 } & { q: "z" & { a: "x" } } & { q: 1 }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"type T0 = { k: "x" }; declare const o: T0 & { q: (() => 1) & "x" } & { q: "z" }; const k = o["k"]!;"#,
+      false,
+    ),
+    (
+      r#"type T0 = { k: "x" }; declare const o: T0 & { q: (() => 1) & { a: 1 } & "x" } & { q: "z" }; const k = o["k"]!;"#,
+      false,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_object_values() {
+  check_keys(&[
+    (
+      r#"const data: { a: "x"; [key: string]: string } = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"const data: { a: "x"; [key: string]: string } = { a: "x" }; const k = Object.entries(data)[0][1];"#,
+      false,
+    ),
+    (
+      r#"const data: { a: "x" } = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: { [key: string]: "x" } = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: { a: "x"; [key: string]: "x" } = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: { a: "x"; [key: number]: string } = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"const data: { a: "x"; [key: symbol]: string } = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: { a: "x"; [key: symbol]: "z" } = { a: "x" }; const k = Object.entries(data)[0][1];"#,
+      true,
+    ),
+    (
+      r#"interface D { a: "x"; } const data: D = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"interface D { a: "x"; [key: string]: string } const data: D = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"interface D { a: "x"; [key: string]: "x" | "z" } const data: D = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"const data: { a: "x"; b?: "x" } = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: Record<string, "x"> = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (
+      r#"const data: Record<"a", "x"> = { a: "x" }; const k = Object.values(data)[0];"#,
+      true,
+    ),
+    (r#"const k = Object.values({ a: "x" })[0];"#, false),
+    (r#"const k = Object.values({ a: "x" } as const)[0];"#, true),
+    (r#"const k = Object.values(["x"] as const)[0];"#, true),
+    (r#"const k = Object.values("x")[0];"#, false),
+    (r#"enum E { a = "x" } const k = Object.values(E)[0];"#, true),
+    (
+      r#"const data: { a: "x"; [key: `b${string}`]: "z" } = { a: "x" }; const k = Object.values(data)[0];"#,
+      false,
+    ),
+    (
+      r#"const data: { a: "x"; [key: symbol]: "z" } = { a: "x" }; const k = data.a;"#,
+      true,
+    ),
+    (
+      r#"class C { a: "x" = "x"; } const k = Object.values(new C())[0];"#,
+      false,
+    ),
+    (
+      r#"const k = Reflect.get({ a: "x" as const } as { a?: "x" }, "a")!;"#,
+      true,
+    ),
+    (
+      r#"const k = Reflect.get({ get a() { return "x" as const; } }, "a");"#,
+      true,
+    ),
+    (r#"const k = Reflect.get(null! as any, "a");"#, false),
+    (r#"const k = Reflect.get({ "a": "x" as const }, "a", 1);"#, true),
+    (
+      r#"const k = Object.values({ a: "x" as const, b: "x" as const })[0];"#,
+      true,
+    ),
+    (r#"const k = Object.values(null! as Partial<{ a: "x" }>)[0];"#, true),
+    (
+      r#"const k = Object.values(null! as Pick<{ a?: "x"; b: 1 }, "a">)[0];"#,
+      true,
+    ),
+    (r#"const k = Object.values(null! as Required<{ a?: "x" }>)[0];"#, true),
+    (r#"const k = Object.values(null! as { [P in "a"]?: "x" })[0];"#, true),
+    (r#"enum E { a = 1 } const k = Object.values(E)[0];"#, false),
+    (
+      r#"class C { static a: "x" = "x"; } const k = Object.values(C)[0];"#,
+      false,
+    ),
+    (r#"const k = Object.values(1)[0];"#, false),
+    (r#"const k = Object.values(() => 1)[0];"#, false),
+    (
+      r#"class C { [n: string]: "x"; } const k = Object.values(new C())[0];"#,
+      true,
+    ),
+    (
+      r#"interface A { a: "x" } interface D extends A { [n: string]: "x" } const k = Object.values(null! as D)[0];"#,
+      true,
+    ),
+    (r#"const k = new Array(null! as string | number)[0];"#, false),
+    (r#"const k = new Array(undefined)[0];"#, false),
+    (r#"const k = new Array(...["x"])[0];"#, false),
+    (r#"const k = new Array<"x">()[0];"#, true),
+    (r#"enum E { a = 1 } const k = new Array(E.a)[0];"#, false),
+    (r#"enum E { a = "x" } const k = new Array(E.a)[0];"#, true),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_array_constructors() {
+  check_keys(&[
+    (r#"const k = new Array("x")[0];"#, false),
+    (r#"const k = new Array<"x">("x")[0];"#, true),
+    (r#"const k = new Array(1)[0];"#, false),
+    (r#"const k = new Array("x" as const)[0];"#, true),
+    (r#"const k = new Array("x", "x")[0];"#, false),
+    (r#"const k = new Array("x" as const, "x" as const)[0];"#, true),
+    (r#"const k = new Array()[0];"#, false),
+    (r#"const k = Array("x")[0];"#, false),
+    (r#"const k = Array("x" as const)[0];"#, true),
+    (r#"const k = Array(3)[0];"#, false),
+    (r#"const k = Array<"x">(3)[0];"#, true),
+    (r#"const k = new Array(["x"] as const)[0][0];"#, true),
+    (r#"const k = new Array(3).fill("x")[0];"#, false),
+    (r#"const k = new Array<"x">(3).fill("x")[0];"#, true),
+    (r#"const k = ["x"][0];"#, false),
+    (r#"const k = Array.of("x")[0];"#, false),
+    (r#"const k = Array.of("x" as const)[0];"#, true),
+    (r#"const k = Array.of<"x">("x")[0];"#, true),
+    (r#"const k = Array.from<"x">(["x"])[0];"#, true),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_primitives_with_members() {
+  check_keys(&[
+    (r#"const k = Object.assign({ a: "x" } as const, "z").a;"#, true),
+    (r#"const k = Object.assign({ a: "x" } as const, 1).a;"#, true),
+    (r#"const k = Object.assign({ a: "x" } as const, true).a;"#, true),
+    (
+      r#"const k = Object.assign({ a: "x" } as const, "z" as string | { b: 1 }).a;"#,
+      true,
+    ),
+    (
+      r#"const k = Object.assign({ a: "x" } as const, "z", { b: 1 }).a;"#,
+      true,
+    ),
+    (
+      r#"const k = Object.assign({ a: "x" } as const, "z", { b: "x" } as const).b;"#,
+      true,
+    ),
+    (r#"const k = Object.assign({ a: "x" }, "z").a;"#, false),
+    (r#"const k = Object.assign("x", { a: 1 });"#, false),
+    (r#"const k = null! as "x" & { a: 1 };"#, false),
+    (r#"const k = (null! as string & { a: "x" }).a;"#, true),
+    (r#"const k = (null! as number & { a: "x" }).a;"#, true),
+    (r#"const k = (null! as "z" & { a: "x" }).a;"#, true),
+    (r#"const k = (null! as (string & { a: "x" }) & { b: 1 }).a;"#, true),
+    (
+      r#"type B = string & { a: "x" }; const k = (null! as B & { b: 1 }).a;"#,
+      true,
+    ),
+    (r#"const k = (null! as string & { a: string }).a;"#, false),
+    (r#"const k = (null! as string & { a: "x" }).length;"#, false),
+    (
+      r#"type B = string & { a: "x" }; const b = null! as B; const k = b ? b.a : "x";"#,
+      true,
+    ),
+    (
+      r#"type B = string & { a: "x" }; const b = null! as B | null; const k = b ? b.a : "x";"#,
+      true,
+    ),
+    (
+      r#"type B = string & { a: "x" }; const b = null! as B | { a: "x" }; const k = b.a;"#,
+      true,
+    ),
+    (r#"type B = string & { a: "x" }; const { a: k } = null! as B;"#, true),
+    (
+      r#"type B = string & { b: "x" }; function cs<T>(v: T): T extends string ? T : never { return v as any; } const k = cs(null! as B).b;"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = Array(null! as B)[0].b;"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = (null! as B extends { b: string } ? "x" : "z");"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = (null! as B extends number ? "z" : "x");"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = (null! as "x" extends B ? "z" : "x");"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = (null! as Extract<B | 1, string>).b;"#,
+      true,
+    ),
+    (
+      r#"type B = string & { b: "x" }; const k = (null! as Exclude<B | "x", B>);"#,
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_global_functions() {
+  check_keys(&[
+    (r#"declare const k: ReturnType<typeof String>;"#, false),
+    (r#"declare const k: ReturnType<typeof Number>;"#, false),
+    (r#"declare const k: ReturnType<typeof Symbol>;"#, false),
+    (r#"declare const k: ReturnType<typeof Date>;"#, false),
+    (r#"declare const k: ReturnType<typeof parseInt>;"#, false),
+    (r#"declare const k: ReturnType<typeof Object.keys>[0];"#, false),
+    (r#"declare const k: ReturnType<typeof JSON.stringify>;"#, false),
+    (r#"declare const k: ReturnType<typeof encodeURI>;"#, false),
+    (r#"const k = Reflect.get({ a: "x" as const }, "a");"#, true),
+    (r#"const k = Reflect.get({ a: "z" as const }, "a");"#, false),
+    (r#"const k = Reflect.get({ a: "x" }, "a");"#, false),
+    (r#"const k = Reflect.get({ a: "x" } as const, "a");"#, true),
+    (r#"const k = Reflect.get({ a: "x" as const }, "b");"#, false),
+    (r#"const n = "a"; const k = Reflect.get({ a: "x" as const }, n);"#, true),
+    (
+      r#"const n = "a" as string; const k = Reflect.get({ a: "x" as const }, n);"#,
+      false,
+    ),
+    (
+      r#"const n = "a" as "a" | "b"; const k = Reflect.get({ a: "x" as const, b: "x" as const }, n);"#,
+      true,
+    ),
+    (r#"const k = Reflect.get(["x"] as const, 0);"#, true),
+    (r#"const k = Reflect.get(["x"] as const, "0");"#, true),
+    (
+      r#"type K = "x" extends string ? "x" : "y"; const k = Reflect.get({ a: null! as K }, "a");"#,
+      false,
+    ),
+    (
+      r#"const k = Reflect.get({ a: "x" as const } as { a: "x"; [n: string]: "x" }, "b");"#,
+      true,
+    ),
+    (
+      r#"class C { static a = "x" as const; } const k = Reflect.get(C, "a");"#,
+      true,
+    ),
+    (r#"const k = Reflect.ownKeys({ x: 1 })[0];"#, false),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_destructured_parameters() {
+  check_keys(&[
+    (
+      r#"const k = Object.entries({ a: "x" as const }).map(([n, v]) => v)[0];"#,
+      true,
+    ),
+    (r#"const k = [{ a: "x" as const }].map(({ a }) => a)[0];"#, true),
+    (r#"const k = [{ a: "x" as const }].map(({ a: b }) => b)[0];"#, true),
+    (r#"const k = [{ a: "x" as const }].map(({ a: b = 1 }) => b)[0];"#, false),
+    (r#"const k = [["x"] as const].map(([a, ...b]) => a)[0];"#, true),
+    (r#"const k = [["z", "x"] as const].map(([a, ...b]) => b[0])[0];"#, true),
+    (
+      r#"const k = [["x", 1] as const].filter(([a, b]) => b === 1).map(([a]) => a)[0];"#,
+      true,
+    ),
+    (r#"const k = ["x" as const].map((v = "x") => v)[0];"#, true),
+    (r#"const k = [["x"]].map(([a]) => a)[0];"#, false),
+    (
+      r#"const k = [{ a: { b: "x" as const } }].map(({ a: { b } }) => b)[0];"#,
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_class_constructors() {
+  check_keys(&[
+    (
+      r#"class Box<T> { constructor(public a: T) {} } const k = new Box("x").a;"#,
+      false,
+    ),
+    (
+      r#"class Box<T> { constructor(public a: T) {} } const k = new Box("x" as const).a;"#,
+      true,
+    ),
+    (
+      r#"class Box<T> { a: T; constructor(v: T) { this.a = v; } } const k = new Box("x" as const).a;"#,
+      true,
+    ),
+    (
+      r#"class Box<T extends string> { constructor(public a: T) {} } const k = new Box("x").a;"#,
+      true,
+    ),
+    (
+      r#"class Box<T = "x"> { constructor(public a?: T) {} } const k = new Box().a!;"#,
+      true,
+    ),
+    (r#"class Box<T = "x"> { a!: T; } const k = new Box().a;"#, true),
+    (r#"class Box<T> { a!: T; } const k = new Box<"x">().a;"#, true),
+    (
+      r#"class Box<const T> { constructor(public a: T) {} } const k = new Box("x").a;"#,
+      true,
+    ),
+    (
+      r#"class Box<T, U = T> { constructor(public a: T) {} b!: U; } const k = new Box("x" as const).b;"#,
+      true,
+    ),
+    (
+      r#"class A<T> { constructor(public a: T) {} } class Box<T> extends A<T> { constructor(v: T) { super(v); } } const k = new Box("x" as const).a;"#,
+      true,
+    ),
+    (
+      r#"class Box<T> { constructor(public a: T[]) {} } const k = new Box(["x" as const]).a[0];"#,
+      true,
+    ),
+    (
+      r#"class Box<T> { constructor(...a: T[]) {} a!: T; } const k = new Box("x" as const).a;"#,
+      true,
+    ),
+    (
+      r#"class Box { constructor(public a: "x") {} } const k = new Box("x").a;"#,
+      true,
+    ),
+  ]);
+}
+
+#[test]
+fn test_alias_keys_with_rest_parameters() {
+  check_keys(&[
+    (
+      r#"function f<T extends unknown[]>(...v: T): T { return v; } const k = f("x")[0];"#,
+      false,
+    ),
+    (
+      r#"function f<T extends unknown[]>(...v: T): T { return v; } const k = f("x" as const, 1)[0];"#,
+      true,
+    ),
+    (
+      r#"function f<T extends string[]>(...v: T): T { return v; } const k = f("x")[0];"#,
+      true,
+    ),
+    (
+      r#"function f<const T extends unknown[]>(...v: T): T { return v; } const k = f("x")[0];"#,
+      true,
+    ),
+    (
+      r#"function f<T extends unknown[]>(a: 1, ...v: T): T { return v; } const k = f(1, "z", "x" as const)[1];"#,
+      true,
+    ),
+    (
+      r#"function f<T extends unknown[]>(...v: T): T[number] { return v[0]; } const k = f("x" as const, "x" as const);"#,
+      true,
+    ),
+    (
+      r#"function f<T extends ("x" | "z")[]>(...v: T): T { return v; } const k = f("x")[0];"#,
+      true,
+    ),
+  ]);
+}
+
+/// The generated code looks for the member if another file declares the type of its key.
+#[test]
+fn test_aliases_of_unknown_members() {
+  let class = "import m = require('m'); class F {static [m.k] = 1} namespace F {export interface x {}}";
+  let run = |code: &str| {
+    let js = transpile(code);
+    assert!(!js.starts_with("error"), "{js}");
+    js
+  };
+  // A proxy can change the variable while the code looks for the property.
+  let js = run(&format!("{class} import V = F.x; export = V;"));
+  assert!(
+    js.contains(
+      "const _object = F, _own = Object.getOwnPropertyDescriptor(_object, \"x\"), V = _own ? _object.x : void 0;"
+    ),
+    "{js}"
+  );
+  // An alias of an alias has a value only if the first one has.
+  let shared = "if (_own = Object.getOwnPropertyDescriptor(_object, \"x\")) N.V = _object.x;";
+  for (code, expected) in [
+    (
+      "namespace N {export import V = F.x; export import W = V} export = N;",
+      &["let _own;", shared, "if (_own) N.W = N.V;"][..],
+    ),
+    (
+      "namespace N {export import V = F.x} namespace N {export import W = V; import U = W; export import T = U} export = N;",
+      &[
+        "let _own;",
+        shared,
+        "if (_own) N.W = N.V;",
+        "const U = _own ? N.W : void 0;",
+        "if (_own) N.T = U;",
+      ],
+    ),
+    (
+      "import V = F.x; namespace N {export import W = V} export = N;",
+      &["V = _own ? _object.x : void 0;", "if (_own) N.W = V;"],
+    ),
+    (
+      "namespace N {import V = F.x; export import W = V} export = N;",
+      &[
+        "const V = ((_object)=>(_own = Object.getOwnPropertyDescriptor(_object, \"x\")) ? _object.x : void 0)(F);",
+        "if (_own) N.W = V;",
+      ],
+    ),
+    (
+      "export import V = F.x; export import W = V;",
+      &["if (_own) exports.V = V;", "const W = V;", "if (_own) exports.W = W;"],
+    ),
+  ] {
+    let js = run(&format!("{class} {code}"));
+    for expected in expected {
+      assert!(js.contains(expected), "{code} {expected}\n{js}");
+    }
+  }
+  // An object that is only declared might not exist.
+  for (declaration, object, expected) in [
+    (
+      "declare class A {static [m.k]: 1} namespace A {export interface x {}}",
+      "A",
+      "const _object = typeof A === \"undefined\" ? void 0 : A, _own = _object && Object.getOwnPropertyDescriptor(_object, \"x\"),",
+    ),
+    (
+      "declare namespace N {class A {static [m.k]: 1} namespace A {interface x {}}}",
+      "N.A",
+      "const _object = typeof N === \"undefined\" ? void 0 : N.A, _own = _object && Object",
+    ),
+    (
+      "namespace N {export declare class A {static [m.k]: 1} export namespace A {export interface x {}} export const a = 1}",
+      "N.A",
+      "_own = _object && Object",
+    ),
+  ] {
+    let js = run(&format!(
+      "import m = require('m'); {declaration} import V = {object}.x; export = V;"
+    ));
+    assert!(js.contains(expected), "{js}");
+  }
+  // Before the class, only the type can be meant. TypeScript reports an error for a value there.
+  let class = class.replace("import m = require('m'); ", "");
+  for code in [
+    format!("import V = F.x; {class} export = V;"),
+    format!("namespace N {{export import V = F.x; export import W = V}} {class} export = N;"),
+    format!("namespace N {{import V = F.x; {class} export import W = V}} export = N;"),
+  ] {
+    let js = run(&format!("import m = require('m'); {code}"));
+    assert!(!js.contains("getOwnPropertyDescriptor(") && !js.contains("F.x"), "{js}");
+  }
+  // A function exists before its position.
+  let js = run(
+    "import m = require('m'); import V = F.x; function F() {} F[m.k] = 1; namespace F {export interface x {}} export = V;",
+  );
+  assert!(js.contains("getOwnPropertyDescriptor(_object, \"x\")"), "{js}");
+  // The program can only use a value like this.
+  let js = run(&format!(
+    "import m = require('m'); {class} import V = F.x; V(); export = V;"
+  ));
+  assert!(
+    js.contains("const V = F.x;") && js.contains("\nmodule.exports = V;"),
+    "{js}"
+  );
+}
+
+/// The numbers of many variables continue after the last one, and a chain of aliases is read once.
+#[test]
+fn test_many_aliases_of_unknown_members() {
+  let class = "import m = require('m'); const _own = 1, _own2 = 2; class F {static [m.k] = 1} namespace F {export interface x {}}";
+  let count = 3000;
+  let repeat = |count: usize, item: &dyn Fn(usize) -> String| (0..count).map(item).collect::<String>();
+  let js = transpile(&format!(
+    "{class} {}",
+    repeat(count, &|i| format!("export import X{i} = F.x;"))
+  ));
+  assert!(
+    js.contains("if (_own1) exports.X0 = X0;")
+      && js.contains("if (_own3) exports.X1 = X1;")
+      && js.contains(&format!(
+        "if (_own{}) exports.X{} = X{};",
+        count + 1,
+        count - 1,
+        count - 1
+      )),
+    "{js}"
+  );
+  let js = transpile(&format!(
+    "{class} export import X0 = F.x; {}",
+    repeat(count, &|i| format!("export import X{} = X{i};", i + 1))
+  ));
+  assert_eq!(js.matches("if (_own1) exports.X").count(), count + 1, "{js}");
 }
