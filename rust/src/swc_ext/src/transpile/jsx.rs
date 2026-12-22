@@ -15,90 +15,395 @@
 * limitations under the License.
 */
 
-use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
-use swc_common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
+use swc_common::comments::{Comment, CommentKind, SingleThreadedComments};
 use swc_common::errors::HANDLER;
 use swc_common::{BytePos, DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::{Parser, StringInput, unstable::Token};
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_utils::is_maybe_branch_directive;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::jsx_precompile::attr_value_expr;
 
-// Use the same grammar as SWC's pragma parser, which panics on failure and accepts a valid prefix.
-fn valid_factory(text: &str) -> bool {
+/// SWC's own parser panics on an invalid factory and accepts a valid prefix.
+fn parse_factory(text: &str) -> Option<Box<Expr>> {
   let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
   let mut parser = Parser::new(Default::default(), input, None);
   parser.allow_module_syntax();
-  parser.parse_expr().is_ok() && parser.input().cur() == Token::Eof && parser.take_errors().is_empty()
+  let expr = parser.parse_expr().ok()?;
+  (parser.input().cur() == Token::Eof && parser.take_errors().is_empty()).then_some(expr)
 }
 
-pub(super) fn validate_factories(
+fn report(span: Span, message: &str) {
+  HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
+}
+
+/// The factories of the classic runtime, after the directives of the file.
+pub(super) struct Factories {
+  factory: String,
+  fragment: String,
+}
+
+#[derive(Default)]
+struct Directives {
+  factory: Option<String>,
+  fragment: Option<String>,
+  found: bool,
+}
+
+impl Directives {
+  /// Read the directives that SWC reads from a list of comments. SWC skips
+  /// those that it does not support, which would select another factory, so
+  /// they are errors.
+  fn read(&mut self, comments: &[Comment]) -> bool {
+    for comment in comments.iter().filter(|c| c.kind == CommentKind::Block) {
+      for line in comment.text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix('*').unwrap_or(line).trim_start();
+        if !line.starts_with("@jsx") {
+          continue;
+        }
+        let mut words = line.split_whitespace();
+        while let Some(key) = words.next() {
+          let value = words.next();
+          if !matches!(key, "@jsx" | "@jsxFrag" | "@jsxImportSource" | "@jsxRuntime") {
+            continue;
+          }
+          let Some(value) = value else {
+            report(comment.span, &format!("Missing value of {key}"));
+            return false;
+          };
+          let factory = match key {
+            "@jsx" => &mut self.factory,
+            "@jsxFrag" => &mut self.fragment,
+            _ => {
+              self.found |= key == "@jsxImportSource" || matches!(value, "classic" | "automatic");
+              continue;
+            }
+          };
+          let supported =
+            value.starts_with(Ident::is_valid_start) && value.chars().all(|c| c == '.' || Ident::is_valid_continue(c));
+          if !supported || parse_factory(value).is_none() {
+            report(
+              comment.span,
+              &format!(
+                "Invalid {key} factory expression '{value}'. Expected a name such as 'h' or 'React.createElement'"
+              ),
+            );
+            return false;
+          }
+          *factory = Some(value.to_owned());
+          self.found = true;
+        }
+      }
+    }
+    true
+  }
+}
+
+/// The factories in effect, or none after reporting an invalid directive.
+pub(super) fn read_factories(
   module: &Module,
   comments: &SingleThreadedComments,
   runtime: &super::JsxRuntime,
-) -> anyhow::Result<bool> {
-  if let Some(classic) = runtime.classic() {
-    for (name, value) in [
-      ("factory", &classic.factory),
-      ("fragmentFactory", &classic.fragment_factory),
-    ] {
-      anyhow::ensure!(
-        valid_factory(value),
-        "Invalid JSX {name} option. Expected a complete JavaScript expression."
-      );
-    }
+) -> anyhow::Result<Option<Factories>> {
+  let options = runtime.classic().cloned().unwrap_or_default();
+  for (name, value) in [
+    ("factory", &options.factory),
+    ("fragmentFactory", &options.fragment_factory),
+  ] {
+    anyhow::ensure!(
+      parse_factory(value).is_some(),
+      "Invalid JSX {name} option. Expected a complete JavaScript expression."
+    );
   }
   // SWC reads program comments (e.g. after a shebang) and the first item with effective directives, even if it is later erased.
-  let check = |span: Span| {
-    comments.with_leading(span.lo, |group| {
-      let mut found = false;
-      for comment in group.iter().filter(|c| c.kind == CommentKind::Block) {
-        for line in comment.text.lines() {
-          let line = line.trim();
-          let line = line.strip_prefix('*').unwrap_or(line).trim_start();
-          if !line.starts_with("@jsx") {
-            continue;
-          }
-          let mut words = line.split_whitespace();
-          while let (Some(key), Some(value)) = (words.next(), words.next()) {
-            match key {
-              "@jsx" | "@jsxFrag" => {
-                if !valid_factory(value) {
-                  HANDLER.with(|handler| {
-                    handler
-                      .struct_span_err(comment.span, &format!("Invalid {key} factory expression '{value}'"))
-                      .emit()
-                  });
-                  return None;
-                }
-                found |= value.starts_with(Ident::is_valid_start)
-                  && value.chars().all(|c| c == '.' || Ident::is_valid_continue(c));
-              }
-              "@jsxImportSource" => found = true,
-              "@jsxRuntime" if matches!(value, "classic" | "automatic") => found = true,
-              _ => {}
-            }
-          }
-        }
-      }
-      Some(found)
-    })
+  let read = |span: Span| {
+    let mut directives = Directives::default();
+    comments
+      .with_leading(span.lo, |comments| directives.read(comments))
+      .then_some(directives)
   };
-  if module.body.first().map(Spanned::span_lo) != Some(module.span.lo) && check(module.span).is_none() {
-    return Ok(false);
+  let mut program = Directives::default();
+  if module.body.first().map(Spanned::span_lo) != Some(module.span.lo) {
+    let Some(directives) = read(module.span) else {
+      return Ok(None);
+    };
+    program = directives;
   }
+  let mut first = Directives::default();
   for item in &module.body {
-    match check(item.span()) {
-      None => return Ok(false),
-      Some(true) => break,
-      Some(false) => {}
+    let Some(directives) = read(item.span()) else {
+      return Ok(None);
+    };
+    if directives.found {
+      first = directives;
+      break;
     }
   }
-  Ok(true)
+  Ok(Some(Factories {
+    factory: first.factory.or(program.factory).unwrap_or(options.factory),
+    fragment: first.fragment.or(program.fragment).unwrap_or(options.fragment_factory),
+  }))
+}
+
+/// The syntax of a factory that is not valid everywhere, although it can be parsed on its own.
+#[derive(Default)]
+struct FactorySyntax {
+  arguments: bool,
+  awaits: bool,
+  names: Vec<Atom>,
+  privates: Vec<Atom>,
+}
+
+impl FactorySyntax {
+  fn new(text: &str) -> Self {
+    let mut syntax = Self::default();
+    parse_factory(text).visit_with(&mut syntax);
+    syntax
+  }
+
+  fn is_valid_everywhere(&self) -> bool {
+    !self.arguments && !self.awaits && self.names.is_empty() && self.privates.is_empty()
+  }
+}
+
+impl Visit for FactorySyntax {
+  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+    let awaits = self.awaits;
+    arrow.visit_children_with(self);
+    // An async arrow function in the factory has an await of its own.
+    self.awaits = awaits || (self.awaits && !arrow.is_async);
+  }
+
+  fn visit_await_expr(&mut self, expr: &AwaitExpr) {
+    self.awaits = true;
+    expr.visit_children_with(self);
+  }
+
+  fn visit_class(&mut self, _: &Class) {}
+
+  fn visit_function(&mut self, _: &Function) {}
+
+  fn visit_ident(&mut self, id: &Ident) {
+    self.arguments |= id.sym == "arguments";
+    if id.is_reserved_in_strict_mode(true) {
+      self.names.push(id.sym.clone());
+    }
+  }
+
+  fn visit_private_name(&mut self, name: &PrivateName) {
+    self.privates.push(name.name.clone());
+  }
+}
+
+impl Factories {
+  /// The first element or fragment where its factory would be invalid JavaScript.
+  pub fn invalid_site(&self, program: &Program, module: bool) -> Option<(Span, String)> {
+    let (factory, fragment) = (FactorySyntax::new(&self.factory), FactorySyntax::new(&self.fragment));
+    if factory.is_valid_everywhere() && fragment.is_valid_everywhere() {
+      return None;
+    }
+    let strict = module
+      || match program {
+        Program::Module(module) => has_use_strict(module.body.iter().map_while(ModuleItem::as_stmt)),
+        Program::Script(script) => has_use_strict(&script.body),
+      };
+    let mut sites = FactorySites {
+      factory,
+      fragment,
+      module,
+      context: Context {
+        arguments: true,
+        awaits: module,
+        await_reserved: module,
+        strict,
+        ..Default::default()
+      },
+      privates: vec![],
+      invalid: None,
+    };
+    program.visit_with(&mut sites);
+    let (span, is_fragment) = sites.invalid?;
+    let (kind, text) = if is_fragment {
+      ("fragment factory", &self.fragment)
+    } else {
+      ("factory", &self.factory)
+    };
+    Some((
+      span,
+      format!("JSX {kind} '{text}' is not a valid JavaScript expression here"),
+    ))
+  }
+}
+
+fn has_use_strict<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> bool {
+  stmts
+    .into_iter()
+    .take_while(|stmt| is_maybe_branch_directive(stmt))
+    .any(Stmt::is_use_strict)
+}
+
+/// What an expression can use at a position.
+#[derive(Clone, Copy, Default)]
+struct Context {
+  arguments: bool,
+  awaits: bool,
+  /// Whether `await` is not a name, although nothing can await here, e.g. in a function of a module.
+  await_reserved: bool,
+  generator: bool,
+  strict: bool,
+}
+
+struct FactorySites {
+  factory: FactorySyntax,
+  fragment: FactorySyntax,
+  module: bool,
+  context: Context,
+  privates: Vec<Atom>,
+  invalid: Option<(Span, bool)>,
+}
+
+impl FactorySites {
+  fn check(&mut self, span: Span, is_fragment: bool) {
+    let syntax = if is_fragment { &self.fragment } else { &self.factory };
+    let context = &self.context;
+    let reserved = |name: &Atom| match name.as_str() {
+      "await" => context.awaits || context.await_reserved,
+      "yield" => context.strict || context.generator,
+      _ => context.strict,
+    };
+    if self.invalid.is_none()
+      && ((syntax.arguments && !context.arguments)
+        || (syntax.awaits && !context.awaits)
+        || syntax.names.iter().any(reserved)
+        || syntax.privates.iter().any(|name| !self.privates.contains(name)))
+    {
+      self.invalid = Some((span, is_fragment));
+    }
+  }
+
+  /// A field, unlike its computed key, runs like a method without `arguments`.
+  fn initializer(&mut self, node: &impl VisitWith<Self>, is_static: bool) {
+    let context = Context {
+      await_reserved: self.module || is_static,
+      strict: true,
+      ..Default::default()
+    };
+    self.with_context(context, |this| node.visit_with(this));
+  }
+
+  fn with_context(&mut self, context: Context, visit: impl FnOnce(&mut Self)) {
+    let parent = std::mem::replace(&mut self.context, context);
+    visit(self);
+    self.context = parent;
+  }
+}
+
+impl Visit for FactorySites {
+  noop_visit_type!();
+
+  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+    let mut context = Context {
+      awaits: false,
+      await_reserved: self.context.await_reserved || arrow.is_async,
+      generator: false,
+      ..self.context
+    };
+    if let ArrowFunctionBody::FunctionBody(body) = &*arrow.body {
+      context.strict |= has_use_strict(&body.stmts);
+    }
+    self.with_context(context, |this| arrow.params.visit_with(this));
+    context.await_reserved = self.context.await_reserved;
+    context.awaits = arrow.is_async;
+    self.with_context(context, |this| arrow.body.visit_with(this));
+  }
+
+  fn visit_auto_accessor(&mut self, accessor: &AutoAccessor) {
+    accessor.decorators.visit_with(self);
+    accessor.key.visit_with(self);
+    self.initializer(&accessor.value, accessor.is_static);
+  }
+
+  fn visit_class(&mut self, class: &Class) {
+    class.decorators.visit_with(self);
+    let context = Context {
+      strict: true,
+      ..self.context
+    };
+    self.with_context(context, |this| {
+      class.super_class.visit_with(this);
+      let count = this.privates.len();
+      for member in &class.body {
+        match member {
+          ClassMember::AutoAccessor(AutoAccessor {
+            key: swc_ecma_ast::Key::Private(name),
+            ..
+          }) => this.privates.push(name.name.clone()),
+          ClassMember::PrivateMethod(method) => this.privates.push(method.key.name.clone()),
+          ClassMember::PrivateProp(prop) => this.privates.push(prop.key.name.clone()),
+          _ => {}
+        }
+      }
+      class.body.visit_with(this);
+      this.privates.truncate(count);
+    });
+  }
+
+  fn visit_class_prop(&mut self, prop: &ClassProp) {
+    prop.decorators.visit_with(self);
+    prop.key.visit_with(self);
+    self.initializer(&prop.value, prop.is_static);
+  }
+
+  fn visit_constructor(&mut self, constructor: &Constructor) {
+    let context = Context {
+      arguments: true,
+      await_reserved: self.module,
+      strict: true,
+      ..Default::default()
+    };
+    self.with_context(context, |this| constructor.visit_children_with(this));
+  }
+
+  fn visit_function(&mut self, function: &Function) {
+    function.decorators.visit_with(self);
+    let mut context = Context {
+      arguments: true,
+      await_reserved: self.module || function.is_async,
+      generator: function.is_generator,
+      strict: self.context.strict || function.body.as_ref().is_some_and(|body| has_use_strict(&body.stmts)),
+      ..Default::default()
+    };
+    // A parameter of an async function cannot await.
+    self.with_context(context, |this| function.params.visit_with(this));
+    context.await_reserved = self.module;
+    context.awaits = function.is_async;
+    self.with_context(context, |this| function.body.visit_with(this));
+  }
+
+  fn visit_jsx_element(&mut self, element: &JSXElement) {
+    self.check(element.span, false);
+    element.visit_children_with(self);
+  }
+
+  fn visit_jsx_fragment(&mut self, fragment: &JSXFragment) {
+    self.check(fragment.span, false);
+    self.check(fragment.span, true);
+    fragment.visit_children_with(self);
+  }
+
+  fn visit_private_prop(&mut self, prop: &PrivateProp) {
+    prop.decorators.visit_with(self);
+    self.initializer(&prop.value, prop.is_static);
+  }
+
+  fn visit_static_block(&mut self, block: &StaticBlock) {
+    self.initializer(&block.body, true);
+  }
 }
 
 /// Classic factories are inserted with the top-level mark. Resolve the lowered tree in its original lexical scopes, including when parsing already performed scope analysis.
@@ -110,12 +415,8 @@ impl VisitMut for ClearContexts {
   }
 }
 
-pub(super) struct JsxSyntax<'a> {
-  comments: &'a SingleThreadedComments,
-  positions: OnceCell<Vec<BytePos>>,
-  notices: Vec<Comment>,
-  live_comments: Vec<BytePos>,
-  root: Option<Span>,
+#[derive(Default)]
+pub(super) struct JsxSyntax {
   pub automatic: bool,
   pub development: bool,
   pub has_jsx: bool,
@@ -123,140 +424,10 @@ pub(super) struct JsxSyntax<'a> {
   pub proto_attrs: HashSet<Span>,
 }
 
-impl<'a> JsxSyntax<'a> {
-  fn attach_before(&mut self, start: BytePos, target: Span) {
-    let count = self.notices.len();
-    self.collect(start, target.lo);
-    if self.notices.len() > count {
-      super::comments::attach_leading(self.comments, target, self.notices.split_off(count));
-    }
-    if self.comments.has_leading(target.lo) {
-      self.live_comments.push(target.lo);
-    }
-  }
-
-  // JSX punctuation and folded template properties can have no surviving node. Group their notices on the outer call in source order without touching executable subexpressions.
-  fn collect(&mut self, start: BytePos, end: BytePos) {
-    if start.is_dummy() || start >= end {
-      return;
-    }
-    let positions = self.positions.get_or_init(|| {
-      let (leading, trailing) = self.comments.borrow_all();
-      let mut positions = leading.keys().chain(trailing.keys()).copied().collect::<Vec<_>>();
-      positions.sort_unstable();
-      positions.dedup();
-      positions
-    });
-    let i = positions.partition_point(|pos| *pos < start);
-    for &pos in positions[i..].iter().take_while(|pos| **pos < end) {
-      self.notices.extend(self.comments.take_leading(pos).unwrap_or_default());
-      self
-        .notices
-        .extend(self.comments.take_trailing(pos).unwrap_or_default());
-    }
-  }
-
-  fn finish(&mut self, span: Span, anchor: Span) {
-    if self.root == Some(span) {
-      self.root = None;
-      // Preserve source order when a later delimiter notice would otherwise move ahead of a live property comment.
-      if let Some(last) = self.notices.iter().map(|comment| comment.span.lo).max() {
-        for &pos in &self.live_comments {
-          if pos < last {
-            self.notices.extend(self.comments.take_leading(pos).unwrap_or_default());
-          }
-        }
-      }
-      self.live_comments.clear();
-      super::comments::attach_leading(self.comments, anchor, std::mem::take(&mut self.notices));
-    }
-  }
-
-  fn move_comments(&mut self, opening: &JSXOpeningElement) {
-    let folded = self.precompile
-      && matches!(&opening.name, JSXElementName::Ident(id) if id.sym.starts_with(|c: char| c.is_ascii_lowercase()));
-    let mut previous = opening.name.span_hi();
-    for item in &opening.attrs {
-      let end = match item {
-        JSXAttrOrSpread::SpreadElement(spread) => spread.expr.span_lo(),
-        JSXAttrOrSpread::JSXAttr(attr) => match &attr.value {
-          Some(JSXAttrValue::JSXExprContainer(container)) => container.span.lo,
-          Some(JSXAttrValue::JSXElement(element)) => element.span.lo,
-          Some(JSXAttrValue::JSXFragment(fragment)) => fragment.span.lo,
-          _ => attr.span.hi,
-        },
-      };
-      // Leave a surviving property name's leading comments in place. The automatic runtime can extract a key, and the precompiler can fold an intrinsic tag into a string.
-      if let JSXAttrOrSpread::JSXAttr(attr) = item
-        && !folded
-        && !(self.automatic && matches!(&attr.name, JSXAttrName::Ident(id) if id.sym == "key"))
-      {
-        self.attach_before(previous, attr.name.span());
-        self.collect(attr.name.span_hi(), end);
-      } else {
-        self.collect(previous, end);
-      }
-      previous = item.span_hi();
-    }
-    self.collect(previous, opening.span.hi);
-  }
-
-  pub fn new(comments: &'a SingleThreadedComments) -> Self {
-    Self {
-      comments,
-      positions: OnceCell::new(),
-      notices: vec![],
-      live_comments: vec![],
-      root: None,
-      automatic: false,
-      development: false,
-      has_jsx: false,
-      precompile: false,
-      proto_attrs: Default::default(),
-    }
-  }
-}
-
-impl VisitMut for JsxSyntax<'_> {
-  fn visit_mut_jsx_element(&mut self, element: &mut JSXElement) {
-    self.root.get_or_insert(element.span);
-    element.visit_mut_children_with(self);
-    self.finish(element.span, element.span);
-  }
-
-  fn visit_mut_jsx_expr_container(&mut self, container: &mut JSXExprContainer) {
-    if self.root.is_some() {
-      if let JSXExpr::Expr(expr) = &container.expr {
-        if self.precompile && expr.is_lit() {
-          self.collect(container.span.lo, expr.span_lo());
-        } else {
-          self.attach_before(container.span.lo, expr.span());
-        }
-        self.collect(expr.span_hi(), container.span.hi);
-      } else {
-        self.collect(container.span.lo, container.span.hi);
-      }
-    }
-    container.visit_mut_children_with(self);
-  }
-
+impl VisitMut for JsxSyntax {
   fn visit_mut_jsx_fragment(&mut self, fragment: &mut JSXFragment) {
     self.has_jsx = true;
-    self.root.get_or_insert(fragment.span);
     fragment.visit_mut_children_with(self);
-    let mut anchor = fragment.span;
-    if self.precompile && self.root == Some(fragment.span) && !self.notices.is_empty() {
-      // A precompiled root with one element collapses to that element, including through nested fragments.
-      let mut children = fragment.children.as_slice();
-      while let [JSXElementChild::JSXFragment(child)] = children {
-        anchor = child.span;
-        children = &child.children;
-      }
-      if let [JSXElementChild::JSXElement(child)] = children {
-        anchor = child.span;
-      }
-    }
-    self.finish(fragment.span, anchor);
   }
 
   fn visit_mut_jsx_opening_element(&mut self, opening: &mut JSXOpeningElement) {
@@ -265,11 +436,7 @@ impl VisitMut for JsxSyntax<'_> {
     let check = |name: &Atom, span, root: bool| {
       if name.contains('-') || (root && name != "this" && (name.is_reserved() || name.is_reserved_in_strict_mode(true)))
       {
-        HANDLER.with(|handler| {
-          handler
-            .struct_span_err(span, &format!("Invalid JSX component identifier '{name}'"))
-            .emit()
-        });
+        report(span, &format!("Invalid JSX component identifier '{name}'"));
       }
     };
     match &opening.name {
@@ -291,7 +458,6 @@ impl VisitMut for JsxSyntax<'_> {
       }
       _ => {}
     }
-    self.move_comments(opening);
     opening.visit_mut_children_with(self);
     if self.development && !self.precompile {
       // The development transform injects both attributes and panics if it encounters either twice.
@@ -300,14 +466,10 @@ impl VisitMut for JsxSyntax<'_> {
           && let JSXAttrName::Ident(id) = &attr.name
           && matches!(id.sym.as_str(), "__self" | "__source")
         {
-          HANDLER.with(|handler| {
-            handler
-              .struct_span_err(
-                id.span,
-                &format!("JSX development runtime already supplies '{}'", id.sym),
-              )
-              .emit()
-          });
+          report(
+            id.span,
+            &format!("JSX development runtime already supplies '{}'", id.sym),
+          );
           return false;
         }
         true
@@ -352,11 +514,7 @@ impl VisitMut for JsxSyntax<'_> {
                   ..
                 }))
             ) {
-              HANDLER.with(|handler| {
-                handler
-                  .struct_span_err(id.span, "The value of property 'key' should not be empty")
-                  .emit()
-              });
+              report(id.span, "The value of property 'key' should not be empty");
               // Avoid a second diagnostic from SWC for the same key.
               attr.value = Some(expression_value(true.into(), id.span));
             }

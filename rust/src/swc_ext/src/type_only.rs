@@ -23,7 +23,10 @@ use std::collections::{HashMap, HashSet};
 use swc_atoms::Atom;
 use swc_common::{Span, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::{find_pat_ids, number::ToJsString};
+use swc_ecma_utils::{
+  find_pat_ids,
+  number::{JsNumber, ToJsString},
+};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 /// Whether a module declaration only declares types, so that transpiling
@@ -118,10 +121,56 @@ struct Block {
   exports: usize,
 }
 
-#[derive(Clone)]
+/// What is known about the value of an expression without running it. Anything
+/// else is unknown.
+#[derive(Clone, PartialEq)]
+enum Constant {
+  /// A global that leads to well-known symbols or freezes an object.
+  Global(Atom),
+  /// A literal is fixed if a mutable binding keeps its type, as after `as const`.
+  Literal {
+    value: Literal,
+    fixed: bool,
+  },
+  /// The scope with the members of a namespace, an enum, a class, a function or an object literal.
+  Object(usize),
+  Symbol,
+}
+
+#[derive(Clone, PartialEq)]
+enum Literal {
+  BigInt(Atom),
+  Number(f64),
+  String(Atom),
+}
+
+impl Literal {
+  fn text(&self) -> Atom {
+    match self {
+      Literal::BigInt(value) | Literal::String(value) => value.clone(),
+      Literal::Number(value) => value.to_js_string().into(),
+    }
+  }
+}
+
 enum PropertyKey {
   String(Atom),
   Symbol,
+}
+
+/// The members of an object or array literal, or of their types. It is open if it can have others.
+#[derive(Clone, Default)]
+struct Members {
+  names: HashMap<Atom, Option<Constant>>,
+  open: bool,
+}
+
+impl Members {
+  /// An unknown name or spread can replace every earlier member.
+  fn invalidate(&mut self) {
+    self.names.values_mut().for_each(|value| *value = None);
+    self.open = true;
+  }
 }
 
 #[derive(Default)]
@@ -136,15 +185,19 @@ pub(crate) struct ResolvedNames {
 pub(crate) struct NamespaceProperties {
   blocks: HashMap<Span, usize>,
   constructors: HashSet<usize>,
-  inherited_accessors: HashSet<Key>,
+  derived: HashSet<usize>,
+  /// The static members, and whether they exist at runtime. The others only declare a type.
+  statics: HashMap<Key, bool>,
 }
 
 impl NamespaceProperties {
+  /// Whether an assignment might not create an own property. A base class can
+  /// have a setter or a read-only property, also one installed at runtime.
   pub fn needs_descriptor(&self, block: Span, name: &Atom) -> bool {
     name == "__proto__"
       || self.blocks.get(&block).is_some_and(|&scope| {
         (self.constructors.contains(&scope) && matches!(name.as_str(), "name" | "length" | "caller" | "arguments"))
-          || self.inherited_accessors.contains(&(scope, name.clone()))
+          || (self.derived.contains(&scope) && self.statics.get(&(scope, name.clone())) != Some(&true))
       })
   }
 }
@@ -154,18 +207,18 @@ struct Symbols {
   unresolved: SyntaxContext,
   types: HashSet<Key>,
   type_imports: HashSet<Key>,
-  classes: HashMap<Key, usize>,
+  /// The base class of a class, unless it is unknown.
   bases: HashMap<usize, usize>,
-  accessors: HashSet<Key>,
-  accessor_names: HashSet<Atom>,
-  unknown_bases: HashSet<usize>,
-  member_constants: HashMap<Key, PropertyKey>,
-  receivers: HashSet<Id>,
+  constants: HashMap<Key, Constant>,
+  /// The bindings of the program and its namespaces. Another binding of the same name is local to a block.
+  declared: HashSet<Id>,
+  /// The scope of the enum whose initializers are being read.
+  enumeration: Option<usize>,
+  locals: HashMap<Id, Constant>,
+  objects: HashMap<usize, Members>,
   block_scopes: HashMap<Span, usize>,
   properties: NamespaceProperties,
-  constants: HashMap<Id, PropertyKey>,
   functions: HashSet<usize>,
-  static_members: HashSet<Key>,
   member_types: Vec<(Key, Span)>,
   unknown_statics: HashSet<usize>,
   values: HashSet<Key>,
@@ -175,21 +228,11 @@ struct Symbols {
   next_scope: usize,
 }
 
-/// TypeScript's transparent wrappers never change the runtime receiver or key.
-fn value_expr(mut expr: &Expr) -> &Expr {
-  loop {
-    expr = match expr {
-      Expr::Paren(e) => &e.expr,
-      Expr::TsAs(e) => &e.expr,
-      Expr::TsConstAssertion(e) => &e.expr,
-      Expr::TsInstantiation(e) => &e.expr,
-      Expr::TsNonNull(e) => &e.expr,
-      Expr::TsSatisfies(e) => &e.expr,
-      Expr::TsTypeAssertion(e) => &e.expr,
-      _ => return expr,
-    };
-  }
-}
+/// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
+const MAX_KEY_LENGTH: usize = 1000;
+/// A longer chain of base classes and a larger copy of an object are unknown, so that the work stays linear.
+const MAX_BASES: usize = 100;
+const MAX_COPIED_MEMBERS: usize = 100;
 
 /// Inspect writes after collecting declarations, without crossing into a deferred execution scope.
 struct Writes<'a> {
@@ -204,19 +247,69 @@ impl Visit for Writes<'_> {
 
   fn visit_assign_expr(&mut self, assign: &AssignExpr) {
     if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left
-      && let Some((id, receiver)) = self.symbols.expression_key(self.block, &member.obj)
-      // A block-local declaration may have the same spelling as a namespace receiver.
-      && (self.symbols.receivers.contains(&id.to_id()) || id.ctxt == self.symbols.unresolved)
-      && let Some(&scope) = self.symbols.namespaces.get(&receiver)
+      && let Some(Constant::Object(scope)) = self.symbols.constant(self.block, &member.obj, false)
       && self.symbols.functions.contains(&scope)
-      && let Some(name) = self.symbols.member_name(self.block, &member.prop)
     {
-      self.symbols.static_members.insert((scope, name));
+      let key = match &member.prop {
+        MemberProp::Ident(name) => Some(PropertyKey::String(name.sym.clone())),
+        MemberProp::Computed(key) => self.symbols.expression_key(self.block, &key.expr),
+        MemberProp::PrivateName(_) => Some(PropertyKey::Symbol),
+      };
+      match key {
+        Some(PropertyKey::String(name)) => {
+          self.symbols.properties.statics.insert((scope, name), true);
+        }
+        Some(PropertyKey::Symbol) => {}
+        // TypeScript only accepts a literal or a unique symbol here, so an unknown key can be any name.
+        None if is_entity_name(&member.obj) => {
+          self.symbols.unknown_statics.insert(scope);
+        }
+        // A cast allows any key, which declares nothing.
+        None => {}
+      }
     }
     assign.visit_children_with(self);
   }
 
   fn visit_class(&mut self, _: &Class) {}
+
+  fn visit_decl(&mut self, decl: &Decl) {
+    decl.visit_children_with(self);
+    // The declarations of the program and its namespaces are already collected.
+    match decl {
+      Decl::Class(class) if !self.symbols.declared.contains(&class.ident.to_id()) => {
+        let scope = self.symbols.new_scope();
+        self.symbols.class(self.block, scope, &class.class);
+        self.symbols.locals.insert(class.ident.to_id(), Constant::Object(scope));
+      }
+      Decl::TsEnum(enumeration) if !self.symbols.declared.contains(&enumeration.id.to_id()) => {
+        let scope = self.symbols.new_scope();
+        self.symbols.enumeration(self.block, scope, enumeration);
+        self
+          .symbols
+          .locals
+          .insert(enumeration.id.to_id(), Constant::Object(scope));
+      }
+      _ => {}
+    }
+  }
+
+  fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
+    stmt.right.visit_with(self);
+    if let ForHead::VarDecl(var) = &stmt.left {
+      let element = self.symbols.element(self.block, &stmt.right);
+      for decl in &var.decls {
+        self.symbols.bind(
+          self.block,
+          None,
+          &decl.name,
+          element.clone(),
+          var.kind == VarDeclKind::Const,
+        );
+      }
+    }
+    stmt.body.visit_with(self);
+  }
 
   fn visit_function(&mut self, _: &Function) {}
 
@@ -231,75 +324,195 @@ impl Visit for Writes<'_> {
       self.block = parent;
     }
   }
+
+  fn visit_var_decl(&mut self, var: &VarDecl) {
+    var.visit_children_with(self);
+    for decl in &var.decls {
+      if !find_pat_ids::<_, Id>(&decl.name)
+        .iter()
+        .all(|id| self.symbols.declared.contains(id))
+      {
+        self
+          .symbols
+          .declarator(self.block, None, decl, var.kind == VarDeclKind::Const);
+      }
+    }
+  }
 }
 
 impl Symbols {
+  /// The members of an array literal are its indices.
+  fn array(&mut self, block: usize, array: &ArrayLit, fixed: bool) -> Option<Constant> {
+    let mut members = Members::default();
+    for (index, element) in array.elems.iter().enumerate() {
+      match element {
+        Some(element) if element.spread.is_some() => {
+          members.open = true;
+          break;
+        }
+        Some(element) => {
+          let value = self.member_value(block, &element.expr, fixed);
+          members.names.insert(index.to_string().into(), value);
+        }
+        None => {}
+      }
+    }
+    self.members(members)
+  }
+
+  /// Keep what is known about each name of a pattern. A scope collects the names of a program or a namespace, and other names are local to a block.
+  fn bind(&mut self, block: usize, scope: Option<usize>, pat: &Pat, value: Option<Constant>, constant: bool) {
+    match pat {
+      Pat::Array(array) => {
+        for (index, pat) in array.elems.iter().enumerate() {
+          let value = value.as_ref();
+          match pat {
+            Some(Pat::Rest(rest)) => {
+              let value = value.and_then(|value| {
+                self.copy_members(value, |name| {
+                  let position = name.parse::<usize>().ok()?.checked_sub(index)?;
+                  Some(position.to_string().into())
+                })
+              });
+              self.bind(block, scope, &rest.arg, value, constant);
+            }
+            Some(pat) => {
+              let value = value.and_then(|value| self.member(value, &index.to_string().into()));
+              self.bind(block, scope, pat, value, constant);
+            }
+            None => {}
+          }
+        }
+      }
+      Pat::Assign(assign) => self.bind(block, scope, &assign.left, value, constant),
+      Pat::Ident(id) => self.bind_name(block, scope, id, value, constant),
+      Pat::Object(object) => {
+        let value = value.as_ref();
+        let mut names = HashSet::new();
+        for prop in &object.props {
+          match prop {
+            ObjectPatProp::Assign(assign) => {
+              let name = &assign.key.sym;
+              let value = value.and_then(|value| self.member(value, name));
+              names.insert(name.clone());
+              self.bind_name(block, scope, &assign.key, value, constant);
+            }
+            ObjectPatProp::KeyValue(pair) => {
+              let name = self.property_key(block, &pair.key);
+              let value = match (value, name) {
+                (Some(value), Some(PropertyKey::String(name))) => {
+                  let value = self.member(value, &name);
+                  names.insert(name);
+                  value
+                }
+                _ => None,
+              };
+              self.bind(block, scope, &pair.value, value, constant);
+            }
+            ObjectPatProp::Rest(rest) => {
+              let value =
+                value.and_then(|value| self.copy_members(value, |name| (!names.contains(name)).then(|| name.clone())));
+              self.bind(block, scope, &rest.arg, value, constant);
+            }
+          }
+        }
+      }
+      Pat::Expr(_) | Pat::Invalid(_) | Pat::Rest(_) => {}
+    }
+  }
+
+  /// A mutable binding can only change to a value of its type.
+  fn bind_name(
+    &mut self,
+    block: usize,
+    scope: Option<usize>,
+    id: &BindingIdent,
+    value: Option<Constant>,
+    constant: bool,
+  ) {
+    let annotation = id.type_ann.as_deref();
+    let value = annotation
+      .and_then(|annotation| self.type_constant(block, &annotation.type_ann))
+      .or_else(|| {
+        value.filter(|value| match value {
+          Constant::Literal { fixed, .. } => constant || (*fixed && annotation.is_none()),
+          _ => annotation.is_none(),
+        })
+      });
+    let Some(value) = value else { return };
+    if let Some(scope) = scope {
+      self.constants.insert((scope, id.sym.clone()), value);
+    } else {
+      self.locals.insert(id.to_id(), value);
+    }
+  }
+
   fn bindings(&mut self, scope: usize, decls: &[VarDeclarator]) {
     for declarator in decls {
       for id in find_pat_ids::<_, Ident>(&declarator.name) {
+        self.declared.insert(id.to_id());
         self.values.insert((scope, id.sym));
       }
     }
   }
 
   /// A class and a merged namespace share the same runtime object.
-  fn class(&mut self, block: usize, scope: usize, id: &Ident, class: &Class) {
-    let exports = self.value_scope(scope, id);
-    self.properties.constructors.insert(exports);
-    self.classes.insert((scope, id.sym.clone()), exports);
-    self.static_members.insert((exports, "prototype".into()));
+  fn class(&mut self, block: usize, scope: usize, class: &Class) {
+    self.properties.constructors.insert(scope);
+    self.properties.statics.insert((scope, "prototype".into()), true);
     if let Some(base) = class.super_class.as_deref()
       && !matches!(value_expr(base), Expr::Lit(Lit::Null(_)))
     {
-      if let Some((_, key)) = self.expression_key(block, base)
-        && let Some(&parent) = self.classes.get(&key)
-      {
-        self.bases.insert(exports, parent);
-        if self.unknown_bases.contains(&parent) {
-          self.unknown_bases.insert(exports);
-        }
-      } else {
-        self.unknown_bases.insert(exports);
-        self.unknown_statics.insert(exports);
+      self.properties.derived.insert(scope);
+      if let Some(Constant::Object(parent)) = self.constant(block, base, false) {
+        self.bases.insert(scope, parent);
       }
     }
     for member in &class.body {
-      let key = match member {
-        ClassMember::ClassProp(p) if p.is_static && !p.declare && !p.is_abstract => &p.key,
-        ClassMember::Method(m) if m.is_static && m.function.body.is_some() => &m.key,
-        ClassMember::AutoAccessor(a) if a.is_static => match &a.key {
-          swc_ecma_ast::Key::Public(key) => key,
-          _ => continue,
+      // A declared property has a value, but emits nothing that hides an inherited one.
+      let (key, runtime) = match member {
+        ClassMember::AutoAccessor(accessor) if accessor.is_static => match &accessor.key {
+          swc_ecma_ast::Key::Public(key) => (key, true),
+          swc_ecma_ast::Key::Private(_) => continue,
         },
+        ClassMember::ClassProp(prop) if prop.is_static && !prop.is_abstract => (&prop.key, !prop.declare),
+        ClassMember::Method(method) if method.is_static => (&method.key, method.function.body.is_some()),
         _ => continue,
       };
-      let name = match key {
-        PropName::Ident(id) => id.sym.clone(),
-        PropName::Str(s) => s.value.to_atom_lossy().into_owned(),
-        PropName::Computed(computed) => match self.property_name(block, &computed.expr) {
-          Some(PropertyKey::String(name)) => name,
-          Some(PropertyKey::Symbol) => continue,
-          None => {
-            self.unknown_statics.insert(exports);
-            continue;
-          }
-        },
-        PropName::Num(n) => n.value.to_js_string().into(),
-        PropName::BigInt(n) => n.value.to_string().into(),
+      let name = match self.property_key(block, key) {
+        Some(PropertyKey::String(name)) => name,
+        Some(PropertyKey::Symbol) => continue,
+        None => {
+          self.unknown_statics.insert(scope);
+          continue;
+        }
       };
-      let key = (exports, name);
-      if matches!(member, ClassMember::Method(m) if m.kind != MethodKind::Method)
-        || matches!(member, ClassMember::AutoAccessor(_))
-      {
-        self.accessor_names.insert(key.1.clone());
-        self.accessors.insert(key.clone());
-      } else if let ClassMember::ClassProp(prop) = member
-        && prop.readonly
-        && let Some(value) = prop.value.as_deref().and_then(|expr| self.property_name(block, expr))
-      {
-        self.member_constants.insert(key.clone(), value);
+      let (annotation, value, readonly) = match member {
+        ClassMember::AutoAccessor(accessor) => (&accessor.type_ann, accessor.value.as_deref(), false),
+        ClassMember::ClassProp(prop) => (&prop.type_ann, prop.value.as_deref(), prop.readonly),
+        ClassMember::Method(method) if method.kind == MethodKind::Getter => (&method.function.return_type, None, false),
+        _ => (&None, None, false),
+      };
+      let value = match annotation {
+        Some(annotation) => self.type_constant(block, &annotation.type_ann).or_else(|| {
+          let value = value.filter(|_| readonly)?;
+          self
+            .constant(block, value, false)
+            .filter(|value| matches!(value, Constant::Literal { .. }))
+        }),
+        None => value.and_then(|value| {
+          if readonly {
+            self.constant(block, value, false)
+          } else {
+            self.member_value(block, value, false)
+          }
+        }),
+      };
+      let key = (scope, name);
+      if let Some(value) = value {
+        self.constants.insert(key.clone(), value);
       }
-      self.static_members.insert(key);
+      *self.properties.statics.entry(key).or_default() |= runtime;
     }
   }
 
@@ -319,7 +532,10 @@ impl Symbols {
             DefaultDecl::TsInterfaceDecl(interface) => {
               self.types.insert((scope, interface.id.sym.clone()));
             }
-            DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => self.class(block, scope, id, class),
+            DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => {
+              let exports = self.value_scope(scope, id);
+              self.class(block, exports, class);
+            }
             DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => {
               self.function(scope, id);
             }
@@ -332,6 +548,7 @@ impl Symbols {
             let type_only =
               import.type_only || matches!(specifier, ImportSpecifier::Named(named) if named.is_type_only);
             let key = (scope, specifier.local().sym.clone());
+            self.declared.insert(specifier.local().to_id());
             if type_only {
               self.type_imports.insert(key.clone());
               self.types.insert(key);
@@ -343,10 +560,15 @@ impl Symbols {
         }
         ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
           let key = (scope, import.id.sym.clone());
+          self.declared.insert(import.id.to_id());
           if import.is_type_only {
             self.type_imports.insert(key.clone());
             self.types.insert(key);
           } else if let TsModuleRef::TsEntityName(name) = &import.module_ref {
+            // Read the target now, without following forward references or cyclic aliases.
+            if let Some(value) = self.entity(block, name) {
+              self.constants.insert(key.clone(), value);
+            }
             let mut target = vec![];
             let mut name = name;
             while let TsEntityName::TsQualifiedName(q) = name {
@@ -355,12 +577,6 @@ impl Symbols {
             }
             target.push(entity_root(name).sym.clone());
             target.reverse();
-            // Capture the class identity now, without following forward references or cyclic aliases.
-            if let Some(base) = self.path_key(block, &target[0], target[1..].iter().cloned())
-              && let Some(&class) = self.classes.get(&base)
-            {
-              self.classes.insert(key.clone(), class);
-            }
             self.aliases.insert(key, (block, target, import.id.span));
           } else {
             self.values.insert(key);
@@ -374,7 +590,7 @@ impl Symbols {
         Decl::TsTypeAlias(alias) => self.declare_type(scope, &alias.id),
         Decl::TsModule(namespace) => {
           if let TsModuleName::Ident(id) = &namespace.id {
-            self.receivers.insert(id.to_id());
+            self.declared.insert(id.to_id());
             if scope != 0 && !namespace.declare && !is_instantiated_namespace(namespace) {
               self.member_types.push(((scope, id.sym.clone()), id.span));
             }
@@ -386,51 +602,176 @@ impl Symbols {
             );
           }
         }
-        Decl::Class(class) => self.class(block, scope, &class.ident, &class.class),
+        Decl::Class(class) => {
+          let exports = self.value_scope(scope, &class.ident);
+          self.class(block, exports, &class.class);
+        }
         Decl::Fn(function) => {
           self.function(scope, &function.ident);
         }
         Decl::TsEnum(enumeration) => {
           let owner = self.value_scope(scope, &enumeration.id);
-          for member in &enumeration.members {
-            if let Some(key) = member.init.as_deref().and_then(|expr| self.property_name(block, expr)) {
-              let name = match &member.id {
-                TsEnumMemberId::Ident(id) => id.sym.clone(),
-                TsEnumMemberId::Str(s) => s.value.to_atom_lossy().into_owned(),
-              };
-              self.member_constants.insert((owner, name), key);
-            }
-          }
+          self.enumeration(block, owner, enumeration);
         }
         Decl::Var(var) => {
           self.bindings(scope, &var.decls);
           for decl in &var.decls {
-            let (Pat::Ident(id), Some(init)) = (&decl.name, decl.init.as_deref()) else {
-              continue;
-            };
-            if matches!(value_expr(init), Expr::Fn(_) | Expr::Arrow(_)) {
+            if let (Pat::Ident(id), Some(init)) = (&decl.name, decl.init.as_deref())
+              && matches!(value_expr(init), Expr::Fn(_) | Expr::Arrow(_))
+            {
               self.function(scope, id);
-            } else if var.kind == VarDeclKind::Const {
-              if let Some(name) = self.property_name(block, init) {
-                self.member_constants.insert((scope, id.sym.clone()), name.clone());
-                self.constants.insert(id.to_id(), name);
-              } else if let Expr::Class(expr) = value_expr(init) {
-                self.class(block, scope, id, &expr.class);
-              } else if let Expr::TsConstAssertion(assertion) = init.unwrap_parens()
-                && let Expr::Object(object) = value_expr(&assertion.expr)
-              {
-                self.readonly_object(block, scope, id, object);
-              } else if let Some((_, key)) = self.expression_key(block, init)
-                && let Some(&class) = self.classes.get(&key)
-              {
-                self.classes.insert((scope, id.sym.clone()), class);
-              }
+            } else {
+              self.declarator(block, Some(scope), decl, var.kind == VarDeclKind::Const);
             }
           }
         }
         Decl::Using(using) => self.bindings(scope, &using.decls),
       }
     }
+  }
+
+  /// Read an expression without running any code. In a const context, literals keep their types.
+  fn constant(&mut self, block: usize, mut expr: &Expr, mut fixed: bool) -> Option<Constant> {
+    loop {
+      expr = match expr {
+        Expr::TsConstAssertion(e) => {
+          fixed = true;
+          &e.expr
+        }
+        Expr::TsAs(TsAsExpr { expr, type_ann, .. }) | Expr::TsTypeAssertion(TsTypeAssertion { expr, type_ann, .. }) => {
+          if let Some(value) = self.type_constant(block, type_ann) {
+            return Some(value);
+          }
+          expr
+        }
+        Expr::Paren(e) => &e.expr,
+        Expr::TsInstantiation(e) => &e.expr,
+        Expr::TsNonNull(e) => &e.expr,
+        Expr::TsSatisfies(e) => &e.expr,
+        _ => break,
+      };
+    }
+    let value = match expr {
+      Expr::Array(array) => return self.array(block, array, fixed),
+      Expr::Bin(_) => {
+        // A long concatenation nests on the left.
+        let mut operands = vec![];
+        while let Expr::Bin(BinExpr { op, left, right, .. }) = value_expr(expr) {
+          operands.push((*op, right));
+          expr = left;
+        }
+        let mut value = self.literal(block, expr)?;
+        for (op, operand) in operands.into_iter().rev() {
+          value = binary(op, value, self.literal(block, operand)?)?;
+        }
+        value
+      }
+      Expr::Call(call) => {
+        let Expr::Member(callee) = value_expr(call.callee.as_expr()?) else {
+          return match self.constant(block, call.callee.as_expr()?, false)? {
+            Constant::Global(name) if name == "Symbol" => Some(Constant::Symbol),
+            _ => None,
+          };
+        };
+        let Constant::Global(object) = self.constant(block, &callee.obj, false)? else {
+          return None;
+        };
+        return match (
+          object.as_str(),
+          callee.prop.as_ident()?.sym.as_str(),
+          call.args.as_slice(),
+        ) {
+          ("Object", "freeze", [ExprOrSpread { spread: None, expr }]) => self.constant(block, expr, true),
+          ("Symbol", "for", _) => Some(Constant::Symbol),
+          ("globalThis", "Symbol", _) => Some(Constant::Symbol),
+          _ => None,
+        };
+      }
+      Expr::Class(class) => {
+        let scope = self.new_scope();
+        self.class(block, scope, &class.class);
+        return Some(Constant::Object(scope));
+      }
+      Expr::Ident(id) => {
+        return match self.ident(block, id)? {
+          Constant::Literal { value, fixed: known } => Some(Constant::Literal {
+            value,
+            fixed: known || fixed,
+          }),
+          value => Some(value),
+        };
+      }
+      Expr::Lit(Lit::BigInt(value)) => Literal::BigInt(value.value.to_string().into()),
+      Expr::Lit(Lit::Num(value)) => Literal::Number(value.value),
+      Expr::Lit(Lit::Str(value)) => Literal::String(value.value.to_atom_lossy().into_owned()),
+      Expr::Member(_) => {
+        let mut path = vec![];
+        while let Expr::Member(member) = value_expr(expr) {
+          path.push(&member.prop);
+          expr = &member.obj;
+        }
+        let mut value = self.constant(block, expr, false)?;
+        for prop in path.into_iter().rev() {
+          let name = match prop {
+            MemberProp::Ident(name) => name.sym.clone(),
+            MemberProp::Computed(key) => match self.expression_key(block, &key.expr)? {
+              PropertyKey::String(name) => name,
+              PropertyKey::Symbol => return None,
+            },
+            MemberProp::PrivateName(_) => return None,
+          };
+          value = self.member(&value, &name)?;
+        }
+        return Some(value);
+      }
+      Expr::Object(object) => return self.object(block, object, fixed),
+      Expr::Tpl(template) => {
+        let mut parts = vec![];
+        for (index, quasi) in template.quasis.iter().enumerate() {
+          parts.push(quasi.cooked.as_ref()?.to_atom_lossy().into_owned());
+          if let Some(expr) = template.exprs.get(index) {
+            parts.push(self.literal(block, expr)?.text());
+          }
+        }
+        concatenate(parts)?
+      }
+      Expr::Unary(unary) => match (unary.op, self.literal(block, &unary.arg)?) {
+        (UnaryOp::Minus, Literal::Number(value)) => Literal::Number(-value),
+        (UnaryOp::Minus, Literal::BigInt(value)) => Literal::BigInt(match value.strip_prefix('-') {
+          Some(value) => value.into(),
+          None if value == "0" => value,
+          None => format!("-{value}").into(),
+        }),
+        (UnaryOp::Plus, value @ Literal::Number(_)) => value,
+        (UnaryOp::Tilde, Literal::Number(value)) => Literal::Number(*!JsNumber::from(value)),
+        _ => return None,
+      },
+      _ => return None,
+    };
+    Some(Constant::Literal { value, fixed })
+  }
+
+  /// Copy the members of an object for a spread or a rest element.
+  fn copy_members(&mut self, value: &Constant, rename: impl Fn(&Atom) -> Option<Atom>) -> Option<Constant> {
+    let Constant::Object(scope) = value else { return None };
+    let source = self
+      .objects
+      .get(scope)
+      .filter(|members| members.names.len() <= MAX_COPIED_MEMBERS)?;
+    let members = Members {
+      names: source
+        .names
+        .iter()
+        .filter_map(|(name, value)| Some((rename(name)?, value.clone())))
+        .collect(),
+      open: source.open,
+    };
+    self.members(members)
+  }
+
+  fn declarator(&mut self, block: usize, scope: Option<usize>, decl: &VarDeclarator, constant: bool) {
+    let value = decl.init.as_deref().and_then(|init| self.constant(block, init, false));
+    self.bind(block, scope, &decl.name, value, constant);
   }
 
   fn declare_type(&mut self, scope: usize, id: &Ident) {
@@ -441,65 +782,134 @@ impl Symbols {
     self.types.insert(key);
   }
 
-  fn exports(&mut self, name: Key) -> usize {
-    *self.namespaces.entry(name).or_insert_with(|| {
-      self.next_scope += 1;
-      self.next_scope
-    })
+  /// The value of each iteration over an array whose elements are all the same.
+  fn element(&mut self, block: usize, array: &Expr) -> Option<Constant> {
+    let Constant::Object(scope) = self.constant(block, array, false)? else {
+      return None;
+    };
+    let members = self.objects.get(&scope).filter(|members| !members.open)?;
+    let mut values = members.names.values();
+    let first = values.next()?.as_ref()?;
+    values
+      .all(|value| value.as_ref().is_some_and(|value| self.is_same(value, first)))
+      .then(|| first.clone())
   }
 
-  fn expression_key<'a>(&self, block: usize, expr: &'a Expr) -> Option<(&'a Ident, Key)> {
-    let mut expr = value_expr(expr);
+  fn entity(&mut self, block: usize, name: &TsEntityName) -> Option<Constant> {
     let mut path = vec![];
-    while let Expr::Member(member) = expr {
-      path.push(self.member_name(block, &member.prop)?);
-      expr = value_expr(&member.obj);
+    let mut name = name;
+    while let TsEntityName::TsQualifiedName(qualified) = name {
+      path.push(&qualified.right.sym);
+      name = &qualified.left;
     }
-    let id = expr.as_ident()?;
-    let key = self.path_key(block, &id.sym, path.into_iter().rev())?;
-    Some((id, key))
+    let mut value = self.ident(block, entity_root(name))?;
+    for name in path.into_iter().rev() {
+      value = self.member(&value, name)?;
+    }
+    Some(value)
+  }
+
+  fn enumeration(&mut self, block: usize, scope: usize, enumeration: &TsEnumDecl) {
+    let name = |member: &TsEnumMember| match &member.id {
+      TsEnumMemberId::Ident(id) => id.sym.clone(),
+      TsEnumMemberId::Str(s) => s.value.to_atom_lossy().into_owned(),
+    };
+    self
+      .values
+      .extend(enumeration.members.iter().map(|member| (scope, name(member))));
+    let parent = self.enumeration.replace(scope);
+    let mut next = Some(0.0);
+    for member in &enumeration.members {
+      let value = match member.init.as_deref() {
+        Some(init) => self.literal(block, init),
+        None => next.map(Literal::Number),
+      };
+      next = match value {
+        Some(Literal::Number(value)) => Some(value + 1.0),
+        _ => None,
+      };
+      if let Some(value) = value {
+        self
+          .constants
+          .insert((scope, name(member)), Constant::Literal { value, fixed: false });
+      }
+    }
+    self.enumeration = parent;
+  }
+
+  fn exports(&mut self, name: Key) -> usize {
+    if let Some(&scope) = self.namespaces.get(&name) {
+      return scope;
+    }
+    let scope = self.new_scope();
+    self.namespaces.insert(name, scope);
+    scope
+  }
+
+  fn expression_key(&mut self, block: usize, expr: &Expr) -> Option<PropertyKey> {
+    match self.constant(block, expr, false)? {
+      Constant::Literal { value, .. } => Some(PropertyKey::String(value.text())),
+      Constant::Symbol => Some(PropertyKey::Symbol),
+      _ => None,
+    }
   }
 
   fn function(&mut self, scope: usize, id: &Ident) {
-    self.receivers.insert(id.to_id());
     let exports = self.value_scope(scope, id);
     self.functions.insert(exports);
     self.properties.constructors.insert(exports);
   }
 
-  /// Only a concrete class member can block a base accessor throughout execution. A namespace export may be ambient or initialized later.
-  fn inherited_accessor(&self, key: &Key, cache: &mut HashMap<Key, bool>) -> bool {
-    if self.static_members.contains(key) {
-      return false;
-    }
-    if self.unknown_bases.contains(&key.0) {
-      return true;
-    }
-    if !self.accessor_names.contains(&key.1) {
-      return false;
-    }
-    let mut scope = key.0;
-    let mut path = vec![];
-    let result = loop {
-      let Some(&base) = self.bases.get(&scope) else {
-        break false;
-      };
-      let base_key = (base, key.1.clone());
-      if self.static_members.contains(&base_key) {
-        break self.accessors.contains(&base_key);
+  /// A binding of a block never falls back to another one of the same name. A
+  /// name in a namespace can refer to an export of its other declarations,
+  /// which SWC does not resolve.
+  fn ident(&self, block: usize, id: &Ident) -> Option<Constant> {
+    if let Some(scope) = self.enumeration {
+      let key = (scope, id.sym.clone());
+      if self.values.contains(&key) {
+        return self.constants.get(&key).cloned();
       }
-      if let Some(&found) = cache.get(&base_key) {
-        break found;
-      }
-      // A provisional entry also bounds cycles in malformed input.
-      cache.insert(base_key.clone(), false);
-      path.push(base_key);
-      scope = base;
-    };
-    for key in path {
-      cache.insert(key, result);
     }
-    result
+    if id.ctxt != self.unresolved && !self.declared.contains(&id.to_id()) {
+      return self.locals.get(&id.to_id()).cloned();
+    }
+    let key = self.lookup(block, &id.sym, true);
+    if let Some(value) = self.constants.get(&key) {
+      return Some(value.clone());
+    }
+    if let Some(&scope) = self.namespaces.get(&key) {
+      return Some(Constant::Object(scope));
+    }
+    (matches!(id.sym.as_str(), "Object" | "Symbol" | "globalThis")
+      && !self.values.contains(&key)
+      && !self.aliases.contains_key(&key)
+      && !self.type_imports.contains(&key))
+    .then(|| Constant::Global(id.sym.clone()))
+  }
+
+  /// Object literals with the same members are interchangeable.
+  fn is_same(&self, left: &Constant, right: &Constant) -> bool {
+    if let (Constant::Object(left), Constant::Object(right)) = (left, right)
+      && let (Some(left), Some(right)) = (self.objects.get(left), self.objects.get(right))
+    {
+      return left.open == right.open
+        && left.names.len() == right.names.len()
+        && left
+          .names
+          .iter()
+          .all(|(name, value)| match (value, right.names.get(name)) {
+            (Some(left), Some(Some(right))) => self.is_same(left, right),
+            _ => false,
+          });
+    }
+    left == right
+  }
+
+  fn literal(&mut self, block: usize, expr: &Expr) -> Option<Literal> {
+    match self.constant(block, expr, false)? {
+      Constant::Literal { value, .. } => Some(value),
+      _ => None,
+    }
   }
 
   /// Only the first name of an alias is a lexical lookup. Subsequent
@@ -523,15 +933,60 @@ impl Symbols {
     (0, name.clone())
   }
 
-  fn member_name(&self, block: usize, prop: &MemberProp) -> Option<Atom> {
-    match prop {
-      MemberProp::Ident(name) => Some(name.sym.clone()),
-      MemberProp::Computed(key) => match self.property_name(block, &key.expr)? {
-        PropertyKey::String(name) => Some(name),
-        PropertyKey::Symbol => None,
-      },
-      _ => None,
+  /// An ordinary read follows the prototype chain, unlike a qualified alias.
+  fn member(&self, object: &Constant, name: &Atom) -> Option<Constant> {
+    let mut scope = match object {
+      Constant::Global(global) => {
+        return match (global.as_str(), name.as_str()) {
+          (
+            "Symbol",
+            "asyncDispose" | "asyncIterator" | "dispose" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match"
+            | "matchAll" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag" | "unscopables",
+          ) => Some(Constant::Symbol),
+          ("globalThis", "Object" | "Symbol" | "globalThis") => Some(Constant::Global(name.clone())),
+          _ => None,
+        };
+      }
+      Constant::Object(scope) => *scope,
+      _ => return None,
+    };
+    if let Some(members) = self.objects.get(&scope) {
+      return members.names.get(name).cloned()?;
     }
+    for _ in 0..MAX_BASES {
+      let key = (scope, name.clone());
+      if let Some(value) = self.constants.get(&key) {
+        return Some(value.clone());
+      }
+      if let Some(&child) = self.namespaces.get(&key) {
+        return Some(Constant::Object(child));
+      }
+      if self.values.contains(&key)
+        || self.properties.statics.contains_key(&key)
+        || self.unknown_statics.contains(&scope)
+      {
+        return None;
+      }
+      scope = *self.bases.get(&scope)?;
+    }
+    None
+  }
+
+  /// The value of a property that another assignment can replace with one of the same type.
+  fn member_value(&mut self, block: usize, expr: &Expr, fixed: bool) -> Option<Constant> {
+    self
+      .constant(block, expr, fixed)
+      .filter(|value| !matches!(value, Constant::Literal { fixed: false, .. }))
+  }
+
+  /// Most literals have no known member. Do not keep them.
+  fn members(&mut self, members: Members) -> Option<Constant> {
+    if !members.names.is_empty() && members.names.values().all(Option::is_none) {
+      return None;
+    }
+    let scope = self.new_scope();
+    self.objects.insert(scope, members);
+    Some(Constant::Object(scope))
   }
 
   fn namespace(&mut self, parent: usize, name: Key, body: Option<&TsNamespaceBody>, ambient: bool) {
@@ -545,8 +1000,7 @@ impl Symbols {
     // Scope zero is the program. Allocate one export scope per merged
     // namespace and a fresh private scope for each declaration.
     let exports = self.exports(name);
-    self.next_scope += 1;
-    let block = self.next_scope;
+    let block = self.new_scope();
     self.blocks.insert(block, Block { parent, exports });
     match body {
       Some(TsNamespaceBody::TsModuleBlock(body)) => {
@@ -569,88 +1023,83 @@ impl Symbols {
     }
   }
 
-  fn path_key(&self, block: usize, root: &Atom, path: impl Iterator<Item = Atom>) -> Option<Key> {
-    let mut key = self.lookup(block, root, true);
-    for name in path {
-      key = (*self.namespaces.get(&key)?, name);
-    }
-    Some(key)
+  fn new_scope(&mut self) -> usize {
+    self.next_scope += 1;
+    self.next_scope
   }
 
-  fn property_name(&self, block: usize, expr: &Expr) -> Option<PropertyKey> {
-    let global = |expr: &Expr, name: &str| matches!(value_expr(expr), Expr::Ident(id) if id.sym == name && id.ctxt == self.unresolved);
-    let symbol = |expr: &Expr| {
-      global(expr, "Symbol")
-        || matches!(value_expr(expr), Expr::Member(m) if global(&m.obj, "globalThis") && m.prop.as_ident().is_some_and(|id| id.sym == "Symbol"))
-    };
-    let name = match value_expr(expr) {
-      Expr::Lit(Lit::Str(key)) => key.value.to_atom_lossy().into_owned(),
-      Expr::Lit(Lit::Num(key)) => key.value.to_js_string().into(),
-      Expr::Lit(Lit::BigInt(key)) => key.value.to_string().into(),
-      Expr::Unary(unary) => match (unary.op, value_expr(&unary.arg)) {
-        (UnaryOp::Minus, Expr::Lit(Lit::Num(key))) => (-key.value).to_js_string().into(),
-        (UnaryOp::Minus, Expr::Lit(Lit::BigInt(key))) => (-&*key.value).to_string().into(),
-        (UnaryOp::Plus, Expr::Lit(Lit::Num(key))) => key.value.to_js_string().into(),
-        _ => return None,
-      },
-      Expr::Tpl(tpl) if tpl.exprs.is_empty() => tpl.quasis.first()?.cooked.as_ref()?.to_atom_lossy().into_owned(),
-      Expr::Call(call) => {
-        let callee = value_expr(call.callee.as_expr()?);
-        let registered = matches!(callee, Expr::Member(member) if symbol(&member.obj) && member.prop.as_ident().is_some_and(|id| id.sym == "for"));
-        return (symbol(callee) || registered).then_some(PropertyKey::Symbol);
-      }
-      Expr::Member(member)
-        if symbol(&member.obj)
-          && matches!(
-            member.prop.as_ident()?.sym.as_str(),
-            "asyncDispose"
-              | "asyncIterator"
-              | "dispose"
-              | "hasInstance"
-              | "isConcatSpreadable"
-              | "iterator"
-              | "match"
-              | "matchAll"
-              | "replace"
-              | "search"
-              | "species"
-              | "split"
-              | "toPrimitive"
-              | "toStringTag"
-              | "unscopables"
-          ) =>
-      {
-        return Some(PropertyKey::Symbol);
-      }
-      Expr::Ident(id) => return self.constants.get(&id.to_id()).cloned(),
-      Expr::Member(_) => {
-        let (_, key) = self.expression_key(block, expr)?;
-        return self.member_constants.get(&key).cloned();
-      }
-      _ => return None,
-    };
-    Some(PropertyKey::String(name))
-  }
-
-  fn readonly_object(&mut self, block: usize, scope: usize, id: &Ident, object: &ObjectLit) {
-    // Read only literal data properties. A spread, computed override or accessor can change the value.
-    let mut entries = HashMap::new();
+  /// Read the properties in order, because a later one replaces an earlier one.
+  fn object(&mut self, block: usize, object: &ObjectLit, fixed: bool) -> Option<Constant> {
+    let mut members = Members::default();
     for prop in &object.props {
-      let PropOrSpread::Prop(prop) = prop else { return };
-      let Prop::KeyValue(pair) = &**prop else { return };
-      let name = match &pair.key {
-        PropName::Ident(id) => id.sym.clone(),
-        PropName::Str(s) => s.value.to_atom_lossy().into_owned(),
-        _ => return,
+      let prop = match prop {
+        PropOrSpread::Prop(prop) => prop,
+        PropOrSpread::Spread(spread) => {
+          match self.constant(block, &spread.expr, fixed) {
+            Some(Constant::Object(scope))
+              if let Some(source) = self
+                .objects
+                .get(&scope)
+                .filter(|source| source.names.len() <= MAX_COPIED_MEMBERS) =>
+            {
+              if source.open {
+                members.invalidate();
+              }
+              members
+                .names
+                .extend(source.names.iter().map(|(name, value)| (name.clone(), value.clone())));
+            }
+            _ => members.invalidate(),
+          }
+          continue;
+        }
       };
-      entries.insert(name, self.property_name(block, &pair.value));
+      let key = match &**prop {
+        Prop::Shorthand(id) => Some(PropertyKey::String(id.sym.clone())),
+        // This sets the prototype.
+        Prop::KeyValue(KeyValueProp { key, .. }) if is_proto_name(key) => continue,
+        Prop::KeyValue(KeyValueProp { key, .. })
+        | Prop::Getter(GetterProp { key, .. })
+        | Prop::Setter(SetterProp { key, .. })
+        | Prop::Method(MethodProp { key, .. }) => self.property_key(block, key),
+        Prop::Assign(_) => return None,
+      };
+      let name = match key {
+        Some(PropertyKey::String(name)) => name,
+        Some(PropertyKey::Symbol) => continue,
+        None => {
+          members.invalidate();
+          continue;
+        }
+      };
+      let value = match &**prop {
+        Prop::Shorthand(id) => self.member_value(block, &Expr::Ident(id.clone()), fixed),
+        Prop::KeyValue(pair) => self.member_value(block, &pair.value, fixed),
+        // The declared type of a getter is enough. Never run it.
+        Prop::Getter(getter) => getter
+          .function
+          .return_type
+          .as_deref()
+          .and_then(|annotation| self.type_constant(block, &annotation.type_ann)),
+        Prop::Setter(_) => {
+          members.names.entry(name).or_default();
+          continue;
+        }
+        _ => None,
+      };
+      members.names.insert(name, value);
     }
-    let owner = self.exports((scope, id.sym.clone()));
-    for (name, value) in entries {
-      if let Some(value) = value {
-        self.member_constants.insert((owner, name), value);
-      }
-    }
+    self.members(members)
+  }
+
+  fn property_key(&mut self, block: usize, key: &PropName) -> Option<PropertyKey> {
+    Some(PropertyKey::String(match key {
+      PropName::BigInt(value) => value.value.to_string().into(),
+      PropName::Computed(computed) => return self.expression_key(block, &computed.expr),
+      PropName::Ident(id) => id.sym.clone(),
+      PropName::Num(value) => value.value.to_js_string().into(),
+      PropName::Str(value) => value.value.to_atom_lossy().into_owned(),
+    }))
   }
 
   /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
@@ -698,10 +1147,154 @@ impl Symbols {
     result
   }
 
+  /// Read a type with exactly one value, such as `"x"`, or an object type with such members.
+  fn type_constant(&mut self, block: usize, ty: &TsType) -> Option<Constant> {
+    let value = match ty {
+      TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsSymbolKeyword => {
+        return Some(Constant::Symbol);
+      }
+      TsType::TsLitType(literal) => match &literal.lit {
+        TsLit::BigInt(value) => Literal::BigInt(value.value.to_string().into()),
+        TsLit::Number(value) => Literal::Number(value.value),
+        TsLit::Str(value) => Literal::String(value.value.to_atom_lossy().into_owned()),
+        TsLit::Tpl(template) if template.types.is_empty() => {
+          Literal::String(template.quasis.first()?.cooked.as_ref()?.to_atom_lossy().into_owned())
+        }
+        _ => return None,
+      },
+      TsType::TsParenthesizedType(ty) => return self.type_constant(block, &ty.type_ann),
+      TsType::TsTupleType(tuple) => {
+        let mut members = Members::default();
+        for (index, element) in tuple.elem_types.iter().enumerate() {
+          if matches!(&*element.ty, TsType::TsOptionalType(_) | TsType::TsRestType(_)) {
+            members.open = true;
+            break;
+          }
+          let value = self.type_constant(block, &element.ty);
+          members.names.insert(index.to_string().into(), value);
+        }
+        return self.members(members);
+      }
+      TsType::TsTypeLit(literal) => {
+        let mut members = Members {
+          open: true,
+          ..Default::default()
+        };
+        for member in &literal.members {
+          let (key, computed, annotation) = match member {
+            TsTypeElement::TsGetterSignature(getter) => (&getter.key, getter.computed, &getter.type_ann),
+            TsTypeElement::TsPropertySignature(prop) if !prop.optional => (&prop.key, prop.computed, &prop.type_ann),
+            _ => continue,
+          };
+          let name = match &**key {
+            Expr::Ident(id) if !computed => id.sym.clone(),
+            key => match self.expression_key(block, key) {
+              Some(PropertyKey::String(name)) => name,
+              _ => continue,
+            },
+          };
+          let value = annotation
+            .as_deref()
+            .and_then(|annotation| self.type_constant(block, &annotation.type_ann));
+          members.names.insert(name, value);
+        }
+        return self.members(members);
+      }
+      TsType::TsTypeOperator(operator) => match operator.op {
+        TsTypeOperatorOp::ReadOnly => return self.type_constant(block, &operator.type_ann),
+        TsTypeOperatorOp::Unique => return Some(Constant::Symbol),
+        _ => return None,
+      },
+      TsType::TsTypeQuery(TsTypeQuery {
+        expr_name: TsTypeQueryExpr::TsEntityName(name),
+        type_args: None,
+        ..
+      }) => return self.entity(block, name),
+      _ => return None,
+    };
+    Some(Constant::Literal { value, fixed: true })
+  }
+
   fn value_scope(&mut self, scope: usize, id: &Ident) -> usize {
     let name = (scope, id.sym.clone());
+    self.declared.insert(id.to_id());
     self.values.insert(name.clone());
     self.exports(name)
+  }
+}
+
+fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
+  let (left, right) = match (left, right) {
+    (Literal::BigInt(_), _) | (_, Literal::BigInt(_)) => return None,
+    (Literal::Number(left), Literal::Number(right)) => (JsNumber::from(left), JsNumber::from(right)),
+    (left, right) if op == BinaryOp::Add => return concatenate([left.text(), right.text()]),
+    _ => return None,
+  };
+  let value = match op {
+    BinaryOp::Add => left + right,
+    BinaryOp::BitAnd => left & right,
+    BinaryOp::BitOr => left | right,
+    BinaryOp::BitXor => left ^ right,
+    BinaryOp::Div => left / right,
+    BinaryOp::Exp => left.pow(right),
+    BinaryOp::LShift => left << right,
+    BinaryOp::Mod => left % right,
+    BinaryOp::Mul => left * right,
+    BinaryOp::RShift => left >> right,
+    BinaryOp::Sub => left - right,
+    _ => return None,
+  };
+  Some(Literal::Number(*value))
+}
+
+fn concatenate(parts: impl IntoIterator<Item = Atom>) -> Option<Literal> {
+  let mut text = String::new();
+  for part in parts {
+    text.push_str(&part);
+    if text.len() > MAX_KEY_LENGTH {
+      return None;
+    }
+  }
+  Some(Literal::String(text.into()))
+}
+
+/// TypeScript's transparent wrappers never change the runtime receiver or key.
+fn value_expr(mut expr: &Expr) -> &Expr {
+  loop {
+    expr = match expr {
+      Expr::Paren(e) => &e.expr,
+      Expr::TsAs(e) => &e.expr,
+      Expr::TsConstAssertion(e) => &e.expr,
+      Expr::TsInstantiation(e) => &e.expr,
+      Expr::TsNonNull(e) => &e.expr,
+      Expr::TsSatisfies(e) => &e.expr,
+      Expr::TsTypeAssertion(e) => &e.expr,
+      _ => return expr,
+    };
+  }
+}
+
+/// `F`, `N.F` or `N["F"]`, whose assigned properties TypeScript adds to a function.
+fn is_entity_name(mut expr: &Expr) -> bool {
+  loop {
+    match expr {
+      Expr::Ident(_) => return true,
+      Expr::Member(MemberExpr { obj, prop, .. })
+        if prop.is_ident()
+          || matches!(prop, MemberProp::Computed(key) if matches!(&*key.expr, Expr::Lit(Lit::Str(_)))) =>
+      {
+        expr = obj;
+      }
+      _ => return false,
+    }
+  }
+}
+
+fn is_proto_name(key: &PropName) -> bool {
+  match key {
+    PropName::Ident(id) => id.sym == "__proto__",
+    PropName::Str(value) => value.value == "__proto__",
+    _ => false,
   }
 }
 
@@ -721,15 +1314,19 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
   symbols.collect(body, 0, 0, false);
   let mut merged = HashSet::new();
   if !symbols.aliases.is_empty() {
-    if !symbols.functions.is_empty() {
+    if symbols
+      .member_types
+      .iter()
+      .any(|(key, _)| symbols.functions.contains(&key.0))
+    {
       body.visit_with(&mut Writes {
         symbols: &mut symbols,
         block: 0,
       });
     }
     for (key, span) in std::mem::take(&mut symbols.member_types) {
-      // TypeScript resolves a qualified alias against own declarations. Inherited statics remain accessible through ordinary expressions.
-      if symbols.unknown_statics.contains(&key.0) || symbols.static_members.contains(&key) {
+      // TypeScript resolves a qualified alias against own declarations. Inherited statics remain accessible through ordinary expressions. An unknown own key can declare the name, so keep the alias.
+      if symbols.unknown_statics.contains(&key.0) || symbols.properties.statics.contains_key(&key) {
         symbols.values.insert(key);
         merged.insert(span);
       }
@@ -739,14 +1336,6 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
   body.visit_with(&mut hoisted);
   symbols.values.extend(hoisted.0.into_iter().map(|id| (0, id.sym)));
   let mut cache = HashMap::new();
-  if !symbols.accessors.is_empty() || !symbols.unknown_bases.is_empty() {
-    let mut inherited = HashMap::new();
-    for key in symbols.values.iter().chain(symbols.aliases.keys()) {
-      if symbols.inherited_accessor(key, &mut inherited) && symbols.resolve(key.clone(), &mut cache) != Target::Type {
-        symbols.properties.inherited_accessors.insert(key.clone());
-      }
-    }
-  }
   let types = symbols
     .types
     .iter()
@@ -819,30 +1408,6 @@ impl Visit for HoistedVars {
     }
     var.visit_children_with(self);
   }
-}
-
-#[test]
-fn test_accessor_cache() {
-  let mut symbols = Symbols::default();
-  let name = Atom::from("x");
-  symbols.accessor_names.insert(name.clone());
-  symbols.accessors.insert((0, name.clone()));
-  symbols.static_members.insert((0, name.clone()));
-  for n in 1..=4000 {
-    symbols.bases.insert(n, n - 1);
-  }
-  let mut cache = HashMap::new();
-  for n in 0..4000 {
-    assert!(!symbols.inherited_accessor(&(4000, format!("k{n}").into()), &mut cache));
-  }
-  // An unrelated name never enters the chain. A matching name visits each intermediate base once.
-  assert!(cache.is_empty());
-  assert!(symbols.inherited_accessor(&(4000, name.clone()), &mut cache));
-  assert_eq!(cache.len(), 3999);
-  symbols.bases.remove(&1);
-  assert!(symbols.inherited_accessor(&(3000, name.clone()), &mut cache));
-  symbols.static_members.insert((2000, name.clone()));
-  assert!(!symbols.inherited_accessor(&(4000, name), &mut HashMap::new()));
 }
 
 #[test]

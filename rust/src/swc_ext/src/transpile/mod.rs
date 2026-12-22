@@ -16,7 +16,6 @@
 */
 
 mod cjs;
-mod comments;
 mod jsx;
 mod jsx_precompile;
 mod names;

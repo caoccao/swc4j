@@ -68,17 +68,19 @@ impl ParsedComments {
       let (mut leading, mut trailing) = comments.borrow_all_mut();
       for map in [&mut leading, &mut trailing] {
         map.retain(|_, list| {
-          list.retain(|comment| {
-            !comment
-              .text
-              .trim_start()
-              .strip_prefix(['#', '@'])
-              .is_some_and(|text| text.trim_start().starts_with("sourceMappingURL="))
-          });
+          list.retain(|comment| !is_source_map_directive(comment));
           !list.is_empty()
         });
       }
     }
+    comments
+  }
+
+  /// All comments that the regenerated code keeps, sorted by position.
+  pub(crate) fn for_emit_vec(&self) -> Vec<Comment> {
+    let mut comments = self.get_vec();
+    comments.retain(|comment| !is_source_map_directive(comment));
+    comments.dedup_by_key(|comment| comment.span.lo);
     comments
   }
 
@@ -89,4 +91,12 @@ impl ParsedComments {
       Rc::new(RefCell::new((*self.trailing).clone())),
     )
   }
+}
+
+fn is_source_map_directive(comment: &Comment) -> bool {
+  comment
+    .text
+    .trim_start()
+    .strip_prefix(['#', '@'])
+    .is_some_and(|text| text.trim_start().starts_with("sourceMappingURL="))
 }

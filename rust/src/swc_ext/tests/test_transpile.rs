@@ -2416,7 +2416,7 @@ fn test_import_comments_and_source_map_directives() {
     true,
   );
   assert_eq!(
-    "// banner\n/* source */ const { /* local */ a } = ((ns)=>{\n  if (!(\"a\" in ns)) throw new SyntaxError(\"Missing export 'a'\");\n  return ns;\n})(await import(\"a\")); // end\ninit();\nf(a);\n",
+    "// banner\nconst { /* source */ a } = ((ns)=>{\n  if (!(\"a\" in ns)) throw new SyntaxError(\"Missing export 'a'\");\n  return ns;\n})(await import(/* local */ \"a\")); // end\ninit();\nf(a);\n",
     output
   );
   let output = run(
@@ -3013,7 +3013,6 @@ fn test_namespace_own_members() {
   for member in [
     "const __proto__=42;",
     "let a=1,__proto__={k:42},c=3;",
-    "let __proto__: unknown; __proto__={k:42};",
     "class __proto__ {}",
     "function __proto__(){}",
     "const {x:__proto__}={x:42};",
@@ -3030,6 +3029,18 @@ fn test_namespace_own_members() {
     );
     assert_javascript(&js);
   }
+  // Nothing assigns the export, so reserve its slot before the first statement.
+  let js = transpile(
+    "a.ts",
+    MediaType::TypeScript,
+    "namespace N {export let __proto__: unknown; __proto__={k:42};} export=N;",
+    Default::default(),
+  );
+  assert!(
+    js.contains("Object.defineProperty(N, name,") && js.find("\"__proto__\"") < js.find("N.__proto__ ="),
+    "{js}"
+  );
+  assert_javascript(&js);
   let js = transpile(
     "a.ts",
     MediaType::TypeScript,
@@ -3235,8 +3246,8 @@ fn test_variable_reexport_comments() {
     }
     assert!(
       js.find("before") < js.find("terms")
-        && js.find("terms") < js.find("await import")
-        && js.find("await import") < js.find("after"),
+        && js.find("terms") < js.find("\"m\"")
+        && js.find("\"m\"") < js.find("after"),
       "{js}"
     );
   }
@@ -3432,8 +3443,7 @@ fn test_erased_specifier_comments() {
     },
     emit,
   );
-  assert_eq!(1, js.matches("/*! keep T */").count(), "{js}");
-  assert!(js.contains("require(\"m\")"), "{js}");
+  assert!(js.contains("require(/*! keep T */ \"m\")"), "{js}");
 }
 
 #[test]
@@ -3696,6 +3706,7 @@ fn test_namespace_merged_aliases_and_empty_statements() {
     for declaration in [
       "class P{} class A extends P {}",
       "class P{static y=42} class A extends P {}",
+      "class A extends external() {}",
       "const A=()=>0; function f(A:any){ A.y=42; }",
       "const A=function(){};",
       "function A(){} function f(){A.y=42;}",
@@ -3728,7 +3739,6 @@ fn test_namespace_merged_aliases_and_empty_statements() {
       "const Symbol=()=> 'y'; class A {static [Symbol()]=42}",
       "const Symbol={for:()=> 'y'}; class A {static [Symbol.for('key')]=42}",
       "class A {static [`${dynamic}`]=42}",
-      "class A extends external() {}",
       "class P{static y=0;} class A extends P {static y=42}",
     ] {
       let js = run(&format!(
@@ -3827,8 +3837,10 @@ fn test_namespace_property_semantics() {
     "function N(a,b){} namespace N {'use strict'; set(); export var length:number,name=42;function set(){length=41;}} namespace N {export var name:number;} export=N;",
   );
   assert!(
-    js.find("?.writable") < js.find("set();")
-      && js.matches("?.writable").count() == 3
+    js.find("!slot.writable") < js.find("set();")
+      && js.matches("!slot.writable").count() == 2
+      && js.matches("\"length\"").count() == 1
+      && js.matches("\"name\"").count() == 2
       && js.matches("N.name =").count() == 1,
     "{js}"
   );
@@ -3847,7 +3859,8 @@ fn test_namespace_property_semantics() {
         "class P{{{accessor}}} class A extends P{{{own}}} namespace A {{export const x=42, y=1;}} export=A;"
       ));
       assert_eq!(own.is_empty(), js.contains("Object.defineProperty(A, \"x\""), "{js}");
-      assert!(js.contains("A.y = 1"), "{js}");
+      // A base class can also get an accessor while it is initialized.
+      assert!(js.contains("Object.defineProperty(A, \"y\""), "{js}");
     }
   }
   for value in ["42", "{ k:42 }"] {
@@ -4389,4 +4402,636 @@ fn test_variable_import_infer_scope() {
     );
     assert_eq!(keep, js.contains("await import("), "{conditional}\n{js}");
   }
+}
+
+#[test]
+fn test_alias_with_constant_keys() {
+  // Each declaration writes F[key], where # is the name of the property.
+  for (setup, key) in [
+    (
+      "const K = {key: 'x'} as const; { const K = {key: '#'} as const; WRITE }",
+      "K.key",
+    ),
+    ("const k = 'x'; { const k = '#'; WRITE }", "k"),
+    ("enum K {key = 'x'} { enum K {key = '#'} WRITE }", "K.key"),
+    (
+      "class K {static readonly key = 'x'} { class K {static readonly key = '#'} WRITE }",
+      "K.key",
+    ),
+    ("if (true) { const k = '#'; WRITE }", "k"),
+    ("for (const k of ['#'] as const) WRITE", "k"),
+    ("for (const [k] of [['#']] as const) WRITE", "k"),
+    ("const K = {key: '#'} as const; const {key: k} = K; WRITE", "k"),
+    ("const K = {key: '#'} as const; const {key} = K; WRITE", "key"),
+    ("const [k] = ['#'] as const; WRITE", "k"),
+    ("const {a, ...r} = {a: 'x', key: '#'} as const; WRITE", "r.key"),
+    ("const [a, ...r] = ['x', '#'] as const; WRITE", "r[0]"),
+    ("let k: '#' = '#'; WRITE", "k"),
+    ("let k: '#'; k = '#'; WRITE", "k"),
+    ("let k = '#' as const; WRITE", "k"),
+    ("enum K {a = '#', b = a} WRITE", "K.b"),
+    ("const a = 'x'; enum K {a = '#', b = a} WRITE", "K.b"),
+    ("enum K {a = '#'} enum K {b = `${a}`} WRITE", "K.b"),
+    ("enum K {b = '' + '#'} WRITE", "K.b"),
+    ("const a = '#'; const k = `${a}` as const; WRITE", "k"),
+    ("const K = {key: '#' as const}; WRITE", "K.key"),
+    ("const K: {readonly key: '#'} = {key: '#'}; WRITE", "K.key"),
+    ("const K: {key: '#'} = {key: '#'}; WRITE", "K.key"),
+    ("const K = {key: '#'} as const satisfies object; WRITE", "K.key"),
+    ("const K = ({key: '#'} as const)!; WRITE", "K.key"),
+    ("const K = Object.freeze({key: '#'}); WRITE", "K.key"),
+    ("const K = {get key(): '#' { return '#'; }}; WRITE", "K.key"),
+    ("const key = '#'; const K = {key} as const; WRITE", "K.key"),
+    ("const K = {['key']: '#'} as const; WRITE", "K.key"),
+    ("const n = 'key'; const K = {[n]: '#'} as const; WRITE", "K.key"),
+    ("const K = {key: 'x', a: {key: '#'}} as const; WRITE", "K.a.key"),
+    ("const K = {...unknown, key: '#'} as const; WRITE", "K.key"),
+    (
+      "const L = {key: '#'} as const; const K = {key: 'x', ...L} as const; WRITE",
+      "K.key",
+    ),
+    ("const K = {key: '#', f() {}} as const; WRITE", "K.key"),
+    ("namespace K {export const b = '#'} import k = K.b; WRITE", "k"),
+    (
+      "namespace Z {export namespace K {export const b = '#'}} import L = Z.K; WRITE",
+      "L.b",
+    ),
+    ("enum K {b = '#'} const L = K; const M = L; WRITE", "M.b"),
+    ("class K {static readonly b = '#'} const L = K; WRITE", "L.b"),
+    (
+      "class P {static readonly key = '#'} class Q extends P {} class K extends Q {} WRITE",
+      "K.key",
+    ),
+    (
+      "class P {static readonly key = 'x'} class K extends P {static readonly key = '#'} WRITE",
+      "K.key",
+    ),
+    ("class K {static get key(): '#' {return '#';}} WRITE", "K.key"),
+  ] {
+    for name in ["x", "other"] {
+      let setup = setup.replace('#', name).replace("WRITE", &format!("F[{key}] = 42;"));
+      for scope_analysis in [false, true] {
+        for var_decl_imports in [false, true] {
+          let input =
+            format!("function F() {{}} {setup} namespace F {{export interface x {{}}}} import V = F.x; export = V;");
+          let params = ParseParams {
+            scope_analysis,
+            ..ParseParams::new(
+              ModuleSpecifier::parse("file:///a.ts").unwrap(),
+              input.clone(),
+              MediaType::TypeScript,
+            )
+          };
+          let js = parse(params, ParseMode::Program, |program, _| program)
+            .unwrap()
+            .transpile(
+              &TranspileOptions {
+                var_decl_imports,
+                ..Default::default()
+              },
+              &EmitOptions {
+                inline_sources: false,
+                remove_comments: true,
+                source_map: SourceMapOption::None,
+              },
+            )
+            .unwrap()
+            .text;
+          let live = js.contains("const V = F.x;") && js.contains("module.exports = V;");
+          assert_eq!(name == "x", live, "{input}\n{js}");
+          assert_eq!(name == "x", js.contains('V'), "{input}\n{js}");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn test_alias_with_declared_and_unknown_members() {
+  let run = |src: &str| transpile("a.ts", MediaType::TypeScript, src, Default::default());
+  let types = "namespace A {export interface x {} export interface name {}}";
+  for class in [
+    "class A {declare static x: number} A.x = 42;",
+    "class A {static [key()] = 42}",
+    "function A() {} A[key()] = 42;",
+    "function A() {} for (const k of ['x', 'y'] as const) A[k] = 42;",
+    "function A() {} const K = {key: 'other', ...unknown} as const; A[K.key] = 42;",
+  ] {
+    for types in [types, ""] {
+      if types.is_empty() && class.starts_with("function") {
+        continue;
+      }
+      for export in ["export = V;", "export = V + 1;"] {
+        let js = run(&format!("{class} {types} import V = A.x; {export}"));
+        assert!(
+          js.contains("const V = A.x;") && js.contains("module.exports = V"),
+          "{js}"
+        );
+      }
+    }
+  }
+  for class in [
+    "class A {static [Symbol['iterator']]() {}}",
+    "class A {static [globalThis['Symbol']['iterator']]() {}}",
+    "const S = Symbol; class A {static [S.iterator]() {}}",
+    "const {iterator} = Symbol; class A {static [iterator]() {}}",
+    "declare const s: unique symbol; class A {static [s]() {}}",
+    "namespace O {export class B {}} import N = O; class A extends N.B {}",
+    "namespace O {export class B {}} const {B} = O; class A extends B {}",
+    "class P {} let B = P; class A extends B {}",
+    "class A extends (class {}) {}",
+    "class A extends Object {}",
+    "function A() {} enum K {a = 1 << 2, b, c = ~b} A[K.a] = A[K.b] = A[K.c] = 1;",
+    "function A() {} const o: any = {}; for (const k in o) (A as any)[k] = o[k];",
+    "function A() {} for (const {k} of [{k: 'z'}, {k: 'z'}] as const) A[k] = 42;",
+  ] {
+    let js = run(&format!("{class} {types} import V = A.name; export = V;"));
+    assert!(!js.contains('V') && !js.contains("module.exports"), "{js}");
+  }
+  let js = run(&format!(
+    "const Symbol = {{iterator: 'x'}} as const; class A {{static [Symbol.iterator] = 42}} {types} import V = A.x; export = V;"
+  ));
+  assert!(js.contains("const V = A.x;"), "{js}");
+}
+
+#[test]
+fn test_comments_in_each_gap() {
+  let parse = |name: &str, code: &str, capture_tokens| {
+    let media_type = if name.ends_with("x") {
+      MediaType::Tsx
+    } else if name.ends_with("cjs") {
+      MediaType::Cjs
+    } else if name.ends_with("mjs") {
+      MediaType::Mjs
+    } else {
+      MediaType::TypeScript
+    };
+    let params = ParseParams {
+      capture_tokens,
+      ..ParseParams::new(
+        ModuleSpecifier::parse(&format!("file:///{name}")).unwrap(),
+        code.to_owned(),
+        media_type,
+      )
+    };
+    swc_ext::parse(params, ParseMode::Program, |program, _| program).ok()
+  };
+  let print = |source: &ParsedSource, options: &TranspileOptions, remove_comments| {
+    let emit = EmitOptions {
+      inline_sources: false,
+      remove_comments,
+      source_map: SourceMapOption::None,
+    };
+    source.transpile(options, &emit).ok().map(|output| output.text)
+  };
+  // The code with all semicolons, but without comments and parentheses.
+  let normalize = |code: &str, script: bool| {
+    let name = if script { "output.cjs" } else { "output.mjs" };
+    let source = parse(name, code, false).unwrap_or_else(|| panic!("{code}"));
+    let code = print(&source, &Default::default(), true).unwrap();
+    code.replace(['(', ')', ' ', '\n'], "")
+  };
+  let base = TranspileOptions::default;
+  let variable = || TranspileOptions {
+    var_decl_imports: true,
+    ..base()
+  };
+  let commonjs = || TranspileOptions {
+    module_kind: Some(ModuleKind::Cjs),
+    ..base()
+  };
+  let jsx = |runtime| TranspileOptions {
+    jsx: Some(runtime),
+    ..base()
+  };
+  let modules: &[TranspileOptions] = &[base(), variable()];
+  let scripts: &[TranspileOptions] = &[base(), commonjs()];
+  let runtimes: &[TranspileOptions] = &[
+    jsx(JsxRuntime::default()),
+    jsx(JsxRuntime::Automatic(Default::default())),
+    precompile(&[], &[], None),
+  ];
+  for (name, code, options) in [
+    (
+      "a.ts",
+      "import d, * as ns from 'm'; import * as o from 'm'; export * as p from 'm'; d(ns, o);",
+      modules,
+    ),
+    (
+      "a.ts",
+      "import {type T, a as b, c} from 'm'; export {d as e, type U} from 'm'; b(c);",
+      modules,
+    ),
+    (
+      "a.ts",
+      "import 'm' with {type: 'json', 'k': 'v'}; export {x} from 'm' with {type: 'json'};",
+      modules,
+    ),
+    (
+      "a.ts",
+      "import X = require('m'); namespace N {export const a = 1} import Y = N.a; export = X;",
+      &scripts[..1],
+    ),
+    (
+      "a.ts",
+      "function f<T>(x: T) {return x!;} const y = f<number>(1), z = <any>(y as const)!; type X = 1;",
+      scripts,
+    ),
+    (
+      "a.ts",
+      "class C extends B<T> implements I {public readonly x = 1; constructor(private b: number) {super();} protected static m() {} g() {} declare d: 1; async h() {}}",
+      scripts,
+    ),
+    (
+      "a.ts",
+      "enum E {x = 1, y} namespace N.M {export const z: number = 42; export let u;} abstract class A {abstract a();}",
+      scripts,
+    ),
+    (
+      "a.ts",
+      "function f(n) {switch (n) {case 1: break; default: return n} l: for (;;) {if (n) break l; else continue l;}}",
+      scripts,
+    ),
+    (
+      "a.ts",
+      "const a = {x: 1, async z() {}}; const {x, ...r} = a; const b = f(); i++; const c = [1, b.c]; if (a) {}",
+      scripts,
+    ),
+    (
+      "a.tsx",
+      "const v = <C {...{x: 1}} a='b' {...p} key={k}>{...items}text{y}</C>;",
+      runtimes,
+    ),
+    (
+      "a.tsx",
+      "const v = <><p title='x' /></>; const w = <a.b.c>{}</a.b.c>; const x = <></>;",
+      runtimes,
+    ),
+  ] {
+    let source = parse(name, code, true).unwrap();
+    let mut gaps: Vec<_> = source
+      .tokens()
+      .unwrap()
+      .iter()
+      .flat_map(|token| [token.text_span.lo.0 as usize - 1, token.text_span.hi.0 as usize - 1])
+      .collect();
+    gaps.dedup();
+    for (n, notice) in ["/*! N */", "//! N\n", "/*! N\n */"].into_iter().enumerate() {
+      for &gap in &gaps {
+        let input = format!("{} {notice}{}", &code[..gap], &code[gap..]);
+        // A line break can end the statement, and a notice between tags is text.
+        let Some(source) = parse(name, &input, false).filter(|source| !source.comments().get_vec().is_empty()) else {
+          continue;
+        };
+        for options in options.iter().skip(if n == 0 { 0 } else { options.len() - 1 }) {
+          let script = options.module_kind == Some(ModuleKind::Cjs);
+          let Some(expected) = print(&source, options, true) else {
+            continue;
+          };
+          let output = print(&source, options, false).unwrap();
+          assert_eq!(1, output.matches(notice.trim_end()).count(), "{input}\n{output}");
+          assert_eq!(
+            normalize(&expected, script),
+            normalize(&output, script),
+            "{input}\n{output}"
+          );
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn test_comments_keep_order_and_annotations() {
+  let run = |media_type, code: &str| {
+    transpile_with(
+      if media_type == MediaType::Tsx { "a.tsx" } else { "a.ts" },
+      media_type,
+      code,
+      TranspileOptions {
+        jsx: Some(JsxRuntime::Automatic(Default::default())),
+        ..Default::default()
+      },
+      EmitOptions {
+        inline_sources: false,
+        remove_comments: false,
+        source_map: SourceMapOption::None,
+      },
+    )
+  };
+  assert_eq!(
+    "const list = [\n  'a',\n  // first\n  'b'\n] // second\n;\nf(a, // the argument\nb);\n",
+    run(
+      MediaType::TypeScript,
+      "const list: string[] = [\n  'a', // first\n  'b', // second\n];\nf(\n  a as any, // the argument\n  b\n);"
+    )
+  );
+  // An annotation belongs to its own call, which is gone.
+  let js = run(MediaType::TypeScript, "type T = /*#__PURE__*/ X; f(); /*! end */");
+  assert_eq!("f(); /*! end */ \n", js);
+  // Thousands of notices have one destination.
+  let params = (0..5000)
+    .map(|i| format!("x{i}: /*{i}*/ T"))
+    .collect::<Vec<_>>()
+    .join(",");
+  let js = run(MediaType::TypeScript, &format!("function f({params}) {{}}"));
+  assert!((0..5000).all(|i| js.contains(&format!("/*{i}*/"))));
+  assert_eq!(5000, js.matches("/*").count());
+  let js = run(
+    MediaType::TypeScript,
+    &format!("type T = [{}]; f();", params.replace("?", "")),
+  );
+  let notices: Vec<_> = js
+    .split("/*")
+    .skip(1)
+    .map(|text| text.split_once("*/").unwrap().0.parse::<usize>().unwrap())
+    .collect();
+  assert_eq!((0..5000).collect::<Vec<_>>(), notices);
+  // A declaration file has no output to hold its comments.
+  let js = transpile_with(
+    "a.d.ts",
+    MediaType::Dts,
+    "export interface A {/** The name. */ name: string}",
+    Default::default(),
+    EmitOptions {
+      inline_sources: false,
+      remove_comments: false,
+      source_map: SourceMapOption::None,
+    },
+  );
+  assert_eq!("", js.trim());
+}
+
+#[test]
+fn test_decorator_metadata_scopes() {
+  let run = |src: &str| {
+    transpile(
+      "a.ts",
+      MediaType::TypeScript,
+      &format!("function d(...args: any[]) {{}} {src}"),
+      TranspileOptions {
+        decorators: DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: true },
+        ..Default::default()
+      },
+    )
+  };
+  let class = "class C {@d f(s: symbol) {}}";
+  for unrelated in [
+    "function unused(Symbol: number, globalThis: number) {}",
+    "type Symbol = 1; type globalThis = 1;",
+    "import type {Symbol, globalThis} from 'm';",
+    "{ let Symbol, globalThis; } try {} catch (Symbol) {} for (const globalThis of []) {}",
+    "class D { m(Symbol) { var globalThis; } static { var Symbol; } }",
+  ] {
+    let js = run(&format!("{unrelated} {class} export = C;"));
+    assert!(js.contains("[\n    Symbol\n  ]") && !js.contains("Symbol1"), "{js}");
+  }
+  for scope in [
+    "function g(Symbol) {$}",
+    "const g = (Symbol) => {{ let globalThis; } $};",
+    "{ class Symbol {} $ }",
+  ] {
+    let js = run(&scope.replace('$', class));
+    assert!(js.contains("globalThis.Symbol"), "{js}");
+  }
+  for scope in [
+    "const Symbol = 1, globalThis = 2; $",
+    "function g(Symbol, globalThis) {$}",
+    "function g() {if (a) {var Symbol, globalThis;} $}",
+    "const g = (Symbol) => () => {let globalThis; $};",
+    "switch (a) {case 1: let Symbol, globalThis; $}",
+    "for (let Symbol, globalThis;;) {$}",
+  ] {
+    let js = run(&scope.replace('$', class));
+    assert!(
+      js.starts_with("error: Decorator transform cannot access 'Symbol'"),
+      "{js}"
+    );
+  }
+}
+
+#[test]
+fn test_jsx_classic_development() {
+  let run = |code: &str| {
+    transpile(
+      "a.tsx",
+      MediaType::Tsx,
+      code,
+      TranspileOptions {
+        jsx: Some(JsxRuntime::Automatic(JsxAutomaticOptions {
+          development: true,
+          import_source: Some("preact".to_owned()),
+        })),
+        ..Default::default()
+      },
+    )
+  };
+  let js = run("/** @jsxRuntime classic */\nconst v = <C __self={a()} __source={b()}/>;");
+  assert!(
+    js.contains("a.tsx:2:14") && js.matches("already supplies").count() == 2,
+    "{js}"
+  );
+  for runtime in ["classic", "automatic"] {
+    for separator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+      let js = run(&format!("/** @jsxRuntime {runtime} */{separator}const v=<C/>"));
+      assert!(js.contains("lineNumber: 2") && js.contains("columnNumber: 9"), "{js}");
+    }
+  }
+}
+
+#[test]
+fn test_jsx_directive_values() {
+  for jsx in [
+    Some(JsxRuntime::default()),
+    Some(JsxRuntime::Automatic(Default::default())),
+    precompile(&[], &[], None).jsx,
+  ] {
+    for (directive, message) in [
+      ("@jsx ui[0]", "Invalid @jsx factory expression 'ui[0]'"),
+      ("@jsx h()", "Invalid @jsx factory expression 'h()'"),
+      ("@jsxFrag F()", "Invalid @jsxFrag factory expression 'F()'"),
+      ("@jsx", "Missing value of @jsx"),
+      ("@jsxFrag", "Missing value of @jsxFrag"),
+      ("@jsxImportSource", "Missing value of @jsxImportSource"),
+      ("@jsxRuntime", "Missing value of @jsxRuntime"),
+      ("@jsxFrag F @jsx", "Missing value of @jsx"),
+    ] {
+      let js = transpile(
+        "a.tsx",
+        MediaType::Tsx,
+        &format!("const a = 1;\n/** {directive} */\nconst v = <C/>;\n/** @jsx h */\nconst w = <C/>;"),
+        TranspileOptions {
+          jsx: jsx.clone(),
+          ..Default::default()
+        },
+      );
+      assert!(
+        js.starts_with(&format!("error: {message}")) && js.contains("a.tsx:2:1"),
+        "{js}"
+      );
+    }
+  }
+}
+
+#[test]
+fn test_jsx_factory_sites() {
+  let run = |factory: &str, fragment: &str, module_kind, code: &str| {
+    transpile(
+      "a.jsx",
+      MediaType::Jsx,
+      code,
+      TranspileOptions {
+        jsx: Some(JsxRuntime::Classic(JsxClassicOptions {
+          factory: factory.into(),
+          fragment_factory: fragment.into(),
+        })),
+        module_kind: Some(module_kind),
+        ..Default::default()
+      },
+    )
+  };
+  let is_error = |js: &str| js.starts_with("error: JSX ") && js.contains("is not a valid JavaScript expression here");
+  for name in [
+    "await",
+    "let",
+    "yield",
+    "static",
+    "implements",
+    "interface",
+    "package",
+    "private",
+    "protected",
+    "public",
+  ] {
+    for (directive, element) in [("@jsx", "<C/>"), ("@jsxFrag", "<></>")] {
+      let code = format!("/** {directive} {name} */\nfunction f() {{ return {element}; }}");
+      let js = run("h", "F", ModuleKind::Esm, &code);
+      assert!(is_error(&js) && js.contains("a.jsx:2:23"), "{js}");
+      // A sloppy script can use the names.
+      let js = run("h", "F", ModuleKind::Cjs, &code);
+      assert!(js.contains(name) && !js.starts_with("error"), "{js}");
+      let js = run(
+        "h",
+        "F",
+        ModuleKind::Cjs,
+        &code.replace("function", "'use strict';\nfunction"),
+      );
+      assert_eq!(name != "await", is_error(&js), "{js}");
+    }
+    let js = run(
+      "h",
+      "F",
+      ModuleKind::Esm,
+      &format!("/** @jsx UI.{name} */\nconst v = <C/>;"),
+    );
+    assert!(js.contains(&format!("UI.{name}(C, null)")), "{js}");
+    // Without a fragment, its factory is not used.
+    let js = run("h", name, ModuleKind::Esm, "const v = <C/>;");
+    assert!(js.contains("h(C, null)"), "{js}");
+  }
+  for (factory, valid, invalid) in [
+    (
+      "await h",
+      vec![
+        "const v = $;",
+        "async function f() {return $}",
+        "const f = async () => $;",
+      ],
+      vec![
+        "function f() {return $}",
+        "async function f(a = $) {}",
+        "async function f() {return () => $}",
+        "class A {x = $}",
+        "class A {static {$}}",
+      ],
+    ),
+    (
+      "obj.#p",
+      vec![
+        "class A {#p; f() {return $}}",
+        "class A {#p() {} x = () => class {y = $}}",
+      ],
+      vec![
+        "const v = $;",
+        "class A {#q; f() {return $}}",
+        "class A {#p} const v = $;",
+      ],
+    ),
+    (
+      "arguments[0]",
+      vec!["function f() {return $}", "class A {x = function() {return $}}"],
+      vec!["class A {x = $}", "class A {static {() => $}}"],
+    ),
+    (
+      "(async () => await h)",
+      vec!["function f() {return $}", "class A {x = $}"],
+      vec![],
+    ),
+  ] {
+    for (code, expected) in valid
+      .iter()
+      .map(|code| (code, false))
+      .chain(invalid.iter().map(|code| (code, true)))
+    {
+      let js = run(factory, "F", ModuleKind::Esm, &code.replace('$', "<C/>"));
+      assert_eq!(expected, is_error(&js), "{factory} {code}\n{js}");
+      let js = run("h", factory, ModuleKind::Esm, &code.replace('$', "<></>"));
+      assert_eq!(expected, is_error(&js), "{factory} {code}\n{js}");
+    }
+  }
+}
+
+#[test]
+fn test_namespace_exports_of_derived_classes() {
+  let run = |src: &str| transpile("a.ts", MediaType::TypeScript, src, Default::default());
+  for base in [
+    "class B {static set [key()](v) {}}",
+    "class B {static {Object.defineProperty(this, 'x', {set() {}});}}",
+    "class B {}",
+    "const B = Object;",
+    "const B = external();",
+  ] {
+    let prefix = format!("{base} class A extends B {{}}");
+    for export in [
+      "const x = 42;",
+      "let x = 42;",
+      "function x() {}",
+      "class x {}",
+      "const {x} = {x: 42};",
+    ] {
+      let js = run(&format!("{prefix} namespace A {{export {export}}}"));
+      assert!(js.contains("Object.defineProperty(A, \"x\""), "{js}");
+    }
+    // An export without a value must not appear before it is assigned.
+    for kind in ["let", "var"] {
+      let js = run(&format!(
+        "{prefix} namespace A {{'use strict'; export {kind} x: number; x = 42;}}"
+      ));
+      assert!(
+        js.find("use strict") < js.find("of [\n    \"x\"\n  ]")
+          && js.contains("if (slot && !slot.writable) Object.defineProperty(A, name")
+          && js.find("!slot.writable") < js.find("A.x = 42;"),
+        "{js}"
+      );
+    }
+  }
+  let js = run("class B {} class A extends B {static x = 0} namespace A {export const y = 1} export = A;");
+  assert!(
+    js.contains("static x = 0;") && js.contains("defineProperty(A, \"y\""),
+    "{js}"
+  );
+  // Each repeated name uses one slot, in source order.
+  let js = run("class A extends B {} namespace A {export var b = 1, a = 2; export var b, c, a;}");
+  assert!(js.contains("of [\n    \"b\",\n    \"a\",\n    \"c\"\n  ]"), "{js}");
+  // The names in every scope and a long chain of base classes take linear time and memory.
+  let count = 2000;
+  let getters: String = (0..count).map(|i| format!("static get a{i}() {{return 1;}}")).collect();
+  let classes: String = (0..count)
+    .map(|i| format!("class C{} extends C{i} {{}}", i + 1))
+    .collect();
+  let exports: String = (0..count).map(|i| format!("export const a{i} = 1;")).collect();
+  let js = run(&format!(
+    "class Other {{{getters}}} class C0 {{}} {classes} namespace C{count} {{{exports}}}"
+  ));
+  assert_eq!(count, js.matches("Object.defineProperty(").count());
 }

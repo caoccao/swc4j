@@ -74,7 +74,13 @@ impl ParsedSource {
       })
     })?;
     diagnostics.check(&source_map, &source.text)?;
-    emit(&program, &comments, &source_map, emit_options)
+    // The output of a declaration file is empty, and so are its comments.
+    let source_comments = if emit_options.remove_comments || source.media_type.is_declaration() {
+      vec![]
+    } else {
+      source.comments.for_emit_vec()
+    };
+    emit(&program, &comments, &source_comments, &source_map, emit_options)
   }
 }
 
@@ -151,7 +157,7 @@ struct TypeScriptSyntax {
   merged_types: HashSet<Span>,
   namespace: Option<(Span, usize)>,
   properties: crate::type_only::NamespaceProperties,
-  hoisted: HashMap<Span, (usize, Vec<swc_ecma_ast::Ident>)>,
+  slots: HashMap<Span, cjs::NamespaceSlots>,
 }
 
 impl TypeScriptSyntax {
@@ -193,22 +199,22 @@ impl VisitMut for TypeScriptSyntax {
           .insert(c.ident.sym.clone());
       }
       Decl::Var(var) if !var.declare => {
-        for decl in &mut var.decls {
+        for decl in &var.decls {
           let simple = decl.name.is_ident();
           for id in swc_ecma_utils::find_pat_ids::<_, swc_ecma_ast::Ident>(&decl.name) {
             if !self.needs_descriptor(&id.sym) {
               continue;
             }
-            if var.kind == swc_ecma_ast::VarDeclKind::Var {
-              // Reserve the slot at entry. SWC emits any initializer at its original position.
-              if let Some((span, count)) = self.namespace {
-                let (_, slots) = self.hoisted.entry(span).or_insert_with(|| (count, vec![]));
-                if !slots.iter().any(|slot| slot.sym == id.sym) {
-                  slots.push(id);
-                }
+            if var.kind == swc_ecma_ast::VarDeclKind::Var || decl.init.is_none() {
+              // Nothing assigns the export here, or a hoisted function can do so earlier.
+              if let Some((span, directives)) = self.namespace {
+                self
+                  .slots
+                  .entry(span)
+                  .or_insert_with(|| cjs::NamespaceSlots::new(directives))
+                  .insert(id.sym);
               }
             } else if simple {
-              decl.init.get_or_insert_with(|| Expr::undefined(id.span));
               self.property_exports.entry(var.span).or_default().insert(id.sym);
             } else {
               self.property_patterns.insert(id.span);
@@ -430,11 +436,13 @@ fn run_passes(
   }
   let jsx = options.jsx.as_ref();
   let directives = var_decl_imports::count_directives(&module.body);
-  if let Some(runtime) = jsx
-    && !super::jsx::validate_factories(&module, comments, runtime)?
-  {
-    // The diagnostic carries the source comment's span. Stop before SWC parses the invalid directive.
-    return Ok(Program::Module(module));
+  let mut factories = None;
+  if let Some(runtime) = jsx {
+    factories = super::jsx::read_factories(&module, comments, runtime)?;
+    if factories.is_none() {
+      // The diagnostic carries the source comment's span. Stop before SWC parses the invalid directive.
+      return Ok(Program::Module(module));
+    }
   }
   let mut jsx_directives =
     jsx.map(|_| react::JsxDirectives::from_module(source_map, comments, &module, marks.top_level));
@@ -444,8 +452,18 @@ fn run_passes(
     (Some(JsxRuntime::Precompile(_)), Some(react::Runtime::Classic)) => Some(&classic),
     _ => jsx,
   };
-  let mut jsx_syntax = super::jsx::JsxSyntax::new(comments);
   let react_options = react_options(jsx);
+  // The classic runtime of a file directive also adds the debug information of the development options.
+  let mut jsx_syntax = super::jsx::JsxSyntax {
+    development: react_options.development == Some(true),
+    ..Default::default()
+  };
+  let jsx_map = if jsx_syntax.development {
+    crate::emit::js_line_map(source_map)
+  } else {
+    source_map.clone()
+  };
+  let mut invalid_factories = None;
   let automatic = jsx_directives.as_ref().and_then(|d| d.runtime).map_or_else(
     || jsx.is_some_and(|jsx| jsx.automatic().is_some()),
     |runtime| runtime == react::Runtime::Automatic,
@@ -462,6 +480,10 @@ fn run_passes(
       Program::Module(module)
     };
     if !automatic {
+      // Reserved words depend on the module kind, which import elision can change.
+      if let Some(factories) = factories {
+        invalid_factories = Some([false, true].map(|module| factories.invalid_site(&program, module)));
+      }
       // A pragma's comment span is useful for diagnostics, but the generated callee belongs to each JSX call.
       if let Some(directives) = &mut jsx_directives {
         for expr in [&mut directives.pragma, &mut directives.pragma_frag]
@@ -473,7 +495,7 @@ fn run_passes(
       }
       program.visit_mut_with(&mut jsx_syntax);
       program.mutate(react::react(
-        source_map.clone(),
+        jsx_map.clone(),
         Some(comments),
         react_options.clone(),
         jsx_directives.clone(),
@@ -553,13 +575,17 @@ fn run_passes(
   } else {
     Default::default()
   };
-  let declarations = super::comments::Declarations::capture(module, comments, &source.text);
   let emptied = options.emptied_declarations();
   if has_assignments {
     cjs::filter_assignments(module, &types, &type_uses, emptied, source)?;
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
+  if let Some(sites) = invalid_factories
+    && let Some((span, message)) = &sites[usize::from(kind == ModuleKind::Esm)]
+  {
+    HANDLER.with(|handler| handler.struct_span_err(*span, message).emit());
+  }
   // An explicitly empty re-export still evaluates its source. SWC can
   // otherwise erase it along with specifier lists emptied by type removal.
   let mut phase_imports = HashMap::new();
@@ -591,12 +617,10 @@ fn run_passes(
   } else {
     Default::default()
   };
-  let mut pending = vec![];
   let variable_imports = options.var_decl_imports && kind == ModuleKind::Esm;
   let import_error = variable_imports.then(|| var_decl_imports::syntax_error(&host_names.names, unresolved));
   if let Some(error) = &import_error {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
-      comments: Some((comments, &mut pending)),
       emptied,
       types: &types,
       error,
@@ -643,14 +667,14 @@ fn run_passes(
   if options.decorators != DecoratorsTranspileOption::None {
     host_names.protect_intrinsics(&mut program, SyntaxContext::empty().apply_mark(marks.top_level));
   }
-  if !syntax.hoisted.is_empty()
+  if !syntax.slots.is_empty()
     || !syntax.property_exports.is_empty()
     || !syntax.children.is_empty()
     || !syntax.property_patterns.is_empty()
   {
     program.mutate(visit_mut_pass(cjs::NamespaceExports {
       spans: &syntax.property_exports,
-      hoisted: &syntax.hoisted,
+      slots: &syntax.slots,
       children: &syntax.children,
       patterns: &syntax.property_patterns,
       object: &object,
@@ -669,7 +693,6 @@ fn run_passes(
   }
   if automatic {
     jsx_syntax.automatic = true;
-    jsx_syntax.development = react_options.development == Some(true);
     jsx_syntax.precompile = jsx.is_some_and(|jsx| jsx.precompile().is_some());
     program.visit_mut_with(&mut jsx_syntax);
     if !jsx_syntax.precompile && jsx_syntax.has_jsx {
@@ -686,7 +709,7 @@ fn run_passes(
     )?);
   } else {
     if variable_imports {
-      program.mutate(visit_mut_pass(var_decl_imports::StripExports(comments)));
+      program.mutate(visit_mut_pass(var_decl_imports::StripExports));
       cjs::check_script_import_meta(program.as_module().unwrap(), source)?;
     }
     // Type erasure can expose a string even in ordinary output.
@@ -699,17 +722,11 @@ fn run_passes(
         .and_then(ModuleItem::as_mut_stmt),
     );
   }
-  declarations.restore(&program, comments, pending, variable_imports);
   if let Some(jsx) = jsx.filter(|_| automatic) {
     let import_source = jsx_directives
       .as_ref()
       .and_then(|d| d.import_source.as_ref().map(ToString::to_string))
       .or_else(|| jsx.automatic().and_then(|a| a.import_source.clone()));
-    let jsx_map = if react_options.development == Some(true) {
-      crate::emit::js_line_map(source_map)
-    } else {
-      source_map.clone()
-    };
     if let Some(precompile) = jsx.precompile() {
       let mut pass = jsx_precompile::JsxPrecompile::new(
         import_source,
@@ -744,7 +761,6 @@ fn run_passes(
     && let Some(error) = &import_error
   {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
-      comments: None,
       emptied,
       types: &types,
       error,

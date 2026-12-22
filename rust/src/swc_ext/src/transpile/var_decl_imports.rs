@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::{Atom, Wtf8Atom};
-use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
@@ -27,7 +26,6 @@ use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
-use super::comments::attach_leading;
 use crate::type_only::{entity_root, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
@@ -46,24 +44,14 @@ use crate::type_only::{entity_root, refers_to_type_only};
 /// them in order with the imports. A string that becomes the first statement
 /// after the directives is wrapped in parentheses, so that it does not become a
 /// directive.
-pub(crate) struct StripExports<'a>(pub &'a SingleThreadedComments);
+pub(crate) struct StripExports;
 
-impl VisitMut for StripExports<'_> {
+impl VisitMut for StripExports {
   fn visit_mut_module(&mut self, module: &mut Module) {
     module.body = mem::take(&mut module.body)
       .into_iter()
       .filter_map(|item| match item {
-        ModuleItem::ModuleDecl(declaration) => {
-          let span = declaration.span();
-          let item = strip_export(declaration)?;
-          // Leading comments can include a banner from an erased import.
-          // Keep them on the declaration when its export keyword disappears.
-          let target = item.span();
-          if !target.is_dummy() && span.lo != target.lo {
-            self.0.move_leading(span.lo, target.lo);
-          }
-          Some(item)
-        }
+        ModuleItem::ModuleDecl(declaration) => strip_export(declaration),
         item => Some(item),
       })
       .collect();
@@ -166,7 +154,6 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 /// first statement after the directives is wrapped in parentheses, so that it
 /// does not become a directive.
 pub(crate) struct ImportsToVarDecls<'a> {
-  pub comments: Option<(&'a SingleThreadedComments, &'a mut Vec<Comment>)>,
   pub emptied: EmptiedDeclarations,
   pub error: &'a Expr,
   pub types: &'a HashSet<Atom>,
@@ -177,9 +164,6 @@ pub(crate) struct ImportsToVarDecls<'a> {
 impl VisitMut for ImportsToVarDecls<'_> {
   fn visit_mut_module(&mut self, module: &mut Module) {
     let directives = self.directives.min(module.body.len());
-    if let Some((comments, pending)) = self.comments.take() {
-      self.move_import_comments(module, comments, pending);
-    }
     let mut loads = vec![];
     let mut body = Vec::with_capacity(module.body.len());
     for item in mem::take(&mut module.body) {
@@ -247,84 +231,6 @@ impl ImportsToVarDecls<'_> {
       import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
     }
     Some(import_to_statement(import, self.error))
-  }
-
-  /// Keep detached comments until TypeScript has removed declarations such as inlined const enums.
-  fn move_import_comments(&self, module: &Module, comments: &SingleThreadedComments, pending: &mut Vec<Comment>) {
-    let mut positions = {
-      let (leading, trailing) = comments.borrow_all();
-      leading.keys().chain(trailing.keys()).copied().collect::<Vec<_>>()
-    };
-    if positions.is_empty() {
-      return;
-    }
-    positions.sort_unstable();
-    positions.dedup();
-    for item in &module.body {
-      let span = item.span();
-      if span.is_dummy() {
-        continue;
-      }
-      let (src, attributes, remove, import) = match item {
-        ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
-          (import.src.span, &import.with, self.remove_import(import), Some(import))
-        }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => {
-          let Some(src) = &export.src else { continue };
-          (
-            src.span,
-            &export.with,
-            export.type_only || (!self.emptied.keep_exports && crate::type_only::re_exports_only_types(export)),
-            None,
-          )
-        }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => {
-          (export.src.span, &export.with, export.type_only, None)
-        }
-        _ => continue,
-      };
-      let start = positions.partition_point(|pos| *pos < span.lo);
-      if positions.get(start).is_none_or(|pos| *pos > span.hi) {
-        continue;
-      }
-      // A plugin can reorder specifiers. Walk their source ranges and the sorted comment positions together.
-      let mut ranges: Vec<_> = import
-        .into_iter()
-        .flat_map(|i| &i.specifiers)
-        .filter(|s| !remove && !self.remove_specifier(s))
-        .map(|s| (s.span(), s.local().span.lo))
-        .collect();
-      ranges.sort_by_key(|(span, _)| span.lo);
-      let mut ranges = ranges.into_iter().peekable();
-      let mut leading = Vec::new();
-      for &pos in positions[start..].iter().take_while(|pos| **pos <= span.hi) {
-        if !remove
-          && (pos == span.lo
-            || pos == span.hi
-            || (src.lo..=src.hi).contains(&pos)
-            || attributes
-              .as_ref()
-              .is_some_and(|attrs| (attrs.span.lo..attrs.span.hi).contains(&pos)))
-        {
-          continue;
-        }
-        let mut attached = comments.take_leading(pos).unwrap_or_default();
-        attached.extend(comments.take_trailing(pos).unwrap_or_default());
-        while ranges.peek().is_some_and(|(span, _)| span.hi < pos) {
-          ranges.next();
-        }
-        if remove {
-          pending.extend(attached);
-        } else if let Some(&(range, local)) = ranges.peek()
-          && range.lo <= pos
-        {
-          comments.add_leading_comments(local, attached);
-        } else {
-          leading.extend(attached);
-        }
-      }
-      attach_leading(comments, span, leading);
-    }
   }
 
   fn remove_import(&self, import: &ImportDecl) -> bool {
@@ -598,7 +504,8 @@ fn check_exports(
   let ns = Ident::new_private("ns".into(), DUMMY_SP);
   let mut stmts = vec![];
   for (name, span) in names {
-    let span = if span.is_dummy() { declaration } else { span };
+    // The check maps to the start of the specifier. Its end is left for the comments of the binding.
+    let span = if span.is_dummy() { declaration } else { span }.shrink_to_lo();
     let present = Str::from(name.clone()).make_bin(BinaryOp::In, ns.clone());
     let error = error
       .clone()

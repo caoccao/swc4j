@@ -17,7 +17,7 @@
 
 use anyhow::Result;
 use base64::Engine;
-use swc_common::comments::SingleThreadedComments;
+use swc_common::comments::{Comment, Comments, SingleThreadedComments};
 use swc_common::source_map::SourceMapGenConfig;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, FileName, LineCol, SourceMap};
@@ -26,6 +26,7 @@ use swc_ecma_codegen::text_writer::JsWriter;
 use swc_ecma_codegen::{Config, Emitter, Node};
 
 use crate::ModuleSpecifier;
+use crate::emit_comments::PrintedComments;
 use crate::parse::ES_VERSION;
 
 const INLINE_SOURCE_MAP_PREFIX: &str = "//# sourceMappingURL=data:application/json;base64,";
@@ -58,33 +59,30 @@ pub struct EmittedSourceText {
   pub source_map: Option<String>,
 }
 
-/// Generates the code of a transpiled program, and its source map.
+/// Generates the code of a transpiled program, and its source map. Each of the
+/// `source_comments` that the program has lost is printed near its place.
 pub(crate) fn emit(
   program: &Program,
   comments: &SingleThreadedComments,
+  source_comments: &[Comment],
   source_map: &Lrc<SourceMap>,
   options: &EmitOptions,
 ) -> Result<EmittedSourceText> {
-  let mut code = vec![];
-  let mut mappings = vec![];
-  {
-    let mut writer = JsWriter::new(source_map.clone(), "\n", &mut code, Some(&mut mappings));
-    writer.set_indent_str("  ");
-    let mut config = Config::default();
-    config.target = ES_VERSION;
-    config.ascii_only = false;
-    config.minify = false;
-    config.omit_last_semi = false;
-    config.emit_assert_for_import_attributes = false;
-    config.inline_script = false;
-    let mut emitter = Emitter {
-      cfg: config,
-      comments: if options.remove_comments { None } else { Some(comments) },
-      cm: source_map.clone(),
-      wr: Box::new(writer),
-    };
-    program.emit_with(&mut emitter)?;
-  }
+  let (code, mut mappings) = if options.remove_comments {
+    print(program, None, source_map)?
+  } else {
+    let printed = PrintedComments::new(comments);
+    let output = print(program, Some(&printed), source_map)?;
+    let end = source_map
+      .files()
+      .first()
+      .map_or(BytePos::DUMMY, |source| source.end_pos);
+    if printed.relocate(program, source_comments, end) {
+      print(program, Some(&PrintedComments::new(comments)), source_map)?
+    } else {
+      output
+    }
+  };
   let mut text = String::from_utf8(code)?;
   if options.source_map == SourceMapOption::None {
     return Ok(EmittedSourceText { text, source_map: None });
@@ -105,6 +103,35 @@ pub(crate) fn emit(
   text.push_str(INLINE_SOURCE_MAP_PREFIX);
   base64::prelude::BASE64_STANDARD.encode_string(map, &mut text);
   Ok(EmittedSourceText { text, source_map: None })
+}
+
+type Mappings = Vec<(BytePos, LineCol)>;
+
+fn print(
+  program: &Program,
+  comments: Option<&dyn Comments>,
+  source_map: &Lrc<SourceMap>,
+) -> Result<(Vec<u8>, Mappings)> {
+  let mut code = vec![];
+  let mut mappings = vec![];
+  let mut writer = JsWriter::new(source_map.clone(), "\n", &mut code, Some(&mut mappings));
+  writer.set_indent_str("  ");
+  let mut config = Config::default();
+  config.target = ES_VERSION;
+  config.ascii_only = false;
+  config.minify = false;
+  config.omit_last_semi = false;
+  config.emit_assert_for_import_attributes = false;
+  config.inline_script = false;
+  let mut emitter = Emitter {
+    cfg: config,
+    comments,
+    cm: source_map.clone(),
+    wr: Box::new(writer),
+  };
+  program.emit_with(&mut emitter)?;
+  drop(emitter);
+  Ok((code, mappings))
 }
 
 /// Names the source by its specifier, and includes its text if asked to.

@@ -58,6 +58,20 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testDecoratorMetadataWithUnrelatedNames() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true))
+                .setSourceMap(Swc4jSourceMapOption.None);
+        String code = "function d() {} class C { @d f(s: symbol) {} }";
+        for (String unrelated : List.of("function g(Symbol, globalThis) {}", "type Symbol = 1; type globalThis = 1;")) {
+            assertThat(swc4j.transpile(unrelated + code, options).getCode())
+                    .contains("\"design:paramtypes\", [\n    Symbol\n  ]");
+        }
+        assertThatThrownBy(() -> swc4j.transpile("const Symbol = 1, globalThis = 2;" + code, options))
+                .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("'Symbol'");
+    }
+
+    @Test
     public void testHtmlCommentWithCaptureTokens() throws Swc4jCoreException {
         // The literals and templates after a comment keep their own text, with or without tokens.
         String code = "<!--c\n`hello`;\n<!--c\n\"a\";\nx\n--> c\n`b${x\n<!-- c\n}c`;\ny = <!--c\n/d/g;";
@@ -100,6 +114,11 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
             assertThat(swc4j.transpile(code, options).getCode()).contains(prop);
         }
         options.setJsx(Swc4jJsxRuntimeOption.Automatic(true, "preact"));
+        // The classic runtime of a file gets the same metadata.
+        assertThatThrownBy(() -> swc4j.transpile("/** @jsxRuntime classic */\n<C __self={f()}/>;", options))
+                .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("__self").hasMessageContaining(":2:4");
+        assertThat(swc4j.transpile("/** @jsxRuntime classic */\u2028const v=<C/>;", options).getCode())
+                .contains("lineNumber: 2", "columnNumber: 9");
         assertThat(swc4j.transpile("<C key=<D/>/>; <C key=<>Hi</>/>;", options).getCode())
                 .contains("_jsxDEV(D,", "_jsxDEV(_Fragment,").doesNotContain("<D", "<>");
     }
@@ -111,7 +130,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         for (var jsx : List.of(Swc4jJsxRuntimeOption.Classic(), Swc4jJsxRuntimeOption.Automatic(),
                 Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(), List.of(), List.of()))) {
             options.setJsx(jsx);
-            for (String directive : List.of("@jsx a.", "@jsxFrag a.", "@jsx class")) {
+            for (String directive : List.of("@jsx a.", "@jsxFrag a.", "@jsx class", "@jsx ui[0]", "@jsx", "@jsxFrag")) {
                 String code = "const a = 1;\n/** " + directive + " */\nconst b = 2;";
                 assertThatThrownBy(() -> swc4j.transpile(code, options))
                         .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("@jsx").hasMessageContaining(":2:1");
@@ -125,6 +144,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
             assertThatThrownBy(() -> swc4j.transpile("<C/>;", options))
                     .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("fragmentFactory");
         }
+        for (String value : List.of("await", "let", "await h", "obj.#p")) {
+            options.setJsx(Swc4jJsxRuntimeOption.Classic().setFactory(value));
+            assertThatThrownBy(() -> swc4j.transpile("export function f() { return <C/>; }", options))
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining(value).hasMessageContaining(":1:30");
+        }
+        options.setJsx(Swc4jJsxRuntimeOption.Classic().setFactory("await h"));
+        assertThat(swc4j.transpile("export async function f() { return <C/>; }", options).getCode())
+                .contains("(await h)(C, null)");
         options.setJsx(Swc4jJsxRuntimeOption.Classic("UI.h", "UI.Fragment"));
         assertThat(swc4j.transpile("<><C/></>;", options).getCode()).contains("UI.h(UI.Fragment,", "UI.h(C,");
     }
@@ -202,6 +229,46 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         assertThat(output.getSourceMap()).isNull();
     }
 
+    @Test
+    public void testKeepCommentsOnRemovedSyntax() throws Swc4jCoreException {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx)
+                .setKeepComments(true).setSourceMap(Swc4jSourceMapOption.None);
+        for (var jsx : List.of(Swc4jJsxRuntimeOption.Classic(), Swc4jJsxRuntimeOption.Automatic())) {
+            options.setJsx(jsx);
+            for (String code : List.of(
+                    "import d, * /*! N */ as ns from 'm'; d(ns);",
+                    "import 'm' with {type /*! N */ : 'json'};",
+                    "function f/*! N */<T,>(x: T) { return x!; }",
+                    "class C { public /*! N */ readonly x = 1; }",
+                    "class C { f() {} /*! N */\n g() {} }",
+                    "enum E { /*! N */ x = 1 }",
+                    "while (a) { break /*! N */; }",
+                    "const { /*! N */ x } = a;",
+                    "f(/*! N */);",
+                    "const v = <C {.../*! N */ {x: 1}} />;",
+                    "const v = <C>{/*! N */...items}</C>;",
+                    "const v = <C>text</C /*! N */>;")) {
+                assertThat(swc4j.transpile(code, options).getCode()).as(code).containsOnlyOnce("/*! N */");
+            }
+        }
+    }
+
+    @Test
+    public void testNamespaceMembers() throws Swc4jCoreException {
+        tsModuleTranspileOptions.setKeepComments(false).setSourceMap(Swc4jSourceMapOption.None);
+        String types = "namespace F { export interface x {} } import V = F.x; export const v = V;";
+        for (String write : List.of(
+                "{ const k = 'x'; F[k] = 42; }",
+                "const {key} = {key: 'x'} as const; F[key] = 42;",
+                "enum K { a = 'x', b = a } F[K.b] = 42;")) {
+            assertThat(swc4j.transpile("function F() {} " + write + types, tsModuleTranspileOptions).getCode())
+                    .contains("const V = F.x;", "export const v = V;");
+        }
+        assertThat(swc4j.transpile("class A extends B {} namespace A { export let x: number; export const y = 1; }",
+                tsModuleTranspileOptions).getCode())
+                .contains("Object.defineProperty(A, \"y\"").doesNotContain("Object.defineProperty(A, \"x\"");
+    }
+
     /**
      * swc panics while transpiling an assignment to a parenthesized call, and jni turns the panic
      * into a {@link RuntimeException}. This pins the behavior until swc is upgraded.
@@ -241,7 +308,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 .setSourceMap(Swc4jSourceMapOption.None));
         assertThat(output).isNotNull();
         assertThat(output.getParseMode()).isEqualTo(Swc4jParseMode.Module);
-        assertThat(output.getCode()).isEqualTo("/* Comment 1 */ let a = 1; // Comment 2\n");
+        assertThat(output.getCode()).isEqualTo("let a = /* Comment 1 */ 1; // Comment 2\n");
         assertThat(output.getComments().getLeading().size()).isEqualTo(1);
         assertThat(output.getComments().getTrailing().size()).isEqualTo(1);
         List<Swc4jComment> comments = output.getComments().getLeading(23);

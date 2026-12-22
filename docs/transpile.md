@@ -51,14 +51,16 @@ This option applies to TypeScript. With `Preserve`, a deferred or source import 
 
 Options for transforming JSX. Defaults to `null`. The last effective runtime directive wins. `/* @jsxRuntime classic */ /* @jsxImportSource preact */` selects the automatic runtime with Preact and allows templates when precompilation is enabled. Reversing the comments selects the classic factory for the file. Use only the directive for the runtime you want.
 
+`/** @jsx h */` and `/** @jsxFrag Fragment */` select the classic factories of a file. Their value is a name or a dotted name such as `UI.h`. Another expression or a missing value is an error.
+
 Lowercase custom elements such as `<my-tag/>` are supported. A hyphen in a component identifier or a member such as `<X-Y/>` or `<UI.foo-bar/>` produces a diagnostic at the invalid name. A member tag needs a valid JavaScript reference at its root. For example, `<class.X/>` is rejected while `<UI.class/>` and `<this.X/>` are valid.
 
 * Automatic
   * Development - If JSX is automatic, if it is in development mode, meaning that it should import `jsx-dev-runtime` and transform JSX using `jsxDEV` import from the JSX import source as well as provide additional debug information to the JSX factory.
   * Import Source - The string module specifier to implicitly import JSX factories from when transpiling JSX.
 * Classic
-  * Factory - When transforming JSX, what value should be used for the JSX factory. Defaults to `React.createElement`.
-  * Fragment Factory - When transforming JSX, what value should be used for the JSX fragment factory. Defaults to `React.Fragment`.
+  * Factory - When transforming JSX, what value should be used for the JSX factory. Defaults to `React.createElement`. It is a JavaScript expression, which must be valid at every element. For example, `await h` works only in async functions and at the top level of ES modules, and `obj.#h` only inside the class that declares `#h`.
+  * Fragment Factory - When transforming JSX, what value should be used for the JSX fragment factory. Defaults to `React.Fragment`. The same rules apply at every fragment.
 * Precompile
   * Automatic - The import source of the runtime functions. `<import source>/jsx-runtime` must export `jsx`, `Fragment`, `jsxTemplate`, `jsxAttr` and `jsxEscape`, as `preact/jsx-runtime` does, and `<import source>` must export `createElement` for an element with a key after a spread. React does not export the template functions, so the default import source `react` works only if something such as an import map resolves `react/jsx-runtime` to a runtime that does. Development mode is ignored, so the precompile transform always uses `jsx-runtime`, not `jsx-dev-runtime`.
   * Dynamic Props - JSX prop names to pass to `jsxAttr()` in templates. Use their source spelling, including the namespace in `xlink:href`. If a selected name requires translation, such as `htmlFor`, `defaultSelected`, `tabIndex` in HTML or `strokeWidth` on an SVG descendant, the renderer handles the element.

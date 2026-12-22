@@ -499,10 +499,33 @@ pub(crate) fn object_constructor(names: &HashSet<Atom>, unresolved: SyntaxContex
   }
 }
 
+/// The exports of a namespace block that a plain assignment sets, in source order.
+pub(crate) struct NamespaceSlots {
+  directives: usize,
+  names: Vec<Atom>,
+  seen: HashSet<Atom>,
+}
+
+impl NamespaceSlots {
+  pub fn new(directives: usize) -> Self {
+    Self {
+      directives,
+      names: vec![],
+      seen: HashSet::new(),
+    }
+  }
+
+  pub fn insert(&mut self, name: Atom) {
+    if self.seen.insert(name.clone()) {
+      self.names.push(name);
+    }
+  }
+}
+
 /// SWC preserves declaration spans on generated statements and the child name on namespace initializers.
 pub(crate) struct NamespaceExports<'a> {
   pub spans: &'a HashMap<Span, HashSet<Atom>>,
-  pub hoisted: &'a HashMap<Span, (usize, Vec<Ident>)>,
+  pub slots: &'a HashMap<Span, NamespaceSlots>,
   pub children: &'a HashSet<Span>,
   pub patterns: &'a HashSet<Span>,
   pub object: &'a Expr,
@@ -575,36 +598,14 @@ impl VisitMut for NamespaceExports<'_> {
     function.visit_mut_children_with(self);
     // SWC keeps the original module block span on the namespace wrapper.
     if let Some(body) = &mut function.body
-      && let Some((directives, slots)) = self.hoisted.get(&body.span)
+      && let Some(slots) = self.slots.get(&body.span)
       && let [param] = function.params.as_slice()
       && let Pat::Ident(receiver) = &param.pat
     {
-      // A reopened var has no implicit assignment. Initialize only a missing slot or a read-only built-in before executing any statements in the wrapper.
-      let declarations = slots.iter().map(|id| {
-        let span = id.span;
-        let receiver = Expr::Ident(receiver.id.clone());
-        let own = self
-          .object
-          .clone()
-          .with_span(span)
-          .make_member("getOwnPropertyDescriptor".into())
-          .as_call(
-            span,
-            vec![receiver.clone().as_arg(), Str::from(id.sym.clone()).as_arg()],
-          );
-        let writable = Expr::OptChain(OptChainExpr {
-          span,
-          optional: true,
-          base: Box::new(OptChainBase::Member(own.make_member("writable".into()))),
-        });
-        let define = define_property(receiver, id.sym.clone(), *Expr::undefined(span), self.object, span);
-        Stmt::Expr(ExprStmt {
-          span,
-          expr: Box::new(writable.make_bin(BinaryOp::LogicalOr, define)),
-        })
-      });
-      let index = (*directives).min(body.stmts.len());
-      body.stmts.splice(index..index, declarations);
+      let index = slots.directives.min(body.stmts.len());
+      body
+        .stmts
+        .insert(index, reserve_slots(&receiver.id, &slots.names, self.object));
     }
   }
 
@@ -679,7 +680,7 @@ fn define_proto_export(receiver: Expr, span: Span, id: Ident, object: &Expr) -> 
   })
 }
 
-fn define_property(receiver: Expr, name: impl Into<Str>, value: Expr, object: &Expr, span: Span) -> Expr {
+fn define_property(receiver: Expr, name: impl Into<Expr>, value: Expr, object: &Expr, span: Span) -> Expr {
   // A descriptor's "value" key must not give an anonymous member assignment a new inferred name.
   let value = if matches!(
     value.unwrap_parens(),
@@ -709,6 +710,94 @@ fn define_property(receiver: Expr, name: impl Into<Str>, value: Expr, object: &E
   };
   let define = object.clone().with_span(span).make_member("defineProperty".into());
   define.as_call(span, vec![receiver.as_arg(), name.into().as_arg(), descriptor.as_arg()])
+}
+
+/// Creates an own property for each name that an assignment could not create,
+/// because the nearest property of that name has a setter or is read-only. A
+/// property is not created otherwise, because it could be enumerated before
+/// the namespace assigns it.
+///
+/// ```js
+/// for (const name of ["x"]) {
+///   let owner = N, slot;
+///   while (owner && !(slot = Object.getOwnPropertyDescriptor(owner, name))) owner = Object.getPrototypeOf(owner);
+///   if (slot && !slot.writable) Object.defineProperty(N, name, { ... });
+/// }
+/// ```
+fn reserve_slots(receiver: &Ident, names: &[Atom], object: &Expr) -> Stmt {
+  let [name, owner, slot] = ["name", "owner", "slot"].map(|name| Ident::new_private(name.into(), DUMMY_SP));
+  let assign = |id: &Ident, value: Expr| -> Expr { value.make_assign_to(AssignOp::Assign, id.clone().into()) };
+  let call = |method: &str, args| object.clone().make_member(method.into()).as_call(DUMMY_SP, args);
+  let descriptor = call(
+    "getOwnPropertyDescriptor",
+    vec![owner.clone().as_arg(), name.clone().as_arg()],
+  );
+  let missing = Expr::Unary(UnaryExpr {
+    span: DUMMY_SP,
+    op: UnaryOp::Bang,
+    arg: Box::new(assign(&slot, descriptor)),
+  });
+  let readonly = Expr::Unary(UnaryExpr {
+    span: DUMMY_SP,
+    op: UnaryOp::Bang,
+    arg: slot.clone().make_member("writable".into()).into(),
+  });
+  let define = define_property(
+    receiver.clone().into(),
+    name.clone(),
+    *Expr::undefined(DUMMY_SP),
+    object,
+    DUMMY_SP,
+  );
+  let declarator = |id: &Ident, init: Option<Expr>| VarDeclarator {
+    span: DUMMY_SP,
+    name: id.clone().into(),
+    init: init.map(Box::new),
+    definite: false,
+  };
+  let declare = |kind, decls| VarDecl {
+    kind,
+    decls,
+    ..Default::default()
+  };
+  let next = call("getPrototypeOf", vec![owner.clone().as_arg()]);
+  let stmts = vec![
+    declare(
+      VarDeclKind::Let,
+      vec![
+        declarator(&owner, Some(receiver.clone().into())),
+        declarator(&slot, None),
+      ],
+    )
+    .into(),
+    Stmt::While(WhileStmt {
+      span: DUMMY_SP,
+      test: Box::new(owner.clone().make_bin(BinaryOp::LogicalAnd, missing)),
+      body: Box::new(assign(&owner, next).into_stmt()),
+    }),
+    Stmt::If(IfStmt {
+      span: DUMMY_SP,
+      test: Box::new(slot.make_bin(BinaryOp::LogicalAnd, readonly)),
+      cons: Box::new(define.into_stmt()),
+      alt: None,
+    }),
+  ];
+  let names = names
+    .iter()
+    .map(|name| Some(Str::from(name.clone()).as_arg()))
+    .collect();
+  Stmt::ForOf(ForOfStmt {
+    left: ForHead::VarDecl(Box::new(declare(VarDeclKind::Const, vec![declarator(&name, None)]))),
+    right: Box::new(Expr::Array(ArrayLit {
+      span: DUMMY_SP,
+      elems: names,
+    })),
+    body: Box::new(Stmt::Block(BlockStmt {
+      stmts,
+      ..Default::default()
+    })),
+    ..Default::default()
+  })
 }
 
 /// `A.B.C` as an expression.
