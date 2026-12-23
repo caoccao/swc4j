@@ -327,9 +327,15 @@ fn continues_name(text: &str, length: usize) -> bool {
     if is_condition(text, start) {
       return true;
     }
-    // A description can be in brackets, e.g. in `h in x (see README)`.
     let end = expression_end(&format!("{}&&{operand}", &text[..start - "in".len()]));
-    return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
+    if end <= length {
+      return false;
+    }
+    // A description can be in brackets, e.g. in `h in x (see README)`, but not after a call such as `h in x() (see README)`.
+    let has_brackets = text[start..end].contains(['(', '[', '`']);
+    let is_description =
+      |c: char| Ident::is_valid_start(c) || !has_brackets && matches!(c, '(' | '[' | '{' | '"' | '\'');
+    return !text[end..].trim_start().starts_with(is_description);
   }
   // A description can be in brackets, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) {
@@ -366,13 +372,11 @@ fn is_condition(text: &str, start: usize) -> bool {
   // The error of a wrong operand, e.g. in `h in (x) => 1`, has all of its tokens, and the operator comes after it.
   let is_token = tokens.iter().any(|token| token.span() == error);
   let end = if is_token { error.lo } else { error.hi }.0 as usize - 1;
-  if end + 1 >= code.len() {
-    // A sentence can end with a name.
-    return !text.ends_with('.');
-  }
+  // Only the end of the text is missing, but a sentence can end with a name.
+  let is_incomplete = end + 1 >= code.len() && !text.ends_with('.');
   let mut depth = 0;
   let mut is_before_error = true;
-  tokens.iter().any(|token| {
+  let has_operator = tokens.iter().any(|token| {
     let (lo, hi) = (token.span().lo.0 as usize - 1, token.span().hi.0 as usize - 1);
     if lo <= start || !is_before_error {
       return false;
@@ -387,7 +391,8 @@ fn is_condition(text: &str, start: usize) -> bool {
       operator => return depth == 0 && starts_with_operator(operator),
     }
     false
-  })
+  });
+  is_incomplete || has_operator
 }
 
 /// No description has more brackets that are no part of an expression.

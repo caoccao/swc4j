@@ -28,15 +28,17 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 /// A function that the output calls.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Helper {
+pub(in crate::transpile) enum Helper {
   ApplyDecorators,
   Bind,
   Call,
+  ConstructorOf,
   CreateMetadata,
   CreateReference,
   DefineMetadata,
   DefineMethod,
   Iterate,
+  ReadName,
   ReturnObject,
   RunInitializers,
   SetName,
@@ -51,11 +53,13 @@ impl Helper {
       Self::ApplyDecorators => "_applyDecorators",
       Self::Bind => "_bind",
       Self::Call => "_call",
+      Self::ConstructorOf => "_constructorOf",
       Self::CreateMetadata => "_createMetadata",
       Self::CreateReference => "_createReference",
       Self::DefineMetadata => "_defineMetadata",
       Self::DefineMethod => "_defineMethod",
       Self::Iterate => "_iterate",
+      Self::ReadName => "_readName",
       Self::ReturnObject => "_returnObject",
       Self::RunInitializers => "_runInitializers",
       Self::SetName => "_setName",
@@ -86,7 +90,7 @@ static FUNCTIONS: LazyLock<HashMap<String, FnDecl>> = LazyLock::new(|| {
 
 /// The helpers that a file needs. They follow the rules of the ones of SWC, whose names and globals are protected.
 #[derive(Default)]
-pub(super) struct UsedHelpers(BTreeSet<Helper>);
+pub(in crate::transpile) struct UsedHelpers(BTreeSet<Helper>);
 
 impl UsedHelpers {
   fn context() -> SyntaxContext {
@@ -128,11 +132,13 @@ fn test_helpers() {
     ApplyDecorators,
     Bind,
     Call,
+    ConstructorOf,
     CreateMetadata,
     CreateReference,
     DefineMetadata,
     DefineMethod,
     Iterate,
+    ReadName,
     ReturnObject,
     RunInitializers,
     SetName,

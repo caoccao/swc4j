@@ -21,6 +21,9 @@
 //! a variable hides a type with the same name, and an outer interface hides an enum. This gives the names in types their
 //! own declarations, and finds out whether the value with the name is the same declaration, because the metadata can only
 //! use a class if its name is visible there.
+//!
+//! As in TypeScript, each scope has one table of names, and all declarations of a namespace share another one with their
+//! exports. A type and a value belong together if they are in the same table.
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,17 +31,19 @@ use swc_atoms::Atom;
 use swc_common::{BytePos, Span, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
-use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::collect::annotated_types;
 use crate::decorators::AccessorNames;
-use crate::symbols::LocalDeclaration;
+use crate::local_declarations::{LocalDeclarations, local_declarations};
 use crate::type_only::{HoistedVars, is_instantiated_namespace_body};
 
 /// The declared names of a scope with their contexts.
 #[derive(Clone, Default)]
 struct Names {
   namespaces: HashMap<Atom, SyntaxContext>,
+  /// The types that are type parameters.
+  type_params: HashSet<Atom>,
   types: HashMap<Atom, SyntaxContext>,
   values: HashMap<Atom, SyntaxContext>,
   /// The values that are variables.
@@ -46,12 +51,19 @@ struct Names {
 }
 
 impl Names {
+  /// Adds an interface, an alias or a type parameter. A class with the name stays the main declaration.
   fn add_type(&mut self, id: &Ident) {
-    self.types.insert(id.sym.clone(), id.ctxt);
+    self.types.entry(id.sym.clone()).or_insert(id.ctxt);
   }
 
   fn add_value(&mut self, id: &Ident) {
     self.values.insert(id.sym.clone(), id.ctxt);
+  }
+
+  /// Adds a class or an enum.
+  fn add_class(&mut self, id: &Ident) {
+    self.types.insert(id.sym.clone(), id.ctxt);
+    self.add_value(id);
   }
 
   fn add_variable(&mut self, id: &Ident) {
@@ -61,9 +73,16 @@ impl Names {
 
   /// A name that can have each meaning, such as the one of an import.
   fn add_any(&mut self, id: &Ident) {
-    self.add_type(id);
-    self.add_value(id);
+    self.add_class(id);
     self.namespaces.insert(id.sym.clone(), id.ctxt);
+  }
+
+  /// Adds a namespace, which is only a value if it has code.
+  fn add_namespace(&mut self, id: &Ident, body: &TsNamespaceBody) {
+    self.namespaces.insert(id.sym.clone(), id.ctxt);
+    if is_instantiated_namespace_body(body) {
+      self.values.entry(id.sym.clone()).or_insert(id.ctxt);
+    }
   }
 
   fn add_pats<T: VisitWith<swc_ecma_utils::DestructuringFinder<Ident>>>(&mut self, pats: &T) {
@@ -73,24 +92,21 @@ impl Names {
 
   fn add_type_params(&mut self, params: Option<&TsTypeParamDecl>) {
     let params = params.into_iter().flat_map(|params| &params.params);
-    params.for_each(|param| self.add_type(&param.name));
+    for param in params {
+      self.add_type(&param.name);
+      self.type_params.insert(param.name.sym.clone());
+    }
   }
 
   fn add_decl(&mut self, decl: &Decl) {
     match decl {
-      Decl::Class(class) => {
-        self.add_type(&class.ident);
-        self.add_value(&class.ident);
-      }
+      Decl::Class(class) => self.add_class(&class.ident),
       Decl::Fn(function) => self.add_value(&function.ident),
       Decl::TsEnum(enumeration) => self.add_any(&enumeration.id),
       Decl::TsInterface(interface) => self.add_type(&interface.id),
       Decl::TsModule(namespace) => {
         if let (TsModuleName::Ident(id), Some(body)) = (&namespace.id, &namespace.body) {
-          self.namespaces.insert(id.sym.clone(), id.ctxt);
-          if is_instantiated_namespace_body(body) {
-            self.add_value(id);
-          }
+          self.add_namespace(id, body);
         }
       }
       Decl::TsTypeAlias(alias) => self.add_type(&alias.id),
@@ -117,6 +133,7 @@ impl Names {
     self.add_stmts(stmts);
   }
 
+  /// The names of a program, which has no other table for its exports.
   fn add_items(&mut self, items: &[ModuleItem]) {
     let mut vars = HoistedVars(vec![]);
     items.visit_with(&mut vars);
@@ -130,10 +147,7 @@ impl Names {
         ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => self.add_any(&import.id),
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => self.add_decl(&export.decl),
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
-          DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) => {
-            self.add_type(id);
-            self.add_value(id);
-          }
+          DefaultDecl::Class(ClassExpr { ident: Some(id), .. }) => self.add_class(id),
           DefaultDecl::Fn(FnExpr { ident: Some(id), .. }) => self.add_value(id),
           DefaultDecl::TsInterfaceDecl(interface) => self.add_type(&interface.id),
           _ => {}
@@ -142,6 +156,26 @@ impl Names {
         ModuleItem::Stmt(stmt) => self.add_stmts([stmt]),
       }
     }
+  }
+
+  /// The names that only one declaration of a namespace has. All names of an ambient one are exports.
+  fn add_private_items(&mut self, items: &[ModuleItem], is_ambient: bool) {
+    let is_private = |item: &&ModuleItem| match item {
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) => false,
+      ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => !import.is_export,
+      ModuleItem::ModuleDecl(_) => true,
+      ModuleItem::Stmt(stmt) => !(is_ambient && stmt.is_decl()),
+    };
+    let mut vars = HoistedVars(vec![]);
+    for item in items.iter().filter(is_private) {
+      item.visit_with(&mut vars);
+      match item {
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => self.add_any(&import.id),
+        ModuleItem::ModuleDecl(_) => {}
+        ModuleItem::Stmt(stmt) => self.add_stmts([stmt]),
+      }
+    }
+    vars.0.iter().for_each(|id| self.add_variable(id));
   }
 
   /// The exports of a namespace, which all of its declarations share.
@@ -181,10 +215,12 @@ pub(super) struct Annotations {
   /// The positions of the names that are also variables of the same scope, e.g. of `type A = InstanceType<typeof A>`, and
   /// the contexts of the variables.
   pub merged: HashMap<BytePos, SyntaxContext>,
-  /// The types, the classes and the variables with the names of types in functions, and the namespaces around them.
-  pub nested: Vec<(Option<Span>, LocalDeclaration)>,
+  /// The declarations in functions that the types use.
+  pub nested: LocalDeclarations,
   /// The constraints of the type parameters.
   pub params: HashMap<Id, Option<TsType>>,
+  /// The positions of the names of type parameters. SWC can give another type the same context.
+  pub type_params: HashSet<BytePos>,
   /// The positions of the names of type parameters that belong to a method. TypeScript does not find them.
   pub unknown: HashSet<BytePos>,
 }
@@ -198,14 +234,38 @@ pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, unres
     accessor_names: names,
     exports,
     in_annotation: None,
-    in_function: false,
+    is_ambient: false,
     namespace: None,
     path: String::new(),
     scopes: vec![],
     unresolved,
   };
   module.visit_mut_with(&mut scopes);
-  scopes.annotations
+  let mut annotations = scopes.annotations;
+  let mut names = UsedNames {
+    merged: &annotations.merged,
+    names: vec![],
+  };
+  annotations
+    .found
+    .iter()
+    .for_each(|annotation| annotation.ty.visit_with(&mut names));
+  annotations.nested = local_declarations(module, names.names);
+  annotations
+}
+
+/// The names in the types of decorated classes, and the variables that share them.
+struct UsedNames<'a> {
+  merged: &'a HashMap<BytePos, SyntaxContext>,
+  names: Vec<Id>,
+}
+
+impl Visit for UsedNames<'_> {
+  fn visit_ident(&mut self, id: &Ident) {
+    self.names.push(id.to_id());
+    let variable = self.merged.get(&id.span.lo);
+    self.names.extend(variable.map(|context| (id.sym.clone(), *context)));
+  }
 }
 
 /// The exports of the namespaces by their paths. Only a program and a namespace can have a namespace.
@@ -237,7 +297,7 @@ fn find_exports(items: &[ModuleItem], path: &str, is_ambient: bool, exports: &mu
         }
         TsNamespaceBody::TsNamespaceDecl(child) => {
           let names = exports.entry(path.clone()).or_default();
-          names.namespaces.insert(child.id.sym.clone(), child.id.ctxt);
+          names.add_namespace(&child.id, &child.body);
           path = format!("{path}.{}", child.id.sym);
           body = &child.body;
         }
@@ -278,8 +338,8 @@ struct Scopes<'a> {
   exports: HashMap<String, Names>,
   /// The type parameters of the method around the current type, if the metadata uses the type.
   in_annotation: Option<HashSet<Atom>>,
-  /// Whether the current position is in a function, whose declarations nothing else reads.
-  in_function: bool,
+  /// Whether the current namespace is only declared, so that all of its names are exports.
+  is_ambient: bool,
   namespace: Option<Span>,
   path: String,
   scopes: Vec<Scope>,
@@ -328,6 +388,9 @@ impl Scopes<'_> {
     let names = found.and_then(|found| self.names_of(found));
     let is_variable = names.is_some_and(|names| names.variables.contains(&id.sym));
     let is_class = found.is_some_and(|found| self.scopes[found.scope].is_class);
+    if names.is_some_and(|names| names.type_params.contains(&id.sym)) {
+      self.annotations.type_params.insert(position);
+    }
     if is_unknown {
       self.annotations.unknown.insert(position);
     } else if !is_same {
@@ -364,25 +427,6 @@ impl Scopes<'_> {
     self.with_scope(scope, visit);
   }
 
-  fn with_function(&mut self, names: Names, visit: impl FnOnce(&mut Self)) {
-    let parent = std::mem::replace(&mut self.in_function, true);
-    self.with_names(names, visit);
-    self.in_function = parent;
-  }
-
-  /// Copies the parameters that share their name with a type in the body.
-  fn add_params(&mut self, names: &Names, params: impl Iterator<Item = LocalDeclaration>) {
-    let is_type = |param: &LocalDeclaration| match param {
-      LocalDeclaration::Param(pat) => {
-        let ids: Vec<Ident> = find_pat_ids(pat);
-        ids.iter().any(|id| names.types.contains_key(&id.sym))
-      }
-      LocalDeclaration::Stmt(_) => false,
-    };
-    let params = params.filter(is_type).map(|param| (self.namespace, param));
-    self.annotations.nested.extend(params);
-  }
-
   fn with_type_params(&mut self, params: Option<&TsTypeParamDecl>, visit: impl FnOnce(&mut Self)) {
     let mut names = Names::default();
     names.add_type_params(params);
@@ -412,12 +456,13 @@ impl Scopes<'_> {
   }
 }
 
+/// The variables that only a loop has. `var` belongs to the function around it.
 fn head_names(head: &ForHead) -> Names {
   let mut names = Names::default();
   match head {
-    ForHead::Pat(_) => {}
     ForHead::UsingDecl(using) => names.add_pats(&using.decls),
-    ForHead::VarDecl(var) => names.add_pats(&var.decls),
+    ForHead::VarDecl(var) if var.kind != VarDeclKind::Var => names.add_pats(&var.decls),
+    ForHead::Pat(_) | ForHead::VarDecl(_) => {}
   }
   names
 }
@@ -428,16 +473,15 @@ impl VisitMut for Scopes<'_> {
     names.add_type_params(arrow.type_params.as_deref());
     names.add_pats(&arrow.params);
     // The default value of a parameter does not see the declarations of the body.
-    self.with_function(names.clone(), |this| {
+    self.with_names(names.clone(), |this| {
       arrow.type_params.visit_mut_with(this);
       arrow.params.visit_mut_with(this);
       arrow.return_type.visit_mut_with(this);
     });
     if let ArrowFunctionBody::FunctionBody(body) = &*arrow.body {
       names.add_body(&body.stmts);
-      self.add_params(&names, arrow.params.iter().cloned().map(LocalDeclaration::Param));
     }
-    self.with_function(names, |this| arrow.body.visit_mut_with(this));
+    self.with_names(names, |this| arrow.body.visit_mut_with(this));
   }
 
   fn visit_mut_block_stmt(&mut self, block: &mut BlockStmt) {
@@ -467,10 +511,7 @@ impl VisitMut for Scopes<'_> {
 
   fn visit_mut_class_expr(&mut self, class: &mut ClassExpr) {
     let mut names = Names::default();
-    if let Some(id) = &class.ident {
-      names.add_type(id);
-      names.add_value(id);
-    }
+    class.ident.iter().for_each(|id| names.add_class(id));
     let scope = Scope {
       is_class: true,
       names,
@@ -491,12 +532,11 @@ impl VisitMut for Scopes<'_> {
         }
       }
     }
-    self.with_function(names.clone(), |this| constructor.params.visit_mut_with(this));
+    self.with_names(names.clone(), |this| constructor.params.visit_mut_with(this));
     if let Some(body) = &constructor.body {
       names.add_body(&body.stmts);
-      self.add_params(&names, constructor.params.iter().map(LocalDeclaration::of_param));
     }
-    self.with_function(names, |this| constructor.body.visit_mut_with(this));
+    self.with_names(names, |this| constructor.body.visit_mut_with(this));
   }
 
   fn visit_mut_fn_expr(&mut self, function: &mut FnExpr) {
@@ -515,7 +555,9 @@ impl VisitMut for Scopes<'_> {
 
   fn visit_mut_for_stmt(&mut self, stmt: &mut ForStmt) {
     let mut names = Names::default();
-    if let Some(VarDeclOrExpr::VarDecl(var)) = &stmt.init {
+    if let Some(VarDeclOrExpr::VarDecl(var)) = &stmt.init
+      && var.kind != VarDeclKind::Var
+    {
       names.add_pats(&var.decls);
     }
     self.with_names(names, |this| stmt.visit_mut_children_with(this));
@@ -526,13 +568,11 @@ impl VisitMut for Scopes<'_> {
     names.add_type_params(function.type_params.as_deref());
     names.add_pats(&function.params);
     let mut body = function.body.take();
-    self.with_function(names.clone(), |this| function.visit_mut_children_with(this));
+    self.with_names(names.clone(), |this| function.visit_mut_children_with(this));
     if let Some(body) = &body {
       names.add_body(&body.stmts);
-      let params = function.params.iter().map(|param| param.pat.clone());
-      self.add_params(&names, params.map(LocalDeclaration::Param));
     }
-    self.with_function(names, |this| body.visit_mut_with(this));
+    self.with_names(names, |this| body.visit_mut_with(this));
     function.body = body;
   }
 
@@ -545,40 +585,7 @@ impl VisitMut for Scopes<'_> {
   fn visit_mut_static_block(&mut self, block: &mut StaticBlock) {
     let mut names = Names::default();
     names.add_body(&block.body.stmts);
-    self.with_function(names, |this| block.visit_mut_children_with(this));
-  }
-
-  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
-    stmt.visit_mut_children_with(self);
-    if !self.in_function {
-      return;
-    }
-    let copy = match stmt {
-      // Only its name counts.
-      Stmt::Decl(Decl::Class(class)) => Stmt::Decl(Decl::Class(ClassDecl {
-        class: Default::default(),
-        declare: class.declare,
-        ident: class.ident.clone(),
-      })),
-      Stmt::Decl(Decl::TsEnum(_) | Decl::TsInterface(_) | Decl::TsTypeAlias(_)) => stmt.clone(),
-      // A variable can share its name with a type.
-      Stmt::Decl(Decl::Var(var)) => {
-        let ids: Vec<Ident> = find_pat_ids(&var.decls);
-        let is_type = |id: &Ident| {
-          let found = self.find(id, |names| &names.types);
-          found.is_some_and(|found| !found.is_shared && found.context == id.ctxt)
-        };
-        if !ids.iter().any(is_type) {
-          return;
-        }
-        stmt.clone()
-      }
-      _ => return,
-    };
-    self
-      .annotations
-      .nested
-      .push((self.namespace, LocalDeclaration::Stmt(copy)));
+    self.with_names(names, |this| block.body.stmts.visit_mut_with(this));
   }
 
   fn visit_mut_switch_stmt(&mut self, stmt: &mut SwitchStmt) {
@@ -656,7 +663,7 @@ impl VisitMut for Scopes<'_> {
   fn visit_mut_ts_module_block(&mut self, body: &mut TsModuleBlock) {
     let parent = self.namespace.replace(body.span);
     let mut names = Names::default();
-    names.add_items(&body.body);
+    names.add_private_items(&body.body, self.is_ambient);
     let scope = Scope {
       is_class: false,
       names,
@@ -671,14 +678,21 @@ impl VisitMut for Scopes<'_> {
       TsModuleName::Ident(id) => id.sym.clone(),
       TsModuleName::Str(name) => name.value.to_atom_lossy().into_owned(),
     };
+    let parent = self.is_ambient;
+    self.is_ambient |= namespace.declare;
     self.with_namespace(&name, |this| namespace.visit_mut_children_with(this));
+    self.is_ambient = parent;
   }
 
+  /// `namespace A.B {}` is `namespace A { export namespace B {} }`.
   fn visit_mut_ts_namespace_decl(&mut self, namespace: &mut TsNamespaceDecl) {
-    let mut names = Names::default();
-    names.namespaces.insert(namespace.id.sym.clone(), namespace.id.ctxt);
+    let scope = Scope {
+      is_class: false,
+      names: Names::default(),
+      path: Some(self.path.clone()),
+    };
     let name = namespace.id.sym.clone();
-    self.with_names(names, |this| {
+    self.with_scope(scope, |this| {
       this.with_namespace(&name, |this| namespace.visit_mut_children_with(this));
     });
   }

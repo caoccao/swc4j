@@ -112,8 +112,12 @@ pub(super) struct OuterCode {
   /// Whether it waits for a promise.
   pub awaits: bool,
   pub has_direct_eval: bool,
+  /// Whether it uses `await` as a name, which only a script can do.
+  pub has_await_name: bool,
   has_names: bool,
   pub has_super: bool,
+  /// Whether it uses `new.target`.
+  pub has_target: bool,
   pub yields: bool,
 }
 
@@ -161,11 +165,13 @@ impl Visit for OuterCode {
   fn visit_function(&mut self, _: &Function) {}
 
   fn visit_ident(&mut self, id: &Ident) {
+    self.has_await_name |= id.sym == "await";
     self.has_names |= matches!(id.sym.as_str(), "arguments" | "await");
   }
 
   fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
-    self.has_names |= expr.kind == MetaPropKind::NewTarget;
+    self.has_target |= expr.kind == MetaPropKind::NewTarget;
+    self.has_names |= self.has_target;
   }
 
   fn visit_super(&mut self, _: &Super) {

@@ -22,24 +22,13 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, Field, Kind, MappedKeys, NumberKey, Property, Shape, Signature, function_member};
+use super::declarations::{Base, Field, Kind, MappedKeys, NumberKey, Property, Shape};
 use super::expressions::Context;
-use super::library_types::{GlobalMember, LibraryType};
+use super::library_types::global;
 use super::lists::Tail;
-use super::types::{Literal, Origin, Type, UniqueSymbol, is_numeric, is_symbol_name};
+use super::signatures::SignatureKind;
+use super::types::{Literal, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
-
-/// A global name that no declaration shadows.
-pub(super) fn global(name: &str) -> Option<Type> {
-  match name {
-    "Array" | "BigInt" | "Boolean" | "Date" | "JSON" | "Map" | "Math" | "Number" | "Object" | "Reflect" | "Set"
-    | "String" | "Symbol" | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" | "globalThis"
-    | "isFinite" | "isNaN" | "parseFloat" | "parseInt" | "structuredClone" => Some(Type::Global(name.into())),
-    "Infinity" | "NaN" => Some(Type::Number),
-    "undefined" => Some(Type::Literal(Literal::Undefined, Origin::Fresh)),
-    _ => None,
-  }
-}
 
 impl<'a> Symbols<'a> {
   /// A member of a global object, e.g. `Object.keys`.
@@ -70,23 +59,26 @@ impl<'a> Symbols<'a> {
     {
       return Some(Type::Unique(UniqueSymbol::WellKnown(name.clone())));
     }
-    Some(match GlobalMember::new(object, name) {
-      GlobalMember::Function => Type::Global(format!("{object}.{name}").into()),
-      GlobalMember::Inherited => match function_member(name) {
-        Some(ty) => ty,
-        None if is_object_member(name) => self.object_member(name),
-        None => Type::Other,
-      },
-      GlobalMember::Number => Type::Number,
-      GlobalMember::Prototype => match object {
-        "Array" => self.shape(Shape::array(Some(Type::Any))),
-        "Map" => self.map_type(Some(Type::Any), Some(Type::Any)),
-        "Set" => self.shape(Shape::set(Some(Type::Any))),
-        // The one of an ordinary function.
-        object if object.contains('.') || global(object).is_some() && !is_type_name(object) => Type::Any,
-        object => Type::Library(LibraryType::new(&object.into(), &[])?.into()),
-      },
-      GlobalMember::Unknown => return None,
+    let ty = match self.declared_global(object)? {
+      Type::Library(library) => {
+        let scope = self.library_object(&library)?;
+        match self.find_property(scope, name) {
+          Property::Known(ty) => ty,
+          _ => return None,
+        }
+      }
+      ty => return self.member(&ty, name),
+    };
+    // A method keeps its name, because the result of a call can depend on the arguments.
+    let is_function = !is_object_member(name)
+      && !is_function_member(name)
+      && self
+        .signatures_of(&ty, SignatureKind::Call)
+        .is_some_and(|signatures| !signatures.is_empty());
+    Some(if is_function {
+      Type::Global(format!("{object}.{name}").into())
+    } else {
+      ty
     })
   }
 
@@ -645,6 +637,14 @@ impl<'a> Symbols<'a> {
     })
   }
 
+  /// The same map or set, but nothing can change it.
+  pub(super) fn with_readonly(&mut self, ty: Type, is_readonly: bool) -> Option<Type> {
+    if let Type::Object(scope) = &ty {
+      self.inference.shapes.get_mut(scope)?.is_readonly = is_readonly;
+    }
+    Some(ty)
+  }
+
   pub(super) fn new_global(
     &mut self,
     block: usize,
@@ -680,7 +680,7 @@ impl<'a> Symbols<'a> {
         };
         Some(self.shape(Shape::array(element)))
       }
-      ("Date", None, _) => Some(Type::Library(LibraryType::new(&"Date".into(), &[])?.into())),
+      ("Date", None, _) => self.library_type(&"Date".into(), &[]),
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
         // The place is for pairs of any keys and values.
@@ -703,79 +703,37 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// A member of a string or a number.
-  pub(super) fn primitive_member(&mut self, base: &Type, name: &str) -> Type {
-    if name == "length" && *base == Type::String {
-      return Type::Number;
-    }
-    let result = match name {
-      "split" => self.shape(Shape::array(Some(Type::String))),
-      "valueOf" => base.clone(),
-      name => match primitive_method(name) {
-        Some(result) => result,
-        None => return Type::Other,
-      },
+  /// The type of a member that each function or each constructor has.
+  pub(super) fn function_member(&mut self, name: &Atom, kind: SignatureKind) -> Option<Type> {
+    let library = match kind {
+      SignatureKind::Call => "CallableFunction",
+      SignatureKind::Construct => "NewableFunction",
     };
-    self.library_method(result)
+    self.shared_member(library, name)
   }
 
-  fn library_method(&mut self, result: Type) -> Type {
-    Type::Function(self.inference.add_signature(Signature {
-      is_method: true,
-      result: Some(Some(result)),
-      ..Default::default()
-    }))
+  /// The type of a member that each object has.
+  pub(super) fn object_member(&mut self, name: &Atom) -> Type {
+    self.shared_member("Object", name).unwrap_or(Type::Other)
   }
 
-  /// The type of a member that each object has. Only a method without parameters can be compared.
-  pub(super) fn object_member(&mut self, name: &str) -> Type {
-    match name {
-      "toLocaleString" | "toString" => self.library_method(Type::String),
-      _ => Type::Other,
+  /// The type of a member that an interface of the library declares.
+  fn shared_member(&mut self, library: &str, name: &Atom) -> Option<Type> {
+    let library = self.library_interface(library, &[])?;
+    let scope = self.library_object(&library)?;
+    match self.explicit_property(scope, name) {
+      Property::Known(ty) => Some(ty),
+      _ => None,
     }
   }
 
-  /// A member of a value that is no object, or of any value for the type `object`.
+  /// A member that a value which is no object has by its name, also for the type `object`. The characters of a string are
+  /// no such members.
   pub(super) fn apparent_member(&mut self, ty: &Type, name: &Atom) -> Property {
-    let base = match ty.plain() {
-      Type::Literal(value, _) if value.is_number() => Type::Number,
-      ty => ty.base(),
-    };
-    let is_member = match (&base, ty) {
-      (Type::Function(_), _) => {
-        return match function_member(name) {
-          Some(ty) => Property::Known(ty),
-          None if is_object_member(name) => Property::Known(self.object_member(name)),
-          None if is_function_member(name) => Property::Known(Type::Other),
-          // Each function has a member for `Symbol.hasInstance`.
-          None if is_symbol_name(name) => Property::Unknown,
-          None => Property::Missing,
-        };
-      }
-      // The library declares some of them, depending on its version.
-      (Type::BigInt | Type::String | Type::Symbol, _) if is_symbol_name(name) => return Property::Unknown,
-      (Type::BigInt, _) => matches!(name.as_str(), "toLocaleString" | "toString" | "valueOf") || is_object_member(name),
-      (Type::Number, _) => is_number_member(name),
-      (_, Type::Literal(value, _)) if value.is_number() => is_number_member(name),
-      (Type::String, _) | (_, Type::Literal(Literal::String(_), _)) => is_string_member(name),
-      // The members of these depend on the version of the library.
-      (Type::Symbol, _) if name == "description" => return Property::Unknown,
-      _ => is_object_member(name),
-    };
-    if !is_member {
-      return Property::Missing;
+    match self.object_of(ty) {
+      Some(scope) => self.declared_property(scope, name),
+      None => Property::Unknown,
     }
-    if is_recent(name) {
-      return Property::Unknown;
-    }
-    Property::Known(match name.as_str() {
-      "length" => Type::Number,
-      // Methods without parameters.
-      "toLowerCase" | "toUpperCase" | "trim" | "trimEnd" | "trimStart" => self.library_method(Type::String),
-      "toString" if base != Type::Number => self.library_method(Type::String),
-      "valueOf" if matches!(base, Type::Number | Type::String) => self.library_method(base),
-      _ => Type::Other,
-    })
   }
 }
 
@@ -793,44 +751,11 @@ pub(super) fn has_own_member(ty: &Type, name: &str) -> bool {
   }
 }
 
-/// Whether the global function with a name is the constructor of a type with the same name.
-fn is_type_name(name: &str) -> bool {
-  name.starts_with(|first: char| first.is_ascii_uppercase())
-}
-
 /// Whether all members of a union are of one kind. The other ones do not combine to the type of a type parameter.
 pub(super) fn has_one_base(ty: &Type) -> bool {
   let mut bases = ty.members().iter().map(Type::base);
   let first = bases.next();
   bases.all(|base| Some(base) == first)
-}
-
-/// Whether a number has a member with this name.
-fn is_number_member(name: &str) -> bool {
-  matches!(name, "toExponential" | "toFixed" | "toPrecision") || is_object_member(name)
-}
-
-/// Whether a string has a member with this name.
-fn is_string_member(name: &str) -> bool {
-  let is_method = || primitive_method(name).is_some() && !is_number_member(name);
-  matches!(name, "length" | "split") || is_object_member(name) || is_method()
-}
-
-/// The result of a method of strings or numbers.
-fn primitive_method(name: &str) -> Option<Type> {
-  Some(match name {
-    "anchor" | "big" | "blink" | "bold" | "charAt" | "concat" | "fixed" | "fontcolor" | "fontsize" | "italics"
-    | "link" | "normalize" | "padEnd" | "padStart" | "repeat" | "replace" | "replaceAll" | "slice" | "small"
-    | "strike" | "sub" | "substr" | "substring" | "sup" | "toExponential" | "toFixed" | "toLocaleLowerCase"
-    | "toLocaleString" | "toLocaleUpperCase" | "toLowerCase" | "toPrecision" | "toString" | "toUpperCase"
-    | "toWellFormed" | "trim" | "trimEnd" | "trimLeft" | "trimRight" | "trimStart" => Type::String,
-    "at" => Type::optional(Some(Type::String))?,
-    "charCodeAt" | "indexOf" | "lastIndexOf" | "localeCompare" | "search" => Type::Number,
-    "codePointAt" => Type::optional(Some(Type::Number))?,
-    "endsWith" | "includes" | "isWellFormed" | "startsWith" => Type::boolean(),
-    "match" | "matchAll" => Type::Other,
-    _ => return None,
-  })
 }
 
 /// Whether each function has a member with this name.

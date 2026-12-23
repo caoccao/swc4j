@@ -24,7 +24,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 use super::declarations::{Binding, Field, Kind, Shape, TypeName};
 use super::flow::address;
-use super::library_types::{is_callable_global, is_global_constructor, is_library_alias, library_type};
+use super::library_types::{is_library_alias, library_type};
 use super::lists::Element;
 use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
@@ -37,14 +37,6 @@ fn parts(ty: &TsUnionOrIntersectionType) -> impl Iterator<Item = &TsType> {
     TsUnionOrIntersectionType::TsUnionType(ty) => &ty.types,
   };
   types.iter().map(|ty| &**ty)
-}
-
-fn is_library_constructor(ty: &Type) -> bool {
-  match ty {
-    Type::Global(name) => is_global_constructor(name),
-    Type::Library(library) => !matches!(&*library.name, "BigIntConstructor" | "SymbolConstructor"),
-    _ => false,
-  }
 }
 
 /// The constructor of the values of a type.
@@ -238,10 +230,10 @@ impl<'a> Symbols<'a> {
         let results: Vec<_> = types.iter().map(|ty| self.creates_objects(ty)).collect();
         results.contains(&Some(false)).then_some(false)
       }
-      ty => match self.signatures_of(ty, SignatureKind::Construct) {
-        Some(signatures) => Some(!signatures.is_empty()),
-        None => is_library_constructor(ty).then_some(true),
-      },
+      ty => {
+        let signatures = self.signatures_of(ty, SignatureKind::Construct)?;
+        Some(!signatures.is_empty())
+      }
     }
   }
 
@@ -437,8 +429,10 @@ impl<'a> Symbols<'a> {
         common(types)
       }
       Type::Function(_) | Type::Method(..) => RuntimeType::Function,
-      Type::Global(name) if is_callable_global(name) => RuntimeType::Function,
-      Type::Library(library) if library.is_callable() => RuntimeType::Function,
+      Type::Global(_) | Type::Library(_) => match self.signatures_of(ty, SignatureKind::Call)?.is_empty() {
+        true => RuntimeType::Object,
+        false => RuntimeType::Function,
+      },
       Type::Literal(value, _) => match value {
         Literal::BigInt(_) => RuntimeType::BigInt,
         Literal::Boolean(_) => RuntimeType::Boolean,

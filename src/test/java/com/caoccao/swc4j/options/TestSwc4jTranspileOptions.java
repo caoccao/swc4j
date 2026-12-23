@@ -587,6 +587,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "function* f() { class C { @d x; [yield 1]() {} static f() { ({ C } = { get C() { l('get'); } }); } static g() { C += l('g'); } static h() { return C ||= l('h'); } } "
                         + "return [attempt(() => C.f()), attempt(() => C.g()), C.h() === C]; } [drain(f(), 'k'), log];",
                 "TypeError,TypeError,true,get,g",
+                // The object of a loop finds the variables of the loop, which have no value yet.
+                "function* f() { const x = 42; for (const { x = class { @d a; [yield 1]() {} } } of [{ x }]) return x; } attempt(() => drain(f()));",
+                "ReferenceError",
+                "function* f() { const x = 42; for (const { x: y = class { @d a; [yield 1]() {} } } of [{ x }]) return y; } drain(f());",
+                "42",
+                // The base class can use the name of its class later.
+                "function* f() { let get; class A extends (get = () => A, yield 1, class {}) { @d x; } return get() === A; } drain(f());",
+                "true",
                 // Parentheses do not change that, and a class still gets the name of the variable.
                 "function* f() { try { @d class C { [(yield 1, [(C) = l('v')] = [], 'k')]() {} } } catch (e) { return [e.name, log]; } } drain(f());",
                 "ReferenceError,v",
@@ -932,6 +940,41 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     // A getter and a setter share one call if a constant is the name of both.
                     prefix + "log.length = 0; const k = 'x'; class A { @(e('g')) get [k]() { return 1; } set [k](@(e('v')) v: number) {} } log;",
                     emitMetadata ? "paramtypes:x:Number,type:x:Number,v0,g" : "v0,g",
+                    // The decorators of the members run in a class expression with a name, whose name cannot change.
+                    "let r; const C = class X { @(() => { r = attempt(() => { X = 7; }); }) p = 1; }; [typeof C, r];",
+                    "function,TypeError",
+                    "let r; class X {} const C = class X { @(() => { r = eval('X'); }) p = 1; }; r === C;",
+                    "true",
+                    // A loop keeps the result of its body.
+                    "let i = 0; while ((class X { @d a = 1; }, i++ < 1)) 42;",
+                    "42",
+                    // The parts of a namespace share their exports, and a variable in a loop belongs to its function.
+                    prefix + "log.length = 0; namespace N { export type X = string; } namespace N { export const X = class Y {}; } "
+                            + "namespace N { class A { @(e('a')) a!: X; } } log;",
+                    emitMetadata ? "type:a:Y,a" : "a",
+                    prefix + "log.length = 0; function f() { type X = string; for (var X = class Y {}; false; ); class A { @(e('a')) a!: X; } } f(); log;",
+                    emitMetadata ? "type:a:Y,a" : "a",
+                    // Functions and getters around the class give a key its type, too.
+                    prefix + "log.length = 0; function f() { function key(): 'x' { return 'x'; } const k = key(); "
+                            + "class A { @(e('g')) get [k]() { return 1; } set x(@(e('v')) v: number) {} } } f(); log;",
+                    emitMetadata ? "paramtypes:x:Number,type:x:Number,v0,g" : "v0,g",
+                    prefix + "log.length = 0; function f() { class K { static get k(): 'x' { return 'x'; } } "
+                            + "class A { @(e('g')) get [K.k]() { return 1; } set x(@(e('v')) v: number) {} } } f(); log;",
+                    emitMetadata ? "paramtypes:x:Number,type:x:Number,v0,g" : "v0,g",
+                    // The errors of the program stay, and a missing name is no error.
+                    prefix + "log.length = 0; declare class M {} class A { @(e('a')) a!: M; } log;",
+                    emitMetadata ? "type:a:Object,a" : "a",
+                    "declare class M {} Object.defineProperty(globalThis, 'M', { get() { throw new RangeError(); } }); attempt(() => { class A { @d a!: M; } });",
+                    emitMetadata ? "RangeError" : "null",
+                    // The types of the library are known, and each constructor is only read once.
+                    prefix + "log.length = 0; let reads = 0; Object.defineProperty(globalThis, 'Date', { get() { return ++reads === 1 ? class First {} : class Second {}; } }); "
+                            + "class A { @(e('a')) a!: Date; } [log, reads];",
+                    emitMetadata ? "type:a:First,a,1" : "a,0",
+                    prefix + "log.length = 0; interface X {} class A { @(e('a')) a!: X; } const X: ClassDecorator = () => {}; log;",
+                    emitMetadata ? "type:a:Object,a" : "a",
+                    prefix + "log.length = 0; type M = Date['getTime']; type S = ReturnType<Date['toISOString']>; type K = keyof Date; type P = Awaited<Promise<number> & { a: 1 }>; "
+                            + "class A { @(e('m')) m!: M; @(e('s')) s!: S; @(e('k')) k!: K; @(e('p')) p!: P; } log;",
+                    emitMetadata ? "type:m:Function,m,type:s:String,s,type:k:Object,k,type:p:Number,p" : "m,s,k,p",
                     // Names stay.
                     "const A = @d class { @d m() {} }; const o = { ['b']: @d class {} }; class C { x = @d class {}; } [A.name, o.b.name, new C().x.name];",
                     "A,b,x"));
@@ -992,6 +1035,29 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "const k: (typeof Array.length) extends object ? 'x' : string = 'x'; class F { static [k] = [7] } "
                         + "namespace F { export interface x {} } import V = F.x; export = V;",
                 "{}",
+                // The types of the library have their members, and the arguments that a program leaves out.
+                "const k: (Uint8Array) extends Uint8Array<ArrayBuffer> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "{}",
+                "const k: (TypedPropertyDescriptor<number>) extends TypedPropertyDescriptor<number> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
+                // Mapped types and patterns of strings follow TypeScript, too.
+                "type M<T> = { [K in keyof T]: T[K] }; const k: ([1]) extends M<[...1[], 2]> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "{}",
+                "type M<T> = { [K in keyof T]: T[K] }; const k: (symbol) extends keyof M<any> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
+                "const k: ('a') extends Uppercase<string> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "{}",
+                "const k: ('') extends `${string}${string}` ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
+                "const k: ('\\uFEFF12') extends `${number}` ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
                 // An inherited getter does not run for a name that is not known.
                 "import m = require('./m'); class B { static get z() { throw Error('read') } } "
                         + "class F extends B { static [m.k]() {} } namespace F { export interface z {} } "

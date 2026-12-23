@@ -28,6 +28,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::metadata::{TypeValues, intrinsic, parameter_type, property_type};
 use crate::decorators::{AccessorNames, accessor_name};
+use crate::transpile::es_decorators::UsedHelpers;
 use crate::transpile::key_annotations::KeyAnnotations;
 use crate::type_only::value_expr;
 
@@ -103,14 +104,15 @@ pub(super) fn annotated_types<'a>(
   types
 }
 
-/// Makes the calls of all decorators. Returns the variables for the keys of members by the positions of the keys.
+/// Makes the calls of all decorators. Returns the variables for the keys of members by the positions of the keys, and the
+/// functions that the calls use.
 pub(in crate::transpile) fn collect(
   module: &mut Module,
   emit_metadata: bool,
   annotations: &KeyAnnotations,
   names: &AccessorNames,
   unresolved: SyntaxContext,
-) -> HashMap<BytePos, Ident> {
+) -> (HashMap<BytePos, Ident>, UsedHelpers) {
   let mut collector = Collector {
     annotations,
     keys: HashMap::new(),
@@ -118,7 +120,8 @@ pub(in crate::transpile) fn collect(
     types: emit_metadata.then(|| TypeValues::read(module, names, unresolved)),
   };
   module.visit_mut_with(&mut collector);
-  collector.keys
+  let helpers = collector.types.map(|types| types.helpers);
+  (collector.keys, helpers.unwrap_or_default())
 }
 
 struct Collector<'a> {

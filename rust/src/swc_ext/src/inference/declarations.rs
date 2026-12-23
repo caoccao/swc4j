@@ -37,6 +37,7 @@ use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
 use super::indexes::Indexes;
 use super::lists::Tail;
 use super::narrowing::FINAL;
+use super::signatures::SignatureKind;
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
@@ -501,6 +502,8 @@ impl<'a> Shape<'a> {
   /// nothing if the key is not known.
   pub fn insert_key(&mut self, key: &Type, field: Field<'a>) -> Option<Option<Atom>> {
     let (name, number) = match key {
+      // The object only has this property with another version of the library.
+      key if key.is_recent() => return Some(None),
       Type::Literal(value, _) if let Some(name) = value.name() => {
         (name, value.is_number().then_some(NumberKey::Number))
       }
@@ -619,6 +622,10 @@ pub(crate) struct AliasOrigin {
   pub args: Vec<Option<Type>>,
   /// The origin of the type that the declaration of the alias names, e.g. of `Record<T, 1>` in `type A<T> = Record<T, 1>`.
   pub inner: Option<Rc<AliasOrigin>>,
+  /// Whether the type has the properties of its only type parameter, e.g. `{ [K in keyof T]: T[K] }`.
+  pub is_copy: bool,
+  /// Whether it is a mapped type for `keyof` a type parameter. It keeps its first alias.
+  pub is_homomorphic: bool,
   /// Whether the type has its type parameters only as types of members, so that the members tell everything.
   pub is_plain: bool,
   pub name: Id,
@@ -664,6 +671,9 @@ pub(crate) struct Inference<'a> {
   pub(super) runtime_types: HashMap<(usize, usize), super::metadata::RuntimeType>,
   /// The type parameters such as `const T`, and whether an array for one of them can change.
   pub(super) const_params: HashMap<Id, bool>,
+  /// How often the arguments of two types of the library were compared.
+  #[cfg(test)]
+  pub(super) compared_types: usize,
   depth: usize,
   /// The scope of the type `{}`.
   pub(super) empty_object: Option<usize>,
@@ -678,11 +688,27 @@ pub(crate) struct Inference<'a> {
   initial: HashMap<Id, Option<Type>>,
   /// Whether the current declaration needs too much work.
   is_exhausted: bool,
+  /// Whether a value is compared with a part of an intersection. TypeScript asks for a common property only with all parts
+  /// together, however deep the current types are in this part.
+  pub(super) is_target_part: bool,
+  /// The classes that share their name with an interface, by the scope of the interface.
+  pub merged_classes: HashMap<usize, usize>,
+  /// The types of the objects of such classes, if they have type parameters.
+  pub merged_instances: HashSet<usize>,
   /// Whether something nests too deeply in the current declaration.
   is_too_deep: bool,
   /// The generic types with an argument that is not known. The same one can stand for different types.
   pub(super) unclear: HashSet<Type>,
+  /// The scope around the declarations of the library.
+  pub(super) library_block: Option<usize>,
+  /// The types of the objects from the library.
+  pub(super) library_objects: HashMap<usize, Rc<super::library_types::LibraryType>>,
+  /// The interfaces of the library by their names and arguments.
+  pub(super) library_types: HashMap<(Atom, Vec<Option<Type>>), Rc<super::library_types::LibraryType>>,
   nesting: usize,
+  /// The generic aliases that made unions, by the addresses of their members. The unions stay here, so that no other one
+  /// can have the same address.
+  pub(super) union_origins: HashMap<usize, (Rc<[Type]>, Rc<AliasOrigin>)>,
   /// The types of the parts of a destructured value.
   parts: HashMap<usize, HashMap<usize, Option<Type>>>,
   signatures: HashMap<usize, Vec<usize>>,
@@ -951,7 +977,7 @@ impl<'a> Symbols<'a> {
     let work = std::mem::replace(&mut self.inference.work, MAX_WORK);
     let is_exhausted = std::mem::replace(&mut self.inference.is_exhausted, false);
     self.inference.depth += 1;
-    let (value, origin) = self.track(read);
+    let (value, origin) = self.track(|symbols| symbols.with_whole_targets(read));
     self.inference.origin = origin;
     self.inference.depth -= 1;
     self.inference.work = work;
@@ -959,6 +985,14 @@ impl<'a> Symbols<'a> {
       self.inference.forget(start);
     }
     self.inference.is_exhausted = is_exhausted;
+    value
+  }
+
+  /// Reads a type that has nothing to do with the current comparison.
+  pub(super) fn with_whole_targets<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+    let parent = std::mem::replace(&mut self.inference.is_target_part, false);
+    let value = read(self);
+    self.inference.is_target_part = parent;
     value
   }
 
@@ -1515,30 +1549,38 @@ impl<'a> Symbols<'a> {
         Property::Missing => self.member(primitive, name),
         Property::Unknown => None,
       },
-      Type::Function(_) => function_member(name),
+      Type::Function(_) => self.function_member(name, SignatureKind::Call),
       Type::Global(global) => self.global_member(global, name),
+      Type::Library(library) => {
+        let scope = self.library_object(library)?;
+        match self.find_property(scope, name) {
+          Property::Known(ty) => Some(ty),
+          _ => None,
+        }
+      }
       Type::Object(scope) => self.property(*scope, name),
-      Type::Library(_) | Type::Parameter(_) | Type::Unknown => None,
+      Type::Parameter(_) | Type::Unknown => None,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
         Type::union(types)
       }
       ty if ty.is_nullish() => None,
-      ty @ (Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => {
-        let base = ty.base();
-        if base == Type::String && is_numeric(name) {
-          return Some(Type::String);
-        }
-        Some(self.primitive_member(&base, name))
-      }
-      Type::BigInt
-      | Type::Enum(_)
+      ty @ (Type::BigInt
+      | Type::Literal(..)
       | Type::Method(..)
-      | Type::NonPrimitive
-      | Type::Opaque(_)
-      | Type::Other
+      | Type::Number
+      | Type::String
       | Type::Symbol
-      | Type::Unique(_) => Some(Type::Other),
+      | Type::Template(_)
+      | Type::Unique(_)) => {
+        let scope = self.object_of(ty)?;
+        match self.find_property(scope, name) {
+          Property::Known(ty) => Some(ty),
+          Property::Missing => Some(Type::Other),
+          Property::Unknown => None,
+        }
+      }
+      Type::Enum(_) | Type::Mapping(_) | Type::NonPrimitive | Type::Opaque(_) | Type::Other => Some(Type::Other),
     }
   }
 
@@ -1579,6 +1621,12 @@ impl<'a> Symbols<'a> {
         return member;
       }
     }
+    if name == "prototype"
+      && let Some(instance) = self.inference.instances.get(&scope).copied()
+    {
+      let is_generic = self.inference.class_params.contains_key(&scope);
+      return Some((!is_generic).then_some(Type::Object(instance)));
+    }
     let key = (scope, name.clone());
     if let Some(id) = self.inference.exported.get(&key).cloned() {
       return Some(self.declared(&id));
@@ -1610,7 +1658,8 @@ impl<'a> Symbols<'a> {
           _ => return None,
         };
         match ty {
-          Type::Object(object) => Some(object),
+          ty @ (Type::Global(_) | Type::Library(_)) => symbols.library_base(&ty),
+          Type::Object(object) => symbols.library_base(&ty).or(Some(object)),
           _ => None,
         }
       }),
@@ -1657,6 +1706,14 @@ impl<'a> Symbols<'a> {
         continue;
       }
       if let Some(ty) = self.own_property(scope, name) {
+        // Such a method returns `this`, which is no longer the array itself.
+        let returns_this = matches!(name.as_str(), "copyWithin" | "fill" | "sort");
+        if returns_this && visited.len() > 1 && matches!(ty, Some(Type::Method(..))) {
+          let element = self.element(&Type::Object(scope));
+          let library = self.library_interface("Array", &[element]).map(Type::Library);
+          let base = library.and_then(|library| self.library_base(&library));
+          return base.map_or(Property::Unknown, |base| self.find_property(base, name));
+        }
         return ty.map_or(Property::Unknown, Property::Known);
       }
       is_callable |= self.inference.is_callable(scope);
@@ -1671,7 +1728,7 @@ impl<'a> Symbols<'a> {
       if shape.kind == Kind::Intersection {
         return self.shared_property(scope, name);
       }
-      is_closed &= shape.kind != Kind::Class;
+      is_closed &= shape.kind != Kind::Class || self.has_all_members(scope);
       for index in (0..shape.bases.len()).rev() {
         let Some(base) = self.base(scope, index) else {
           return Property::Unknown;
@@ -1685,15 +1742,34 @@ impl<'a> Symbols<'a> {
         property => return property,
       }
     }
-    if is_callable && super::library::is_function_member(name) {
-      return Property::Known(function_member(name).unwrap_or(Type::Other));
+    if is_callable {
+      let kind = match self.signatures_of(&Type::Object(scope), SignatureKind::Call) {
+        Some(signatures) if signatures.is_empty() => SignatureKind::Construct,
+        _ => SignatureKind::Call,
+      };
+      if let Some(ty) = self.function_member(name, kind) {
+        return Property::Known(ty);
+      }
     }
     if super::library::is_object_member(name) {
       Property::Known(self.object_member(name))
+    } else if !self.inference.library_objects.is_empty() && self.is_recent_member(visited, name) {
+      Property::Unknown
     } else if is_closed {
       Property::Missing
     } else {
       Property::Unknown
+    }
+  }
+
+  /// Whether a class or the type of its objects has no members that something else declares, such as a namespace or an
+  /// interface with the same name.
+  pub(super) fn has_all_members(&self, scope: usize) -> bool {
+    let is_instance = self.inference.shapes.get(&scope).is_some_and(|shape| shape.is_instance);
+    if is_instance {
+      !self.inference.merged_instances.contains(&scope)
+    } else {
+      self.inference.instances.contains_key(&scope) && !self.is_namespace(scope)
     }
   }
 
@@ -1708,7 +1784,9 @@ impl<'a> Symbols<'a> {
     let is_index = is_numeric(name);
     let mut is_indexed = false;
     let mut is_declared = false;
-    for scope in self.lineage(scope) {
+    let scopes = self.lineage(scope);
+    let is_recent = !self.inference.library_objects.is_empty() && self.is_recent_member(scopes.iter().copied(), name);
+    for scope in scopes {
       let Some(shape) = self.inference.shapes.get(&scope) else {
         is_declared = true;
         continue;
@@ -1720,7 +1798,11 @@ impl<'a> Symbols<'a> {
       is_declared |= Self::built_in_member(shape, scope, name).is_some();
     }
     if is_indexed {
-      return Property::Missing;
+      return if is_recent {
+        Property::Unknown
+      } else {
+        Property::Missing
+      };
     }
     match self.find_property(scope, name) {
       // This is a member of all objects.
@@ -2272,10 +2354,14 @@ impl<'a> Symbols<'a> {
 
   /// The only name that a computed key can have, also the one of a symbol.
   pub(crate) fn key_name(&mut self, block: usize, expr: &'a Expr) -> Option<Atom> {
-    match self.request(|symbols| symbols.expression_type(block, expr))? {
-      ty if ty.is_recent() => None,
-      Type::Literal(value, _) => value.name(),
-      Type::Unique(symbol) => Some(symbol.name()),
+    let members = self.request(|symbols| {
+      let ty = symbols.expression_type(block, expr)?;
+      Some(symbols.expand(&ty))
+    })?;
+    match members.as_slice() {
+      [ty] if ty.is_recent() => None,
+      [Type::Literal(value, _)] => value.name(),
+      [Type::Unique(symbol)] => Some(symbol.name()),
       _ => None,
     }
   }
@@ -2515,15 +2601,6 @@ pub(crate) fn pattern_annotation(pat: &Pat) -> Option<&TsType> {
     _ => return None,
   };
   annotation.as_ref().map(|annotation| &*annotation.type_ann)
-}
-
-/// The members of each function.
-pub(super) fn function_member(name: &str) -> Option<Type> {
-  match name {
-    "length" => Some(Type::Number),
-    "name" => Some(Type::String),
-    _ => None,
-  }
 }
 
 fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {

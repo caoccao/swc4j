@@ -28,8 +28,9 @@ use swc_common::{BytePos, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
+use crate::local_declarations::local_declarations;
 use crate::skipped_lines::skip_space;
-use crate::symbols::{LocalDeclaration, MemberName, Symbols, member_name};
+use crate::symbols::{MemberName, Symbols, member_name};
 
 /// The invalid decorators, of all the ones that start at some positions.
 pub(crate) fn invalid_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
@@ -181,19 +182,17 @@ impl DecoratorChecks {
 
 /// Finds out which names the computed keys of accessors stand for, such as the one of a constant or a symbol.
 fn accessor_names(module: &Module, classes: &[DecoratedAccessors], unresolved: SyntaxContext) -> AccessorNames {
-  let has_entity = |class: &DecoratedAccessors| {
-    let is_entity = |accessor: &Accessor| matches!(member_name(&accessor.key), MemberName::Entity(_));
-    class.accessors.iter().any(is_entity)
-  };
-  if !classes.iter().any(has_entity) {
+  let keys = classes.iter().flat_map(|class| &class.accessors);
+  let roots = keys.filter_map(|accessor| match member_name(&accessor.key) {
+    MemberName::Entity(key) => entity_root(key),
+    _ => None,
+  });
+  let roots: Vec<_> = roots.map(Ident::to_id).collect();
+  if roots.is_empty() {
     return Default::default();
   }
-  let mut declarations = Declarations::default();
-  module.visit_with(&mut declarations);
-  let mut symbols = Symbols::new(&module.body, unresolved);
-  for (namespace, declaration) in &declarations.found {
-    symbols.local_declaration(*namespace, declaration);
-  }
+  let declarations = local_declarations(module, roots);
+  let mut symbols = Symbols::with_local_declarations(&module.body, unresolved, &declarations);
   let mut names = HashMap::new();
   for class in classes {
     let block = class.namespace.and_then(|body| symbols.namespace_block(body));
@@ -206,6 +205,18 @@ fn accessor_names(module: &Module, classes: &[DecoratedAccessors], unresolved: S
     }
   }
   names
+}
+
+/// The first name of a key such as `K.b`.
+fn entity_root(mut key: &Expr) -> Option<&Ident> {
+  loop {
+    key = match key {
+      Expr::Ident(id) => return Some(id),
+      Expr::Member(member) => &member.obj,
+      Expr::OptChain(chain) => &chain.base.as_member()?.obj,
+      _ => return None,
+    };
+  }
 }
 
 /// The name of a member, if it is known.
@@ -243,84 +254,6 @@ struct Accessor {
 struct DecoratedAccessors {
   accessors: Vec<Accessor>,
   namespace: Option<Span>,
-}
-
-/// The declarations in functions that a key can use, and the namespaces around them.
-#[derive(Default)]
-struct Declarations {
-  found: Vec<(Option<Span>, LocalDeclaration)>,
-  in_function: bool,
-  namespace: Option<Span>,
-}
-
-impl Declarations {
-  fn with_function(&mut self, visit: impl FnOnce(&mut Self)) {
-    let parent = std::mem::replace(&mut self.in_function, true);
-    visit(self);
-    self.in_function = parent;
-  }
-
-  fn add_param(&mut self, pat: &Pat) {
-    self.found.push((self.namespace, LocalDeclaration::Param(pat.clone())));
-  }
-}
-
-impl Visit for Declarations {
-  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
-    arrow.params.iter().for_each(|pat| self.add_param(pat));
-    self.with_function(|this| arrow.visit_children_with(this));
-  }
-
-  fn visit_constructor(&mut self, constructor: &Constructor) {
-    let params = constructor.params.iter().map(LocalDeclaration::of_param);
-    self.found.extend(params.map(|param| (self.namespace, param)));
-    self.with_function(|this| constructor.visit_children_with(this));
-  }
-
-  fn visit_function(&mut self, function: &Function) {
-    function.params.iter().for_each(|param| self.add_param(&param.pat));
-    self.with_function(|this| function.visit_children_with(this));
-  }
-
-  fn visit_static_block(&mut self, block: &StaticBlock) {
-    self.with_function(|this| block.visit_children_with(this));
-  }
-
-  fn visit_stmt(&mut self, stmt: &Stmt) {
-    if self.in_function
-      && let Stmt::Decl(decl) = stmt
-    {
-      let declaration = match decl {
-        Decl::Class(class) => Some(static_members(class).into()),
-        Decl::TsEnum(_) | Decl::TsInterface(_) | Decl::TsTypeAlias(_) | Decl::Var(_) => Some(stmt.clone()),
-        _ => None,
-      };
-      let declaration = declaration.map(|stmt| (self.namespace, LocalDeclaration::Stmt(stmt)));
-      self.found.extend(declaration);
-    }
-    stmt.visit_children_with(self);
-  }
-
-  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
-    let parent = self.namespace.replace(body.span);
-    body.visit_children_with(self);
-    self.namespace = parent;
-  }
-}
-
-/// A class with only the static fields, which are the members that can be the key of another class.
-fn static_members(class: &ClassDecl) -> Decl {
-  let is_static = |member: &&ClassMember| matches!(member, ClassMember::ClassProp(prop) if prop.is_static);
-  let body = class.class.body.iter().filter(is_static).cloned();
-  Decl::Class(ClassDecl {
-    class: Box::new(Class {
-      body: body.collect(),
-      super_class: class.class.super_class.clone(),
-      ..Default::default()
-    }),
-    declare: class.declare,
-    ident: class.ident.clone(),
-  })
 }
 
 struct UnsupportedDecorators {

@@ -4391,3 +4391,401 @@ fn test_alias_keys_with_letter_case() {
     }
   }
 }
+
+/// The types of the ES2022 library have the members and the signatures that TypeScript declares for them.
+#[test]
+fn test_alias_keys_with_members_of_library_types() {
+  let declarations =
+    "interface P extends Promise<1> {} class E extends Error { a = 1 } declare function f<T>(a: T): T[];";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("Uint8Array", "Uint8Array<ArrayBufferLike>"),
+        ("IteratorObject<1>", "IteratorObject<1, unknown>"),
+        ("Iterable<1>", "Iterable<number>"),
+        ("TypedPropertyDescriptor<1>", "TypedPropertyDescriptor<1>"),
+        ("Promise<1>", "PromiseLike<number>"),
+        ("WeakSet<{ a: 1 }>", "WeakSet<{}>"),
+        ("WeakSet<{}>", "WeakSet<{ a: 1 }>"),
+        ("Map<1, 2>", "Map<number, number>"),
+        ("Map<1, 2>", "ReadonlyMap<1, 2>"),
+        ("Set<1>", "ReadonlySet<number>"),
+        ("Set<1>", "Iterable<1>"),
+        ("string[]", "Iterable<string>"),
+        ("string", "Iterable<string>"),
+        ("string[]", "ArrayLike<string>"),
+        ("number", "Number"),
+        ("1", "{ toFixed(a?: number): string }"),
+        ("P", "Promise<1>"),
+        ("E", "Error"),
+        ("RangeError", "Error"),
+        ("Error", "RangeError"),
+        ("AggregateError", "Error"),
+        ("Error", "{ message: string }"),
+        ("typeof Map", "Function"),
+        ("() => 1", "Function"),
+        ("typeof Promise", "new (...a: any[]) => any"),
+        ("ClassDecorator", "(...a: any[]) => any"),
+        ("Object", "ErrorOptions"),
+        ("{}", "ErrorOptions"),
+        (r#"Date["getTime"]"#, "() => number"),
+        (r#"RegExp["exec"]"#, "(a: string) => string[] | null"),
+        ("RegExpMatchArray", "string[]"),
+        (r#"Partial<Error>["name"]"#, "string | undefined"),
+        (r#"Pick<Error, "name">"#, "{ name: string }"),
+        ("Error", r#"Pick<Error, "name">"#),
+        ("ReturnType<typeof Array.from>", "any[]"),
+        ("ReturnType<typeof Object.entries>", "[string, any][]"),
+        ("ReturnType<typeof String.raw>", "string"),
+        ("ReturnType<typeof f>", "unknown[]"),
+        ("Parameters<typeof parseInt>", "[string, number?]"),
+        ("InstanceType<typeof Date>", "Date"),
+        ("{ a: { b: 1 } }", "{ a: { b: 1 } } & { a: { c?: 1 } }"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("Uint8Array", "Uint8Array<ArrayBuffer>"),
+        ("DataView", "DataView<ArrayBuffer>"),
+        ("IteratorObject<1>", "IteratorObject<1, number>"),
+        ("TypedPropertyDescriptor<1>", "TypedPropertyDescriptor<number>"),
+        ("Promise<1>", "Promise<2>"),
+        ("PromiseLike<1>", "Promise<1>"),
+        ("WeakSet<{ a: 1 }>", "WeakSet<{ b: 1 }>"),
+        ("ReadonlyMap<1, 2>", "Map<1, 2>"),
+        ("Number", "number"),
+        ("1", "{ toFixed(): number }"),
+        ("P", "Promise<2>"),
+        ("Error", "E"),
+        ("Error", "AggregateError"),
+        ("Error", "{ message: number }"),
+        ("typeof Math", "Function"),
+        ("number[]", "Function"),
+        ("Function", "() => 1"),
+        ("typeof BigInt", "new (...a: any[]) => any"),
+        ("ClassDecorator", "new (...a: any[]) => any"),
+        ("object", "{ [k: string]: string }"),
+        ("{ b: 1 }", "ErrorOptions"),
+        (r#"Date["getTime"]"#, "() => string"),
+        ("string[]", "RegExpMatchArray"),
+        (r#"Partial<Error>["name"]"#, "string"),
+        ("ReturnType<typeof f>", "string[]"),
+        ("Parameters<typeof parseInt>", "[string]"),
+        ("InstanceType<typeof Map>", "Map<1, 2>"),
+        ("InstanceType<typeof RangeError>", "string"),
+        ("{ then: 1 }", "PromiseLike<any>"),
+        ("ArrayBuffer", "SharedArrayBuffer"),
+        ("Int8Array", "Uint8Array"),
+        ("{ a: { b: 1 } }", "{ a: { c?: 1 } }"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// The keys of a type of the library, and the ones of the object for a primitive value.
+#[test]
+fn test_alias_keys_with_keys_of_library_types() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("keyof Error", "string"),
+        ("keyof PromiseLike<1>", r#""then""#),
+        ("typeof Symbol.toStringTag", "keyof Promise<1>"),
+        ("keyof number", "string"),
+        (r#""toFixed""#, "keyof number"),
+        ("number", "keyof string"),
+        (
+          "keyof (string | number)",
+          r#""toString" | "valueOf" | "toLocaleString""#,
+        ),
+        ("keyof IteratorReturnResult<1>", r#""done" | "value""#),
+        (r#""size""#, "keyof Map<1, 2>"),
+        ("keyof typeof parseInt", "never"),
+        (r#""prototype""#, "keyof typeof Date"),
+        ("keyof null", "never"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("keyof Promise<1>", "string"),
+        ("keyof number", r#""toFixed""#),
+        ("keyof string", "string"),
+        (r#""length""#, "keyof (string | number)"),
+        ("keyof Uint8Array", "string"),
+        ("keyof Map<1, 2>", "string"),
+        (r#""add""#, "keyof ReadonlySet<1>"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// TypeScript compares the arguments of a mapped type, also after a union or a primitive type took its place.
+#[test]
+fn test_alias_keys_with_mapped_any_and_unions() {
+  let declarations = "type M<T> = { [K in keyof T]: T[K] }; type B<T> = M<T>; type N<T> = { [K in keyof T]: T[K] }; type R<T> = { [K in keyof T]-?: T[K] }; type U<T> = T | 1;";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("M<any>", "M<1 | 2>"),
+        ("M<any>", "M<number | string>"),
+        ("M<any>", "M<{ a: 1 } | 1>"),
+        ("M<any>", "M<{ a: 1 }>"),
+        ("M<any>", "B<1 | 2>"),
+        ("B<any>", "M<{ a: 1 }>"),
+        ("Partial<any>", "Partial<1 | 2>"),
+        ("M<{ a: 1; b: 2 }>", "M<{ a: 1 } | { b: 2 }>"),
+        ("U<1>", "U<2>"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("M<any>", "1 | 2"),
+        ("M<any>", "{ a: 1 }"),
+        ("M<any>", "N<1 | 2>"),
+        ("B<any>", "N<{ a: 1 }>"),
+        ("Partial<any>", "Readonly<1 | 2>"),
+        ("M<1 | 2>", "M<any>"),
+        ("U<2>", "U<1>"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// The keys of a mapped type are the ones that it declares, and a new name `string` also has the numbers.
+#[test]
+fn test_alias_keys_with_domains_of_mapped_types() {
+  let declarations =
+    "type M<T> = { [K in keyof T]: T[K] }; type A<T> = { [K in keyof T as K]: T[K] }; interface I { [k: string]: 1 }";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("symbol", "keyof M<any>"),
+        ("number", "keyof M<any>"),
+        ("0", "keyof M<any>"),
+        (r#""a""#, "keyof M<any>"),
+        ("symbol", "keyof Partial<any>"),
+        ("number", "keyof A<any>"),
+        ("keyof M<unknown>", "never"),
+        ("number", r#"keyof { [K in "a" as string]: 1 }"#),
+        ("number", "keyof { [K in string as K]: 1 }"),
+        ("number", "keyof A<I>"),
+        ("number", "keyof M<I>"),
+        ("symbol", r#"keyof { [K in "a" as string | symbol]: 1 }"#),
+        ("{ a: 1 }", "M<any>"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("keyof M<any>", "string | number"),
+        ("symbol", "keyof A<any>"),
+        ("number", "keyof { [K in string]: 1 }"),
+        ("number", r#"keyof { [K in "a" as string | symbol]: 1 }"#),
+        ("number", r#"keyof { [K in "a" as `b${string}`]: 1 }"#),
+        ("number", "keyof Record<string, 1>"),
+        ("M<any>", "{ a: 1 }"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// The elements after a rest element have no known position, but each of them stays required.
+#[test]
+fn test_alias_keys_with_mapped_tuples() {
+  let declarations = "type M<T> = { [K in keyof T]: T[K] }; type K<T> = { [P in keyof T]: P }; type O<T> = { [P in keyof T]?: T[P] }; type R<T> = { [P in keyof T]-?: T[P] };";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("[2]", "M<[...1[], 2]>"),
+        ("[1, 1, 2]", "M<[...1[], 2]>"),
+        ("M<[...1[], 2]>", "[...1[], 2]"),
+        ("M<[1, ...2[], 1]>", "[1, ...2[], 1]"),
+        ("[1, ...2[], 1]", "M<[1, ...2[], 1]>"),
+        ("K<[1, ...2[], 1]>", r#"["0", ...number[], number]"#),
+        ("K<[1, 2]>", r#"["0", "1"]"#),
+        ("O<[1, ...2[]]>", "[1?, ...(2 | undefined)[]]"),
+        ("R<[1, ...(2 | undefined)[], 1]>", "[1, ...2[], 1]"),
+        ("Readonly<[...1[], 2]>", "readonly [...1[], 2]"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("[1]", "M<[...1[], 2]>"),
+        ("[1, 2, 2]", "M<[1, ...2[], 1]>"),
+        ("K<[1, ...2[], 1]>", r#"["0", ...string[]]"#),
+        ("O<[1, ...2[]]>", "[1, ...2[]]"),
+        ("Readonly<[...1[], 2]>", "[...1[], 2]"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// The generic types for the case of letters also describe strings that are not known.
+#[test]
+fn test_alias_keys_with_string_cases() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        (r#""A""#, "Uppercase<string>"),
+        (r#""1""#, "Uppercase<string>"),
+        (r#""""#, "Uppercase<string>"),
+        (r#""É""#, "Uppercase<string>"),
+        (r#""Ab""#, "Capitalize<string>"),
+        (r#""aB""#, "Uncapitalize<string>"),
+        ("Uppercase<string>", "string"),
+        ("Uppercase<`a${string}`>", "`A${Uppercase<string>}`"),
+        (r#""AB""#, "Uppercase<`a${string}`>"),
+        (r#""A""#, "Uppercase<Lowercase<string>>"),
+        ("Capitalize<`${string}b`>", "`${Capitalize<string>}b`"),
+        (r#""X-a""#, "`${Uppercase<string>}-${Lowercase<string>}`"),
+        (r#""1E5""#, "Uppercase<`${number}`>"),
+        (r#"Uppercase<string> & "a""#, "never"),
+        (r#"Uppercase<string> & "A""#, r#""A""#),
+        (r#"({ [s: Uppercase<string>]: 1 } & { [n: number]: 2 })["1"]"#, "never"),
+        (r#"({ [s: Uppercase<string>]: 1 } & { [n: number]: 2 })["A"]"#, "1"),
+        (r#"{ [s: Uppercase<string>]: 1; [k: string]: 1 | 2 }["A"]"#, "1"),
+        ("{ a: 2 }", "{ [s: Uppercase<string>]: 1 }"),
+        ("1", "Uppercase<any>"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        (r#""a""#, "Uppercase<string>"),
+        (r#""é""#, "Uppercase<string>"),
+        (r#""ß""#, "Uppercase<string>"),
+        (r#""ab""#, "Capitalize<string>"),
+        (r#""aB""#, "Lowercase<string>"),
+        ("string", "Uppercase<string>"),
+        ("Uppercase<string>", "Lowercase<string>"),
+        (r#""Ab""#, "Uppercase<`a${string}`>"),
+        (r#""x-a""#, "`${Uppercase<string>}-${Lowercase<string>}`"),
+        (r#""1e5""#, "Uppercase<`${number}`>"),
+        (r#"{ [s: Uppercase<string>]: 1; [k: string]: 1 | 2 }["a"]"#, "1"),
+        ("{ A: 2 }", "{ [s: Uppercase<string>]: 1 }"),
+        ("number", "Uppercase<any>"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// A template that only has strings is a string.
+#[test]
+fn test_alias_keys_with_adjacent_placeholders() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("string", "`${string}${string}`"),
+        (r#""""#, "`${string}${string}`"),
+        (r#""""#, "`${string}${string}${string}`"),
+        ("string", "`${string}${string}${string}`"),
+        (r#""a1""#, "`${string}${number}`"),
+        (r#""a""#, "`${any}${string}`"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("string", "`${string}-${string}`"),
+        (r#""""#, "`${string}${number}`"),
+        (r#""1""#, "`${string}${number}`"),
+        (r#""""#, "`${any}${string}`"),
+        ("string", "`${any}${string}`"),
+        ("{ a: 2 }", "{ [k: `${string}${string}`]: 1 }"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// A template accepts the texts that JavaScript converts to a finite number, with its own rules for whitespace.
+#[test]
+fn test_alias_keys_with_numbers_in_templates() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        (r#""\uFEFF12""#, "`${number}`"),
+        (r#""12\u2029""#, "`${number}`"),
+        (r#"" 12 ""#, "`${number}`"),
+        (r#"" ""#, "`${number}`"),
+        (r#""0x1F""#, "`${number}`"),
+        (r#""-0e1""#, "`${number}`"),
+        (r#"{ "\u0085": 1 }"#, "{ [k: `${number}`]: 2 }"),
+        (r#""\u20281""#, "`${bigint}`"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        (r#""\u0085""#, "`${number}`"),
+        (r#""\u008512""#, "`${number}`"),
+        (r#""\u200B1""#, "`${number}`"),
+        (r#""""#, "`${number}`"),
+        (r#""1 2""#, "`${number}`"),
+        (r#""-0x1""#, "`${number}`"),
+        (r#""Infinity""#, "`${number}`"),
+        (r#"{ "\uFEFF12": 1 }"#, "{ [k: `${number}`]: 2 }"),
+        (r#"" 1""#, "`${bigint}`"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}

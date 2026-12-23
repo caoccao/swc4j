@@ -613,7 +613,7 @@ fn run_passes(
     accessor_names = checks.accessor_names;
   }
   let key_annotations = KeyAnnotations::new(annotations, comments);
-  let legacy_keys = legacy_decorators.map(|emit_metadata| {
+  let legacy_calls = legacy_decorators.map(|emit_metadata| {
     module.visit_mut_with(&mut AmbientDecorators::default());
     super::legacy_decorators::collect(
       &mut module,
@@ -804,12 +804,14 @@ fn run_passes(
   if options.decorators != DecoratorsTranspileOption::None {
     // The types are gone, so that everything before this point knows the original classes. The transform moves their
     // parts, where they could be valid.
+    let (legacy_keys, helpers) = legacy_calls.unzip();
     if legacy_keys.is_none() {
       super::output_syntax::check_lowered_classes(&program, is_strict, source)?;
     }
     let settings = super::es_decorators::Settings {
       annotations: key_annotations,
       evaluated: host_names.evaluated().clone(),
+      helpers: helpers.unwrap_or_default(),
       is_module: is_strict,
       legacy_keys,
       unresolved,

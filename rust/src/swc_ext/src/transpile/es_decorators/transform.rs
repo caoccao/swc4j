@@ -41,6 +41,8 @@ pub(in crate::transpile) struct Settings {
   pub annotations: KeyAnnotations,
   /// The names in strings that a direct `eval()` can use.
   pub evaluated: HashSet<Atom>,
+  /// The functions that the calls of legacy decorators use.
+  pub helpers: UsedHelpers,
   /// Whether all code has strict mode.
   pub is_module: bool,
   /// The variables for the keys of members with legacy decorators, if the classes have such ones.
@@ -59,6 +61,7 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
   let Settings {
     annotations,
     evaluated,
+    helpers,
     is_module,
     legacy_keys,
     unresolved,
@@ -69,7 +72,7 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
     annotations,
     around: Around::default(),
     class_names: vec![],
-    helpers: UsedHelpers::default(),
+    helpers,
     is_module,
     is_reentrant: false,
     legacy_keys,
@@ -262,8 +265,9 @@ impl Classes {
       ident: ident.clone(),
       shared_name,
     };
-    if let Some(calls) = self.legacy_calls(class) {
+    if let Some(mut calls) = self.legacy_calls(class) {
       let ident = ident.take();
+      ident.iter().for_each(|id| calls.move_into(class, id));
       let class = match self.class(class.take(), value.clone()) {
         Lowered::Class(class) => ClassExpr { ident, class }.into(),
         Lowered::Value(value) => value,

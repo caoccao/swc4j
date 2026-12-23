@@ -33,24 +33,36 @@
 //! ```
 //!
 //! The loop stays the target of its labels, and `continue` still goes on with the update and the condition.
+//!
+//! The object of `for (const { x = class { ... } } of b)` can use the variables, too, but they never have a value there.
+//! If it does, a loop without iterations evaluates it with such variables:
+//!
+//! ```js
+//! {
+//!   let _items;
+//!   for (let [x] of (_items = b, [])) ;
+//!   for (const _item of _items) { const { x = class { ... } } = _item; ... }
+//! }
+//! ```
 
 use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
-use swc_ecma_utils::ExprFactory;
+use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::class::private_ident;
-use super::expressions::{assign, sequence};
-use super::scan::{OuterCode, is_lowered};
+use super::expressions::{assign, declare, sequence, without_name};
+use super::legacy_scopes::has_fixed_decorators;
+use super::scan::{OuterCode, is_lowered, mentions};
 
 /// The classes that some code evaluates.
 #[derive(Default)]
 struct Classes {
   /// Whether one of them changes at all.
   is_lowered: bool,
-  /// Whether one of them has a name of its own, which the calls of legacy decorators replace with a variable.
-  is_named: bool,
+  /// Whether the decorators of one of them use its name through a variable. See `legacy_scopes`.
+  uses_name: bool,
   /// Whether one of them waits or yields.
   is_waiting: bool,
 }
@@ -60,7 +72,7 @@ impl Classes {
   fn need_variables(is_legacy: bool, node: &impl VisitWith<Self>) -> bool {
     let mut classes = Self::default();
     node.visit_with(&mut classes);
-    classes.is_lowered && (classes.is_waiting || is_legacy && classes.is_named)
+    classes.is_lowered && (classes.is_waiting || is_legacy && classes.uses_name)
   }
 }
 
@@ -77,7 +89,7 @@ impl Visit for Classes {
   }
 
   fn visit_class_expr(&mut self, class: &ClassExpr) {
-    self.is_named |= class.ident.is_some();
+    self.uses_name |= has_fixed_decorators(class);
     class.visit_children_with(self);
   }
 
@@ -87,6 +99,27 @@ impl Visit for Classes {
 /// Moves the head of a loop into its body if it has such a class. Returns the variable that the function around the loop
 /// has to declare.
 pub(super) fn move_head(stmt: &mut Stmt, is_legacy: bool) -> Option<Ident> {
+  let mut target = &mut *stmt;
+  while let Stmt::Labeled(labeled) = target {
+    target = &mut labeled.body;
+  }
+  let scope = match target {
+    Stmt::ForIn(target) if Classes::need_variables(is_legacy, &target.left) => {
+      Scope::take(&target.left, &mut target.right)
+    }
+    Stmt::ForOf(target) if Classes::need_variables(is_legacy, &target.left) => {
+      Scope::take(&target.left, &mut target.right)
+    }
+    _ => None,
+  };
+  let next = move_loop_head(target, is_legacy);
+  if let Some(scope) = scope {
+    scope.wrap(stmt);
+  }
+  next
+}
+
+fn move_loop_head(stmt: &mut Stmt, is_legacy: bool) -> Option<Ident> {
   match stmt {
     Stmt::DoWhile(DoWhileStmt { span, test, body }) if Classes::need_variables(is_legacy, test) => {
       let next = private_ident("_next");
@@ -156,6 +189,65 @@ pub(super) fn move_head(stmt: &mut Stmt, is_legacy: bool) -> Option<Ident> {
       None
     }
     _ => None,
+  }
+}
+
+/// The object of a loop with the variables that have no value there.
+struct Scope {
+  items: Ident,
+  names: Vec<Ident>,
+  object: Expr,
+}
+
+impl Scope {
+  /// Takes the object of a loop if it can use the variables in the head.
+  fn take(left: &ForHead, object: &mut Expr) -> Option<Self> {
+    let ForHead::VarDecl(var) = left else { return None };
+    let names: Vec<Ident> = find_pat_ids(&var.decls);
+    if var.kind == VarDeclKind::Var || !names.iter().any(|name| mentions(&*object, name)) {
+      return None;
+    }
+    let items = private_ident("_items");
+    let object = std::mem::replace(object, items.clone().into());
+    Some(Self { items, names, object })
+  }
+
+  /// Evaluates the object in front of the loop and its labels.
+  fn wrap(self, stmt: &mut Stmt) {
+    let names = ArrayPat {
+      span: DUMMY_SP,
+      elems: self.names.into_iter().map(|name| Some(name.into())).collect(),
+      optional: false,
+      type_ann: None,
+    };
+    let declaration = VarDecl {
+      kind: VarDeclKind::Let,
+      decls: vec![VarDeclarator {
+        span: DUMMY_SP,
+        name: names.into(),
+        init: None,
+        definite: false,
+      }],
+      ..Default::default()
+    };
+    let nothing = ArrayLit {
+      span: DUMMY_SP,
+      elems: vec![],
+    };
+    let object = assign(self.items.clone(), without_name(self.object));
+    let evaluation = ForOfStmt {
+      span: DUMMY_SP,
+      is_await: false,
+      left: ForHead::VarDecl(Box::new(declaration)),
+      right: Box::new(sequence([object], nothing.into())),
+      body: Box::new(EmptyStmt { span: DUMMY_SP }.into()),
+    };
+    let items = declare(VarDeclKind::Let, [(self.items, None)]);
+    let block = BlockStmt {
+      stmts: vec![items, evaluation.into(), stmt.take()],
+      ..Default::default()
+    };
+    *stmt = block.into();
   }
 }
 

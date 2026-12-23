@@ -33,9 +33,9 @@ use super::declarations::{
 };
 use super::flow::address;
 use super::indexes::Indexes;
-use super::library_types::{LibraryType, constructor_type};
 use super::lists::{Element, ElementKind, Part};
 use super::signatures::SignatureKind;
+use super::templates::{StringCase, is_part_of};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, property_text};
 use crate::symbols::{Key, Symbols};
 use crate::type_only::entity_root;
@@ -103,7 +103,8 @@ impl<'a> Symbols<'a> {
       return ty;
     }
     let declaration = address(ty);
-    let (ty, origin) = self.track(|symbols| symbols.nested(|symbols| symbols.nested_type(block, ty)));
+    let (ty, origin) = self
+      .track(|symbols| symbols.with_whole_targets(|symbols| symbols.nested(|symbols| symbols.nested_type(block, ty))));
     if let Some(Type::Object(scope)) = &ty
       && let Some(shape) = self.inference.shapes.get_mut(scope)
       && shape.is_list()
@@ -181,6 +182,7 @@ impl<'a> Symbols<'a> {
       TsType::TsOptionalType(optional) => Type::optional(self.type_of(block, &optional.type_ann)),
       TsType::TsParenthesizedType(ty) => self.type_of(block, &ty.type_ann),
       TsType::TsTupleType(tuple) => self.tuple_type(block, tuple),
+      TsType::TsThisType(_) => self.type_argument(block, &("this".into(), Default::default()))?,
       TsType::TsTypeLit(literal) => {
         self.inference.spend()?;
         let mut shape = Shape::object();
@@ -231,30 +233,46 @@ impl<'a> Symbols<'a> {
 
   /// The type with a single name, which can be one of TypeScript itself.
   fn named_or_global_type(&mut self, block: usize, id: &Ident, args: Vec<Option<Type>>) -> Option<Type> {
-    if !self.is_unresolved(id) || !self.is_global_type(block, &id.sym) {
+    if !Self::is_library_name(id) && (!self.is_unresolved(id) || !self.is_global_type(block, &id.sym)) {
       return self.type_reference(block, id, args);
     }
     match self.type_argument(block, &id.to_id()) {
       Some(ty) => ty,
-      None => {
-        let ty = self.utility_type(&id.sym, &args)?;
-        // Without the names of the members, the type can be the argument itself.
-        if UTILITIES.contains(&&*id.sym)
-          && !args.contains(&Some(ty.clone()))
-          && let Type::Object(scope) = &ty
-          && let Some(shape) = self.inference.shapes.get_mut(scope)
-          && shape.kind == Kind::Object
-        {
-          shape.origin = Some(Rc::new(AliasOrigin {
-            args,
-            inner: None,
-            is_plain: false,
-            name: (id.sym.clone(), Default::default()),
-          }));
+      None => self.utility_with_origin(&id.sym, args),
+    }
+  }
+
+  /// A generic type of TypeScript, which remembers its arguments if it makes a new object.
+  fn utility_with_origin(&mut self, name: &Atom, args: Vec<Option<Type>>) -> Option<Type> {
+    let ty = self.utility_type(name, &args)?;
+    // Without the names of the members, the type can be the argument itself.
+    let is_argument = matches!(ty, Type::Object(_)) && args.contains(&Some(ty.clone()));
+    if UTILITIES.contains(&&**name) && !is_argument {
+      let origin = AliasOrigin {
+        args,
+        inner: None,
+        is_copy: false,
+        is_homomorphic: matches!(name.as_str(), "Partial" | "Readonly" | "Required"),
+        is_plain: false,
+        name: (name.clone(), Default::default()),
+      };
+      match &ty {
+        Type::Object(scope) => {
+          let shape = self.inference.shapes.get_mut(scope);
+          if let Some(shape) = shape.filter(|shape| shape.kind == Kind::Object) {
+            shape.origin = Some(Rc::new(origin));
+          }
         }
-        Some(ty)
+        Type::Union(types) => self.add_union_origin(types, origin),
+        _ => {}
       }
     }
+    Some(ty)
+  }
+
+  fn add_union_origin(&mut self, types: &Rc<[Type]>, origin: AliasOrigin) {
+    let origins = &mut self.inference.union_origins;
+    origins.insert(types.as_ptr() as usize, (types.clone(), Rc::new(origin)));
   }
 
   /// A scope in which each type parameter stands for itself.
@@ -433,7 +451,7 @@ impl<'a> Symbols<'a> {
           return self.instantiate(id.clone(), args, |symbols, args| {
             let scope = symbols.apply(block, params, args);
             let ty = symbols.type_of(scope, &alias.type_ann)?;
-            Some(symbols.with_origin(ty, block, &alias.type_ann, Some((id.clone(), args.to_vec()))))
+            Some(symbols.with_origin(ty, block, alias, Some((id.clone(), args.to_vec()))))
           });
         }
         let key = CacheKey::Alias(id.clone());
@@ -445,7 +463,7 @@ impl<'a> Symbols<'a> {
         let (ty, origin) = self.track(|symbols| {
           symbols.declaration(|symbols| {
             let ty = symbols.type_of(block, &alias.type_ann)?;
-            Some(symbols.with_origin(ty, block, &alias.type_ann, None))
+            Some(symbols.with_origin(ty, block, alias, None))
           })
         });
         self.inference.alias_types.insert(id.clone(), ty.clone());
@@ -454,6 +472,9 @@ impl<'a> Symbols<'a> {
       }
       TypeName::Interface(scope) => {
         let scope = *scope;
+        if let Some(class) = self.inference.merged_classes.get(&scope) {
+          return self.instance(*class, args);
+        }
         let declarations = self.inference.interfaces.get(&scope)?.clone();
         if declarations
           .iter()
@@ -484,16 +505,53 @@ impl<'a> Symbols<'a> {
 
   /// The type of an alias whose declaration describes an object. As in TypeScript, it belongs to this alias then, and no
   /// longer to one that the declaration uses.
-  fn with_origin(&mut self, ty: Type, block: usize, declared: &'a TsType, alias: Option<Instance>) -> Type {
-    if let (Type::Union(types), Some((name, args))) = (&ty, &alias)
-      && without_parens(declared).is_ts_mapped_type()
-    {
-      // Each member belongs to the alias with a part of the argument, which is not known here.
-      let types = types.iter().map(|ty| {
-        let alias = (name.clone(), vec![None; args.len()]);
-        self.with_origin(ty.clone(), block, declared, Some(alias))
-      });
-      return Type::Union(types.collect());
+  fn with_origin(&mut self, ty: Type, block: usize, decl: &'a TsTypeAliasDecl, alias: Option<Instance>) -> Type {
+    let declared = &*decl.type_ann;
+    let is_mapped = without_parens(declared).is_ts_mapped_type();
+    let known = match &ty {
+      Type::Object(scope) => self.inference.shapes.get(scope).and_then(|shape| shape.origin.clone()),
+      Type::Union(types) => {
+        let known = self.inference.union_origins.get(&(types.as_ptr() as usize));
+        known.map(|(_, origin)| origin.clone())
+      }
+      _ => return ty,
+    };
+    let is_union = matches!(ty, Type::Union(_));
+    if !is_mapped && known.is_some_and(|origin| origin.is_homomorphic) && (!is_union || alias.is_some()) {
+      return ty;
+    }
+    if let (Type::Union(types), None) = (&ty, &alias) {
+      // Another union with the same members.
+      return Type::Union(types.iter().cloned().collect());
+    }
+    if let (Type::Union(types), Some((name, args))) = (&ty, &alias) {
+      let mut types = types.clone();
+      let index = homomorphic_param(decl);
+      if is_mapped {
+        // Each member belongs to the alias with a part of the argument.
+        let parts = match index.and_then(|index| args.get(index)) {
+          Some(Some(arg)) => self.expand(arg),
+          _ => vec![],
+        };
+        let members = types.iter().enumerate().map(|(position, ty)| {
+          let mut args = vec![None; args.len()];
+          if let (Some(index), true) = (index, parts.len() == types.len()) {
+            args[index] = Some(parts[position].clone());
+          }
+          self.with_origin(ty.clone(), block, decl, Some((name.clone(), args)))
+        });
+        types = members.collect();
+      }
+      let origin = AliasOrigin {
+        args: args.clone(),
+        inner: None,
+        is_copy: is_copy(decl),
+        is_homomorphic: index.is_some(),
+        is_plain: is_plain(declared),
+        name: name.clone(),
+      };
+      self.add_union_origin(&types, origin);
+      return Type::Union(types);
     }
     let Type::Object(scope) = &ty else { return ty };
     let shape = self.inference.shapes.get(scope);
@@ -506,11 +564,12 @@ impl<'a> Symbols<'a> {
     let inner = shape.origin.clone();
     let shape = Shape {
       origin: alias.map(|(name, args)| {
-        let is_plain = is_plain(declared);
         Rc::new(AliasOrigin {
           args,
           inner,
-          is_plain,
+          is_copy: is_copy(decl),
+          is_homomorphic: homomorphic_param(decl).is_some(),
+          is_plain: is_plain(declared),
           name,
         })
       }),
@@ -562,10 +621,12 @@ impl<'a> Symbols<'a> {
     args: Option<&'a TsTypeParamInstantiation>,
   ) -> Option<Type> {
     match self.expression_type(block, base)? {
-      Type::Global(name) if name == "Array" => {
+      Type::Global(name) => {
         let args = self.type_list(block, args);
-        let element = args.into_iter().next().unwrap_or(Some(Type::Any));
-        Some(self.shape(Shape::array(element)))
+        if args.is_empty() {
+          return self.constructed_type(&name);
+        }
+        super::library_types::library_value(&name)?.then(|| self.utility_type(&name, &args))?
       }
       Type::Object(class) => self.class_instance(block, class, args),
       _ => None,
@@ -793,12 +854,15 @@ impl<'a> Symbols<'a> {
       let keys = self.expand(&keys);
       return self.mapped_object(block, mapped, Original::None, keys);
     };
-    let ty = self.type_of(block, object)?;
+    let mut ty = self.type_of(block, object)?;
+    if self.collection_type(&ty).is_some() {
+      ty = Type::Object(self.object_of(&ty)?);
+    }
     let is_direct = key_operand(constraint).is_some();
     let parameter = type_name(object).filter(|id| is_direct && self.type_argument(block, id).is_some());
     let Some(parameter) = parameter else {
       if is_direct {
-        return self.mapped_member(block, mapped, &ty, false);
+        return self.mapped_member(block, mapped, &ty, None);
       }
       // `P in K` with `K extends keyof T`. The order of the keys is not the one of the object.
       let keys = self.type_of(block, constraint)?;
@@ -815,11 +879,11 @@ impl<'a> Symbols<'a> {
         let types = members.iter().map(|member| {
           let scope = self.type_scope(block);
           self.bind_type(scope, parameter.clone(), Some(member.clone()));
-          self.mapped_member(scope, mapped, member, true)
+          self.mapped_member(scope, mapped, member, Some(&parameter))
         });
         types.collect()
       }
-      ty => vec![self.mapped_member(block, mapped, ty, true)],
+      ty => vec![self.mapped_member(block, mapped, ty, Some(&parameter))],
     };
     Type::union(types)
   }
@@ -830,9 +894,15 @@ impl<'a> Symbols<'a> {
     key_operand(constraint).or_else(|| key_operand(self.inference.constraints.get(&type_name(constraint)?)?))
   }
 
-  /// The mapped type for the keys of a type that is no union. `is_parameter` tells that a type parameter stands for the
-  /// type, which TypeScript then keeps if it is primitive.
-  fn mapped_member(&mut self, block: usize, mapped: &'a TsMappedType, ty: &Type, is_parameter: bool) -> Option<Type> {
+  /// The mapped type for the keys of a type that is no union. TypeScript keeps a primitive type that a type parameter
+  /// stands for.
+  fn mapped_member(
+    &mut self,
+    block: usize,
+    mapped: &'a TsMappedType,
+    ty: &Type,
+    parameter: Option<&Id>,
+  ) -> Option<Type> {
     let is_primitive = match ty {
       Type::BigInt
       | Type::Enum(_)
@@ -844,22 +914,33 @@ impl<'a> Symbols<'a> {
       | Type::Unique(_) => true,
       ty => ty.is_same(&Type::boolean()),
     };
+    if parameter.is_some() && (is_primitive || *ty == Type::NonPrimitive || ty.is_never()) {
+      return Some(ty.clone());
+    }
     match ty {
-      ty if is_parameter && (is_primitive || *ty == Type::NonPrimitive || ty.is_never()) => Some(ty.clone()),
-      Type::Any => self.mapped_object(block, mapped, Original::None, vec![Type::String]),
+      Type::Any => self.mapped_object(block, mapped, Original::Any, vec![Type::String]),
       Type::Function(_) | Type::NonPrimitive | Type::Unknown => {
         self.mapped_object(block, mapped, Original::None, vec![])
       }
       ty if ty.is_nullish() => self.mapped_object(block, mapped, Original::None, vec![]),
-      Type::Object(scope) => {
-        if self.inference.shapes.get(scope)?.is_list() {
-          return if is_parameter && mapped.name_type.is_none() {
-            self.mapped_list(block, mapped, *scope)
-          } else {
-            self.mapped_members(block, mapped)
-          };
-        }
-        let keys = self.keys(*scope)?;
+      Type::Object(scope) if self.inference.shapes.get(scope)?.is_list() => match parameter {
+        Some(parameter) if mapped.name_type.is_none() => self.mapped_list(block, mapped, *scope, parameter),
+        _ => self.mapped_members(block, mapped),
+      },
+      Type::BigInt
+      | Type::Global(_)
+      | Type::Library(_)
+      | Type::Literal(..)
+      | Type::Number
+      | Type::Object(_)
+      | Type::String
+      | Type::Symbol
+      | Type::Template(_)
+      | Type::Unique(_) => {
+        let scope = self.object_of(ty)?;
+        let Some(keys) = self.keys(scope) else {
+          return self.mapped_members(block, mapped);
+        };
         let names = match &keys.order {
           Some(order) => order.clone(),
           None => keys.names.clone(),
@@ -874,8 +955,8 @@ impl<'a> Symbols<'a> {
           .map(|(keys, _)| Some(keys).filter(|keys| *keys != Type::Other));
         let types = names.chain(indexes).collect::<Option<Vec<_>>>()?;
         let original = match keys.order {
-          Some(_) => Original::Keys(*scope),
-          None => Original::Modifiers(*scope),
+          Some(_) => Original::Keys(scope),
+          None => Original::Modifiers(scope),
         };
         self.mapped_object(block, mapped, original, types)
       }
@@ -900,7 +981,7 @@ impl<'a> Symbols<'a> {
     let is_optional = matches!(mapped.optional, Some(TruePlusMinus::True | TruePlusMinus::Plus));
     let mut shape = Shape {
       is_partial: is_optional,
-      mapped: Some(MappedKeys::Known(names.clone())),
+      mapped: Some(MappedKeys::Known(renamed_keys(&names)?)),
       ..Shape::object()
     };
     for name in self.expand(&names) {
@@ -944,9 +1025,13 @@ impl<'a> Symbols<'a> {
       let names = match &mapped.name_type {
         Some(ty) => {
           let ty = self.type_of(scope, ty)?;
+          new_keys.push(renamed_keys(&ty));
           self.expand(&ty)
         }
-        None => vec![key.clone()],
+        None => {
+          new_keys.push(Some(key.clone()));
+          vec![key.clone()]
+        }
       };
       let name = match &key {
         Type::Literal(value, _) => value.name(),
@@ -957,7 +1042,6 @@ impl<'a> Symbols<'a> {
         (Some(scope), Some(name)) => self.is_optional(scope, &name),
         _ => false,
       };
-      new_keys.extend(names.iter().cloned().map(Some));
       for name in names {
         // The property of an index signature has no question mark of its own.
         let field = Field::Mapped(scope, annotation, is_optional.filter(|is_optional| *is_optional));
@@ -992,6 +1076,8 @@ impl<'a> Symbols<'a> {
       shape.names.insert(name, Field::Mapped(scope, annotation, is_optional));
     }
     shape.mapped = Some(match original {
+      // The keys are `keyof any` here.
+      Original::Any if mapped.name_type.is_none() => MappedKeys::Known(self.keys_type(&Type::Any)?),
       Original::Keys(scope) if mapped.name_type.is_none() => MappedKeys::Of(scope),
       _ => MappedKeys::Known(Type::union(new_keys)?),
     });
@@ -999,12 +1085,18 @@ impl<'a> Symbols<'a> {
   }
 
   /// The mapped type of a type parameter that stands for an array or a tuple, which is one, too.
-  fn mapped_list(&mut self, block: usize, mapped: &'a TsMappedType, list: usize) -> Option<Type> {
+  fn mapped_list(&mut self, block: usize, mapped: &'a TsMappedType, list: usize, parameter: &Id) -> Option<Type> {
     let is_optional = mapped.optional.map(|optional| optional != TruePlusMinus::Minus);
     let is_readonly = mapped.readonly.map(|readonly| readonly != TruePlusMinus::Minus);
-    self.changed_list(list, is_optional, is_readonly, |symbols, index, _| {
+    let is_tuple = self.inference.shapes.get(&list)?.kind == Kind::Tuple;
+    self.changed_list(list, is_optional, is_readonly, |symbols, index, ty| {
       let key = index.map_or(Type::Number, |index| Type::string(index.to_string()));
       let scope = symbols.type_scope(block);
+      if index.is_none() && is_tuple {
+        // No position is known from the rest element on, so TypeScript reads an array of each element there.
+        let list = symbols.shape(Shape::array(ty));
+        symbols.bind_type(scope, parameter.clone(), Some(list));
+      }
       symbols.bind_type(scope, mapped.type_param.name.to_id(), Some(key));
       symbols.type_of(scope, mapped.type_ann.as_deref()?)
     })
@@ -1082,8 +1174,14 @@ impl<'a> Symbols<'a> {
       count += 1;
       self.read_enum(scope);
       self.read_computed(scope);
+      if count == 1 && self.inference.instances.contains_key(&scope) && !self.is_namespace(scope) {
+        let prototype: Atom = "prototype".into();
+        known.insert(prototype.clone());
+        order.iter_mut().for_each(|order| order.push(prototype.clone()));
+        keys.names.push(prototype);
+      }
       let shape = self.inference.shapes.get(&scope)?;
-      let is_static = shape.kind == Kind::Class && !shape.is_instance;
+      let is_static = shape.kind == Kind::Class && !shape.is_instance && !self.has_all_members(scope);
       if shape.is_list() && count > 1 && !shape.is_open {
         keys.lists.push(scope);
         continue;
@@ -1135,9 +1233,14 @@ impl<'a> Symbols<'a> {
   /// `keyof T`.
   fn keys_type(&mut self, ty: &Type) -> Option<Type> {
     let any_key = || Type::union([Some(Type::String), Some(Type::Number), Some(Type::Symbol)]);
+    if self.collection_type(ty).is_some() {
+      let scope = self.object_of(ty)?;
+      return self.keys_type(&Type::Object(scope));
+    }
     match ty.plain() {
       Type::Any => any_key(),
-      Type::Function(_) | Type::NonPrimitive | Type::Unknown => Some(Type::never()),
+      Type::Function(_) | Type::Method(..) | Type::NonPrimitive | Type::Unknown => Some(Type::never()),
+      ty if ty.is_nullish() => Some(Type::never()),
       Type::Object(scope) => {
         if self.is_intersection(*scope) {
           let parts = self.parts(*scope);
@@ -1148,6 +1251,7 @@ impl<'a> Symbols<'a> {
             .collect();
           return Type::union(types);
         }
+        self.read_enum(*scope);
         let shape = self.inference.shapes.get(scope)?;
         if shape.is_list() {
           return self.list_keys(*scope);
@@ -1163,6 +1267,11 @@ impl<'a> Symbols<'a> {
           keys.indexes.numbers = None;
         }
         let mut types: Vec<_> = keys.names.iter().map(|name| keys.ty(name)).collect();
+        for scope in self.lineage(*scope) {
+          let names = self.recent_members(scope).iter();
+          let names = names.filter(|name| !name.starts_with('@'));
+          types.extend(names.map(|name| Some(Type::Literal(Literal::String((*name).into()), Origin::Recent))));
+        }
         types.extend(keys.indexes.keys());
         for list in keys.lists {
           types.push(self.list_keys(list));
@@ -1175,14 +1284,45 @@ impl<'a> Symbols<'a> {
         for ty in types.iter() {
           let keys = self.keys_type(ty)?;
           common = Some(match common {
-            Some(known) => self.intersection([Some(known), Some(keys)])?,
+            Some(known) => self.common_keys(known, keys)?,
             None => keys,
           });
         }
         common.or_else(any_key)
       }
-      _ => None,
+      Type::Branded(primitive, scope) => {
+        let types = [self.keys_type(primitive), self.keys_type(&Type::Object(*scope))];
+        Type::union(types)
+      }
+      Type::Enum(_) => {
+        let members = Type::from_members(self.expand(ty));
+        if members.has(ty) {
+          None
+        } else {
+          self.keys_type(&members)
+        }
+      }
+      ty => {
+        let scope = self.object_of(ty)?;
+        self.keys_type(&Type::Object(scope))
+      }
     }
+  }
+
+  /// The keys that two types have.
+  fn common_keys(&mut self, first: Type, second: Type) -> Option<Type> {
+    if first.members().len() * second.members().len() <= MAX_TYPES {
+      return self.intersection([Some(first), Some(second)]);
+    }
+    let mut types = vec![];
+    for (keys, others) in [(&first, &second), (&second, &first)] {
+      for key in keys.members() {
+        if others.has(key) || !key.is_recent() && self.is_assignable(key, others)? {
+          types.push(Some(key.clone()));
+        }
+      }
+    }
+    Type::union(types)
   }
 
   /// `keyof` an array or a tuple, which also has the names of its methods.
@@ -1212,18 +1352,9 @@ impl<'a> Symbols<'a> {
       })),
       "Awaited" => self.awaited_type(&first?),
       "Capitalize" | "Lowercase" | "Uncapitalize" | "Uppercase" => {
-        let change = |text: &str| match name {
-          "Capitalize" => change_first(text, str::to_uppercase),
-          "Lowercase" => text.to_lowercase(),
-          "Uncapitalize" => change_first(text, str::to_lowercase),
-          _ => text.to_uppercase(),
-        };
-        let types = self.expand(&first?).into_iter().map(|ty| match ty {
-          Type::Literal(Literal::String(text), _) => Some(Type::string(change(&text))),
-          Type::Any | Type::String => Some(Type::String),
-          _ => None,
-        });
-        Type::union(types)
+        let case = StringCase::new(name)?;
+        let types = self.expand(&first?);
+        Type::union(types.iter().map(|ty| Some(case.apply(ty.plain()))))
       }
       "ConstructorParameters" => self.parameters_type(first, SignatureKind::Construct),
       "Exclude" | "Extract" => {
@@ -1243,8 +1374,8 @@ impl<'a> Symbols<'a> {
         Type::union(types)
       }
       "InstanceType" => match first? {
-        Type::Object(scope) => self.instance(scope, vec![]),
-        _ => None,
+        Type::Object(scope) if self.inference.instances.contains_key(&scope) => self.instance(scope, vec![]),
+        ty => self.result_type(&ty, SignatureKind::Construct),
       },
       // This is `T & {}`, which leaves `void`.
       "NonNullable" => {
@@ -1261,32 +1392,53 @@ impl<'a> Symbols<'a> {
         Type::union(types)
       }
       "Omit" | "Partial" | "Pick" | "Readonly" | "Required" => {
-        let object = first?;
+        let mut object = first?;
+        if matches!(object, Type::Global(_) | Type::Library(_)) || self.collection_type(&object).is_some() {
+          object = Type::Object(self.object_of(&object)?);
+        }
+        let is_homomorphic = matches!(name, "Partial" | "Readonly" | "Required");
         let scope = match object.clone() {
           Type::Object(scope) => scope,
           // A function has no properties of its own.
-          Type::Function(_) => self.empty_object(),
+          Type::Function(_) | Type::Method(..) => self.empty_object(),
+          Type::Any if is_homomorphic => {
+            let keys = self.keys_type(&Type::Any)?;
+            return Some(self.shape(Shape {
+              indexes: Indexes::of_strings(Field::Known(Some(Type::Any))),
+              is_partial: name == "Partial",
+              mapped: Some(MappedKeys::Known(keys)),
+              ..Shape::object()
+            }));
+          }
+          Type::Unknown if is_homomorphic => {
+            return Some(self.shape(Shape {
+              is_partial: name == "Partial",
+              mapped: Some(MappedKeys::Known(Type::never())),
+              ..Shape::object()
+            }));
+          }
           // These two apply to each member of a union, and leave primitive types alone.
-          Type::Union(types) if matches!(name, "Partial" | "Readonly" | "Required") => {
+          Type::Union(types) if is_homomorphic => {
             let types: Vec<_> = types
               .iter()
-              .map(|ty| self.utility_type(name, &[Some(ty.clone())]))
+              .map(|ty| self.utility_with_origin(&name.into(), vec![Some(ty.clone())]))
               .collect();
             return Type::union(types);
           }
           ty @ (Type::BigInt
           | Type::Enum(_)
           | Type::Literal(..)
+          | Type::NonPrimitive
           | Type::Number
           | Type::String
           | Type::Symbol
           | Type::Template(_)
           | Type::Unique(_))
-            if matches!(name, "Partial" | "Readonly" | "Required") =>
+            if is_homomorphic =>
           {
             return Some(ty);
           }
-          _ => return None,
+          ty => self.object_of(&ty)?,
         };
         if name == "Omit" || name == "Pick" {
           let selected = args.get(1).cloned().flatten();
@@ -1355,21 +1507,16 @@ impl<'a> Symbols<'a> {
         }
         Some(self.shape(shape))
       }
-      "ReturnType" => {
-        let function = match first? {
-          Type::Function(function) => function,
-          Type::Global(name) => return self.global_result(&name),
-          ty => *self.signatures_of(&ty, SignatureKind::Call)?.last()?,
-        };
-        let is_generic = self.inference.functions[function].type_params.is_some();
-        if is_generic { None } else { self.return_type(function) }
+      "ReturnType" => self.result_type(&first?, SignatureKind::Call),
+      "Map" | "ReadonlyMap" => {
+        let map = self.map_type(first, args.get(1).cloned().flatten());
+        self.with_readonly(map, name == "ReadonlyMap")
       }
-      "Map" | "ReadonlyMap" => Some(self.map_type(first, args.get(1).cloned().flatten())),
-      "ReadonlySet" | "Set" => Some(self.shape(Shape::set(first))),
-      name => constructor_type(name).or_else(|| {
-        let ty = LibraryType::new(&name.into(), args)?;
-        Some(Type::Library(ty.into()))
-      }),
+      "ReadonlySet" | "Set" => {
+        let set = self.shape(Shape::set(first));
+        self.with_readonly(set, name == "ReadonlySet")
+      }
+      name => self.library_type(&name.into(), args),
     }
   }
 
@@ -1382,41 +1529,51 @@ impl<'a> Symbols<'a> {
           let result = library.args.first()?.as_ref()?;
           self.nested(|symbols| symbols.awaited_type(result))
         }
-        Type::Object(scope) => {
+        Type::Branded(..) | Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Object(_) => {
+          let scope = match ty {
+            Type::Branded(_, scope) => *scope,
+            ty => self.object_of(ty)?,
+          };
           let then: Atom = "then".into();
-          match self.find_property(*scope, &then) {
-            Property::Known(_) if self.is_optional(*scope, &then) => None,
-            Property::Known(then) => match self.signatures_of(&then, SignatureKind::Call)?.as_slice() {
-              [] => Some(ty.clone()),
-              [function] => {
-                let result = self.result_of_then(*function)?;
-                self.nested(|symbols| symbols.awaited_type(&result))
-              }
-              _ => None,
+          match self.find_property(scope, &then) {
+            Property::Known(then) if then.is_never() => Some(then),
+            // This does not surely have the method.
+            Property::Known(_) if self.is_optional(scope, &then) => Some(ty.clone()),
+            Property::Known(then) => match self.signatures_of(&then, SignatureKind::Call)?.last() {
+              Some(function) => self.result_of_then(*function),
+              None => Some(ty.clone()),
             },
             Property::Missing => Some(ty.clone()),
             Property::Unknown => None,
           }
         }
-        Type::Branded(..) | Type::Opaque(_) | Type::Other | Type::Parameter(_) => None,
+        Type::Opaque(_) | Type::Other | Type::Parameter(_) => None,
         ty => Some(ty.clone()),
       });
     }
     Type::union(types)
   }
 
-  /// The type of the value that a method `then` gives to its first argument.
+  /// The type of the value that a method `then` gives to its first argument. A part of its type that is no function adds
+  /// nothing.
   fn result_of_then(&mut self, function: usize) -> Option<Type> {
-    let first = |symbols: &mut Self, function: usize| {
-      let signature = symbols.inference.functions[function].clone();
-      let annotation = signature.params.first()?.annotation?;
-      (signature.type_params.is_none()).then(|| symbols.type_of(signature.block, annotation))?
+    let Some(callbacks) = self.first_argument(function)? else {
+      return Some(Type::never());
     };
-    let callback = first(self, function)?.without_nullish();
-    match self.signatures_of(&callback, SignatureKind::Call)?.as_slice() {
-      [function] => first(self, *function),
-      _ => None,
+    let mut types = vec![];
+    for callback in self.expand(&callbacks) {
+      if callback == Type::Unknown {
+        continue;
+      }
+      let Some(function) = self.signatures_of(&callback, SignatureKind::Call)?.last().copied() else {
+        continue;
+      };
+      types.push(match self.first_argument(function)? {
+        Some(result) => self.nested(|symbols| symbols.awaited_type(&result)),
+        None => Some(Type::Unknown),
+      });
     }
+    Type::union(types)
   }
 
   /// The type `Pick<T, K>` for an object, or `Omit<T, K>`.
@@ -1431,6 +1588,8 @@ impl<'a> Symbols<'a> {
       for key in self.expand(&all) {
         if key.is_any() && !selected.is_any() {
           keys.push(Type::String);
+        } else if key.is_recent() {
+          keys.extend((!selected.has(&key)).then_some(key));
         } else if !self.is_assignable(&key, selected)? {
           keys.push(key);
         }
@@ -1586,6 +1745,19 @@ impl<'a> Symbols<'a> {
       )
     };
     let has_number = parts.contains(&Type::Number);
+    if let Some(Type::Literal(Literal::String(text), _)) = parts.iter().find(|ty| ty.is_unit()) {
+      // `"a" & `${string}`` is `"a"`, and the other strings have no common value with the template.
+      let text = (vec![text.clone()], vec![]);
+      let results = parts.iter().filter_map(|ty| match ty {
+        Type::Template(template) => Some(is_part_of(&text, template)),
+        _ => None,
+      });
+      match super::relations::all(results.collect::<Vec<_>>()) {
+        Some(true) => parts.retain(|ty| !matches!(ty, Type::Template(_))),
+        Some(false) => return Some(Type::never()),
+        None => return None,
+      }
+    }
     if parts.iter().any(Type::is_unit) {
       parts.retain(|ty| !matches!(ty, Type::BigInt | Type::Number | Type::String | Type::Symbol));
     }
@@ -1634,15 +1806,12 @@ impl<'a> Symbols<'a> {
     }) {
       return None;
     }
-    // A function is an object with a signature.
-    if !parts.iter().any(is_primitive) {
-      for ty in &mut parts {
-        if let Type::Function(function) = ty {
-          *ty = self.shape(Shape {
-            calls: vec![*function],
-            ..Shape::object()
-          });
-        }
+    // A function is an object with a signature, and the library declares the members of its types.
+    let has_primitive = parts.iter().any(is_primitive);
+    for ty in &mut parts {
+      let is_declared = matches!(ty, Type::Global(_) | Type::Library(_)) || self.collection_type(ty).is_some();
+      if is_declared || !has_primitive && matches!(ty, Type::Function(_)) {
+        *ty = Type::Object(self.object_of(ty)?);
       }
     }
     let objects: Vec<_> = parts
@@ -1808,7 +1977,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type `{}`.
-  fn empty_object(&mut self) -> usize {
+  pub(super) fn empty_object(&mut self) -> usize {
     if let Some(scope) = self.inference.empty_object {
       return scope;
     }
@@ -1837,6 +2006,8 @@ impl<'a> Symbols<'a> {
 /// The object whose properties tell which ones of a mapped type are optional.
 #[derive(Clone, Copy)]
 enum Original {
+  /// The type is `any`.
+  Any,
   /// The keys are the ones of the object, in their order.
   Keys(usize),
   /// The keys have no known order.
@@ -1857,9 +2028,17 @@ impl Original {
   fn scope(self) -> Option<usize> {
     match self {
       Self::Keys(scope) | Self::Modifiers(scope) => Some(scope),
-      Self::None => None,
+      Self::Any | Self::None => None,
     }
   }
+}
+
+/// The keys of a mapped type for the new names of a key. `keyof` an index signature for strings also has the numbers.
+fn renamed_keys(names: &Type) -> Option<Type> {
+  if *names == Type::String {
+    return Type::union([Some(Type::String), Some(Type::Number)]);
+  }
+  Some(names.clone())
 }
 
 pub(super) fn without_parens(mut ty: &TsType) -> &TsType {
@@ -1909,6 +2088,36 @@ fn mentions(ty: &TsType, id: &Id) -> bool {
   let mut mentions = Mentions { found: false, id };
   ty.visit_with(&mut mentions);
   mentions.found
+}
+
+/// The index of the type parameter `T` in an alias of a mapped type for `keyof T`.
+fn homomorphic_param(decl: &TsTypeAliasDecl) -> Option<usize> {
+  let TsType::TsMappedType(mapped) = without_parens(&decl.type_ann) else {
+    return None;
+  };
+  let name = type_name(key_operand(mapped.type_param.constraint.as_deref()?)?)?;
+  let mut params = decl.type_params.iter().flat_map(|params| &params.params);
+  params.position(|param| param.name.to_id() == name)
+}
+
+/// Whether an alias has one type parameter and stands for an object with the same properties, e.g.
+/// `{ readonly [K in keyof T]?: T[K] }`. Its argument is enough to compare two of them.
+fn is_copy(decl: &TsTypeAliasDecl) -> bool {
+  let params = decl.type_params.as_deref().map(|params| params.params.as_slice());
+  let (Some([param]), TsType::TsMappedType(mapped)) = (params, without_parens(&decl.type_ann)) else {
+    return false;
+  };
+  let is_param = |ty: &TsType, param: &Ident| type_name(ty) == Some(param.to_id());
+  let has_values = match mapped.type_ann.as_deref().map(without_parens) {
+    Some(TsType::TsIndexedAccessType(access)) => {
+      is_param(&access.obj_type, &param.name) && is_param(&access.index_type, &mapped.type_param.name)
+    }
+    _ => false,
+  };
+  has_values
+    && mapped.name_type.is_none()
+    && mapped.optional != Some(TruePlusMinus::Minus)
+    && homomorphic_param(decl).is_some()
 }
 
 /// Whether a type has no part that depends on more than the types in it, such as a condition or the names of an object.
@@ -2001,17 +2210,6 @@ pub(super) fn is_constraint(expected: &Type) -> bool {
 
 fn is_intersection(ty: &TsType) -> bool {
   matches!(without_parens(ty), TsType::TsUnionOrIntersectionType(ty) if ty.is_ts_intersection_type())
-}
-
-/// Changes the first code unit of a string. The half of a surrogate pair has no other case.
-fn change_first(text: &str, change: impl Fn(&str) -> String) -> String {
-  match text.chars().next() {
-    Some(first) if first.len_utf16() == 1 => {
-      let (first, rest) = text.split_at(first.len_utf8());
-      change(first) + rest
-    }
-    _ => text.to_owned(),
-  }
 }
 
 fn keyword_type(kind: TsKeywordTypeKind) -> Option<Type> {

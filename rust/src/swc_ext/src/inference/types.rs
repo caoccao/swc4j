@@ -26,7 +26,7 @@ use swc_ecma_ast::Id;
 use swc_ecma_utils::number::ToJsString;
 
 use super::library_types::LibraryType;
-use super::templates::{Template, is_part_of};
+use super::templates::{StringCase, Template, is_part_of};
 
 /// The members of a union, and the elements of a list or an object that are read. A larger type is unknown, so that the work stays linear.
 pub(crate) const MAX_TYPES: usize = 100;
@@ -283,6 +283,8 @@ pub(crate) enum Type {
   /// An object of the library, e.g. `Date`.
   Library(Rc<LibraryType>),
   Literal(Literal, Origin),
+  /// All strings of a type with the same case, e.g. `Uppercase<string>`. It only exists between the texts of a template.
+  Mapping(Rc<(StringCase, Type)>),
   /// A method of a list, e.g. `slice`, and the list.
   Method(usize, Atom),
   /// The type `object`, any value that is not primitive.

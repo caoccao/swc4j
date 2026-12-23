@@ -305,6 +305,9 @@ impl<'a> Symbols<'a> {
       let reference = (binding, vec![]);
       return self.narrowed(&reference, declared, address(id), Some(id));
     }
+    if Self::is_library_name(id) {
+      return super::library_types::global(&id.sym);
+    }
     if !self.is_unresolved(id) {
       return None;
     }
@@ -315,7 +318,7 @@ impl<'a> Symbols<'a> {
     if self.is_declared(&key) {
       return None;
     }
-    super::library::global(&id.sym)
+    super::library_types::global(&id.sym)
   }
 
   /// The type of the name in a type query or an alias.
@@ -710,8 +713,8 @@ impl<'a> Symbols<'a> {
     let types = alternatives.into_iter().map(|(mut texts, types)| {
       Some(match types.as_slice() {
         [] => Type::string(texts.remove(0)),
-        // `${string}` is `string`.
-        [Type::String] if texts.iter().all(|text| text.is_empty()) => Type::String,
+        // `${string}` is `string`, also several times.
+        types if texts.iter().all(|text| text.is_empty()) && types.iter().all(|ty| *ty == Type::String) => Type::String,
         _ => Type::Template(Rc::new((texts, types))),
       })
     });

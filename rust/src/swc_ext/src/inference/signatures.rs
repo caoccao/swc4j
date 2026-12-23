@@ -17,17 +17,17 @@
 
 //! The signatures of functions, constructors and objects that a program can call, and how TypeScript compares them.
 
+use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::declarations::{Base, Kind, Shape, Signature};
-use super::library_types::{is_callable_global, is_global_constructor};
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
 use crate::symbols::Symbols;
 
 /// What a signature is for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SignatureKind {
   Call,
   /// A call with `new`.
@@ -92,16 +92,20 @@ impl<'a> Symbols<'a> {
   pub(super) fn signatures_of(&mut self, ty: &Type, kind: SignatureKind) -> Option<Vec<usize>> {
     let scope = match ty.plain() {
       Type::Function(function) if kind == SignatureKind::Call => return Some(vec![*function]),
+      Type::Global(name) => {
+        let ty = self.declared_global(name)?;
+        return self.signatures_of(&ty, kind);
+      }
+      Type::Library(library) => self.library_object(library)?,
+      // A method is no constructor, whatever its parameters are.
+      Type::Method(..) if kind == SignatureKind::Construct => return Some(vec![]),
+      Type::Method(..) => {
+        let ty = self.method_type(ty)?;
+        return self.signatures_of(&ty, kind);
+      }
       Type::Object(scope) => *scope,
       // The signatures of these are not known.
-      Type::Global(name) if kind == SignatureKind::Call && !is_callable_global(name) => return Some(vec![]),
-      Type::Global(name) if kind == SignatureKind::Construct && !is_global_constructor(name) => return Some(vec![]),
-      Type::Library(library) if !library.is_callable() && !library.name.ends_with("Constructor") => {
-        return Some(vec![]);
-      }
-      Type::Branded(..) | Type::Global(_) | Type::Library(_) | Type::Method(..) | Type::Other | Type::Parameter(_) => {
-        return None;
-      }
+      Type::Branded(..) | Type::Other | Type::Parameter(_) => return None,
       ty if ty.is_any() || *ty == Type::Unknown => return None,
       _ => return Some(vec![]),
     };
@@ -147,6 +151,35 @@ impl<'a> Symbols<'a> {
     if signatures.len() * expected.len() > MAX_TYPES * MAX_TYPES {
       return None;
     }
+    if let ([signature], [expected]) = (signatures, expected) {
+      if self.accepts_functions(*expected) {
+        return self.is_assignable_signature(*signature, *expected, None);
+      }
+      let params = [signature, expected].map(|function| self.inference.functions[*function].type_params);
+      if params == [None; 2] {
+        return self.is_assignable_signature(*signature, *expected, None);
+      }
+      // TypeScript finds arguments for the first function here. The type parameters of the other one can be some of them, or
+      // the constraints.
+      let known = match params[1] {
+        Some(params) => [signature, expected].map(|function| self.shared_signature(*function, params)),
+        None => [self.base_signature(*signature), Some(*expected)],
+      };
+      if let [Some(signature), Some(expected)] = known
+        && self.is_assignable_signature(signature, expected, None) == Some(true)
+      {
+        return Some(true);
+      }
+      // If not even `any` fits, nothing does.
+      let functions = [signature, expected].map(|function| self.erased_signature(*function));
+      let result = self.is_assignable_signature(functions[0]?, functions[1]?, None);
+      return result.filter(|result| !result);
+    }
+    let erase = |symbols: &mut Self, functions: &[usize]| {
+      let functions = functions.iter().map(|function| symbols.erased_signature(*function));
+      functions.collect::<Option<Vec<_>>>()
+    };
+    let (signatures, expected) = (erase(self, signatures)?, erase(self, expected)?);
     all(expected.iter().map(|expected| {
       any(
         signatures
@@ -154,6 +187,104 @@ impl<'a> Symbols<'a> {
           .map(|signature| self.is_assignable_signature(*signature, *expected, None)),
       )
     }))
+  }
+
+  /// A signature with `any` for its type parameters.
+  fn erased_signature(&mut self, function: usize) -> Option<usize> {
+    self.applied_signature(function, |_, _, _| Some(Type::Any))
+  }
+
+  /// A signature with the constraints of its type parameters instead of them, which `infer` compares with.
+  fn base_signature(&mut self, function: usize) -> Option<usize> {
+    self.applied_signature(function, |symbols, scope, param| match &param.constraint {
+      Some(constraint) => symbols.type_of(scope, constraint),
+      None => Some(Type::Unknown),
+    })
+  }
+
+  /// A signature with the type parameters of another one.
+  fn shared_signature(&mut self, function: usize, params: &'a TsTypeParamDecl) -> Option<usize> {
+    let own = self.inference.functions[function].type_params?;
+    if own.params.len() != params.params.len() || own.params.iter().any(|param| param.constraint.is_some()) {
+      return None;
+    }
+    self.applied_signature(function, |_, _, param| {
+      let index = own
+        .params
+        .iter()
+        .position(|own| own.name.to_id() == param.name.to_id())?;
+      Some(Type::Parameter(params.params[index].name.to_id()))
+    })
+  }
+
+  /// A signature with other types for its type parameters.
+  fn applied_signature(
+    &mut self,
+    function: usize,
+    argument: impl Fn(&mut Self, usize, &'a TsTypeParam) -> Option<Type>,
+  ) -> Option<usize> {
+    let signature = self.inference.functions[function].clone();
+    let Some(params) = signature.type_params else {
+      return Some(function);
+    };
+    if signature.annotation.is_none() && signature.body.is_some() {
+      // The types in the body belong to the type parameters.
+      return None;
+    }
+    self.inference.spend()?;
+    let scope = self.type_scope(signature.block);
+    for param in &params.params {
+      let ty = argument(self, scope, param);
+      self.bind_type(scope, param.name.to_id(), ty);
+    }
+    Some(self.inference.add_signature(Signature {
+      block: scope,
+      result: None,
+      type_params: None,
+      ..signature
+    }))
+  }
+
+  /// The type `ReturnType<F>` or `InstanceType<F>`, which belongs to the last one of several signatures.
+  pub(super) fn result_type(&mut self, ty: &Type, kind: SignatureKind) -> Option<Type> {
+    let mut types = vec![];
+    for ty in ty.members() {
+      types.push(match ty {
+        ty if ty.is_any() => Some(Type::Any),
+        ty => {
+          let function = self.signatures_of(ty, kind)?.last().copied()?;
+          let function = self.base_signature(function)?;
+          self.return_type(function)
+        }
+      });
+    }
+    Type::union(types)
+  }
+
+  /// The type of the objects of a class from the library if a program extends it without type arguments.
+  pub(super) fn constructed_type(&mut self, name: &Atom) -> Option<Type> {
+    let functions = self.signatures_of(&Type::Global(name.clone()), SignatureKind::Construct)?;
+    let has_defaults = |function: &usize| {
+      let params = self.inference.functions[*function].type_params;
+      let mut params = params.iter().flat_map(|params| &params.params);
+      params.all(|param| param.default.is_some())
+    };
+    let function = functions.into_iter().find(has_defaults)?;
+    let function = self.applied_signature(function, |symbols, scope, param| {
+      symbols.type_of(scope, param.default.as_deref()?)
+    })?;
+    self.return_type(function)
+  }
+
+  /// The type of the first argument that a function expects, for a comparison with `infer`. The outer option is none if
+  /// that is not known, and the inner one if there is none.
+  pub(super) fn first_argument(&mut self, function: usize) -> Option<Option<Type>> {
+    let function = self.base_signature(function)?;
+    let signature = self.inference.functions[function].clone();
+    match self.arguments(&signature)?.at(0) {
+      Some(ty) => ty.map(Some),
+      None => Some(None),
+    }
   }
 
   /// Compares two signatures as TypeScript does. `callback` tells that they are parameters of other ones, which it
@@ -173,14 +304,14 @@ impl<'a> Symbols<'a> {
     if from.is_abstract && !to.is_abstract {
       return Some(false);
     }
+    if self.accepts_functions(target) {
+      return Some(true);
+    }
     if from.type_params.is_some() || to.type_params.is_some() {
       return None;
     }
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
-    if self.accepts_functions(target) {
-      return Some(true);
-    }
     if expected.rest.is_none() && arguments.required() > expected.count() {
       return Some(false);
     }
@@ -392,7 +523,10 @@ impl<'a> Symbols<'a> {
       Some(ty) => match self.signatures_of(&ty, kind).as_deref() {
         Some([]) => return Some(Type::never()),
         // TypeScript takes the last one of several.
-        Some([.., function]) => self.parameter_list(*function),
+        Some([.., function]) => {
+          let function = self.base_signature(*function);
+          function.and_then(|function| self.parameter_list(function))
+        }
         None => None,
       },
       None => None,
@@ -450,14 +584,33 @@ impl<'a> Symbols<'a> {
         });
         continue;
       }
-      arguments.rest = Some(match ty {
-        Some(ty) if ty.is_any() || ty.is_never() => Some(ty),
-        Some(Type::Object(scope)) => match self.inference.shapes.get(&scope)?.kind {
-          Kind::Array => self.element(&Type::Object(scope)),
-          _ => return None,
-        },
+      let ty = ty?;
+      let scope = match ty.plain() {
+        Type::Object(scope) => *scope,
+        Type::Union(types) if !types.is_empty() => {
+          // Any of the lists can have the arguments.
+          arguments.rest = Some(self.element(&ty));
+          continue;
+        }
+        ty if ty.is_any() || ty.is_never() => {
+          arguments.rest = Some(Some(ty.clone()));
+          continue;
+        }
         _ => return None,
-      });
+      };
+      for element in self.list_elements(scope)? {
+        if arguments.rest.is_some() {
+          // Nothing tells the position of an element after a rest element.
+          return None;
+        }
+        match element.kind {
+          ElementKind::Rest => arguments.rest = Some(element.ty),
+          kind => arguments.list.push(Argument {
+            is_optional: kind == ElementKind::Optional,
+            ty: element.ty,
+          }),
+        }
+      }
     }
     Some(arguments)
   }

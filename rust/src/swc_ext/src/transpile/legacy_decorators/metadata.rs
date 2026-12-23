@@ -25,8 +25,9 @@ use swc_ecma_utils::ExprFactory;
 
 use super::scopes::{Annotation, Annotations, read_annotations};
 use crate::decorators::AccessorNames;
-use crate::inference::{NameKind, RuntimeType, is_library_alias, library_type, pattern_annotation};
+use crate::inference::{NameKind, RuntimeType, is_library_alias, library_type, library_value, pattern_annotation};
 use crate::symbols::Symbols;
+use crate::transpile::es_decorators::{Helper, UsedHelpers};
 use crate::type_only::entity_root;
 
 /// A global object that the metadata uses. It stays the same if the program has a variable with this name.
@@ -79,7 +80,11 @@ pub(super) fn property_type(param: &TsParamProp) -> Option<&TsType> {
 
 /// The expressions for the types of a program by their positions.
 #[derive(Default)]
-pub(super) struct TypeValues(HashMap<Span, Expr>);
+pub(super) struct TypeValues {
+  /// The functions that the expressions use.
+  pub helpers: UsedHelpers,
+  values: HashMap<Span, Expr>,
+}
 
 impl TypeValues {
   pub fn read(module: &mut Module, names: &AccessorNames, unresolved: SyntaxContext) -> Self {
@@ -87,15 +92,13 @@ impl TypeValues {
     if annotations.found.is_empty() {
       return Self::default();
     }
-    let mut symbols = Symbols::new(&module.body, unresolved);
-    for (namespace, declaration) in &annotations.nested {
-      symbols.local_declaration(*namespace, declaration);
-    }
+    let mut symbols = Symbols::with_local_declarations(&module.body, unresolved, &annotations.nested);
     let params = annotations.params.iter();
     symbols.add_type_params(params.map(|(id, constraint)| (id.clone(), constraint.as_ref())));
     let mut serializer = Serializer {
       annotations: &annotations,
       block: 0,
+      helpers: UsedHelpers::default(),
       symbols,
     };
     let values = annotations.found.iter().map(|Annotation { namespace, ty }| {
@@ -103,12 +106,15 @@ impl TypeValues {
       serializer.block = block.unwrap_or_default();
       (ty.span(), serializer.value(ty))
     });
-    Self(values.collect())
+    Self {
+      values: values.collect(),
+      helpers: serializer.helpers,
+    }
   }
 
   /// The value of a type, or of a missing one.
   pub fn get(&self, ty: Option<&TsType>) -> Expr {
-    let value = ty.and_then(|ty| self.0.get(&ty.span()));
+    let value = ty.and_then(|ty| self.values.get(&ty.span()));
     value.cloned().unwrap_or_else(|| intrinsic("Object"))
   }
 }
@@ -116,6 +122,7 @@ impl TypeValues {
 struct Serializer<'a> {
   annotations: &'a Annotations,
   block: usize,
+  helpers: UsedHelpers,
   symbols: Symbols<'a>,
 }
 
@@ -194,7 +201,18 @@ impl<'a> Serializer<'a> {
     if self.annotations.unknown.contains(&root.span.lo) {
       return object.into_expr();
     }
-    if let TsEntityName::Ident(id) = name
+    if let (Some(context), TsEntityName::Ident(id)) = (self.annotations.merged.get(&root.span.lo), name) {
+      // `type A = InstanceType<typeof A>` belongs to a constant that creates objects.
+      let variable = Ident {
+        ctxt: *context,
+        ..id.clone()
+      };
+      if let Some(value) = self.variable(&variable.into()) {
+        return value;
+      }
+    }
+    if self.annotations.type_params.contains(&root.span.lo)
+      && let TsEntityName::Ident(id) = name
       && let Some(constraint) = self.annotations.params.get(&id.to_id())
     {
       // Only the constraint tells something about the values of a type parameter.
@@ -210,14 +228,14 @@ impl<'a> Serializer<'a> {
     let is_hidden = self.annotations.hidden.contains(&root.span.lo);
     match self.symbols.name_kind(self.block, name) {
       NameKind::Class { is_ambient: false } if !is_hidden => entity(name),
-      NameKind::Class { is_ambient: true } if !is_hidden => checked(name, Access::Uncertain),
+      NameKind::Class { is_ambient: true } if !is_hidden => checked(&mut self.helpers, name, Access::Global),
       NameKind::Unknown if !is_hidden => {
-        if name.is_ident() {
+        if self.symbols.is_unresolved(root) {
+          checked(&mut self.helpers, name, Access::Global)
+        } else if name.is_ident() {
           function_or_object(|| entity(name))
-        } else if self.symbols.is_unresolved(root) {
-          checked(name, Access::Uncertain)
         } else {
-          checked(name, Access::Declared)
+          checked(&mut self.helpers, name, Access::Declared)
         }
       }
       NameKind::Global => match name.as_ident().map(|id| &*id.sym) {
@@ -230,26 +248,32 @@ impl<'a> Serializer<'a> {
         Some("String") => RuntimeType::String.into_expr(),
         // These are functions, but no constructors of the type.
         Some("BigInt" | "Object" | "Symbol") => object.into_expr(),
-        _ => function_or_object(|| entity(name)),
+        Some(name) if library_value(name) == Some(false) => object.into_expr(),
+        Some(id) if library_value(id) == Some(true) => entity(name),
+        _ => checked(&mut self.helpers, name, Access::Global),
       },
       NameKind::Type { variable } => {
-        // `type A = InstanceType<typeof A>` belongs to a constant that creates objects.
-        let mut value = name.clone();
-        let variable = match self.annotations.merged.get(&root.span.lo) {
-          Some(context) if let TsEntityName::Ident(id) = &mut value => {
-            id.ctxt = *context;
-            Some(id.to_id())
-          }
-          _ => variable.filter(|_| !is_hidden),
-        };
-        match variable.map(|id| self.symbols.is_constructor(&id)) {
-          Some(Some(true)) => entity(&value),
-          // The variable can get its value later.
-          Some(None) => checked(&value, Access::Uncertain),
-          Some(Some(false)) | None => self.symbols.runtime_type(self.block, ty).into_expr(),
-        }
+        let value = variable
+          .filter(|_| !is_hidden)
+          .and_then(|id| self.exported_variable(name, &id));
+        value.unwrap_or_else(|| self.symbols.runtime_type(self.block, ty).into_expr())
       }
       NameKind::Class { .. } | NameKind::TypeImport | NameKind::Unknown => object.into_expr(),
+    }
+  }
+
+  /// The value of a variable that has the name of a type, unless it surely creates no objects.
+  fn variable(&mut self, name: &TsEntityName) -> Option<Expr> {
+    let id = name.as_ident()?.to_id();
+    self.exported_variable(name, &id)
+  }
+
+  fn exported_variable(&mut self, name: &TsEntityName, id: &Id) -> Option<Expr> {
+    match self.symbols.is_constructor(id) {
+      Some(true) => Some(entity(name)),
+      Some(false) => None,
+      // The variable can get its value later.
+      None => Some(checked(&mut self.helpers, name, Access::Uncertain)),
     }
   }
 }
@@ -286,24 +310,35 @@ fn function_or_object(value: impl Fn() -> Expr) -> Expr {
 enum Access {
   /// The name of an import.
   Declared,
-  /// The program can run without a value for the name, or before it has one.
+  /// Something that other code declares. The program can run without a value for the name.
+  Global,
+  /// A variable of the program that might not have its value yet.
   Uncertain,
 }
 
 /// The value of a name if it is a function, or else `Object`, because a name without a known declaration can be a type. A
 /// getter for one of the names can have another result the next time, so the code reads each of them once:
-/// `((value) => typeof value === "function" ? value : Object)(A.B?.C)`.
-fn checked(name: &TsEntityName, access: Access) -> Expr {
+/// `_constructorOf(_readName(() => A, "A")?.B?.C)`. Even `typeof A` fails for a variable without a value.
+fn checked(helpers: &mut UsedHelpers, name: &TsEntityName, access: Access) -> Expr {
   let mut names = vec![];
   let mut root = name;
   while let TsEntityName::TsQualifiedName(qualified) = root {
     names.push(&qualified.right);
     root = &qualified.left;
   }
-  let mut value = match access {
-    Access::Declared => entity(root),
-    Access::Uncertain => value_or_undefined(entity(root)),
+  let mut call = |helper: Helper, args: Vec<Expr>| {
+    let args = args.into_iter().map(|arg| arg.as_arg()).collect();
+    Expr::from(helpers.get(helper)).as_call(DUMMY_SP, args)
   };
+  let mut value = entity(root);
+  if access != Access::Declared {
+    let read = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::Expr(Box::new(value))),
+      ..Default::default()
+    };
+    let global = (access == Access::Global).then(|| Str::from(entity_root(root).sym.clone()).into());
+    value = call(Helper::ReadName, std::iter::once(read.into()).chain(global).collect());
+  }
   for name in names.into_iter().rev() {
     value = OptChainExpr {
       span: DUMMY_SP,
@@ -312,33 +347,5 @@ fn checked(name: &TsEntityName, access: Access) -> Expr {
     }
     .into();
   }
-  let param = Ident::new_private("_value".into(), DUMMY_SP);
-  let function = ArrowExpr {
-    params: vec![param.clone().into()],
-    body: Box::new(ArrowFunctionBody::Expr(Box::new(function_or_object(|| {
-      param.clone().into()
-    })))),
-    ..Default::default()
-  };
-  Expr::from(function).as_call(DUMMY_SP, vec![value.as_arg()])
-}
-
-/// `(() => { try { return A; } catch {} })()`. Even `typeof A` fails for a variable without a value.
-fn value_or_undefined(value: Expr) -> Expr {
-  let stmt = TryStmt {
-    block: BlockStmt {
-      stmts: vec![value.into_return_stmt().into()],
-      ..Default::default()
-    },
-    handler: Some(Default::default()),
-    ..Default::default()
-  };
-  let function = ArrowExpr {
-    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
-      span: DUMMY_SP,
-      stmts: vec![stmt.into()],
-    })),
-    ..Default::default()
-  };
-  Expr::from(function).as_call(DUMMY_SP, vec![])
+  call(Helper::ConstructorOf, vec![value])
 }

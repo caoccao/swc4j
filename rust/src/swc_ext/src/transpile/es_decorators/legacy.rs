@@ -25,7 +25,9 @@ use swc_ecma_visit::VisitMutWith;
 
 use super::class::{ClassValue, private_ident};
 use super::expressions::{assign, call, declare, sequence, static_block, this, without_name};
+use super::legacy_scopes::{OuterNames, can_move, function, param_decorators, use_name};
 use super::scan::{PrivateNames, declared_private_names, mentions};
+use super::suspended::constant_object;
 use super::transform::Classes;
 
 /// The calls of the decorators of a class.
@@ -34,9 +36,46 @@ pub(super) struct LegacyCalls {
   /// The variables that the keys of the class assign.
   keys: Vec<Ident>,
   members: Vec<Expr>,
+  /// The variables of the function around the class for the decorators that run in the class.
+  outer: OuterNames,
 }
 
 impl LegacyCalls {
+  /// Runs the decorators of the members in the class, after all of its other code.
+  fn move_members(&mut self, class: &mut Class) {
+    for call in &mut self.members {
+      if let Expr::Call(call) = call {
+        // The target is `this` of the static block.
+        let args = call.args.iter_mut().enumerate().filter(|(index, _)| *index != 1);
+        args.for_each(|(_, arg)| arg.visit_mut_with(&mut self.outer));
+      }
+    }
+    let stmts = std::mem::take(&mut self.members).into_iter().map(Expr::into_stmt);
+    class.body.push(static_block(stmts.collect()));
+  }
+
+  /// Gives the decorators of a class expression its name. The ones of the parameters run later, together with the ones of
+  /// the class, so the class only provides functions that evaluate them. Returns the variables for these functions.
+  pub fn move_into(&mut self, class: &mut Class, id: &Ident) {
+    let is_used = self.members.iter().any(|call| use_name(call, id));
+    if is_used && self.members.iter().all(can_move) {
+      self.move_members(class);
+    }
+    let mut stmts = vec![];
+    for decorator in self.class.iter_mut().flat_map(param_decorators) {
+      if mentions(decorator, id) && can_move(decorator) {
+        decorator.visit_mut_with(&mut self.outer);
+        let variable = private_ident("_decorator");
+        let value = std::mem::replace(decorator, call(variable.clone(), []));
+        stmts.push(assign(variable.clone(), function(value)).into_stmt());
+        self.keys.push(variable);
+      }
+    }
+    if !stmts.is_empty() {
+      class.body.push(static_block(stmts));
+    }
+  }
+
   fn mention(&self, id: &Ident) -> bool {
     let mut calls = self.members.iter().chain(&self.class);
     calls.any(|call| mentions(call, id))
@@ -104,6 +143,7 @@ impl Classes {
       class: members.pop_if(is_class),
       keys: variables,
       members,
+      outer: OuterNames::default(),
     };
     // Only the code in the class can use its private names.
     let names = declared_private_names(class);
@@ -112,8 +152,7 @@ impl Classes {
       .iter()
       .any(|call| !PrivateNames::of(call).is_disjoint(&names))
     {
-      let stmts = std::mem::take(&mut calls.members).into_iter().map(Expr::into_stmt);
-      class.body.push(static_block(stmts.collect()));
+      calls.move_members(class);
     }
     Some(calls)
   }
@@ -126,6 +165,11 @@ impl Classes {
     };
     let mut variables = calls.keys;
     let mut decorated = calls.class;
+    let outer = calls.outer.variables().into_iter().map(|(id, value)| (id, Some(value)));
+    let outer: Vec<_> = outer.collect();
+    if !outer.is_empty() {
+      self.around.before.push(declare(VarDeclKind::Let, outer));
+    }
     // The class uses the result of its decorators, too, but its own name is a constant with the original class.
     if let Some(call) = &mut decorated
       && mentions(&class.body, &id)
@@ -161,14 +205,29 @@ impl Classes {
     let id = private_ident("_class");
     let mut variables = vec![];
     let mut exprs = vec![];
+    for (id, value) in std::mem::take(&mut calls.outer).variables() {
+      exprs.push(assign(id.clone(), value));
+      variables.push(id);
+    }
     // Only the code in the class can use its name, which stands for the original class.
     let original = value.ident.filter(|name| calls.mention(name)).map(|name| {
+      let mut decorators = calls.members.iter().chain(&calls.class);
+      let is_constant = decorators.any(|call| use_name(call, &name));
       let original = if calls.class.is_some() {
         private_ident(&format!("_{}", name.sym))
       } else {
         id.clone()
       };
-      calls.rename(&name, &original);
+      if is_constant {
+        // A write has to fail.
+        let object = private_ident("_constant");
+        exprs.push(assign(object.clone(), constant_object(&name, &original)));
+        let calls = calls.members.iter_mut().chain(&mut calls.class);
+        calls.for_each(|call| self.replace_constant(call, &name, &object));
+        variables.push(object);
+      } else {
+        calls.rename(&name, &original);
+      }
       original
     });
     let class = match (&class, value.name) {

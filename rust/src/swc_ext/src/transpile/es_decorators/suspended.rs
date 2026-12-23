@@ -18,15 +18,14 @@
 //! A class whose evaluation waits or yields.
 //!
 //! Only the function around the class can do that, so the variables of the evaluation cannot belong to a function of
-//! their own. Instead, the class is a part of another one, whose name is a new constant for each evaluation. All code
-//! that can run later uses its static properties:
+//! their own. Instead, the class is a part of another one, and all code that can run later uses its static properties:
 //!
 //! ```js
 //! async function f() { class C { @d x = 1; [await k()]() { return C; } } }
 //! // becomes
 //! async function f() {
-//!   let _class, _decorators, _apply;
-//!   let C = class _Scope {
+//!   let _class, _decorators, _apply, _Scope;
+//!   let C = class {
 //!     static [(_class = class C {
 //!       static {
 //!         _apply = () => { ... };
@@ -39,6 +38,7 @@
 //!     static _value;
 //!     static get _C() { return _Scope._read(); }
 //!     static {
+//!       _Scope = this;
 //!       _Scope._read = () => C;
 //!       _apply();
 //!       const C = _class;
@@ -48,9 +48,9 @@
 //! }
 //! ```
 //!
-//! The function around the class declares the other variables. It runs only once at a time, so they are safe until the
-//! evaluation ends. A loop with such a class in its head gets variables for each iteration, see `loops`. `_Scope` is one of
-//! them, too, unless the keys of the class use its name.
+//! The function around the class declares the variables. It runs only once at a time, so they are safe until the evaluation
+//! ends. A loop with such a class in its head gets variables for each iteration, see `loops`. If the keys or the base of the
+//! class use its name, `_Scope` first is an object whose accessor `_C` fails, as reading the name does at that time.
 
 use std::collections::{HashMap, HashSet};
 
@@ -103,8 +103,8 @@ impl Suspended {
       mut wrappers,
     } = self;
     let scope = private_ident("_Scope");
-    // The code around the class evaluates it only once for its variables, so one of them can also be the scope. Tools such
-    // as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
+    // The name of the outer class could be the scope, too. But tools such as esbuild replace the name of a class in its own
+    // keys with an error, even in functions that run later.
     let has_early_use = |(id, _): &(Ident, Ident)| {
       let base = base.as_ref().map(|(_, base)| base);
       let keys = class.body.iter().filter_map(member_key);
@@ -112,11 +112,12 @@ impl Suspended {
         || base.is_some_and(|base| mentions(base, id))
         || keys.into_iter().any(|key| mentions(key, id))
     };
-    let is_variable = !constant.as_ref().is_some_and(has_early_use);
+    let has_early_use = constant.as_ref().is_some_and(has_early_use);
     let mut names = HashSet::new();
     let [read, value] = ["_read", "_value"].map(|name| reserve(&mut names, name));
     let mut members = vec![];
     let mut target = final_class.clone();
+    let mut exprs = vec![];
     if let Some((id, constant)) = constant {
       let mut names_of_classes = AssignedNames {
         classes: &mut *classes,
@@ -127,6 +128,9 @@ impl Suspended {
         .iter_mut()
         .for_each(|(_, base)| base.visit_mut_with(&mut names_of_classes));
       let property = reserve(&mut names, &format!("_{}", id.sym));
+      if has_early_use {
+        exprs.push(assign(scope.clone(), uninitialized_object(&id, &property)));
+      }
       let mut properties = Properties {
         constant: Some(id.to_id()),
         is_assigned: false,
@@ -201,7 +205,6 @@ impl Suspended {
       names: HashMap::new(),
       scope: &scope,
     };
-    let mut exprs = vec![];
     if let Some((name, shared_name)) = arg {
       exprs.push(assign(name.clone(), shared_name.into()));
       classes.temporaries.push(name);
@@ -250,16 +253,11 @@ impl Suspended {
     }
     classes.temporaries.extend(variables.into_iter().map(|(id, _)| id));
     members.insert(0, evaluated_in_key(sequence(exprs, class)));
-    let ident = if is_variable {
-      stmts.insert(0, assign(scope.clone(), this()).into_stmt());
-      classes.temporaries.push(scope);
-      None
-    } else {
-      Some(scope)
-    };
+    stmts.insert(0, assign(scope.clone(), this()).into_stmt());
+    classes.temporaries.push(scope);
     members.push(static_block(stmts));
     let scope = ClassExpr {
-      ident,
+      ident: None,
       class: Box::new(Class {
         body: members,
         ..Default::default()
@@ -313,6 +311,81 @@ fn member_key(member: &ClassMember) -> Option<&PropName> {
     ClassMember::ClassProp(prop) => Some(&prop.key),
     ClassMember::Method(method) => Some(&method.key),
     _ => None,
+  }
+}
+
+/// `{ get C() { return value; }, set C(_value) { throw new TypeError("Assignment to constant variable."); } }`
+pub(super) fn constant_object(name: &Ident, value: &Ident) -> Expr {
+  let read = Expr::from(value.clone()).into_return_stmt().into();
+  let write = throw("TypeError", "Assignment to constant variable.");
+  accessors(&name.sym, read, write)
+}
+
+/// An object whose accessor fails like a class before its evaluation ends.
+fn uninitialized_object(name: &Ident, property: &Atom) -> Expr {
+  let message = format!("Cannot access '{}' before initialization", name.sym);
+  let [read, write] = [(); 2].map(|_| throw("ReferenceError", &message));
+  accessors(property, read, write)
+}
+
+/// `throw new Error("message");`
+fn throw(name: &str, message: &str) -> Stmt {
+  let error = NewExpr {
+    span: DUMMY_SP,
+    callee: Box::new(Ident::new_no_ctxt(name.into(), DUMMY_SP).into()),
+    args: Some(vec![Expr::from(Str::from(message)).as_arg()]),
+    ..Default::default()
+  };
+  ThrowStmt {
+    span: DUMMY_SP,
+    arg: Box::new(error.into()),
+  }
+  .into()
+}
+
+/// `{ get name() { read }, set name(_value) { write } }`
+fn accessors(name: &Atom, read: Stmt, write: Stmt) -> Expr {
+  let key = PropName::Ident(name.clone().into());
+  let function = |params: Vec<Param>, stmt: Stmt| {
+    let stmts = vec![stmt];
+    Box::new(Function {
+      params,
+      body: Some(FunctionBody { span: DUMMY_SP, stmts }),
+      ..Default::default()
+    })
+  };
+  let getter = GetterProp {
+    span: DUMMY_SP,
+    key: key.clone(),
+    function: function(vec![], read),
+  };
+  let setter = SetterProp {
+    span: DUMMY_SP,
+    key,
+    function: function(vec![Pat::from(private_ident("_value")).into()], write),
+  };
+  ObjectLit {
+    span: DUMMY_SP,
+    props: [Prop::from(getter), setter.into()]
+      .map(|prop| Box::new(prop).into())
+      .into(),
+  }
+  .into()
+}
+
+impl Classes {
+  /// Replaces the name of a class, which is a constant, with the property of an object from `constant_object`.
+  pub fn replace_constant(&mut self, code: &mut Expr, name: &Ident, object: &Ident) {
+    code.visit_mut_with(&mut AssignedNames {
+      classes: self,
+      constant: name.to_id(),
+    });
+    code.visit_mut_with(&mut Properties {
+      constant: Some(name.to_id()),
+      is_assigned: false,
+      names: HashMap::from([(name.to_id(), name.sym.clone())]),
+      scope: object,
+    });
   }
 }
 

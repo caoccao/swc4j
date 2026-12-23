@@ -15,204 +15,55 @@
 * limitations under the License.
 */
 
-//! The types that TypeScript's ECMAScript library declares for ES2022, as far as their names tell something about them.
+//! The types that TypeScript's ECMAScript library declares for ES2022. See `library_table`.
+
+use std::rc::Rc;
 
 use swc_atoms::Atom;
+use swc_ecma_ast::*;
 
-use super::library::{global, is_function_member, is_object_member};
+use super::declarations::{Base, CacheKey, Kind, Property, Shape};
+use super::library_declarations::{
+  Declaration, declaration, is_declared, is_global_name, recent_members, type_of_value, value_of_type,
+};
 use super::metadata::RuntimeType;
-use super::types::Type;
+use super::relations::{all, any};
+use super::signatures::SignatureKind;
+use super::types::{Literal, Origin, Type, UniqueSymbol};
+use crate::symbols::Symbols;
 
-/// An object of the library with the arguments of its type, e.g. `Promise<number>`. Its members are not known.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// An object of the library with the arguments of its type, e.g. `Promise<number>`. The same name and the same arguments
+/// always have the same scope, so that nothing has to compare nested types again.
+#[derive(Debug)]
 pub(crate) struct LibraryType {
   pub args: Vec<Option<Type>>,
+  /// Whether nothing in its arguments is unknown. Two arguments that are not known can be different.
+  is_known: bool,
   pub name: Atom,
+  /// The scope of the object with its members.
+  pub scope: usize,
+}
+
+impl Eq for LibraryType {}
+
+impl std::hash::Hash for LibraryType {
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    self.scope.hash(state);
+  }
+}
+
+impl PartialEq for LibraryType {
+  fn eq(&self, other: &Self) -> bool {
+    self.scope == other.scope
+  }
 }
 
 impl LibraryType {
-  /// The type with a name of the library, unless something else describes it.
-  pub fn new(name: &Atom, args: &[Option<Type>]) -> Option<Self> {
-    let is_known = CALLABLE_TYPES.contains(&&**name) || INTERFACES.contains(&&**name);
-    is_known.then(|| Self {
-      args: args.to_vec(),
-      name: name.clone(),
-    })
-  }
-
-  /// Whether both are the same type. Two arguments that are not known can be different.
+  /// Whether both are the same type for sure.
   pub fn is_same(&self, other: &Self) -> bool {
-    let mut args = self.args.iter().zip(&other.args);
-    self.name == other.name
-      && self.args.len() == other.args.len()
-      && args.all(|(arg, other)| {
-        arg
-          .as_ref()
-          .zip(other.as_ref())
-          .is_some_and(|(arg, other)| arg.is_same(other))
-      })
-  }
-
-  pub fn is_callable(&self) -> bool {
-    CALLABLE_TYPES.contains(&&*self.name)
-  }
-
-  /// Whether a primitive value has the members of the type, if that is known.
-  pub fn accepts(&self, primitive: &Type) -> Option<bool> {
-    let base = primitive.base();
-    let wrapper = match &base {
-      Type::BigInt => "BigInt",
-      Type::Number => "Number",
-      Type::String => "String",
-      Type::Symbol => "Symbol",
-      ty if ty.is_same(&Type::boolean()) => "Boolean",
-      _ => return None,
-    };
-    match &*self.name {
-      "ImportMeta" | "Object" => Some(true),
-      // A string has the members of these.
-      "ArrayLike" | "Iterable" => None,
-      // All properties of these are optional.
-      "BigIntToLocaleStringOptions"
-      | "ErrorOptions"
-      | "ImportCallOptions"
-      | "PropertyDescriptor"
-      | "ProxyHandler"
-      | "ThisType"
-      | "TypedPropertyDescriptor" => None,
-      name => Some(name == wrapper),
-    }
+    self.is_known && self == other
   }
 }
-
-/// The interfaces that nothing can call.
-const INTERFACES: &[&str] = &[
-  "AggregateError",
-  "ArrayBuffer",
-  "ArrayBufferConstructor",
-  "ArrayBufferView",
-  "ArrayIterator",
-  "ArrayLike",
-  "AsyncGenerator",
-  "AsyncIterable",
-  "AsyncIterableIterator",
-  "AsyncIterator",
-  "AsyncIteratorObject",
-  "Atomics",
-  "BigInt",
-  "BigInt64Array",
-  "BigInt64ArrayConstructor",
-  "BigIntToLocaleStringOptions",
-  "BigUint64Array",
-  "BigUint64ArrayConstructor",
-  "Boolean",
-  "CallableFunction",
-  "ConcatArray",
-  "DataView",
-  "DataViewConstructor",
-  "Date",
-  "Error",
-  "ErrorOptions",
-  "EvalError",
-  "FinalizationRegistry",
-  "FinalizationRegistryConstructor",
-  "Float32Array",
-  "Float32ArrayConstructor",
-  "Float64Array",
-  "Float64ArrayConstructor",
-  "Function",
-  "Generator",
-  "IArguments",
-  "ImportCallOptions",
-  "ImportMeta",
-  "Int16Array",
-  "Int16ArrayConstructor",
-  "Int32Array",
-  "Int32ArrayConstructor",
-  "Int8Array",
-  "Int8ArrayConstructor",
-  "Iterable",
-  "IterableIterator",
-  "Iterator",
-  "IteratorObject",
-  "IteratorReturnResult",
-  "IteratorYieldResult",
-  "JSON",
-  "MapIterator",
-  "Math",
-  "NewableFunction",
-  "Number",
-  "Object",
-  "Promise",
-  "PromiseConstructor",
-  "PromiseFulfilledResult",
-  "PromiseLike",
-  "PromiseRejectedResult",
-  "PropertyDescriptor",
-  "PropertyDescriptorMap",
-  "ProxyConstructor",
-  "ProxyHandler",
-  "RangeError",
-  "ReferenceError",
-  "RegExp",
-  "RegExpStringIterator",
-  "SetIterator",
-  "SharedArrayBuffer",
-  "SharedArrayBufferConstructor",
-  "String",
-  "StringIterator",
-  "Symbol",
-  "SyntaxError",
-  "ThisType",
-  "TypeError",
-  "TypedPropertyDescriptor",
-  "URIError",
-  "Uint16Array",
-  "Uint16ArrayConstructor",
-  "Uint32Array",
-  "Uint32ArrayConstructor",
-  "Uint8Array",
-  "Uint8ArrayConstructor",
-  "Uint8ClampedArray",
-  "Uint8ClampedArrayConstructor",
-  "WeakMap",
-  "WeakMapConstructor",
-  "WeakRef",
-  "WeakRefConstructor",
-  "WeakSet",
-  "WeakSetConstructor",
-];
-
-/// The types that something can call.
-const CALLABLE_TYPES: &[&str] = &[
-  "AggregateErrorConstructor",
-  "ArrayConstructor",
-  "AsyncGeneratorFunction",
-  "AsyncGeneratorFunctionConstructor",
-  "BigIntConstructor",
-  "BooleanConstructor",
-  "ClassDecorator",
-  "DateConstructor",
-  "ErrorConstructor",
-  "EvalErrorConstructor",
-  "FunctionConstructor",
-  "GeneratorFunction",
-  "GeneratorFunctionConstructor",
-  "MethodDecorator",
-  "NumberConstructor",
-  "ObjectConstructor",
-  "ParameterDecorator",
-  "PropertyDecorator",
-  "RangeErrorConstructor",
-  "ReferenceErrorConstructor",
-  "RegExpConstructor",
-  "StringConstructor",
-  "SuppressedErrorConstructor",
-  "SymbolConstructor",
-  "SyntaxErrorConstructor",
-  "TypeErrorConstructor",
-  "URIErrorConstructor",
-];
 
 /// Whether the library declares a type with `type`, and not as an interface.
 pub(crate) fn is_library_alias(name: &str) -> bool {
@@ -258,154 +109,23 @@ pub(crate) fn is_library_alias(name: &str) -> bool {
   )
 }
 
-/// The functions of the global objects.
-const FUNCTIONS: &[(&str, &[&str])] = &[
-  ("Array", &["from", "isArray", "of"]),
-  ("BigInt", &["asIntN", "asUintN"]),
-  ("Date", &["UTC", "now", "parse"]),
-  ("JSON", &["parse", "stringify"]),
-  (
-    "Math",
-    &[
-      "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp",
-      "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2", "max", "min", "pow", "random",
-      "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
-    ],
-  ),
-  (
-    "Number",
-    &[
-      "isFinite",
-      "isInteger",
-      "isNaN",
-      "isSafeInteger",
-      "parseFloat",
-      "parseInt",
-    ],
-  ),
-  (
-    "Object",
-    &[
-      "assign",
-      "create",
-      "defineProperties",
-      "defineProperty",
-      "entries",
-      "freeze",
-      "fromEntries",
-      "getOwnPropertyDescriptor",
-      "getOwnPropertyDescriptors",
-      "getOwnPropertyNames",
-      "getOwnPropertySymbols",
-      "getPrototypeOf",
-      "hasOwn",
-      "is",
-      "isExtensible",
-      "isFrozen",
-      "isSealed",
-      "keys",
-      "preventExtensions",
-      "seal",
-      "setPrototypeOf",
-      "values",
-    ],
-  ),
-  (
-    "Reflect",
-    &[
-      "apply",
-      "construct",
-      "defineProperty",
-      "deleteProperty",
-      "get",
-      "getOwnPropertyDescriptor",
-      "getPrototypeOf",
-      "has",
-      "isExtensible",
-      "ownKeys",
-      "preventExtensions",
-      "set",
-      "setPrototypeOf",
-    ],
-  ),
-  ("String", &["fromCharCode", "fromCodePoint", "raw"]),
-  ("Symbol", &["for", "keyFor"]),
-];
-
-/// The numbers of `Math` and `Number`.
-const NUMBERS: &[&str] = &[
-  "E",
-  "EPSILON",
-  "LN10",
-  "LN2",
-  "LOG10E",
-  "LOG2E",
-  "MAX_SAFE_INTEGER",
-  "MAX_VALUE",
-  "MIN_SAFE_INTEGER",
-  "MIN_VALUE",
-  "NEGATIVE_INFINITY",
-  "NaN",
-  "PI",
-  "POSITIVE_INFINITY",
-  "SQRT1_2",
-  "SQRT2",
-];
-
-/// What the library declares for a member of a global object or function.
-pub(super) enum GlobalMember {
-  Function,
-  Number,
-  /// A member that all functions or all objects have.
-  Inherited,
-  Prototype,
-  Unknown,
-}
-
-impl GlobalMember {
-  pub fn new(object: &str, name: &str) -> Self {
-    let functions = FUNCTIONS.iter().find(|(known, _)| *known == object);
-    if functions.is_some_and(|(_, names)| names.contains(&name)) {
-      Self::Function
-    } else if matches!(object, "Math" | "Number") && NUMBERS.contains(&name) {
-      Self::Number
-    } else if name == "prototype" && is_global_function(object) {
-      Self::Prototype
-    } else if is_object_member(name) || is_global_function(object) && is_function_member(name) {
-      Self::Inherited
-    } else {
-      Self::Unknown
+/// Whether the declaration of a type has a signature of a kind.
+fn has_signature(name: &str, kind: SignatureKind) -> bool {
+  match declaration(name) {
+    Some(Declaration::Alias(alias)) => match &*alias.type_ann {
+      TsType::TsFnOrConstructorType(ty) => ty.is_ts_fn_type() == (kind == SignatureKind::Call),
+      _ => false,
+    },
+    Some(Declaration::Interface(interface)) => {
+      let has_own = interface.body.body.iter().any(|member| match kind {
+        SignatureKind::Call => member.is_ts_call_signature_decl(),
+        SignatureKind::Construct => member.is_ts_construct_signature_decl(),
+      });
+      let mut bases = interface.extends.iter().filter_map(|base| base.expr.as_ident());
+      has_own || bases.any(|base| has_signature(&base.sym, kind))
     }
+    None => false,
   }
-}
-
-/// Whether a global object or one of its members is a function or a constructor.
-fn is_global_function(name: &str) -> bool {
-  !matches!(name, "JSON" | "Math" | "Reflect" | "globalThis")
-}
-
-/// Whether a global function is no constructor, e.g. `Date.now` or `isNaN`.
-pub(super) fn is_plain_function(name: &str) -> bool {
-  is_global_function(name) && (name.contains('.') || name.starts_with(|first: char| first.is_ascii_lowercase()))
-}
-
-/// Whether a program can call a global object without `new`.
-pub(super) fn is_callable_global(name: &str) -> bool {
-  is_global_function(name) && !matches!(name, "Map" | "Set")
-}
-
-/// Whether a program can call a global object with `new`.
-pub(super) fn is_global_constructor(name: &str) -> bool {
-  matches!(
-    name,
-    "Array" | "Boolean" | "Date" | "Map" | "Number" | "Object" | "Set" | "String"
-  )
-}
-
-/// The object whose type has a name such as `DateConstructor`.
-pub(super) fn constructor_type(name: &str) -> Option<Type> {
-  let name = name.strip_suffix("Constructor")?;
-  global(name).filter(|ty| matches!(ty, Type::Global(name) if is_global_function(name)))
 }
 
 /// The constructor of a type of the library that has a name of its own only as a type.
@@ -414,6 +134,334 @@ pub(crate) fn library_type(name: &str) -> Option<RuntimeType> {
     "Array" | "ReadonlyArray" => Some(RuntimeType::Array),
     // The result of these conditional types is `any` or a type parameter, which can be anything.
     "BuiltinIteratorReturn" | "InstanceType" | "ReturnType" => Some(RuntimeType::Void),
-    name => CALLABLE_TYPES.contains(&name).then_some(RuntimeType::Function),
+    name => has_signature(name, SignatureKind::Call).then_some(RuntimeType::Function),
+  }
+}
+
+/// Whether the name of a type of the library is also the name of its constructor, which the running program has. The result is
+/// none for other names, and for the ones that depend on the version of JavaScript or on the settings of a server.
+pub(crate) fn library_value(name: &str) -> Option<bool> {
+  if !is_declared(name) || matches!(name, "Iterator" | "SharedArrayBuffer") {
+    return None;
+  }
+  let constructor = type_of_value(name);
+  Some(constructor.is_some_and(|constructor| has_signature(&constructor, SignatureKind::Construct)))
+}
+
+/// A global name that no declaration shadows.
+pub(super) fn global(name: &str) -> Option<Type> {
+  match name {
+    "Infinity" | "NaN" => Some(Type::Number),
+    "undefined" => Some(Type::Literal(Literal::Undefined, Origin::Fresh)),
+    // The type of this function belongs to the library for browsers.
+    "structuredClone" => Some(Type::Global(name.into())),
+    name => (type_of_value(name).is_some() || is_global_name(name)).then(|| Type::Global(name.into())),
+  }
+}
+
+impl<'a> Symbols<'a> {
+  /// The scope around the declarations of the library.
+  fn library_block(&mut self) -> usize {
+    match self.inference.library_block {
+      Some(block) => block,
+      None => {
+        let block = self.new_scope();
+        *self.inference.library_block.insert(block)
+      }
+    }
+  }
+
+  /// Whether a name belongs to a declaration of the library.
+  pub(super) fn is_library_name(id: &Ident) -> bool {
+    id.ctxt == Default::default()
+  }
+
+  /// The type with a name of the library, unless something else describes it.
+  pub(super) fn library_type(&mut self, name: &Atom, args: &[Option<Type>]) -> Option<Type> {
+    if let Some(value) = value_of_type(name) {
+      return Some(Type::Global(value.into()));
+    }
+    if !is_declared(name) {
+      return None;
+    }
+    match declaration(name)? {
+      Declaration::Alias(alias) => {
+        let mut scope = self.library_block();
+        if let Some(params) = &alias.type_params {
+          scope = self.apply(scope, params, args);
+        }
+        self.type_of(scope, &alias.type_ann)
+      }
+      Declaration::Interface(_) => Some(Type::Library(self.library_interface(name, args)?)),
+    }
+  }
+
+  /// An interface with these arguments, or with the defaults of its type parameters.
+  pub(super) fn library_interface(&mut self, name: &str, args: &[Option<Type>]) -> Option<Rc<LibraryType>> {
+    let Declaration::Interface(interface) = declaration(name)? else {
+      return None;
+    };
+    let block = self.library_block();
+    let args = match &interface.type_params {
+      Some(params) => {
+        let scope = self.apply(block, params, args);
+        let names = params.params.iter().map(|param| param.name.to_id());
+        let args = names.map(|name| {
+          self
+            .inference
+            .type_arguments
+            .get(&scope)?
+            .get(&name)?
+            .clone()
+            .map(Type::fix)
+        });
+        args.collect()
+      }
+      None => vec![],
+    };
+    let key = (Atom::from(name), args);
+    if let Some(known) = self.inference.library_types.get(&key) {
+      return Some(known.clone());
+    }
+    let library = Rc::new(LibraryType {
+      is_known: key.1.iter().all(|arg| arg.as_ref().is_some_and(|arg| arg.is_same(arg))),
+      args: key.1.clone(),
+      name: key.0.clone(),
+      scope: self.new_scope(),
+    });
+    self.inference.library_types.insert(key, library.clone());
+    Some(library)
+  }
+
+  /// The object with the members of a type.
+  pub(super) fn library_object(&mut self, library: &Rc<LibraryType>) -> Option<usize> {
+    if self.inference.shapes.contains_key(&library.scope) {
+      return Some(library.scope);
+    }
+    let this = match &*library.name {
+      "Array" => self.shape(Shape::array(library.args[0].clone())),
+      _ => Type::Library(library.clone()),
+    };
+    self.declare_object(library, library.scope, Some(this))
+  }
+
+  /// The object with the members of a type that another one extends. Its methods return the other one instead of `this`.
+  pub(super) fn library_base(&mut self, ty: &Type) -> Option<usize> {
+    let library = match ty {
+      Type::Global(name) => match self.declared_global(name)? {
+        Type::Library(library) => library,
+        _ => return None,
+      },
+      Type::Library(library) => library.clone(),
+      ty => self.collection_type(ty)?,
+    };
+    let scope = self.new_scope();
+    self.declare_object(&library, scope, None)
+  }
+
+  fn declare_object(&mut self, library: &Rc<LibraryType>, scope: usize, this: Option<Type>) -> Option<usize> {
+    let Declaration::Interface(interface) = declaration(&library.name)? else {
+      return None;
+    };
+    let block = self.library_block();
+    let block = match &interface.type_params {
+      Some(params) => self.apply(block, params, &library.args),
+      None => self.type_scope(block),
+    };
+    self.bind_type(block, ("this".into(), Default::default()), this);
+    let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
+    let mut shape = Shape {
+      bases: bases.collect(),
+      is_interface: true,
+      ..Shape::object()
+    };
+    self.inference.add_members(&mut shape, block, &interface.body.body);
+    self.inference.shapes.insert(scope, shape);
+    self.inference.library_objects.insert(scope, library.clone());
+    Some(scope)
+  }
+
+  /// The declared type of a global value or of one of its members, e.g. of `Date` or of `Date.now`.
+  pub(super) fn declared_global(&mut self, name: &str) -> Option<Type> {
+    let (object, member) = match name.split_once('.') {
+      Some((object, member)) => (object, Some(member)),
+      None if is_global_name(name) => ("globalThis", Some(name)),
+      None => (name, None),
+    };
+    let library = self.library_interface(&type_of_value(object)?, &[])?;
+    match member {
+      Some(member) => {
+        let scope = self.library_object(&library)?;
+        match self.find_property(scope, &member.into()) {
+          Property::Known(ty) => Some(ty),
+          _ => None,
+        }
+      }
+      None => Some(Type::Library(library)),
+    }
+  }
+
+  /// The type of the library that describes a map or a set.
+  pub(super) fn collection_type(&mut self, ty: &Type) -> Option<Rc<LibraryType>> {
+    let Type::Object(scope) = ty.plain() else { return None };
+    let shape = self.inference.shapes.get(scope)?;
+    let (kind, is_readonly) = (shape.kind, shape.is_readonly);
+    let element = match kind {
+      Kind::Map | Kind::Set => shape.element.clone()?,
+      _ => return None,
+    };
+    let args = match (kind, element) {
+      (Kind::Map, Some(entry)) => ["0", "1"].map(|index| self.member(&entry, &index.into())).to_vec(),
+      (Kind::Map, None) => vec![None; 2],
+      (_, element) => vec![element],
+    };
+    let name = match (kind, is_readonly) {
+      (Kind::Map, false) => "Map",
+      (Kind::Map, true) => "ReadonlyMap",
+      (_, false) => "Set",
+      (_, true) => "ReadonlySet",
+    };
+    self.library_interface(name, &args)
+  }
+
+  /// The object with the members of a value, if the program declares it or if the library does.
+  pub(super) fn object_of(&mut self, ty: &Type) -> Option<usize> {
+    let name = match ty.plain() {
+      Type::BigInt => "BigInt",
+      Type::Function(function) => {
+        let shape = Shape {
+          calls: vec![*function],
+          ..Shape::object()
+        };
+        return match self.shape(shape) {
+          Type::Object(scope) => Some(scope),
+          _ => None,
+        };
+      }
+      Type::Global(name) => {
+        let ty = self.declared_global(name)?;
+        return self.object_of(&ty);
+      }
+      Type::Library(library) => return self.library_object(library),
+      Type::Method(..) => {
+        let ty = self.method_type(ty)?;
+        return self.object_of(&ty);
+      }
+      Type::NonPrimitive => return Some(self.empty_object()),
+      Type::Object(scope) => {
+        return match self.collection_type(ty) {
+          Some(library) => self.library_object(&library),
+          None => Some(*scope),
+        };
+      }
+      Type::Literal(value, _) => match value {
+        Literal::BigInt(_) => "BigInt",
+        Literal::Boolean(_) => "Boolean",
+        Literal::Computed(_) | Literal::Number(_) => "Number",
+        Literal::Null | Literal::Undefined | Literal::Void => return None,
+        Literal::String(_) => "String",
+      },
+      Type::Number => "Number",
+      Type::String | Type::Template(_) => "String",
+      Type::Symbol | Type::Unique(_) => "Symbol",
+      ty if ty.is_same(&Type::boolean()) => "Boolean",
+      _ => return None,
+    };
+    let library = self.library_interface(name, &[])?;
+    self.library_object(&library)
+  }
+
+  /// The type of a method that an array or a tuple has.
+  pub(super) fn method_type(&mut self, ty: &Type) -> Option<Type> {
+    let Type::Method(list, name) = ty else { return None };
+    let list = Type::Object(*list);
+    let library = match self.collection_type(&list) {
+      Some(library) => library,
+      None => {
+        let is_readonly = !self.is_mutable_list(&list);
+        let element = self.element(&list);
+        self.library_interface(if is_readonly { "ReadonlyArray" } else { "Array" }, &[element])?
+      }
+    };
+    let scope = self.library_object(&library)?;
+    match self.find_property(scope, name) {
+      Property::Known(ty) => Some(ty),
+      _ => None,
+    }
+  }
+
+  /// The members that only later versions of the library declare in an object, so that they might exist.
+  pub(super) fn recent_members(&self, scope: usize) -> &'static [&'static str] {
+    match self.inference.library_objects.get(&scope) {
+      Some(library) => recent_members(&library.name),
+      None => &[],
+    }
+  }
+
+  /// Whether one of these objects might have a member.
+  pub(super) fn is_recent_member(&self, scopes: impl IntoIterator<Item = usize>, name: &Atom) -> bool {
+    let name = match UniqueSymbol::from_name(name) {
+      Some(UniqueSymbol::WellKnown(name)) => format!("@{name}"),
+      _ => name.to_string(),
+    };
+    scopes
+      .into_iter()
+      .any(|scope| self.recent_members(scope).contains(&name.as_str()))
+  }
+
+  /// Compares the arguments of two types with the same name, in the direction that TypeScript finds in the declaration.
+  pub(super) fn has_arguments(&mut self, source: &Rc<LibraryType>, target: &Rc<LibraryType>) -> Option<bool> {
+    let key = self.relation_key(source.scope, target.scope);
+    if let Some(known) = self.inference.assignable.get(&key).copied() {
+      self.recall(&CacheKey::Assignable(key));
+      return known;
+    }
+    let Declaration::Interface(interface) = declaration(&source.name)? else {
+      return None;
+    };
+    #[cfg(test)]
+    {
+      self.inference.compared_types += 1;
+    }
+    self.inference.assignable.insert(key, Some(true));
+    let (result, origin) = self.track(|symbols| {
+      let params = interface.type_params.iter().flat_map(|params| &params.params);
+      let args = source.args.iter().zip(&target.args);
+      let results = params.zip(args).map(|(param, (source, target))| {
+        let (source, target) = (source.as_ref()?, target.as_ref()?);
+        let forward = symbols.is_assignable(source, target);
+        match (param.is_in, param.is_out) {
+          (false, _) => forward,
+          (true, false) => any([forward, symbols.is_assignable(target, source)]),
+          (true, true) => all([forward, symbols.is_assignable(target, source)]),
+        }
+      });
+      all(results.collect::<Vec<_>>())
+    });
+    self.inference.assignable.insert(key, result);
+    self.unsettle(CacheKey::Assignable(key), origin);
+    result
+  }
+}
+
+/// Nested types with the same parts are only compared once.
+#[test]
+fn test_shared_arguments() {
+  let compared = |levels: usize, leaves: [&str; 2]| {
+    let mut code = format!("type S0 = {}; type T0 = {}; ", leaves[0], leaves[1]);
+    for level in 1..=levels {
+      for name in ["S", "T"] {
+        let last = format!("{name}{}", level - 1);
+        code += &format!("type {name}{level} = Iterator<{last}, {last}, {last}>; ");
+      }
+    }
+    code += &format!(
+      "const k: S{levels} extends T{levels} ? 'x' : 'x' = 'x'; class F {{ static [k]() {{}} }} namespace F {{ export interface x {{}} }} import V = F.x; export = V;"
+    );
+    crate::symbols::read_members(&code, |symbols| symbols.inference.compared_types)
+  };
+  for leaves in [["{ a: 1 }", "{ a: 1 }"], ["{ a: 1 }", "{ a: 2 }"], ["1", "number"]] {
+    let growth = compared(8, leaves) - compared(4, leaves);
+    assert_eq!(growth, compared(12, leaves) - compared(8, leaves), "{leaves:?}");
   }
 }

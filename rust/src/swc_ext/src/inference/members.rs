@@ -66,7 +66,7 @@ pub(crate) fn find_members<'a>(symbols: &mut Symbols<'a>, body: &'a [ModuleItem]
 }
 
 /// For each variable the end of the last statement that assigns it. The end of the file stands for an assignment in another function.
-fn last_assignments(body: &[ModuleItem]) -> HashMap<Id, BytePos> {
+pub(crate) fn last_assignments(body: &[ModuleItem]) -> HashMap<Id, BytePos> {
   let mut assignments = Assignments::default();
   body.visit_with(&mut assignments);
   let mut last = HashMap::new();

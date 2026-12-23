@@ -98,6 +98,12 @@ function _call(target, receiver, ...args) {
   return Reflect.apply(target, receiver, args);
 }
 
+// The constructor for the metadata of a type. Only a function can be one, and the name of a type can also stand for something
+// else.
+function _constructorOf(value) {
+  return typeof value === "function" ? value : Object;
+}
+
 // The metadata of a class extends the one of its base class. A decorator can change `Symbol.metadata`.
 function _createMetadata(target) {
   const key = typeof Symbol === "function" ? Symbol.metadata : void 0;
@@ -138,6 +144,18 @@ function _iterate(args) {
   let i = 0;
   const next = () => i < args.length ? { __proto__: null, done: false, value: args[i++] } : { __proto__: null, done: true };
   return { __proto__: null, [Object.getOwnPropertySymbols(args)[0]]: () => ({ __proto__: null, next }) };
+}
+
+// The value of a name that other code declares, or that has no value yet. The metadata of a class can do without it. But the
+// getter of a global object can also fail, and the program has to know that.
+function _readName(read, globalName) {
+  try {
+    return read();
+  } catch (error) {
+    if (globalName !== void 0 && (!(error instanceof ReferenceError) || globalName in globalThis)) {
+      throw error;
+    }
+  }
 }
 
 // The base class of a class whose fields belong to an existing object.

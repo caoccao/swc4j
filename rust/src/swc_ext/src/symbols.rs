@@ -33,8 +33,9 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
   Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, TypeName, Value,
-  Variable, VariableKind, parameter_name, pattern_annotation, string_name, variable_names,
+  Variable, VariableKind, last_assignments, parameter_name, pattern_annotation, string_name, variable_names,
 };
+use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
 /// A name and the scope that declares it. Scope zero is the program.
@@ -220,6 +221,21 @@ impl<'a> Symbols<'a> {
     symbols
   }
 
+  /// The declarations of a program, and the ones in functions that some names depend on.
+  pub fn with_local_declarations(
+    body: &'a [ModuleItem],
+    unresolved: SyntaxContext,
+    declarations: &'a LocalDeclarations,
+  ) -> Self {
+    let mut symbols = Self::new(body, unresolved);
+    symbols.inference.last_assignments = last_assignments(body);
+    symbols.flow_types.set_work(body.len());
+    for (namespace, declaration) in declarations {
+      symbols.local_declaration(*namespace, declaration);
+    }
+    symbols
+  }
+
   /// Names that belong to a statement outside of any function, below the level of the program or a namespace.
   fn block_declarations(&mut self, block: usize, stmt: &'a Stmt) {
     if let Stmt::Decl(decl) = stmt {
@@ -260,6 +276,7 @@ impl<'a> Symbols<'a> {
         let scope = self.new_scope();
         self.bind(&class.ident, Binding::Object(scope));
         self.class(block, scope, &class.class);
+        self.merge_class(&class.ident);
       }
       Decl::Fn(function) => {
         let scope = match self.inference.bindings.get(&function.ident.to_id()) {
@@ -422,6 +439,7 @@ impl<'a> Symbols<'a> {
               let exports = self.value_scope(scope, id);
               self.constructor(exports, id, class_length(class), ambient, true);
               self.class(block, exports, class);
+              self.merge_class(id);
             }
             DefaultDecl::Fn(FnExpr {
               ident: Some(id),
@@ -483,8 +501,18 @@ impl<'a> Symbols<'a> {
       };
       match decl {
         Decl::TsInterface(interface) => {
+          let key = (scope, interface.id.sym.clone());
+          // All declarations of a namespace share an exported interface.
+          let known = self.inference.exported_types.get(&key);
+          if let Some(TypeName::Interface(known)) = known.and_then(|known| self.inference.type_names.get(known)) {
+            let known = TypeName::Interface(*known);
+            self.inference.type_names.insert(interface.id.to_id(), known);
+          }
           self.declare_type(scope, &interface.id);
           self.interface(block, interface);
+          if let Some(class) = self.object(&key) {
+            self.merge_interface(class, &interface.id.to_id());
+          }
         }
         Decl::TsTypeAlias(alias) => {
           self.declare_type(scope, &alias.id);
@@ -506,6 +534,11 @@ impl<'a> Symbols<'a> {
           let is_ambient = ambient || class.declare;
           self.constructor(exports, &class.ident, class_length(&class.class), is_ambient, true);
           self.class(block, exports, &class.class);
+          self.merge_class(&class.ident);
+          let interface = self.inference.exported_types.get(&(scope, class.ident.sym.clone()));
+          if let Some(interface) = interface.cloned() {
+            self.merge_interface(exports, &interface);
+          }
         }
         Decl::Fn(function) => {
           self.function(
@@ -607,6 +640,34 @@ impl<'a> Symbols<'a> {
     shape.bases.extend(bases);
     self.inference.add_members(&mut shape, block, &interface.body.body);
     self.inference.shapes.insert(scope, shape);
+    self.merge_class(&interface.id);
+  }
+
+  /// An interface adds members to the objects of a class with the same name.
+  fn merge_class(&mut self, id: &Ident) {
+    let id = id.to_id();
+    if let Some(Binding::Object(class)) = self.inference.bindings.get(&id) {
+      self.merge_interface(*class, &id);
+    }
+  }
+
+  fn merge_interface(&mut self, class: usize, interface: &Id) {
+    let inference = &mut self.inference;
+    let (Some(TypeName::Interface(interface)), Some(instance)) =
+      (inference.type_names.get(interface), inference.instances.get(&class))
+    else {
+      return;
+    };
+    inference.merged_classes.insert(*interface, class);
+    if inference.class_params.contains_key(&class) {
+      // The members of the interface depend on its own type parameters.
+      inference.merged_instances.insert(*instance);
+    } else if let Some(shape) = inference.shapes.get_mut(instance) {
+      let is_known = |(_, base): &(usize, Base)| matches!(base, Base::Object(object) if object == interface);
+      if !shape.bases.iter().any(is_known) {
+        shape.bases.push((0, Base::Object(*interface)));
+      }
+    }
   }
 
   pub fn is_unresolved(&self, id: &Ident) -> bool {
@@ -772,7 +833,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// Declare a part of a function in the namespace around it. Nothing calls the function here.
-  pub fn local_declaration(&mut self, namespace: Option<Span>, declaration: &'a LocalDeclaration) {
+  fn local_declaration(&mut self, namespace: Option<Span>, declaration: &'a LocalDeclaration) {
     let block = namespace
       .and_then(|body| self.namespace_block(body))
       .unwrap_or_default();
@@ -934,25 +995,6 @@ fn variable_kind(kind: VarDeclKind, is_exported: bool) -> VariableKind {
     VarDeclKind::Const => VariableKind::Const,
     VarDeclKind::Let if !is_exported => VariableKind::Local,
     _ => VariableKind::Other,
-  }
-}
-
-/// A copy of something that a function declares.
-pub(crate) enum LocalDeclaration {
-  Param(Pat),
-  Stmt(Stmt),
-}
-
-impl LocalDeclaration {
-  /// The parameter of a constructor.
-  pub fn of_param(param: &ParamOrTsParamProp) -> Self {
-    Self::Param(match param {
-      ParamOrTsParamProp::Param(param) => param.pat.clone(),
-      ParamOrTsParamProp::TsParamProp(param) => match &param.param {
-        TsParamPropParam::Assign(assign) => assign.clone().into(),
-        TsParamPropParam::Ident(id) => id.clone().into(),
-      },
-    })
   }
 }
 

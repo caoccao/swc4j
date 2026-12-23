@@ -210,7 +210,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of an array or a tuple with other elements. The function gets the type of an element and its index, unless
-  /// the element stands for any number of them.
+  /// an element in front of it stands for any number of them, or the element itself does.
   pub(super) fn changed_list(
     &mut self,
     scope: usize,
@@ -221,11 +221,13 @@ impl<'a> Symbols<'a> {
     let shape = self.inference.shapes.get(&scope)?;
     let (is_array, is_readonly) = (shape.kind == Kind::Array, is_readonly.unwrap_or(shape.is_readonly));
     let mut parts = vec![];
+    let mut is_known = true;
     for (index, element) in self.list_elements(scope)?.into_iter().enumerate() {
-      let is_rest = element.kind == ElementKind::Rest;
-      let ty = change(self, (!is_rest).then_some(index), element.ty);
+      is_known &= element.kind != ElementKind::Rest;
+      let ty = change(self, is_known.then_some(index), element.ty);
       let (kind, ty) = match (element.kind, is_optional) {
         (ElementKind::Rest, Some(true)) => (ElementKind::Rest, Type::optional(ty)),
+        (ElementKind::Rest, Some(false)) => (ElementKind::Rest, ty.map(|ty| ty.without(Type::is_undefined))),
         (ElementKind::Required, Some(true)) => (ElementKind::Optional, ty),
         (ElementKind::Optional, Some(false)) => (ElementKind::Required, ty.map(|ty| ty.without(Type::is_undefined))),
         (kind, _) => (kind, ty),
@@ -316,7 +318,7 @@ impl<'a> Symbols<'a> {
         let symbol = UniqueSymbol::from_name(name)?;
         let names = ["iterator", "unscopables"];
         let is_known = matches!(&symbol, UniqueSymbol::WellKnown(name) if names.contains(&name.as_str()));
-        is_known.then_some(Some(Type::Other))
+        is_known.then(|| Some(Type::Method(scope, name.clone())))
       }
       Kind::Array if is_index => shape.element.clone(),
       Kind::Tuple if is_index => shape.tail.as_ref().map(Tail::ty),

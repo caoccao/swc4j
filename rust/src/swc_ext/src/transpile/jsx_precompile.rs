@@ -230,7 +230,7 @@ fn html_attribute_name(name: &str, svg: bool) -> String {
     "htmlFor" => "for".to_owned(),
     "dangerouslySetInnerHTML" => name.to_owned(),
     _ if name.contains(':') => name.to_owned(),
-    _ if !svg && name.starts_with("col") => name.to_ascii_lowercase(),
+    _ if !svg && name.starts_with("col") => name.to_lowercase(),
     // The renderer only keeps the case of these inside of SVG, and not at its root.
     "autoReverse" | "contentScriptType" | "contentStyleType" if !svg => name.to_ascii_lowercase(),
     "panose1" if svg => "panose-1".to_owned(),
@@ -724,9 +724,13 @@ impl JsxPrecompile {
       // Preact lowercases tabIndex in HTML but preserves it in SVG.
       if html != name
         && html == name.to_lowercase()
-        && (svg || (name != "tabIndex" && !name.starts_with("col")))
+        && (svg || !matches!(name.as_str(), "colSpan" | "tabIndex"))
         && !self.dynamic_props.contains(&name)
       {
+        return false;
+      }
+      // The start of a name with a namespace tells the renderer whether to change its case, too.
+      if name.contains(':') && name.contains(char::is_uppercase) && !self.dynamic_props.contains(&name) {
         return false;
       }
       // Object-valued props, including URL, class and style, depend on

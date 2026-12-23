@@ -78,6 +78,7 @@ mod expressions;
 mod function;
 mod helpers;
 mod legacy;
+mod legacy_scopes;
 mod loops;
 mod members;
 mod receivers;
@@ -87,5 +88,6 @@ mod super_properties;
 mod suspended;
 mod transform;
 
+pub(super) use helpers::{Helper, UsedHelpers};
 pub(super) use scan::is_lowered;
 pub(super) use transform::{Settings, transform};
