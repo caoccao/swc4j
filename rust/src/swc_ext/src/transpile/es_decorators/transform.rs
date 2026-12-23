@@ -28,6 +28,7 @@ use super::class::{ClassValue, Lowered, lower};
 use super::expressions::{Name, assign, call, computed, declare, literal_key, names_value};
 use super::helpers::{Helper, UsedHelpers};
 use super::legacy::Around;
+use super::loops::move_head;
 use super::members::private_text;
 use super::scan::{PrivateNames, anonymous_class, declared_private_names, is_lowered};
 use crate::transpile::key_annotations::KeyAnnotations;
@@ -69,7 +70,6 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
     around: Around::default(),
     class_names: vec![],
     helpers: UsedHelpers::default(),
-    in_loop: false,
     is_module,
     is_reentrant: false,
     legacy_keys,
@@ -117,8 +117,6 @@ pub(super) struct Classes {
   /// The variables with the names of classes.
   pub class_names: Vec<Id>,
   helpers: UsedHelpers,
-  /// Whether the current position is in the head of a loop, which has no variables of its own for each iteration.
-  pub in_loop: bool,
   pub is_module: bool,
   /// Whether the code at the current position can run again before it ends, although it has no variables of its own: the
   /// value of a field, or the default value of a parameter.
@@ -219,13 +217,6 @@ impl Classes {
     call(self.helper(Helper::ToKey), std::iter::once(expr).chain(is_static))
   }
 
-  /// Visits a part of a loop that each iteration evaluates again.
-  fn visit_repeated(&mut self, part: &mut impl VisitMutWith<Self>) {
-    let parent = std::mem::replace(&mut self.in_loop, true);
-    part.visit_mut_with(self);
-    self.in_loop = parent;
-  }
-
   /// Visits the body of a loop. Each iteration has its own variables there.
   fn visit_loop_body(&mut self, body: &mut Stmt) {
     let variables = self.visit_code(|this| body.visit_mut_with(this));
@@ -234,13 +225,11 @@ impl Classes {
 
   /// Visits the code of a function. Returns the variables that it has to declare.
   fn visit_code(&mut self, visit: impl FnOnce(&mut Self)) -> Vec<Ident> {
-    let parents = (std::mem::take(&mut self.temporaries), std::mem::take(&mut self.in_loop));
+    let parent = std::mem::take(&mut self.temporaries);
     let is_reentrant = std::mem::take(&mut self.is_reentrant);
     visit(self);
-    let variables = std::mem::replace(&mut self.temporaries, parents.0);
-    self.in_loop = parents.1;
     self.is_reentrant = is_reentrant;
-    variables
+    std::mem::replace(&mut self.temporaries, parent)
   }
 
   /// Visits code that can run again before it ends. See `is_reentrant`.
@@ -374,7 +363,9 @@ impl Classes {
           prop.decorators.visit_mut_with(self);
           prop.key.visit_mut_with(self);
           let Some(value) = &mut prop.value else { continue };
-          self.visit_reentrant(!prop.is_static, |this| this.field(index, &prop.key, value, &mut keys));
+          self.visit_reentrant(!prop.is_static, |this| {
+            this.field(index, &mut prop.key, value, &mut keys)
+          });
           continue;
         }
         ClassMember::PrivateProp(prop) => {
@@ -405,17 +396,24 @@ impl Classes {
   }
 
   /// The value of a field. An anonymous class in it can need the key, which then needs a variable.
-  fn field(&mut self, index: usize, key: &PropName, value: &mut Expr, keys: &mut HashMap<usize, Ident>) {
-    if let Some(name) = literal_key(key) {
-      let name = Name::new(name, self.annotations.applies_to(key));
-      return self.named(value, || name);
-    }
+  fn field(&mut self, index: usize, key: &mut PropName, value: &mut Expr, keys: &mut HashMap<usize, Ident>) {
     if anonymous_class(value).is_none() {
       return value.visit_mut_with(self);
+    }
+    if let Some(name) = literal_key(key) {
+      return self.keyed_class(key, name, value);
     }
     let id = Ident::new_private("_key".into(), DUMMY_SP);
     if self.class_expr(value, Some(Name::new(id.clone(), false)), None) {
       keys.insert(index, id);
+    }
+  }
+
+  /// An anonymous class as the value of a property. If the generated code uses the key again, both need the annotation.
+  fn keyed_class(&mut self, key: &mut PropName, name: Str, value: &mut Expr) {
+    let name = Name::new(name, self.annotations.applies_to(key));
+    if self.class_expr(value, Some(name), None) {
+      self.unify_annotation(key);
     }
   }
 }
@@ -541,25 +539,25 @@ impl VisitMut for Classes {
 
   fn visit_mut_do_while_stmt(&mut self, stmt: &mut DoWhileStmt) {
     self.visit_loop_body(&mut stmt.body);
-    self.visit_repeated(&mut stmt.test);
+    stmt.test.visit_mut_with(self);
   }
 
   fn visit_mut_for_in_stmt(&mut self, stmt: &mut ForInStmt) {
-    self.visit_repeated(&mut stmt.left);
+    stmt.left.visit_mut_with(self);
     stmt.right.visit_mut_with(self);
     self.visit_loop_body(&mut stmt.body);
   }
 
   fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
-    self.visit_repeated(&mut stmt.left);
+    stmt.left.visit_mut_with(self);
     stmt.right.visit_mut_with(self);
     self.visit_loop_body(&mut stmt.body);
   }
 
   fn visit_mut_for_stmt(&mut self, stmt: &mut ForStmt) {
     stmt.init.visit_mut_with(self);
-    self.visit_repeated(&mut stmt.test);
-    self.visit_repeated(&mut stmt.update);
+    stmt.test.visit_mut_with(self);
+    stmt.update.visit_mut_with(self);
     self.visit_loop_body(&mut stmt.body);
   }
 
@@ -582,19 +580,15 @@ impl VisitMut for Classes {
 
   fn visit_mut_key_value_prop(&mut self, prop: &mut KeyValueProp) {
     prop.key.visit_mut_with(self);
-    if is_prototype(&prop.key) {
+    if is_prototype(&prop.key) || anonymous_class(&prop.value).is_none() {
       return prop.value.visit_mut_with(self);
     }
     if let Some(name) = literal_key(&prop.key) {
-      let name = Name::new(name, self.annotations.applies_to(&prop.key));
-      return self.named(&mut prop.value, || name);
+      return self.keyed_class(&mut prop.key, name, &mut prop.value);
     }
     let PropName::Computed(key) = &mut prop.key else {
       return prop.value.visit_mut_with(self);
     };
-    if anonymous_class(&prop.value).is_none() {
-      return prop.value.visit_mut_with(self);
-    }
     // The evaluation of the class can evaluate this expression again, so it has a variable of its own.
     let name = Ident::new_private("_name".into(), DUMMY_SP);
     let shared_name = (name.clone(), self.shared_key.clone());
@@ -617,6 +611,11 @@ impl VisitMut for Classes {
         }
       });
     }
+  }
+
+  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
+    self.temporaries.extend(move_head(stmt, self.legacy_keys.is_some()));
+    stmt.visit_mut_children_with(self);
   }
 
   fn visit_mut_stmts(&mut self, stmts: &mut Vec<Stmt>) {
@@ -646,7 +645,7 @@ impl VisitMut for Classes {
   }
 
   fn visit_mut_while_stmt(&mut self, stmt: &mut WhileStmt) {
-    self.visit_repeated(&mut stmt.test);
+    stmt.test.visit_mut_with(self);
     self.visit_loop_body(&mut stmt.body);
   }
 }

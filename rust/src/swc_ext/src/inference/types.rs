@@ -21,9 +21,12 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use swc_atoms::Atom;
+use swc_atoms::{Atom, Wtf8Atom};
 use swc_ecma_ast::Id;
 use swc_ecma_utils::number::ToJsString;
+
+use super::library_types::LibraryType;
+use super::templates::{Template, is_part_of};
 
 /// The members of a union, and the elements of a list or an object that are read. A larger type is unknown, so that the work stays linear.
 pub(crate) const MAX_TYPES: usize = 100;
@@ -119,11 +122,11 @@ impl Literal {
     })
   }
 
-  /// The property that a string or a number names.
+  /// The property that a string or a number names. See `property_name`.
   pub fn name(&self) -> Option<Atom> {
     match self {
       Self::Number(value) => Some(value.0.to_js_string().into()),
-      Self::String(value) => Some(value.clone()),
+      Self::String(value) => Some(property_name(value)),
       _ => None,
     }
   }
@@ -137,10 +140,11 @@ impl Literal {
     match self {
       Self::BigInt(value) => Some(value.clone()),
       Self::Boolean(value) => Some(value.to_string().into()),
-      Self::Null => Some("null".into()),
-      Self::Undefined => Some("undefined".into()),
       Self::Computed(_) | Self::Void => None,
-      _ => self.name(),
+      Self::Null => Some("null".into()),
+      Self::Number(_) => self.name(),
+      Self::String(value) => Some(value.clone()),
+      Self::Undefined => Some("undefined".into()),
     }
   }
 
@@ -200,8 +204,44 @@ pub(crate) enum UniqueSymbol {
   WellKnown(Atom),
 }
 
-/// The start of a name that stands for a symbol. No property that a program spells has one.
+/// The start of a name that stands for a symbol.
 const SYMBOL_NAME: &str = "\0@";
+/// The start of a name for a string that is no valid Unicode text, which no literal type stands for.
+const INVALID_NAME: &str = "\0#";
+
+/// The name of the member that a string names. A string can have any characters, so one that starts like the name of a
+/// symbol gets one more of them.
+pub(crate) fn property_name(text: &Atom) -> Atom {
+  if text.starts_with('\0') {
+    format!("\0{text}").into()
+  } else {
+    text.clone()
+  }
+}
+
+/// The name of the member that a string literal names, which can also have half of a surrogate pair.
+pub(crate) fn string_name(value: &Wtf8Atom) -> Atom {
+  match value.as_str() {
+    Some(text) => property_name(&text.into()),
+    None => format!("{INVALID_NAME}{value:?}").into(),
+  }
+}
+
+/// The type of the key that names a member.
+pub(crate) fn name_type(name: &Atom) -> Type {
+  match UniqueSymbol::from_name(name) {
+    Some(symbol) => Type::Unique(symbol),
+    None => property_text(name).map_or(Type::Other, Type::string),
+  }
+}
+
+/// The string that names a member, if it is no symbol.
+pub(crate) fn property_text(name: &Atom) -> Option<Atom> {
+  if name.starts_with(INVALID_NAME) {
+    return None;
+  }
+  Some(name.strip_prefix('\0').map_or_else(|| name.clone(), Atom::from))
+}
 
 /// Whether the name of a member stands for a symbol.
 pub(crate) fn is_symbol_name(name: &str) -> bool {
@@ -240,6 +280,8 @@ pub(crate) enum Type {
   Function(usize),
   /// A global object or function, e.g. `Object.keys`.
   Global(Atom),
+  /// An object of the library, e.g. `Date`.
+  Library(Rc<LibraryType>),
   Literal(Literal, Origin),
   /// A method of a list, e.g. `slice`, and the list.
   Method(usize, Atom),
@@ -258,7 +300,7 @@ pub(crate) enum Type {
   String,
   Symbol,
   /// The strings that a template literal type describes, e.g. `a${string}`: the texts and the types between them.
-  Template(Rc<(Vec<Atom>, Vec<Type>)>),
+  Template(Rc<Template>),
   Union(Rc<[Type]>),
   /// The type `unique symbol`, which has one value.
   Unique(UniqueSymbol),
@@ -340,6 +382,7 @@ impl Type {
       Self::Branded(primitive, _) => primitive.is_truthy(),
       Self::Function(_)
       | Self::Global(_)
+      | Self::Library(_)
       | Self::Method(..)
       | Self::NonPrimitive
       | Self::Object(_)
@@ -372,7 +415,7 @@ impl Type {
       (a @ Self::Literal(..), b @ Self::Literal(..)) | (a @ Self::Unique(_), b @ Self::Unique(_)) => !a.is_same(b),
       (Self::Unique(_), ty) | (ty, Self::Unique(_)) => Self::Symbol.is_disjoint(ty),
       (Self::Literal(value, _), ty) | (ty, Self::Literal(value, _)) => match ty {
-        Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => {
+        Self::Function(_) | Self::Global(_) | Self::Library(_) | Self::Method(..) | Self::Object(_) => {
           value.is_nullish() && *value != Literal::Void
         }
         Self::NonPrimitive | Self::Symbol => true,
@@ -438,6 +481,7 @@ impl Type {
   /// Whether both are the same type if the value of an expression counts like a fixed one.
   pub fn is_same(&self, other: &Type) -> bool {
     match (self, other) {
+      (Self::Library(a), Self::Library(b)) => a.is_same(b),
       (Self::Literal(a, x), Self::Literal(b, y)) => a == b && x.owner() == y.owner(),
       (Self::Opaque(a), Self::Opaque(b)) => a.is_same(b),
       (Self::Other, Self::Other) => false,
@@ -498,7 +542,28 @@ impl Type {
         }
       }
     }
+    // A template literal type includes the strings that match it.
+    let templates: Vec<_> = union.iter().filter_map(Self::as_template).cloned().collect();
+    if !templates.is_empty() && union.len() <= MAX_TYPES {
+      union.retain(|ty| {
+        let Self::Literal(Literal::String(text), _) = ty else {
+          return true;
+        };
+        let text = (vec![text.clone()], vec![]);
+        let results = templates.iter().map(|template| is_part_of(&text, template));
+        let results: Vec<_> = results.collect();
+        is_known &= results.iter().all(Option::is_some);
+        !results.contains(&Some(true))
+      });
+    }
     (is_known && union.len() <= MAX_TYPES).then(|| Self::from_members(union))
+  }
+
+  fn as_template(&self) -> Option<&Rc<Template>> {
+    match self {
+      Self::Template(template) => Some(template),
+      _ => None,
+    }
   }
 
   /// The union of the results of an expression, e.g. of `a ? b : c`. A type with something else than its plain values is

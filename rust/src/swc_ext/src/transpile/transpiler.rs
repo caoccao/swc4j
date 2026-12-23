@@ -42,7 +42,7 @@ use super::static_awaits::StaticAwaits;
 use super::{
   DecoratorsTranspileOption, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile, var_decl_imports,
 };
-use crate::decorators::{AmbientDecorators, unsupported_decorators};
+use crate::decorators::{AccessorNames, AmbientDecorators, DecoratorChecks};
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
 use crate::emit_comments::{annotated_positions, place_annotations};
@@ -604,15 +604,24 @@ fn run_passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
+  let mut accessor_names = AccessorNames::default();
   if options.decorators != DecoratorsTranspileOption::None {
-    for (span, message) in unsupported_decorators(&module, legacy_decorators.is_some(), unresolved) {
+    let checks = DecoratorChecks::new(&module, legacy_decorators.is_some(), unresolved);
+    for (span, message) in checks.errors {
       HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
     }
+    accessor_names = checks.accessor_names;
   }
   let key_annotations = KeyAnnotations::new(annotations, comments);
   let legacy_keys = legacy_decorators.map(|emit_metadata| {
     module.visit_mut_with(&mut AmbientDecorators::default());
-    super::legacy_decorators::collect(&mut module, emit_metadata, &key_annotations, unresolved)
+    super::legacy_decorators::collect(
+      &mut module,
+      emit_metadata,
+      &key_annotations,
+      &accessor_names,
+      unresolved,
+    )
   });
   let mut program = Program::Module(module);
   let module = program.as_mut_module().unwrap();

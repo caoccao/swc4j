@@ -531,7 +531,7 @@ impl<'a> Symbols<'a> {
           let rest = ty.without(is_other);
           if others.iter().all(Option::is_some) {
             if !rest.is_never() {
-              self.infer(scope, generic, Some(&rest), names, is_whole, found);
+              self.infer(scope, generic, Some(&rest.unchecked()), names, is_whole, found);
             }
             return;
           }

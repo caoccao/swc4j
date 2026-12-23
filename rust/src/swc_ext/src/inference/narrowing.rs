@@ -1376,6 +1376,7 @@ impl<'a> Symbols<'a> {
       };
       let known = match plain {
         Type::Function(_) => "function",
+        Type::Global(_) | Type::Library(_) => return None,
         Type::Literal(value, _) => value.type_name(),
         Type::BigInt => "bigint",
         Type::Number => "number",
@@ -1822,6 +1823,8 @@ fn narrow_reference(
         Type::BigInt
           | Type::Enum(_)
           | Type::Function(_)
+          | Type::Global(_)
+          | Type::Library(_)
           | Type::Number
           | Type::Object(_)
           | Type::String

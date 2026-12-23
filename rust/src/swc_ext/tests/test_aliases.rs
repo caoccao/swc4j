@@ -4036,3 +4036,358 @@ fn test_alias_keys_with_unknown_type_arguments() {
     assert_eq!(expected, result, "{types}\n{js}");
   }
 }
+
+/// An index signature for the strings of a template literal type is nearer than the one for all strings.
+#[test]
+fn test_alias_keys_with_template_index_signatures() {
+  let declarations = "interface I { a: 1 } interface J { [k: string]: 1 } type T = { [k: string]: string; [k: `data-${string}`]: \"x\"; [k: `${string}-b`]: \"x\" | \"y\" }; type N = { [k: string]: 1 | 2; [k: `a${number}`]: 1; [k: `${bigint}`]: 2 };";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("T[\"data-a\"]", "\"x\""),
+        ("T[\"data-b\"]", "\"x\""),
+        ("T[\"c-b\"]", "\"x\" | \"y\""),
+        ("T[\"data\"]", "string"),
+        ("Partial<T>[\"data-a\"]", "\"x\" | undefined"),
+        ("Readonly<T>[\"data-a\"]", "\"x\""),
+        ("T[`data-${string}`]", "\"x\""),
+        ("N[\"a1\"]", "1"),
+        ("N[\"a1.5\"]", "1"),
+        ("N[\"-12\"]", "2"),
+        (
+          "{ [k: string]: 1 | 2; [k: `a${string}`]: 1 | 2; [k: `${string}b`]: 1 }[\"ab\"]",
+          "1",
+        ),
+        ("{ [k: string]: number; [k: number]: 1 }", "{ [k: `${number}`]: 1 }"),
+        ("{ [k: number]: 1 }", "{ [k: `a${string}`]: 1 }"),
+        ("{ [k: `a${string}`]: 1 }", "{ [k: `ab${string}`]: 1 }"),
+        ("J", "{ [k: `a${string}`]: 1 }"),
+        ("{ a: 1 }", "{ [k: `a${string}`]: 1 }"),
+        ("{ b: 2 }", "{ [k: `a${string}`]: 1 }"),
+        ("string", "{ [k: `${number}`]: string }"),
+        ("({ [k: string]: 1 } & { [k: `a${string}`]: 2 })[\"ab\"]", "2"),
+        ("`a${string}` | \"ab\"", "`a${string}`"),
+        ("\"a1b\"", "`a${number}b`"),
+        ("`a${number}`", "`a${string}`"),
+        ("`a1${string}`", "`a${string}`"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("T[\"c-b\"]", "\"x\""),
+        ("T[\"data\"]", "\"x\""),
+        ("Partial<T>[\"data-a\"]", "\"x\""),
+        ("N[\"aNaN\"]", "1"),
+        ("N[\"a\"]", "1"),
+        ("N[\"012\"]", "2"),
+        ("N[12]", "2"),
+        ("{ [k: string]: number; [k: number]: 2 }", "{ [k: `${number}`]: 1 }"),
+        ("{ [k: `ab${string}`]: 2 }", "{ [k: `a${string}`]: 1 }"),
+        ("I", "{ [k: `a${string}`]: 1 }"),
+        ("{ a: 2 }", "{ [k: `a${string}`]: 1 }"),
+        ("{ a: 1 } & I", "{ [k: `a${string}`]: 1 }"),
+        ("() => 1", "{ [k: `a${string}`]: 1 }"),
+        ("\"ab\"", "`a${number}b`"),
+        ("`a${string}`", "`a${number}`"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// A callback that tests or asserts something is compared like any other type.
+#[test]
+fn test_alias_keys_with_tested_arguments() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        (
+          "{ m(f: (x: unknown) => boolean): void }",
+          "{ m(f: (x: unknown) => asserts x): void }",
+        ),
+        (
+          "{ m(f: (x: unknown) => asserts x): void }",
+          "{ m(f: (x: unknown) => boolean): void }",
+        ),
+        (
+          "{ m(f: (x: unknown) => asserts x): void }",
+          "{ m(f: (x: string) => void): void }",
+        ),
+        (
+          "{ m(f: (x: unknown) => x is string): void }",
+          "{ m(f: (x: unknown) => boolean): void }",
+        ),
+        (
+          "{ m(f: (x: string) => void): void }",
+          "{ m(f: (x: unknown) => void): void }",
+        ),
+        (
+          "{ m(f: () => void): void }",
+          "{ m(f: (x: unknown) => asserts x is string): void }",
+        ),
+        (
+          "{ m: (f: (x: unknown) => asserts x) => void }",
+          "{ m: (f: (x: unknown) => boolean) => void }",
+        ),
+        (
+          "{ m: (f: (x: string) => void) => void }",
+          "{ m: (f: (x: unknown) => void) => void }",
+        ),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        (
+          "{ m: (f: (x: unknown) => boolean) => void }",
+          "{ m: (f: (x: unknown) => asserts x) => void }",
+        ),
+        (
+          "{ m: (f: (x: unknown) => asserts x) => void }",
+          "{ m: (f: (x: string) => void) => void }",
+        ),
+        (
+          "{ m: (f: (x: unknown) => x is string) => void }",
+          "{ m: (f: (x: unknown) => boolean) => void }",
+        ),
+        (
+          "{ m: (f: () => void) => void }",
+          "{ m: (f: (x: unknown) => asserts x is string) => void }",
+        ),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// A string can have any characters, but no string is the name of a symbol.
+#[test]
+fn test_alias_keys_with_names_like_symbols() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("\"\\0@iterator\"", "keyof { \"\\0@iterator\": 1 }"),
+        ("typeof Symbol.iterator", "keyof { [Symbol.iterator]: 1 }"),
+        ("{ \"\\0@iterator\": 1 }[\"\\0@iterator\"]", "1"),
+        ("{ \"\\0@iterator\": 2 }", "{ [k: symbol]: 1 }"),
+        ("keyof { \"\\0\": 1; \"\\0@\": 1; \"\\0\\0@a\": 1 }", "string"),
+        ("`${\"\\0@a\"}b`", "\"\\0@ab\""),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("typeof Symbol.iterator", "keyof { \"\\0@iterator\": 1 }"),
+        ("\"\\0@iterator\"", "keyof { [Symbol.iterator]: 1 }"),
+        ("{ [Symbol.iterator]: 1 }", "{ \"\\0@iterator\": 1 }"),
+        ("{ \"\\0@iterator\": 1 }", "{ [Symbol.iterator]: 1 }"),
+        ("{ \"\\0@iterator\": 2 }", "{ [k: string]: 1 }"),
+        ("\"\\0\\0@a\"", "keyof { \"\\0@a\": 1 }"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// Several keys of a mapped type can get the same name. The first one tells whether the property is optional.
+#[test]
+fn test_alias_keys_with_remapped_keys() {
+  let declarations = "type M<T> = { [K in keyof T as \"d\"]: T[K] }; type O<T> = { [K in keyof T as \"d\"]: 1 }; type P<T> = { [K in keyof T as \"d\"]?: 1 }; type R<T> = { [K in keyof T as \"d\"]-?: T[K] }; type S<T> = { [K in keyof T as string]: T[K] }; type Q<T, K extends keyof T> = { [P in K]: T[P] }; interface B { a?: 1 } interface D extends B { b: 2 }";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("M<{ a: 1; b: 2 }>", "{ d: 1 | 2 }"),
+        ("O<{ a: 1; b?: 2 }>", "{ d: 1 }"),
+        ("O<{ a?: 1; b: 2 }>", "{ d?: 1 }"),
+        ("R<{ a?: 1; b: 2 }>", "{ d: 1 | 2 }"),
+        ("O<D>", "{ d: 1 }"),
+        ("O<{ a: 1 } & { b?: 1 }>", "{ d: 1 }"),
+        ("S<{ a: 1; b: 2 }>", "{ [k: string]: 1 | 2 }"),
+        ("Q<{ a?: 1 }, \"a\">", "{ a?: 1 }"),
+        ("{ [K in keyof string as \"d\"]: 1 }", "{ d: 1 }"),
+        ("O<string>", "string"),
+        ("{ [K in keyof boolean as \"d\"]: 1 }", "{ d: 1 }"),
+        ("O<string | { a: 1 }>", "string | { d: 1 }"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("M<{ a: 1; b: 2 }>", "{ d: 2 }"),
+        ("M<{ a: 1; b: 2 }>", "{ d: 1 }"),
+        ("O<{ b?: 2; a: 1 }>", "{ d: 1 }"),
+        ("P<{ a: 1 }>", "{ d: 1 }"),
+        ("O<B>", "{ d: 1 }"),
+        ("O<{ b?: 1 } & { a: 1 }>", "{ d: 1 }"),
+        ("S<{ a: 1; b: 2 }>", "{ [k: string]: 1 }"),
+        ("Q<{ a?: 1 }, \"a\">", "{ a: 1 | undefined }"),
+        ("{ [K in keyof string]: 1 }", "string"),
+        ("O<string>", "{ d: 1 }"),
+        ("{ [K in keyof (() => 1)]: 1 }", "() => 1"),
+        ("O<() => 1>", "{ d: 1 }"),
+        ("{ [K in keyof null]: 1 }", "null"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// TypeScript compares the arguments of the same generic alias before the members, but an alias without arguments has none.
+#[test]
+fn test_alias_keys_with_instances_of_aliases() {
+  let declarations = "type A = Record<number, 1>; type B = Record<2, 1>; type G<K extends keyof any> = Record<K, 1>; type H<T> = { f: (x: T) => void }; interface I extends Record<number, 1> {} interface J extends A {} interface L extends Record<number, 1> { a: 1 } type O = { a: 1 }; interface E extends O {}";
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("Omit<Record<number, 1>, \"a\">", "Omit<Record<2, 1>, \"a\">"),
+        ("Omit<Record<2, 1>, \"a\">", "Omit<Record<number, 1>, \"a\">"),
+        ("Record<number, 1>", "Record<2, 1>"),
+        ("G<number>", "G<2>"),
+        ("{ x: Record<number, 1> }", "{ x: Record<2, 1> }"),
+        ("Partial<Record<number, 1>>", "Partial<Record<2, 1>>"),
+        ("Readonly<Record<number, 1>>", "Readonly<Record<2, 1>>"),
+        ("Pick<Record<string, 1>, string>", "Pick<Record<\"a\", 1>, \"a\">"),
+        ("I", "Record<2, 1>"),
+        ("E", "{ [k: string]: 1 }"),
+        ("H<string>", "H<\"a\">"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("Omit<Record<number, 1>, \"a\">", "Omit<Record<2, 2>, \"a\">"),
+        ("Omit<Record<number, 1>, \"a\">", "Omit<Record<2, 1>, \"b\">"),
+        ("Omit<Record<number, 1>, \"a\">", "Omit<{ 2: 1 }, \"a\">"),
+        ("A", "B"),
+        ("A", "Record<2, 1>"),
+        ("Omit<A, \"a\">", "Omit<B, \"a\">"),
+        ("G<number>", "Record<2, 1>"),
+        ("Required<Record<number, 1>>", "Required<Record<2, 1>>"),
+        ("Record<number, 1> & { a: 1 }", "Record<2, 1>"),
+        ("J", "Record<2, 1>"),
+        ("L", "Record<2, 1>"),
+        ("H<\"a\">", "H<string>"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
+    }
+  }
+}
+
+/// The members of global objects and the types with names of the library have the types that TypeScript declares.
+#[test]
+fn test_alias_keys_with_library_types() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("typeof Array.length", "number"),
+        ("typeof Date.name", "string"),
+        ("typeof Number.MAX_VALUE", "number"),
+        ("typeof Array.prototype", "any[]"),
+        ("typeof Date.now", "(...args: any[]) => any"),
+        ("typeof Symbol", "typeof Symbol"),
+        ("typeof Date", "DateConstructor"),
+        ("ReturnType<typeof Symbol.for>", "symbol"),
+        ("Partial<() => number>", "{}"),
+        ("Readonly<{ (): 1; a: 1 }>", "{ a: 1 }"),
+        ("Date", "object"),
+        ("() => void", "Function"),
+        ("string", "String"),
+        ("Promise<1>", "Promise<number>"),
+        ("1", "Object"),
+        ("Awaited<Promise<Promise<1>>>", "1"),
+        ("Awaited<{ then(f: (v: 1) => void): void }>", "1"),
+        ("Parameters<(a: 1, b?: 2) => void>", "[1, 2?]"),
+        ("Parameters<(a: 1, ...b: 2[]) => void>[\"length\"]", "number"),
+        ("ConstructorParameters<new (a: 1) => {}>", "[1]"),
+        ("Parameters<() => void>[\"length\"]", "0"),
+        ("string extends Date ? 1 : 2", "2"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("typeof Array.length", "object"),
+        ("typeof Math", "(...args: any[]) => any"),
+        ("ReturnType<typeof Symbol.keyFor>", "string"),
+        ("Readonly<() => number>", "(...args: any[]) => any"),
+        ("Readonly<{ (): 1; a: 1 }>", "() => 1"),
+        ("typeof Symbol.for", "typeof Symbol"),
+        ("() => number", "typeof Date"),
+        ("typeof Date.now", "typeof Math"),
+        ("Date", "string"),
+        ("string", "Date"),
+        ("Date", "() => void"),
+        ("Date", "Function"),
+        ("number", "String"),
+        ("Date", "any[]"),
+        ("null", "Object"),
+        ("Awaited<Promise<string> | 1>", "1"),
+        ("Awaited<{ then: 1 }>", "1"),
+        ("Readonly<Parameters<(a: 1) => void>>", "[1]"),
+      ][..],
+    ),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// TypeScript changes the first code unit, so a character outside of the basic plane stays.
+#[test]
+fn test_alias_keys_with_letter_case() {
+  for (expected, pairs) in [
+    (
+      true,
+      &[
+        ("Capitalize<\"\u{10428}a\">", "\"\u{10428}a\""),
+        ("Uncapitalize<\"\u{10400}a\">", "\"\u{10400}a\""),
+        ("Uppercase<\"\u{10428}a\">", "\"\u{10400}A\""),
+        ("Lowercase<\"\u{10400}A\">", "\"\u{10428}a\""),
+        ("Capitalize<\"\u{df}a\">", "\"SSa\""),
+        ("Capitalize<\"\u{1c6}a\">", "\"\u{1c4}a\""),
+        ("Capitalize<\"\">", "\"\""),
+        ("Uncapitalize<\"\u{c9}A\">", "\"\u{e9}A\""),
+      ][..],
+    ),
+    (false, &[][..]),
+  ] {
+    for (source, target) in pairs {
+      assert_eq!(expected, is_assignable("", source, target), "{source} | {target}");
+    }
+  }
+}

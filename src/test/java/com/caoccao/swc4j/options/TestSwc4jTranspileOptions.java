@@ -395,6 +395,11 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "3,4,,1,5",
                 "class B {} @d class C extends B { static x = (eval('0'), [super.none?.().a, super.none?.()(), attempt(() => (super.none?.()).a)]); } C.x;",
                 "null,null,TypeError",
+                // Each iteration of a loop has its own class, also in the head of the loop.
+                "function* f() { const all = []; for (let i = 0; all.push(class { @d x = i; [yield i]() {} }), i < 2; i++) { if (i === 0) continue; l('b' + i); } return all; } "
+                        + "const it = f(); it.next(); it.next('a'); it.next('b'); const all = it.next('c').value; "
+                        + "[all.map(C => Object.getOwnPropertyNames(C.prototype)[1]), all.map(C => new C().x), log];",
+                "a,b,c,0,1,2,b1",
                 // A key can evaluate the same class again.
                 "const make = k => ({ [k]: class { @d x; static y = k ? make(0) : 1; } }); "
                         + "const o = make(1); [o[1].name, o[1].y[0].name];",
@@ -914,6 +919,19 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     prefix + "log.length = 0; let reads = 0; (globalThis as any).M = { get Foo() { return ++reads === 1 ? class First {} : null; } }; "
                             + "declare namespace M { class Foo {} } class A { @(e('a')) a!: M.Foo; } [log, reads];",
                     emitMetadata ? "type:a:First,a,1" : "a,0",
+                    // A type and a variable only belong together in the same scope, and only a constructor stands for the type.
+                    prefix + "log.length = 0; interface X {} class A { @(e('a')) a!: X; } const X = new Date(); { type Y = number; class A { @(e('b')) b!: Y; } } const Y = class {}; log;",
+                    emitMetadata ? "type:a:Object,a,type:b:Number,b" : "a,b",
+                    prefix + "log.length = 0; class X {} function f(a = (() => { class A { @(e('a')) a!: X; } })()) { type X = number; class A { @(e('b')) b!: X; } } f(); log;",
+                    emitMetadata ? "type:a:X,a,type:b:Number,b" : "a,b",
+                    prefix + "log.length = 0; namespace N { export class X {} export interface X { a: 1 } } class A { @(e('a')) a!: N.X; } log;",
+                    emitMetadata ? "type:a:X,a" : "a",
+                    // The calls after a class expression can use its name.
+                    prefix + "log.length = 0; const C = class X { static d = (t: any) => { l(t === X.prototype); }; @X.d @(e('a')) a!: X; }; class X {} log;",
+                    emitMetadata ? "type:a:X,a,true" : "a,true",
+                    // A getter and a setter share one call if a constant is the name of both.
+                    prefix + "log.length = 0; const k = 'x'; class A { @(e('g')) get [k]() { return 1; } set [k](@(e('v')) v: number) {} } log;",
+                    emitMetadata ? "paramtypes:x:Number,type:x:Number,v0,g" : "v0,g",
                     // Names stay.
                     "const A = @d class { @d m() {} }; const o = { ['b']: @d class {} }; class C { x = @d class {}; } [A.name, o.b.name, new C().x.name];",
                     "A,b,x"));
@@ -964,6 +982,16 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "namespace A { export const a = 1 } let v: any; Object.defineProperty(A, 'x', { set(x) { v = x } }); "
                         + "namespace A { export namespace x { export const y = 1 } } export = [v.y];",
                 "[1]",
+                // The type of a key tells whether the class declares the member.
+                "type T = { [k: string]: string; [k: `data-${string}`]: 'x' }; const k: T['data-a'] = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
+                "const k: (Omit<Record<number, 1>, 'a'>) extends Omit<Record<2, 1>, 'a'> ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "[7]",
+                "const k: (typeof Array.length) extends object ? 'x' : string = 'x'; class F { static [k] = [7] } "
+                        + "namespace F { export interface x {} } import V = F.x; export = V;",
+                "{}",
                 // An inherited getter does not run for a name that is not known.
                 "import m = require('./m'); class B { static get z() { throw Error('read') } } "
                         + "class F extends B { static [m.k]() {} } namespace F { export interface z {} } "

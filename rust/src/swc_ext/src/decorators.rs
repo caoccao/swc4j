@@ -21,14 +21,15 @@
 //! The parser reads decorators before any statement and any member of a class, and drops them if the syntax tree has no
 //! place for them, e.g. before a constructor. It keeps other ones that are errors in TypeScript, e.g. before an overload.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use swc_atoms::Atom;
 use swc_common::{BytePos, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use crate::skipped_lines::skip_space;
-use crate::symbols::{MemberName, Symbols, member_name};
+use crate::symbols::{LocalDeclaration, MemberName, Symbols, member_name};
 
 /// The invalid decorators, of all the ones that start at some positions.
 pub(crate) fn invalid_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
@@ -152,108 +153,132 @@ impl Visit for DeclaredAccessors<'_> {
   }
 }
 
-/// The decorators that the selected kind of decorators does not allow, and why.
-pub(crate) fn unsupported_decorators(
-  module: &Module,
-  is_legacy: bool,
-  unresolved: SyntaxContext,
-) -> Vec<(Span, &'static str)> {
-  let mut unsupported = UnsupportedDecorators {
-    accessors: vec![],
-    errors: vec![],
-    is_legacy,
-    namespace: None,
-  };
-  module.visit_with(&mut unsupported);
-  let UnsupportedDecorators {
-    accessors, mut errors, ..
-  } = unsupported;
-  errors.extend(repeated_accessors(module, &accessors, unresolved));
-  errors
+/// The names of the accessors with a computed key that stands for one name, by the positions of the keys.
+pub(crate) type AccessorNames = HashMap<BytePos, Atom>;
+
+/// What the decorators of a module need to know before the types are gone.
+pub(crate) struct DecoratorChecks {
+  pub accessor_names: AccessorNames,
+  /// The decorators that the selected kind of decorators does not allow, and why.
+  pub errors: Vec<(Span, &'static str)>,
 }
 
-/// A getter and a setter with the same name share one descriptor, so only one of them can have legacy decorators. The
-/// name can also be a constant or a symbol.
-fn repeated_accessors(
-  module: &Module,
-  classes: &[DecoratedAccessors],
-  unresolved: SyntaxContext,
-) -> Vec<(Span, &'static str)> {
-  let mut variables = Variables::default();
-  let mut symbols = None;
+impl DecoratorChecks {
+  pub fn new(module: &Module, is_legacy: bool, unresolved: SyntaxContext) -> Self {
+    let mut unsupported = UnsupportedDecorators {
+      accessors: vec![],
+      errors: vec![],
+      is_legacy,
+      namespace: None,
+    };
+    module.visit_with(&mut unsupported);
+    let accessor_names = accessor_names(module, &unsupported.accessors, unresolved);
+    let mut errors = unsupported.errors;
+    errors.extend(repeated_accessors(&unsupported.accessors, &accessor_names));
+    Self { accessor_names, errors }
+  }
+}
+
+/// Finds out which names the computed keys of accessors stand for, such as the one of a constant or a symbol.
+fn accessor_names(module: &Module, classes: &[DecoratedAccessors], unresolved: SyntaxContext) -> AccessorNames {
   let has_entity = |class: &DecoratedAccessors| {
     let is_entity = |accessor: &Accessor| matches!(member_name(&accessor.key), MemberName::Entity(_));
-    class.accessors.len() > 1 && class.accessors.iter().any(is_entity)
+    class.accessors.iter().any(is_entity)
   };
-  if classes.iter().any(has_entity) {
-    module.visit_with(&mut variables);
-    let mut known = Symbols::new(&module.body, unresolved);
-    for (namespace, stmt) in &variables.found {
-      let block = namespace.and_then(|body| known.namespace_block(body));
-      known.block_locals(block.unwrap_or_default(), std::slice::from_ref(stmt));
-    }
-    symbols = Some(known);
+  if !classes.iter().any(has_entity) {
+    return Default::default();
   }
+  let mut declarations = Declarations::default();
+  module.visit_with(&mut declarations);
+  let mut symbols = Symbols::new(&module.body, unresolved);
+  for (namespace, declaration) in &declarations.found {
+    symbols.local_declaration(*namespace, declaration);
+  }
+  let mut names = HashMap::new();
+  for class in classes {
+    let block = class.namespace.and_then(|body| symbols.namespace_block(body));
+    for accessor in &class.accessors {
+      if let MemberName::Entity(key) = member_name(&accessor.key)
+        && let Some(name) = symbols.key_name(block.unwrap_or_default(), key)
+      {
+        names.insert(accessor.key.span_lo(), name);
+      }
+    }
+  }
+  names
+}
+
+/// The name of a member, if it is known.
+pub(crate) fn accessor_name(key: &PropName, names: &AccessorNames) -> Option<Atom> {
+  match member_name(key) {
+    MemberName::Known(name) => Some(name),
+    _ => names.get(&key.span_lo()).cloned(),
+  }
+}
+
+/// A getter and a setter with the same name share one descriptor, so only one of them can have legacy decorators.
+fn repeated_accessors(classes: &[DecoratedAccessors], names: &AccessorNames) -> Vec<(Span, &'static str)> {
   let mut errors = vec![];
   for class in classes {
-    let mut names = HashSet::new();
+    let mut known = HashSet::new();
     for accessor in &class.accessors {
-      let name = match (member_name(&accessor.key), &mut symbols) {
-        (MemberName::Known(name), _) => Some(name),
-        (MemberName::Entity(key), Some(symbols)) => {
-          let block = class.namespace.and_then(|body| symbols.namespace_block(body));
-          symbols.key_name(block.unwrap_or_default(), key)
-        }
-        _ => None,
-      };
-      if name.is_some_and(|name| !names.insert((accessor.is_static, name))) {
+      let Some(decorator) = accessor.decorator else { continue };
+      let name = accessor_name(&accessor.key, names);
+      if name.is_some_and(|name| !known.insert((accessor.is_static, name))) {
         let message = "Decorators cannot be applied to multiple get/set accessors of the same name";
-        errors.push((accessor.decorator, message));
+        errors.push((decorator, message));
       }
     }
   }
   errors
 }
 
-/// An accessor with a decorator.
 struct Accessor {
-  decorator: Span,
+  decorator: Option<Span>,
   is_static: bool,
   key: PropName,
 }
 
-/// The decorated accessors of a class, and the namespace around it.
+/// The accessors of a class of which one has decorators, and the namespace around it.
 struct DecoratedAccessors {
   accessors: Vec<Accessor>,
   namespace: Option<Span>,
 }
 
-/// The declarations of variables in functions, and the namespaces around them.
+/// The declarations in functions that a key can use, and the namespaces around them.
 #[derive(Default)]
-struct Variables {
-  found: Vec<(Option<Span>, Stmt)>,
+struct Declarations {
+  found: Vec<(Option<Span>, LocalDeclaration)>,
   in_function: bool,
   namespace: Option<Span>,
 }
 
-impl Variables {
+impl Declarations {
   fn with_function(&mut self, visit: impl FnOnce(&mut Self)) {
     let parent = std::mem::replace(&mut self.in_function, true);
     visit(self);
     self.in_function = parent;
   }
+
+  fn add_param(&mut self, pat: &Pat) {
+    self.found.push((self.namespace, LocalDeclaration::Param(pat.clone())));
+  }
 }
 
-impl Visit for Variables {
+impl Visit for Declarations {
   fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+    arrow.params.iter().for_each(|pat| self.add_param(pat));
     self.with_function(|this| arrow.visit_children_with(this));
   }
 
   fn visit_constructor(&mut self, constructor: &Constructor) {
+    let params = constructor.params.iter().map(LocalDeclaration::of_param);
+    self.found.extend(params.map(|param| (self.namespace, param)));
     self.with_function(|this| constructor.visit_children_with(this));
   }
 
   fn visit_function(&mut self, function: &Function) {
+    function.params.iter().for_each(|param| self.add_param(&param.pat));
     self.with_function(|this| function.visit_children_with(this));
   }
 
@@ -262,8 +287,16 @@ impl Visit for Variables {
   }
 
   fn visit_stmt(&mut self, stmt: &Stmt) {
-    if self.in_function && matches!(stmt, Stmt::Decl(Decl::Var(_))) {
-      self.found.push((self.namespace, stmt.clone()));
+    if self.in_function
+      && let Stmt::Decl(decl) = stmt
+    {
+      let declaration = match decl {
+        Decl::Class(class) => Some(static_members(class).into()),
+        Decl::TsEnum(_) | Decl::TsInterface(_) | Decl::TsTypeAlias(_) | Decl::Var(_) => Some(stmt.clone()),
+        _ => None,
+      };
+      let declaration = declaration.map(|stmt| (self.namespace, LocalDeclaration::Stmt(stmt)));
+      self.found.extend(declaration);
     }
     stmt.visit_children_with(self);
   }
@@ -275,8 +308,23 @@ impl Visit for Variables {
   }
 }
 
+/// A class with only the static fields, which are the members that can be the key of another class.
+fn static_members(class: &ClassDecl) -> Decl {
+  let is_static = |member: &&ClassMember| matches!(member, ClassMember::ClassProp(prop) if prop.is_static);
+  let body = class.class.body.iter().filter(is_static).cloned();
+  Decl::Class(ClassDecl {
+    class: Box::new(Class {
+      body: body.collect(),
+      super_class: class.class.super_class.clone(),
+      ..Default::default()
+    }),
+    declare: class.declare,
+    ident: class.ident.clone(),
+  })
+}
+
 struct UnsupportedDecorators {
-  /// The classes with accessors that have legacy decorators.
+  /// The classes with accessors, if one of them has a legacy decorator.
   accessors: Vec<DecoratedAccessors>,
   errors: Vec<(Span, &'static str)>,
   is_legacy: bool,
@@ -309,15 +357,23 @@ impl Visit for UnsupportedDecorators {
   fn visit_class(&mut self, class: &Class) {
     if self.is_legacy {
       let accessors = class.body.iter().filter_map(|member| match member {
-        ClassMember::Method(method) if method.kind != MethodKind::Method => Some(Accessor {
-          decorator: method.function.decorators.first()?.span,
-          is_static: method.is_static,
-          key: method.key.clone(),
-        }),
+        ClassMember::Method(method) if method.kind != MethodKind::Method && method.function.body.is_some() => {
+          Some((method, method.function.decorators.first()))
+        }
         _ => None,
       });
       let accessors: Vec<_> = accessors.collect();
-      if accessors.len() > 1 {
+      let is_decorated = |(method, decorator): &(&ClassMethod, Option<&Decorator>)| {
+        let mut params = method.function.params.iter();
+        decorator.is_some() || params.any(|param| !param.decorators.is_empty())
+      };
+      if accessors.len() > 1 && accessors.iter().any(is_decorated) {
+        let accessors = accessors.into_iter().map(|(method, decorator)| Accessor {
+          decorator: decorator.map(|decorator| decorator.span),
+          is_static: method.is_static,
+          key: method.key.clone(),
+        });
+        let accessors = accessors.collect();
         self.accessors.push(DecoratedAccessors {
           accessors,
           namespace: self.namespace,

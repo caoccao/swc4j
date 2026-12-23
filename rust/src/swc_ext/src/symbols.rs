@@ -33,7 +33,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
   Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, TypeName, Value,
-  Variable, VariableKind, parameter_name, pattern_annotation, variable_names,
+  Variable, VariableKind, parameter_name, pattern_annotation, string_name, variable_names,
 };
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
@@ -696,7 +696,7 @@ impl<'a> Symbols<'a> {
           path.push(match prop {
             MemberProp::Ident(name) => name.sym.clone(),
             MemberProp::Computed(key) => match &*key.expr {
-              Expr::Lit(Lit::Str(name)) => name.value.to_atom_lossy().into_owned(),
+              Expr::Lit(Lit::Str(name)) => string_name(&name.value),
               _ => return None,
             },
             MemberProp::PrivateName(_) => return None,
@@ -768,6 +768,20 @@ impl<'a> Symbols<'a> {
           self.block_locals(block, &body.stmts);
         }
       }
+    }
+  }
+
+  /// Declare a part of a function in the namespace around it. Nothing calls the function here.
+  pub fn local_declaration(&mut self, namespace: Option<Span>, declaration: &'a LocalDeclaration) {
+    let block = namespace
+      .and_then(|body| self.namespace_block(body))
+      .unwrap_or_default();
+    match declaration {
+      LocalDeclaration::Param(pat) => {
+        let value = Value::Parameter { is_contextual: false };
+        self.variable(block, None, pat, value, VariableKind::Local);
+      }
+      LocalDeclaration::Stmt(stmt) => self.block_locals(block, std::slice::from_ref(stmt)),
     }
   }
 
@@ -923,6 +937,25 @@ fn variable_kind(kind: VarDeclKind, is_exported: bool) -> VariableKind {
   }
 }
 
+/// A copy of something that a function declares.
+pub(crate) enum LocalDeclaration {
+  Param(Pat),
+  Stmt(Stmt),
+}
+
+impl LocalDeclaration {
+  /// The parameter of a constructor.
+  pub fn of_param(param: &ParamOrTsParamProp) -> Self {
+    Self::Param(match param {
+      ParamOrTsParamProp::Param(param) => param.pat.clone(),
+      ParamOrTsParamProp::TsParamProp(param) => match &param.param {
+        TsParamPropParam::Assign(assign) => assign.clone().into(),
+        TsParamPropParam::Ident(id) => id.clone().into(),
+      },
+    })
+  }
+}
+
 pub(crate) enum MemberName<'a> {
   Known(Atom),
   /// Its type can name the member.
@@ -937,7 +970,7 @@ pub(crate) fn member_name(key: &PropName) -> MemberName<'_> {
     PropName::Computed(computed) => return computed_name(&computed.expr),
     PropName::Ident(id) => id.sym.clone(),
     PropName::Num(value) => value.value.to_js_string().into(),
-    PropName::Str(value) => value.value.to_atom_lossy().into_owned(),
+    PropName::Str(value) => string_name(&value.value),
   })
 }
 
@@ -951,9 +984,9 @@ fn is_number_name(key: &PropName) -> bool {
 pub(crate) fn computed_name(expr: &Expr) -> MemberName<'_> {
   MemberName::Known(match expr {
     Expr::Lit(Lit::Num(value)) => value.value.to_js_string().into(),
-    Expr::Lit(Lit::Str(value)) => value.value.to_atom_lossy().into_owned(),
+    Expr::Lit(Lit::Str(value)) => string_name(&value.value),
     Expr::Tpl(template) if template.exprs.is_empty() => match &template.quasis[0].cooked {
-      Some(text) => text.to_atom_lossy().into_owned(),
+      Some(text) => string_name(text),
       None => return MemberName::Other,
     },
     expr if is_entity(expr) => return MemberName::Entity(expr),
@@ -983,7 +1016,7 @@ fn is_entity(mut expr: &Expr) -> bool {
 pub(crate) fn enum_member_name(member: &TsEnumMember) -> Atom {
   match &member.id {
     TsEnumMemberId::Ident(id) => id.sym.clone(),
-    TsEnumMemberId::Str(s) => s.value.to_atom_lossy().into_owned(),
+    TsEnumMemberId::Str(s) => string_name(&s.value),
   }
 }
 
@@ -1458,8 +1491,9 @@ fn test_alias_sources() {
   }
 }
 
+/// Reads the members of a program that has a static member with the name `x`.
 #[cfg(test)]
-fn condition_mentions(code: &str) -> usize {
+pub(crate) fn read_members<T>(code: &str, read: impl FnOnce(&Symbols) -> T) -> T {
   let params = crate::ParseParams::new(
     crate::ModuleSpecifier::parse("file:///a.ts").unwrap(),
     code.into(),
@@ -1478,12 +1512,13 @@ fn condition_mentions(code: &str) -> usize {
   let mut symbols = Symbols::new(&module.body, unresolved);
   crate::inference::find_members(&mut symbols, &module.body);
   assert!(symbols.statics.iter().any(|(_, name)| name == "x"));
-  symbols.flow.mentions()
+  read(&symbols)
 }
 
 /// Repeated uses of constants do not multiply the work for the conditions.
 #[test]
 fn test_conditions_with_constants() {
+  let condition_mentions = |code: &str| read_members(code, |symbols| symbols.flow.mentions());
   let class =
     "const k = 'x'; class F {static [k]() {}} namespace F {export interface x {}} import V = F.x; export = V;";
   // Each constant uses the one before it many times.

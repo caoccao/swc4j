@@ -24,7 +24,8 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 
 use super::scopes::{Annotation, Annotations, read_annotations};
-use crate::inference::{NameKind, RuntimeType, library_type, pattern_annotation};
+use crate::decorators::AccessorNames;
+use crate::inference::{NameKind, RuntimeType, is_library_alias, library_type, pattern_annotation};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
 
@@ -81,15 +82,14 @@ pub(super) fn property_type(param: &TsParamProp) -> Option<&TsType> {
 pub(super) struct TypeValues(HashMap<Span, Expr>);
 
 impl TypeValues {
-  pub fn read(module: &mut Module, unresolved: SyntaxContext) -> Self {
-    let annotations = read_annotations(module, unresolved);
+  pub fn read(module: &mut Module, names: &AccessorNames, unresolved: SyntaxContext) -> Self {
+    let annotations = read_annotations(module, names, unresolved);
     if annotations.found.is_empty() {
       return Self::default();
     }
     let mut symbols = Symbols::new(&module.body, unresolved);
-    for (namespace, stmt) in &annotations.nested {
-      let block = namespace.and_then(|body| symbols.namespace_block(body));
-      symbols.block_locals(block.unwrap_or_default(), std::slice::from_ref(stmt));
+    for (namespace, declaration) in &annotations.nested {
+      symbols.local_declaration(*namespace, declaration);
     }
     let params = annotations.params.iter();
     symbols.add_type_params(params.map(|(id, constraint)| (id.clone(), constraint.as_ref())));
@@ -177,8 +177,11 @@ impl<'a> Serializer<'a> {
         _ => {}
       }
       let value = self.value(ty);
-      if common.as_ref().is_some_and(|common| !common.eq_ignore_span(&value)) {
-        return RuntimeType::Object.into_expr();
+      let object = RuntimeType::Object.into_expr();
+      // TypeScript stops at the first object, even before `never`.
+      let is_object = value.eq_ignore_span(&object);
+      if is_object || common.as_ref().is_some_and(|common| !common.eq_ignore_span(&value)) {
+        return object;
       }
       common = Some(value);
     }
@@ -201,12 +204,25 @@ impl<'a> Serializer<'a> {
       let is_primitive = |ty: &RuntimeType| !matches!(ty, RuntimeType::Array | RuntimeType::Function);
       return ty.filter(is_primitive).unwrap_or(object).into_expr();
     }
+    if name.is_ident() && self.annotations.classes.contains(&root.span.lo) {
+      return entity(name);
+    }
     let is_hidden = self.annotations.hidden.contains(&root.span.lo);
     match self.symbols.name_kind(self.block, name) {
       NameKind::Class { is_ambient: false } if !is_hidden => entity(name),
-      NameKind::Class { is_ambient: true } | NameKind::Unknown if !is_hidden => checked(name),
+      NameKind::Class { is_ambient: true } if !is_hidden => checked(name, Access::Uncertain),
+      NameKind::Unknown if !is_hidden => {
+        if name.is_ident() {
+          function_or_object(|| entity(name))
+        } else if self.symbols.is_unresolved(root) {
+          checked(name, Access::Uncertain)
+        } else {
+          checked(name, Access::Declared)
+        }
+      }
       NameKind::Global => match name.as_ident().map(|id| &*id.sym) {
         Some(name) if let Some(ty) = library_type(name) => ty.into_expr(),
+        Some(name) if is_library_alias(name) => object.into_expr(),
         _ if is_hidden => object.into_expr(),
         Some("Boolean") => RuntimeType::Boolean.into_expr(),
         Some("Function") => RuntimeType::Function.into_expr(),
@@ -214,18 +230,24 @@ impl<'a> Serializer<'a> {
         Some("String") => RuntimeType::String.into_expr(),
         // These are functions, but no constructors of the type.
         Some("BigInt" | "Object" | "Symbol") => object.into_expr(),
-        _ => checked(name),
+        _ => function_or_object(|| entity(name)),
       },
-      NameKind::Type => {
+      NameKind::Type { variable } => {
         // `type A = InstanceType<typeof A>` belongs to a constant that creates objects.
-        if name.is_ident() && self.annotations.merged.contains(&root.span.lo) {
-          match self.symbols.is_constructor(root) {
-            Some(true) => return entity(name),
-            Some(false) => {}
-            None => return checked(name),
+        let mut value = name.clone();
+        let variable = match self.annotations.merged.get(&root.span.lo) {
+          Some(context) if let TsEntityName::Ident(id) = &mut value => {
+            id.ctxt = *context;
+            Some(id.to_id())
           }
+          _ => variable.filter(|_| !is_hidden),
+        };
+        match variable.map(|id| self.symbols.is_constructor(&id)) {
+          Some(Some(true)) => entity(&value),
+          // The variable can get its value later.
+          Some(None) => checked(&value, Access::Uncertain),
+          Some(Some(false)) | None => self.symbols.runtime_type(self.block, ty).into_expr(),
         }
-        self.symbols.runtime_type(self.block, ty).into_expr()
       }
       NameKind::Class { .. } | NameKind::TypeImport | NameKind::Unknown => object.into_expr(),
     }
@@ -259,20 +281,29 @@ fn function_or_object(value: impl Fn() -> Expr) -> Expr {
   .into()
 }
 
-/// `typeof A === "function" ? A : Object`, because a name without a known declaration can be a type. A getter for one of
-/// several names can have another result the next time, so the code reads each of them once:
-/// `((value) => typeof value === "function" ? value : Object)(typeof A !== "undefined" && A.B?.C)`.
-fn checked(name: &TsEntityName) -> Expr {
+/// Whether the first name of a type surely has a value.
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+  /// The name of an import.
+  Declared,
+  /// The program can run without a value for the name, or before it has one.
+  Uncertain,
+}
+
+/// The value of a name if it is a function, or else `Object`, because a name without a known declaration can be a type. A
+/// getter for one of the names can have another result the next time, so the code reads each of them once:
+/// `((value) => typeof value === "function" ? value : Object)(A.B?.C)`.
+fn checked(name: &TsEntityName, access: Access) -> Expr {
   let mut names = vec![];
   let mut root = name;
   while let TsEntityName::TsQualifiedName(qualified) = root {
     names.push(&qualified.right);
     root = &qualified.left;
   }
-  let Some(first) = names.pop() else {
-    return function_or_object(|| entity(name));
+  let mut value = match access {
+    Access::Declared => entity(root),
+    Access::Uncertain => value_or_undefined(entity(root)),
   };
-  let mut value: Expr = entity(root).make_member(first.sym.clone().into()).into();
   for name in names.into_iter().rev() {
     value = OptChainExpr {
       span: DUMMY_SP,
@@ -281,12 +312,6 @@ fn checked(name: &TsEntityName) -> Expr {
     }
     .into();
   }
-  let ty = UnaryExpr {
-    span: DUMMY_SP,
-    op: UnaryOp::TypeOf,
-    arg: Box::new(entity(root)),
-  };
-  let is_defined = ty.make_bin(BinaryOp::NotEqEq, Str::from("undefined"));
   let param = Ident::new_private("_value".into(), DUMMY_SP);
   let function = ArrowExpr {
     params: vec![param.clone().into()],
@@ -295,6 +320,25 @@ fn checked(name: &TsEntityName) -> Expr {
     })))),
     ..Default::default()
   };
-  let value = is_defined.make_bin(BinaryOp::LogicalAnd, value);
   Expr::from(function).as_call(DUMMY_SP, vec![value.as_arg()])
+}
+
+/// `(() => { try { return A; } catch {} })()`. Even `typeof A` fails for a variable without a value.
+fn value_or_undefined(value: Expr) -> Expr {
+  let stmt = TryStmt {
+    block: BlockStmt {
+      stmts: vec![value.into_return_stmt().into()],
+      ..Default::default()
+    },
+    handler: Some(Default::default()),
+    ..Default::default()
+  };
+  let function = ArrowExpr {
+    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
+      span: DUMMY_SP,
+      stmts: vec![stmt.into()],
+    })),
+    ..Default::default()
+  };
+  Expr::from(function).as_call(DUMMY_SP, vec![])
 }

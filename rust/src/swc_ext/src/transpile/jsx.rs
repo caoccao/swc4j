@@ -319,29 +319,17 @@ fn continues_name(text: &str, length: usize) -> bool {
     }
     let operand = &rest["in".len()..];
     // No description goes on with another operator, even if the operand is not complete.
-    let has_operator = |next: &str| next.is_empty() || next.starts_with(['-', '!', '~']) || starts_with_operator(next);
-    let mut next = operand.trim_start();
-    if has_operator(next) {
+    let next = operand.trim_start();
+    if next.is_empty() || next.starts_with(['-', '!', '~']) || starts_with_operator(next) {
       return true;
     }
-    // The parser only reads `in` inside of other code. Its operand is the one of any operator.
-    let start = text.len() - rest.len();
-    let end = expression_end(&format!("{}&&{operand}", &text[..start]));
-    if end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start) {
+    let start = text.len() - operand.len();
+    if is_condition(text, start) {
       return true;
     }
-    // The same rules apply to the text after the operand, e.g. to `h in x ||`, which is no complete expression.
-    while let Some(end) = operand_end(next) {
-      let after = next[end..].trim_start();
-      if after.split(|c| !Ident::is_valid_continue(c)).next() != Some("in") {
-        return continues_name(next, end);
-      }
-      next = after["in".len()..].trim_start();
-      if has_operator(next) {
-        return true;
-      }
-    }
-    return false;
+    // A description can be in brackets, e.g. in `h in x (see README)`.
+    let end = expression_end(&format!("{}&&{operand}", &text[..start - "in".len()]));
+    return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
   }
   // A description can be in brackets, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) {
@@ -354,31 +342,52 @@ fn continues_name(text: &str, length: usize) -> bool {
   member.is_some_and(is_member) || starts_with_operator(rest) || Factory::parse(text).is_some()
 }
 
-/// The end of the name, the literal or the brackets at the start of a text.
-fn operand_end(text: &str) -> Option<usize> {
-  let first = text.chars().next()?;
-  if Ident::is_valid_start(first) || first.is_ascii_digit() {
-    let is_part = |c: char| c == '.' || Ident::is_valid_continue(c);
-    return Some(text.find(|c| !is_part(c)).unwrap_or(text.len()));
+/// Parses a text as an expression. An error can also belong to a complete one, e.g. to `f() = 1`.
+fn parse_expression(text: &str) -> (Parser<CapturingTokens<Lexer<'_>>>, Result<Option<Span>, Span>) {
+  let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
+  let lexer = Lexer::new(Default::default(), ES_VERSION, input, None);
+  let mut parser = Parser::new_from(CapturingTokens::new(lexer, true, None));
+  parser.allow_module_syntax();
+  let result = match parser.parse_expr() {
+    Ok(_) => Ok(parser.take_errors().first().map(|error| error.span())),
+    Err(error) => Err(error.span()),
+  };
+  (parser, result)
+}
+
+/// Whether a text such as `h in typeof x ||` is an expression, even if a part of it is missing. The words of a description
+/// have an error before the end, and there is no operator until then. `start` is the end of the first `in`.
+fn is_condition(text: &str, start: usize) -> bool {
+  // The parser only reads `in` inside of other code.
+  let code = format!("({text})");
+  let (mut parser, result) = parse_expression(&code);
+  let Err(error) = result else { return true };
+  let tokens = parser.input_mut().iter.take();
+  // The error of a wrong operand, e.g. in `h in (x) => 1`, has all of its tokens, and the operator comes after it.
+  let is_token = tokens.iter().any(|token| token.span() == error);
+  let end = if is_token { error.lo } else { error.hi }.0 as usize - 1;
+  if end + 1 >= code.len() {
+    // A sentence can end with a name.
+    return !text.ends_with('.');
   }
-  let mut open = 0;
-  let mut quote = None;
-  let mut chars = text.char_indices();
-  while let Some((index, c)) = chars.next() {
-    match (quote, c) {
-      (Some(_), '\\') => drop(chars.next()),
-      (Some(known), c) if known == c => quote = None,
-      (Some(_), _) => continue,
-      (None, '"' | '\'' | '`') => quote = Some(c),
-      (None, '(' | '[' | '{') => open += 1,
-      (None, ')' | ']' | '}') => open -= 1,
-      _ => {}
+  let mut depth = 0;
+  let mut is_before_error = true;
+  tokens.iter().any(|token| {
+    let (lo, hi) = (token.span().lo.0 as usize - 1, token.span().hi.0 as usize - 1);
+    if lo <= start || !is_before_error {
+      return false;
     }
-    if open <= 0 && quote.is_none() {
-      return (open == 0 && index > 0).then_some(index + c.len_utf8());
+    // The operator with the error also counts.
+    is_before_error = lo < end;
+    match &code[lo..hi] {
+      "(" | "[" | "{" => depth += 1,
+      text if text.ends_with("${") => depth += 1,
+      ")" | "]" | "}" => depth -= 1,
+      "instanceof" => return depth == 0,
+      operator => return depth == 0 && starts_with_operator(operator),
     }
-  }
-  None
+    false
+  })
 }
 
 /// No description has more brackets that are no part of an expression.
@@ -388,16 +397,10 @@ const MAX_DESCRIPTIONS: usize = 100;
 fn expression_end(text: &str) -> usize {
   let mut rest = text;
   for _ in 0..MAX_DESCRIPTIONS {
-    let input = StringInput::new(rest, BytePos(1), BytePos(1 + rest.len() as u32));
-    let lexer = Lexer::new(Default::default(), ES_VERSION, input, None);
-    let mut parser = Parser::new_from(CapturingTokens::new(lexer, true, None));
-    parser.allow_module_syntax();
-    let error = match parser.parse_expr() {
-      Ok(_) => match parser.take_errors().first() {
-        None => return parser.last_pos().0 as usize - 1,
-        Some(error) => error.span(),
-      },
-      Err(error) => error.span(),
+    let (mut parser, result) = parse_expression(rest);
+    let error = match result {
+      Ok(None) => return parser.last_pos().0 as usize - 1,
+      Ok(Some(error)) | Err(error) => error,
     };
     // An invalid target of an assignment starts with the expression.
     let end = if error.lo.0 > 1 { error.lo } else { error.hi };

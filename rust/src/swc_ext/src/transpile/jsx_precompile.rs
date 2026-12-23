@@ -231,6 +231,8 @@ fn html_attribute_name(name: &str, svg: bool) -> String {
     "dangerouslySetInnerHTML" => name.to_owned(),
     _ if name.contains(':') => name.to_owned(),
     _ if !svg && name.starts_with("col") => name.to_ascii_lowercase(),
+    // The renderer only keeps the case of these inside of SVG, and not at its root.
+    "autoReverse" | "contentScriptType" | "contentStyleType" if !svg => name.to_ascii_lowercase(),
     "panose1" if svg => "panose-1".to_owned(),
     "xmlnsXlink" => "xmlns:xlink".to_owned(),
     "xlinkHref" | "xlink:href" => "xlink:href".to_owned(),
@@ -708,6 +710,10 @@ impl JsxPrecompile {
       {
         return false;
       }
+      // The hook of the runtime can convert the object of a reference, although it writes nothing.
+      if name == "ref" && !self.dynamic_props.contains(&name) {
+        return false;
+      }
       let html = html_attribute_name(&name, svg);
       // The hook takes the JSX spelling. When serialization needs another name, let the renderer handle the entire element.
       if self.dynamic_props.contains(&name) && html != name {
@@ -727,7 +733,7 @@ impl JsxPrecompile {
       // renderer semantics. Keep the explicit jsxAttr hook for opted-in names.
       let enumerated =
         html.starts_with("aria-") || html.starts_with("data-") || matches!(html.as_str(), "draggable" | "spellcheck");
-      if enumerated || (!self.dynamic_props.contains(&name) && name != "ref") {
+      if enumerated || !self.dynamic_props.contains(&name) {
         if BOOLEAN_ATTRIBUTES.contains(&html.as_str()) {
           // Preact serializes 0 and the empty string as present attributes.
           // Only bare and literal boolean props are unambiguous in HTML.
@@ -963,11 +969,6 @@ impl JsxPrecompile {
       Some(JSXAttrValue::JSXFragment(fragment)) => Expr::JSXFragment(fragment.clone()),
       Some(JSXAttrValue::JSXExprContainer(_)) => return,
     };
-    if name == "ref" {
-      let value = self.attr_call(name, value, attr.span);
-      parts.push_value(value);
-      return;
-    }
     if BOOLEAN_ATTRIBUTES.contains(&name.as_str()) {
       if matches!(value, Expr::Lit(Lit::Bool(Bool { value: true, .. }))) {
         parts.push_str(&format!(" {}", escape_html(&name)));

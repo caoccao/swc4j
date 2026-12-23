@@ -27,12 +27,14 @@ mod expressions;
 mod flow;
 mod indexes;
 mod library;
+mod library_types;
 mod lists;
 mod members;
 mod metadata;
 mod narrowing;
 mod relations;
 mod signatures;
+mod templates;
 mod types;
 
 pub(crate) use calls::InferredNames;
@@ -41,6 +43,8 @@ pub(crate) use declarations::{
   parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
+pub(crate) use library_types::{is_library_alias, library_type};
 pub(crate) use members::find_members;
-pub(crate) use metadata::{NameKind, RuntimeType, library_type};
+pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;
+pub(crate) use types::string_name;

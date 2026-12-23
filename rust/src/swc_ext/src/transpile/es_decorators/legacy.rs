@@ -36,6 +36,20 @@ pub(super) struct LegacyCalls {
   members: Vec<Expr>,
 }
 
+impl LegacyCalls {
+  fn mention(&self, id: &Ident) -> bool {
+    let mut calls = self.members.iter().chain(&self.class);
+    calls.any(|call| mentions(call, id))
+  }
+
+  fn rename(&mut self, id: &Ident, new: &Ident) {
+    let renames = [(id.to_id(), new.to_id())].into_iter().collect();
+    let mut renamer = IdentRenamer::new(&renames);
+    let calls = self.members.iter_mut().chain(&mut self.class);
+    calls.for_each(|call| call.visit_mut_with(&mut renamer));
+  }
+}
+
 /// The statements around the one with a class.
 #[derive(Default)]
 pub(super) struct Around {
@@ -143,9 +157,20 @@ impl Classes {
   }
 
   /// Decorates a class that is a part of an expression: `(_class = class {}, _ts_decorate([...], _class), _class)`.
-  pub fn decorate_expression(&mut self, class: Expr, value: ClassValue, calls: LegacyCalls) -> Expr {
+  pub fn decorate_expression(&mut self, class: Expr, value: ClassValue, mut calls: LegacyCalls) -> Expr {
+    let id = private_ident("_class");
     let mut variables = vec![];
     let mut exprs = vec![];
+    // Only the code in the class can use its name, which stands for the original class.
+    let original = value.ident.filter(|name| calls.mention(name)).map(|name| {
+      let original = if calls.class.is_some() {
+        private_ident(&format!("_{}", name.sym))
+      } else {
+        id.clone()
+      };
+      calls.rename(&name, &original);
+      original
+    });
     let class = match (&class, value.name) {
       (Expr::Class(ClassExpr { ident: None, .. }), Some(name)) => {
         if let Some((name, shared_name)) = value.shared_name {
@@ -156,8 +181,13 @@ impl Classes {
       }
       _ => without_name(class),
     };
-    let id = private_ident("_class");
-    exprs.push(assign(id.clone(), class));
+    exprs.push(match original {
+      Some(original) if original.to_id() != id.to_id() => {
+        variables.push(original.clone());
+        assign(id.clone(), assign(original, class))
+      }
+      _ => assign(id.clone(), class),
+    });
     for mut call in calls.members {
       set_target(&mut call, &id);
       exprs.push(call);

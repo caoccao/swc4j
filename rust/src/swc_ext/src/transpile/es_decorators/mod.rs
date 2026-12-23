@@ -78,6 +78,7 @@ mod expressions;
 mod function;
 mod helpers;
 mod legacy;
+mod loops;
 mod members;
 mod receivers;
 mod scan;

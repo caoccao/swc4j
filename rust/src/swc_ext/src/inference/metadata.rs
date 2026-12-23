@@ -17,16 +17,35 @@
 
 //! The constructors that stand for types at runtime, which TypeScript puts into the metadata of legacy decorators.
 
+use std::collections::HashSet;
+
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::declarations::{Binding, Field, Kind, Shape, TypeName};
 use super::flow::address;
+use super::library_types::{is_callable_global, is_global_constructor, is_library_alias, library_type};
 use super::lists::Element;
 use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
+
+fn parts(ty: &TsUnionOrIntersectionType) -> impl Iterator<Item = &TsType> {
+  let types = match ty {
+    TsUnionOrIntersectionType::TsIntersectionType(ty) => &ty.types,
+    TsUnionOrIntersectionType::TsUnionType(ty) => &ty.types,
+  };
+  types.iter().map(|ty| &**ty)
+}
+
+fn is_library_constructor(ty: &Type) -> bool {
+  match ty {
+    Type::Global(name) => is_global_constructor(name),
+    Type::Library(library) => !matches!(&*library.name, "BigIntConstructor" | "SymbolConstructor"),
+    _ => false,
+  }
+}
 
 /// The constructor of the values of a type.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,59 +79,18 @@ impl RuntimeType {
 }
 
 /// What a name in a type refers to.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum NameKind {
   /// A class of the program. Its name is also a value, unless the class is only declared.
   Class { is_ambient: bool },
   /// Something that TypeScript itself declares.
   Global,
-  /// An alias, an interface, an enum or a type parameter.
-  Type,
+  /// An alias, an interface, an enum or a type parameter. A namespace can also export a variable with the name.
+  Type { variable: Option<Id> },
   /// An import that never has a value.
   TypeImport,
   /// Another import, or a name without a declaration.
   Unknown,
-}
-
-/// The types of the ECMAScript library that something can call. They are no names of values.
-const CALLABLE_TYPES: &[&str] = &[
-  "AggregateErrorConstructor",
-  "ArrayConstructor",
-  "AsyncGeneratorFunction",
-  "AsyncGeneratorFunctionConstructor",
-  "BigIntConstructor",
-  "BooleanConstructor",
-  "ClassDecorator",
-  "DateConstructor",
-  "ErrorConstructor",
-  "EvalErrorConstructor",
-  "FunctionConstructor",
-  "GeneratorFunction",
-  "GeneratorFunctionConstructor",
-  "MethodDecorator",
-  "NumberConstructor",
-  "ObjectConstructor",
-  "ParameterDecorator",
-  "PropertyDecorator",
-  "RangeErrorConstructor",
-  "ReferenceErrorConstructor",
-  "RegExpConstructor",
-  "StringConstructor",
-  "SuppressedErrorConstructor",
-  "SymbolConstructor",
-  "SyntaxErrorConstructor",
-  "TypeErrorConstructor",
-  "URIErrorConstructor",
-];
-
-/// The constructor of a type of the ECMAScript library that has a name of its own only as a type.
-pub(crate) fn library_type(name: &str) -> Option<RuntimeType> {
-  match name {
-    "Array" | "ReadonlyArray" => Some(RuntimeType::Array),
-    // The result of these conditional types is `any` or a type parameter, which can be anything.
-    "BuiltinIteratorReturn" | "InstanceType" | "ReturnType" => Some(RuntimeType::Void),
-    name => CALLABLE_TYPES.contains(&name).then_some(RuntimeType::Function),
-  }
 }
 
 /// The common result of the members of a union, or an object. A member without a value does not count.
@@ -164,7 +142,7 @@ impl<'a> Symbols<'a> {
             return self.name_kind(block, name);
           }
           Some(Binding::Object(scope)) => Some(*scope),
-          _ if self.inference.type_names.contains_key(&key) => return NameKind::Type,
+          _ if self.inference.type_names.contains_key(&key) => return NameKind::Type { variable: None },
           Some(Binding::Variable(_)) => return NameKind::Unknown,
           None if !self.is_unresolved(id) => None,
           None => {
@@ -183,7 +161,7 @@ impl<'a> Symbols<'a> {
         let namespace = self.request(|symbols| symbols.namespace_type(block, &qualified.left));
         if let Some(Type::Object(scope)) = namespace {
           if self.inference.is_enum(scope) {
-            return NameKind::Type;
+            return NameKind::Type { variable: None };
           }
           if let Some(kind) = self.exported_kind(&(scope, qualified.right.sym.clone())) {
             return kind;
@@ -195,7 +173,7 @@ impl<'a> Symbols<'a> {
     if let Some(scope) = object {
       return match self.object_kind(scope) {
         // An interface can have the name of a function or of a namespace.
-        NameKind::Unknown if self.inference.type_names.contains_key(&root.to_id()) => NameKind::Type,
+        NameKind::Unknown if self.inference.type_names.contains_key(&root.to_id()) => NameKind::Type { variable: None },
         kind => kind,
       };
     }
@@ -207,11 +185,19 @@ impl<'a> Symbols<'a> {
   }
 
   fn exported_kind(&mut self, key: &crate::symbols::Key) -> Option<NameKind> {
-    if self.inference.exported_types.contains_key(key) {
-      return Some(NameKind::Type);
-    }
-    if let Some(scope) = self.object(key) {
-      return Some(self.object_kind(scope));
+    let object = self.object(key).map(|scope| self.object_kind(scope));
+    match object {
+      // An interface with the name adds members to the class.
+      Some(NameKind::Class { .. }) => return object,
+      _ if self.inference.exported_types.contains_key(key) => {
+        let id = self.inference.exported.get(key);
+        let is_variable = |id: &&Id| matches!(self.inference.bindings.get(*id), Some(Binding::Variable(_)));
+        return Some(NameKind::Type {
+          variable: id.filter(is_variable).cloned(),
+        });
+      }
+      Some(_) => return object,
+      None => {}
     }
     let id = self.inference.exported.get(key)?;
     match self.inference.bindings.get(id)? {
@@ -229,25 +215,34 @@ impl<'a> Symbols<'a> {
         is_ambient: self.is_ambient(scope),
       }
     } else if self.inference.is_enum(scope) {
-      NameKind::Type
+      NameKind::Type { variable: None }
     } else {
       NameKind::Unknown
     }
   }
 
   /// Whether a variable with the name of a type creates objects, if that is known.
-  pub(crate) fn is_constructor(&mut self, id: &Ident) -> Option<bool> {
-    let id = id.to_id();
+  pub(crate) fn is_constructor(&mut self, variable: &Id) -> Option<bool> {
     self.request(|symbols| {
-      let ty = symbols.declared(&id)?;
-      if let Type::Object(scope) = ty
-        && symbols.inference.instances.contains_key(&scope)
-      {
-        return Some(true);
-      }
-      let signatures = symbols.signatures_of(&ty, SignatureKind::Construct)?;
-      Some(!signatures.is_empty())
+      let ty = symbols.declared(variable)?;
+      symbols.creates_objects(&ty)
     })
+  }
+
+  fn creates_objects(&mut self, ty: &Type) -> Option<bool> {
+    match ty.plain() {
+      Type::Any | Type::Auto | Type::Unknown => Some(false),
+      Type::Object(scope) if self.inference.instances.contains_key(scope) => Some(true),
+      // Only the same signature of all members would count.
+      Type::Union(types) => {
+        let results: Vec<_> = types.iter().map(|ty| self.creates_objects(ty)).collect();
+        results.contains(&Some(false)).then_some(false)
+      }
+      ty => match self.signatures_of(ty, SignatureKind::Construct) {
+        Some(signatures) => Some(!signatures.is_empty()),
+        None => is_library_constructor(ty).then_some(true),
+      },
+    }
   }
 
   /// The constructor of a type that has a name, or of a constraint. A class only counts as an object there.
@@ -325,11 +320,23 @@ impl<'a> Symbols<'a> {
     members.iter().map(|member| self.runtime_member(member)).collect()
   }
 
-  /// Whether two types are arrays or tuples with the same elements.
+  /// Whether two types are arrays or tuples with the same elements. TypeScript makes a type of its own for the declaration
+  /// of an alias, and for one in it that uses another alias, e.g. for each `T[]` in `type A = T[] | T[]`.
   fn is_same_list(&mut self, first: &Type, second: &Type) -> bool {
     let (Type::Object(first), Type::Object(second)) = (first, second) else {
       return false;
     };
+    if self.inference.own_lists.is_none() {
+      self.inference.own_lists = Some(self.own_lists());
+    }
+    let has_own_type = |scope: &usize| {
+      let declaration = self.inference.shapes.get(scope).and_then(|shape| shape.declaration);
+      let lists = self.inference.own_lists.as_ref();
+      declaration.is_some_and(|declaration| lists.is_some_and(|lists| lists.contains(&declaration)))
+    };
+    if has_own_type(first) || has_own_type(second) {
+      return first == second;
+    }
     let shapes = [first, second].map(|scope| self.inference.shapes.get(scope));
     let [Some(from), Some(to)] = shapes else { return false };
     if from.kind != to.kind || from.is_readonly != to.is_readonly {
@@ -349,6 +356,73 @@ impl<'a> Symbols<'a> {
     from.len() == to.len() && from.iter().zip(&to).all(is_same)
   }
 
+  fn own_lists(&mut self) -> HashSet<usize> {
+    let aliases = self.inference.type_names.values().filter_map(|name| match name {
+      TypeName::Alias(block, alias) => Some((*block, &*alias.type_ann)),
+      _ => None,
+    });
+    // Whether a type is the declaration itself.
+    let mut types: Vec<_> = aliases.map(|(block, ty)| (block, ty, true)).collect();
+    let mut lists = HashSet::new();
+    while let Some((block, ty, is_declaration)) = types.pop() {
+      let elements: Vec<&TsType> = match ty {
+        TsType::TsArrayType(array) => vec![&array.elem_type],
+        TsType::TsConditionalType(ty) => vec![&ty.check_type, &ty.extends_type, &ty.true_type, &ty.false_type],
+        TsType::TsIndexedAccessType(access) => vec![&access.obj_type, &access.index_type],
+        TsType::TsParenthesizedType(ty) => {
+          types.push((block, &ty.type_ann, is_declaration));
+          continue;
+        }
+        TsType::TsTupleType(tuple) => tuple.elem_types.iter().map(|element| &*element.ty).collect(),
+        TsType::TsTypeOperator(operator) => {
+          let is_declaration = is_declaration && operator.op == TsTypeOperatorOp::ReadOnly;
+          types.push((block, &operator.type_ann, is_declaration));
+          continue;
+        }
+        TsType::TsTypeRef(TsTypeRef {
+          type_params: Some(args),
+          ..
+        }) => args.params.iter().map(|ty| &**ty).collect(),
+        TsType::TsUnionOrIntersectionType(ty) => parts(ty).collect(),
+        _ => continue,
+      };
+      let is_list = matches!(
+        ty,
+        TsType::TsArrayType(_) | TsType::TsTupleType(_) | TsType::TsTypeRef(_)
+      );
+      if is_list && (is_declaration || elements.iter().any(|ty| self.names_alias(block, ty))) {
+        lists.insert(address(ty));
+      }
+      types.extend(elements.into_iter().map(|ty| (block, ty, false)));
+    }
+    lists
+  }
+
+  /// Whether TypeScript has to look at an alias or at a value to find out what a type is.
+  fn names_alias(&mut self, block: usize, ty: &'a TsType) -> bool {
+    let types: Vec<&TsType> = match ty {
+      TsType::TsConditionalType(ty) => vec![&ty.check_type, &ty.extends_type, &ty.true_type, &ty.false_type],
+      TsType::TsIndexedAccessType(access) => vec![&access.obj_type, &access.index_type],
+      TsType::TsOptionalType(ty) => vec![&ty.type_ann],
+      TsType::TsParenthesizedType(ty) => vec![&ty.type_ann],
+      TsType::TsRestType(ty) => vec![&ty.type_ann],
+      TsType::TsTypeOperator(operator) if operator.op != TsTypeOperatorOp::Unique => vec![&operator.type_ann],
+      TsType::TsTypeQuery(_) => return true,
+      TsType::TsTypeRef(reference) => {
+        if self.type_alias(block, &reference.type_name).is_some() {
+          return true;
+        }
+        let name = reference.type_name.as_ident();
+        return name.is_some_and(|id| {
+          self.is_unresolved(id) && self.is_global_type(block, &id.sym) && is_library_alias(&id.sym)
+        });
+      }
+      TsType::TsUnionOrIntersectionType(ty) => parts(ty).collect(),
+      _ => return false,
+    };
+    types.into_iter().any(|ty| self.names_alias(block, ty))
+  }
+
   fn runtime_member(&mut self, ty: &Type) -> Option<Member<'a>> {
     Some(Member::Known(match ty.plain() {
       Type::BigInt => RuntimeType::BigInt,
@@ -363,10 +437,8 @@ impl<'a> Symbols<'a> {
         common(types)
       }
       Type::Function(_) | Type::Method(..) => RuntimeType::Function,
-      Type::Global(name) => match name.as_str() {
-        "JSON" | "Map" | "Math" | "Reflect" | "Set" | "globalThis" => RuntimeType::Object,
-        _ => RuntimeType::Function,
-      },
+      Type::Global(name) if is_callable_global(name) => RuntimeType::Function,
+      Type::Library(library) if library.is_callable() => RuntimeType::Function,
       Type::Literal(value, _) => match value {
         Literal::BigInt(_) => RuntimeType::BigInt,
         Literal::Boolean(_) => RuntimeType::Boolean,
@@ -424,7 +496,6 @@ impl<'a> Symbols<'a> {
           return None;
         }
         match name.sym.as_str() {
-          "ConstructorParameters" | "Parameters" => RuntimeType::Array,
           // Its result is only known with the arguments.
           "InstanceType" | "ReturnType" => return None,
           name => library_type(name)?,

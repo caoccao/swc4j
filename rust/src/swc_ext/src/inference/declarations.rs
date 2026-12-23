@@ -34,10 +34,10 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::builder::Declaration;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
-use super::indexes::{IndexKey, Indexes};
+use super::indexes::Indexes;
 use super::lists::Tail;
 use super::narrowing::FINAL;
-use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric};
+use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
 /// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
@@ -247,18 +247,44 @@ impl<'a> Signature<'a> {
 #[derive(Clone)]
 pub(crate) enum Field<'a> {
   Class(usize, &'a ClassMember),
+  /// Any element of a list.
+  Element(usize),
+  /// The property has all of these types.
+  Intersection(Vec<Field<'a>>),
   Known(Option<Type>),
-  /// A property of a mapped type, and whether it is optional.
-  Mapped(usize, Option<&'a TsType>, bool),
+  /// A property of a mapped type, whose type can get `undefined` or lose it.
+  Mapped(usize, Option<&'a TsType>, Option<bool>),
   /// The declarations of a method with several signatures.
   Overloads(Vec<Field<'a>>),
   Parameter(usize, &'a TsParamProp),
   /// A property of another object, which `Partial` or `Required` can change.
   Property(usize, Atom, Option<bool>),
   Signature(usize, &'a TsTypeElement),
+  /// The property has one of these types.
+  Union(Vec<Field<'a>>),
 }
 
 impl<'a> Field<'a> {
+  /// A property with both types.
+  pub(super) fn and(self, other: Self) -> Self {
+    let mut fields = match self {
+      Self::Intersection(fields) => fields,
+      field => vec![field],
+    };
+    fields.push(other);
+    Self::Intersection(fields)
+  }
+
+  /// A property with one of the types.
+  pub(super) fn or(self, other: Self) -> Self {
+    let mut fields = match self {
+      Self::Union(fields) => fields,
+      field => vec![field],
+    };
+    fields.push(other);
+    Self::Union(fields)
+  }
+
   /// The declared visibility, unless all code can use the member.
   fn visibility(&self) -> Option<Visibility> {
     let accessibility = match self {
@@ -381,6 +407,8 @@ pub(crate) struct Shape<'a> {
   /// The scope of the class that declares the members.
   pub class: Option<usize>,
   pub computed: Vec<(usize, &'a Expr, Field<'a>)>,
+  /// The address of the type that declares an array or a tuple.
+  pub declaration: Option<usize>,
   /// The signatures after `new`.
   pub constructs: Vec<usize>,
   /// The union of all elements of an array or a tuple.
@@ -412,10 +440,12 @@ pub(crate) struct Shape<'a> {
   pub numbers: BTreeMap<Atom, NumberKey>,
   /// The properties that can be missing.
   pub optionals: BTreeSet<Atom>,
+  /// The names of the members as the program declares them, unless something else made some of them.
+  pub order: Vec<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
-  /// The type of the values if it is a type with the name `Record`. The inner option is an unknown type.
-  pub record: Option<Option<Type>>,
+  /// The generic alias that made the type, e.g. of `Record<"a", 1>`.
+  pub origin: Option<Rc<AliasOrigin>>,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Tail>,
 }
@@ -475,12 +505,12 @@ impl<'a> Shape<'a> {
         (name, value.is_number().then_some(NumberKey::Number))
       }
       Type::Literal(value, _) if value.is_number() => {
-        self.indexes.insert(&Type::Number, &field);
+        self.indexes.insert(&Type::Number, field);
         return Some(None);
       }
       Type::Unique(symbol) => (symbol.name(), None),
       Type::Any | Type::Number | Type::String | Type::Symbol | Type::Template(_) => {
-        self.indexes.insert(key, &field);
+        self.indexes.insert(key, field);
         return Some(None);
       }
       // TypeScript finds no name in such a type.
@@ -492,6 +522,7 @@ impl<'a> Shape<'a> {
       self.declare_key(&name, Some(NumberKey::Both));
     } else if !is_known {
       self.declare_key(&name, number);
+      self.order.push(name.clone());
     }
     self.names.insert(name.clone(), field);
     Some(Some(name))
@@ -504,6 +535,9 @@ impl<'a> Shape<'a> {
     }
     if let Some(visibility) = field.visibility() {
       self.hidden.insert(name.clone(), visibility);
+    }
+    if !self.names.contains_key(&name) {
+      self.order.push(name.clone());
     }
     match self.names.get_mut(&name) {
       // The setter of an accessor does not hide the type of its getter.
@@ -577,8 +611,18 @@ struct Enumeration<'a> {
   is_ambient: bool,
 }
 
-/// A generic type and its arguments.
+/// A generic type and its arguments. The name of one of TypeScript itself has no context.
 pub(super) type Instance = (Id, Vec<Option<Type>>);
+
+/// Where the type of a generic alias comes from.
+pub(crate) struct AliasOrigin {
+  pub args: Vec<Option<Type>>,
+  /// The origin of the type that the declaration of the alias names, e.g. of `Record<T, 1>` in `type A<T> = Record<T, 1>`.
+  pub inner: Option<Rc<AliasOrigin>>,
+  /// Whether the type has its type parameters only as types of members, so that the members tell everything.
+  pub is_plain: bool,
+  pub name: Id,
+}
 
 #[derive(Default)]
 pub(crate) struct Inference<'a> {
@@ -600,6 +644,11 @@ pub(crate) struct Inference<'a> {
   pub variables: Vec<Variable<'a>>,
   pub variable_names: Vec<Rc<[Id]>>,
   pub(super) alias_types: HashMap<Id, Option<Type>>,
+  /// The index signatures of the objects that the current request has read.
+  pub(super) known_indexes: HashMap<usize, Indexes<'a>>,
+  /// How often the index signatures of an object were collected.
+  #[cfg(test)]
+  pub(super) collected_indexes: usize,
   pub(super) annotations: HashMap<(usize, usize), Option<Type>>,
   pub(super) applied: HashMap<Instance, Option<Type>>,
   /// Whether an object is assignable to another one.
@@ -609,6 +658,8 @@ pub(crate) struct Inference<'a> {
   pub(super) checked: HashMap<usize, Type>,
   /// The constraints of the type parameters, for the metadata of decorators.
   pub(super) constraints: HashMap<Id, &'a TsType>,
+  /// The declarations of arrays and tuples that TypeScript never treats as the same type. See `is_same_list`.
+  pub(super) own_lists: Option<HashSet<usize>>,
   /// The constructors of the types in the metadata of decorators.
   pub(super) runtime_types: HashMap<(usize, usize), super::metadata::RuntimeType>,
   /// The type parameters such as `const T`, and whether an array for one of them can change.
@@ -924,6 +975,7 @@ impl<'a> Symbols<'a> {
   pub fn request<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
     self.inference.is_exhausted = false;
     self.inference.is_too_deep = false;
+    self.inference.known_indexes.clear();
     self.inference.work = MAX_WORK;
     let value = read(self);
     self.inference.forget(0);
@@ -1456,6 +1508,8 @@ impl<'a> Symbols<'a> {
   pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
     match ty.plain() {
       Type::Any | Type::Auto => Some(Type::Any),
+      // The characters of a string have an index signature of their own.
+      Type::Branded(primitive, _) if is_numeric(name) && primitive.base() == Type::String => None,
       Type::Branded(primitive, scope) => match self.find_property(*scope, name) {
         Property::Known(ty) => Some(ty),
         Property::Missing => self.member(primitive, name),
@@ -1464,7 +1518,7 @@ impl<'a> Symbols<'a> {
       Type::Function(_) => function_member(name),
       Type::Global(global) => self.global_member(global, name),
       Type::Object(scope) => self.property(*scope, name),
-      Type::Parameter(_) | Type::Unknown => None,
+      Type::Library(_) | Type::Parameter(_) | Type::Unknown => None,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
         Type::union(types)
@@ -1472,6 +1526,9 @@ impl<'a> Symbols<'a> {
       ty if ty.is_nullish() => None,
       ty @ (Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => {
         let base = ty.base();
+        if base == Type::String && is_numeric(name) {
+          return Some(Type::String);
+        }
         Some(self.primitive_member(&base, name))
       }
       Type::BigInt
@@ -1623,7 +1680,7 @@ impl<'a> Symbols<'a> {
       }
     }
     if has_index {
-      match self.index_type(scope, IndexKey::of(name)) {
+      match self.index_type(scope, &name_type(name)) {
         Property::Missing => {}
         property => return property,
       }
@@ -1690,6 +1747,10 @@ impl<'a> Symbols<'a> {
   /// A member of an intersection has all types that its parts give it. An index only counts if no part has its name.
   fn shared_property(&mut self, scope: usize, name: &Atom) -> Property {
     match self.explicit_property(scope, name) {
+      Property::Missing => {}
+      property => return property,
+    }
+    match self.index_type(scope, &name_type(name)) {
       Property::Missing => self.combined_property(scope, name, Self::find_property),
       property => property,
     }
@@ -1817,8 +1878,27 @@ impl<'a> Symbols<'a> {
           _ => Some(if readonly { ty } else { ty.widen() }),
         }
       }
+      Field::Element(scope) => self.element(&Type::Object(scope)),
+      Field::Intersection(fields) => {
+        let types: Vec<_> = fields.into_iter().map(|field| self.field(field)).collect();
+        self.intersection(types)
+      }
       Field::Known(ty) => ty,
-      Field::Mapped(block, ty, is_optional) => optional(self.type_of(block, ty?), is_optional),
+      Field::Mapped(block, ty, is_optional) => {
+        let ty = self.type_of(block, ty?);
+        match is_optional {
+          // `void` already has the value.
+          Some(true)
+            if !ty
+              .as_ref()
+              .is_some_and(|ty| ty.members().iter().any(Type::is_undefined)) =>
+          {
+            Type::optional(ty)
+          }
+          Some(false) => ty.map(|ty| ty.without(Type::is_undefined)),
+          _ => ty,
+        }
+      }
       Field::Overloads(fields) => {
         let is_optional = fields.iter().any(Field::is_optional);
         let mut functions = vec![];
@@ -1867,6 +1947,10 @@ impl<'a> Symbols<'a> {
         TsTypeElement::TsSetterSignature(setter) => self.type_of(block, Parameter::of_type(&setter.param).annotation?),
         _ => None,
       },
+      Field::Union(fields) => {
+        let types: Vec<_> = fields.into_iter().map(|field| self.field(field)).collect();
+        Type::union(types)
+      }
     }
   }
 
@@ -2094,7 +2178,7 @@ impl<'a> Symbols<'a> {
     let mut value = match expr.unwrap_parens() {
       Expr::Ident(id) => self.fold_name(block, id)?,
       Expr::Lit(Lit::Num(value)) => Literal::number(value.value),
-      Expr::Lit(Lit::Str(value)) => Literal::String(value.value.to_atom_lossy().into_owned()),
+      Expr::Lit(Lit::Str(value)) => Literal::String(value.value.as_str()?.into()),
       expr @ Expr::Member(_) => match self.expression_type(block, expr)? {
         Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => value,
         _ => return None,
@@ -2102,9 +2186,9 @@ impl<'a> Symbols<'a> {
       Expr::Tpl(template) => {
         let mut parts = vec![];
         for (index, quasi) in template.quasis.iter().enumerate() {
-          parts.push(quasi.cooked.as_ref()?.to_atom_lossy().into_owned());
+          parts.push(quasi.cooked.as_ref()?.as_str()?.into());
           if let Some(expr) = template.exprs.get(index) {
-            parts.push(self.nested(|symbols| symbols.fold(block, expr))?.name()?);
+            parts.push(self.nested(|symbols| symbols.fold(block, expr))?.text()?);
           }
         }
         concatenate(parts)?
@@ -2445,7 +2529,7 @@ pub(super) fn function_member(name: &str) -> Option<Type> {
 fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
   let (Literal::Number(left), Literal::Number(right)) = (&left, &right) else {
     return if op == BinaryOp::Add {
-      concatenate([left.name()?, right.name()?])
+      concatenate([left.text()?, right.text()?])
     } else {
       None
     };

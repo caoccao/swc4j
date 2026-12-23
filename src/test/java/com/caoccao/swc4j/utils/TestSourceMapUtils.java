@@ -517,7 +517,7 @@ public class TestSourceMapUtils extends BaseTestSuite {
 
     @Test
     public void testPrecompileHelperLocations() throws Swc4jCoreException {
-        var jsx = Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(false, "preact"), List.of("title"), List.of());
+        var jsx = Swc4jJsxRuntimeOption.Precompile(Swc4jJsxRuntimeOption.Automatic(false, "preact"), List.of("ref", "title"), List.of());
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.Tsx).setJsx(jsx).setSourceMap(Swc4jSourceMapOption.Separate);
         var output = swc4j.transpile("export default <div\n  ref={r}\n  title={t}\n>\n  {\"\\ud800\"}\n</div>", options);
         var map = SourceMapUtils.of(output.getSourceMap());

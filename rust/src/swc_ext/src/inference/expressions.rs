@@ -117,12 +117,10 @@ impl<'a> Symbols<'a> {
       Expr::Array(array) => self.array(block, array, context),
       Expr::Arrow(arrow) => Some(self.function_type(block, FunctionBody::Arrow(arrow))),
       Expr::Assign(assign) => self.assignment_type(block, assign, context),
-      Expr::Await(e) => match self.expression(block, &e.arg, context)? {
-        ty @ (Type::Any | Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => {
-          Some(ty)
-        }
-        _ => None,
-      },
+      Expr::Await(e) => {
+        let ty = self.expression(block, &e.arg, context)?;
+        self.awaited_type(&ty)
+      }
       Expr::Bin(bin) => self.binary(block, bin, context),
       Expr::Call(call) => self.call(block, call, context),
       Expr::Class(class) => {
@@ -150,7 +148,7 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Bool(value)) => literal(Literal::Boolean(value.value)),
       Expr::Lit(Lit::Null(_)) => literal(Literal::Null),
       Expr::Lit(Lit::Num(value)) => literal(Literal::number(value.value)),
-      Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.to_atom_lossy().into_owned())),
+      Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.as_str()?.into())),
       Expr::Lit(_) => Some(Type::Other),
       Expr::Member(_) | Expr::OptChain(_) => self.member_expression(block, expr),
       Expr::New(new) => self.new_expression(block, new),
@@ -671,7 +669,7 @@ impl<'a> Symbols<'a> {
     };
     let mut types = types.into_iter();
     for quasi in quasis {
-      let text = quasi.cooked.as_ref()?.to_atom_lossy().into_owned();
+      let text: Atom = quasi.cooked.as_ref()?.as_str()?.into();
       if !alternatives.iter_mut().all(|parts| append(parts, text.clone())) {
         return None;
       }

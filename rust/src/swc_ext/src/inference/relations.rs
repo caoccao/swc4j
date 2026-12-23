@@ -21,10 +21,12 @@ use std::collections::BTreeSet;
 
 use swc_atoms::Atom;
 
-use super::declarations::{Base, CacheKey, Kind, MappedKeys, Property, Shape, Visibility};
+use super::declarations::{AliasOrigin, Base, CacheKey, Kind, Property, Shape, Visibility};
 use super::library::{has_own_member, is_object_member};
+use super::library_types::{is_callable_global, is_plain_function};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
+use super::templates::is_part_of;
 use super::types::{Literal, MAX_TYPES, Type, is_numeric};
 use crate::symbols::Symbols;
 
@@ -48,6 +50,16 @@ pub(super) fn all(results: impl IntoIterator<Item = Option<bool>>) -> Option<boo
 pub(super) fn any(results: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
   let opposites = results.into_iter().map(|result| result.map(|result| !result));
   all(opposites).map(|result| !result)
+}
+
+/// What the arguments of two types with the same generic alias tell about the types.
+enum Arguments {
+  /// They are enough, whatever the members are.
+  Matching,
+  /// The members decide.
+  Members,
+  /// The members only decide if they match.
+  Unclear,
 }
 
 /// The nearest declaration of a member.
@@ -126,6 +138,10 @@ impl<'a> Symbols<'a> {
       if result != Some(true) && matches!(target, Type::Function(_)) {
         return self.is_assignable(&Type::Object(*scope), target);
       }
+      if matches!(target, Type::Global(_) | Type::Library(_) | Type::Method(..)) {
+        // The members of the object are not known.
+        return result.filter(|result| *result);
+      }
       if result == Some(true) || !matches!(target, Type::NonPrimitive | Type::Object(_)) {
         return result;
       }
@@ -170,8 +186,11 @@ impl<'a> Symbols<'a> {
         },
       ),
       (Type::Template(_), Type::String) => Some(true),
-      (Type::Literal(value, _), Type::Template(_)) => (!value.is_string()).then_some(false),
-      (Type::Template(_), Type::Template(_)) => None,
+      (Type::Literal(Literal::String(text), _), Type::Template(target)) => {
+        is_part_of(&(vec![text.clone()], vec![]), target)
+      }
+      (Type::Literal(..), Type::Template(_)) => Some(false),
+      (Type::Template(source), Type::Template(target)) => is_part_of(source, target),
       // Any number is assignable to the member of an enum.
       (Type::Number, Type::Literal(value, origin)) if value.is_number() => Some(origin.owner().is_some()),
       (Type::Unique(_), Type::Symbol) => Some(true),
@@ -188,7 +207,10 @@ impl<'a> Symbols<'a> {
         | Type::Unique(_),
         Type::Object(scope),
       ) => self.has_members(source, *scope),
-      (Type::Function(_) | Type::Object(_), Type::Function(function)) => {
+      (Type::Global(name), Type::Function(function)) if is_callable_global(name) => {
+        self.accepts_functions(*function).then_some(true)
+      }
+      (Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Object(_), Type::Function(function)) => {
         let signatures = self.signatures_of(source, SignatureKind::Call)?;
         self.has_each_signature(&signatures, &[*function])
       }
@@ -205,7 +227,44 @@ impl<'a> Symbols<'a> {
         self.unsettle(CacheKey::Assignable(key), origin);
         is_assignable
       }
-      (Type::Function(_) | Type::Global(_) | Type::Method(..) | Type::Object(_), Type::NonPrimitive) => Some(true),
+      (
+        Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Method(..) | Type::Object(_),
+        Type::NonPrimitive,
+      ) => Some(true),
+      (_, Type::Library(library)) if library.name == "Object" && !source.is_nullish() => Some(true),
+      (Type::Function(_), Type::Library(library)) if library.name == "Function" => Some(true),
+      // An ordinary function has neither the members nor the signatures of a constructor or of an object such as `Math`.
+      (Type::Function(_), Type::Global(target)) if !is_plain_function(target) => Some(false),
+      (Type::Global(source), Type::Global(target)) if is_plain_function(source) && !is_plain_function(target) => {
+        Some(false)
+      }
+      (Type::Global(name), Type::Library(library)) if library.name == "Function" => {
+        is_callable_global(name).then_some(true)
+      }
+      (Type::Library(source), Type::Library(target)) if target.name == "Function" => {
+        let is_function = source.is_callable() || source.name.ends_with("Constructor");
+        (!is_function && !matches!(&*source.name, "CallableFunction" | "NewableFunction" | "Object")).then_some(false)
+      }
+      (Type::Library(source), Type::Library(target)) if source.name == target.name => {
+        // All of their arguments are types of results.
+        let args = source.args.iter().zip(&target.args);
+        let results = args.map(|(source, target)| self.is_assignable(source.as_ref()?, target.as_ref()?));
+        all(results.collect::<Vec<_>>()).filter(|is_assignable| *is_assignable)
+      }
+      (Type::Literal(value, _), Type::Library(_)) if value.is_nullish() => Some(false),
+      (
+        Type::BigInt
+        | Type::Literal(..)
+        | Type::Number
+        | Type::String
+        | Type::Symbol
+        | Type::Template(_)
+        | Type::Unique(_),
+        Type::Library(library),
+      ) => library.accepts(source),
+      (Type::Library(_), Type::Object(scope)) if self.inference.shapes.get(scope).is_some_and(Shape::is_list) => {
+        Some(false)
+      }
       (Type::NonPrimitive, Type::Function(_)) => Some(false),
       (_, Type::Object(scope)) if self.is_empty_object(*scope) => Some(true),
       (Type::NonPrimitive, _) | (_, Type::NonPrimitive) if source.is_disjoint(target) => Some(false),
@@ -218,7 +277,10 @@ impl<'a> Symbols<'a> {
       (
         Type::BigInt
         | Type::Function(_)
+        | Type::Global(_)
+        | Type::Library(_)
         | Type::Literal(..)
+        | Type::Method(..)
         | Type::Number
         | Type::Object(_)
         | Type::String
@@ -241,7 +303,7 @@ impl<'a> Symbols<'a> {
         | Type::Symbol
         | Type::Template(_)
         | Type::Unique(_),
-        Type::Function(_),
+        Type::Function(_) | Type::Global(_),
       ) => Some(false),
       _ => None,
     }
@@ -301,17 +363,119 @@ impl<'a> Symbols<'a> {
 
   /// `is_part` tells that the source is a part of an intersection, whose other parts can have more members.
   pub(super) fn is_assignable_object(&mut self, source: usize, target: usize, is_part: bool) -> Option<bool> {
+    let (source, target) = (self.without_additions(source), self.without_additions(target));
+    if source == target {
+      return (!self.inference.unclear.contains(&Type::Object(source))).then_some(true);
+    }
     if self.lacks_common_property(source, target)? {
       return Some(false);
     }
     if self.inference.shapes.get(&target)?.is_partial && self.has_nothing(source)? {
       return Some(true);
     }
-    let are_records = self.are_records(source, target);
-    if are_records != Some(false) {
-      return are_records;
+    match self.compare_arguments(source, target) {
+      Arguments::Matching => Some(true),
+      Arguments::Members => self.has_type_of_object(source, target, &BTreeSet::new(), is_part),
+      Arguments::Unclear => {
+        let result = self.has_type_of_object(source, target, &BTreeSet::new(), is_part);
+        result.filter(|is_assignable| *is_assignable)
+      }
     }
-    self.has_type_of_object(source, target, &BTreeSet::new(), is_part)
+  }
+
+  /// An interface or a class without members of its own is the same as its only base.
+  fn without_additions(&mut self, mut scope: usize) -> usize {
+    for _ in 0..MAX_TYPES {
+      let Some(shape) = self.inference.shapes.get(&scope) else {
+        break;
+      };
+      let is_empty = (shape.is_interface || shape.is_instance)
+        && !shape.is_open
+        && !shape.has_private_names
+        && shape.bases.len() == 1
+        && shape.calls.is_empty()
+        && shape.computed.is_empty()
+        && shape.constructs.is_empty()
+        && shape.indexes.is_empty()
+        && shape.names.is_empty();
+      match is_empty.then(|| self.base(scope, 0)).flatten() {
+        Some(base) => scope = base,
+        None => break,
+      }
+    }
+    scope
+  }
+
+  /// Compares the arguments of two types that belong to the same generic alias. TypeScript does this before it looks at the
+  /// members, so it accepts `Record<number, 1>` for `Record<2, 1>`.
+  fn compare_arguments(&mut self, source: usize, target: usize) -> Arguments {
+    let mut origins = [source, target].map(|scope| self.inference.shapes.get(&scope)?.origin.clone());
+    let mut first = None;
+    while let [Some(source), Some(target)] = &origins
+      && source.name == target.name
+      && source.args.len() == target.args.len()
+    {
+      let result = self.compare_origins(source, target);
+      if matches!(result, Arguments::Matching) {
+        return result;
+      }
+      first.get_or_insert(result);
+      // An alias of another alias has the rules of that one.
+      origins = [source.inner.clone(), target.inner.clone()];
+    }
+    first.unwrap_or(Arguments::Members)
+  }
+
+  fn compare_origins(&mut self, from: &AliasOrigin, to: &AliasOrigin) -> Arguments {
+    let (name, source, target) = (&from.name, &from.args, &to.args);
+    let is_quirky = source.iter().chain(target).flatten().any(|ty| {
+      let mut shapes = ty.members().iter().filter_map(|ty| match ty {
+        Type::Object(scope) => self.inference.shapes.get(scope),
+        _ => None,
+      });
+      shapes.any(|shape| shape.origin.is_some())
+    });
+    let mut results = vec![];
+    for (source, target) in source.iter().zip(target) {
+      let (Some(source), Some(target)) = (source, target) else {
+        results.push([None; 2]);
+        continue;
+      };
+      results.push([self.is_assignable(source, target), self.is_assignable(target, source)]);
+    }
+    let is_global = name.1 == Default::default();
+    let result = match (name.0.as_str(), results.as_slice()) {
+      ("Record", [[_, keys], [values, _]]) if is_global => all([*keys, *values]),
+      ("Pick", [[object, _], [_, keys]]) if is_global => all([*object, *keys]),
+      ("Omit", [[object, _], keys]) if is_global => all([*object, keys[0], keys[1]]),
+      // Without the question marks, only the same argument tells something. TypeScript also counts an empty object as the
+      // same type as one of `Partial`.
+      ("Required", _) if is_global => match (source.as_slice(), target.as_slice()) {
+        ([Some(Type::Object(source))], [Some(Type::Object(target))])
+          if self.inference.shapes.get(target).is_some_and(|shape| shape.is_partial) =>
+        {
+          self.has_nothing(*source)
+        }
+        _ => Some(false),
+      },
+      (_, [[object, _]]) if is_global => *object,
+      _ => {
+        // TypeScript compares the arguments in the direction that the declaration needs, if it finds one.
+        let is_related = |[forward, backward]: &[Option<bool>; 2]| *forward != Some(false) || *backward != Some(false);
+        let is_enough = (is_quirky || !from.is_plain) && results.iter().all(is_related);
+        let is_known = results.iter().flatten().all(Option::is_some);
+        return if is_enough || !is_known {
+          Arguments::Unclear
+        } else {
+          Arguments::Members
+        };
+      }
+    };
+    match result {
+      Some(true) => Arguments::Matching,
+      Some(false) => Arguments::Members,
+      None => Arguments::Unclear,
+    }
   }
 
   /// Whether a type has properties, but all of them can be missing. TypeScript wants a common one then.
@@ -514,13 +678,15 @@ impl<'a> Symbols<'a> {
     all(results)
   }
 
+  /// Whether an object also has the optional properties of a target that one of its parts satisfies. A required one can only
+  /// be missing if the arguments of an alias were enough.
   fn has_optional_properties(&mut self, source: usize, target: usize) -> Option<bool> {
     let keys = self.all_keys(target)?;
     let results = keys.names.iter().map(|name| {
       if self.is_optional(target, name) {
         self.has_type_of_property(source, target, name)
       } else {
-        Some(true)
+        Some(!matches!(self.declared_property(source, name), Property::Missing))
       }
     });
     all(results)
@@ -543,26 +709,6 @@ impl<'a> Symbols<'a> {
         (false, _) => Some(false),
       },
     }
-  }
-
-  /// Whether two objects have the type `Record`, whose arguments TypeScript compares before the members.
-  fn are_records(&mut self, source: usize, target: usize) -> Option<bool> {
-    let args = [source, target].map(|scope| match self.inference.shapes.get(&scope) {
-      Some(Shape {
-        mapped: Some(MappedKeys::Known(keys)),
-        record: Some(value),
-        ..
-      }) => Some((keys.clone(), value.clone())),
-      _ => None,
-    });
-    let [Some((source, value)), Some((target, expected))] = args else {
-      return Some(false);
-    };
-    let has_keys = self.is_assignable(&target, &source);
-    if has_keys == Some(false) {
-      return has_keys;
-    }
-    all([has_keys, self.is_assignable(&value?, &expected?)])
   }
 
   /// Whether the type of an object has no members at all.

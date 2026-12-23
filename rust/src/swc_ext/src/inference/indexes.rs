@@ -20,44 +20,9 @@
 use swc_ecma_ast::*;
 
 use super::declarations::{Field, Kind, Property, Shape};
-use super::relations::all;
-use super::types::{Literal, Type, is_numeric, is_symbol_name};
+use super::relations::{all, any};
+use super::types::{Literal, Type, is_numeric};
 use crate::symbols::Symbols;
-
-/// The names that an index signature covers.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum IndexKey {
-  Number,
-  String,
-  Symbol,
-}
-
-impl IndexKey {
-  /// The one for a name of a property.
-  pub fn of(name: &str) -> Self {
-    if is_symbol_name(name) {
-      Self::Symbol
-    } else if is_numeric(name) {
-      Self::Number
-    } else {
-      Self::String
-    }
-  }
-
-  /// The type of the key.
-  pub fn ty(self) -> Type {
-    match self {
-      Self::Number => Type::Number,
-      Self::String => Type::String,
-      Self::Symbol => Type::Symbol,
-    }
-  }
-
-  /// Whether a signature with this key covers the names of another one.
-  fn covers(self, key: Self) -> bool {
-    self == key || (self == Self::String && key == Self::Number)
-  }
-}
 
 /// The index signatures of an object type. An object can have one for each kind of names.
 #[derive(Clone, Default)]
@@ -83,72 +48,63 @@ impl<'a> Indexes<'a> {
   pub fn add_signature(&mut self, block: usize, signature: &'a TsIndexSignature) {
     let annotation =
       |annotation: &'a Option<Box<TsTypeAnn>>| annotation.as_ref().map(|annotation| &*annotation.type_ann);
-    let field = Field::Mapped(block, annotation(&signature.type_ann), false);
+    let field = Field::Mapped(block, annotation(&signature.type_ann), None);
     match signature.params.first() {
       Some(TsFnParam::Ident(id)) if let Some(keys) = annotation(&id.type_ann) => self.unread.push((block, keys, field)),
       _ => self.others.push((Type::Other, field)),
     }
   }
 
-  /// Adds the signature for the keys of a type. The first one with the same keys counts.
-  pub fn insert(&mut self, keys: &Type, field: &Field<'a>) {
-    for keys in keys.members() {
-      let index = match keys {
-        Type::Any | Type::String => &mut self.strings,
-        Type::Number => &mut self.numbers,
-        Type::Symbol => &mut self.symbols,
-        _ => {
-          self.others.push((keys.clone(), field.clone()));
-          continue;
+  /// Adds the signature for the keys of a type. `combine` gets the known one with the same keys and the new one.
+  fn add(&mut self, keys: &Type, field: Field<'a>, combine: impl Fn(Field<'a>, Field<'a>) -> Field<'a>) {
+    let known = match keys {
+      Type::Any | Type::String => &mut self.strings,
+      Type::Number => &mut self.numbers,
+      Type::Symbol => &mut self.symbols,
+      _ => {
+        match self.others.iter_mut().find(|(known, _)| known.is_same(keys)) {
+          Some((_, known)) => *known = combine(known.clone(), field),
+          None => self.others.push((keys.clone(), field)),
         }
-      };
-      index.get_or_insert_with(|| field.clone());
-    }
+        return;
+      }
+    };
+    *known = Some(match known.take() {
+      Some(known) => combine(known, field),
+      None => field,
+    });
+  }
+
+  /// Adds the signature of a mapped type for a key. Several keys can become the same one.
+  pub fn insert(&mut self, keys: &Type, field: Field<'a>) {
+    self.add(keys, field, Field::or);
   }
 
   pub fn is_empty(&self) -> bool {
-    self.others.is_empty()
-      && self.numbers.is_none()
-      && self.strings.is_none()
-      && self.symbols.is_none()
-      && self.unread.is_empty()
+    self.iter().next().is_none() && self.unread.is_empty()
   }
 
-  fn get(&self, key: IndexKey) -> &Option<Field<'a>> {
-    match key {
-      IndexKey::Number => &self.numbers,
-      IndexKey::String => &self.strings,
-      IndexKey::Symbol => &self.symbols,
-    }
-  }
-
-  /// The signatures with their keys.
-  pub fn iter(&self) -> impl Iterator<Item = (IndexKey, &Field<'a>)> {
-    let keys = [IndexKey::Number, IndexKey::String, IndexKey::Symbol];
-    keys.into_iter().filter_map(|key| Some((key, self.get(key).as_ref()?)))
-  }
-
-  /// The signature that gives a property with such a name its type.
-  fn applicable(&self, key: IndexKey) -> Option<&Field<'a>> {
-    self.get(key).as_ref().or(if key == IndexKey::Number {
-      self.strings.as_ref()
-    } else {
-      None
-    })
+  /// The signatures with the types of their keys.
+  pub fn iter(&self) -> impl Iterator<Item = (Type, &Field<'a>)> {
+    let kinds = [
+      (Type::Number, &self.numbers),
+      (Type::String, &self.strings),
+      (Type::Symbol, &self.symbols),
+    ];
+    let kinds = kinds
+      .into_iter()
+      .filter_map(|(keys, field)| Some((keys, field.as_ref()?)));
+    kinds.chain(self.others.iter().map(|(keys, field)| (keys.clone(), field)))
   }
 
   /// The type of `keyof` for the signatures.
   pub fn keys(&self) -> Vec<Option<Type>> {
-    let keys = self.iter().flat_map(|(key, _)| match key {
-      IndexKey::Number => vec![Some(Type::Number)],
-      IndexKey::String => vec![Some(Type::String), Some(Type::Number)],
-      IndexKey::Symbol => vec![Some(Type::Symbol)],
+    let keys = self.iter().flat_map(|(keys, _)| match keys {
+      Type::Other => vec![None],
+      Type::String => vec![Some(Type::String), Some(Type::Number)],
+      keys => vec![Some(keys)],
     });
-    let others = self.others.iter().map(|(keys, _)| match keys {
-      Type::Template(_) => Some(keys.clone()),
-      _ => None,
-    });
-    keys.chain(others).collect()
+    keys.collect()
   }
 
   pub fn map(self, mut map: impl FnMut(Field<'a>) -> Field<'a>) -> Self {
@@ -166,11 +122,17 @@ impl<'a> Indexes<'a> {
   }
 
   /// Adds the ones of a base type, unless there are nearer ones for the same names.
-  fn inherit(&mut self, base: Self) {
-    self.numbers = self.numbers.take().or(base.numbers);
-    self.strings = self.strings.take().or(base.strings);
-    self.symbols = self.symbols.take().or(base.symbols);
-    self.others.extend(base.others);
+  fn inherit(&mut self, base: &Self) {
+    for (keys, field) in base.iter() {
+      self.add(&keys, field.clone(), |known, _| known);
+    }
+  }
+
+  /// Adds the ones of another part of an intersection. The value has the types of all of its parts.
+  fn intersect(&mut self, part: &Self) {
+    for (keys, field) in part.iter() {
+      self.add(&keys, field.clone(), Field::and);
+    }
   }
 }
 
@@ -183,17 +145,35 @@ impl<'a> Symbols<'a> {
     for (block, keys, field) in std::mem::take(&mut shape.indexes.unread) {
       let keys = self.declaration(|symbols| symbols.type_of(block, keys));
       if let Some(shape) = self.inference.shapes.get_mut(&scope) {
-        shape.indexes.insert(&keys.unwrap_or(Type::Other), &field);
+        for keys in keys.unwrap_or(Type::Other).members() {
+          // The first one with the same keys counts.
+          shape.indexes.add(keys, field.clone(), |known, _| known);
+        }
       }
     }
   }
 
-  /// The index signatures of an object with the ones that it inherits, if all of them are known.
+  /// The index signatures of an object with the ones that it inherits, if all of them are known. Objects can share their
+  /// bases, so each one is only read once.
   pub(super) fn indexes(&mut self, scope: usize) -> Option<Indexes<'a>> {
-    self.nested(|symbols| symbols.nested_indexes(scope))
+    if let Some(known) = self.inference.known_indexes.get(&scope) {
+      return Some(known.clone());
+    }
+    // An object that inherits from itself has nothing more.
+    self.inference.known_indexes.insert(scope, Indexes::default());
+    let indexes = self.nested(|symbols| symbols.nested_indexes(scope));
+    match &indexes {
+      Some(indexes) => self.inference.known_indexes.insert(scope, indexes.clone()),
+      None => self.inference.known_indexes.remove(&scope),
+    };
+    indexes
   }
 
   fn nested_indexes(&mut self, scope: usize) -> Option<Indexes<'a>> {
+    #[cfg(test)]
+    {
+      self.inference.collected_indexes += 1;
+    }
     self.read_indexes(scope);
     let Some(shape) = self.inference.shapes.get(&scope) else {
       return (!self.inference.signatures(scope).is_empty()).then(Indexes::default);
@@ -202,9 +182,8 @@ impl<'a> Symbols<'a> {
       return None;
     }
     if shape.is_list() {
-      let element = self.element(&Type::Object(scope));
       return Some(Indexes {
-        numbers: Some(Field::Known(element)),
+        numbers: Some(Field::Element(scope)),
         ..Default::default()
       });
     }
@@ -218,27 +197,12 @@ impl<'a> Symbols<'a> {
       let base = self.base(scope, index)?;
       let base = self.indexes(base)?;
       if is_intersection {
-        indexes = Indexes {
-          numbers: self.shared_index(indexes.numbers, base.numbers),
-          strings: self.shared_index(indexes.strings, base.strings),
-          symbols: self.shared_index(indexes.symbols, base.symbols),
-          others: indexes.others.into_iter().chain(base.others).collect(),
-          unread: vec![],
-        };
+        indexes.intersect(&base);
       } else {
-        indexes.inherit(base);
+        indexes.inherit(&base);
       }
     }
     Some(indexes)
-  }
-
-  /// The signature of an intersection. The value has the types of all of its parts.
-  fn shared_index(&mut self, first: Option<Field<'a>>, second: Option<Field<'a>>) -> Option<Field<'a>> {
-    let (Some(first), Some(second)) = (first.clone(), second.clone()) else {
-      return first.or(second);
-    };
-    let types = [first, second].map(|field| self.declaration(|symbols| symbols.field(field)));
-    Some(Field::Known(self.intersection(types)))
   }
 
   /// Whether a scope belongs to an enum with a number.
@@ -250,19 +214,63 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// The type that the index signatures of an object give a property with such a name.
-  pub(super) fn index_type(&mut self, scope: usize, key: IndexKey) -> Property {
-    let Some(indexes) = self.indexes(scope) else {
-      return Property::Unknown;
-    };
-    if let Some(field) = indexes.applicable(key).cloned() {
-      let ty = self.declaration(|symbols| symbols.field(field));
-      return ty.map_or(Property::Unknown, Property::Known);
+  /// Whether an index signature with some keys covers another key. All properties are strings for JavaScript, so a
+  /// signature for strings also covers numbers, and one for numbers the strings that look like one.
+  fn is_covered(&mut self, key: &Type, keys: &Type) -> Option<bool> {
+    match (key.plain(), keys) {
+      (_, Type::Other) => None,
+      (Type::Literal(Literal::String(text), _), Type::Number) => Some(is_numeric(text)),
+      (Type::Template(template), Type::Number) => {
+        let is_plain = template.0.iter().all(|text| text.is_empty());
+        Some(is_plain && template.1.as_slice() == [Type::Number])
+      }
+      (key, Type::String) => {
+        let results = [Type::String, Type::Number].map(|keys| self.is_assignable(key, &keys));
+        any(results)
+      }
+      (key, keys) => self.is_assignable(key, keys),
     }
-    if !indexes.others.is_empty() && key != IndexKey::Symbol {
-      Property::Unknown
-    } else {
-      Property::Missing
+  }
+
+  /// The type of a property with a key that no declaration names. The signature for all strings only counts if no other
+  /// one covers the key, and the property has the types of all other ones.
+  fn applicable_type(&mut self, indexes: &Indexes<'a>, key: &Type) -> Property {
+    let mut fields: Option<Field<'a>> = None;
+    for (keys, field) in indexes.iter().filter(|(keys, _)| *keys != Type::String) {
+      match self.is_covered(key, &keys) {
+        Some(true) => {
+          fields = Some(match fields {
+            Some(known) => known.and(field.clone()),
+            None => field.clone(),
+          });
+        }
+        Some(false) => {}
+        None => return Property::Unknown,
+      }
+    }
+    if fields.is_none()
+      && let Some(field) = &indexes.strings
+    {
+      match self.is_covered(key, &Type::String) {
+        Some(true) => fields = Some(field.clone()),
+        Some(false) => {}
+        None => return Property::Unknown,
+      }
+    }
+    match fields {
+      Some(field) => {
+        let ty = self.declaration(|symbols| symbols.field(field));
+        ty.map_or(Property::Unknown, Property::Known)
+      }
+      None => Property::Missing,
+    }
+  }
+
+  /// The type that the index signatures of an object give a property with such a key.
+  pub(super) fn index_type(&mut self, scope: usize, key: &Type) -> Property {
+    match self.indexes(scope) {
+      Some(indexes) => self.applicable_type(&indexes, key),
+      None => Property::Unknown,
     }
   }
 
@@ -271,67 +279,38 @@ impl<'a> Symbols<'a> {
   pub(super) fn has_indexes(&mut self, source: &Type, target: &Indexes<'a>, is_part: bool) -> Option<bool> {
     let is_object = matches!(source.plain(), Type::Function(_) | Type::NonPrimitive | Type::Object(_));
     let mut results = vec![];
-    for (key, field) in target.iter() {
+    for (keys, field) in target.iter() {
       let field = field.clone();
       let expected = self.declaration(|symbols| symbols.field(field));
       results.push(match (expected, source.plain()) {
         // Every object has members of any type.
         (Some(Type::Any), _) if target.strings.is_some() && is_object => Some(true),
-        (Some(expected), Type::Object(scope)) => self.has_index(*scope, key, &expected, is_part),
-        (Some(expected), Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_))
-          if key == IndexKey::Number =>
-        {
-          self.is_assignable(&Type::String, &expected)
+        (Some(expected), Type::Object(scope)) => self.has_index(*scope, &keys, &expected, is_part),
+        // A string has its characters.
+        (Some(expected), Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_)) => {
+          let is_covered = self.is_covered(&keys, &Type::Number);
+          all([is_covered, self.is_assignable(&Type::String, &expected)])
         }
-        (Some(_), _) => Some(false),
-        (None, _) => None,
-      });
-    }
-    for (keys, field) in target.others.clone() {
-      let expected = self.declaration(|symbols| symbols.field(field));
-      results.push(match (expected, source.plain()) {
-        (Some(Type::Any), _) if target.strings.is_some() && is_object => Some(true),
-        (Some(expected), Type::Object(scope)) => self.has_other_index(*scope, &keys, &expected, is_part),
+        (Some(_), _) if keys != Type::Other => Some(false),
         _ => None,
       });
     }
     all(results)
   }
 
-  /// The same for an index signature with other keys, which might not cover the names of an object.
-  fn has_other_index(&mut self, source: usize, keys: &Type, expected: &Type, is_part: bool) -> Option<bool> {
-    let indexes = self.indexes(source)?;
-    let same = indexes.others.iter().find(|(known, _)| known.is_same(keys));
-    let field = same.map(|(_, field)| field).or(match indexes.others.as_slice() {
-      [] => indexes.strings.as_ref().filter(|_| matches!(keys, Type::Template(_))),
-      _ => None,
-    });
-    if let Some(field) = field.cloned() {
-      let ty = self.declaration(|symbols| symbols.field(field))?;
-      return self.is_assignable(&ty, expected);
-    }
-    if is_part || !indexes.is_empty() {
-      return None;
-    }
-    let mut results = vec![];
-    for name in self.keys(source)?.names {
-      let ty = self.property(source, &name);
-      let result = ty.and_then(|ty| self.is_assignable(&ty, expected));
-      results.push(result.filter(|result| *result));
-    }
-    all(results)
-  }
-
   /// Whether all members of an object that an index signature covers have its type.
-  fn has_index(&mut self, source: usize, key: IndexKey, expected: &Type, is_part: bool) -> Option<bool> {
+  fn has_index(&mut self, source: usize, keys: &Type, expected: &Type, is_part: bool) -> Option<bool> {
     let indexes = self.indexes(source)?;
-    if let Some(field) = indexes.applicable(key).cloned() {
-      let ty = self.declaration(|symbols| symbols.field(field))?;
-      return match (&ty, expected) {
-        // This also applies to the members of the members.
-        (Type::Object(source), Type::Object(target)) if is_part => self.is_assignable_object(*source, *target, true),
-        _ => self.is_assignable(&ty, expected),
-      };
+    match self.applicable_type(&indexes, keys) {
+      Property::Known(ty) => {
+        return match (&ty, expected) {
+          // This also applies to the members of the members.
+          (Type::Object(source), Type::Object(target)) if is_part => self.is_assignable_object(*source, *target, true),
+          _ => self.is_assignable(&ty, expected),
+        };
+      }
+      Property::Missing => {}
+      Property::Unknown => return None,
     }
     if is_part {
       return Some(false);
@@ -345,36 +324,59 @@ impl<'a> Symbols<'a> {
       return Some(false);
     }
     let mut results = vec![];
-    for (_, field) in indexes.iter().filter(|(known, _)| key.covers(*known)) {
-      let field = field.clone();
-      let ty = self.declaration(|symbols| symbols.field(field));
-      results.push(ty.and_then(|ty| self.is_assignable(&ty, expected)));
-    }
-    if key == IndexKey::Number && !indexes.others.is_empty() {
-      results.push(None);
-    }
-    if key == IndexKey::String {
-      for (_, field) in indexes.others {
-        let ty = self.declaration(|symbols| symbols.field(field));
-        results.push(ty.and_then(|ty| self.is_assignable(&ty, expected)));
-      }
-    }
-    for name in self.keys(source)?.names {
-      if !key.covers(IndexKey::of(&name)) {
+    for (known, field) in indexes.iter() {
+      let is_covered = self.is_covered(&known, keys);
+      if is_covered == Some(false) {
         continue;
       }
-      let ty = self.property(source, &name);
+      let field = field.clone();
+      let ty = self.declaration(|symbols| symbols.field(field));
+      let result = ty.and_then(|ty| self.is_assignable(&ty, expected));
+      results.push(result.filter(|result| is_covered.is_some() || *result));
+    }
+    let members = self.keys(source)?;
+    for name in &members.names {
+      // TypeScript finds no key for a name that is a number and a string, so each signature has to accept it.
+      let is_covered = if members.has_both(name) {
+        Some(true)
+      } else {
+        members.ty(name).and_then(|key| self.is_covered(&key, keys))
+      };
+      if is_covered == Some(false) {
+        continue;
+      }
       let undefined = Type::fixed(Literal::Undefined);
-      results.push(ty.and_then(|ty| {
-        let is_optional = key != IndexKey::Number && !ty.is_same(&undefined) && self.is_optional(source, &name);
+      let result = self.property(source, name).and_then(|ty| {
+        let is_optional = *keys != Type::Number && !ty.is_same(&undefined) && self.is_optional(source, name);
         let ty = if is_optional {
           ty.without(Type::is_undefined)
         } else {
           ty
         };
         self.is_assignable(&ty, expected)
-      }));
+      });
+      results.push(result.filter(|result| is_covered.is_some() || *result));
     }
     all(results)
+  }
+}
+
+/// Interfaces can share their bases. The work belongs to the number of interfaces, not to the paths between them.
+#[test]
+fn test_shared_bases() {
+  let collected = |levels: usize, index: &str| {
+    let mut code = format!("interface B0 {{ [k: {index}]: 'x' }} interface A0 extends B0 {{}} ");
+    for level in 1..=levels {
+      let bases = format!("extends A{0}, B{0} {{}}", level - 1);
+      code += &format!("interface A{level} {bases} interface B{level} {bases} ");
+    }
+    code += &format!(
+      "const k: A{levels}['a'] = 'x'; class F {{ static [k]() {{}} }} namespace F {{ export interface x {{}} }} import V = F.x; export = V;"
+    );
+    crate::symbols::read_members(&code, |symbols| symbols.inference.collected_indexes)
+  };
+  for index in ["string", "`a${string}`"] {
+    let growth = collected(8, index) - collected(4, index);
+    assert_eq!(growth, collected(12, index) - collected(8, index));
   }
 }

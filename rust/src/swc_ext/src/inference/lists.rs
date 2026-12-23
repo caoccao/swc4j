@@ -320,7 +320,8 @@ impl<'a> Symbols<'a> {
       }
       Kind::Array if is_index => shape.element.clone(),
       Kind::Tuple if is_index => shape.tail.as_ref().map(Tail::ty),
-      Kind::Tuple if name == "length" && shape.tail.is_none() && !shape.is_open => {
+      Kind::Tuple if name == "length" && shape.is_open => Some(None),
+      Kind::Tuple if name == "length" && shape.tail.is_none() => {
         let lengths = shape.names.len() - shape.optional..=shape.names.len();
         Some(Type::union(
           lengths.map(|length| Some(Type::fixed(Literal::number(length as f64)))),

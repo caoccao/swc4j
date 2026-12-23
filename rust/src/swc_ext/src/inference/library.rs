@@ -24,6 +24,7 @@ use swc_ecma_ast::*;
 
 use super::declarations::{Base, Field, Kind, MappedKeys, NumberKey, Property, Shape, Signature, function_member};
 use super::expressions::Context;
+use super::library_types::{GlobalMember, LibraryType};
 use super::lists::Tail;
 use super::types::{Literal, Origin, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
@@ -42,24 +43,51 @@ pub(super) fn global(name: &str) -> Option<Type> {
 
 impl<'a> Symbols<'a> {
   /// A member of a global object, e.g. `Object.keys`.
-  pub(super) fn global_member(&self, object: &str, name: &Atom) -> Option<Type> {
-    match object {
-      "Array" | "Date" | "JSON" | "Object" | "Reflect" | "String" => {
-        Some(Type::Global(format!("{object}.{name}").into()))
-      }
-      "Math" | "Number" if name.starts_with(|c: char| c.is_ascii_uppercase()) => Some(Type::Number),
-      "Math" | "Number" => Some(Type::Global(format!("{object}.{name}").into())),
-      "Symbol" => match name.as_str() {
-        "for" => Some(Type::Global("Symbol".into())),
-        "keyFor" => Some(Type::Other),
-        "asyncDispose" | "asyncIterator" | "dispose" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match"
-        | "matchAll" | "metadata" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag"
-        | "unscopables" => Some(Type::Unique(UniqueSymbol::WellKnown(name.clone()))),
-        _ => None,
-      },
-      "globalThis" => global(name),
-      _ => None,
+  pub(super) fn global_member(&mut self, object: &str, name: &Atom) -> Option<Type> {
+    if object == "globalThis" {
+      return global(name);
     }
+    if object == "Symbol"
+      && matches!(
+        name.as_str(),
+        "asyncDispose"
+          | "asyncIterator"
+          | "dispose"
+          | "hasInstance"
+          | "isConcatSpreadable"
+          | "iterator"
+          | "match"
+          | "matchAll"
+          | "metadata"
+          | "replace"
+          | "search"
+          | "species"
+          | "split"
+          | "toPrimitive"
+          | "toStringTag"
+          | "unscopables"
+      )
+    {
+      return Some(Type::Unique(UniqueSymbol::WellKnown(name.clone())));
+    }
+    Some(match GlobalMember::new(object, name) {
+      GlobalMember::Function => Type::Global(format!("{object}.{name}").into()),
+      GlobalMember::Inherited => match function_member(name) {
+        Some(ty) => ty,
+        None if is_object_member(name) => self.object_member(name),
+        None => Type::Other,
+      },
+      GlobalMember::Number => Type::Number,
+      GlobalMember::Prototype => match object {
+        "Array" => self.shape(Shape::array(Some(Type::Any))),
+        "Map" => self.map_type(Some(Type::Any), Some(Type::Any)),
+        "Set" => self.shape(Shape::set(Some(Type::Any))),
+        // The one of an ordinary function.
+        object if object.contains('.') || global(object).is_some() && !is_type_name(object) => Type::Any,
+        object => Type::Library(LibraryType::new(&object.into(), &[])?.into()),
+      },
+      GlobalMember::Unknown => return None,
+    })
   }
 
   /// The result of a global function if it does not depend on the arguments.
@@ -104,7 +132,8 @@ impl<'a> Symbols<'a> {
         let key = Type::union([Some(Type::String), Some(Type::Symbol)]);
         Some(self.shape(Shape::array(key)))
       }
-      "Symbol" => Some(Type::Symbol),
+      "Symbol" | "Symbol.for" => Some(Type::Symbol),
+      "Symbol.keyFor" => Type::optional(Some(Type::String)),
       _ => None,
     }
   }
@@ -651,6 +680,7 @@ impl<'a> Symbols<'a> {
         };
         Some(self.shape(Shape::array(element)))
       }
+      ("Date", None, _) => Some(Type::Library(LibraryType::new(&"Date".into(), &[])?.into())),
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
         // The place is for pairs of any keys and values.
@@ -761,6 +791,11 @@ pub(super) fn has_own_member(ty: &Type, name: &str) -> bool {
     "toString" => !is_boolean,
     _ => true,
   }
+}
+
+/// Whether the global function with a name is the constructor of a type with the same name.
+fn is_type_name(name: &str) -> bool {
+  name.starts_with(|first: char| first.is_ascii_uppercase())
 }
 
 /// Whether all members of a union are of one kind. The other ones do not combine to the type of a type parameter.

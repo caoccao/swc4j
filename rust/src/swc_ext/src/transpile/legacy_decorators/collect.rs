@@ -27,7 +27,7 @@ use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::metadata::{TypeValues, intrinsic, parameter_type, property_type};
-use crate::symbols::{MemberName, member_name};
+use crate::decorators::{AccessorNames, accessor_name};
 use crate::transpile::key_annotations::KeyAnnotations;
 use crate::type_only::value_expr;
 
@@ -56,11 +56,14 @@ fn is_decorated(class: &Class) -> bool {
 }
 
 /// The types that the metadata of a class uses, and the type parameters of the methods around them.
-pub(super) fn annotated_types(class: &Class) -> Vec<(&TsType, Option<&TsTypeParamDecl>)> {
+pub(super) fn annotated_types<'a>(
+  class: &'a Class,
+  names: &AccessorNames,
+) -> Vec<(&'a TsType, Option<&'a TsTypeParamDecl>)> {
   if !is_decorated(class) {
     return vec![];
   }
-  let accessors = accessors(&class.body);
+  let accessors = accessors(&class.body, names);
   let mut types = vec![];
   for (index, member) in class.body.iter().enumerate() {
     match member {
@@ -105,12 +108,14 @@ pub(in crate::transpile) fn collect(
   module: &mut Module,
   emit_metadata: bool,
   annotations: &KeyAnnotations,
+  names: &AccessorNames,
   unresolved: SyntaxContext,
 ) -> HashMap<BytePos, Ident> {
   let mut collector = Collector {
     annotations,
     keys: HashMap::new(),
-    types: emit_metadata.then(|| TypeValues::read(module, unresolved)),
+    names,
+    types: emit_metadata.then(|| TypeValues::read(module, names, unresolved)),
   };
   module.visit_mut_with(&mut collector);
   collector.keys
@@ -119,6 +124,7 @@ pub(in crate::transpile) fn collect(
 struct Collector<'a> {
   annotations: &'a KeyAnnotations,
   keys: HashMap<BytePos, Ident>,
+  names: &'a AccessorNames,
   /// The values for the metadata, if the options ask for it.
   types: Option<TypeValues>,
 }
@@ -145,8 +151,8 @@ fn method_at(members: &[ClassMember], index: Option<usize>) -> Option<&Function>
   }
 }
 
-/// The accessors with a body by the index of each of them. A computed key without a known text belongs to no other one.
-fn accessors(members: &[ClassMember]) -> HashMap<usize, Accessors> {
+/// The accessors with a body by the index of each of them. A computed key without a known name belongs to no other one.
+fn accessors(members: &[ClassMember], names: &AccessorNames) -> HashMap<usize, Accessors> {
   let mut named: HashMap<(bool, Atom), Accessors> = HashMap::new();
   let mut found = HashMap::new();
   for (index, member) in members.iter().enumerate() {
@@ -155,9 +161,9 @@ fn accessors(members: &[ClassMember]) -> HashMap<usize, Accessors> {
       continue;
     }
     let mut own = Accessors::default();
-    let accessors = match member_name(&method.key) {
-      MemberName::Known(name) => named.entry((method.is_static, name)).or_default(),
-      _ => &mut own,
+    let accessors = match accessor_name(&method.key, names) {
+      Some(name) => named.entry((method.is_static, name)).or_default(),
+      None => &mut own,
     };
     match method.kind {
       MethodKind::Getter => accessors.getter = Some(index),
@@ -416,7 +422,7 @@ impl VisitMut for Collector<'_> {
       return;
     }
     let mut members = std::mem::take(&mut class.body);
-    let accessors = accessors(&members);
+    let accessors = accessors(&members, self.names);
     // The members of the objects come before the static ones.
     let mut calls: [Vec<Expr>; 2] = Default::default();
     for index in 0..members.len() {

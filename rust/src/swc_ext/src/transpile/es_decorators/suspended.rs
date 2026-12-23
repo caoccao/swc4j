@@ -49,7 +49,8 @@
 //! ```
 //!
 //! The function around the class declares the other variables. It runs only once at a time, so they are safe until the
-//! evaluation ends. `_Scope` is one of them, too, unless a loop can evaluate the class again.
+//! evaluation ends. A loop with such a class in its head gets variables for each iteration, see `loops`. `_Scope` is one of
+//! them, too, unless the keys of the class use its name.
 
 use std::collections::{HashMap, HashSet};
 
@@ -102,8 +103,8 @@ impl Suspended {
       mut wrappers,
     } = self;
     let scope = private_ident("_Scope");
-    // The code around the class evaluates it only once for its variables, except for the head of a loop. So one of them
-    // can also be the scope. Tools such as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
+    // The code around the class evaluates it only once for its variables, so one of them can also be the scope. Tools such
+    // as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
     let has_early_use = |(id, _): &(Ident, Ident)| {
       let base = base.as_ref().map(|(_, base)| base);
       let keys = class.body.iter().filter_map(member_key);
@@ -111,7 +112,7 @@ impl Suspended {
         || base.is_some_and(|base| mentions(base, id))
         || keys.into_iter().any(|key| mentions(key, id))
     };
-    let is_variable = !classes.in_loop && !constant.as_ref().is_some_and(has_early_use);
+    let is_variable = !constant.as_ref().is_some_and(has_early_use);
     let mut names = HashSet::new();
     let [read, value] = ["_read", "_value"].map(|name| reserve(&mut names, name));
     let mut members = vec![];
