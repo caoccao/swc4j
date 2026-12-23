@@ -146,13 +146,20 @@ function _iterate(args) {
   return { __proto__: null, [Object.getOwnPropertySymbols(args)[0]]: () => ({ __proto__: null, next }) };
 }
 
+// Only the temporal dead zone can prevent reading a local variable.
+function _readLocal(read) {
+  try {
+    return read();
+  } catch {}
+}
+
 // The value of a name that other code declares, or that has no value yet. The metadata of a class can do without it. But the
 // getter of a global object can also fail, and the program has to know that.
 function _readName(read, globalName) {
   try {
     return read();
   } catch (error) {
-    if (globalName !== void 0 && (!(error instanceof ReferenceError) || globalName in globalThis)) {
+    if (!(error instanceof ReferenceError) || (globalThis !== void 0 && globalName in globalThis)) {
       throw error;
     }
   }

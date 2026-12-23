@@ -49,4 +49,4 @@ pub(crate) use library_types::{is_library_alias, library_type, library_value};
 pub(crate) use members::{find_members, last_assignments};
 pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;
-pub(crate) use types::string_name;
+pub(crate) use types::{Type, string_name};

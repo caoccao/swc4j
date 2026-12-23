@@ -618,7 +618,7 @@ impl VisitMut for Classes {
   }
 
   fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
-    self.temporaries.extend(move_head(stmt, self.legacy_keys.is_some()));
+    self.temporaries.extend(move_head(stmt));
     stmt.visit_mut_children_with(self);
   }
 

@@ -216,6 +216,8 @@ impl<'a> Parameter<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct Signature<'a> {
   pub block: usize,
+  /// A generic constructor returns an instance with the type arguments of the call.
+  pub class: Option<usize>,
   pub annotation: Option<&'a TsType>,
   pub body: Option<FunctionBody<'a>>,
   /// Whether only a class that extends the object can call it.
@@ -247,6 +249,8 @@ impl<'a> Signature<'a> {
 /// A member of an object. Its type is inferred when it is needed.
 #[derive(Clone)]
 pub(crate) enum Field<'a> {
+  Assigned(usize, &'a Expr),
+  Binding(Id),
   Class(usize, &'a ClassMember),
   /// Any element of a list.
   Element(usize),
@@ -633,6 +637,10 @@ pub(crate) struct AliasOrigin {
 
 #[derive(Default)]
 pub(crate) struct Inference<'a> {
+  /// Interfaces added to this file's view of the standard library.
+  pub augmentations: HashMap<Atom, Vec<(usize, &'a TsInterfaceDecl)>>,
+  pub global_scope: Option<usize>,
+  pub classes: HashMap<usize, (usize, &'a Class)>,
   pub bindings: HashMap<Id, Binding<'a>>,
   /// The type parameters of the classes.
   pub class_params: HashMap<usize, &'a TsTypeParamDecl>,
@@ -892,6 +900,7 @@ impl<'a> Inference<'a> {
   pub fn signature(&mut self, block: usize, scope: usize, function: FunctionBody<'a>) {
     let function = self.add_function(block, function);
     self.signatures.entry(scope).or_default().push(function);
+    self.shapes.entry(scope).or_insert_with(Shape::object);
   }
 
   /// The declarations of a function, which are its overloads and its implementation.
@@ -1624,8 +1633,10 @@ impl<'a> Symbols<'a> {
     if name == "prototype"
       && let Some(instance) = self.inference.instances.get(&scope).copied()
     {
-      let is_generic = self.inference.class_params.contains_key(&scope);
-      return Some((!is_generic).then_some(Type::Object(instance)));
+      return Some(match self.inference.class_params.get(&scope) {
+        Some(params) => self.instance(scope, vec![Some(Type::Any); params.params.len()]),
+        None => Some(Type::Object(instance)),
+      });
     }
     let key = (scope, name.clone());
     if let Some(id) = self.inference.exported.get(&key).cloned() {
@@ -1769,7 +1780,7 @@ impl<'a> Symbols<'a> {
     if is_instance {
       !self.inference.merged_instances.contains(&scope)
     } else {
-      self.inference.instances.contains_key(&scope) && !self.is_namespace(scope)
+      self.inference.instances.contains_key(&scope)
     }
   }
 
@@ -1780,6 +1791,9 @@ impl<'a> Symbols<'a> {
         Property::Missing => self.combined_property(scope, name, Self::explicit_property),
         property => property,
       };
+    }
+    if name == "prototype" && self.inference.instances.contains_key(&scope) {
+      return self.find_property(scope, name);
     }
     let is_index = is_numeric(name);
     let mut is_indexed = false;
@@ -1904,6 +1918,8 @@ impl<'a> Symbols<'a> {
   pub(super) fn field(&mut self, field: Field<'a>) -> Option<Type> {
     let optional = |ty: Option<Type>, optional: bool| if optional { Type::optional(ty) } else { ty };
     match field {
+      Field::Assigned(block, expr) => self.expression_type(block, expr).map(Type::widen),
+      Field::Binding(id) => self.declared(&id),
       Field::Class(block, member) => {
         let (annotation, value, readonly) = match member {
           ClassMember::AutoAccessor(accessor) => (&accessor.type_ann, accessor.value.as_deref(), false),
@@ -2129,6 +2145,9 @@ impl<'a> Symbols<'a> {
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
       Type::Any | Type::Auto => return Some(Type::Any),
+      Type::Library(library) if matches!(library.name.as_str(), "ArrayIterator" | "MapIterator" | "SetIterator") => {
+        return library.args.first()?.clone();
+      }
       Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Object(scope) => *scope,
       Type::Union(types) => {
@@ -2190,13 +2209,7 @@ impl<'a> Symbols<'a> {
       return;
     };
     self.inference.enum_members.insert(scope, vec![]);
-    // A namespace with the same name can have more members.
-    let shape = if self.is_namespace(scope) {
-      Shape::default()
-    } else {
-      Shape::object()
-    };
-    self.inference.shapes.entry(scope).or_insert(shape);
+    self.inference.shapes.entry(scope).or_insert_with(Shape::object);
     let mut members = vec![];
     self.declaration(|symbols| {
       let parent = symbols.inference.enumeration.replace(scope);

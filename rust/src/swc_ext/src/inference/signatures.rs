@@ -20,7 +20,7 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, Kind, Shape, Signature};
+use super::declarations::{Base, Kind, Parameter, Shape, Signature};
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -88,6 +88,65 @@ impl Arguments {
 }
 
 impl<'a> Symbols<'a> {
+  /// A class inherits static members but never its base's ordinary call signatures. Its implicit constructor forwards
+  /// the arguments of the base and constructs the derived instance.
+  fn class_signatures(&mut self, scope: usize) -> Option<Vec<usize>> {
+    let known = &self.inference.shapes.get(&scope)?.constructs;
+    if !known.is_empty() {
+      return Some(known.clone());
+    }
+    let (block, class) = *self.inference.classes.get(&scope)?;
+    let instance = *self.inference.instances.get(&scope)?;
+    let mut constructors = class
+      .body
+      .iter()
+      .filter_map(|member| member.as_constructor())
+      .peekable();
+    let mut signatures = vec![];
+    if constructors.peek().is_none() {
+      if self.inference.shapes.get(&scope)?.bases.is_empty() {
+        signatures.push(Signature {
+          block,
+          ..Default::default()
+        });
+      } else {
+        let base = self.base(scope, 0)?;
+        let inherited =
+          self.declaration(|symbols| symbols.signatures_of(&Type::Object(base), SignatureKind::Construct))?;
+        signatures.extend(inherited.into_iter().map(|id| self.inference.functions[id].clone()));
+      }
+    } else {
+      for constructor in constructors {
+        if matches!(
+          constructor.accessibility,
+          Some(Accessibility::Private | Accessibility::Protected)
+        ) {
+          return Some(vec![]);
+        }
+        if constructor.body.is_some() && !signatures.is_empty() {
+          continue;
+        }
+        signatures.push(Signature {
+          block,
+          params: constructor.params.iter().map(Parameter::of_constructor).collect(),
+          ..Default::default()
+        });
+      }
+    }
+    let functions: Vec<_> = signatures
+      .into_iter()
+      .map(|mut signature| {
+        signature.class = Some(scope);
+        signature.is_abstract = class.is_abstract;
+        signature.type_params = class.type_params.as_deref();
+        signature.result = Some(Some(Type::Object(instance)));
+        self.inference.add_signature(signature)
+      })
+      .collect();
+    self.inference.shapes.get_mut(&scope)?.constructs.clone_from(&functions);
+    Some(functions)
+  }
+
   /// The signatures that a value of a type has, if all of them are known.
   pub(super) fn signatures_of(&mut self, ty: &Type, kind: SignatureKind) -> Option<Vec<usize>> {
     let scope = match ty.plain() {
@@ -103,12 +162,22 @@ impl<'a> Symbols<'a> {
         let ty = self.method_type(ty)?;
         return self.signatures_of(&ty, kind);
       }
-      Type::Object(scope) => *scope,
+      Type::Object(scope) if self.inference.instances.contains_key(scope) => {
+        return match kind {
+          SignatureKind::Call => Some(vec![]),
+          SignatureKind::Construct => self.class_signatures(*scope),
+        };
+      }
+      Type::Object(scope) => match self.collection_type(ty) {
+        Some(library) => self.library_object(&library)?,
+        None => *scope,
+      },
       // The signatures of these are not known.
       Type::Branded(..) | Type::Other | Type::Parameter(_) => return None,
       ty if ty.is_any() || *ty == Type::Unknown => return None,
       _ => return Some(vec![]),
     };
+    self.read_enum(scope);
     let mut signatures = vec![];
     for scope in self.lineage(scope) {
       let functions = self.inference.signatures(scope);
@@ -233,13 +302,18 @@ impl<'a> Symbols<'a> {
     }
     self.inference.spend()?;
     let scope = self.type_scope(signature.block);
+    let mut args = vec![];
     for param in &params.params {
       let ty = argument(self, scope, param);
+      if signature.class.is_some() {
+        args.push(ty.clone());
+      }
       self.bind_type(scope, param.name.to_id(), ty);
     }
+    let result = signature.class.map(|class| self.instance(class, args));
     Some(self.inference.add_signature(Signature {
       block: scope,
-      result: None,
+      result,
       type_params: None,
       ..signature
     }))
@@ -274,6 +348,23 @@ impl<'a> Symbols<'a> {
       symbols.type_of(scope, param.default.as_deref()?)
     })?;
     self.return_type(function)
+  }
+
+  /// A rest parameter with several possible tuples is a choice of argument lists, not an array of their elements.
+  fn rest_union(&mut self, signature: &Signature<'a>) -> Option<Type> {
+    let param = signature.params.last().filter(|param| param.is_rest)?;
+    let ty = self.type_of(signature.block, param.annotation?)?;
+    matches!(&ty, Type::Union(types) if !types.is_empty()).then_some(ty)
+  }
+
+  pub(super) fn has_empty_alternative(&mut self, function: usize) -> Option<bool> {
+    let signature = self.inference.functions[function].clone();
+    if signature.params.len() != 1 || self.rest_union(&signature).is_none() {
+      return Some(false);
+    }
+    let empty = self.shape(Shape::tuple([]));
+    let lists = self.parameter_list(function)?;
+    self.is_assignable(&empty, &lists)
   }
 
   /// The type of the first argument that a function expects, for a comparison with `infer`. The outer option is none if
@@ -311,6 +402,7 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
+    let compare_lists = self.rest_union(&from).is_some() || self.rest_union(&to).is_some();
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
     if expected.rest.is_none() && arguments.required() > expected.count() {
       return Some(false);
@@ -325,7 +417,23 @@ impl<'a> Symbols<'a> {
     {
       results.push(self.is_assignable_parameter(source, target, !is_strict));
     }
-    for index in 0..arguments.count().max(expected.count()) {
+    let count = if compare_lists {
+      if !(expected.list.is_empty()
+        && expected
+          .rest
+          .as_ref()
+          .and_then(Option::as_ref)
+          .is_some_and(Type::is_any))
+      {
+        let accepted = self.parameter_list(source)?;
+        let supplied = self.parameter_list(target)?;
+        results.push(self.is_assignable(&supplied, &accepted));
+      }
+      0
+    } else {
+      arguments.count().max(expected.count())
+    };
+    for index in 0..count {
       let (Some(source), Some(target)) = (arguments.at(index), expected.at(index)) else {
         break;
       };

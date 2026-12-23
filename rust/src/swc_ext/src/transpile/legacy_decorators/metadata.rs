@@ -238,6 +238,20 @@ impl<'a> Serializer<'a> {
           checked(&mut self.helpers, name, Access::Declared)
         }
       }
+      NameKind::Global if let TsEntityName::TsQualifiedName(qualified) = name => {
+        let id = &qualified.right.sym;
+        if id == "Promise" {
+          entity(name)
+        } else if library_value(id) == Some(true) {
+          RuntimeType::Function.into_expr()
+        } else if let Some(ty) = library_type(id) {
+          ty.into_expr()
+        } else if library_value(id).is_some() || is_library_alias(id) {
+          object.into_expr()
+        } else {
+          checked(&mut self.helpers, name, Access::Global)
+        }
+      }
       NameKind::Global => match name.as_ident().map(|id| &*id.sym) {
         Some(name) if let Some(ty) = library_type(name) => ty.into_expr(),
         Some(name) if is_library_alias(name) => object.into_expr(),
@@ -336,8 +350,14 @@ fn checked(helpers: &mut UsedHelpers, name: &TsEntityName, access: Access) -> Ex
       body: Box::new(ArrowFunctionBody::Expr(Box::new(value))),
       ..Default::default()
     };
-    let global = (access == Access::Global).then(|| Str::from(entity_root(root).sym.clone()).into());
-    value = call(Helper::ReadName, std::iter::once(read.into()).chain(global).collect());
+    value = if access == Access::Global {
+      call(
+        Helper::ReadName,
+        vec![read.into(), Str::from(entity_root(root).sym.clone()).into()],
+      )
+    } else {
+      call(Helper::ReadLocal, vec![read.into()])
+    };
   }
   for name in names.into_iter().rev() {
     value = OptChainExpr {

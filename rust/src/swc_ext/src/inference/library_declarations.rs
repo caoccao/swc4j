@@ -176,6 +176,20 @@ pub(super) fn is_declared(name: &str) -> bool {
   SOURCES.contains_key(name) && !NAMESPACES.contains(&name)
 }
 
+/// The constructor and namespace values on the global object. Functions and numbers are already in its declaration.
+pub(super) fn global_values() -> impl Iterator<Item = &'static str> {
+  SOURCES
+    .keys()
+    .filter_map(|name| value_of_type(name))
+    .chain(NAMESPACES.iter().copied())
+    .chain(["undefined"])
+}
+
+/// Whether this is the value of a namespace instead of an open interface.
+pub(super) fn is_namespace(name: &str) -> bool {
+  NAMESPACES.contains(&name)
+}
+
 /// The name of the type that a global value has, e.g. `DateConstructor` for `Date`.
 pub(super) fn type_of_value(name: &str) -> Option<Atom> {
   match name {

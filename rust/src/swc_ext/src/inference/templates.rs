@@ -126,6 +126,15 @@ fn change_first(text: &str, change: impl Fn(&str) -> String) -> String {
 /// Whether all strings of a template belong to another one, if that is known.
 pub(super) fn is_part_of(source: &Template, target: &Template) -> Option<bool> {
   let is_single = |template: &Template| template.1.len() == 1 && template.0.iter().all(|text| text.is_empty());
+  if is_single(source)
+    && is_single(target)
+    && matches!(
+      (&source.1[0], &target.1[0]),
+      (Type::Mapping(_), Type::Any) | (Type::Any, Type::Mapping(_))
+    )
+  {
+    return Some(false);
+  }
   if is_single(source) && matches!(source.1[0], Type::Mapping(_)) && !is_single(target) {
     // TypeScript finds no parts in such a type.
     return Some(false);
@@ -156,7 +165,10 @@ fn is_value_of(part: &Template, ty: &Type) -> Option<bool> {
     (_, Type::Template(template)) => return is_part_of(part, template),
     ([Type::Any], _) if texts.iter().all(|text| text.is_empty()) => true,
     ([Type::Mapping(known)], Type::Mapping(mapping)) if texts.iter().all(|text| text.is_empty()) => {
-      let operand = (vec![Atom::default(); 2], vec![known.1.clone()]);
+      let operand = match &known.1 {
+        Type::Template(template) => (**template).clone(),
+        ty => (vec![Atom::default(); 2], vec![ty.clone()]),
+      };
       return if known.0 == mapping.0 {
         is_value_of(&operand, &mapping.1)
       } else {

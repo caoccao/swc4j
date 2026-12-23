@@ -34,7 +34,10 @@ impl<'a> Symbols<'a> {
   /// A member of a global object, e.g. `Object.keys`.
   pub(super) fn global_member(&mut self, object: &str, name: &Atom) -> Option<Type> {
     if object == "globalThis" {
-      return global(name);
+      return global(name).or_else(|| {
+        let scope = self.inference.global_scope?;
+        self.property(scope, name)
+      });
     }
     if object == "Symbol"
       && matches!(
@@ -105,6 +108,7 @@ impl<'a> Symbols<'a> {
       | "Reflect.setPrototypeOf"
       | "isFinite"
       | "isNaN" => Some(Type::boolean()),
+      "Object.getOwnPropertyDescriptor" => Type::optional(self.library_type(&"PropertyDescriptor".into(), &[])),
       "BigInt" => Some(Type::BigInt),
       "Date"
       | "JSON.stringify"
@@ -495,16 +499,21 @@ impl<'a> Symbols<'a> {
     Some(match name {
       "add" | "set" => Some(ty.clone()),
       "delete" | "has" => Some(Type::boolean()),
-      "entries" => {
-        let entry = [part(self, "0"), part(self, "1")];
-        let entry = self.shape(Shape::tuple(entry));
-        Some(self.shape(Shape::iterable(Some(entry))))
+      "entries" | "keys" | "values" => {
+        let iterator = if kind == Kind::Map {
+          "MapIterator"
+        } else {
+          "SetIterator"
+        };
+        let element = if name == "entries" {
+          let pair = [part(self, "0"), part(self, "1")];
+          Some(self.shape(Shape::tuple(pair)))
+        } else {
+          part(self, if name == "keys" { "0" } else { "1" })
+        };
+        self.library_type(&iterator.into(), &[element])
       }
       "get" => Type::optional(part(self, "1")),
-      "keys" | "values" => {
-        let element = part(self, if name == "keys" { "0" } else { "1" });
-        Some(self.shape(Shape::iterable(element)))
-      }
       _ => Some(Type::Other),
     })
   }
@@ -616,6 +625,9 @@ impl<'a> Symbols<'a> {
       Type::Global(_) => return element,
       _ => return None,
     };
+    if self.inference.functions[function].params.is_empty() {
+      return element;
+    }
     // The method is generic for a type guard, and not for another callback.
     let param = element.clone().map(|ty| self.instantiated(ty));
     let list = self.shape(Shape::array(param.clone()));
@@ -681,6 +693,7 @@ impl<'a> Symbols<'a> {
         Some(self.shape(Shape::array(element)))
       }
       ("Date", None, _) => self.library_type(&"Date".into(), &[]),
+      ("Map", None, []) => Some(self.map_type(Some(Type::Any), Some(Type::Any))),
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
         // The place is for pairs of any keys and values.
@@ -694,6 +707,7 @@ impl<'a> Symbols<'a> {
         });
         Some(self.map_type(key, value))
       }
+      ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Any)))),
       ("Set", Some([element]), _) => Some(self.shape(Shape::set(element.clone()))),
       ("Set", None, [ExprOrSpread { spread: None, expr }]) => {
         let element = self.element_type(block, expr);

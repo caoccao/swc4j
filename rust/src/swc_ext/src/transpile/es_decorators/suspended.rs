@@ -332,7 +332,7 @@ fn uninitialized_object(name: &Ident, property: &Atom) -> Expr {
 fn throw(name: &str, message: &str) -> Stmt {
   let error = NewExpr {
     span: DUMMY_SP,
-    callee: Box::new(Ident::new_no_ctxt(name.into(), DUMMY_SP).into()),
+    callee: Box::new(Ident::new(name.into(), DUMMY_SP, super::helpers::UsedHelpers::context()).into()),
     args: Some(vec![Expr::from(Str::from(message)).as_arg()]),
     ..Default::default()
   };

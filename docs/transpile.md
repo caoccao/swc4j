@@ -35,7 +35,7 @@ Kind of decorators to use. Defaults to `None`. The values are as follows:
 * None
 * Ecma - The current version of the [decorators proposal](https://github.com/tc39/proposal-decorators), as in TypeScript 5 without `experimentalDecorators`. The proposal has no decorators for parameters, so these stay in the output. The output needs an engine with private members and static blocks (ES2022).
 * LegacyTypeScript - The decorators of TypeScript with `experimentalDecorators`. The output needs an engine with private members and static blocks (ES2022).
-  * Emit Metadata - It determines when emit a legacy decorator, whether also emit experimental decorator meta data. Defaults to `false`.
+  * Emit Metadata - Emit type information for legacy decorators. Defaults to `false`. The transform resolves declarations in the file and uses the ES2022 library. A same-named variable can supply a constructor. For example, in `type X = string` with `const X = Array.from.bind(null)`, the bound function has no construct signature, so a decorated field of type `X` keeps `String`. See the [migration guide](migration/migrate_from_v2_to_v3.md) for namespace merging, library types and the runtime checks for missing names.
 
 ### Imports Not Used As Values
 

@@ -150,7 +150,7 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Num(value)) => literal(Literal::number(value.value)),
       Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.as_str()?.into())),
       Expr::Lit(_) => Some(Type::Other),
-      Expr::Member(_) | Expr::OptChain(_) => self.member_expression(block, expr),
+      Expr::Member(_) | Expr::OptChain(_) => self.member_expression(block, expr).map(|(_, ty)| ty),
       Expr::New(new) => self.new_expression(block, new),
       Expr::Object(object) => self.object_literal(block, object, context),
       Expr::Paren(e) => self.expression(block, &e.expr, context),
@@ -341,7 +341,8 @@ impl<'a> Symbols<'a> {
     Some(ty)
   }
 
-  fn member_expression(&mut self, block: usize, mut expr: &'a Expr) -> Option<Type> {
+  /// Return the receiver and its member together so a method call never has to infer the receiver twice.
+  pub(super) fn member_expression(&mut self, block: usize, mut expr: &'a Expr) -> Option<(Type, Type)> {
     let mut path = vec![];
     let mut is_optional = false;
     loop {
@@ -368,29 +369,31 @@ impl<'a> Symbols<'a> {
       Expr::Ident(id) => self.binding(block, id).map(|id| (id, vec![])),
       _ => None,
     };
+    let mut receiver = None;
     let mut is_missing = false;
     for member in path.into_iter().rev() {
       if is_optional {
         is_missing |= ty.members().iter().any(Type::is_nullish);
         ty = ty.without_nullish();
       }
+      let owner: &Type = receiver.insert(ty);
       let name = match &member.prop {
         MemberProp::Computed(key) => {
           let key = self.expression_type(block, &key.expr)?;
           match self.expand(&key).as_slice() {
             [Type::Literal(value, _)] => value.name()?,
             [key @ (Type::Number | Type::String | Type::Symbol | Type::Unique(_))] => {
-              ty = self.accessed_type(&ty, key)?;
+              ty = self.accessed_type(owner, key)?;
               reference = None;
               continue;
             }
-            [Type::Other | Type::Any] => return Some(Type::Any),
+            [Type::Other | Type::Any] => return Some((receiver?, Type::Any)),
             keys => {
               // Several names, e.g. the possible lengths of a tuple.
               let mut types = vec![];
               for key in keys {
                 let Type::Literal(value, _) = key else { return None };
-                types.push(self.member(&ty, &value.name()?));
+                types.push(self.member(owner, &value.name()?));
               }
               ty = Type::union(types)?;
               reference = None;
@@ -401,20 +404,22 @@ impl<'a> Symbols<'a> {
         MemberProp::Ident(name) => name.sym.clone(),
         MemberProp::PrivateName(_) => return None,
       };
-      let owner = std::mem::replace(&mut ty, Type::Other);
       ty = match &member.prop {
-        MemberProp::Ident(_) => self.named_member(&owner, &name)?,
-        _ => self.member(&owner, &name)?,
+        MemberProp::Ident(_) => self.named_member(owner, &name)?,
+        _ => self.member(owner, &name)?,
       };
       if let Some(reference) = &mut reference {
         reference.1.push(name);
         // No condition changes the member of an enum.
-        if !matches!(owner, Type::Object(scope) if self.inference.is_enum(scope)) {
+        if !matches!(owner, Type::Object(scope) if self.inference.is_enum(*scope)) {
           ty = self.narrowed(reference, Some(ty), address(member), None)?;
         }
       }
     }
-    if is_missing { Type::optional(Some(ty)) } else { Some(ty) }
+    if is_missing {
+      ty = Type::optional(Some(ty))?;
+    }
+    Some((receiver?, ty))
   }
 
   fn member_context(&mut self, context: &Context, name: &Atom) -> Context {
@@ -461,6 +466,9 @@ impl<'a> Symbols<'a> {
         {
           let args = self.constructor_arguments(block, new.args.as_deref(), parent, params, type_params)?;
           return self.instance(scope, args);
+        }
+        if self.inference.instances.contains_key(&scope) {
+          return self.class_instance(block, scope, new.type_args.as_deref());
         }
         let signatures = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
         if let Some([function]) = signatures.as_deref() {

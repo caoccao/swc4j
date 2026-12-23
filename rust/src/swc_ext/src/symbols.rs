@@ -217,7 +217,9 @@ impl<'a> Symbols<'a> {
       unresolved,
       ..Default::default()
     };
-    symbols.collect(body, 0, 0, false);
+    let script = body.iter().all(|item| matches!(item, ModuleItem::Stmt(_)));
+    symbols.collect(body, 0, 0, false, script);
+    symbols.namespace_members();
     symbols
   }
 
@@ -314,6 +316,7 @@ impl<'a> Symbols<'a> {
 
   /// A class and a merged namespace share the same runtime object.
   pub fn class(&mut self, block: usize, scope: usize, class: &'a Class) {
+    self.inference.classes.insert(scope, (block, class));
     self.statics.insert((scope, "prototype".into()));
     let instance = self.new_scope();
     if let Some(params) = &class.type_params {
@@ -414,7 +417,7 @@ impl<'a> Symbols<'a> {
     self.inference.instances.insert(scope, instance);
   }
 
-  fn collect(&mut self, body: &'a [ModuleItem], block: usize, exports: usize, ambient: bool) {
+  fn collect(&mut self, body: &'a [ModuleItem], block: usize, exports: usize, ambient: bool, global: bool) {
     for item in body {
       let scope = match item {
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) => exports,
@@ -501,6 +504,14 @@ impl<'a> Symbols<'a> {
       };
       match decl {
         Decl::TsInterface(interface) => {
+          if global {
+            self
+              .inference
+              .augmentations
+              .entry(interface.id.sym.clone())
+              .or_default()
+              .push((block, interface));
+          }
           let key = (scope, interface.id.sym.clone());
           // All declarations of a namespace share an exported interface.
           let known = self.inference.exported_types.get(&key);
@@ -525,6 +536,10 @@ impl<'a> Symbols<'a> {
           if let TsModuleName::Ident(id) = &namespace.id {
             if scope != 0 && !namespace.declare && !is_instantiated_namespace(namespace) {
               self.member_types.push(((scope, id.sym.clone()), id.span));
+            }
+            if namespace.global {
+              let global = self.exports((scope, id.sym.clone()));
+              self.inference.global_scope = Some(global);
             }
             self.namespace(block, scope, id, namespace.body.as_ref(), ambient || namespace.declare);
           }
@@ -580,6 +595,9 @@ impl<'a> Symbols<'a> {
           self.values.extend(ids.map(|id| (scope, id.sym)));
         }
       }
+    }
+    if !self.functions.is_empty() {
+      self.function_properties(body, block);
     }
   }
 
@@ -719,7 +737,13 @@ impl<'a> Symbols<'a> {
       Some(TsNamespaceBody::TsModuleBlock(body)) => {
         self.properties.blocks.insert(body.span, exports);
         self.block_scopes.insert(body.span, block);
-        self.collect(&body.body, block, exports, ambient);
+        self.collect(
+          &body.body,
+          block,
+          exports,
+          ambient,
+          Some(exports) == self.inference.global_scope,
+        );
       }
       Some(TsNamespaceBody::TsNamespaceDecl(child)) => {
         if !child.declare && !is_instantiated_namespace_body(&child.body) {
@@ -729,6 +753,61 @@ impl<'a> Symbols<'a> {
         self.namespace(block, exports, &child.id, Some(&child.body), ambient || child.declare);
       }
       None => {}
+    }
+  }
+
+  /// Populate the value side after all merged declarations have been collected. Types and private names have no entry.
+  fn namespace_members(&mut self) {
+    if self.blocks.is_empty() {
+      return;
+    }
+    let scopes: HashSet<_> = self.blocks.values().map(|block| block.exports).collect();
+    for &scope in &scopes {
+      self.inference.shapes.entry(scope).or_insert_with(Shape::object);
+    }
+    for key in &self.values {
+      if !scopes.contains(&key.0) {
+        continue;
+      }
+      let field = match (self.inference.exported.get(key), self.object(key)) {
+        (Some(id), _) => Field::Binding(id.clone()),
+        (_, Some(object)) => Field::Known(Some(crate::inference::Type::Object(object))),
+        _ => Field::Known(None),
+      };
+      if let Some(shape) = self.inference.shapes.get_mut(&key.0) {
+        shape.names.entry(key.1.clone()).or_insert(field);
+      }
+    }
+  }
+
+  /// A direct assignment in the declaring block can add a property to a function.
+  fn function_properties(&mut self, body: &'a [ModuleItem], block: usize) {
+    for item in body {
+      let ModuleItem::Stmt(Stmt::Expr(stmt)) = item else {
+        continue;
+      };
+      let Expr::Assign(assign) = stmt.expr.unwrap_parens() else {
+        continue;
+      };
+      let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
+        continue;
+      };
+      if assign.op != AssignOp::Assign {
+        continue;
+      }
+      let Some(scope) = self.assigned_function(block, &member.obj) else {
+        continue;
+      };
+      let name = match &member.prop {
+        MemberProp::Ident(id) => id.sym.clone(),
+        MemberProp::Computed(key) => match computed_name(&key.expr) {
+          MemberName::Known(name) => name,
+          _ => continue,
+        },
+        _ => continue,
+      };
+      let shape = self.inference.shapes.entry(scope).or_insert_with(Shape::object);
+      shape.declare(name, Field::Assigned(block, &assign.right));
     }
   }
 
@@ -860,11 +939,6 @@ impl<'a> Symbols<'a> {
   pub fn is_type_import(&self, block: usize, id: &Ident) -> bool {
     let block = if self.is_unresolved(id) { block } else { 0 };
     self.type_imports.contains(&self.lookup(block, &id.sym, false))
-  }
-
-  /// Whether a namespace declares members of an object.
-  pub fn is_namespace(&self, scope: usize) -> bool {
-    self.blocks.values().any(|block| block.exports == scope)
   }
 
   /// The scope around a namespace block or around the arguments of a generic type.

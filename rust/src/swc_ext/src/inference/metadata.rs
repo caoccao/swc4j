@@ -127,6 +127,9 @@ impl<'a> Symbols<'a> {
     let root = entity_root(name);
     let object = match name {
       TsEntityName::Ident(id) => {
+        if self.augments_library(id) && !self.inference.bindings.contains_key(&id.to_id()) {
+          return NameKind::Global;
+        }
         let key = id.to_id();
         match self.inference.bindings.get(&key) {
           Some(Binding::Alias(block, name)) => {
@@ -150,6 +153,9 @@ impl<'a> Symbols<'a> {
         }
       }
       TsEntityName::TsQualifiedName(qualified) => {
+        if self.is_global_namespace(block, &qualified.left) {
+          return NameKind::Global;
+        }
         let namespace = self.request(|symbols| symbols.namespace_type(block, &qualified.left));
         if let Some(Type::Object(scope)) = namespace {
           if self.inference.is_enum(scope) {

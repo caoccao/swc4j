@@ -233,7 +233,10 @@ impl<'a> Symbols<'a> {
 
   /// The type with a single name, which can be one of TypeScript itself.
   fn named_or_global_type(&mut self, block: usize, id: &Ident, args: Vec<Option<Type>>) -> Option<Type> {
-    if !Self::is_library_name(id) && (!self.is_unresolved(id) || !self.is_global_type(block, &id.sym)) {
+    if !Self::is_library_name(id)
+      && !self.augments_library(id)
+      && (!self.is_unresolved(id) || !self.is_global_type(block, &id.sym))
+    {
       return self.type_reference(block, id, args);
     }
     match self.type_argument(block, &id.to_id()) {
@@ -734,6 +737,9 @@ impl<'a> Symbols<'a> {
       TsEntityName::Ident(id) => return self.type_reference(block, id, args),
       TsEntityName::TsQualifiedName(qualified) => qualified,
     };
+    if self.is_global_namespace(block, &qualified.left) {
+      return self.utility_with_origin(&qualified.right.sym, args);
+    }
     let Type::Object(scope) = self.declaration(|symbols| symbols.namespace_type(block, &qualified.left))? else {
       return None;
     };
@@ -742,6 +748,10 @@ impl<'a> Symbols<'a> {
       return self.property(scope, name).map(Type::fix);
     }
     self.exported_type(&(scope, name.clone()), args)
+  }
+
+  pub(super) fn is_global_namespace(&self, block: usize, name: &TsEntityName) -> bool {
+    matches!(name, TsEntityName::Ident(id) if id.sym == "globalThis" && self.is_unresolved(id) && self.is_global_type(block, &id.sym))
   }
 
   /// The namespace or enum before the last name of a type.
@@ -1104,6 +1114,27 @@ impl<'a> Symbols<'a> {
 
   /// The type of `T[K]`.
   pub(super) fn accessed_type(&mut self, object: &Type, index: &Type) -> Option<Type> {
+    // An empty union can still select an index signature, e.g. the reverse mapping of a numeric enum.
+    if index.is_never() {
+      let mut types = vec![];
+      for ty in object.members() {
+        types.push(match ty.plain() {
+          Type::Any => Some(Type::Any),
+          Type::Unknown | Type::Enum(_) => Some(Type::never()),
+          ty if ty.is_nullish() => Some(Type::never()),
+          ty => {
+            let scope = self.object_of(ty)?;
+            self.read_enum(scope);
+            match self.index_type(scope, index) {
+              Property::Known(ty) => Some(ty),
+              Property::Missing => Some(Type::never()),
+              Property::Unknown => None,
+            }
+          }
+        });
+      }
+      return Type::union(types);
+    }
     let mut types = vec![];
     for index in self.expand(index) {
       types.push(match &index {
@@ -1174,7 +1205,7 @@ impl<'a> Symbols<'a> {
       count += 1;
       self.read_enum(scope);
       self.read_computed(scope);
-      if count == 1 && self.inference.instances.contains_key(&scope) && !self.is_namespace(scope) {
+      if count == 1 && self.inference.instances.contains_key(&scope) {
         let prototype: Atom = "prototype".into();
         known.insert(prototype.clone());
         order.iter_mut().for_each(|order| order.push(prototype.clone()));
@@ -1539,7 +1570,9 @@ impl<'a> Symbols<'a> {
             Property::Known(then) if then.is_never() => Some(then),
             // This does not surely have the method.
             Property::Known(_) if self.is_optional(scope, &then) => Some(ty.clone()),
+            Property::Known(then) if then.is_any() => Some(Type::never()),
             Property::Known(then) => match self.signatures_of(&then, SignatureKind::Call)?.last() {
+              Some(function) if self.has_empty_alternative(*function)? => Some(ty.clone()),
               Some(function) => self.result_of_then(*function),
               None => Some(ty.clone()),
             },
@@ -1775,7 +1808,12 @@ impl<'a> Symbols<'a> {
     let is_object = |ty: &Type| {
       matches!(
         ty,
-        Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::NonPrimitive | Type::Object(_)
+        Type::Function(_)
+          | Type::Global(_)
+          | Type::Library(_)
+          | Type::Method(..)
+          | Type::NonPrimitive
+          | Type::Object(_)
       )
     };
     if parts.iter().any(|ty| is_object(ty) && !is_removable(ty)) {
@@ -1810,7 +1848,7 @@ impl<'a> Symbols<'a> {
     let has_primitive = parts.iter().any(is_primitive);
     for ty in &mut parts {
       let is_declared = matches!(ty, Type::Global(_) | Type::Library(_)) || self.collection_type(ty).is_some();
-      if is_declared || !has_primitive && matches!(ty, Type::Function(_)) {
+      if is_declared || !has_primitive && matches!(ty, Type::Function(_) | Type::Method(..)) {
         *ty = Type::Object(self.object_of(ty)?);
       }
     }
@@ -1842,7 +1880,7 @@ impl<'a> Symbols<'a> {
         // Not even `{}` has the value of `void`.
         Type::Literal(Literal::Void, _) => Type::Branded(ty.clone().into(), self.empty_object()),
         // `string & {}` stays next to a literal type in a union.
-        Type::Number | Type::String => Type::Opaque(ty.clone().into()),
+        Type::BigInt | Type::Number | Type::String => Type::Branded(ty.clone().into(), self.empty_object()),
         ty => ty.clone(),
       });
     }
@@ -1991,6 +2029,7 @@ impl<'a> Symbols<'a> {
   pub(super) fn is_empty_object(&self, scope: usize) -> bool {
     self.inference.shapes.get(&scope).is_some_and(|shape| {
       shape.kind == Kind::Object
+        && self.inference.signatures(scope).is_empty()
         && !shape.is_open
         && shape.mapped.is_none()
         && shape.calls.is_empty()

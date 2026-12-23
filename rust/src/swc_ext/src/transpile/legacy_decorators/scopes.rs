@@ -135,6 +135,7 @@ impl Names {
 
   /// The names of a program, which has no other table for its exports.
   fn add_items(&mut self, items: &[ModuleItem]) {
+    let script = items.iter().all(|item| matches!(item, ModuleItem::Stmt(_)));
     let mut vars = HoistedVars(vec![]);
     items.visit_with(&mut vars);
     vars.0.iter().for_each(|id| self.add_variable(id));
@@ -153,6 +154,12 @@ impl Names {
           _ => {}
         },
         ModuleItem::ModuleDecl(_) => {}
+        ModuleItem::Stmt(Stmt::Decl(Decl::TsInterface(interface)))
+          if script && crate::inference::library_value(&interface.id.sym) == Some(true) =>
+        {
+          self.add_type(&interface.id);
+          self.add_value(&interface.id);
+        }
         ModuleItem::Stmt(stmt) => self.add_stmts([stmt]),
       }
     }
@@ -227,8 +234,8 @@ pub(super) struct Annotations {
 
 /// Resolves the names in all types of a module, and finds the ones in decorated classes.
 pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, unresolved: SyntaxContext) -> Annotations {
-  let mut exports = HashMap::new();
-  find_exports(&module.body, "", false, &mut exports);
+  let mut exports = Exports::default();
+  exports.collect(&module.body, None, false, &mut HashMap::new());
   let mut scopes = Scopes {
     annotations: Annotations::default(),
     accessor_names: names,
@@ -236,7 +243,6 @@ pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, unres
     in_annotation: None,
     is_ambient: false,
     namespace: None,
-    path: String::new(),
     scopes: vec![],
     unresolved,
   };
@@ -268,38 +274,59 @@ impl Visit for UsedNames<'_> {
   }
 }
 
-/// The exports of the namespaces by their paths. Only a program and a namespace can have a namespace.
-fn find_exports(items: &[ModuleItem], path: &str, is_ambient: bool, exports: &mut HashMap<String, Names>) {
-  for item in items {
-    let namespace = match item {
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
-        decl: Decl::TsModule(namespace),
-        ..
-      }))
-      | ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace))) => namespace,
-      _ => continue,
-    };
-    let (TsModuleName::Ident(id), Some(body)) = (&namespace.id, &namespace.body) else {
-      continue;
-    };
-    let is_ambient = is_ambient || namespace.declare;
-    let mut path = format!("{path}.{}", id.sym);
-    let mut body = body;
-    loop {
-      match body {
-        TsNamespaceBody::TsModuleBlock(block) => {
-          exports
-            .entry(path.clone())
-            .or_default()
-            .add_exports(&block.body, is_ambient);
-          find_exports(&block.body, &path, is_ambient, exports);
-          break;
-        }
-        TsNamespaceBody::TsNamespaceDecl(child) => {
-          let names = exports.entry(path.clone()).or_default();
-          names.add_namespace(&child.id, &child.body);
-          path = format!("{path}.{}", child.id.sym);
-          body = &child.body;
+/// A namespace shares exports with other declarations in the same scope. A private child belongs to just one block.
+#[derive(Default)]
+struct Exports {
+  bodies: HashMap<Span, usize>,
+  names: Vec<Names>,
+}
+
+impl Exports {
+  fn allocate(&mut self) -> usize {
+    self.names.push(Names::default());
+    self.names.len() - 1
+  }
+
+  fn collect(
+    &mut self,
+    items: &[ModuleItem],
+    parent: Option<usize>,
+    ambient: bool,
+    shared: &mut HashMap<(Option<usize>, Atom), usize>,
+  ) {
+    let mut private = HashMap::new();
+    for item in items {
+      let (namespace, exported) = match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+          decl: Decl::TsModule(namespace),
+          ..
+        })) => (namespace, true),
+        ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace))) => (namespace, ambient || parent.is_none()),
+        _ => continue,
+      };
+      let (TsModuleName::Ident(id), Some(body)) = (&namespace.id, &namespace.body) else {
+        continue;
+      };
+      let ambient = ambient || namespace.declare;
+      let table = if exported { &mut *shared } else { &mut private };
+      let mut scope = *table.entry((parent, id.sym.clone())).or_insert_with(|| self.allocate());
+      let mut body = body;
+      loop {
+        match body {
+          TsNamespaceBody::TsModuleBlock(block) => {
+            self.bodies.insert(block.span, scope);
+            self.names[scope].add_exports(&block.body, ambient);
+            self.collect(&block.body, Some(scope), ambient, shared);
+            break;
+          }
+          TsNamespaceBody::TsNamespaceDecl(child) => {
+            self.bodies.insert(child.span, scope);
+            self.names[scope].add_namespace(&child.id, &child.body);
+            scope = *shared
+              .entry((Some(scope), child.id.sym.clone()))
+              .or_insert_with(|| self.allocate());
+            body = &child.body;
+          }
         }
       }
     }
@@ -328,20 +355,19 @@ struct Scope {
   /// Whether it only has the name of a class expression.
   is_class: bool,
   names: Names,
-  /// The path of the namespace that the scope belongs to.
-  path: Option<String>,
+  /// The shared names of this declaration.
+  exports: Option<usize>,
 }
 
 struct Scopes<'a> {
   accessor_names: &'a AccessorNames,
   annotations: Annotations,
-  exports: HashMap<String, Names>,
+  exports: Exports,
   /// The type parameters of the method around the current type, if the metadata uses the type.
   in_annotation: Option<HashSet<Atom>>,
   /// Whether the current namespace is only declared, so that all of its names are exports.
   is_ambient: bool,
   namespace: Option<Span>,
-  path: String,
   scopes: Vec<Scope>,
   unresolved: SyntaxContext,
 }
@@ -351,7 +377,7 @@ impl Scopes<'_> {
     let find = |found: &Names| names(found).get(&id.sym).copied();
     self.scopes.iter().enumerate().rev().find_map(|(scope, known)| {
       let own = find(&known.names).map(|context| (context, false));
-      let shared = || Some((find(self.exports.get(known.path.as_ref()?)?)?, true));
+      let shared = || Some((find(self.exports.names.get(known.exports?)?)?, true));
       let (context, is_shared) = own.or_else(shared)?;
       Some(Found {
         context,
@@ -365,7 +391,7 @@ impl Scopes<'_> {
   fn names_of(&self, found: Found) -> Option<&Names> {
     let scope = &self.scopes[found.scope];
     if found.is_shared {
-      self.exports.get(scope.path.as_ref()?)
+      self.exports.names.get(scope.exports?)
     } else {
       Some(&scope.names)
     }
@@ -422,7 +448,7 @@ impl Scopes<'_> {
     let scope = Scope {
       is_class: false,
       names,
-      path: None,
+      exports: None,
     };
     self.with_scope(scope, visit);
   }
@@ -431,13 +457,6 @@ impl Scopes<'_> {
     let mut names = Names::default();
     names.add_type_params(params);
     self.with_names(names, visit);
-  }
-
-  fn with_namespace(&mut self, name: &Atom, visit: impl FnOnce(&mut Self)) {
-    let length = self.path.len();
-    self.path = format!("{}.{name}", self.path);
-    visit(self);
-    self.path.truncate(length);
   }
 
   /// Copies the types of a class that its decorators can see. TypeScript looks for their names in the class.
@@ -515,7 +534,7 @@ impl VisitMut for Scopes<'_> {
     let scope = Scope {
       is_class: true,
       names,
-      path: None,
+      exports: None,
     };
     self.with_scope(scope, |this| class.visit_mut_children_with(this));
   }
@@ -667,20 +686,16 @@ impl VisitMut for Scopes<'_> {
     let scope = Scope {
       is_class: false,
       names,
-      path: Some(self.path.clone()),
+      exports: self.exports.bodies.get(&body.span).copied(),
     };
     self.with_scope(scope, |this| body.visit_mut_children_with(this));
     self.namespace = parent;
   }
 
   fn visit_mut_ts_module_decl(&mut self, namespace: &mut TsModuleDecl) {
-    let name = match &namespace.id {
-      TsModuleName::Ident(id) => id.sym.clone(),
-      TsModuleName::Str(name) => name.value.to_atom_lossy().into_owned(),
-    };
     let parent = self.is_ambient;
     self.is_ambient |= namespace.declare;
-    self.with_namespace(&name, |this| namespace.visit_mut_children_with(this));
+    namespace.visit_mut_children_with(self);
     self.is_ambient = parent;
   }
 
@@ -689,12 +704,9 @@ impl VisitMut for Scopes<'_> {
     let scope = Scope {
       is_class: false,
       names: Names::default(),
-      path: Some(self.path.clone()),
+      exports: self.exports.bodies.get(&namespace.span).copied(),
     };
-    let name = namespace.id.sym.clone();
-    self.with_scope(scope, |this| {
-      this.with_namespace(&name, |this| namespace.visit_mut_children_with(this));
-    });
+    self.with_scope(scope, |this| namespace.visit_mut_children_with(this));
   }
 
   fn visit_mut_ts_type_alias_decl(&mut self, alias: &mut TsTypeAliasDecl) {

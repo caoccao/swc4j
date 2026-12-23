@@ -18,8 +18,8 @@
 //! What the code of legacy decorators uses of the function around it.
 //!
 //! The decorators of a member can use the names that only exist in the class: its private names, and the name of a class
-//! expression, which is a constant that a direct `eval()` can use, too. So they run in a static block, which has a `this` of
-//! its own and no `arguments`. Variables give them the ones of the function:
+//! expression, which is a constant. Direct eval needs a lexical binding in the surrounding function (see `LegacyCalls`).
+//! For a static block, thunks supply the surrounding `this` and `arguments`.
 //!
 //! ```js
 //! const C = class X { @(() => f(this, X)) x; };
@@ -40,7 +40,8 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::class::private_ident;
 use super::expressions::{call, this};
-use super::scan::{Mentions, OuterCode, mentions};
+use super::helpers::UsedHelpers;
+use super::scan::{OuterCode, mentions};
 
 /// The name of a function that legacy decorators need, if an expression is a call of it.
 fn helper_name(expr: &Expr) -> Option<&str> {
@@ -48,7 +49,10 @@ fn helper_name(expr: &Expr) -> Option<&str> {
     Expr::Call(CallExpr {
       callee: Callee::Expr(callee),
       ..
-    }) => callee.as_ident().map(|id| id.sym.as_str()),
+    }) => callee
+      .as_ident()
+      .filter(|id| id.ctxt == UsedHelpers::context())
+      .map(|id| id.sym.as_str()),
     _ => None,
   }
 }
@@ -78,6 +82,11 @@ pub(super) fn use_name(call: &Expr, id: &Ident) -> bool {
   decorators.any(|decorator| mentions(decorator, id))
 }
 
+/// The decorators that can capture a class expression's name. Generated metadata always reads it immediately.
+pub(super) fn member_decorators(call: &mut Expr) -> impl Iterator<Item = &mut Expr> {
+  list_mut(call).filter(|expr| helper_name(expr) != Some("_ts_metadata"))
+}
+
 /// The decorator in `_ts_param(index, decorator)`.
 pub(super) fn param_decorators(call: &mut Expr) -> impl Iterator<Item = &mut Expr> {
   let params = list_mut(call).filter(|expr| helper_name(expr) == Some("_ts_param"));
@@ -87,17 +96,10 @@ pub(super) fn param_decorators(call: &mut Expr) -> impl Iterator<Item = &mut Exp
   })
 }
 
-/// Whether the decorators of a class expression with a name cannot run in the class, although they use the name.
-pub(super) fn has_fixed_decorators(class: &ClassExpr) -> bool {
-  let Some(id) = &class.ident else { return false };
-  let mut calls = class.class.decorators.iter().map(|decorator| &decorator.expr);
-  calls.any(|call| use_name(call, id) && !can_move(&**call))
-}
-
 /// Whether some code can run in a static block with the variables for `this` and `arguments`.
-pub(super) fn can_move(node: &(impl VisitWith<OuterCode> + VisitWith<Mentions>)) -> bool {
+pub(super) fn can_move(node: &impl VisitWith<OuterCode>) -> bool {
   let code = OuterCode::of(node);
-  !code.awaits && !code.yields && !code.has_super && !code.has_target && !code.has_await_name
+  !code.has_direct_eval && !code.awaits && !code.yields && !code.has_super && !code.has_target && !code.has_await_name
 }
 
 /// The variables for `this` and `arguments`, which are functions, because the code can also run later.
@@ -105,6 +107,7 @@ pub(super) fn can_move(node: &(impl VisitWith<OuterCode> + VisitWith<Mentions>))
 pub(super) struct OuterNames {
   arguments: Option<Ident>,
   this: Option<Ident>,
+  typeof_arguments: Option<Ident>,
 }
 
 impl OuterNames {
@@ -112,8 +115,16 @@ impl OuterNames {
   pub fn variables(self) -> Vec<(Ident, Expr)> {
     let arguments = || Ident::new_no_ctxt("arguments".into(), DUMMY_SP).into();
     let this = self.this.map(|id| (id, function(this())));
+    let typeof_arguments = self.typeof_arguments.map(|id| {
+      let value = UnaryExpr {
+        span: DUMMY_SP,
+        op: UnaryOp::TypeOf,
+        arg: Box::new(arguments()),
+      };
+      (id, function(value.into()))
+    });
     let arguments = self.arguments.map(|id| (id, function(arguments())));
-    this.into_iter().chain(arguments).collect()
+    this.into_iter().chain(arguments).chain(typeof_arguments).collect()
   }
 
   fn call(id: &mut Option<Ident>, name: &str) -> Expr {
@@ -165,6 +176,13 @@ impl VisitMut for OuterNames {
 
   fn visit_mut_expr(&mut self, expr: &mut Expr) {
     match expr {
+      Expr::Unary(UnaryExpr {
+        op: UnaryOp::TypeOf,
+        arg,
+        ..
+      }) if arg.unwrap_parens().as_ident().is_some_and(is_arguments) => {
+        *expr = Self::call(&mut self.typeof_arguments, "_typeofArguments");
+      }
       Expr::Ident(id) if is_arguments(id) => *expr = Self::call(&mut self.arguments, "_arguments"),
       Expr::This(_) => *expr = Self::call(&mut self.this, "_this"),
       expr => expr.visit_mut_children_with(self),

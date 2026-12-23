@@ -319,6 +319,13 @@ impl<'a> Symbols<'a> {
       (Type::Literal(value, _), Type::Global(_) | Type::Library(_) | Type::Method(..)) if value.is_nullish() => {
         Some(false)
       }
+      (Type::Library(source), Type::Library(target))
+        if source.name == "Function"
+          && matches!(target.name.as_str(), "CallableFunction" | "NewableFunction")
+          && !self.inference.augmentations.contains_key(&target.name) =>
+      {
+        Some(true)
+      }
       // TypeScript has a rule for this one.
       (_, Type::Library(library)) if library.name == "Function" && self.is_function(source)? => Some(true),
       (Type::NonPrimitive, Type::Function(_)) => Some(false),
@@ -483,14 +490,18 @@ impl<'a> Symbols<'a> {
     if source == target {
       return (!self.inference.unclear.contains(&Type::Object(source))).then_some(true);
     }
-    if let Some(library) = self.inference.library_objects.get(&target).cloned() {
+    if !self.inference.instances.contains_key(&source)
+      && let Some(library) = self.inference.library_objects.get(&target).cloned()
+    {
       // An interface or a class can only extend a type that it is assignable to.
       let scopes = self.lineage(source);
       let mut bases = scopes
         .iter()
         .filter_map(|scope| self.inference.library_objects.get(scope));
-      if let Some(base) = bases.find(|base| base.name == library.name).cloned() {
-        return self.has_arguments(&base, &library);
+      if let Some(base) = bases.find(|base| base.name == library.name).cloned()
+        && self.has_arguments(&base, &library) == Some(true)
+      {
+        return Some(true);
       }
     }
     if self.lacks_common_property(source, target)? {

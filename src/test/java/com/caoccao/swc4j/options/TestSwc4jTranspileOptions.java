@@ -73,6 +73,29 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testAliasesWithLibraryTypesAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        for (boolean scopeAnalysis : List.of(false, true)) {
+            for (var row : List.of(
+                    List.of("'Date' extends keyof typeof globalThis", "42"),
+                    List.of("typeof D extends NewableFunction", "42"),
+                    List.of("typeof D extends () => string", "{}"),
+                    List.of("number[][never] extends never", "{}"))) {
+                String source = "class D extends Date {} const k: " + row.get(0) + " ? 'x' : string = 'x'; "
+                        + "class F { static [k]() { return 42 } } namespace F { export interface x {} } import V = F.x; export = V;";
+                String js = swc4j.transpile(source, options.setScopeAnalysis(scopeAnalysis)).getCode();
+                try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
+                    String result = runtime.getExecutor("const exports = {}, module = { exports }; " + js
+                            + "\nJSON.stringify(typeof module.exports === 'function' ? module.exports() : module.exports)")
+                            .executeString();
+                    assertThat(result).as(js).isEqualTo(row.get(1));
+                }
+            }
+        }
+    }
+
+    @Test
     public void testAliasesWithUnknownNamesAtRuntime() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
                 .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
@@ -587,6 +610,13 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "function* f() { class C { @d x; [yield 1]() {} static f() { ({ C } = { get C() { l('get'); } }); } static g() { C += l('g'); } static h() { return C ||= l('h'); } } "
                         + "return [attempt(() => C.f()), attempt(() => C.g()), C.h() === C]; } [drain(f(), 'k'), log];",
                 "TypeError,TypeError,true,get,g",
+                // Evaluating the iterable must leave x uninitialized without calling the iterator of an unrelated array.
+                "function* g() { let read; const it = { *[Symbol.iterator]() { yield { x: 42 } } }; "
+                        + "Array.prototype[Symbol.iterator] = () => { throw Error('array'); }; "
+                        + "for (const { x = class { @d a; [yield 1]() {} } } of (read = () => x, it)) return [x, attempt(read)]; } drain(g());",
+                "42,ReferenceError",
+                "function* g(ReferenceError) { class C { @d x; [(yield 1, C.name)]() {} } } attempt(() => drain(g(0)));",
+                "ReferenceError",
                 // The object of a loop finds the variables of the loop, which have no value yet.
                 "function* f() { const x = 42; for (const { x = class { @d a; [yield 1]() {} } } of [{ x }]) return x; } attempt(() => drain(f()));",
                 "ReferenceError",
@@ -877,6 +907,52 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testLegacyDecoratorEnvironmentsAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true));
+        String expression = "class X { @(() => { reads.push(() => X); }) p; @(() => { void new.target; }) q; }";
+        String start = "function f() { const values = [], reads = []; let i = 0; ";
+        String end = " return reads.length === 2 && reads.every((read, i) => read() === values[i]); } f();";
+        assertDecoratorResults(options, SimpleMap.of(
+                start + "while (i++ < 2 && values.push(" + expression + ")) {}" + end, "true",
+                start + "for (; i++ < 2 && values.push(" + expression + ");) {}" + end, "true",
+                start + "for (; i++ < 2; values.push(" + expression + ")) {}" + end, "true",
+                start + "for (const {x = " + expression + "} of [{}, {}]) values.push(x);" + end, "true",
+                start + "while (i++ < 2 && values.push(class X { constructor(@(() => { void new.target; reads.push(() => X); }) p: number) {} })) {}" + end,
+                "true",
+                "function f() { let r; const C = class X { constructor(@(() => { r = [X === eval('X'), this === eval('this')]; }) v: string) {} }; return r; } f.call({});",
+                "true,true",
+                "function* f() { let r; const C = class X { @(() => { r = X === eval('X'); }) p; @(yield 1) q; }; return r; } drain(f(), d);",
+                "true",
+                "let seen; const C = class X { @(() => { seen = [X.name, typeof (arguments)]; }) p; }; seen;",
+                "X,undefined",
+                "function f() { let r; const C = class X { @(() => { r = [X.name, typeof arguments, arguments[0]]; }) p; }; return r; } f(42);",
+                "X,object,42",
+                "function f() { let r; const C = class X { @(() => { r = [X === eval('X'), this === eval('this'), arguments === eval('arguments')]; }) p; "
+                        + "@(() => { void new.target; }) q; }; return r; } f.call({});",
+                "true,true,true",
+                "function _ts_metadata(d) { return d; } attempt(() => class X { @_ts_metadata(() => { X = 7; }) p; });",
+                "TypeError",
+                "function _ts_param(d) { return d; } attempt(() => class X { @_ts_param(() => { X = 7; }) p; });",
+                "TypeError",
+                "function f(TypeError) { return class X { @(() => { void new.target; X = 1; }) p; }; } attempt(() => f(class Custom {}));",
+                "TypeError",
+                "declare class Foo {} function f() { function ReferenceError() {} class C { @d p!: Foo } "
+                        + "return [ReferenceError.name, eval('ReferenceError') === ReferenceError]; } f();",
+                "ReferenceError,true",
+                "let i = 0, await = 1; while ((class X { @(() => { X; void await; }) a; }, i++ < 1)) 42;",
+                "42",
+                "let i = 0, await = 1; do 42; while ((class X { @(() => { X; void await; }) a; }, i++ < 1));",
+                "42",
+                "let await = 1; outer: while ((class X { @(() => { X; void await; }) a; }, true)) { 42; break outer; }",
+                "42",
+                "let await = 1; while ((class X { @(() => { X; void await; }) a; }, false)) ;",
+                "null",
+                "let await = 1; for (let i=0; (class X { @(() => { X; void await; }) a; }, i++ < 1);) 42;",
+                "42"));
+    }
+
+    @Test
     public void testLegacyDecoratorsAtRuntime() throws Exception {
         String prefix = "const t = v => v === undefined ? 'none' : v.name; const e = n => (...a) => { l(n + (typeof a[2] === 'number' ? a[2] : '')); }; "
                 + "Reflect.metadata = (k, v) => (_, m) => { l([k.slice(7), String(m), Array.isArray(v) ? v.map(t).join('+') : t(v)].join(':')); }; ";
@@ -948,6 +1024,19 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     // A loop keeps the result of its body.
                     "let i = 0; while ((class X { @d a = 1; }, i++ < 1)) 42;",
                     "42",
+                    // Only exported children merge across separate namespace bodies.
+                    prefix + "namespace A { namespace B { export class X {} } } namespace A { namespace B { export type X = string; class C { @d p!: X } } } log;",
+                    emitMetadata ? "type:p:String" : "",
+                    prefix + "namespace A { namespace B { export type T = number } } namespace A { namespace B { export type T = string; class C { @d p!: T } } } log;",
+                    emitMetadata ? "type:p:String" : "",
+                    prefix + "namespace A.B { export type T = number } namespace A { export namespace B { class C { @d p!: T } } } log;",
+                    emitMetadata ? "type:p:Number" : "",
+                    prefix + "enum E {a} type T = typeof E extends Function ? 1 : 'x'; type K = keyof typeof E; "
+                            + "class A { @d p!: T; @d k!: K } class B { @d k!: K; @d p!: T } log;",
+                    emitMetadata ? "type:p:String,type:k:String,type:k:String,type:p:String" : "",
+                    prefix + "type T = Awaited<{then:any}>; type X = string; const X = Array.from.bind(null); type Y = string; const Y = new Set([Date.now]).values().next().value; "
+                            + "class A { @d p!: T; @d x!: X; @d y!: Y } log;",
+                    emitMetadata ? "type:p:none,type:x:String,type:y:String" : "",
                     // The parts of a namespace share their exports, and a variable in a loop belongs to its function.
                     prefix + "log.length = 0; namespace N { export type X = string; } namespace N { export const X = class Y {}; } "
                             + "namespace N { class A { @(e('a')) a!: X; } } log;",

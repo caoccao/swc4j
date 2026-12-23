@@ -6668,7 +6668,7 @@ fn test_legacy_decorator_metadata_of_uncertain_names() {
     // The variable has no value yet, and only the other file knows whether it creates objects.
     (
       "import { f } from 'f'; class C { @d a: X; } interface X {} const X = f();",
-      "_readName(()=>X)",
+      "_readLocal(()=>X)",
     ),
     ("import * as M from 'm'; class C { @d a: M.X; }", "M?.X"),
   ] {
@@ -6807,6 +6807,141 @@ fn test_legacy_decorator_metadata_with_tables_of_names() {
   }
 }
 
+/// TypeScript distinguishes a direct reference to a global from an alias and a script interface from a module-local one.
+#[test]
+fn test_legacy_decorator_metadata_of_global_types() {
+  for (declarations, ty, expected) in [
+    ("", "globalThis.Date", "Function"),
+    ("", "globalThis.DateConstructor", "Function"),
+    ("", "globalThis.Symbol", "Object"),
+    ("type T = globalThis.Date;", "T", "Object"),
+    ("type T = globalThis.Array<number>;", "T", "Array"),
+    ("type T = globalThis.ReturnType<Date['toISOString']>;", "T", "String"),
+    ("interface Date {extra:string}", "Date", "Date"),
+    ("interface Date {extra:string} export {};", "Date", "Object"),
+    (
+      "interface Date {x:1} type T = ReturnType<Date['getTime']>;",
+      "T",
+      "Number",
+    ),
+    (
+      "namespace globalThis {export type Date = string}",
+      "globalThis.Date",
+      "String",
+    ),
+  ] {
+    let code = format!("{declarations} class C {{ @d p!: {ty}; }}");
+    let js = legacy_metadata(&code);
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{code}\n{js}"
+    );
+  }
+}
+
+/// An object with a declared name has its own keys and signatures even before another field uses it.
+#[test]
+fn test_legacy_decorator_metadata_of_named_objects() {
+  for (declarations, ty, expected) in [
+    (
+      "namespace N { export const a=1; const b='s'; export interface I {} }",
+      "keyof typeof N",
+      "String",
+    ),
+    (
+      "namespace N { export const a=1; const b='s'; export interface I {} }",
+      "(typeof N)[keyof typeof N]",
+      "Number",
+    ),
+    (
+      "namespace N { export const a=1 }",
+      "typeof N extends {length:number} ? 1 : 'x'",
+      "String",
+    ),
+    ("function f() {}", "keyof typeof f", "void 0"),
+    ("function f() {}", "typeof f extends Promise<any> ? 1 : 'x'", "String"),
+    ("function f() {}", "(typeof f) & {}", "Function"),
+    ("function f() {} f.x = 1;", "(typeof f)[keyof typeof f]", "Number"),
+    (
+      "function f() {} namespace f { export const a=1 }",
+      "keyof typeof f",
+      "String",
+    ),
+    (
+      "class X {}",
+      "typeof X extends new (...args:any[]) => any ? 'x' : 1",
+      "String",
+    ),
+    (
+      "abstract class X {}",
+      "typeof X extends new (...args:any[]) => any ? 'x' : 1",
+      "Number",
+    ),
+    (
+      "class X { private constructor() {} }",
+      "typeof X extends new (...args:any[]) => any ? 'x' : 1",
+      "Number",
+    ),
+    ("enum E {a}", "(typeof E)['length' & keyof typeof E]", "String"),
+    ("enum E {a}", "E[never]", "void 0"),
+    ("", "null[never]", "void 0"),
+    ("", "Function extends NewableFunction ? number : string", "Number"),
+    ("", "Function extends CallableFunction ? number : string", "Number"),
+    ("", "Awaited<{then:any}>", "void 0"),
+    ("", "Awaited<any>", "Object"),
+    ("", "Awaited<{then:unknown}>", "Object"),
+    ("", "Awaited<{then?:any}>", "Object"),
+    ("", "(typeof Array.prototype.map) & {}", "Function"),
+    ("", "((typeof Array.prototype.map) & { x: 1 })['x']", "Number"),
+  ] {
+    let code = format!("{declarations} type T = {ty}; class C {{ @d p!: T; }}");
+    let js = legacy_metadata(&code);
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{code}\n{js}"
+    );
+  }
+  for fields in ["@d p!: T; @d k!: K;", "@d k!: K; @d p!: T;"] {
+    for extra in ["", "namespace E {export const b = 2}"] {
+      let js = legacy_metadata(&format!(
+        "enum E {{a}} {extra} type T = typeof E extends Function ? 1 : 'x'; type K = keyof typeof E; class C {{ {fields} }}"
+      ));
+      assert_eq!(js.matches(r#"_ts_metadata("design:type", String)"#).count(), 2, "{js}");
+    }
+  }
+}
+
+/// A variable can displace an alias only when it has a construct signature.
+#[test]
+fn test_legacy_decorator_metadata_of_optional_and_bound_values() {
+  for value in [
+    "new Map().clear",
+    "new Set().add",
+    "Map.prototype",
+    "Set.prototype",
+    "Array.from.bind(null)",
+    "(() => null).bind(null)",
+    "(() => null).bind(null).bind(null)",
+    "[Date.now].find(() => true)",
+    "[Date.now].find(() => false)",
+    "new Set([Date.now]).values().next().value",
+    "Object.getOwnPropertyDescriptor({}, 'x')?.get",
+    "Object.getOwnPropertyDescriptor({get x(){return 1}}, 'x')?.get",
+  ] {
+    let js = legacy_metadata(&format!("type X = string; const X = {value}; class C {{ @d p!: X }}"));
+    assert!(js.contains(r#"_ts_metadata("design:type", String)"#), "{value}\n{js}");
+  }
+  for value in [
+    "Map",
+    "Date.bind(null)",
+    "Date.bind(null).bind(null)",
+    "class { static bind() {return Date} }.bind()",
+  ] {
+    let js = legacy_metadata(&format!("type X = string; const X = {value}; class C {{ @d p!: X }}"));
+    assert!(js.contains(r#"_ts_metadata("design:type", X)"#), "{value}\n{js}");
+  }
+}
+
 /// An alias of a type from the ES2022 library has the constructor of the type that TypeScript finds.
 #[test]
 fn test_legacy_decorator_metadata_with_library_types() {
@@ -6889,7 +7024,7 @@ fn test_legacy_decorators_with_names_of_class_expressions() {
     ),
     (
       "const C = class X { @d(() => eval('X')) a; };",
-      &["static{ _ts_decorate([ d(()=>eval('X'))"],
+      &["const X = _class; return d(()=>eval('X'));"],
     ),
     (
       "const C = class X { @d(() => { X = 1; }) a; };",
@@ -6905,7 +7040,7 @@ fn test_legacy_decorators_with_names_of_class_expressions() {
     ),
     (
       "class A { m() { return class X { @d(super.a, () => X) b; }; } }",
-      &["d(super.a, ()=>_constant.X)"],
+      &["const X = _class; return d(super.a, ()=>X);"],
     ),
     // The private names of a class are in its code, too.
     (
@@ -6931,6 +7066,36 @@ fn test_legacy_decorators_with_names_of_class_expressions() {
   }
 }
 
+/// The generated throws and missing-name checks preserve application bindings.
+#[test]
+fn test_legacy_decorators_with_shadowed_error_constructors() {
+  let js = legacy_metadata("function f(ReferenceError) {class C { @d p!: Foo }} declare class Foo {}");
+  assert!(js.contains("function f(ReferenceError)"), "{js}");
+  let js = legacy_metadata(
+    "class C { @d p!: Foo } declare class Foo {} export function globalThis() {} export const ok = eval('globalThis') === globalThis;",
+  );
+  assert!(
+    js.contains("function globalThis()") && !js.contains("globalThis1"),
+    "{js}"
+  );
+  for (input, name) in [
+    (
+      "function* f(TypeError, globalThis) { const C = class X { @d(yield 1, () => X = 1) p; }; }",
+      "TypeError",
+    ),
+    (
+      "function ReferenceError() {} function globalThis() {} declare class Foo {} class A { @d p!: Foo }",
+      "ReferenceError",
+    ),
+  ] {
+    let js = legacy_metadata(input);
+    assert!(
+      js.contains(&format!("both '{name}' and 'globalThis' are shadowed")),
+      "{js}"
+    );
+  }
+}
+
 /// A loop stays the same if the classes in its head need no variables of their own, so a script keeps its last value.
 #[test]
 fn test_legacy_decorators_in_heads_of_loops() {
@@ -6943,10 +7108,10 @@ fn test_legacy_decorators_in_heads_of_loops() {
     ),
     ("for (const { a = class X { @d(() => X) a; } } of b) c(a);", false),
     ("while (f(class { @d a; })) b();", false),
-    // The function that a decorator gets here uses the variable of its iteration.
+    // The non-suspending decorator has its own lexical constant.
     (
       "class A { m() { while (f(class X { @d(super.a, () => X) a; })) b(); } }",
-      true,
+      false,
     ),
     (
       "async () => { while (f(class X { @d(await a, () => X) a; })) b(); };",
@@ -8916,12 +9081,14 @@ fn test_ecma_decorators_keep_classes_in_place() {
     (
       "async () => { a: for (const { b = class { @d x; [await a]() {} } } of [{ b }]) continue a; }",
       &[
-        "  {\n    let _items;\n    for (let [b] of (_items = [\n      {\n        b\n      }\n    ], []));\n    a: for (const _item of _items){\n",
+        "  {\n    let _items;\n    do {\n      _items = [\n        {\n          b\n        }\n      ];\n      break;\n      let b;\n    }while (false)\n    a: for (const _item of _items){\n",
       ],
     ),
     (
       "async () => { for (let { b = class { @d x; [await a]() {} }, c } in f(() => c)) ; }",
-      &["for (let [b, c] of (_items = f(()=>c), []));\n    for(const _item in _items){\n"],
+      &[
+        "do {\n      _items = f(()=>c);\n      break;\n      let b, c;\n    }while (false)\n    for(const _item in _items){\n",
+      ],
     ),
     (
       "async () => { for (var { b = class { @d x; [await a]() {} } } of [{ b }]) ; }",

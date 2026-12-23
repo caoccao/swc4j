@@ -25,8 +25,8 @@ use swc_ecma_visit::VisitMutWith;
 
 use super::class::{ClassValue, private_ident};
 use super::expressions::{assign, call, declare, sequence, static_block, this, without_name};
-use super::legacy_scopes::{OuterNames, can_move, function, param_decorators, use_name};
-use super::scan::{PrivateNames, declared_private_names, mentions};
+use super::legacy_scopes::{OuterNames, can_move, function, member_decorators, param_decorators, use_name};
+use super::scan::{OuterCode, PrivateNames, declared_private_names, mentions};
 use super::suspended::constant_object;
 use super::transform::Classes;
 
@@ -41,6 +41,34 @@ pub(super) struct LegacyCalls {
 }
 
 impl LegacyCalls {
+  /// A decorator that needs the outer function can still capture the original class. Create its thunk outside the
+  /// class and call it in place, so even a sibling that suspends cannot change its order or its lexical environment.
+  fn defer_decorators(&mut self, name: &Ident, class: &Ident, exprs: &mut Vec<Expr>) {
+    let members = self.members.iter_mut().flat_map(member_decorators);
+    let params = self.class.iter_mut().flat_map(param_decorators);
+    for decorator in members.chain(params) {
+      if !mentions(decorator, name) {
+        continue;
+      }
+      let code = OuterCode::of(decorator);
+      if code.awaits || code.yields {
+        continue;
+      }
+      let variable = private_ident("_decorator");
+      let value = std::mem::replace(decorator, call(variable.clone(), []));
+      let stmts = vec![
+        declare(VarDeclKind::Const, [(name.clone(), Some(class.clone().into()))]),
+        value.into_return_stmt().into(),
+      ];
+      let thunk = ArrowExpr {
+        body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+        ..Default::default()
+      };
+      exprs.push(assign(variable.clone(), thunk.into()));
+      self.keys.push(variable);
+    }
+  }
+
   /// Runs the decorators of the members in the class, after all of its other code.
   fn move_members(&mut self, class: &mut Class) {
     for call in &mut self.members {
@@ -208,6 +236,9 @@ impl Classes {
     for (id, value) in std::mem::take(&mut calls.outer).variables() {
       exprs.push(assign(id.clone(), value));
       variables.push(id);
+    }
+    if let Some(name) = &value.ident {
+      calls.defer_decorators(name, &id, &mut exprs);
     }
     // Only the code in the class can use its name, which stands for the original class.
     let original = value.ident.filter(|name| calls.mention(name)).map(|name| {

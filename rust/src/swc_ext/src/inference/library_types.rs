@@ -22,9 +22,10 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, CacheKey, Kind, Property, Shape};
+use super::declarations::{Base, CacheKey, Field, Kind, Property, Shape};
 use super::library_declarations::{
-  Declaration, declaration, is_declared, is_global_name, recent_members, type_of_value, value_of_type,
+  Declaration, declaration, global_values, is_declared, is_global_name, is_namespace, recent_members, type_of_value,
+  value_of_type,
 };
 use super::metadata::RuntimeType;
 use super::relations::{all, any};
@@ -160,6 +161,16 @@ pub(super) fn global(name: &str) -> Option<Type> {
 }
 
 impl<'a> Symbols<'a> {
+  /// A script can add to a standard interface. An interface with the same name in a module stays local.
+  pub(super) fn augments_library(&self, id: &Ident) -> bool {
+    is_declared(&id.sym)
+      && self
+        .inference
+        .augmentations
+        .get(&id.sym)
+        .is_some_and(|items| items.iter().any(|(_, item)| item.id.ctxt == id.ctxt))
+  }
+
   /// The scope around the declarations of the library.
   fn library_block(&mut self) -> usize {
     match self.inference.library_block {
@@ -272,10 +283,34 @@ impl<'a> Symbols<'a> {
     let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
     let mut shape = Shape {
       bases: bases.collect(),
-      is_interface: true,
+      is_interface: !is_namespace(&library.name),
       ..Shape::object()
     };
     self.inference.add_members(&mut shape, block, &interface.body.body);
+    if library.name == "globalThis" {
+      for name in global_values() {
+        shape.names.insert(name.into(), Field::Known(global(name)));
+      }
+      if let Some(global) = self
+        .inference
+        .global_scope
+        .and_then(|scope| self.inference.shapes.get(&scope))
+      {
+        shape.names.extend(global.names.clone());
+      }
+    }
+    if let Some(augmentations) = self.inference.augmentations.get(&library.name).cloned() {
+      for (parent, interface) in augmentations {
+        let block = match &interface.type_params {
+          Some(params) => self.apply(parent, params, &library.args),
+          None => parent,
+        };
+        shape
+          .bases
+          .extend(interface.extends.iter().map(|base| (block, Base::Interface(base))));
+        self.inference.add_members(&mut shape, block, &interface.body.body);
+      }
+    }
     self.inference.shapes.insert(scope, shape);
     self.inference.library_objects.insert(scope, library.clone());
     Some(scope)

@@ -86,6 +86,7 @@ impl Visit for HostNames {
           | "globalThis"
           | "Promise"
           | "Proxy"
+          | "ReferenceError"
           | "Reflect"
           | "SyntaxError"
           | "Symbol"
@@ -305,7 +306,6 @@ impl HostNames {
       helper,
       host: self,
       visible: HashMap::new(),
-      in_helper: false,
       is_legacy: false,
       metadata: false,
       strict: is_module || has_use_strict(top_level_stmts(program)),
@@ -425,7 +425,6 @@ struct HelperGlobals<'a> {
   host: &'a mut HostNames,
   /// The number of scopes around the current node that declare a name.
   visible: HashMap<Atom, usize>,
-  in_helper: bool,
   /// Whether the helper is one of the legacy decorators, which can work without `Reflect`.
   is_legacy: bool,
   metadata: bool,
@@ -594,10 +593,7 @@ impl VisitMut for HelperGlobals<'_> {
     };
     // SWC creates intrinsic metadata with empty contexts. Named types retain their resolved identity, even when the name is also a built-in.
     let metadata = self.metadata && id.span.is_dummy() && id.ctxt == SyntaxContext::empty();
-    if !(metadata || self.in_helper && id.ctxt == self.helper)
-      || id.sym.starts_with('_')
-      || !self.host.names.contains(&id.sym)
-    {
+    if !(metadata || id.ctxt == self.helper) || id.sym.starts_with('_') || !self.host.names.contains(&id.sym) {
       return;
     }
     if !self.is_visible(&id.sym) {
@@ -637,7 +633,12 @@ impl VisitMut for HelperGlobals<'_> {
         };
         return;
       }
-      "Map" | "Symbol" | "Error" | "TypeError" | "BigInt" | "Proxy" => {
+      // A module may hide the global object itself. Keep the missing-name fallback without reading the local binding.
+      "globalThis" => {
+        *expr = *Expr::undefined(DUMMY_SP);
+        return;
+      }
+      "Map" | "Symbol" | "ReferenceError" | "Error" | "TypeError" | "BigInt" | "Proxy" => {
         if self.conflicts.insert(id.sym.clone()) {
           swc_common::errors::HANDLER.with(|handler| {
             handler
@@ -656,11 +657,10 @@ impl VisitMut for HelperGlobals<'_> {
   }
 
   fn visit_mut_fn_decl(&mut self, decl: &mut FnDecl) {
-    let parent = self.in_helper;
-    self.in_helper |= decl.ident.ctxt == self.helper;
-    self.is_legacy = decl.ident.sym.starts_with("_ts_");
+    let parent = self.is_legacy;
+    self.is_legacy = decl.ident.ctxt == self.helper && decl.ident.sym.starts_with("_ts_");
     decl.visit_mut_children_with(self);
-    self.in_helper = parent;
+    self.is_legacy = parent;
   }
 
   fn visit_mut_fn_expr(&mut self, function: &mut FnExpr) {

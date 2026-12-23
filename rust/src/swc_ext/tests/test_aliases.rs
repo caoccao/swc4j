@@ -4306,6 +4306,144 @@ fn test_alias_keys_with_instances_of_aliases() {
   }
 }
 
+/// Both the positive and negative decisions are static, so an own property at runtime cannot change the export.
+#[test]
+fn test_alias_keys_with_global_and_derived_objects() {
+  for (decl, source, target, expected) in [
+    (
+      "",
+      "'Date' | 'Array' | 'Promise' | 'Math' | 'Symbol' | 'undefined' | 'globalThis'",
+      "keyof typeof globalThis",
+      true,
+    ),
+    ("", "typeof globalThis", "{ Date: DateConstructor; Math: Math }", true),
+    (
+      "declare global { interface Date { field: 1 } }",
+      "'field'",
+      "keyof Date",
+      true,
+    ),
+    (
+      "declare global { var NewGlobal: number }",
+      "'NewGlobal'",
+      "keyof typeof globalThis",
+      true,
+    ),
+    (
+      "declare global { var NewGlobal: number }",
+      "typeof globalThis.NewGlobal",
+      "number",
+      true,
+    ),
+    ("interface Date {field:1}", "'getTime'", "keyof Date", false),
+    ("", "'field'", "keyof Date", false),
+    ("", "typeof Reflect", "Record<string, unknown>", true),
+    ("", "typeof globalThis", "Record<string, unknown>", true),
+    ("", "typeof Reflect", "Record<string, number>", false),
+    ("", "Date", "Record<string, unknown>", false),
+    ("class X<T> { c!:T }", "typeof X", "new () => { a: number }", false),
+    ("class X<T> { c!:T }", "typeof X", "{ prototype: { c: any } }", true),
+    (
+      "class A { constructor(a:number,b:string){} } const B=A.bind(null,1);",
+      "typeof B",
+      "new (b:string) => A",
+      true,
+    ),
+    ("class D extends Date {}", "typeof D", "() => string", false),
+    ("class D extends Date {}", "typeof D", "DateConstructor", false),
+    ("class D extends Date {}", "typeof D", "NewableFunction", true),
+    ("class D extends Date {}", "typeof D", "CallableFunction", false),
+    ("class D extends Date {x=1}", "typeof D", "{prototype:{x:number}}", true),
+    ("class D extends Array<number> {x=1}", "typeof D", "{prototype:D}", true),
+    ("class D extends Array<number> {x=1}", "typeof D.prototype", "D", true),
+    (
+      "class A {constructor(x:string){}} class D extends A {}",
+      "typeof D",
+      "new (x:string) => D",
+      true,
+    ),
+    (
+      "class A {constructor(x:string){}} class D extends A {}",
+      "typeof D",
+      "new () => D",
+      false,
+    ),
+    (
+      "class A {constructor(x:string); constructor(x:number); constructor(x:any){}}",
+      "typeof A",
+      "new (x:number) => A",
+      true,
+    ),
+    (
+      "interface D extends PromiseFulfilledResult<string> {value:'x'}",
+      "D",
+      "PromiseFulfilledResult<'x'>",
+      true,
+    ),
+    (
+      "interface D extends IteratorYieldResult<string> {value:'x'}",
+      "D",
+      "IteratorYieldResult<'x'>",
+      true,
+    ),
+    (
+      "interface D extends ArrayLike<string> {readonly [n:number]:'x'}",
+      "D",
+      "ArrayLike<'x'>",
+      true,
+    ),
+    ("", "() => void", "NewableFunction", false),
+    ("", "new () => {}", "CallableFunction", false),
+  ] {
+    assert_eq!(
+      is_assignable(decl, source, target),
+      expected,
+      "{decl} {source} | {target}"
+    );
+  }
+}
+
+/// Index signatures, rest tuples, mapped strings and primitive intersections keep their distinct types.
+#[test]
+fn test_alias_keys_with_indexed_and_mapped_types() {
+  for (decl, source, target, expected) in [
+    ("enum E {a}", "(typeof E)[never]", "number", false),
+    ("", "number[][never]", "never", false),
+    ("", "[string,number][never]", "string", false),
+    ("", "string[never]", "never", false),
+    ("", "Record<string,number>[never]", "never", false),
+    ("", "{x:1}[never]", "never", true),
+    ("", "Iterator<number>['next']", "(...args:unknown[])=>void", false),
+    ("", "Iterator<number>['next']", "(...args:any[])=>void", true),
+    (
+      "",
+      "Awaited<{then(...args:[] | [f:(v:number)=>void]):void}>",
+      "number",
+      false,
+    ),
+    ("", "Awaited<{then(...args:[f:(v:number)=>void]):void}>", "number", true),
+    ("", "Uppercase<`a${number}`>", "Uppercase<`${string}${number}`>", true),
+    ("", "Capitalize<`${number}a`>", "Capitalize<`${number}${string}`>", true),
+    ("", "`a${number}`", "Uppercase<`${string}${number}`>", false),
+    ("", "string & {}", "object", true),
+    ("", "bigint & {}", "object", true),
+    ("", "number & NonNullable<unknown>", "object", true),
+    ("", "string", "object", false),
+    ("", "1 & {}", "object", false),
+  ] {
+    assert_eq!(
+      is_assignable(decl, source, target),
+      expected,
+      "{decl} {source} | {target}"
+    );
+  }
+  for op in ["Uppercase", "Lowercase", "Capitalize", "Uncapitalize"] {
+    let ty = format!("{op}<string>");
+    assert!(!is_assignable("", &ty, "`${any}`"));
+    assert!(!is_assignable("", "`${any}`", &ty));
+  }
+}
+
 /// The members of global objects and the types with names of the library have the types that TypeScript declares.
 #[test]
 fn test_alias_keys_with_library_types() {

@@ -93,7 +93,18 @@ impl<'a> Symbols<'a> {
     let Callee::Expr(callee) = &call.callee else {
       return None;
     };
-    let ty = self.expression_type(block, callee)?;
+    let ty = if let Expr::Member(member) = callee.unwrap_parens()
+      && member.prop.is_ident_with("bind")
+      && call.args.iter().all(|arg| arg.spread.is_none())
+    {
+      let (receiver, method) = self.member_expression(block, callee)?;
+      if let Some(bound) = self.bound_type(&receiver, &method, call.args.len().saturating_sub(1)) {
+        return Some(bound);
+      }
+      method
+    } else {
+      self.expression_type(block, callee)?
+    };
     match ty.plain() {
       Type::Any => Some(Type::Any),
       Type::Function(function) => self.call_signature(block, *function, call, context),
@@ -127,6 +138,43 @@ impl<'a> Symbols<'a> {
       }
       _ => None,
     }
+  }
+
+  /// Binding the standard method preserves call and construct signatures, minus the arguments already supplied.
+  fn bound_type(&mut self, receiver: &Type, method: &Type, count: usize) -> Option<Type> {
+    let calls = self.signatures_of(receiver, SignatureKind::Call)?;
+    let constructs = self.signatures_of(receiver, SignatureKind::Construct)?;
+    let kind = if !calls.is_empty() {
+      SignatureKind::Call
+    } else if !constructs.is_empty() {
+      SignatureKind::Construct
+    } else {
+      return None;
+    };
+    if *method != self.function_member(&"bind".into(), kind)? {
+      return None;
+    }
+    let mut bind = |functions: Vec<usize>| {
+      functions
+        .into_iter()
+        .filter_map(|function| {
+          let mut signature = self.inference.functions[function].clone();
+          let fixed = signature.params.iter().take_while(|param| !param.is_rest).count();
+          if count > fixed && fixed == signature.params.len() {
+            return None;
+          }
+          signature.params.drain(..count.min(fixed));
+          signature.receiver = None;
+          Some(self.inference.add_signature(signature))
+        })
+        .collect()
+    };
+    let shape = Shape {
+      calls: bind(calls),
+      constructs: bind(constructs),
+      ..Shape::object()
+    };
+    Some(self.shape(shape))
   }
 
   /// The first overload that accepts the arguments.

@@ -38,6 +38,7 @@ pub(in crate::transpile) enum Helper {
   DefineMetadata,
   DefineMethod,
   Iterate,
+  ReadLocal,
   ReadName,
   ReturnObject,
   RunInitializers,
@@ -59,6 +60,7 @@ impl Helper {
       Self::DefineMetadata => "_defineMetadata",
       Self::DefineMethod => "_defineMethod",
       Self::Iterate => "_iterate",
+      Self::ReadLocal => "_readLocal",
       Self::ReadName => "_readName",
       Self::ReturnObject => "_returnObject",
       Self::RunInitializers => "_runInitializers",
@@ -93,7 +95,7 @@ static FUNCTIONS: LazyLock<HashMap<String, FnDecl>> = LazyLock::new(|| {
 pub(in crate::transpile) struct UsedHelpers(BTreeSet<Helper>);
 
 impl UsedHelpers {
-  fn context() -> SyntaxContext {
+  pub(super) fn context() -> SyntaxContext {
     HELPERS.with(|helpers| SyntaxContext::empty().apply_mark(helpers.mark()))
   }
 
@@ -138,6 +140,7 @@ fn test_helpers() {
     DefineMetadata,
     DefineMethod,
     Iterate,
+    ReadLocal,
     ReadName,
     ReturnObject,
     RunInitializers,
