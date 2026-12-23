@@ -36,7 +36,7 @@ use super::builder::Declaration;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
 use super::lists::Tail;
 use super::narrowing::FINAL;
-use super::types::{Literal, MAX_TYPES, Origin, Type};
+use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
 /// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
@@ -204,11 +204,15 @@ impl<'a> Parameter<'a> {
   }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Signature<'a> {
   pub block: usize,
   pub annotation: Option<&'a TsType>,
   pub body: Option<FunctionBody<'a>>,
+  /// Whether only a class that extends the object can call it.
+  pub is_abstract: bool,
+  /// Whether it belongs to a method, whose parameters TypeScript compares in both directions.
+  pub is_method: bool,
   pub params: Vec<Parameter<'a>>,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
@@ -221,33 +225,75 @@ pub(crate) enum Field<'a> {
   Known(Option<Type>),
   /// A property of a mapped type, and whether it is optional.
   Mapped(usize, Option<&'a TsType>, bool),
+  /// The declarations of a method with several signatures.
+  Overloads(Vec<Field<'a>>),
   Parameter(usize, &'a TsParamProp),
   /// A property of another object, which `Partial` or `Required` can change.
   Property(usize, Atom, Option<bool>),
   Signature(usize, &'a TsTypeElement),
 }
 
-pub(crate) fn is_accessible(accessibility: Option<Accessibility>) -> bool {
-  matches!(accessibility, None | Some(Accessibility::Public))
-}
-
-/// Whether all code can use a member of a class.
-pub(crate) fn is_public(member: &ClassMember) -> bool {
-  is_accessible(match member {
-    ClassMember::AutoAccessor(accessor) => accessor.accessibility,
-    ClassMember::ClassProp(prop) => prop.accessibility,
-    ClassMember::Method(method) => method.accessibility,
-    _ => None,
-  })
-}
-
-/// Whether the objects of a class can be without one of its members.
-pub(crate) fn is_optional_member(member: &ClassMember) -> bool {
-  match member {
-    ClassMember::ClassProp(prop) => prop.is_optional,
-    ClassMember::Method(method) => method.is_optional,
-    _ => false,
+impl<'a> Field<'a> {
+  /// The declared visibility, unless all code can use the member.
+  fn visibility(&self) -> Option<Visibility> {
+    let accessibility = match self {
+      Self::Class(_, ClassMember::AutoAccessor(accessor)) => accessor.accessibility,
+      Self::Class(_, ClassMember::ClassProp(prop)) => prop.accessibility,
+      Self::Class(_, ClassMember::Method(method)) => method.accessibility,
+      Self::Parameter(_, param) => param.accessibility,
+      _ => None,
+    };
+    match accessibility? {
+      Accessibility::Private => Some(Visibility::Private),
+      Accessibility::Protected => Some(Visibility::Protected),
+      Accessibility::Public => None,
+    }
   }
+
+  fn is_method(&self) -> bool {
+    match self {
+      Self::Class(_, ClassMember::Method(method)) => method.kind == MethodKind::Method,
+      Self::Overloads(_) => true,
+      Self::Signature(_, member) => member.is_ts_method_signature(),
+      _ => false,
+    }
+  }
+
+  /// Whether an object can be without the member.
+  fn is_optional(&self) -> bool {
+    match self {
+      Self::Class(_, ClassMember::ClassProp(prop)) => prop.is_optional,
+      Self::Class(_, ClassMember::Method(method)) => method.is_optional,
+      Self::Parameter(_, param) => parameter_name(param).is_some_and(|id| id.optional),
+      Self::Signature(_, TsTypeElement::TsMethodSignature(method)) => method.optional,
+      Self::Signature(_, TsTypeElement::TsPropertySignature(prop)) => prop.optional,
+      _ => false,
+    }
+  }
+
+  fn is_setter(&self) -> bool {
+    match self {
+      Self::Class(_, ClassMember::Method(method)) => method.kind == MethodKind::Setter,
+      Self::Signature(_, member) => member.is_ts_setter_signature(),
+      _ => false,
+    }
+  }
+
+  /// Read the types of a member of a class in another scope, which has the arguments of the class.
+  pub(super) fn move_to(&mut self, scope: &mut impl FnMut(usize) -> usize) {
+    match self {
+      Self::Class(block, _) | Self::Parameter(block, _) => *block = scope(*block),
+      Self::Overloads(fields) => fields.iter_mut().for_each(|field| field.move_to(scope)),
+      _ => {}
+    }
+  }
+}
+
+/// Which code can use a member that is not public.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Visibility {
+  Private,
+  Protected,
 }
 
 /// The name of a parameter that also declares a property.
@@ -315,15 +361,21 @@ pub(crate) enum NumberKey {
 #[derive(Clone, Default)]
 pub(crate) struct Shape<'a> {
   pub bases: Vec<(usize, Base<'a>)>,
+  /// The signatures without a name, e.g. of `{ (): string }`.
+  pub calls: Vec<usize>,
+  /// The scope of the class that declares the members.
+  pub class: Option<usize>,
   pub computed: Vec<(usize, &'a Expr, Field<'a>)>,
+  /// The signatures after `new`.
+  pub constructs: Vec<usize>,
   /// The union of all elements of an array or a tuple.
   pub element: Option<Option<Type>>,
   /// The type of a member with any other name.
   pub index: Option<Field<'a>>,
   /// The names that the index signature covers.
   pub index_keys: IndexKeys<'a>,
-  /// Whether it has a member with a symbol as its name.
-  pub has_symbols: bool,
+  /// Whether the class has members such as `#a`. Only an object of this class has its type.
+  pub has_private_names: bool,
   /// Whether it is the type of the objects of a class.
   pub is_instance: bool,
   /// It can have members that are not known.
@@ -331,19 +383,21 @@ pub(crate) struct Shape<'a> {
   pub kind: Kind,
   /// Whether it belongs to an interface, which declares each of its members.
   pub is_interface: bool,
+  /// Whether it is a type with the name `Record`.
+  pub is_record: bool,
   /// Whether nothing can change the elements of an array or a tuple.
   pub is_readonly: bool,
   pub names: BTreeMap<Atom, Field<'a>>,
-  /// The members of a class that other code cannot use.
-  pub hidden: BTreeSet<Atom>,
-  /// The scope of a class with such members. Only an object of this class has its type.
-  pub nominal: Option<usize>,
+  /// The members of a class that not all code can use.
+  pub hidden: BTreeMap<Atom, Visibility>,
   /// The names that a number declares. `keyof` has the number then, which is another type than the string.
   pub numbers: BTreeMap<Atom, NumberKey>,
   /// The properties that can be missing.
   pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
+  /// The names of the members that are symbols.
+  pub symbols: Vec<Type>,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Tail>,
 }
@@ -395,44 +449,9 @@ impl<'a> Shape<'a> {
     }
   }
 
-  pub fn add_signatures(&mut self, block: usize, members: &'a [TsTypeElement]) {
-    self.kind = Kind::Object;
-    for member in members {
-      let (key, computed) = match member {
-        TsTypeElement::TsGetterSignature(getter) => (&getter.key, getter.computed),
-        TsTypeElement::TsMethodSignature(method) => (&method.key, method.computed),
-        TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
-        TsTypeElement::TsSetterSignature(setter) => (&setter.key, setter.computed),
-        TsTypeElement::TsIndexSignature(signature) => {
-          self.add_index(block, signature);
-          continue;
-        }
-        _ => continue,
-      };
-      let field = Field::Signature(block, member);
-      let name = match &**key {
-        Expr::Ident(id) if !computed => MemberName::Known(id.sym.clone()),
-        key => computed_name(key),
-      };
-      match name {
-        MemberName::Known(name) => {
-          if matches!(member, TsTypeElement::TsPropertySignature(prop) if prop.optional) {
-            self.optionals.insert(name.clone());
-          }
-          if matches!(&**key, Expr::Lit(Lit::Num(_))) {
-            self.numbers.insert(name.clone(), NumberKey::Number);
-          }
-          self.add_accessor(name, field, member.is_ts_setter_signature());
-        }
-        MemberName::Entity(key) => self.computed.push((block, key, field)),
-        MemberName::Other => {}
-      }
-    }
-  }
-
   pub fn add_index(&mut self, block: usize, signature: &'a TsIndexSignature) {
     if has_symbol_key(signature) {
-      self.has_symbols = true;
+      self.symbols.push(Type::Symbol);
       return;
     }
     let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
@@ -467,11 +486,33 @@ impl<'a> Shape<'a> {
     }
   }
 
-  /// The setter of an accessor does not hide the type of its getter.
-  pub fn add_accessor(&mut self, name: Atom, field: Field<'a>, is_setter: bool) {
-    if !(is_setter && self.names.contains_key(&name)) {
-      self.names.insert(name, field);
+  /// Add a member with everything that its declaration says about it.
+  pub fn declare(&mut self, name: Atom, field: Field<'a>) {
+    if field.is_optional() {
+      self.optionals.insert(name.clone());
     }
+    if let Some(visibility) = field.visibility() {
+      self.hidden.insert(name.clone(), visibility);
+    }
+    match self.names.get_mut(&name) {
+      // The setter of an accessor does not hide the type of its getter.
+      Some(_) if field.is_setter() => {}
+      Some(Field::Overloads(fields)) if field.is_method() => fields.push(field),
+      Some(known) if known.is_method() && field.is_method() => {
+        let first = std::mem::replace(known, Field::Known(None));
+        *known = Field::Overloads(vec![first, field]);
+      }
+      _ => drop(self.names.insert(name, field)),
+    }
+  }
+
+  /// Whether an object can be without a member that it declares.
+  pub fn is_optional(&self, name: &Atom) -> bool {
+    let is_open_element = || {
+      let index = name.parse::<usize>();
+      index.is_ok_and(|index| index >= self.names.len() - self.optional)
+    };
+    self.optionals.contains(name) || (self.kind == Kind::Tuple && self.optional > 0 && is_open_element())
   }
 
   /// The last declaration of a name tells whether it is a number.
@@ -598,6 +639,58 @@ impl<'a> Inference<'a> {
     self.functions.len() - 1
   }
 
+  /// Add the members of an object type or an interface to a shape.
+  pub fn add_members(&mut self, shape: &mut Shape<'a>, block: usize, members: &'a [TsTypeElement]) {
+    shape.kind = Kind::Object;
+    for member in members {
+      let (key, computed) = match member {
+        TsTypeElement::TsCallSignatureDecl(call) => {
+          shape.calls.push(self.add_signature(Signature {
+            block,
+            annotation: call.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            params: call.params.iter().map(Parameter::of_type).collect(),
+            type_params: call.type_params.as_deref(),
+            ..Default::default()
+          }));
+          continue;
+        }
+        TsTypeElement::TsConstructSignatureDecl(construct) => {
+          shape.constructs.push(self.add_signature(Signature {
+            block,
+            annotation: construct.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            params: construct.params.iter().map(Parameter::of_type).collect(),
+            type_params: construct.type_params.as_deref(),
+            ..Default::default()
+          }));
+          continue;
+        }
+        TsTypeElement::TsGetterSignature(getter) => (&getter.key, getter.computed),
+        TsTypeElement::TsIndexSignature(signature) => {
+          shape.add_index(block, signature);
+          continue;
+        }
+        TsTypeElement::TsMethodSignature(method) => (&method.key, method.computed),
+        TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
+        TsTypeElement::TsSetterSignature(setter) => (&setter.key, setter.computed),
+      };
+      let field = Field::Signature(block, member);
+      let name = match &**key {
+        Expr::Ident(id) if !computed => MemberName::Known(id.sym.clone()),
+        key => computed_name(key),
+      };
+      match name {
+        MemberName::Known(name) => {
+          if matches!(&**key, Expr::Lit(Lit::Num(_))) {
+            shape.numbers.insert(name.clone(), NumberKey::Number);
+          }
+          shape.declare(name, field);
+        }
+        MemberName::Entity(key) => shape.computed.push((block, key, field)),
+        MemberName::Other => {}
+      }
+    }
+  }
+
   /// The signature of a function, which is the same wherever it is read.
   pub(super) fn add_function(&mut self, block: usize, function: FunctionBody<'a>) -> usize {
     if let Some(index) = self.function_indices.get(&function.address()) {
@@ -610,6 +703,7 @@ impl<'a> Inference<'a> {
       params: function.params().into_iter().map(Parameter::new).collect(),
       type_params: function.type_params(),
       result: function.is_deferred().then_some(Some(Type::Other)),
+      ..Default::default()
     });
     self.function_indices.insert(function.address(), index);
     index
@@ -702,6 +796,46 @@ impl<'a> Inference<'a> {
   /// The declarations of a function, which are its overloads and its implementation.
   pub fn signatures(&self, scope: usize) -> &[usize] {
     self.signatures.get(&scope).map_or(&[], Vec::as_slice)
+  }
+
+  /// Whether an object is a function, a class or a type with a signature.
+  pub(super) fn is_callable(&self, scope: usize) -> bool {
+    let has_signature = |shape: &Shape| !shape.calls.is_empty() || !shape.constructs.is_empty();
+    self.instances.contains_key(&scope)
+      || !self.signatures(scope).is_empty()
+      || self.shapes.get(&scope).is_some_and(has_signature)
+  }
+
+  /// Whether two enums have the same name and the same members, so that TypeScript treats them alike.
+  pub(super) fn is_similar_enum(&self, first: usize, second: usize) -> bool {
+    let name = |scope| {
+      let (_, enumeration) = self.enums.get(&scope)?.first()?;
+      (!enumeration.is_const).then_some(&enumeration.id.sym)
+    };
+    let (Some(from), Some(to)) = (self.shapes.get(&first), self.shapes.get(&second)) else {
+      return false;
+    };
+    let value = |field: Option<&Field>| match field {
+      Some(Field::Known(Some(Type::Literal(value, _)))) => Some(value.clone()),
+      _ => None,
+    };
+    name(first).is_some()
+      && name(first) == name(second)
+      && from.names.iter().all(|(name, field)| {
+        let expected = value(to.names.get(name));
+        expected.is_some() && expected == value(Some(field))
+      })
+  }
+
+  /// The signatures that other code sees. The implementation of an overloaded function is not one of them.
+  pub(super) fn visible_signatures(&self, functions: &[usize]) -> Vec<usize> {
+    let is_overload = |function: &usize| self.functions[*function].body.is_none();
+    let overloads: Vec<_> = functions.iter().copied().filter(is_overload).collect();
+    if overloads.is_empty() {
+      functions.to_vec()
+    } else {
+      overloads
+    }
   }
 
   /// Store the fact that the last declaration might have another result later.
@@ -883,10 +1017,9 @@ impl<'a> Symbols<'a> {
     self.inference.add_signature(Signature {
       block,
       annotation: Some(&function.type_ann.type_ann),
-      body: None,
       params: function.params.iter().map(Parameter::of_type).collect(),
       type_params: function.type_params.as_deref(),
-      result: None,
+      ..Default::default()
     })
   }
 
@@ -961,14 +1094,23 @@ impl<'a> Symbols<'a> {
     let value = match variable.value {
       Value::Element(expr) => Some(self.element_type(block, expr)),
       Value::Expr(expr) => {
-        let expected = pattern_annotation(variable.pat).map(|annotation| self.type_of(block, annotation));
-        Some(self.initializer(block, expr, expected, !variable.pat.is_ident()))
+        let expected = match pattern_annotation(variable.pat) {
+          Some(annotation) => Some(self.type_of(block, annotation)),
+          None if variable.pat.is_ident() => None,
+          None => Some(self.pattern_type(block, variable.pat, false)),
+        };
+        let mut ty = self.initializer(block, expr, expected);
+        if variable.kind == VariableKind::Const && variable.pat.is_ident() {
+          ty = self.own_symbol(block, expr, ty);
+        }
+        Some(ty)
       }
       Value::Key => Some(Some(Type::String)),
       Value::None => None,
       Value::Parameter { is_contextual } => {
         if let Pat::Assign(assign) = variable.pat {
-          let value = self.initializer(block, &assign.right, None, !assign.left.is_ident());
+          let expected = (!assign.left.is_ident()).then(|| self.pattern_type(block, &assign.left, false));
+          let value = self.initializer(block, &assign.right, expected);
           return self.bind_pattern(
             block,
             &assign.left,
@@ -1034,7 +1176,8 @@ impl<'a> Symbols<'a> {
         }
       }
       Pat::Assign(assign) => {
-        let source = self.with_default(block, source, &assign.right);
+        let expected = self.pattern_type(block, &assign.left, false);
+        let source = self.with_default(block, source, &assign.right, expected);
         self.bind_pattern(block, &assign.left, source, constant);
       }
       Pat::Ident(id) => self.bind_name(id, source, constant),
@@ -1047,7 +1190,7 @@ impl<'a> Symbols<'a> {
               names.insert(name.clone());
               let mut source = source.map(|ty| self.named_member(ty, name));
               if let Some(default) = assign.value.as_deref() {
-                source = self.with_default(block, source, default);
+                source = self.with_default(block, source, default, Some(Type::Any));
               }
               self.bind_name(&assign.key, source, constant);
             }
@@ -1077,6 +1220,8 @@ impl<'a> Symbols<'a> {
     let declared = match (&source.annotated, &source.value) {
       (Some(annotated), _) => annotated.clone(),
       (None, Some(Some(ty))) if !constant && ty.is_nullish() => Some(Type::Auto),
+      // Another name of a symbol does not have its type.
+      (None, Some(Some(Type::Unique(symbol)))) if !self.is_own_symbol(id, symbol) => Some(Type::Symbol),
       (None, Some(ty)) if constant => ty.clone(),
       (None, Some(ty)) => ty.clone().map(Type::widen),
       (None, None) if constant => Some(Type::Other),
@@ -1087,9 +1232,29 @@ impl<'a> Symbols<'a> {
     self.inference.types.insert(id.to_id(), declared);
   }
 
+  /// The type of a constant with a new symbol, e.g. `const s = Symbol()`. No other declaration has it.
+  fn own_symbol(&mut self, block: usize, value: &'a Expr, ty: Option<Type>) -> Option<Type> {
+    if ty == Some(Type::Symbol)
+      && let Expr::Call(call) = value.unwrap_parens()
+      && let Callee::Expr(callee) = &call.callee
+      && matches!(self.expression_type(block, callee), Some(Type::Global(name)) if name == "Symbol")
+    {
+      return Some(Type::Unique(UniqueSymbol::Declared(address(call))));
+    }
+    ty
+  }
+
+  /// Whether the first value of a constant creates a symbol.
+  fn is_own_symbol(&self, id: &Ident, symbol: &UniqueSymbol) -> bool {
+    match self.variable_of(&id.to_id()).map(|variable| variable.value) {
+      Some(Value::Expr(Expr::Call(call))) => *symbol == UniqueSymbol::Declared(address(call)),
+      _ => false,
+    }
+  }
+
   /// The type of a part of a pattern with a default value.
-  fn with_default(&mut self, block: usize, source: Source, default: &'a Expr) -> Source {
-    let default = self.expression_type(block, default);
+  fn with_default(&mut self, block: usize, source: Source, default: &'a Expr, expected: Option<Type>) -> Source {
+    let default = self.initializer(block, default, Some(expected));
     Source {
       annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined))),
       value: Some(match source.value {
@@ -1134,7 +1299,7 @@ impl<'a> Symbols<'a> {
         self.recall(&CacheKey::Pattern(index));
         self.inference.parts[&index].get(&target).cloned().flatten()
       }
-      Assigned::Value(expr) => self.initializer(block, expr, Some(expected), false),
+      Assigned::Value(expr) => self.initializer(block, expr, Some(expected)),
     }
   }
 
@@ -1143,74 +1308,87 @@ impl<'a> Symbols<'a> {
     let pattern = &self.flow.patterns[index];
     let (block, targets, value) = (pattern.block, pattern.targets, pattern.value);
     let source = match value {
-      Assigned::Value(expr) => self.destructured_type(block, expr),
+      Assigned::Value(expr) => {
+        let expected = match targets {
+          Targets::Assign(AssignTargetPat::Array(array)) => self.array_pattern_type(block, array, true),
+          Targets::Assign(AssignTargetPat::Object(object)) => self.object_pattern_type(block, object, true),
+          Targets::Assign(AssignTargetPat::Invalid(_)) => None,
+          Targets::Pat(pat) => self.pattern_type(block, pat, true),
+        };
+        self.destructured_type(block, expr, expected)
+      }
       value => self.value_type(block, value, None),
     };
     let mut parts = HashMap::new();
+    let place = Place {
+      block,
+      is_assignment: true,
+    };
     match targets {
-      Targets::Assign(AssignTargetPat::Array(array)) => self.array_parts(block, &mut parts, array, source),
-      Targets::Assign(AssignTargetPat::Object(object)) => self.object_parts(block, &mut parts, object, source),
+      Targets::Assign(AssignTargetPat::Array(array)) => self.array_parts(place, &mut parts, array, source),
+      Targets::Assign(AssignTargetPat::Object(object)) => self.object_parts(place, &mut parts, object, source),
       Targets::Assign(AssignTargetPat::Invalid(_)) => {}
-      Targets::Pat(pat) => self.pattern_parts(block, &mut parts, pat, source),
+      Targets::Pat(pat) => self.pattern_parts(place, &mut parts, pat, source),
     }
     parts
   }
 
-  fn array_parts(&mut self, block: usize, parts: &mut Parts, array: &'a ArrayPat, ty: Option<Type>) {
+  fn array_parts(&mut self, place: Place, parts: &mut Parts, array: &'a ArrayPat, ty: Option<Type>) {
     for (position, pat) in array.elems.iter().enumerate() {
       match pat {
         Some(Pat::Rest(rest)) => {
           let ty = ty.as_ref().and_then(|ty| self.rest(ty, position));
-          self.pattern_parts(block, parts, &rest.arg, ty);
+          self.pattern_parts(place, parts, &rest.arg, ty);
         }
         Some(pat) => {
           let ty = ty.as_ref().and_then(|ty| self.element_at(ty, position));
-          self.pattern_parts(block, parts, pat, ty);
+          self.pattern_parts(place, parts, pat, ty);
         }
         None => {}
       }
     }
   }
 
-  fn object_parts(&mut self, block: usize, parts: &mut Parts, object: &'a ObjectPat, ty: Option<Type>) {
+  fn object_parts(&mut self, place: Place, parts: &mut Parts, object: &'a ObjectPat, ty: Option<Type>) {
     for prop in &object.props {
       match prop {
         ObjectPatProp::Assign(assign) => {
           let mut ty = ty.as_ref().and_then(|ty| self.named_member(ty, &assign.key.sym));
           if let Some(default) = assign.value.as_deref() {
-            ty = self.or_default(block, ty, default);
+            ty = self.or_default(place.block, ty, default, Some(Type::Any));
           }
           parts.insert(address(&assign.key.id), ty);
         }
         ObjectPatProp::KeyValue(pair) => {
-          let ty = match self.object_key(block, &pair.key) {
+          let ty = match self.object_key(place.block, &pair.key) {
             Names::Known(name) => ty.as_ref().and_then(|ty| self.named_member(ty, &name)),
             _ => None,
           };
-          self.pattern_parts(block, parts, &pair.value, ty);
+          self.pattern_parts(place, parts, &pair.value, ty);
         }
-        ObjectPatProp::Rest(rest) => self.pattern_parts(block, parts, &rest.arg, None),
+        ObjectPatProp::Rest(rest) => self.pattern_parts(place, parts, &rest.arg, None),
       }
     }
   }
 
-  fn pattern_parts(&mut self, block: usize, parts: &mut Parts, pat: &'a Pat, ty: Option<Type>) {
+  fn pattern_parts(&mut self, place: Place, parts: &mut Parts, pat: &'a Pat, ty: Option<Type>) {
     match pat {
-      Pat::Array(array) => self.array_parts(block, parts, array, ty),
+      Pat::Array(array) => self.array_parts(place, parts, array, ty),
       Pat::Assign(assign) => {
-        let ty = self.or_default(block, ty, &assign.right);
-        self.pattern_parts(block, parts, &assign.left, ty);
+        let expected = self.pattern_type(place.block, &assign.left, place.is_assignment);
+        let ty = self.or_default(place.block, ty, &assign.right, expected);
+        self.pattern_parts(place, parts, &assign.left, ty);
       }
       Pat::Expr(expr) => drop(parts.insert(address(&**expr), ty)),
       Pat::Ident(id) => drop(parts.insert(address(&id.id), ty)),
-      Pat::Object(object) => self.object_parts(block, parts, object, ty),
-      Pat::Rest(rest) => self.pattern_parts(block, parts, &rest.arg, ty),
+      Pat::Object(object) => self.object_parts(place, parts, object, ty),
+      Pat::Rest(rest) => self.pattern_parts(place, parts, &rest.arg, ty),
       Pat::Invalid(_) => {}
     }
   }
 
-  fn or_default(&mut self, block: usize, ty: Option<Type>, default: &'a Expr) -> Option<Type> {
-    let default = self.expression_type(block, default);
+  fn or_default(&mut self, block: usize, ty: Option<Type>, default: &'a Expr, expected: Option<Type>) -> Option<Type> {
+    let default = self.initializer(block, default, Some(expected));
     Type::union_of_results([Some(ty?.without(Type::is_undefined)), default])
   }
 
@@ -1242,9 +1420,13 @@ impl<'a> Symbols<'a> {
         let base = ty.base();
         Some(self.primitive_member(&base, name))
       }
-      Type::Enum(_) | Type::Method(..) | Type::NonPrimitive | Type::Opaque(_) | Type::Other | Type::Symbol => {
-        Some(Type::Other)
-      }
+      Type::Enum(_)
+      | Type::Method(..)
+      | Type::NonPrimitive
+      | Type::Opaque(_)
+      | Type::Other
+      | Type::Symbol
+      | Type::Unique(_) => Some(Type::Other),
     }
   }
 
@@ -1311,12 +1493,7 @@ impl<'a> Symbols<'a> {
       base => self.declaration(|symbols| {
         let ty = match base {
           Base::Class(base) => symbols.expression_type(block, base)?,
-          Base::Instance(base, args) => {
-            let Type::Object(class) = symbols.expression_type(block, base)? else {
-              return None;
-            };
-            symbols.class_instance(block, class, args)?
-          }
+          Base::Instance(base, args) => symbols.base_instance(block, base, args)?,
           Base::Interface(base) => symbols.heritage(block, base)?,
           _ => return None,
         };
@@ -1364,7 +1541,7 @@ impl<'a> Symbols<'a> {
       if let Some(ty) = self.own_property(scope, name) {
         return ty.map_or(Property::Unknown, Property::Known);
       }
-      is_callable |= self.inference.instances.contains_key(&scope) || !self.inference.signatures(scope).is_empty();
+      is_callable |= self.inference.is_callable(scope);
       let Some(shape) = self.inference.shapes.get(&scope) else {
         is_closed = false;
         continue;
@@ -1387,11 +1564,11 @@ impl<'a> Symbols<'a> {
         scopes.push(base);
       }
     }
-    if is_callable && let Some(ty) = function_member(name) {
-      return Property::Known(ty);
+    if is_callable && super::library::is_function_member(name) {
+      return Property::Known(function_member(name).unwrap_or(Type::Other));
     }
     if super::library::is_object_member(name) {
-      Property::Known(Type::Other)
+      Property::Known(self.object_member(name))
     } else if is_closed {
       Property::Missing
     } else {
@@ -1404,7 +1581,7 @@ impl<'a> Symbols<'a> {
     if self.parts(scope).len() > 1 {
       return self.combined_property(scope, name, Self::explicit_property);
     }
-    let is_index = name.parse::<usize>().is_ok();
+    let is_index = is_numeric(name);
     let mut is_indexed = false;
     for scope in self.lineage(scope) {
       let Some(shape) = self.inference.shapes.get(&scope) else {
@@ -1484,9 +1661,11 @@ impl<'a> Symbols<'a> {
           if ty.is_some_and(|ty| is_number_literal(&ty)) {
             shape.numbers.insert(name.clone(), NumberKey::Number);
           }
-          shape.add_accessor(name, field, false);
+          shape.declare(name, field);
         }
-        Some((Names::None, ty)) => shape.has_symbols |= ty == Some(Type::Symbol),
+        Some((Names::None, ty)) => shape
+          .symbols
+          .extend(ty.filter(|ty| matches!(ty, Type::Symbol | Type::Unique(_)))),
         _ => shape.is_open = true,
       }
     }
@@ -1516,17 +1695,19 @@ impl<'a> Symbols<'a> {
               self.inference.add_signature(Signature {
                 block,
                 annotation: body.return_type(),
-                body: Some(body),
+                body: body.has_body().then_some(body),
                 params: body.params().into_iter().map(Parameter::new).collect(),
                 type_params: body.type_params(),
                 result: body.is_deferred().then_some(Some(Type::Other)),
+                ..Default::default()
               })
             } else {
               self.inference.add_function(block, body)
             };
+            self.inference.functions[function].is_method = true;
             return match method.kind {
               MethodKind::Getter => self.return_type(function),
-              MethodKind::Method => Some(Type::Function(function)),
+              MethodKind::Method => optional(Some(Type::Function(function)), method.is_optional),
               MethodKind::Setter => self.setter_type(block, method.function.params.first().map(|param| &param.pat)),
             };
           }
@@ -1536,10 +1717,32 @@ impl<'a> Symbols<'a> {
           return self.type_of(block, &annotation.type_ann);
         }
         let ty = self.expression_type(block, value?)?;
-        Some(if readonly { ty } else { ty.widen() })
+        match (&ty, member) {
+          (Type::Symbol, ClassMember::ClassProp(prop)) if readonly && prop.is_static => {
+            self.own_symbol(block, value?, Some(ty))
+          }
+          (Type::Unique(_), _) => Some(Type::Symbol),
+          _ => Some(if readonly { ty } else { ty.widen() }),
+        }
       }
       Field::Known(ty) => ty,
       Field::Mapped(block, ty, is_optional) => optional(self.type_of(block, ty?), is_optional),
+      Field::Overloads(fields) => {
+        let is_optional = fields.iter().any(Field::is_optional);
+        let mut functions = vec![];
+        for field in fields {
+          match self.field(field)?.without(Type::is_undefined) {
+            Type::Function(function) => functions.push(function),
+            _ => return None,
+          }
+        }
+        let calls = self.inference.visible_signatures(&functions);
+        let ty = self.shape(Shape {
+          calls,
+          ..Shape::object()
+        });
+        optional(Some(ty), is_optional)
+      }
       Field::Parameter(block, param) => {
         let id = parameter_name(param)?;
         optional(self.type_of(block, &id.type_ann.as_ref()?.type_ann), id.optional)
@@ -1558,10 +1761,10 @@ impl<'a> Symbols<'a> {
           let function = self.inference.add_signature(Signature {
             block,
             annotation: method.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
-            body: None,
+            is_method: true,
             params: method.params.iter().map(Parameter::of_type).collect(),
             type_params: method.type_params.as_deref(),
-            result: None,
+            ..Default::default()
           });
           optional(Some(Type::Function(function)), method.optional)
         }
@@ -1594,7 +1797,6 @@ impl<'a> Symbols<'a> {
     let shape = self.copyable_shape(*scope)?;
     let names = shape.names.iter().filter(|(name, _)| includes(name));
     let shape = Shape {
-      has_symbols: shape.has_symbols,
       index: shape.index.clone(),
       index_keys: shape.index_keys,
       is_open: shape.is_open,
@@ -1605,6 +1807,7 @@ impl<'a> Symbols<'a> {
         .collect(),
       names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
       optionals: shape.optionals.clone(),
+      symbols: shape.symbols.clone(),
       ..Shape::object()
     };
     Some(self.shape(shape))
@@ -1679,6 +1882,13 @@ impl<'a> Symbols<'a> {
       _ => return None,
     };
     let shape = self.inference.shapes.get(&scope)?;
+    if !shape.is_list() && shape.element.is_none() {
+      // An interface or a class can extend an array. An intersection can have several of them.
+      return match self.lists_of(scope).as_slice() {
+        [list] => self.element(&Type::Object(*list)),
+        _ => None,
+      };
+    }
     if let Some(element) = &shape.element {
       return element.clone();
     }
@@ -1724,7 +1934,13 @@ impl<'a> Symbols<'a> {
       return;
     };
     self.inference.enum_members.insert(scope, vec![]);
-    self.inference.shapes.entry(scope).or_default();
+    // A namespace with the same name can have more members.
+    let shape = if self.is_namespace(scope) {
+      Shape::default()
+    } else {
+      Shape::object()
+    };
+    self.inference.shapes.entry(scope).or_insert(shape);
     let mut members = vec![];
     self.declaration(|symbols| {
       let parent = symbols.inference.enumeration.replace(scope);
@@ -1760,6 +1976,16 @@ impl<'a> Symbols<'a> {
     });
     self.inference.enum_members.insert(scope, members);
     self.inference.unsettle(CacheKey::Enum(scope), Unread::None);
+  }
+
+  /// Whether TypeScript treats two enums alike, which also applies to different ones with the same name.
+  pub(super) fn is_same_enum(&mut self, first: usize, second: usize) -> bool {
+    if first == second {
+      return true;
+    }
+    self.read_enum(first);
+    self.read_enum(second);
+    self.inference.is_similar_enum(first, second)
   }
 
   /// The value of a constant expression in an enum or a template.
@@ -1932,7 +2158,11 @@ impl<'a> Symbols<'a> {
         continue;
       }
       let mut parts = HashMap::new();
-      self.pattern_parts(block, &mut parts, pat, ty.clone());
+      let place = Place {
+        block,
+        is_assignment: false,
+      };
+      self.pattern_parts(place, &mut parts, pat, ty.clone());
       let mut variables = PatternVariables(vec![]);
       pat.visit_with(&mut variables);
       for (id, address) in variables.0 {
@@ -2041,6 +2271,14 @@ impl<'a> Symbols<'a> {
 /// The types of the targets of a pattern by their addresses.
 type Parts = HashMap<usize, Option<Type>>;
 
+/// Where a pattern is.
+#[derive(Clone, Copy)]
+struct Place {
+  block: usize,
+  /// Whether its names have a type already.
+  is_assignment: bool,
+}
+
 /// The variables of a pattern with the addresses of their names.
 struct PatternVariables(Vec<(Id, usize)>);
 
@@ -2090,7 +2328,7 @@ pub(crate) fn pattern_annotation(pat: &Pat) -> Option<&TsType> {
 }
 
 /// The members of each function.
-fn function_member(name: &str) -> Option<Type> {
+pub(super) fn function_member(name: &str) -> Option<Type> {
   match name {
     "length" => Some(Type::Number),
     "name" => Some(Type::String),

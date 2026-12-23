@@ -31,12 +31,10 @@ use swc_ecma_ast::{
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
 use swc_ecma_transforms_base::hygiene::hygiene;
-use swc_ecma_transforms_proposal::decorators;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
 use swc_ecma_utils::is_maybe_branch_directive;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type, visit_mut_pass};
-use swc_visit::Optional;
 
 use super::output_syntax::{LetParens, Output};
 use super::static_awaits::StaticAwaits;
@@ -46,7 +44,7 @@ use super::{
 use crate::decorators::{AmbientDecorators, unsupported_decorators};
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
-use crate::emit_comments::{annotated_positions, is_key_annotation, place_annotations};
+use crate::emit_comments::{annotated_positions, is_key_annotation, is_string_annotation, place_annotations};
 use crate::emit_literals::{BaseClassParens, prepare_for_emit};
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
@@ -605,32 +603,16 @@ fn run_passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
-  let mut decorator_calls =
-    super::decorator_calls::DecoratorCalls::new(annotations.iter().filter_map(|(_, pos)| *pos).collect());
   if options.decorators != DecoratorsTranspileOption::None {
     for (span, message) in unsupported_decorators(&module, legacy_decorators.is_some()) {
       HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
     }
   }
-  if legacy_decorators.is_some() {
+  let legacy_keys = legacy_decorators.map(|emit_metadata| {
     module.visit_mut_with(&mut AmbientDecorators::default());
-    decorator_calls.mark(&mut module);
-  }
-  let mut program = Program::Module(module).apply((
-    Optional::new(
-      decorators::decorators(decorators::Config {
-        legacy: true,
-        emit_metadata: legacy_decorators.unwrap_or(false),
-        use_define_for_class_fields: true,
-      }),
-      legacy_decorators.is_some(),
-    ),
-    inject_helpers(marks.top_level),
-  ));
-  decorator_calls.restore(&mut program);
-  if legacy_decorators.is_some() {
-    host_names.protect_decorators(&mut program);
-  }
+    super::legacy_decorators::collect(&mut module, emit_metadata, unresolved)
+  });
+  let mut program = Program::Module(module);
   let module = program.as_mut_module().unwrap();
   let has_assignments = module.body.iter().any(|item| {
     matches!(
@@ -733,15 +715,19 @@ fn run_passes(
   };
   let variable_imports = options.var_decl_imports && kind == ModuleKind::Esm;
   let import_error = variable_imports.then(|| var_decl_imports::syntax_error(&host_names.names, unresolved));
+  let mut exports = vec![];
   if let Some(error) = &import_error {
-    program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
+    let mut imports = var_decl_imports::ImportsToVarDecls {
       emptied,
       types: &types,
       error,
+      exports,
       text: &source.text,
       type_uses,
       directives,
-    }));
+    };
+    program.visit_mut_with(&mut imports);
+    exports = imports.exports;
   }
   if !options.verbatim_module_syntax
     && program.as_module().is_some_and(|module| {
@@ -784,6 +770,10 @@ fn run_passes(
       marks.top_level,
     ));
   }
+  if kind == ModuleKind::Esm {
+    // Only exports with a value are left now.
+    super::output_syntax::check_exported_names(&program, exports);
+  }
   if !early_aliases.is_empty() {
     program.visit_mut_with(&mut super::early_aliases::EarlyAliases(early_aliases));
   }
@@ -800,23 +790,29 @@ fn run_passes(
   // in an async function, which has its own strictness.
   let is_module = kind == ModuleKind::Esm && !options.var_decl_imports;
   let is_strict = is_module && (!is_script || options.module_kind.is_some());
-  if options.decorators == DecoratorsTranspileOption::Ecma {
+  if options.decorators != DecoratorsTranspileOption::None {
     // The types are gone, so that everything before this point knows the original classes. The transform moves their
     // parts, where they could be valid.
-    super::output_syntax::check_lowered_classes(&program, is_strict, source)?;
-    let keys = annotations.iter().filter(|(comment, _)| is_key_annotation(comment));
+    if legacy_keys.is_none() {
+      super::output_syntax::check_lowered_classes(&program, is_strict, source)?;
+    }
+    let positions = |is_known: fn(&Comment) -> bool| {
+      let annotations = annotations.iter().filter(|(comment, _)| is_known(comment));
+      annotations.filter_map(|(_, pos)| *pos).collect()
+    };
     let settings = super::es_decorators::Settings {
-      annotated: keys.filter_map(|(_, pos)| *pos).collect(),
+      annotated: positions(is_key_annotation),
+      annotated_strings: positions(is_string_annotation),
       comments: comments.clone(),
       evaluated: host_names.evaluated().clone(),
       is_module: is_strict,
+      legacy_keys,
       unresolved,
     };
     let class_names = super::es_decorators::transform(program.as_mut_module().unwrap(), settings);
+    program.mutate(inject_helpers(marks.top_level));
     host_names.keep(class_names);
     host_names.protect_decorators(&mut program);
-  }
-  if options.decorators != DecoratorsTranspileOption::None {
     host_names.protect_intrinsics(&mut program, is_strict);
   }
   // Whether the generated code compares the name of a function.
@@ -916,9 +912,10 @@ fn run_passes(
     host_names.rename_helpers(&mut program);
   }
   // The import of the JSX runtime turns a script into a module, or into the body of an async function.
+  let loads_runtime = automatic && is_script && !source.is_forced_module && has_module_declaration(&program);
   if !keep_names
-    && is_script
     && automatic
+    && is_script
     && has_module_declaration(&program)
     && super::has_top_level_await_name(&source.program)
   {
@@ -931,6 +928,7 @@ fn run_passes(
       emptied,
       types: &types,
       error,
+      exports: vec![],
       text: &source.text,
       type_uses: Default::default(),
       directives,
@@ -957,6 +955,6 @@ fn run_passes(
   Ok(Some(Output {
     program,
     is_module,
-    loads_runtime: is_script && automatic,
+    loads_runtime,
   }))
 }

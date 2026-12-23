@@ -153,6 +153,49 @@ pub(super) fn check_named_export(export: &NamedExport, text: &str) {
   check_module_syntax(export, text);
 }
 
+/// The names that an export has in other modules. `export * from "m"` does not name anything.
+pub(super) fn exported_names(export: &NamedExport) -> impl Iterator<Item = (Atom, Span)> + '_ {
+  export.specifiers.iter().map(|specifier| match specifier {
+    ExportSpecifier::Default(specifier) => (specifier.exported.sym.clone(), specifier.exported.span),
+    ExportSpecifier::Named(specifier) => {
+      let name = specifier.exported.as_ref().unwrap_or(&specifier.orig);
+      (name.atom().into_owned(), name.span())
+    }
+    ExportSpecifier::Namespace(specifier) => (specifier.name.atom().into_owned(), specifier.name.span()),
+  })
+}
+
+/// Reports each name that a module exports again. The other names are the ones of exports that the module had before.
+pub(super) fn check_exported_names(program: &Program, others: Vec<(Atom, Span)>) {
+  let mut names = others;
+  let items = program.as_module().map_or(&[][..], |module| &module.body);
+  for declaration in items.iter().filter_map(ModuleItem::as_module_decl) {
+    match declaration {
+      ModuleDecl::ExportDecl(export) => match &export.decl {
+        Decl::Class(class) => names.push((class.ident.sym.clone(), class.ident.span)),
+        Decl::Fn(function) => names.push((function.ident.sym.clone(), function.ident.span)),
+        Decl::Var(var) => {
+          let ids = find_pat_ids::<_, Ident>(&var.decls).into_iter();
+          names.extend(ids.map(|id| (id.sym, id.span)));
+        }
+        _ => {}
+      },
+      ModuleDecl::ExportDefaultDecl(export) => names.push(("default".into(), export.span)),
+      ModuleDecl::ExportDefaultExpr(export) => names.push(("default".into(), export.span)),
+      ModuleDecl::ExportNamed(export) => names.extend(exported_names(export)),
+      _ => {}
+    }
+  }
+  names.sort_by_key(|(_, span)| span.lo);
+  let mut known = HashSet::new();
+  for (name, span) in names {
+    if !known.insert(name.clone()) {
+      let message = format!("A module cannot export the name '{}' twice", name.escape_debug());
+      HANDLER.with(|handler| handler.struct_span_err(span, &message).emit());
+    }
+  }
+}
+
 /// Reports what is invalid in `export * from "m"`.
 pub(super) fn check_export_all(export: &ExportAll, text: &str) {
   check_module_syntax(export, text);

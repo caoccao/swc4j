@@ -214,6 +214,10 @@ const OPERATORS: &[&str] = &[
   "!=", "%", "&", "*", "+", ",", "--", "-=", "/=", "<", "=", ">", "?", "^", "|",
 ];
 
+fn starts_with_operator(text: &str) -> bool {
+  OPERATORS.iter().any(|operator| text.starts_with(operator))
+}
+
 const DIRECTIVES: &[&str] = &["@jsx", "@jsxFrag", "@jsxImportSource", "@jsxRuntime"];
 
 /// Reads the directives of the lines that start with one. Each has a value, and text can follow it.
@@ -314,7 +318,9 @@ fn continues_name(text: &str, length: usize) -> bool {
       return word == Some("instanceof");
     }
     let operand = &rest["in".len()..];
-    if operand.trim_start().is_empty() {
+    // No description goes on with another operator, even if the operand is not complete.
+    let next = operand.trim_start();
+    if next.is_empty() || next.starts_with(['-', '!', '~']) || starts_with_operator(next) {
       return true;
     }
     // The parser only reads `in` inside of other code. Its operand is the one of any operator.
@@ -330,9 +336,7 @@ fn continues_name(text: &str, length: usize) -> bool {
   // an ellipsis.
   let is_member = |name: &str| name.starts_with("\\u") || name.starts_with(|c| c == '#' || Ident::is_valid_start(c));
   let member = rest.strip_prefix('.').map(str::trim_start);
-  member.is_some_and(is_member)
-    || OPERATORS.iter().any(|operator| rest.starts_with(operator))
-    || Factory::parse(text).is_some()
+  member.is_some_and(is_member) || starts_with_operator(rest) || Factory::parse(text).is_some()
 }
 
 /// No description has more brackets that are no part of an expression.

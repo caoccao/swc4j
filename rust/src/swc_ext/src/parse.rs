@@ -30,7 +30,7 @@ use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
-use crate::decorators::invalid_decorators;
+use crate::decorators::{declared_accessors, invalid_decorators};
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
 use crate::joined_awaits::JoinedAwaits;
@@ -516,6 +516,10 @@ pub fn parse(
   let mut diagnostics: Vec<_> = errors.into_iter().map(to_diagnostic).collect();
   diagnostics.extend(invalid_decorators(&program, &decorators).into_iter().map(|span| {
     let kind = DiagnosticKind::Invalid("Decorators are not valid here".into());
+    ParseDiagnostic::new(kind, span_to_range(span), &specifier, &text)
+  }));
+  diagnostics.extend(declared_accessors(&program, &text).into_iter().map(|span| {
+    let kind = DiagnosticKind::Invalid("'accessor' modifier cannot be used with 'declare' modifier".into());
     ParseDiagnostic::new(kind, span_to_range(span), &specifier, &text)
   }));
   fix_skipped_lines(&mut program, &text);

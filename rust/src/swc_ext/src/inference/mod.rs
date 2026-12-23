@@ -21,20 +21,24 @@
 mod annotations;
 mod builder;
 mod calls;
+mod contexts;
 mod declarations;
 mod expressions;
 mod flow;
 mod library;
 mod lists;
 mod members;
+mod metadata;
 mod narrowing;
 mod relations;
+mod signatures;
 mod types;
 
 pub(crate) use declarations::{
   Base, Binding, Field, FunctionBody, Inference, NumberKey, Parameter, Shape, TypeName, Value, Variable, VariableKind,
-  is_accessible, is_optional_member, is_public, parameter_name, pattern_annotation, variable_names,
+  parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
 pub(crate) use members::find_members;
+pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;

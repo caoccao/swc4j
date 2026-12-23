@@ -26,7 +26,7 @@ use swc_ecma_utils::{ExprFactory, find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
-use super::output_syntax::{check_export_all, check_import, check_named_export};
+use super::output_syntax::{check_export_all, check_import, check_named_export, exported_names};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
@@ -163,6 +163,8 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 pub(crate) struct ImportsToVarDecls<'a> {
   pub emptied: EmptiedDeclarations,
   pub error: &'a Expr,
+  /// The names of the exports from other modules, which it finds.
+  pub exports: Vec<(Atom, Span)>,
   /// The source.
   pub text: &'a str,
   pub types: &'a HashSet<Atom>,
@@ -202,6 +204,7 @@ impl VisitMut for ImportsToVarDecls<'_> {
           if !export.type_only && (!is_emptied(&export.specifiers, is_type_only) || self.emptied.keep_exports) {
             export.specifiers.retain(|specifier| !is_type_only(specifier));
             check_named_export(&export, self.text);
+            self.exports.extend(exported_names(&export));
             let NamedExport {
               span,
               src: Some(src),

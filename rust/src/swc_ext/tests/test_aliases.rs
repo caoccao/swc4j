@@ -2932,20 +2932,22 @@ fn test_aliases_of_decorated_classes() {
   }
 }
 
+/// Whether `A extends B` holds, for which there must be a definite answer.
+fn is_assignable(declarations: &str, source: &str, target: &str) -> bool {
+  let js = export(
+    &format!("{declarations} declare const k: ({source}) extends {target} ? 'x' : 'z'; class F {{static [k]() {{}}}}"),
+    "x",
+  );
+  assert!(!js.starts_with("error"), "{js}");
+  assert!(!js.contains("_own"), "{declarations} {source} | {target}\n{js}");
+  js.contains("module.exports")
+}
+
 /// `A extends B` compares arrays, tuples, objects and `void` as TypeScript does. The first list has types that are
 /// assignable to the second one of their pair, and the second list the other ones.
 #[test]
 fn test_alias_keys_with_compared_types() {
-  let run = |declarations: &str, source: &str, target: &str| {
-    let code = format!(
-      "{declarations} declare const k: ({source}) extends {target} ? \"x\" : \"z\"; class F {{static [k]() {{}}}} namespace F {{export interface x {{}}}} import V = F.x; export = V;"
-    );
-    let js = transpile(&code);
-    assert!(!js.starts_with("error"), "{js}");
-    assert!(!js.contains("_own"), "{source} | {target}\n{js}");
-    js.contains("module.exports")
-  };
-  for (is_assignable, pairs) in [
+  for (expected, pairs) in [
     (
       true,
       &[
@@ -3029,7 +3031,11 @@ fn test_alias_keys_with_compared_types() {
   ] {
     let declarations = "interface I { a: 1 } class C { a?: 1; b: 1 = 1 } class P { private a: 1 = 1; b: 1 = 1 } class D extends P {} class Q { private a: 1 = 1; b: 1 = 1 } class H { #a = 1; b: 1 = 1 }";
     for (source, target) in pairs {
-      assert_eq!(is_assignable, run(declarations, source, target), "{source} | {target}");
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{source} | {target}"
+      );
     }
   }
 }
@@ -3094,4 +3100,359 @@ fn test_alias_keys_with_members_of_all_objects() {
     let is_kept = js.contains("module.exports") && !js.contains("_own");
     assert_eq!(is_value, is_kept, "{code}\n{js}");
   }
+}
+
+/// The members of classes, objects, arrays and unions decide about `A extends B`, too. The first list has types that are
+/// assignable to the second one, and the second list the other ones.
+#[test]
+fn test_alias_keys_with_compared_members() {
+  let long = format!(
+    "type T = [{}]; type A = [{}1];",
+    ["1"; 10].join(", "),
+    "...T, ".repeat(10)
+  );
+  for (expected, rows) in [
+    (
+      true,
+      &[
+        // Members that not all code can use.
+        (
+          "class B { protected x = 1 } class A extends B { override x = 2 }",
+          "A",
+          "B",
+        ),
+        (
+          "class B { protected x = 1 } class A extends B { override x = 2 }",
+          "{ x: number }",
+          "A",
+        ),
+        (
+          "class B { protected x = 1 } class A extends B {} class C extends B { override x = 3 }",
+          "C",
+          "A",
+        ),
+        (
+          "class B { protected x = 1 } class A extends B { override x = 2 } class C extends A {}",
+          "C",
+          "B",
+        ),
+        (
+          "class B { protected x = 1 } class A extends B {} class C extends A { override x = 2 }",
+          "C",
+          "B",
+        ),
+        (
+          "class B { protected x = 1 } class A extends B {} class C extends A { override x = 2 }",
+          "C",
+          "A",
+        ),
+        (
+          "class B { constructor(protected x: number) {} } class A extends B { override x = 2 }",
+          "A",
+          "B",
+        ),
+        // Such members can also be optional.
+        ("class A { private x?: number }", "{}", "A"),
+        ("class A { protected x?: number }", "{}", "A"),
+        (r#"class A { private x?: number; b="" }"#, "{ b: string }", "A"),
+        (
+          r#"class A { private x?: number; b="" } class B extends A {}"#,
+          "{ b: string }",
+          "B",
+        ),
+        (r#"class A { private m?(): void; b="" }"#, "{ b: string }", "A"),
+        (
+          r#"class A { constructor(private x?: number) {} b="" }"#,
+          "{ b: string }",
+          "A",
+        ),
+        // Only the text of a number is an index.
+        ("", r#"{ "01": number }"#, "Record<number, string>"),
+        ("", r#"{ "-0": number }"#, "Record<number, string>"),
+        ("", r#"{ "1e3": number }"#, "Record<number, string>"),
+        ("", r#"{ "infinity": number }"#, "Record<number, string>"),
+        ("", r#"{ "nan": number }"#, "Record<number, string>"),
+        ("", r#"{ "+1": number }"#, "Record<number, string>"),
+        ("", r#"{ "1e21": number }"#, "Record<number, string>"),
+        // The place of an array decides whether it is a tuple.
+        ("const a = [1] satisfies [number];", "typeof a", "{ 0: number }"),
+        ("const a = [1] satisfies [number];", "typeof a", "[number]"),
+        ("const a = [1] satisfies readonly [1];", "typeof a", "[number]"),
+        ("const a = [1] satisfies readonly [1];", "typeof a", "[1]"),
+        ("const a = [1] satisfies [1];", "typeof a", "[1]"),
+        ("const a = [1] satisfies number[] | [number];", "typeof a", "[number]"),
+        ("const a = [1] satisfies [number] | string;", "typeof a", "[number]"),
+        // Tuples with more than 100 elements.
+        ("LONG type B = [...A];", "B", "{ 0: number }"),
+        ("LONG type B = [...A, 2];", "B", "{ 0: number }"),
+        ("LONG type B = [...A];", r#"B["length"]"#, "101"),
+        ("LONG type B = [2, ...A];", r#"B["length"]"#, "102"),
+        (
+          "LONG declare const a: A; const [, ...b] = a;",
+          "typeof b",
+          "{ 0: number }",
+        ),
+        // Optional methods.
+        ("", "{}", "{ a?(): void }"),
+        ("interface I { a?(): void } interface I { b: 1 }", "{ b: 1 }", "I"),
+        ("interface I { a?(): void } interface J extends I {}", "{}", "J"),
+        ("", "Required<{ a?(): number }>", "{ a(): number }"),
+        ("", "{}", r#"{ "a"?(): void }"#),
+        ("", "{}", "{ 1?(): void }"),
+        ("", "{}", r#"{ ["a"]?(): void }"#),
+        // Members with computed names.
+        (r#"declare const n:"a";"#, "{}", "{ [n]?: string }"),
+        (r#"const n="a";"#, "{}", "{ [n]?: string }"),
+        (r#"const n="a"; interface I { [n]?: string }"#, "{}", "I"),
+        (r#"const n="a"; class A { [n]?: string }"#, "{}", "A"),
+        (r#"const n="a"; declare class A { [n]?: string }"#, "{}", "A"),
+        (r#"const n="a";"#, "{}", "{ [n]?(): string }"),
+        (r#"const n="a"; class A { private [n]?: string }"#, "{}", "A"),
+        // Signatures.
+        ("", "{ (): number }", "() => number"),
+        ("", "{ (): number }", "() => void"),
+        ("", "{ (): 1 }", "() => number"),
+        ("", "{ (): number; a: 1 }", "() => number"),
+        ("", "{ (): number }", "{ length: number }"),
+        ("", "{ (): number }", "{ name: string }"),
+        ("", "{ new(): number }", "new() => number"),
+        ("", "new() => number", "{ new(): number }"),
+        ("", "() => number", "{ (): number; a?: 1 }"),
+        ("", "() => number", "{ (): number; length: number }"),
+        // Types that extend arrays.
+        ("interface A extends Array<string> {}", "A", "string[]"),
+        ("interface A extends Array<string> {}", "A", "readonly string[]"),
+        ("interface A extends Array<string> {}", "A", "{ length: number }"),
+        ("interface A extends Array<string> {}", "A", "{ [k: number]: string }"),
+        ("interface A extends Array<string> {}", "string[]", "A"),
+        ("interface A extends Array<string> { a: 1 }", "A", "string[]"),
+        ("interface A extends Array<string> { a?: 1 }", "string[]", "A"),
+        ("interface A extends ReadonlyArray<string> {}", "A", "readonly string[]"),
+        ("class A extends Array<string> {}", "A", "string[]"),
+        ("class A extends Array<string> {}", "A", "readonly string[]"),
+        // The names of the members of arrays.
+        ("", r#""length""#, "keyof string[]"),
+        ("", r#""slice""#, "keyof string[]"),
+        ("", r#""push""#, "keyof string[]"),
+        ("", r#""slice""#, "keyof readonly string[]"),
+        ("", r#""0""#, "keyof [string]"),
+        ("", r#""0""#, "keyof [string?]"),
+        ("", r#""0""#, "keyof readonly [string]"),
+        ("", r#""0""#, "keyof [string, ...string[]]"),
+        ("", r#""0""#, "Exclude<keyof [string], keyof string[]>"),
+        ("", r#""toString""#, "keyof string[]"),
+        // The members of all objects.
+        ("", "string", "{ hasOwnProperty: unknown }"),
+        ("", "number", "{ hasOwnProperty: unknown }"),
+        ("", "string", "{ isPrototypeOf: unknown }"),
+        ("", "string", "{ propertyIsEnumerable: unknown }"),
+        ("", "string", "{ toString: unknown }"),
+        ("", "string", "{ constructor: unknown }"),
+        ("", "1", "{ hasOwnProperty: unknown }"),
+        // Several types can cover the values of an object together.
+        ("", "{ a: boolean }", "{ a: true } | { a: false }"),
+        ("", "{ a: 1 | 2 }", "{ a: 1 } | { a: 2 }"),
+        ("", "{ a: 1 | 2 }", "{ a: 1 } | { a: 2 } | { a: 3 }"),
+        (
+          "",
+          "{ a: 1 | 2; b: string }",
+          "{ a: 1; b: string } | { a: 2; b: string }",
+        ),
+        ("", "{ a: 1 | 2; b: string }", "{ a: 1; b: string } | { a: 2 }"),
+        (
+          "",
+          r#"{ a: 1 | 2; b:"x" | "y" }"#,
+          r#"{ a: 1; b:"x" } | { a: 2; b:"y" } | { a: 1; b:"y" } | { a: 2; b:"x" }"#,
+        ),
+        ("", r#"{ a: 1 | 2; b:"x" | "y" }"#, "{ a: 1 } | { a: 2 }"),
+        (
+          "",
+          r#"{ a: 1 | 2; b:"x" | "y" }"#,
+          "{ a: 1; b: string } | { a: 2; b: string }",
+        ),
+        ("", "{ a: string | 1 }", "{ a: string } | { a: 1 }"),
+        ("", "{ a: string | null }", "{ a: string } | { a: null }"),
+        // Each `unique symbol` is a type of its own.
+        (
+          "declare const s: unique symbol, t: unique symbol;",
+          "typeof s & typeof t",
+          "never",
+        ),
+        ("declare const s: unique symbol;", "typeof s", "{}"),
+        // A number can belong to an enum.
+        ("enum E { X = 1 }", "number", "E"),
+        ("enum E { X = 1 }", "number", "E.X"),
+        ("enum E { X = 1, Y = 2 }", "number", "E"),
+        ("enum E { X = 1, Y = 2 }", "number", "E.X"),
+        ("enum E { X = 1, Y = 2 }", "number", r#"E.X | "a""#),
+        (r#"enum E { X="a", Y = 1 }"#, "number", "E"),
+        (r#"enum E { X="a", Y = 1 }"#, "number", "E.Y"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        // Such members can also be optional.
+        ("class A { private x?: number }", "string", "A"),
+        ("class A { private x?: number }", "() => void", "A"),
+        ("class A { private x?: number }", "string[]", "A"),
+        // Tuples whose elements can be missing.
+        ("", "[string?]", "{ 0: string | undefined }"),
+        ("", "[string, number?]", "{ 0: string; 1: number | undefined }"),
+        // Optional methods.
+        ("", "{ a?(): number }", "{ a: (() => number) | undefined }"),
+        (
+          "",
+          "{ a(x: string): number }",
+          "{ a(x: string): number; a(x: number): string }",
+        ),
+        // Members with computed names.
+        (r#"const n="a";"#, "{ [n]?: string }", "{ a: string | undefined }"),
+        (r#"const n="a"; class A { private [n]="s" }"#, "{ a: string }", "A"),
+        (r#"const n="a"; class A { private [n]="s" }"#, "A", "{ a: string }"),
+        (
+          r#"const n="a"; class A { static [n]?: string }"#,
+          "typeof A",
+          "{ a: string | undefined }",
+        ),
+        // Signatures.
+        ("", "{}", "{ (): number }"),
+        ("", "{}", "{ new(): number }"),
+        ("", "{ (): number }", "{ (): string }"),
+        ("", "{ (): number }", "{ a?: number }"),
+        ("", "{ (): number }", "Record<string, unknown>"),
+        ("", "{ (): number }", "{ [k: string]: unknown }"),
+        ("", "{ new(): number }", "{ (): number }"),
+        ("", "{ (): number }", "{ new(): number }"),
+        ("", "new() => string", "new() => number"),
+        ("", "new() => number", "() => number"),
+        // Types that extend arrays.
+        ("interface A extends Array<string> {}", "A", "{ 0: string }"),
+        ("interface A extends Array<string> {}", "A", "{ [k: string]: string }"),
+        ("interface A extends Array<string> { a: 1 }", "string[]", "A"),
+        ("class A<T> extends Array<T> {}", "A<string>", "A<number>"),
+        // The names of the members of arrays.
+        ("", "symbol", "keyof string[]"),
+        ("", "symbol", "keyof [string]"),
+        ("", "typeof Symbol.toPrimitive", "keyof string[]"),
+        ("", "keyof string[]", "number | symbol"),
+        ("", "keyof [string]", "keyof string[]"),
+        ("", "keyof [string, string]", "keyof [string]"),
+        ("", "keyof string[]", "keyof readonly string[]"),
+        ("interface A extends Array<string> { a: 1 }", r#""b""#, "keyof A"),
+        ("", r#""b""#, "keyof (string[] & { a: 1 })"),
+        ("", "symbol", "keyof { [Symbol.iterator]: 1 }"),
+        // A name in a pattern accepts an array.
+        ("const { a }={ a: [1] };", "typeof a", "[number]"),
+        ("const [a] = [[1]];", "typeof a", "[number]"),
+        ("const { a }=Object.freeze({ a: [1] });", "typeof a", "[number]"),
+        ("const { a: { b } }={ a: { b: [1] } };", "typeof b", "[number]"),
+        (r#"const [...b] = [1,"x"];"#, "typeof b", "[number, string]"),
+        ("const [...b] = [[1]];", "typeof b", "[[number]]"),
+        ("const [...b] = [[1]];", "typeof b", "[number[]]"),
+        // The members of all objects.
+        ("", "string", "{ length: string }"),
+        ("", "string", "{ length: 1 }"),
+        ("", r#""x""#, "{ length: number }"),
+        ("", r#""x""#, "{ length: 1 }"),
+        ("", "number", "{ length: number }"),
+        ("", "number", "{ length?: number }"),
+        ("", "boolean", "{ length: number }"),
+        // Each `unique symbol` is a type of its own.
+        (
+          "declare const s: unique symbol, t: unique symbol;",
+          "typeof s",
+          "typeof t",
+        ),
+        ("declare const s: unique symbol;", "symbol", "typeof s"),
+        ("declare const s: unique symbol; const t = s;", "typeof t", "typeof s"),
+        ("declare const s: unique symbol; let t = s;", "typeof t", "typeof s"),
+        ("const s = Symbol(); const t = Symbol();", "typeof s", "typeof t"),
+        ("const s = Symbol();", "symbol", "typeof s"),
+        (r#"const s = Symbol.for("a");"#, "symbol", "typeof s"),
+        (
+          r#"const s = Symbol.for("a"), t = Symbol.for("a");"#,
+          "typeof s",
+          "typeof t",
+        ),
+        ("const s = Symbol(); const a = [s] as const;", "symbol", "(typeof a)[0]"),
+        (
+          "class A { static readonly s: unique symbol; static readonly t: unique symbol }",
+          "typeof A.s",
+          "typeof A.t",
+        ),
+        // A number can belong to an enum.
+        ("enum E { X = 1 }", "typeof E", "{ Y: number }"),
+        // Each part of an intersection counts.
+        ("", "{ a: unknown }", r#"{ a:"x" } & { a: any }"#),
+        ("", "{ a: string }", r#"{ a:"x" } & { a: any }"#),
+      ],
+    ),
+  ] {
+    for (declarations, source, target) in rows {
+      let declarations = declarations.replace("LONG", &long);
+      assert_eq!(
+        expected,
+        is_assignable(&declarations, source, target),
+        "{declarations} {source} | {target}"
+      );
+    }
+  }
+}
+
+/// A pattern asks for a tuple where it takes one apart, and the name of a constant for its own symbol.
+#[test]
+fn test_alias_keys_with_contexts() {
+  check_keys(&[
+    ("const { k } = { k: 'x' as const };", true),
+    ("const { a: [k] } = { a: ['x' as const, 1] };", true),
+    ("const [[k] = ['z' as const]] = [['x' as const]];", false),
+    ("const [, k] = [1, 'x' as const];", true),
+    (
+      "declare const s: unique symbol; declare const v: typeof s; const k = v === s ? 'x' : 'x';",
+      true,
+    ),
+    ("declare const f: { (): 'x' }; const k = f();", true),
+    (
+      "declare const f: { (a: number): 'z'; (a: string): 'x' }; const k = f('s');",
+      true,
+    ),
+    (
+      "declare const f: { (a: number): 'z'; (a: string): 'x' }; const k = f(1);",
+      false,
+    ),
+    ("declare const f: { new (): { a: 'x' } }; const k = new f().a;", true),
+    ("declare const f: (() => 'x') & { a: 1 }; const k = f();", true),
+    (
+      "interface A extends Array<'x'> {} declare const a: A; const [k] = a;",
+      true,
+    ),
+    (
+      "interface A extends Array<'x'> {} declare const a: A; const k = [...a][0];",
+      true,
+    ),
+    (
+      "class A { m(): 'x'; m(a: number): 'z'; m(a?: any): any {} } const k = new A().m();",
+      true,
+    ),
+    // The type `{}` has all strings.
+    (
+      "declare const v: NonNullable<unknown>; const k = typeof v === 'string' ? v : 'x';",
+      false,
+    ),
+    (
+      "declare const v: { length: number } | 'x'; const k = typeof v === 'string' ? v : 'x';",
+      false,
+    ),
+    (
+      "declare const v: { a: 1 } | 'x'; const k = typeof v === 'string' ? v : 'x';",
+      true,
+    ),
+  ]);
+  // The elements of several arrays at once are unknown.
+  let js = export(
+    "const k = Array.from(Object.assign([], ['x'] as readonly 'x'[]))[0]; class F {static [k]() {}}",
+    "x",
+  );
+  assert!(js.contains("if (_own) module.exports = V;"), "{js}");
 }

@@ -25,7 +25,7 @@ use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
-use swc_ecma_visit::VisitWith;
+use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::class::{Lowering, private_ident, private_method};
 use super::expressions::{assign, call, computed, sequence, this};
@@ -179,6 +179,141 @@ impl PrivateStatics {
   }
 }
 
+/// Moves the uses of `super` next to a direct `eval()` to private methods of the original class, whose base class they
+/// see. The parts between them stay where they are, as functions: `super[key()] = value()`.
+struct SuperProperties<'l, 'a> {
+  block: &'l mut Vec<Stmt>,
+  lowering: &'l mut Lowering<'a>,
+}
+
+impl SuperProperties<'_, '_> {
+  /// Replaces a part with a call of a parameter, unless its evaluation does nothing.
+  fn part(&mut self, expr: &mut Expr, parts: &mut Vec<(Ident, Expr)>) {
+    if matches!(expr, Expr::Lit(value) if !value.is_regex()) {
+      return;
+    }
+    expr.visit_mut_with(self);
+    let id = private_ident("_part");
+    let value = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::Expr(Box::new(expr.take()))),
+      ..Default::default()
+    };
+    *expr = call(id.clone(), []);
+    parts.push((id, value.into()));
+  }
+
+  fn key(&mut self, member: &mut SuperPropExpr, parts: &mut Vec<(Ident, Expr)>) {
+    if let SuperProp::Computed(key) = &mut member.prop {
+      self.part(&mut key.expr, parts);
+    }
+  }
+
+  fn args(&mut self, args: &mut [ExprOrSpread], parts: &mut Vec<(Ident, Expr)>) {
+    args.iter_mut().for_each(|arg| self.part(&mut arg.expr, parts));
+  }
+
+  /// Takes the parts out of an expression that uses `super` itself.
+  fn parts(&mut self, expr: &mut Expr) -> Option<Vec<(Ident, Expr)>> {
+    let mut parts = vec![];
+    match expr {
+      Expr::Assign(AssignExpr {
+        left: AssignTarget::Simple(target),
+        right,
+        ..
+      }) => {
+        let target = match target {
+          SimpleAssignTarget::Paren(paren) => super_property(&mut paren.expr)?,
+          SimpleAssignTarget::SuperProp(member) => member,
+          _ => return None,
+        };
+        self.key(target, &mut parts);
+        self.part(right, &mut parts);
+      }
+      Expr::Call(CallExpr {
+        callee: Callee::Expr(callee),
+        args,
+        ..
+      }) => {
+        self.key(super_property(callee)?, &mut parts);
+        self.args(args, &mut parts);
+      }
+      Expr::OptChain(chain) => {
+        let OptChainBase::Call(call) = &mut *chain.base else {
+          return None;
+        };
+        self.key(super_property(&mut call.callee)?, &mut parts);
+        self.args(&mut call.args, &mut parts);
+      }
+      Expr::TaggedTpl(template) => {
+        self.key(super_property(&mut template.tag)?, &mut parts);
+        for expr in &mut template.tpl.exprs {
+          self.part(expr, &mut parts);
+        }
+      }
+      Expr::Unary(UnaryExpr {
+        op: UnaryOp::Delete,
+        arg,
+        ..
+      })
+      | Expr::Update(UpdateExpr { arg, .. }) => self.key(super_property(arg)?, &mut parts),
+      expr => self.key(super_property(expr)?, &mut parts),
+    }
+    Some(parts)
+  }
+}
+
+fn super_property(expr: &mut Expr) -> Option<&mut SuperPropExpr> {
+  match expr {
+    Expr::Paren(paren) => super_property(&mut paren.expr),
+    Expr::SuperProp(member) => Some(member),
+    _ => None,
+  }
+}
+
+impl VisitMut for SuperProperties<'_, '_> {
+  noop_visit_mut_type!();
+
+  /// Only these parts of another class use the same `super`.
+  fn visit_mut_class(&mut self, class: &mut Class) {
+    class.super_class.visit_mut_with(self);
+    for member in &mut class.body {
+      match member {
+        ClassMember::AutoAccessor(accessor) => accessor.key.visit_mut_with(self),
+        ClassMember::ClassProp(prop) => prop.key.visit_mut_with(self),
+        ClassMember::Method(method) => method.key.visit_mut_with(self),
+        _ => {}
+      }
+    }
+  }
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    let Some(parts) = self.parts(expr) else {
+      return expr.visit_mut_children_with(self);
+    };
+    let (params, values): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let name = self.lowering.classes.private_name("_super");
+    let stmts = vec![expr.take().into_return_stmt().into()];
+    let method = self
+      .lowering
+      .private_function("_super", name, params, stmts, self.block);
+    let args = [method.into(), this()].into_iter().chain(values);
+    *expr = self.lowering.helper(Helper::Call, args.collect::<Vec<_>>());
+  }
+
+  fn visit_mut_function(&mut self, _: &mut Function) {}
+
+  /// A target in a pattern has to stay one.
+  fn visit_mut_pat(&mut self, pat: &mut Pat) {
+    if let Pat::Expr(expr) = pat
+      && let Some(member) = super_property(expr)
+    {
+      member.prop.visit_mut_with(self);
+    } else {
+      pat.visit_mut_children_with(self);
+    }
+  }
+}
+
 /// `static [(expr, "_")];`, which evaluates an expression in a class, but as a part of the code around the class.
 pub(super) fn evaluated_in_key(expr: Expr) -> ClassMember {
   ClassMember::ClassProp(ClassProp {
@@ -219,11 +354,16 @@ impl Lowering<'_> {
   /// The fields of a class whose objects are the final class.
   fn static_fields(&mut self, mut fields: Vec<ClassMember>, block: &mut Vec<Stmt>) -> Run {
     for field in &mut fields {
-      if let ClassMember::ClassProp(ClassProp { value: Some(value), .. }) = field
-        && needs_home_object(value)
-      {
+      let value = match field {
+        ClassMember::ClassProp(ClassProp { value: Some(value), .. })
+        | ClassMember::PrivateProp(PrivateProp { value: Some(value), .. }) => value,
+        _ => continue,
+      };
+      if needs_home_object(value) {
         let (run, _) = self.static_code(vec![], Some(*value.take()), block);
         **value = self.run_static(run, this());
+      } else if OuterCode::of(&**value).has_super {
+        value.visit_mut_with(&mut SuperProperties { block, lowering: self });
       }
     }
     let code = OuterCode::of(&fields);
@@ -261,7 +401,22 @@ impl Lowering<'_> {
     }
     let mut stmts = stmts;
     stmts.extend(result.map(|result| result.into_return_stmt().into()));
-    let id = self.variable("_static", None);
+    (
+      Run::Method(self.private_function("_static", name, vec![], stmts, block)),
+      None,
+    )
+  }
+
+  /// A variable with a private method of the original class.
+  fn private_function(
+    &mut self,
+    variable: &str,
+    name: PrivateName,
+    params: Vec<Ident>,
+    stmts: Vec<Stmt>,
+    block: &mut Vec<Stmt>,
+  ) -> Ident {
+    let id = self.variable(variable, None);
     let member = MemberExpr {
       span: DUMMY_SP,
       obj: Box::new(this()),
@@ -270,8 +425,8 @@ impl Lowering<'_> {
     block.push(assign(id.clone(), member.into()).into_stmt());
     self
       .body
-      .push(private_method(name, MethodKind::Method, true, vec![], stmts));
-    (Run::Method(id), None)
+      .push(private_method(name, MethodKind::Method, true, params, stmts));
+    id
   }
 
   /// Prepares the late static code in the first static block of the class, and runs it for the final class.

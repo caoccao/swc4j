@@ -21,12 +21,11 @@
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
-use swc_ecma_utils::number::ToJsString;
 
-use super::declarations::{Base, Field, IndexKeys, Kind, NumberKey, Property, Shape, Signature};
+use super::declarations::{Base, Field, IndexKeys, Kind, NumberKey, Property, Shape, Signature, function_member};
 use super::expressions::Context;
 use super::lists::Tail;
-use super::types::{Literal, Origin, Type};
+use super::types::{Literal, Origin, Type, UniqueSymbol, is_numeric};
 use crate::symbols::Symbols;
 
 /// A global name that no declaration shadows.
@@ -53,7 +52,10 @@ impl<'a> Symbols<'a> {
       "Symbol" => match name.as_str() {
         "for" => Some(Type::Global("Symbol".into())),
         "keyFor" => Some(Type::Other),
-        _ => Some(Type::Symbol),
+        "asyncDispose" | "asyncIterator" | "dispose" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match"
+        | "matchAll" | "metadata" | "replace" | "search" | "species" | "split" | "toPrimitive" | "toStringTag"
+        | "unscopables" => Some(Type::Unique(UniqueSymbol::WellKnown(name.clone()))),
+        _ => None,
       },
       "globalThis" => global(name),
       _ => None,
@@ -222,7 +224,7 @@ impl<'a> Symbols<'a> {
 
   /// Whether `keyof` an object with a property has the number or the string that names it.
   fn has_key(&mut self, scope: usize, name: &Atom, is_number: bool) -> Option<bool> {
-    let is_index = name.parse::<f64>().is_ok_and(|value| value.to_js_string() == **name);
+    let is_index = is_numeric(name);
     let mut declared = None;
     for scope in self.lineage(scope) {
       let shape = self.inference.shapes.get(&scope)?;
@@ -260,7 +262,13 @@ impl<'a> Symbols<'a> {
   fn values(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
       Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
-      Type::Any | Type::Function(_) | Type::Literal(..) | Type::NonPrimitive | Type::Number | Type::Symbol => {
+      Type::Any
+      | Type::Function(_)
+      | Type::Literal(..)
+      | Type::NonPrimitive
+      | Type::Number
+      | Type::Symbol
+      | Type::Unique(_) => {
         return (!ty.is_nullish()).then_some(Type::Any);
       }
       Type::Object(scope) => *scope,
@@ -542,7 +550,7 @@ impl<'a> Symbols<'a> {
   /// The result of `list.reduce(callback, initial)`. It is the type of the elements if the callback returns one and the
   /// initial value is one, or else the one of the initial value.
   fn reduced_type(&mut self, block: usize, callback: &'a Expr, initial: &'a Expr, element: Type) -> Option<Type> {
-    let initial = self.initializer(block, initial, Some(Some(element.clone())), false)?;
+    let initial = self.initializer(block, initial, Some(Some(element.clone())))?;
     if self.is_assignable(&initial, &element)? {
       let args = [Some(element.clone()), Some(element.clone()), Some(Type::Number)];
       let result = self.callback_type(block, callback, &args)?;
@@ -625,11 +633,10 @@ impl<'a> Symbols<'a> {
       }
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
-        let context = Context {
-          is_tuple: true,
-          ..Default::default()
-        };
-        let entries = self.expression(block, expr, &context)?;
+        // The place is for pairs of any keys and values.
+        let entry = self.shape(Shape::tuple([Some(Type::Any), Some(Type::Any)]));
+        let expected = self.shape(Shape::array(Some(entry)));
+        let entries = self.initializer(block, expr, Some(Some(expected)))?;
         let entry = self.element(&entries)?;
         let [key, value] = ["0", "1"].map(|index| {
           let ty = self.member(&entry, &index.into())?.widen();
@@ -659,15 +666,75 @@ impl<'a> Symbols<'a> {
         None => return Type::Other,
       },
     };
+    self.library_method(result)
+  }
+
+  fn library_method(&mut self, result: Type) -> Type {
     Type::Function(self.inference.add_signature(Signature {
-      block: 0,
-      annotation: None,
-      body: None,
-      params: vec![],
-      type_params: None,
+      is_method: true,
       result: Some(Some(result)),
+      ..Default::default()
     }))
   }
+
+  /// The type of a member that each object has. Only a method without parameters can be compared.
+  pub(super) fn object_member(&mut self, name: &str) -> Type {
+    match name {
+      "toLocaleString" | "toString" => self.library_method(Type::String),
+      _ => Type::Other,
+    }
+  }
+
+  /// A member of a value that is no object, or of any value for the type `object`.
+  pub(super) fn apparent_member(&mut self, ty: &Type, name: &Atom) -> Property {
+    let base = ty.base();
+    let is_member = match (&base, ty) {
+      (Type::Function(_), _) => {
+        return match function_member(name) {
+          Some(ty) => Property::Known(ty),
+          None if is_object_member(name) => Property::Known(self.object_member(name)),
+          None if is_function_member(name) => Property::Known(Type::Other),
+          None => Property::Missing,
+        };
+      }
+      (Type::Number, _) | (_, Type::Literal(Literal::Number(_), _)) => is_number_member(name),
+      (Type::String, _) | (_, Type::Literal(Literal::String(_), _)) => is_string_member(name),
+      // The members of these depend on the version of the library.
+      (Type::Symbol, _) if name == "description" => return Property::Unknown,
+      _ => is_object_member(name),
+    };
+    if !is_member {
+      return Property::Missing;
+    }
+    Property::Known(match name.as_str() {
+      "length" => Type::Number,
+      // Methods without parameters.
+      "toLowerCase" | "toUpperCase" | "trim" | "trimEnd" | "trimStart" => self.library_method(Type::String),
+      "toString" if base != Type::Number => self.library_method(Type::String),
+      "valueOf" if matches!(base, Type::Number | Type::String) => self.library_method(base),
+      _ => Type::Other,
+    })
+  }
+}
+
+/// Whether the type of a value itself declares a member, not only the one of all objects.
+pub(super) fn has_own_member(ty: &Type, name: &str) -> bool {
+  let base = ty.base();
+  let is_boolean = base.is_same(&Type::boolean());
+  match name {
+    // The type of a function has only its signature.
+    _ if matches!(base, Type::Function(_)) => false,
+    "constructor" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" => false,
+    "toLocaleString" => base == Type::Number,
+    "toString" => !is_boolean,
+    _ => true,
+  }
+}
+
+/// The type of the values that a number names, e.g. a character of a string.
+pub(super) fn primitive_index(ty: &Type) -> Option<Type> {
+  let is_string = matches!(ty.plain(), Type::Literal(Literal::String(_), _) | Type::String);
+  is_string.then_some(Type::String)
 }
 
 /// Whether all members of a union are of one kind. The other ones do not combine to the type of a type parameter.
@@ -677,9 +744,15 @@ pub(super) fn has_one_base(ty: &Type) -> bool {
   bases.all(|base| Some(base) == first)
 }
 
-/// Whether a string or a number has a member with this name.
-pub(super) fn is_primitive_member(name: &str) -> bool {
-  matches!(name, "constructor" | "length" | "split" | "valueOf") || primitive_method(name).is_some()
+/// Whether a number has a member with this name.
+fn is_number_member(name: &str) -> bool {
+  matches!(name, "toExponential" | "toFixed" | "toPrecision") || is_object_member(name)
+}
+
+/// Whether a string has a member with this name.
+fn is_string_member(name: &str) -> bool {
+  let is_method = || primitive_method(name).is_some() && !is_number_member(name);
+  matches!(name, "length" | "split") || is_object_member(name) || is_method()
 }
 
 /// The result of a method of strings or numbers.
@@ -724,7 +797,7 @@ pub(super) fn is_object_member(name: &str) -> bool {
 /// Whether an array, a map or a set has a method with this name.
 pub(super) fn is_method(kind: Kind, name: &str) -> bool {
   match kind {
-    Kind::Array | Kind::Tuple => is_list_method(name),
+    Kind::Array | Kind::Tuple => LIST_METHODS.contains(&name),
     Kind::Map => matches!(
       name,
       "clear" | "delete" | "entries" | "forEach" | "get" | "has" | "keys" | "set" | "values"
@@ -745,46 +818,44 @@ pub(super) fn is_mutating(name: &str) -> bool {
   )
 }
 
-fn is_list_method(name: &str) -> bool {
-  matches!(
-    name,
-    "at"
-      | "concat"
-      | "copyWithin"
-      | "entries"
-      | "every"
-      | "fill"
-      | "filter"
-      | "find"
-      | "findIndex"
-      | "findLast"
-      | "findLastIndex"
-      | "flat"
-      | "flatMap"
-      | "forEach"
-      | "includes"
-      | "indexOf"
-      | "join"
-      | "keys"
-      | "lastIndexOf"
-      | "map"
-      | "pop"
-      | "push"
-      | "reduce"
-      | "reduceRight"
-      | "reverse"
-      | "shift"
-      | "slice"
-      | "some"
-      | "sort"
-      | "splice"
-      | "toLocaleString"
-      | "toReversed"
-      | "toSorted"
-      | "toSpliced"
-      | "toString"
-      | "unshift"
-      | "values"
-      | "with"
-  )
-}
+/// The methods of arrays and tuples.
+pub(super) const LIST_METHODS: &[&str] = &[
+  "at",
+  "concat",
+  "copyWithin",
+  "entries",
+  "every",
+  "fill",
+  "filter",
+  "find",
+  "findIndex",
+  "findLast",
+  "findLastIndex",
+  "flat",
+  "flatMap",
+  "forEach",
+  "includes",
+  "indexOf",
+  "join",
+  "keys",
+  "lastIndexOf",
+  "map",
+  "pop",
+  "push",
+  "reduce",
+  "reduceRight",
+  "reverse",
+  "shift",
+  "slice",
+  "some",
+  "sort",
+  "splice",
+  "toLocaleString",
+  "toReversed",
+  "toSorted",
+  "toSpliced",
+  "toString",
+  "unshift",
+  "values",
+  "with",
+];

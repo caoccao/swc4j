@@ -66,6 +66,14 @@ pub(super) fn declare(kind: VarDeclKind, variables: impl IntoIterator<Item = (Id
   .into()
 }
 
+/// Whether an assignment to a variable gives an anonymous function or class the name of the variable.
+pub(super) fn names_value(op: AssignOp) -> bool {
+  matches!(
+    op,
+    AssignOp::Assign | AssignOp::AndAssign | AssignOp::NullishAssign | AssignOp::OrAssign
+  )
+}
+
 /// Whether a value gets the name of its variable or property.
 pub(super) fn gets_name(value: &Expr) -> bool {
   match value.unwrap_parens() {

@@ -1117,7 +1117,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       TsNamespaceBody::TsModuleBlock(body) => body,
       TsNamespaceBody::TsNamespaceDecl(child) => return self.namespace(&child.body),
     };
-    if let Some(block) = self.symbols.namespace_block(body) {
+    if let Some(block) = self.symbols.namespace_block(body.span) {
       let parent = std::mem::replace(&mut self.block, block);
       self.isolated(|this| this.items(&body.body));
       self.block = parent;

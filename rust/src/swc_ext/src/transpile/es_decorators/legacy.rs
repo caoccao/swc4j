@@ -1,0 +1,187 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! Places the calls of legacy decorators, which `legacy_decorators` made. See there.
+
+use std::collections::HashSet;
+
+use swc_common::DUMMY_SP;
+use swc_common::util::take::Take;
+use swc_ecma_ast::*;
+use swc_ecma_utils::{ExprFactory, IdentRenamer};
+use swc_ecma_visit::VisitMutWith;
+
+use super::class::{ClassValue, private_ident};
+use super::expressions::{assign, declare, literal_key, sequence, static_block, this, without_name};
+use super::scan::{PrivateNames, declared_private_names, mentions};
+use super::transform::Classes;
+
+/// The calls of the decorators of a class.
+pub(super) struct LegacyCalls {
+  class: Option<Expr>,
+  /// The variables that the keys of the class assign.
+  keys: Vec<Ident>,
+  members: Vec<Expr>,
+}
+
+/// The statements around the one with a class.
+#[derive(Default)]
+pub(super) struct Around {
+  pub after: Vec<Stmt>,
+  pub before: Vec<Stmt>,
+}
+
+/// Replaces `this` in `_ts_decorate([...], this.prototype, ...)`.
+fn set_target(call: &mut Expr, class: &Ident) {
+  let Expr::Call(CallExpr { args, .. }) = call else {
+    return;
+  };
+  let Some(target) = args.get_mut(1) else { return };
+  match &mut *target.expr {
+    Expr::Member(member) => *member.obj = class.clone().into(),
+    target => *target = class.clone().into(),
+  }
+}
+
+impl Classes {
+  /// Takes the calls out of a class.
+  pub fn legacy_calls(&mut self, class: &mut Class) -> Option<LegacyCalls> {
+    let keys = self.legacy_keys.take()?;
+    if class.decorators.is_empty() {
+      self.legacy_keys = Some(keys);
+      return None;
+    }
+    let mut annotated = HashSet::new();
+    let mut variables = vec![];
+    for member in &mut class.body {
+      let key = match member {
+        ClassMember::AutoAccessor(AutoAccessor {
+          key: Key::Public(key), ..
+        }) => key,
+        ClassMember::ClassProp(prop) => &mut prop.key,
+        ClassMember::Method(method) => &mut method.key,
+        _ => continue,
+      };
+      if self.is_annotated(key)
+        && let Some(name) = literal_key(key)
+      {
+        self.unify_annotation(key);
+        annotated.insert(name.value);
+      }
+      if let PropName::Computed(key) = key
+        && let Some(id) = keys.get(&key.span.lo)
+      {
+        *key.expr = assign(id.clone(), *key.expr.take());
+        variables.push(id.clone());
+      }
+    }
+    self.legacy_keys = Some(keys);
+    class.decorators.visit_mut_with(self);
+    let mut members: Vec<_> = class.decorators.drain(..).map(|decorator| *decorator.expr).collect();
+    // Only the call for the class itself has no key.
+    let is_class = |call: &mut Expr| matches!(call, Expr::Call(call) if call.args.len() == 2);
+    let mut calls = LegacyCalls {
+      class: members.pop_if(is_class),
+      keys: variables,
+      members,
+    };
+    for call in &mut calls.members {
+      if let Expr::Call(call) = call
+        && let Some(Expr::Lit(Lit::Str(name))) = call.args.get_mut(2).map(|arg| &mut *arg.expr)
+        && annotated.contains(&name.value)
+      {
+        name.span = self.annotated_span("@__KEY__");
+      }
+    }
+    // Only the code in the class can use its private names.
+    let names = declared_private_names(class);
+    if calls
+      .members
+      .iter()
+      .any(|call| !PrivateNames::of(call).is_disjoint(&names))
+    {
+      let stmts = std::mem::take(&mut calls.members).into_iter().map(Expr::into_stmt);
+      class.body.push(static_block(stmts.collect()));
+    }
+    Some(calls)
+  }
+
+  /// Decorates a declared class in the statements after it.
+  pub fn decorate_declaration(&mut self, class: &mut Class, id: &Ident, calls: LegacyCalls) {
+    let id = Ident {
+      span: DUMMY_SP,
+      ..id.clone()
+    };
+    let mut variables = calls.keys;
+    let mut decorated = calls.class;
+    // The class uses the result of its decorators, too, but its own name is a constant with the original class.
+    if let Some(call) = &mut decorated
+      && mentions(&class.body, &id)
+    {
+      let alias = private_ident(&format!("_{}", id.sym));
+      let renames = [(id.to_id(), alias.to_id())].into_iter().collect();
+      class.body.visit_mut_with(&mut IdentRenamer::new(&renames));
+      class
+        .body
+        .insert(0, static_block(vec![assign(alias.clone(), this()).into_stmt()]));
+      *call = assign(alias.clone(), call.take());
+      variables.push(alias);
+    }
+    if !variables.is_empty() {
+      let variables = variables.into_iter().map(|id| (id, None));
+      self.around.before.push(declare(VarDeclKind::Let, variables));
+    }
+    for mut call in calls.members {
+      set_target(&mut call, &id);
+      self.around.after.push(call.into_stmt());
+    }
+    if let Some(mut call) = decorated {
+      match &mut call {
+        Expr::Assign(assign) => set_target(&mut assign.right, &id),
+        call => set_target(call, &id),
+      }
+      self.around.after.push(assign(id, call).into_stmt());
+    }
+  }
+
+  /// Decorates a class that is a part of an expression: `(_class = class {}, _ts_decorate([...], _class), _class)`.
+  pub fn decorate_expression(&mut self, class: Expr, value: ClassValue, calls: LegacyCalls) -> Expr {
+    let mut exprs = vec![];
+    let class = match (&class, value.name) {
+      (Expr::Class(ClassExpr { ident: None, .. }), Some(name)) => {
+        if let Some((name, shared_name)) = value.shared_name {
+          exprs.push(assign(name.clone(), shared_name.into()));
+          self.temporaries.push(name);
+        }
+        self.with_name(class, &name)
+      }
+      _ => without_name(class),
+    };
+    let id = private_ident("_class");
+    exprs.push(assign(id.clone(), class));
+    for mut call in calls.members {
+      set_target(&mut call, &id);
+      exprs.push(call);
+    }
+    if let Some(mut call) = calls.class {
+      set_target(&mut call, &id);
+      exprs.push(assign(id.clone(), call));
+    }
+    self.temporaries.extend(calls.keys.into_iter().chain([id.clone()]));
+    sequence(exprs, id.into())
+  }
+}

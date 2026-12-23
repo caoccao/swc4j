@@ -49,7 +49,7 @@
 //! ```
 //!
 //! The function around the class declares the other variables. It runs only once at a time, so they are safe until the
-//! evaluation ends.
+//! evaluation ends. `_Scope` is one of them, too, unless a loop can evaluate the class again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +61,8 @@ use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::class::{method, private_ident, wrap};
-use super::expressions::{Name, assign, sequence, static_block, without_name};
+use super::expressions::{Name, assign, names_value, sequence, static_block, this, without_name};
+use super::scan::{anonymous_class, mentions};
 use super::statics::{PrivateStatics, evaluated_in_key};
 use super::transform::Classes;
 use crate::transpile::names::reserve;
@@ -101,11 +102,29 @@ impl Suspended {
       mut wrappers,
     } = self;
     let scope = private_ident("_Scope");
+    // Without a loop, the function around the class evaluates it only once, so a variable can also be the scope. Tools
+    // such as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
+    let has_early_use = |(id, _): &(Ident, Ident)| {
+      let base = base.as_ref().map(|(_, base)| base);
+      let keys = class.body.iter().filter_map(member_key);
+      mentions(&class.super_class, id)
+        || base.is_some_and(|base| mentions(base, id))
+        || keys.into_iter().any(|key| mentions(key, id))
+    };
+    let is_variable = !classes.in_loop && !constant.as_ref().is_some_and(has_early_use);
     let mut names = HashSet::new();
     let [read, value] = ["_read", "_value"].map(|name| reserve(&mut names, name));
     let mut members = vec![];
     let mut target = final_class.clone();
     if let Some((id, constant)) = constant {
+      let mut names_of_classes = AssignedNames {
+        classes: &mut *classes,
+        constant: id.to_id(),
+      };
+      class.visit_mut_with(&mut names_of_classes);
+      base
+        .iter_mut()
+        .for_each(|(_, base)| base.visit_mut_with(&mut names_of_classes));
       let property = reserve(&mut names, &format!("_{}", id.sym));
       let mut properties = Properties {
         constant: Some(id.to_id()),
@@ -168,7 +187,9 @@ impl Suspended {
     let (mut uses, mut key_uses) = (Uses::new(&known), Uses::new(&known));
     for member in &class.body {
       visit_later_code(member, &mut uses);
-      visit_key(member, &mut key_uses);
+      if let Some(key) = member_key(member) {
+        key.visit_with(&mut key_uses);
+      }
     }
     for wrapper in &wrappers {
       wrapper.members.visit_with(&mut uses);
@@ -228,9 +249,16 @@ impl Suspended {
     }
     classes.temporaries.extend(variables.into_iter().map(|(id, _)| id));
     members.insert(0, evaluated_in_key(sequence(exprs, class)));
+    let ident = if is_variable {
+      stmts.insert(0, assign(scope.clone(), this()).into_stmt());
+      classes.temporaries.push(scope);
+      None
+    } else {
+      Some(scope)
+    };
     members.push(static_block(stmts));
     let scope = ClassExpr {
-      ident: Some(scope),
+      ident,
       class: Box::new(Class {
         body: members,
         ..Default::default()
@@ -279,11 +307,11 @@ fn visit_mut_static_and_later_code(member: &mut ClassMember, visitor: &mut Prope
   }
 }
 
-fn visit_key(member: &ClassMember, visitor: &mut Uses) {
+fn member_key(member: &ClassMember) -> Option<&PropName> {
   match member {
-    ClassMember::ClassProp(prop) => prop.key.visit_with(visitor),
-    ClassMember::Method(method) => method.key.visit_with(visitor),
-    _ => {}
+    ClassMember::ClassProp(prop) => Some(&prop.key),
+    ClassMember::Method(method) => Some(&method.key),
+    _ => None,
   }
 }
 
@@ -309,6 +337,58 @@ impl Visit for Uses<'_> {
     let id = id.to_id();
     if self.known.contains(&id) {
       self.found.insert(id);
+    }
+  }
+}
+
+/// The name in parentheses is a target like the name itself.
+fn target_name(target: &SimpleAssignTarget) -> Option<&Ident> {
+  match target {
+    SimpleAssignTarget::Ident(id) => Some(&id.id),
+    SimpleAssignTarget::Paren(paren) => paren.expr.unwrap_parens().as_ident(),
+    _ => None,
+  }
+}
+
+/// Names the anonymous classes that the code assigns to a constant, because the property that replaces it does not. Their
+/// static blocks run before the assignment fails.
+struct AssignedNames<'a> {
+  classes: &'a mut Classes,
+  constant: Id,
+}
+
+impl AssignedNames<'_> {
+  fn name(&mut self, id: &Ident, value: &mut Expr) {
+    if id.to_id() == self.constant && anonymous_class(value).is_some() {
+      let name = Name::new(Str::from(id.sym.clone()), false);
+      *value = self.classes.with_name(value.take(), &name);
+    }
+  }
+}
+
+impl VisitMut for AssignedNames<'_> {
+  noop_visit_mut_type!();
+
+  fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
+    assign.visit_mut_children_with(self);
+    if names_value(assign.op)
+      && let Some(id) = assign.left.as_ident()
+    {
+      self.name(id, &mut assign.right);
+    }
+  }
+
+  fn visit_mut_assign_pat(&mut self, pat: &mut AssignPat) {
+    pat.visit_mut_children_with(self);
+    if let Pat::Ident(id) = &*pat.left {
+      self.name(id, &mut pat.right);
+    }
+  }
+
+  fn visit_mut_assign_pat_prop(&mut self, prop: &mut AssignPatProp) {
+    prop.visit_mut_children_with(self);
+    if let Some(value) = &mut prop.value {
+      self.name(&prop.key, value);
     }
   }
 }
@@ -387,7 +467,8 @@ impl VisitMut for Properties<'_> {
   fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
     // Every other operator reads the variable first.
     if assign.op == AssignOp::Assign
-      && let Some(target) = assign.left.as_ident().cloned().and_then(|id| self.target(&id))
+      && let AssignTarget::Simple(target) = &assign.left
+      && let Some(target) = target_name(target).cloned().and_then(|id| self.target(&id))
     {
       assign.left = target.into();
     }
@@ -459,7 +540,12 @@ impl VisitMut for Properties<'_> {
   }
 
   fn visit_mut_pat(&mut self, pat: &mut Pat) {
-    match pat.as_ident().cloned().and_then(|id| self.target(&id)) {
+    let id = match &*pat {
+      Pat::Expr(expr) => expr.unwrap_parens().as_ident(),
+      Pat::Ident(id) => Some(&id.id),
+      _ => None,
+    };
+    match id.cloned().and_then(|id| self.target(&id)) {
       Some(member) => *pat = Pat::Expr(Box::new(member.into())),
       None => pat.visit_mut_children_with(self),
     }
@@ -480,7 +566,7 @@ impl VisitMut for Properties<'_> {
   }
 
   fn visit_mut_simple_assign_target(&mut self, target: &mut SimpleAssignTarget) {
-    let Some(id) = target.as_ident() else {
+    let Some(id) = target_name(target) else {
       return target.visit_mut_children_with(self);
     };
     self.is_assigned |= self.is_constant(id);

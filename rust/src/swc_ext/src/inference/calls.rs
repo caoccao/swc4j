@@ -25,6 +25,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 use super::annotations::{TupleElement, checked_types, is_constraint};
 use super::declarations::{Parameter, Property, Shape, Signature};
 use super::expressions::Context;
+use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 
@@ -92,17 +93,14 @@ impl<'a> Symbols<'a> {
     let Callee::Expr(callee) = &call.callee else {
       return None;
     };
-    match self.expression_type(block, callee)?.plain() {
+    let ty = self.expression_type(block, callee)?;
+    match ty.plain() {
       Type::Any => Some(Type::Any),
       Type::Function(function) => self.call_signature(block, *function, call, context),
       Type::Global(name) => self.call_global(block, name, call, context),
       Type::Method(list, name) => self.call_method(block, *list, name, call),
-      Type::Object(scope) => {
-        let signatures = self.inference.signatures(*scope).to_vec();
-        // The implementation of an overloaded function is not visible.
-        let is_overload = |function: &usize| self.inference.functions[*function].body.is_none();
-        let overloads: Vec<_> = signatures.iter().copied().filter(is_overload).collect();
-        let candidates = if overloads.is_empty() { signatures } else { overloads };
+      Type::Object(_) => {
+        let candidates = self.signatures_of(&ty, SignatureKind::Call)?;
         let [function] = candidates.as_slice() else {
           return self.call_overload(block, &candidates, call);
         };
@@ -162,7 +160,7 @@ impl<'a> Symbols<'a> {
       for (param, arg) in params.iter().zip(&call.args) {
         let Some(annotation) = param.annotation else { continue };
         let expected = self.type_of(scope, annotation)?;
-        let value = self.initializer(block, &arg.expr, Some(Some(expected.clone())), false)?;
+        let value = self.initializer(block, &arg.expr, Some(Some(expected.clone())))?;
         if value.is_any() && !matches!(expected, Type::Any | Type::Unknown) {
           return None;
         }
@@ -235,11 +233,9 @@ impl<'a> Symbols<'a> {
     };
     let signature = Signature {
       block: parent,
-      annotation: None,
-      body: None,
       params,
       type_params: Some(type_params),
-      result: None,
+      ..Default::default()
     };
     Some(self.infer_arguments(&site, &signature, type_params))
   }
@@ -310,7 +306,7 @@ impl<'a> Symbols<'a> {
           let types: Vec<_> = rest
             .iter()
             .map(|arg| {
-              let ty = self.initializer(block, &arg.expr, Some(expected.clone()), false)?;
+              let ty = self.initializer(block, &arg.expr, Some(expected.clone()))?;
               Some(if keeps_literals { ty.fix() } else { ty.widen() })
             })
             .collect();
@@ -327,7 +323,7 @@ impl<'a> Symbols<'a> {
         };
         for arg in rest {
           let expected = self.type_of(expected_scope, element);
-          let ty = self.initializer(block, &arg.expr, Some(expected), false);
+          let ty = self.initializer(block, &arg.expr, Some(expected));
           self.infer(scope, element, ty.as_ref(), &names, false, &mut found);
         }
         continue;
@@ -336,7 +332,7 @@ impl<'a> Symbols<'a> {
       let expected = self.type_of(expected_scope, annotation);
       let mut ty = match arg.spread {
         Some(_) => None,
-        None => self.initializer(block, &arg.expr, Some(expected), false),
+        None => self.initializer(block, &arg.expr, Some(expected)),
       };
       if param.is_optional {
         // The type of the parameter is a union with `undefined`.
@@ -470,7 +466,15 @@ impl<'a> Symbols<'a> {
     }
     let mut parts: Vec<(&'a TsType, Option<Type>)> = vec![];
     let mut is_missing = false;
-    match (annotation, ty) {
+    // The last signature of an object counts for a function type.
+    let function = match (annotation, ty) {
+      (TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(_)), Some(ty @ Type::Object(_))) => {
+        let signatures = self.signatures_of(ty, SignatureKind::Call);
+        signatures.and_then(|signatures| signatures.last().map(|function| Type::Function(*function)))
+      }
+      _ => None,
+    };
+    match (annotation, function.as_ref().or(ty)) {
       (TsType::TsInferType(infer), ty) => {
         let id = infer.type_param.name.to_id();
         let candidate = Candidate {

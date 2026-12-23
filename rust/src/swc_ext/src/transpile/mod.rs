@@ -17,11 +17,11 @@
 
 mod block_functions;
 mod cjs;
-mod decorator_calls;
 mod early_aliases;
 mod es_decorators;
 mod jsx;
 mod jsx_precompile;
+mod legacy_decorators;
 mod names;
 mod namespaces;
 mod options;

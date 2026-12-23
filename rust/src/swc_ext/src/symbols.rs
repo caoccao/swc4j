@@ -33,8 +33,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
   Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, TypeName, Value,
-  Variable, VariableKind, is_accessible, is_optional_member, is_public, parameter_name, pattern_annotation,
-  variable_names,
+  Variable, VariableKind, parameter_name, pattern_annotation, variable_names,
 };
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
@@ -211,6 +210,17 @@ pub(crate) struct ClassKey<'a> {
 }
 
 impl<'a> Symbols<'a> {
+  /// The declarations of a program. The nested ones are the types and classes in functions, which have names of their own.
+  pub fn new(body: &'a [ModuleItem], nested: &'a [Stmt], unresolved: SyntaxContext) -> Self {
+    let mut symbols = Self {
+      unresolved,
+      ..Default::default()
+    };
+    symbols.collect(body, 0, 0, false);
+    symbols.block_locals(0, nested);
+    symbols
+  }
+
   /// Names that belong to a statement outside of any function, below the level of the program or a namespace.
   fn block_declarations(&mut self, block: usize, stmt: &'a Stmt) {
     if let Stmt::Decl(decl) = stmt {
@@ -328,13 +338,7 @@ impl<'a> Symbols<'a> {
           for param in &constructor.params {
             if let ParamOrTsParamProp::TsParamProp(param) = param {
               let Some(id) = parameter_name(param) else { continue };
-              if !is_accessible(param.accessibility) {
-                shapes[1].hidden.insert(id.sym.clone());
-              }
-              if id.optional {
-                shapes[1].optionals.insert(id.sym.clone());
-              }
-              shapes[1].names.insert(id.sym.clone(), Field::Parameter(block, param));
+              shapes[1].declare(id.sym.clone(), Field::Parameter(block, param));
             }
           }
           continue;
@@ -357,20 +361,13 @@ impl<'a> Symbols<'a> {
       let shape = &mut shapes[usize::from(!is_static)];
       match member_name(key) {
         MemberName::Known(name) => {
-          if is_optional_member(member) {
-            shape.optionals.insert(name.clone());
-          }
-          if !is_public(member) {
-            shape.hidden.insert(name.clone());
-          }
           if is_static {
             self.statics.insert((scope, name.clone()));
           }
-          let is_setter = matches!(member, ClassMember::Method(method) if method.kind == MethodKind::Setter);
           if is_number_name(key) {
             shape.numbers.insert(name.clone(), NumberKey::Number);
           }
-          shape.add_accessor(name, Field::Class(block, member), is_setter);
+          shape.declare(name, Field::Class(block, member));
         }
         MemberName::Entity(expr) => {
           if is_static {
@@ -392,7 +389,8 @@ impl<'a> Symbols<'a> {
     }
     let [statics, mut members] = shapes;
     members.is_instance = true;
-    members.nominal = (has_private_names || !members.hidden.is_empty()).then_some(instance);
+    members.class = Some(instance);
+    members.has_private_names = has_private_names;
     self.inference.shapes.insert(scope, statics);
     self.inference.shapes.insert(instance, members);
     self.inference.instances.insert(scope, instance);
@@ -602,11 +600,12 @@ impl<'a> Symbols<'a> {
       .entry(scope)
       .or_default()
       .push((block, interface));
-    let shape = self.inference.shapes.entry(scope).or_default();
+    let mut shape = self.inference.shapes.remove(&scope).unwrap_or_default();
     shape.is_interface = true;
     let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
     shape.bases.extend(bases);
-    shape.add_signatures(block, &interface.body.body);
+    self.inference.add_members(&mut shape, block, &interface.body.body);
+    self.inference.shapes.insert(scope, shape);
   }
 
   pub fn is_unresolved(&self, id: &Ident) -> bool {
@@ -672,8 +671,8 @@ impl<'a> Symbols<'a> {
   }
 
   /// The private scope of a namespace declaration.
-  pub fn namespace_block(&self, body: &TsModuleBlock) -> Option<usize> {
-    self.block_scopes.get(&body.span).copied()
+  pub fn namespace_block(&self, body: Span) -> Option<usize> {
+    self.block_scopes.get(&body).copied()
   }
 
   pub fn new_scope(&mut self) -> usize {
@@ -773,6 +772,23 @@ impl<'a> Symbols<'a> {
 
   pub fn block_locals(&mut self, block: usize, stmts: &'a [Stmt]) {
     stmts.iter().for_each(|stmt| self.block_declarations(block, stmt));
+  }
+
+  /// Whether a class or a function is only declared, so that it might not exist at runtime.
+  pub fn is_ambient(&self, scope: usize) -> bool {
+    let constructor = self.properties.constructors.get(&scope);
+    constructor.is_some_and(|constructor| constructor.is_ambient)
+  }
+
+  /// Whether a name comes from an import of types.
+  pub fn is_type_import(&self, block: usize, id: &Ident) -> bool {
+    let block = if self.is_unresolved(id) { block } else { 0 };
+    self.type_imports.contains(&self.lookup(block, &id.sym, false))
+  }
+
+  /// Whether a namespace declares members of an object.
+  pub fn is_namespace(&self, scope: usize) -> bool {
+    self.blocks.values().any(|block| block.exports == scope)
   }
 
   /// The scope around a namespace block or around the arguments of a generic type.
@@ -1206,7 +1222,7 @@ impl Visit for ValueUses<'_, '_> {
   fn visit_ts_import_equals_decl(&mut self, _: &TsImportEqualsDecl) {}
 
   fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
-    let block = self.symbols.namespace_block(body).unwrap_or(self.block);
+    let block = self.symbols.namespace_block(body.span).unwrap_or(self.block);
     let parent = std::mem::replace(&mut self.block, block);
     body.visit_children_with(self);
     self.block = parent;
@@ -1222,11 +1238,7 @@ impl Visit for ValueUses<'_, '_> {
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
 pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> ResolvedNames {
-  let mut symbols = Symbols {
-    unresolved,
-    ..Default::default()
-  };
-  symbols.collect(body, 0, 0, false);
+  let mut symbols = Symbols::new(body, &[], unresolved);
   let mut merged = HashSet::new();
   let has_owners = |symbols: &Symbols| {
     let mut types = symbols.member_types.iter();
@@ -1459,13 +1471,10 @@ fn condition_mentions(code: &str) -> usize {
   let parsed = crate::parse(params, crate::ParseMode::Program, |program, _| program).unwrap();
   let program = parsed.program();
   let module = program.as_module().unwrap();
-  let mut symbols = Symbols {
-    unresolved: parsed
-      .0
-      .with_marks(|marks| SyntaxContext::empty().apply_mark(marks.unresolved)),
-    ..Default::default()
-  };
-  symbols.collect(&module.body, 0, 0, false);
+  let unresolved = parsed
+    .0
+    .with_marks(|marks| SyntaxContext::empty().apply_mark(marks.unresolved));
+  let mut symbols = Symbols::new(&module.body, &[], unresolved);
   crate::inference::find_members(&mut symbols, &module.body);
   assert!(symbols.statics.iter().any(|(_, name)| name == "x"));
   symbols.flow.mentions()

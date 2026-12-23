@@ -35,6 +35,7 @@ use swc_ecma_ast::*;
 use super::builder::is_logical_assignment;
 use super::declarations::{Property, Value, VariableKind, pattern_annotation};
 use super::flow::{Assigned, Event, Node, Paths, Place, Reference, Test, UNREACHABLE, reference_expr};
+use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::{MemberName, Symbols, computed_name};
 
@@ -1329,6 +1330,16 @@ impl<'a> Symbols<'a> {
 
   /// The members of a type for which `typeof` gives this name, or another one.
   fn narrow_type_name(&mut self, ty: Option<Type>, name: &str, holds: bool) -> Option<Type> {
+    // The type of all values with this name.
+    let named = match name {
+      "boolean" => Type::boolean(),
+      "number" => Type::Number,
+      "object" => Type::NonPrimitive,
+      "string" => Type::String,
+      "symbol" => Type::Symbol,
+      "undefined" => Type::fixed(Literal::Undefined),
+      _ => Type::Other,
+    };
     let mut members = vec![];
     for ty in self.expand(&ty?) {
       let plain = match ty.plain() {
@@ -1340,21 +1351,26 @@ impl<'a> Symbols<'a> {
         Type::Literal(value, _) => value.type_name(),
         Type::Number => "number",
         Type::String => "string",
-        Type::Any | Type::Unknown if holds => {
-          return Some(match name {
-            "boolean" => Type::boolean(),
-            "number" => Type::Number,
-            "string" => Type::String,
-            "undefined" => Type::fixed(Literal::Undefined),
-            _ => Type::Other,
-          });
-        }
+        Type::Symbol | Type::Unique(_) => "symbol",
+        Type::Any | Type::Unknown if holds => return Some(if name == "object" { Type::Other } else { named }),
         Type::Parameter(_) => return None,
         Type::Other if !matches!(name, "boolean" | "number" | "string") => {
           members.push(ty);
           continue;
         }
-        Type::NonPrimitive | Type::Object(_) if matches!(name, "function" | "object") => {
+        Type::Object(scope) if self.inference.is_callable(*scope) => "function",
+        Type::Object(scope) if holds => {
+          // A value that is no object can have all members of the type, too, e.g. for `{}` or `{ length: number }`.
+          match name {
+            "function" if self.has_other_members(*scope)? => {}
+            "function" => members.push(ty),
+            "object" if !self.is_empty_object(*scope) => members.push(ty),
+            _ if self.is_assignable(&named, plain)? => members.push(named.clone()),
+            _ => {}
+          }
+          continue;
+        }
+        Type::NonPrimitive if matches!(name, "function" | "object") => {
           members.push(ty);
           continue;
         }
@@ -1364,7 +1380,14 @@ impl<'a> Symbols<'a> {
         members.push(ty);
       }
     }
-    Some(Type::from_members(members))
+    Type::union(members.into_iter().map(Some))
+  }
+
+  /// Whether an object has a member that no function has.
+  fn has_other_members(&mut self, scope: usize) -> Option<bool> {
+    let keys = self.all_keys(scope)?;
+    let is_other = |name: &Atom| !super::library::is_function_member(name) && !self.is_optional(scope, name);
+    Some(!keys.lists.is_empty() || keys.names.iter().any(is_other))
   }
 
   fn narrow_call(
@@ -1455,12 +1478,9 @@ impl<'a> Symbols<'a> {
 
   /// The only signature of a function that a call refers to.
   fn signature_of(&mut self, block: usize, callee: &'a Expr) -> Option<usize> {
-    match self.expression_type(block, callee)? {
-      Type::Function(function) => Some(function),
-      Type::Object(scope) => match self.inference.signatures(scope) {
-        [function] => Some(*function),
-        _ => None,
-      },
+    let ty = self.expression_type(block, callee)?;
+    match self.signatures_of(&ty, SignatureKind::Call)?.as_slice() {
+      [function] => Some(*function),
       _ => None,
     }
   }

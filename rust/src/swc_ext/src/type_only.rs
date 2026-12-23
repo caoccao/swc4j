@@ -114,6 +114,8 @@ pub(crate) fn value_expr(mut expr: &Expr) -> &Expr {
     expr = match expr {
       Expr::Paren(e) => &e.expr,
       Expr::TsAs(e) => &e.expr,
+      Expr::TsConstAssertion(e) => &e.expr,
+      Expr::TsInstantiation(e) => &e.expr,
       Expr::TsNonNull(e) => &e.expr,
       Expr::TsSatisfies(e) => &e.expr,
       Expr::TsTypeAssertion(e) => &e.expr,

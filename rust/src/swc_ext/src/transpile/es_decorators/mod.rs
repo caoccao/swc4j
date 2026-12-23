@@ -77,6 +77,7 @@ mod constructor;
 mod expressions;
 mod function;
 mod helpers;
+mod legacy;
 mod members;
 mod receivers;
 mod scan;

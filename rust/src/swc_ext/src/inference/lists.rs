@@ -20,8 +20,11 @@
 use swc_atoms::Atom;
 
 use super::declarations::{Kind, Shape};
-use super::types::{Literal, MAX_TYPES, Type};
+use super::types::{Literal, MAX_TYPES, Type, is_numeric};
 use crate::symbols::Symbols;
+
+/// The elements of a tuple that another one can contain. Longer ones have an unknown type.
+const MAX_ELEMENTS: usize = 1000;
 
 /// How often an element of a tuple exists.
 #[derive(Clone, Copy, PartialEq)]
@@ -123,8 +126,28 @@ impl<'a> Symbols<'a> {
         }
         Part::Spread(ty) => ty,
       };
-      let members: Vec<_> = spread.members().iter().map(|ty| self.spread_elements(ty)).collect();
-      if alternatives.len() * members.len() > MAX_TYPES {
+      let members: Vec<_> = spread
+        .members()
+        .iter()
+        .map(|ty| self.spread_elements(ty))
+        .collect::<Option<_>>()?;
+      if let [member] = members.as_slice() {
+        // The elements before it stay where they are.
+        alternatives
+          .iter_mut()
+          .for_each(|elements| elements.extend(member.iter().cloned()));
+        if alternatives.iter().map(Vec::len).sum::<usize>() > MAX_ELEMENTS {
+          return None;
+        }
+        continue;
+      }
+      let length = alternatives
+        .iter()
+        .chain(&members)
+        .map(Vec::len)
+        .max()
+        .unwrap_or_default();
+      if alternatives.len() * members.len() > MAX_TYPES || length > MAX_TYPES {
         return None;
       }
       let combine = |elements: Vec<Element>| {
@@ -147,19 +170,20 @@ impl<'a> Symbols<'a> {
     Type::union(types)
   }
 
-  /// The elements that a spread value adds to a tuple.
-  fn spread_elements(&mut self, ty: &Type) -> Vec<Element> {
-    let elements = match ty.plain() {
-      Type::Object(scope) => self.list_elements(*scope),
-      _ => None,
-    };
-    elements.unwrap_or_else(|| vec![Element::new(ElementKind::Rest, self.element(ty))])
+  /// The elements that a spread value adds to a tuple. The result is none for a tuple with too many of them.
+  fn spread_elements(&mut self, ty: &Type) -> Option<Vec<Element>> {
+    if let Type::Object(scope) = ty.plain()
+      && self.inference.shapes.get(scope).is_some_and(Shape::is_list)
+    {
+      return self.list_elements(*scope);
+    }
+    Some(vec![Element::new(ElementKind::Rest, self.element(ty))])
   }
 
   /// The elements of an array, which is one rest element, or of a tuple.
   pub(super) fn list_elements(&mut self, scope: usize) -> Option<Vec<Element>> {
     let shape = self.inference.shapes.get(&scope)?;
-    if !shape.is_list() || shape.is_open || shape.names.len() > MAX_TYPES {
+    if !shape.is_list() || shape.is_open || shape.names.len() > MAX_ELEMENTS {
       return None;
     }
     if shape.kind == Kind::Array {
@@ -229,7 +253,7 @@ impl<'a> Symbols<'a> {
         let element = self.element(ty);
         Some(self.shape(Shape::array(element)))
       }
-      Kind::Tuple if shape.names.len() <= MAX_TYPES => {
+      Kind::Tuple if shape.names.len() <= MAX_ELEMENTS => {
         if let Some(tail) = shape.tail.as_ref().filter(|_| start > shape.names.len()) {
           let ty = tail.ty();
           return Some(self.shape(Shape::array(ty)));
@@ -254,7 +278,7 @@ impl<'a> Symbols<'a> {
 
   /// The type of a member that the kind of a shape tells.
   pub(super) fn built_in_member(shape: &Shape<'a>, scope: usize, name: &Atom) -> Option<Option<Type>> {
-    let is_index = name.parse::<usize>().is_ok();
+    let is_index = is_numeric(name);
     match shape.kind {
       Kind::Array if is_index => shape.element.clone(),
       Kind::Tuple if is_index => shape.tail.as_ref().map(Tail::ty),

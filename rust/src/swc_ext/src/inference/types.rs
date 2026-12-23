@@ -28,6 +28,11 @@ use swc_ecma_utils::number::ToJsString;
 /// The members of a union, and the elements of a list or an object that are read. A larger type is unknown, so that the work stays linear.
 pub(crate) const MAX_TYPES: usize = 100;
 
+/// Whether a name is the text of a number in JavaScript, so that it is also an index: `"1"` or `"1.5"`, but not `"01"`.
+pub(crate) fn is_numeric(name: &str) -> bool {
+  name.parse::<f64>().is_ok_and(|value| value.to_js_string() == *name)
+}
+
 /// A number as a key: `0` equals `-0`, and `NaN` equals itself.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Number(pub f64);
@@ -172,6 +177,15 @@ impl Origin {
   }
 }
 
+/// A symbol that only one declaration has.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum UniqueSymbol {
+  /// The address of the declaration.
+  Declared(usize),
+  /// A property of the global `Symbol`, e.g. `iterator`.
+  WellKnown(Atom),
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Type {
   Any,
@@ -203,6 +217,8 @@ pub(crate) enum Type {
   String,
   Symbol,
   Union(Rc<[Type]>),
+  /// The type `unique symbol`, which has one value.
+  Unique(UniqueSymbol),
   Unknown,
 }
 
@@ -214,6 +230,7 @@ impl Type {
       Self::Literal(value, _) => value.base().unwrap_or_else(|| self.clone()),
       Self::Opaque(ty) => ty.base(),
       Self::Union(types) => Self::union(types.iter().map(|ty| Some(ty.base()))).unwrap_or(Self::Any),
+      Self::Unique(_) => Self::Symbol,
       ty => ty.clone(),
     }
   }
@@ -277,9 +294,13 @@ impl Type {
   fn is_truthy(&self) -> Option<bool> {
     match self.plain() {
       Self::Branded(primitive, _) => primitive.is_truthy(),
-      Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::NonPrimitive | Self::Object(_) | Self::Symbol => {
-        Some(true)
-      }
+      Self::Function(_)
+      | Self::Global(_)
+      | Self::Method(..)
+      | Self::NonPrimitive
+      | Self::Object(_)
+      | Self::Symbol
+      | Self::Unique(_) => Some(true),
       Self::Literal(value, _) => Some(value.is_truthy()),
       _ => None,
     }
@@ -287,7 +308,11 @@ impl Type {
 
   /// Whether the type has exactly one value.
   pub fn is_unit(&self) -> bool {
-    matches!(self, Self::Literal(value, _) if *value != Literal::Void)
+    match self {
+      Self::Literal(value, _) => *value != Literal::Void,
+      Self::Unique(_) => true,
+      _ => false,
+    }
   }
 
   /// Whether no value has both types. Objects can also exclude each other by their properties.
@@ -295,7 +320,8 @@ impl Type {
     match (self.plain(), other.plain()) {
       (Self::Branded(primitive, _), ty) | (ty, Self::Branded(primitive, _)) => primitive.is_disjoint(ty),
       (Self::Literal(a, _), Self::Literal(b, _)) if a.is_undefined() && b.is_undefined() => false,
-      (a @ Self::Literal(..), b @ Self::Literal(..)) => !a.is_same(b),
+      (a @ Self::Literal(..), b @ Self::Literal(..)) | (a @ Self::Unique(_), b @ Self::Unique(_)) => !a.is_same(b),
+      (Self::Unique(_), ty) | (ty, Self::Unique(_)) => Self::Symbol.is_disjoint(ty),
       (Self::Literal(value, _), ty) | (ty, Self::Literal(value, _)) => match ty {
         Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => {
           value.is_nullish() && *value != Literal::Void
@@ -377,7 +403,8 @@ impl Type {
         }
         let known = union.iter_mut().find(|known| match (&**known, ty) {
           (Self::String, Self::Literal(Literal::String(_), _))
-          | (Self::Number, Self::Literal(Literal::Number(_), _)) => true,
+          | (Self::Number, Self::Literal(Literal::Number(_), _))
+          | (Self::Symbol, Self::Unique(_)) => true,
           (known, ty) => known.is_same(ty),
         });
         match (known, ty) {
@@ -388,6 +415,7 @@ impl Type {
             match ty {
               Self::String => union.retain(|known| !matches!(known, Self::Literal(Literal::String(_), _))),
               Self::Number => union.retain(|known| !matches!(known, Self::Literal(Literal::Number(_), _))),
+              Self::Symbol => union.retain(|known| !matches!(known, Self::Unique(_))),
               Self::Unknown => union.clear(),
               _ => {}
             }
@@ -421,6 +449,8 @@ impl Type {
         let types = types.iter().map(|ty| Some(ty.clone().widen()));
         Self::union(types).unwrap_or(Self::Other)
       }
+      // Only the declaration of the symbol itself has its type.
+      Self::Unique(_) => Self::Symbol,
       ty => ty,
     }
   }

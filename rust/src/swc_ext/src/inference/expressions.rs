@@ -31,6 +31,7 @@ use super::builder::is_logical_assignment;
 use super::declarations::{Field, FunctionBody, Names, NumberKey, Shape, concatenate};
 use super::flow::address;
 use super::lists::{Element, ElementKind, Part};
+use super::signatures::SignatureKind;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
@@ -46,8 +47,6 @@ pub(super) struct Context {
   pub expected: Option<Option<Type>>,
   /// `Object.freeze()` keeps the literal types of the properties.
   pub is_frozen: bool,
-  /// An array has a type per element, because a pattern takes it apart.
-  pub is_tuple: bool,
 }
 
 impl<'a> Symbols<'a> {
@@ -56,26 +55,19 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of a value for a variable or a member of this type.
-  pub(super) fn initializer(
-    &mut self,
-    block: usize,
-    expr: &'a Expr,
-    expected: Option<Option<Type>>,
-    is_tuple: bool,
-  ) -> Option<Type> {
+  pub(super) fn initializer(&mut self, block: usize, expr: &'a Expr, expected: Option<Option<Type>>) -> Option<Type> {
     let context = Context {
       expected,
-      is_tuple,
       ..Default::default()
     };
     self.expression(block, expr, &context)
   }
 
-  /// The type of a value that an assignment takes apart.
-  pub(super) fn destructured_type(&mut self, block: usize, expr: &'a Expr) -> Option<Type> {
+  /// The type of a value that an assignment takes apart, for targets of a type.
+  pub(super) fn destructured_type(&mut self, block: usize, expr: &'a Expr, expected: Option<Type>) -> Option<Type> {
     let context = Context {
+      expected: Some(expected),
       is_destructured: true,
-      is_tuple: true,
       ..Default::default()
     };
     self.expression(block, expr, &context)
@@ -190,6 +182,7 @@ impl<'a> Symbols<'a> {
       }
       Expr::TsConstAssertion(e) => {
         let context = Context {
+          expected: context.expected.clone(),
           is_constant: true,
           ..Default::default()
         };
@@ -203,7 +196,10 @@ impl<'a> Symbols<'a> {
           expected: Some(self.type_of(block, &e.type_ann)),
           ..Default::default()
         };
-        self.expression(block, &e.expr, &context)
+        let ty = self.expression(block, &e.expr, &context)?;
+        // An unknown type does not tell whether an array is a tuple.
+        let is_unclear = context.expected == Some(None) && ty.members().iter().any(|ty| matches!(ty, Type::Object(_)));
+        (!is_unclear).then_some(ty)
       }
       Expr::Unary(unary) => match (unary.op, unary.arg.unwrap_parens()) {
         (UnaryOp::Minus, Expr::Lit(Lit::Num(value))) => literal(Literal::number(-value.value)),
@@ -224,7 +220,11 @@ impl<'a> Symbols<'a> {
 
   fn assignment_type(&mut self, block: usize, assign: &'a AssignExpr, context: &Context) -> Option<Type> {
     if assign.op == AssignOp::Assign {
-      return self.expression(block, &assign.right, context);
+      let context = Context {
+        expected: self.assigned_context(block, &assign.left),
+        ..context.clone()
+      };
+      return self.expression(block, &assign.right, &context);
     }
     if !is_logical_assignment(assign.op) {
       return if assign.op == AssignOp::AddAssign {
@@ -252,7 +252,8 @@ impl<'a> Symbols<'a> {
   }
 
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
-    let is_tuple = context.is_constant || context.is_tuple;
+    let expected = context.expected.as_ref().and_then(Option::as_ref);
+    let is_tuple = context.is_constant || expected.is_some_and(|ty| self.is_tuple_like(ty));
     let mut parts = vec![];
     let mut elements = vec![];
     // The number of the elements before the first spread one, whose positions are known.
@@ -287,7 +288,9 @@ impl<'a> Symbols<'a> {
       }
     }
     if is_tuple {
-      return self.tuple(parts, context.is_constant);
+      // A place for a list that can change also takes one with `as const`.
+      let is_mutable = expected.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+      return self.tuple(parts, context.is_constant && !is_mutable);
     }
     Some(self.shape(Shape::array(Type::union_of_results(elements))))
   }
@@ -452,6 +455,11 @@ impl<'a> Symbols<'a> {
         {
           let args = self.constructor_arguments(block, new.args.as_deref(), parent, params, type_params)?;
           return self.instance(scope, args);
+        }
+        let signatures = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
+        if let Some([function]) = signatures.as_deref() {
+          let is_generic = self.inference.functions[*function].type_params.is_some();
+          return if is_generic { None } else { self.return_type(*function) };
         }
         self.class_instance(block, scope, new.type_args.as_deref())
       }

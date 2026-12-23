@@ -15,7 +15,7 @@
 * limitations under the License.
 */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use swc_atoms::Atom;
 use swc_common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
@@ -26,8 +26,9 @@ use swc_ecma_utils::{ExprFactory, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::class::{ClassValue, Lowered, lower};
-use super::expressions::{Name, assign, call, declare, literal_key};
+use super::expressions::{Name, assign, call, computed, declare, literal_key, names_value};
 use super::helpers::{Helper, UsedHelpers};
+use super::legacy::Around;
 use super::members::private_text;
 use super::scan::{PrivateNames, anonymous_class, declared_private_names, is_lowered};
 use crate::transpile::names::reserve_from;
@@ -38,11 +39,15 @@ use crate::transpile::var_decl_imports::count_directives;
 pub(in crate::transpile) struct Settings {
   /// The positions of the properties that a tool can rename, because an annotation tells so.
   pub annotated: HashSet<BytePos>,
+  /// The ones where the annotation is for a string.
+  pub annotated_strings: HashSet<BytePos>,
   pub comments: SingleThreadedComments,
   /// The names in strings that a direct `eval()` can use.
   pub evaluated: HashSet<Atom>,
   /// Whether all code has strict mode.
   pub is_module: bool,
+  /// The variables for the keys of members with legacy decorators, if the classes have such ones.
+  pub legacy_keys: Option<HashMap<BytePos, Ident>>,
   pub unresolved: SyntaxContext,
 }
 
@@ -56,23 +61,30 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
   }
   let Settings {
     annotated,
+    annotated_strings,
     comments,
     evaluated,
     is_module,
+    legacy_keys,
     unresolved,
   } = settings;
   let mut private_names = PrivateNames::of(module);
   private_names.extend(evaluated);
   let mut classes = Classes {
     annotated,
+    annotated_strings,
+    around: Around::default(),
     class_names: vec![],
     comments,
     helpers: UsedHelpers::default(),
+    in_loop: false,
     is_module,
+    legacy_keys,
     outer_private_names: vec![],
     private_names,
     shared_key: Ident::new_private("_key".into(), DUMMY_SP),
     suffixes: HashMap::new(),
+    temporary_keys: BTreeMap::new(),
     temporaries: vec![],
     unresolved,
     uses_shared_key: false,
@@ -80,9 +92,12 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
   module.visit_mut_with(&mut classes);
   let mut stmts = classes.helpers.declarations();
   let shared_key = classes.uses_shared_key.then_some(classes.shared_key);
-  let variables: Vec<_> = shared_key.into_iter().chain(classes.temporaries).collect();
+  let variables = shared_key.into_iter().chain(classes.temporaries).map(|id| (id, None));
+  let keys = classes.temporary_keys.into_iter();
+  let keys = keys.map(|(key, id)| (id, Some(Str::from(key).into())));
+  let variables: Vec<_> = variables.chain(keys).collect();
   if !variables.is_empty() {
-    stmts.push(declare(VarDeclKind::Var, variables.into_iter().map(|id| (id, None))));
+    stmts.push(declare(VarDeclKind::Var, variables));
   }
   let directives = count_directives(&module.body);
   module
@@ -104,11 +119,17 @@ impl Visit for LoweredClass {
 
 pub(super) struct Classes {
   annotated: HashSet<BytePos>,
+  annotated_strings: HashSet<BytePos>,
+  /// What the current statement of a list gets around it.
+  pub around: Around,
   /// The variables with the names of classes.
   pub class_names: Vec<Id>,
   comments: SingleThreadedComments,
   helpers: UsedHelpers,
+  /// Whether the function around the current position can evaluate it again.
+  pub in_loop: bool,
   pub is_module: bool,
+  pub legacy_keys: Option<HashMap<BytePos, Ident>>,
   /// The private names of the classes around the current one.
   pub outer_private_names: Vec<HashSet<Atom>>,
   private_names: HashSet<Atom>,
@@ -116,6 +137,8 @@ pub(super) struct Classes {
   shared_key: Ident,
   /// The numbers after the last private names.
   suffixes: HashMap<Atom, usize>,
+  /// The variables with the temporary keys of methods.
+  temporary_keys: BTreeMap<Atom, Ident>,
   /// The variables that the function around the current position has to declare. See `Suspended`.
   pub temporaries: Vec<Ident>,
   pub unresolved: SyntaxContext,
@@ -133,6 +156,36 @@ impl Classes {
     };
     self.comments.add_leading(span.lo, comment);
     span
+  }
+
+  /// Annotates a string as a key, for each of its uses in the same way. Tools do not agree about an annotation before the
+  /// bracket of `["x"]`, or about one that belongs to a property.
+  pub fn unify_annotation(&mut self, key: &mut PropName) {
+    if !self.is_annotated(key) {
+      return;
+    }
+    let mut value = match key {
+      PropName::Computed(key) => match key.expr.unwrap_parens() {
+        Expr::Lit(Lit::Str(value)) if self.annotated_strings.contains(&value.span.lo) => return,
+        Expr::Lit(Lit::Str(value)) => value.clone(),
+        _ => return,
+      },
+      PropName::Str(value) => value.clone(),
+      _ => return,
+    };
+    value.span = self.annotated_span("@__KEY__");
+    self.annotated.insert(value.span.lo);
+    // The brackets do not have the position of the original annotation.
+    *key = computed(DUMMY_SP, value.into());
+  }
+
+  /// A variable of the file with a temporary key.
+  pub fn key_variable(&mut self, key: Atom) -> Ident {
+    let keys = &mut self.temporary_keys;
+    let variable = keys
+      .entry(key)
+      .or_insert_with_key(|key| Ident::new_private(format!("{key}Key").into(), DUMMY_SP));
+    variable.clone()
   }
 
   /// Another use of the same key, with its annotation.
@@ -200,6 +253,21 @@ impl Classes {
     call(self.helper(Helper::ToKey), std::iter::once(expr).chain(is_static))
   }
 
+  fn visit_loop(&mut self, stmt: &mut impl VisitMutWith<Self>) {
+    let parent = std::mem::replace(&mut self.in_loop, true);
+    stmt.visit_mut_children_with(self);
+    self.in_loop = parent;
+  }
+
+  /// Visits the code of a function. Returns the variables that it has to declare.
+  fn visit_code(&mut self, visit: impl FnOnce(&mut Self)) -> Vec<Ident> {
+    let parents = (std::mem::take(&mut self.temporaries), std::mem::take(&mut self.in_loop));
+    visit(self);
+    let variables = std::mem::replace(&mut self.temporaries, parents.0);
+    self.in_loop = parents.1;
+    variables
+  }
+
   /// Visits a value whose position names an anonymous class.
   fn named(&mut self, value: &mut Expr, name: impl FnOnce() -> Name) {
     if anonymous_class(value).is_none() {
@@ -222,6 +290,15 @@ impl Classes {
       ident: ident.clone(),
       shared_name,
     };
+    if let Some(calls) = self.legacy_calls(class) {
+      let ident = ident.take();
+      let class = match self.class(class.take(), value.clone()) {
+        Lowered::Class(class) => ClassExpr { ident, class }.into(),
+        Lowered::Value(value) => value,
+      };
+      *expr = self.decorate_expression(class, value, calls);
+      return true;
+    }
     match self.class(class.take(), value) {
       Lowered::Class(lowered) => {
         *class = lowered;
@@ -232,6 +309,70 @@ impl Classes {
         true
       }
     }
+  }
+
+  /// `export default class {}`, which can become a variable and an export of it.
+  fn default_class(&mut self, span: Span, class: ClassExpr) -> Vec<ModuleItem> {
+    let ClassExpr { ident, mut class } = class;
+    let name = ident.as_ref().map_or_else(|| "default".into(), |id| id.sym.clone());
+    let name = Name::new(Str::from(name), false);
+    let mut variable = ident.clone();
+    if let Some(calls) = self.legacy_calls(&mut class) {
+      let id = variable.get_or_insert_with(|| Ident::new_private("_default".into(), DUMMY_SP));
+      self.decorate_declaration(&mut class, id, calls);
+    }
+    let value = ClassValue {
+      name: Some(name.clone()),
+      ident: ident.clone(),
+      shared_name: None,
+    };
+    let value = match self.class(class, value) {
+      Lowered::Class(class) if ident.is_some() || variable.is_none() => {
+        let export = ExportDefaultDecl {
+          span,
+          decl: DefaultDecl::Class(ClassExpr { ident, class }),
+        };
+        return vec![ModuleItem::ModuleDecl(export.into())];
+      }
+      Lowered::Class(class) => self.with_name(ClassExpr { ident: None, class }.into(), &name),
+      Lowered::Value(value) => value,
+    };
+    let Some(id) = variable else {
+      let expr = Box::new(value);
+      return vec![ModuleItem::ModuleDecl(ExportDefaultExpr { span, expr }.into())];
+    };
+    // A later assignment to the name changes the export.
+    let variable = VarDecl {
+      span,
+      ..value.into_var_decl(VarDeclKind::Let, id.clone().into())
+    };
+    let specifier = ExportNamedSpecifier {
+      span: DUMMY_SP,
+      orig: id.into(),
+      exported: Some(ModuleExportName::Ident(Ident::new_no_ctxt("default".into(), DUMMY_SP))),
+      is_type_only: false,
+    };
+    let export = NamedExport {
+      span: DUMMY_SP,
+      specifiers: vec![specifier.into()],
+      src: None,
+      type_only: false,
+      with: None,
+    };
+    vec![
+      ModuleItem::Stmt(variable.into()),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)),
+    ]
+  }
+
+  /// Visits a statement, and puts what it needs around it into the list.
+  fn visit_item<T: From<Stmt>>(&mut self, items: &mut Vec<T>, visit: impl FnOnce(&mut Self, &mut Vec<T>)) {
+    let start = items.len();
+    let parent = std::mem::take(&mut self.around);
+    visit(self, items);
+    let around = std::mem::replace(&mut self.around, parent);
+    items.splice(start..start, around.before.into_iter().map(T::from));
+    items.extend(around.after.into_iter().map(T::from));
   }
 
   fn class(&mut self, mut class: Box<Class>, value: ClassValue) -> Lowered {
@@ -308,9 +449,7 @@ impl VisitMut for Classes {
     let ArrowFunctionBody::Expr(expr) = body else {
       return body.visit_mut_children_with(self);
     };
-    let parent = std::mem::take(&mut self.temporaries);
-    expr.visit_mut_with(self);
-    let variables = std::mem::replace(&mut self.temporaries, parent);
+    let variables = self.visit_code(|this| expr.visit_mut_with(this));
     if !variables.is_empty() {
       let variables = declare(VarDeclKind::Let, variables.into_iter().map(|id| (id, None)));
       *body = ArrowFunctionBody::FunctionBody(FunctionBody {
@@ -322,12 +461,8 @@ impl VisitMut for Classes {
 
   fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
     assign.left.visit_mut_with(self);
-    let is_named = matches!(
-      assign.op,
-      AssignOp::Assign | AssignOp::AndAssign | AssignOp::NullishAssign | AssignOp::OrAssign
-    );
     match assign.left.as_ident() {
-      Some(id) if is_named => self.named(&mut assign.right, || text(id)),
+      Some(id) if names_value(assign.op) => self.named(&mut assign.right, || text(id)),
       _ => assign.right.visit_mut_with(self),
     }
   }
@@ -352,6 +487,9 @@ impl VisitMut for Classes {
     };
     if *declare {
       return;
+    }
+    if let Some(calls) = self.legacy_calls(class) {
+      self.decorate_declaration(class, ident, calls);
     }
     let value = ClassValue {
       name: Some(text(ident)),
@@ -391,11 +529,25 @@ impl VisitMut for Classes {
     }
   }
 
+  fn visit_mut_do_while_stmt(&mut self, stmt: &mut DoWhileStmt) {
+    self.visit_loop(stmt);
+  }
+
+  fn visit_mut_for_in_stmt(&mut self, stmt: &mut ForInStmt) {
+    self.visit_loop(stmt);
+  }
+
+  fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
+    self.visit_loop(stmt);
+  }
+
+  fn visit_mut_for_stmt(&mut self, stmt: &mut ForStmt) {
+    self.visit_loop(stmt);
+  }
+
   /// The variables of the function come after its directives.
   fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
-    let parent = std::mem::take(&mut self.temporaries);
-    body.visit_mut_children_with(self);
-    let variables = std::mem::replace(&mut self.temporaries, parent);
+    let variables = self.visit_code(|this| body.visit_mut_children_with(this));
     if !variables.is_empty() {
       let directives = body.stmts.iter().take_while(|stmt| is_maybe_branch_directive(stmt));
       let index = directives.count();
@@ -430,59 +582,25 @@ impl VisitMut for Classes {
 
   fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
     for mut item in std::mem::take(items) {
-      let ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) = &mut item else {
-        item.visit_mut_with(self);
-        items.push(item);
-        continue;
-      };
-      let DefaultDecl::Class(ClassExpr { ident, class }) = &mut export.decl else {
-        item.visit_mut_with(self);
-        items.push(item);
-        continue;
-      };
-      let name = ident.as_ref().map_or_else(|| "default".into(), |id| id.sym.clone());
-      let value = ClassValue {
-        name: Some(Name::new(Str::from(name), false)),
-        ident: ident.clone(),
-        shared_name: None,
-      };
-      match self.class(class.take(), value) {
-        Lowered::Class(lowered) => {
-          *class = lowered;
+      self.visit_item(items, |this, items| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(ExportDefaultDecl {
+          span,
+          decl: DefaultDecl::Class(class),
+        })) => items.extend(this.default_class(span, class)),
+        _ => {
+          item.visit_mut_with(this);
           items.push(item);
         }
-        Lowered::Value(value) => match ident.take() {
-          // A later assignment to the name changes the export.
-          Some(id) => {
-            items.push(
-              Stmt::from(VarDecl {
-                span: export.span,
-                ..value.into_var_decl(VarDeclKind::Let, id.clone().into())
-              })
-              .into(),
-            );
-            let specifier = ExportNamedSpecifier {
-              span: DUMMY_SP,
-              orig: id.into(),
-              exported: Some(ModuleExportName::Ident(Ident::new_no_ctxt("default".into(), DUMMY_SP))),
-              is_type_only: false,
-            };
-            items.push(ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(NamedExport {
-              span: DUMMY_SP,
-              specifiers: vec![specifier.into()],
-              src: None,
-              type_only: false,
-              with: None,
-            })));
-          }
-          None => items.push(ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(
-            ExportDefaultExpr {
-              span: export.span,
-              expr: Box::new(value),
-            },
-          ))),
-        },
-      }
+      });
+    }
+  }
+
+  fn visit_mut_stmts(&mut self, stmts: &mut Vec<Stmt>) {
+    for mut stmt in std::mem::take(stmts) {
+      self.visit_item(stmts, |this, stmts| {
+        stmt.visit_mut_with(this);
+        stmts.push(stmt);
+      });
     }
   }
 
@@ -508,5 +626,9 @@ impl VisitMut for Classes {
       (Pat::Ident(id), Some(value)) => self.named(value, || text(id)),
       (_, value) => value.visit_mut_with(self),
     }
+  }
+
+  fn visit_mut_while_stmt(&mut self, stmt: &mut WhileStmt) {
+    self.visit_loop(stmt);
   }
 }

@@ -30,7 +30,7 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
-use super::names::{read_names, reserve};
+use super::names::{read_names, reserve_from};
 
 /// `static x = (() => await)();`
 pub(super) struct StaticAwaits {
@@ -38,6 +38,8 @@ pub(super) struct StaticAwaits {
   in_static_field: bool,
   /// All names of the program, also the ones in strings.
   names: HashSet<Atom>,
+  /// The number after the last name of a parameter.
+  next: usize,
 }
 
 impl StaticAwaits {
@@ -47,6 +49,7 @@ impl StaticAwaits {
     Self {
       in_static_field: false,
       names: names.0,
+      next: 0,
     }
   }
 
@@ -78,7 +81,8 @@ impl StaticAwaits {
     let mut params: Vec<Pat> = vec![];
     let mut args = vec![];
     for pat in &mut arrow.params {
-      let id = Ident::new_no_ctxt(reserve(&mut self.names, "_arg"), DUMMY_SP);
+      let name = reserve_from(&mut self.names, "_arg", &mut self.next);
+      let id = Ident::new_no_ctxt(name, DUMMY_SP);
       args.push(Expr::from(id.clone()).as_arg());
       params.push(match pat {
         Pat::Assign(_) => AssignPat {

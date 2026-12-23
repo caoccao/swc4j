@@ -50,9 +50,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
-    private void assertEcmaDecoratorResults(Map<String, String> codes) throws Exception {
-        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
-                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
+    private void assertDecoratorResults(Swc4jTranspileOptions options, Map<String, String> codes) throws Exception {
+        options.setSourceMap(Swc4jSourceMapOption.None);
         String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; const d = () => {}; "
                 + "const attempt = f => { try { return f(); } catch (e) { return e.name; } }; "
                 + "const drain = (i, value) => { let r; do { r = i.next(value); } while (!r.done); return r.value; };\n";
@@ -66,6 +65,11 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 assertThat(result).as(js).isEqualTo(entry.getValue());
             }
         }
+    }
+
+    private void assertEcmaDecoratorResults(Map<String, String> codes) throws Exception {
+        assertDecoratorResults(new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()), codes);
     }
 
     @Test
@@ -149,6 +153,10 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "1,2",
                 bases + "@d class C extends B { static f = () => super.x; } const f = C.f; Object.setPrototypeOf(C, D); [f.name, f()];",
                 "f,2",
+                // An `eval()` next to it changes nothing.
+                "class B { static f(...a) { return [this.n, ...a]; } static get g() { return this.n; } } "
+                        + "@d class C extends B { static n = 1; static y = [eval('2'), ...super.f(3, ...[4]), super.f?.(5)[1], super.g, super['f']`6`[1][0], super.z = 7, this.z]; } C.y;",
+                "2,1,3,4,5,1,6,7,7",
                 // Other code can change symbols.
                 "Symbol.prototype.constructor = undefined; class C { @d m() { return 1; } [Symbol.iterator]() { return 2; } @d #p() { return 3; } q() { return this.#p(); } } "
                         + "[new C().m(), new C()[Symbol.iterator](), new C().q()];",
@@ -567,6 +575,13 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "function* f() { class C { @d x; [yield 1]() {} static f() { ({ C } = { get C() { l('get'); } }); } static g() { C += l('g'); } static h() { return C ||= l('h'); } } "
                         + "return [attempt(() => C.f()), attempt(() => C.g()), C.h() === C]; } [drain(f(), 'k'), log];",
                 "TypeError,TypeError,true,get,g",
+                // Parentheses do not change that, and a class still gets the name of the variable.
+                "function* f() { try { @d class C { [(yield 1, [(C) = l('v')] = [], 'k')]() {} } } catch (e) { return [e.name, log]; } } drain(f());",
+                "ReferenceError,v",
+                "function* f() { const n = c => l(c.name); const all = []; for (const g of [() => { @d class C { static f() { C = class { static { n(this); } }; } } return C; }]) all.push(g()); "
+                        + "class C { @d x; [yield 1]() {} static f() { [C = class { static { n(this); } }] = []; } static g() { ({ C = class { static { n(this); } } } = {}); } } "
+                        + "return [...all, C, { f: C.g }].map(c => attempt(() => c.f())); } [drain(f(), 'k'), log];",
+                "TypeError,TypeError,TypeError,C,C,C",
                 "function* f() { class __proto__ { @d x; [yield 1]() {} static f() { return { __proto__ }; } } return [Object.keys(__proto__.f()), __proto__.f().__proto__ === __proto__]; } drain(f(), 'k');",
                 "__proto__,true",
                 // Ordinary code finds the class when all of its decorators ran, but an `eval()` always does.
@@ -838,6 +853,46 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     "const v = <C>text</C /*! N */>;")) {
                 assertThat(swc4j.transpile(code, options).getCode()).as(code).containsOnlyOnce("/*! N */");
             }
+        }
+    }
+
+    @Test
+    public void testLegacyDecoratorsAtRuntime() throws Exception {
+        String prefix = "const t = v => v === undefined ? 'none' : v.name; const e = n => (...a) => { l(n + (typeof a[2] === 'number' ? a[2] : '')); }; "
+                + "Reflect.metadata = (k, v) => (_, m) => { l([k.slice(7), String(m), Array.isArray(v) ? v.map(t).join('+') : t(v)].join(':')); }; ";
+        for (boolean emitMetadata : List.of(false, true)) {
+            assertDecoratorResults(new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                    .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(emitMetadata)), SimpleMap.of(
+                    // The members of the objects come before the static ones, and the parameters before the member.
+                    prefix + "log.length = 0; @(e('A')) class A { @(e('s')) static s: number; constructor(@(e('c')) c: string) {} "
+                            + "@(e('g')) get p(): number { return 1; } set p(@(e('v')) v: number) {} @(e('m')) m(@(e('a')) a: A, @(e('b')) b?: string): void {} } log;",
+                    emitMetadata
+                            ? "paramtypes:p:Number,type:p:Number,v0,g,returntype:m:none,paramtypes:m:A+String,type:m:Function,b1,a0,m,type:s:Number,s,paramtypes:undefined:String,c0,A"
+                            : "v0,g,b1,a0,m,s,c0,A",
+                    // A type is no value with the same name.
+                    prefix + "type S = string; interface I { a: 1 } class A { @(e('a')) a: S; @(e('b')) b: I; } const S = 42, I = 43; log;",
+                    emitMetadata ? "type:a:String,a,type:b:Object,b" : "a,b",
+                    // The class of the program can use the result of its decorators.
+                    "const r = (c: any) => class extends c { n = 2; }; @r class A { n = 1; static self = () => A; make() { return new A().n; } } [new A().make(), (A as any).self() === A];",
+                    "2,true",
+                    "const r = (c: any) => class extends c { n = 2; }; namespace N { @r export class A { n = 1; } } new N.A().n;",
+                    "2",
+                    "const all = []; for (const i of [1, 2]) { @((c: any) => class extends c { i = i; }) class A { make() { return new A(); } } all.push(A); } all.map(A => new A().make().i);",
+                    "1,2",
+                    // Engines do not know `accessor`.
+                    "const p = (_: any, k: string, d: any) => ({ ...d, get() { return d.get.call(this) + 1; } }); "
+                            + "class A { @p accessor x = 1; static accessor y = 2; accessor f = () => {}; } const a = new A(); a.x = 5; [a.x, A.y, a.f.name, Object.keys(a).length];",
+                    "6,2,f,0",
+                    "abstract class A { @((_: any, k: string) => { l(k); }) abstract accessor x: number; } [log, Object.getOwnPropertyNames(A.prototype)];",
+                    "x,constructor",
+                    // The decorators run in the code around the class, or in the class if they need its private names.
+                    "function f() { return new (class A { @(arguments[0]) x = 1; })(); } let n = 0; f(() => { n++; }); n;",
+                    "1",
+                    "class A { static #p = 7; @(((n: any) => l(n, () => {}))(A.#p)) x = 1; } log;",
+                    "7",
+                    // Names stay.
+                    "const A = @d class { @d m() {} }; const o = { ['b']: @d class {} }; class C { x = @d class {}; } [A.name, o.b.name, new C().x.name];",
+                    "A,b,x"));
         }
     }
 

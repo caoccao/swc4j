@@ -25,7 +25,7 @@ use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::jsx::has_use_strict;
-use crate::type_only::HoistedVars;
+use crate::type_only::{HoistedVars, value_expr};
 
 pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
   reserve_from(names, name, &mut 0)
@@ -204,10 +204,11 @@ impl<'a> NumberedNames<'a> {
   }
 }
 
-/// `eval("code")` can use everything that the code around it can use.
+/// `eval("code")` can use everything that the code around it can use. TypeScript removes the types in `eval!("code")` and
+/// `(eval as any)("code")`, so that these are the same call.
 pub(super) fn is_direct_eval(call: &CallExpr) -> bool {
-  let callee = call.callee.as_expr().map(|callee| callee.unwrap_parens());
-  callee.is_some_and(|callee| callee.is_ident_ref_to("eval"))
+  let callee = call.callee.as_expr();
+  callee.is_some_and(|callee| value_expr(callee).is_ident_ref_to("eval"))
 }
 
 impl HostNames {

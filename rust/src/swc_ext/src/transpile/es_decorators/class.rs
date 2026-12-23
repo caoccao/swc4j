@@ -38,6 +38,7 @@ use super::transform::Classes;
 use crate::transpile::names::{reserve, reserve_from};
 
 /// Where a class is.
+#[derive(Clone)]
 pub(super) struct ClassValue {
   pub ident: Option<Ident>,
   /// The name of the class, which can come from its position.
@@ -84,7 +85,8 @@ impl PendingExprs {
   }
 }
 
-/// The keys that a temporary one cannot have.
+/// The keys that a temporary one cannot have. Each of them is in a variable of the file, so that a tool that renames
+/// properties cannot tell its uses apart.
 #[derive(Default)]
 pub(super) struct TemporaryKeys {
   keys: HashSet<Atom>,
@@ -192,13 +194,14 @@ impl Lowering<'_> {
     if !self.pending.is_movable() {
       // A method that only exists to evaluate them.
       let host = self.temporary_keys.host();
-      let key = self.flush(Str::from(host.clone()).into());
+      let host = self.classes.key_variable(host);
+      let key = self.flush(host.clone().into());
       let method = method(computed(DUMMY_SP, key), MethodKind::Method, true, vec![], vec![]);
       self.body.push(ClassMember::Method(method));
       let delete = UnaryExpr {
         span: DUMMY_SP,
         op: UnaryOp::Delete,
-        arg: Box::new(this().make_member(host.into()).into()),
+        arg: Box::new(this().computed_member(host).into()),
       };
       return vec![delete.into_stmt()];
     }

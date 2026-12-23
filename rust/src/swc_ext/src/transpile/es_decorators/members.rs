@@ -312,8 +312,19 @@ impl Lowering<'_> {
       self.instance.pending.push(run);
       self.instance.extra = Some(extra);
     }
-    for (index, member) in members.into_iter().enumerate() {
+    for (index, mut member) in members.into_iter().enumerate() {
       let saved_key = self.saved_keys.remove(&index);
+      let is_decorated = is_decorated(&member);
+      match &mut member {
+        ClassMember::AutoAccessor(AutoAccessor {
+          key: Key::Public(key), ..
+        }) => self.classes.unify_annotation(key),
+        ClassMember::ClassProp(prop) if is_decorated => self.classes.unify_annotation(&mut prop.key),
+        ClassMember::Method(method) if is_decorated || hides_methods[usize::from(method.is_static)] => {
+          self.classes.unify_annotation(&mut method.key);
+        }
+        _ => {}
+      }
       match member {
         ClassMember::AutoAccessor(accessor) => {
           let is_hidden = hides_methods[usize::from(accessor.is_static)];
@@ -468,22 +479,19 @@ impl Lowering<'_> {
     MemberKey { hidden, name }
   }
 
-  /// Another key for a method with this name. `const _method = _takeMethod(this, "_method", "name");` gets the method.
+  /// Another key for a method with this name. `const _method = _takeMethod(this, _methodKey, "name");` gets the method.
   fn hidden_method(&mut self, name: &Name, is_static: bool) -> (HiddenMethod, PropName) {
     let text = self.temporary_keys.method();
+    let text = self.classes.key_variable(text);
     let id = private_ident("_method");
-    let args = [
-      Self::target(is_static),
-      Str::from(text.clone()).into(),
-      name.arg(self.classes),
-    ];
+    let args = [Self::target(is_static), text.clone().into(), name.arg(self.classes)];
     let method = self.helper(Helper::TakeMethod, args);
     self.taken_methods.push((id.clone(), Some(method)));
-    let key = PropName::Ident(text.clone().into());
+    let key = computed(DUMMY_SP, text.clone().into());
     let first_key = if self.pending.is_movable() {
       key.clone()
     } else {
-      computed(DUMMY_SP, self.flush(Str::from(text).into()))
+      computed(DUMMY_SP, self.flush(text.into()))
     };
     (HiddenMethod { id, key }, first_key)
   }
