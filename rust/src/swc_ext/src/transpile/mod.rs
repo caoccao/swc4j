@@ -27,6 +27,7 @@ mod namespaces;
 mod options;
 mod output_syntax;
 mod possible_aliases;
+mod static_awaits;
 mod top_level_await;
 mod transpiler;
 mod var_decl_imports;

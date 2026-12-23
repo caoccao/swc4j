@@ -290,9 +290,11 @@ impl<'a> Symbols<'a> {
       if is_open {
         return None;
       }
-      // An object with numbers for its keys and a `length` counts as a list.
+      // An object with numbers for its keys and a `length` counts as a list. TypeScript first looks for an overload with
+      // the relation of subtypes, where `any` is no number, and `values(o: {}): any[]` is the next one.
       return match (numbers, self.explicit_property(scope, &"length".into())) {
         (Some(_), Property::Unknown) => None,
+        (Some(_), Property::Known(length)) if matches!(length.plain(), Type::Any) => Some(Type::Any),
         (Some(index), Property::Known(length)) if self.is_assignable(&length, &Type::Number)? => {
           self.declaration(|symbols| symbols.field(index))
         }

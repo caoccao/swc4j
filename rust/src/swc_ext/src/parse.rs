@@ -32,9 +32,10 @@ use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
+use crate::joined_awaits::JoinedAwaits;
 use crate::single_visits::SingleVisits;
 use crate::skipped_lines::fix_skipped_lines;
-use crate::tokens::{Captured, CapturingTokens, JoinedAwaits, TokenAndSpan, finish_tokens};
+use crate::tokens::{Captured, CapturingTokens, TokenAndSpan, finish_tokens};
 use crate::transpile::{NestedAwaitNames, has_invalid_code, has_top_level_await_name};
 use crate::type_only::is_type_only_declaration;
 use crate::{MediaType, ParsedComments};
@@ -418,19 +419,14 @@ impl Reading {
   }
 }
 
-/// The bodies of classes and types with a member `await` that `read_module()` finds.
+/// The bodies with a member `await` that only the errors of the parser tell about, see `JoinedAwaits`.
 const MAX_AWAIT_NAMES: usize = 32;
 
 /// The parser takes `await` at the end of a line for a name that ends its expression, although it is an operator in a
 /// module, and the next line can continue the expression in a script. Such code is read again.
 fn read(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens: bool) -> Reading {
   let reading = Reading::new(text, media_type, parse_mode, capture_tokens, None);
-  let has_name = || match &reading.output {
-    Ok(output) => has_top_level_await_name(&output.program),
-    Err(_) => true,
-  };
-  // The output of `.cts` files is a script.
-  if !reading.has_split_await || parse_mode == ParseMode::Script || media_type == MediaType::Cts || !has_name() {
+  if !reading.has_split_await || parse_mode == ParseMode::Script {
     return reading;
   }
   let is_module = reading.output.as_ref().is_ok_and(|output| output.program.is_module());
@@ -444,11 +440,18 @@ fn read(text: &str, media_type: MediaType, parse_mode: ParseMode, capture_tokens
       return reading;
     }
   }
+  // Functions have rules of their own for the name.
+  if reading
+    .output
+    .as_ref()
+    .is_ok_and(|output| !has_top_level_await_name(&output.program))
+  {
+    return reading;
+  }
   read_module(text, media_type, capture_tokens).unwrap_or(reading)
 }
 
-/// Reads a module in which the operand of `await` can follow on the next line. In `class A { await }` it is the name of
-/// a field, which ends there.
+/// Reads a module in which the operand of `await` can follow on the next line.
 fn read_module(text: &str, media_type: MediaType, capture_tokens: bool) -> Option<Reading> {
   let mut names = HashSet::new();
   loop {

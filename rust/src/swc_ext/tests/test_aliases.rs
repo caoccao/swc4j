@@ -2545,6 +2545,27 @@ fn test_alias_keys_with_index_signatures() {
       r#"interface A { [n: number]: "x"; length: number } declare const a: A; const k = Object.values(a)[0];"#,
       true,
     ),
+    // `any` is no subtype of `number`, so TypeScript takes the other overload.
+    (
+      r#"interface A { [n: number]: "x"; length: any } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length: any } declare const a: A; const k = Object.entries(a)[0][1];"#,
+      false,
+    ),
+    (
+      r#"interface A { [n: number]: "x"; length?: any } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface B { length: any | number } interface A extends B { [n: number]: "x" } declare const a: A; const k = Object.values(a)[0];"#,
+      false,
+    ),
+    (
+      r#"interface A { [s: string]: "x"; length: any } declare const a: A; const k = Object.values(a)[0];"#,
+      true,
+    ),
     (
       r#"interface A { [n: number]: "x"; length: 1 } declare const a: A; const k = Object.values(a)[0];"#,
       true,

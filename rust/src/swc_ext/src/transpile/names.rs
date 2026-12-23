@@ -106,6 +106,11 @@ impl HostNames {
     }
   }
 
+  /// Generated variables that have to keep their names.
+  pub fn keep(&mut self, ids: Vec<Id>) {
+    self.original.extend(ids);
+  }
+
   /// Use the original IDs to distinguish private decorator variables from source variables, including those declared inside functions.
   pub fn protect_decorators(&mut self, program: &mut Program) {
     let mut vars = PrivateVariables::default();
@@ -137,6 +142,7 @@ impl HostNames {
       host: self,
       visible: HashMap::new(),
       in_helper: false,
+      is_legacy: false,
       metadata: false,
       strict: is_module || has_use_strict(top_level_stmts(program)),
       conflicts: HashSet::new(),
@@ -245,6 +251,8 @@ struct HelperGlobals<'a> {
   /// The number of scopes around the current node that declare a name.
   visible: HashMap<Atom, usize>,
   in_helper: bool,
+  /// Whether the helper is one of the legacy decorators, which can work without `Reflect`.
+  is_legacy: bool,
   metadata: bool,
   strict: bool,
   conflicts: HashSet<Atom>,
@@ -333,6 +341,27 @@ fn head_names(head: &ForHead) -> Vec<Id> {
   }
 }
 
+/// `{ apply: (() => {}).call.bind((() => {}).apply) }`, which is what the helpers need of `Reflect`.
+fn reflect_literal() -> Expr {
+  let method = |name: &str| {
+    let function = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::FunctionBody(Default::default())),
+      ..Default::default()
+    };
+    Expr::from(function).make_member(name.into())
+  };
+  let bind = method("call").make_member("bind".into());
+  let apply = KeyValueProp {
+    key: PropName::Ident("apply".into()),
+    value: Box::new(bind.as_call(DUMMY_SP, vec![method("apply").as_arg()])),
+  };
+  ObjectLit {
+    span: DUMMY_SP,
+    props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(apply)))],
+  }
+  .into()
+}
+
 impl VisitMut for HelperGlobals<'_> {
   fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
     match &mut *arrow.body {
@@ -417,8 +446,12 @@ impl VisitMut for HelperGlobals<'_> {
       "Boolean" => true.into(),
       "Function" => ObjectLit::default().make_member("constructor".into()).into(),
       "Reflect" => {
-        // Reflection is optional. Fall back to the helper's own decorator loop.
-        *expr = *Expr::undefined(DUMMY_SP);
+        *expr = if self.is_legacy {
+          // Reflection is optional. Fall back to the helper's own decorator loop.
+          *Expr::undefined(DUMMY_SP)
+        } else {
+          reflect_literal()
+        };
         return;
       }
       "Map" | "Symbol" | "Error" | "TypeError" | "BigInt" => {
@@ -442,6 +475,7 @@ impl VisitMut for HelperGlobals<'_> {
   fn visit_mut_fn_decl(&mut self, decl: &mut FnDecl) {
     let parent = self.in_helper;
     self.in_helper |= decl.ident.ctxt == self.helper;
+    self.is_legacy = decl.ident.sym.starts_with("_ts_");
     decl.visit_mut_children_with(self);
     self.in_helper = parent;
   }

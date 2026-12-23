@@ -18,8 +18,9 @@
 //! Lowers the decorators and the `accessor` members of the current decorators proposal, as TypeScript 5 does.
 //!
 //! The transform runs after type erasure, so that aliases, namespaces and exports only see ordinary classes. Everything
-//! that a class evaluates stays in the class, where it has its order, its `this`, its private names and the name of the
-//! class without a value. The keys evaluate the decorators, or the first static block does if nobody can notice:
+//! that a class evaluates stays in the class, where it has its order, its `this`, its private names, strict mode and the
+//! name of the class without a value. The keys evaluate the decorators, or the first static block does if nobody can
+//! notice:
 //!
 //! ```js
 //! class C { @d m() {} [k()] = 1; @e() x = 2; }
@@ -42,16 +43,45 @@
 //! })();
 //! ```
 //!
-//! The function gives each evaluation of the class its own variables. A decorator of a class can replace it, so the
-//! static fields and blocks of such a class become a method that runs for the final class, and the name of the class is a
-//! constant with that value.
+//! The function gives each evaluation of the class its own variables. It waits or yields if the keys of the class do.
+//!
+//! The name of a class has no value until all decorators ran, and a decorator of a class can replace it. If the class
+//! can notice that, the name becomes a constant after the class, and the static fields and blocks run after it:
+//!
+//! ```js
+//! @d class C { static x = 1; static { f(C); } }
+//! // becomes
+//! let C = (() => {
+//!   let _class, _static, _static1, _classDecorators = [void 0, d], _classExtra = [];
+//!   ({ "C": class {
+//!     static {
+//!       const _metadata = _createMetadata(this);
+//!       _class = _applyDecorators(this, "C", "class", _classDecorators, _metadata, _classExtra);
+//!       _defineMetadata(_class, _metadata);
+//!       _static = class extends _returnObject { x = 1; };
+//!       _static1 = this.#_static;
+//!     }
+//!     static #_static() { { f(C); } }
+//!   } })["C"];
+//!   const C = _class;
+//!   new _static(C);
+//!   _call(_static1, C);
+//!   _runInitializers(C, _classExtra);
+//!   return C;
+//! })();
+//! ```
 
 mod class;
+mod constructor;
 mod expressions;
-mod finish;
+mod function;
 mod helpers;
 mod members;
+mod receivers;
 mod scan;
+mod statics;
 mod transform;
 
-pub(super) use transform::transform;
+pub(super) use expressions::{gets_name, literal_key, with_name};
+pub(super) use scan::is_lowered;
+pub(super) use transform::{Settings, transform};

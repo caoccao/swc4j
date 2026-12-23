@@ -30,28 +30,34 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Helper {
   ApplyDecorators,
+  Call,
   CreateMetadata,
-  DefineField,
   DefineMetadata,
   DefineMethod,
   HiddenKey,
   ReturnObject,
   RunInitializers,
+  SetName,
   TakeMethod,
+  ToKey,
+  WithSuper,
 }
 
 impl Helper {
   fn name(self) -> &'static str {
     match self {
       Self::ApplyDecorators => "_applyDecorators",
+      Self::Call => "_call",
       Self::CreateMetadata => "_createMetadata",
-      Self::DefineField => "_defineField",
       Self::DefineMetadata => "_defineMetadata",
       Self::DefineMethod => "_defineMethod",
       Self::HiddenKey => "_hiddenKey",
       Self::ReturnObject => "_returnObject",
       Self::RunInitializers => "_runInitializers",
+      Self::SetName => "_setName",
       Self::TakeMethod => "_takeMethod",
+      Self::ToKey => "_toKey",
+      Self::WithSuper => "_withSuper",
     }
   }
 }
@@ -116,14 +122,17 @@ fn test_helpers() {
   use Helper::*;
   let helpers = [
     ApplyDecorators,
+    Call,
     CreateMetadata,
-    DefineField,
     DefineMetadata,
     DefineMethod,
     HiddenKey,
     ReturnObject,
     RunInitializers,
+    SetName,
     TakeMethod,
+    ToKey,
+    WithSuper,
   ];
   assert_eq!(FUNCTIONS.len(), helpers.len());
   assert!(helpers.iter().all(|helper| FUNCTIONS.contains_key(helper.name())));

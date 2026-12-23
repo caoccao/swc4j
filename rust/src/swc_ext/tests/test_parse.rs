@@ -554,6 +554,14 @@ fn test_await_names_before_line_breaks() {
         "export const r = (await|/a/g).source;",
         "export const r = (await /a/g).source;",
       ),
+      (
+        "export const r = { a: await|p, m() { return { await|() {}, b: 1 }; } };",
+        "a: await p,",
+      ),
+      (
+        "if (a) { await|p } export const r = class extends (await|q) { [await|k] = 1 };",
+        "if (a) { await p; } export const r = class extends (await q) { [await k] = 1; };",
+      ),
     ] {
       let code = code.replace('|', line_break);
       for capture_tokens in [false, true] {
@@ -562,6 +570,10 @@ fn test_await_names_before_line_breaks() {
       }
     }
     // The members of types have no value either.
+    let members = "(class A extends B.C { await|x = 1 }); ".repeat(100);
+    let code = format!("{members}export const r = await|p;").replace('|', line_break);
+    let js = run("a.mjs", MediaType::Mjs, &code, false).unwrap();
+    assert!(js.ends_with("export const r = await p;"), "{js}");
     let code =
       "interface I { await|x: 1; y: { await|z: 1 } } type T = { await|w: 1 }; export const r = await|(p as I);";
     let js = run("a.mts", MediaType::Mts, &code.replace('|', line_break), false);
@@ -575,6 +587,23 @@ fn test_await_names_before_line_breaks() {
       ("f(await|(1), 2);", "f(await(1), 2);"),
       ("await|f();", "await; f();"),
       ("class A { await|x = 1 }", "class A { await; x = 1; }"),
+      // The name can also belong to a function.
+      (
+        "function f(await) { return await|(42); }",
+        "function f(await) { return await(42); }",
+      ),
+      (
+        "() => { const await = [1]; return await|[0]; };",
+        "()=>{ const await = [ 1 ]; return await[0]; };",
+      ),
+      (
+        "class A { m(await) { return await|`a`; } }",
+        "class A { m(await) { return await`a`; } }",
+      ),
+      (
+        "async () => ({ m(await) { return await|(1); }, n: await|(1) });",
+        "async ()=>({ m (await) { return await(1); }, n: await 1 });",
+      ),
     ] {
       let code = code.replace('|', line_break);
       for capture_tokens in [false, true] {
@@ -584,5 +613,33 @@ fn test_await_names_before_line_breaks() {
         }
       }
     }
+  }
+}
+
+/// The output of a `.cts` file can also be a module.
+#[test]
+fn test_await_before_line_breaks_in_cts() {
+  let run = |code: &str, module_kind| {
+    let source = parse_text("a.cts", MediaType::Cts, code, false).unwrap();
+    let options = TranspileOptions {
+      module_kind: Some(module_kind),
+      ..Default::default()
+    };
+    let emit = EmitOptions {
+      inline_sources: false,
+      remove_comments: false,
+      source_map: SourceMapOption::None,
+    };
+    let output = source.transpile(&options, &emit);
+    output.map_or_else(|error| format!("error: {error}"), |output| output.text)
+  };
+  for (code, one_line) in [
+    ("export const r = await\n  (42);", "export const r = await (42);"),
+    ("f(await\n  p); export {};", "f(await p); export {};"),
+  ] {
+    let js = run(code, ModuleKind::Esm);
+    assert!(js.contains("await") && !js.starts_with("error: "), "{code}\n{js}");
+    assert_eq!(run(one_line, ModuleKind::Esm).lines().next(), js.lines().next());
+    assert!(run(code, ModuleKind::Cjs).starts_with("error: "), "{code}");
   }
 }

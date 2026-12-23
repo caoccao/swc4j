@@ -316,6 +316,139 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testEnvironmentOfClassesWithEcmaDecorators() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
+        String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; const d = () => {}; "
+                + "const attempt = f => { try { return f(); } catch (e) { return e.name; } }; "
+                + "const drain = (i, value) => { let r; do { r = i.next(value); } while (!r.done); return r.value; };\n";
+        Map<String, String> codes = SimpleMap.of(
+                // A key can evaluate the same class again.
+                "const make = k => ({ [k]: class { @d x; static y = k ? make(0) : 1; } }); "
+                        + "const o = make(1); [o[1].name, o[1].y[0].name];",
+                "1,0",
+                // A static method replaces the name of a class.
+                "@d class C { static name() { return 42; } } C.name();",
+                "42",
+                "let seen; @(v => { seen = v.name; }) class C { static get name() { return 42; } } class A { @d x = class { static name() { return 1; } }; } "
+                        + "[seen, C.name, new A().x.name()];",
+                "42,42,1",
+                // The name of a class has no value while any decorator runs, and is a constant afterwards.
+                "let later; const seen = attempt(() => { class C { @(() => { later = () => C; C; }) m() {} } }); [seen, attempt(later)];",
+                "ReferenceError,ReferenceError",
+                "let f; class C { @((v, c) => { f = () => C; c.addInitializer(function () { l(this === C); }); }) static m() {} "
+                        + "static x = l('x' + (C === this)); static #y = l('y'); static { l('z'); } write() { C = 1; } } "
+                        + "const old = C; C = 0; [f() === old, attempt(() => new old().write()), log];",
+                "true,TypeError,true,xtrue,y,z",
+                "@d class C { static get() { return eval('C'); } static x = eval('typeof C'); } const old = C; C = 0; "
+                        + "[old.get() === old, old.x];",
+                "true,function",
+                // Everything that can wait or yield stays in the class.
+                "function* f() { let read; class C { @d [(read = () => C, yield 42)]() {} } const old = C; C = 0; return read() === old; } "
+                        + "drain(f(), 'm');",
+                "true",
+                "class B { #x = 1; *g() { @d class A extends (l(this.#x), Object) { #x; [yield 42]() {} } return A.name; } } "
+                        + "[drain(new B().g(), 'm'), log];",
+                "A,1",
+                "class B { #x = 1; *g() { class A extends Object { #y; @(l([typeof this, arguments.length, super.toString.name]), d) "
+                        + "[(l(eval('arguments[0]')), yield)]() {} } } } drain(new B().g(5), 'm'); log;",
+                "object,1,toString,5",
+                "const k = 'C'; function* g() { return { [k]: class { accessor [yield 0] } }[k].name; } drain(g(), 'x');",
+                "C",
+                "function* g() { return { [yield]: @d class { [yield]() {} } }.x; } const C = drain(g(), 'x'); "
+                        + "[C.name, Object.getOwnPropertyNames(C.prototype)];",
+                "x,constructor,x",
+                "(async () => { class C { @(await 1, d) static then() { l('called'); } } l(C.name); })(); log;",
+                "C",
+                "(async function () { class C { @d static async [(l(this.y), await 1, 'x')]() { return this.name; } } l(await C.x()); }).call({ y: 2 }); log;",
+                "2,C",
+                // Direct eval keeps its environment.
+                "(function () { let value; class C { @((value = eval('arguments[0]'), d)) x; } return value; })(42);",
+                "42",
+                "[() => { @d class C { static x = eval('arguments.length'); } }, () => { @d class C { static { eval('arguments'); } } }, "
+                        + "() => { @d class C { static #x = eval('arguments'); } }].map(attempt);",
+                "SyntaxError,SyntaxError,SyntaxError",
+                "class B { static s = 1; } @d class C extends B { static x = eval('super.s + 1'); static #y = eval('this.x + 1'); "
+                        + "static { l(eval('var z = 1; z + this.x')); } static y() { return this.#y; } } [C.x, C.y(), log];",
+                "2,3,3",
+                "class C extends Object { @((v, c) => { c.addInitializer(() => l('init')); }) x = 42; constructor() { eval('super()'); } } new C(); log;",
+                "init",
+                "class P { constructor() { return P.only ??= {}; } } class C extends P { @((v, c) => { c.addInitializer(() => l('init')); }) m() {} "
+                        + "constructor() { (() => super())(); } } new C(); new C(); log;",
+                "init,init",
+                // A decorator is evaluated as a reference.
+                "let n = 0; attempt(() => { class A { @(null?.[n++]) x; } }); n;",
+                "0",
+                "attempt(() => { class A { @(({})?.x.y) x; [(l(1), 'b')]() {} } }); log;",
+                "",
+                "const a = { get b() { l('b'); return { c() { l(this.x); }, x: 1 }; } }; class A { @(a?.b.c) x; @(a.b?.c) y; @(a?.b['c']) z; } log;",
+                "b,b,b,1,1,1",
+                "const a = { f() { l(this === a); return { x: 2, d() { l(this.x); } }; } }; class A { @(a.f?.().d) x; @(a?.f().d) y; } log;",
+                "true,true,2,2",
+                "const a = null; [() => { class A { @(a?.b.c) x; } }, () => { class A { @(a?.b?.().c) x; } }].map(attempt);",
+                "TypeError,TypeError",
+                // The helpers do not depend on properties of the program.
+                "let n = 0; function f() { n++; } f.call = f.apply = null; @f class A {} n;",
+                "1",
+                "attempt(() => { @({ call() {} }) class A {} });",
+                "TypeError",
+                "const f = () => 42; f.call = () => 0; class C { @(() => f) x = 1; @(() => ({ get: f })) accessor #y; @(() => f) get #z() {} "
+                        + "@((v, c) => { c.addInitializer(f); }) m() {} read() { return [this.x, this.#y, this.#z]; } } new C().read();",
+                "42,42,42",
+                "Object.defineProperty(Object.prototype, 'access', { value: 0 }); "
+                        + "Object.defineProperty(Object.prototype, 'name', { set() {} }); Object.prototype.get = 1; "
+                        + "class A { @((v, c) => { l(c.name); l(typeof c.access); }) x() {} x() { return 1; } } delete Object.prototype.get; [log, new A().x()];",
+                "x,object,1",
+                // Any object can have the name of a global one.
+                "const f = v => { l(v()); }; { const Symbol = { a: 'x', b: 'x' }; class C { @f [Symbol.a]() { return 1; } @f [Symbol.b]() { return 2; } } } log;",
+                "1,2",
+                // A key is converted once, as in any class.
+                "const key = value => ({ [Symbol.toPrimitive](hint) { l(hint); return value; } }); class C { @d [key(null)]() {} "
+                        + "@d static [Object.assign(() => {}, key(1))] = 1; } [Object.getOwnPropertyNames(C.prototype), C[1], log];",
+                "constructor,null,1,string,string",
+                "class C { @d [{ [Symbol.toPrimitive]: null, toString: () => 'x' }] = 1; } attempt(() => { class A { @d [{ [Symbol.toPrimitive]: () => d }]() {} } }) + new C().x;",
+                "TypeError1",
+                // The metadata only comes from a base class, and has the same key all the time.
+                "const key = Symbol(); Symbol.metadata = key; @((v, c) => { c.metadata.x = 42; delete Symbol.metadata; }) class C {} [C[key].x, 'undefined' in C];",
+                "42,false",
+                "Symbol.metadata = Symbol(); Function.prototype[Symbol.metadata] = { x: 42 }; const f = (v, c) => { l(c.metadata.x); }; "
+                        + "@f class A {} @f class B extends null {} @((v, c) => { c.metadata.x = 1; }) class C {} @f class D extends C {} log;",
+                "undefined,undefined,1",
+                "const names = []; const f = (v, { access: { get, set, has } }) => { names.push([get, set, has].map(f => f.name + f.length)); }; "
+                        + "class C { @f x; @f #y; } names;",
+                "1,2,has1,1,2,has1",
+                // The arguments of an implicit constructor do not depend on the iterator of arrays.
+                "class B { constructor(x) { l(x); } } class C extends B { @d m() {} } const old = Array.prototype[Symbol.iterator]; "
+                        + "Array.prototype[Symbol.iterator] = null; try { new C(42); } finally { Array.prototype[Symbol.iterator] = old; } log;",
+                "42",
+                // The variable `await` has the rules of a script.
+                "let await = 42; @d class C { static f = () => await; static x = await; static { this.y = () => await; } } "
+                        + "class A { @d static x = await; static #y = [await]; static f() { return this.#y; } } "
+                        + "[C.f(), C.x, C.y(), A.x, A.f()];",
+                "42,42,42,42,42");
+        for (var entry : codes.entrySet()) {
+            String js = swc4j.transpile(prefix + entry.getKey(), options).getCode();
+            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                v8Runtime.getGlobalObject().set("code", js);
+                v8Runtime.getExecutor("globalThis.result = (0, eval)(code);").executeVoid();
+                v8Runtime.await();
+                String result = v8Runtime.getExecutor("JSON.stringify([result]).replace(/[\"\\[\\] ]/g, '')").executeString();
+                assertThat(result).as(js).isEqualTo(entry.getValue());
+            }
+        }
+        // The output of the invalid classes would be valid.
+        for (String code : List.of(
+                "@d class C { static #a; #a; }",
+                "class C { @d #a() {} set #a(v) {} }",
+                "class C { @d get constructor() {} [k]() {} }",
+                "@d class C { static prototype = 1; }",
+                "@d class C { static \\u0023x = 1; }")) {
+            assertThatThrownBy(() -> swc4j.transpile(prefix + code, options)).as(code)
+                    .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("SyntaxError");
+        }
+    }
+
+    @Test
     public void testHtmlCommentWithCaptureTokens() throws Swc4jCoreException {
         // The literals and templates after a comment keep their own text, with or without tokens.
         String code = "<!--c\n`hello`;\n<!--c\n\"a\";\nx\n--> c\n`b${x\n<!-- c\n}c`;\ny = <!--c\n/d/g;";

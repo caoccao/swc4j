@@ -33,10 +33,12 @@ use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::find_pat_ids;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
+use super::es_decorators::is_lowered;
 use super::jsx::has_use_strict;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::emit_literals::is_bare_base;
 use crate::parse::ParsedSourceInner;
+use crate::skipped_lines::skip_space;
 
 /// The output of the transforms.
 pub(super) struct Output {
@@ -58,17 +60,19 @@ impl Output {
   }
 }
 
-/// The parentheses that SWC does not print.
+/// What the output still needs, so that all engines accept it.
 #[derive(Default)]
-pub(super) struct MissingParens {
-  /// Around a base class such as `() => {}`.
+pub(super) struct Repairs {
+  /// Parentheses around a base class such as `() => {}`.
   pub base_classes: bool,
-  /// Around the variable `let` at the start of a statement or a loop head.
+  /// A function around the variable `await` in the value of a static field.
+  pub static_awaits: bool,
+  /// Parentheses around the variable `let` at the start of a statement or a loop head.
   pub variables: bool,
 }
 
 /// Fails if no JavaScript engine accepts the program.
-pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<MissingParens, ParseDiagnosticsError> {
+pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<Repairs, ParseDiagnosticsError> {
   let Output {
     program,
     is_module,
@@ -85,7 +89,7 @@ pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<Missi
   if let Some(error) = source.diagnostics.iter().find(is_misplaced) {
     return Err(ParseDiagnosticsError(vec![error.clone()]));
   }
-  let mut syntax = Syntax::new(program, *is_module);
+  let mut syntax = Syntax::new(program, *is_module, &source.text);
   program.visit_with(&mut syntax);
   if syntax.has_await {
     for id in std::mem::take(&mut syntax.await_names) {
@@ -93,8 +97,31 @@ pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<Missi
     }
   }
   let is_module = syntax.is_module;
-  let Some((span, error)) = syntax.errors.into_iter().min_by_key(|(span, _)| span.lo) else {
-    return Ok(syntax.missing_parens);
+  report(syntax.errors, is_module, *loads_runtime, source)?;
+  Ok(syntax.repairs)
+}
+
+/// Fails if a class that the transform of the decorators changes is invalid.
+pub(super) fn check_lowered_classes(
+  program: &Program,
+  is_module: bool,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
+  let mut syntax = Syntax::new(program, is_module, &source.text);
+  syntax.lowered = Some(vec![]);
+  program.visit_with(&mut syntax);
+  report(syntax.lowered.unwrap_or_default(), syntax.is_module, false, source)
+}
+
+/// Fails with the first error.
+fn report(
+  errors: Vec<(Span, Invalid)>,
+  is_module: bool,
+  loads_runtime: bool,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
+  let Some((span, error)) = errors.into_iter().min_by_key(|(span, _)| span.lo) else {
+    return Ok(());
   };
   let kind = match error {
     Invalid::Expression => {
@@ -107,7 +134,7 @@ pub(super) fn check(output: &Output, source: &ParsedSourceInner) -> Result<Missi
       DiagnosticKind::Syntax(SyntaxError::TS1109)
     }
     Invalid::Syntax(message) => DiagnosticKind::Invalid(message.into()),
-    Invalid::InModule(feature) if *loads_runtime => DiagnosticKind::ScriptOnly {
+    Invalid::InModule(feature) if loads_runtime => DiagnosticKind::ScriptOnly {
       feature,
       // Without an import, the runtime is loaded with `await import()`.
       is_module,
@@ -291,6 +318,17 @@ fn first_operand(expr: &Expr) -> Option<&Expr> {
   })
 }
 
+/// The call of `import()` that a callee starts with.
+fn first_import(mut callee: &Expr) -> Option<Span> {
+  loop {
+    callee = match callee {
+      Expr::Call(call) if call.callee.is_import() => return Some(call.span),
+      Expr::Paren(paren) => &paren.expr,
+      callee => first_operand(callee)?,
+    };
+  }
+}
+
 /// Whether the text of an expression starts with the variable `let`, and with `let[` if `in_bracket` is set.
 fn starts_with_let(mut expr: &Expr, in_bracket: bool) -> bool {
   loop {
@@ -448,6 +486,8 @@ struct Context {
   has_new_target: bool,
   /// Whether `yield` is not a name outside of strict mode.
   in_generator: bool,
+  /// Whether this is the value of a static field, outside of the functions in it.
+  in_static_field: bool,
   strictness: Strictness,
   /// Whether `super()` and `super.x` are possible.
   super_call: bool,
@@ -473,23 +513,29 @@ struct Scope {
   names: HashMap<Atom, Declaration>,
 }
 
-struct Syntax {
+struct Syntax<'a> {
   /// The names `await` that are only invalid if something awaits at the top level.
   await_names: Vec<Ident>,
   context: Context,
   errors: Vec<(Span, Invalid)>,
   has_await: bool,
+  /// Whether the source has a backslash.
+  has_escapes: bool,
   is_module: bool,
   /// The labels around the current position in the same function, and whether each of them belongs to a loop.
   labels: Vec<(Atom, bool)>,
-  missing_parens: MissingParens,
+  /// The errors in the classes that the transform of the decorators changes, if only they count.
+  lowered: Option<Vec<(Span, Invalid)>>,
+  repairs: Repairs,
   /// The private names of the classes around the current position.
   privates: Vec<HashSet<Atom>>,
   scopes: Vec<Scope>,
+  /// The source.
+  text: &'a str,
 }
 
-impl Syntax {
-  fn new(program: &Program, is_module: bool) -> Self {
+impl<'a> Syntax<'a> {
+  fn new(program: &Program, is_module: bool, text: &'a str) -> Self {
     let (is_module, is_strict) = match program {
       Program::Module(module) => (
         is_module || module.body.iter().any(ModuleItem::is_module_decl),
@@ -515,21 +561,25 @@ impl Syntax {
         has_arguments: true,
         has_new_target: !is_module,
         in_generator: false,
+        in_static_field: false,
         strictness,
         super_call: false,
         super_member: false,
       },
       errors: vec![],
       has_await: false,
+      has_escapes: text.contains('\\'),
       is_module,
       labels: vec![],
-      missing_parens: MissingParens::default(),
+      lowered: None,
+      repairs: Repairs::default(),
       privates: vec![],
       scopes: vec![Scope {
         // The functions of a module are lexical declarations.
         is_function: !is_module,
         ..Default::default()
       }],
+      text,
     }
   }
 
@@ -551,11 +601,28 @@ impl Syntax {
     self.errors.push((id.span, Invalid::InModule(feature)));
   }
 
-  /// An escape sequence can put any character into a name.
+  /// An escape sequence can put any character into a name. The parser also accepts invalid ones such as `\u{1_61}`.
   fn check_name(&mut self, name: &Atom, span: Span) {
+    // The position of a generated name can be the one of other code.
+    let raw = self
+      .text
+      .get(span_to_range(span))
+      .filter(|_| self.has_escapes)
+      .unwrap_or_default();
+    let is_raw = |c: char| matches!(c, '\\' | '{' | '}' | '#') || Ident::is_valid_continue(c);
+    let raw = &raw[..raw.find(|c| !is_raw(c)).unwrap_or(raw.len())];
+    if has_invalid_escape(raw) {
+      return self.add(span, INVALID_ESCAPE);
+    }
     let mut chars = name.chars();
     if !chars.next().is_some_and(Ident::is_valid_start) || !chars.all(Ident::is_valid_continue) {
       self.add(span, format!("'{}' is not a valid name", name.escape_debug()));
+    }
+  }
+
+  fn export_name(&mut self, name: &ModuleExportName) {
+    if let ModuleExportName::Ident(id) = name {
+      self.check_name(&id.sym, id.span);
     }
   }
 
@@ -702,6 +769,7 @@ impl Syntax {
       has_arguments: true,
       has_new_target: true,
       in_generator: is_generator,
+      in_static_field: false,
       strictness,
       super_call: false,
       super_member: false,
@@ -778,9 +846,10 @@ impl Syntax {
   }
 
   /// The value of a field runs like a method.
-  fn initializer(&mut self, value: &Option<Box<Expr>>) {
+  fn initializer(&mut self, value: &Option<Box<Expr>>, is_static: bool) {
     let context = Context {
       has_arguments: false,
+      in_static_field: is_static,
       super_member: true,
       ..self.function_context(false, false, self.context.strictness)
     };
@@ -868,7 +937,7 @@ impl Syntax {
   }
 }
 
-impl Visit for Syntax {
+impl Visit for Syntax<'_> {
   noop_visit_type!();
 
   fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
@@ -884,6 +953,7 @@ impl Visit for Syntax {
       can_continue: false,
       can_return: true,
       in_generator: false,
+      in_static_field: false,
       strictness: self.strictness_of(stmts),
       ..self.context
     };
@@ -894,6 +964,7 @@ impl Visit for Syntax {
         self.context.await_name
       },
       in_generator: self.context.in_generator,
+      in_static_field: self.context.in_static_field,
       ..context
     };
     let params = arrow.params.iter().collect();
@@ -914,7 +985,7 @@ impl Visit for Syntax {
       self.member_name(key, accessor.is_static, false);
       key.visit_with(self);
     }
-    self.initializer(&accessor.value);
+    self.initializer(&accessor.value, accessor.is_static);
   }
 
   fn visit_await_expr(&mut self, expr: &AwaitExpr) {
@@ -991,8 +1062,14 @@ impl Visit for Syntax {
   }
 
   fn visit_class(&mut self, class: &Class) {
+    if let Some(lowered) = self.lowered.take_if(|_| is_lowered(class)) {
+      let outer = std::mem::replace(&mut self.errors, lowered);
+      self.visit_class(class);
+      self.lowered = Some(std::mem::replace(&mut self.errors, outer));
+      return;
+    }
     class.decorators.visit_with(self);
-    self.missing_parens.base_classes |= class.super_class.as_deref().is_some_and(is_bare_base);
+    self.repairs.base_classes |= class.super_class.as_deref().is_some_and(is_bare_base);
     self.with_context(self.class_context(), |this| {
       class.super_class.visit_with(this);
       let names = this.private_names(class);
@@ -1039,7 +1116,7 @@ impl Visit for Syntax {
     prop.decorators.visit_with(self);
     self.member_name(&prop.key, prop.is_static, false);
     prop.key.visit_with(self);
-    self.initializer(&prop.value);
+    self.initializer(&prop.value, prop.is_static);
   }
 
   fn visit_continue_stmt(&mut self, stmt: &ContinueStmt) {
@@ -1083,7 +1160,7 @@ impl Visit for Syntax {
 
   /// `let [` starts a declaration.
   fn visit_expr_stmt(&mut self, stmt: &ExprStmt) {
-    self.missing_parens.variables |= starts_with_let(&stmt.expr, true);
+    self.repairs.variables |= starts_with_let(&stmt.expr, true);
     stmt.visit_children_with(self);
   }
 
@@ -1126,7 +1203,7 @@ impl Visit for Syntax {
         self.add(decl.init.span(), format!("{feature} is not allowed after a pattern"));
       }
     }
-    self.missing_parens.variables |= head_starts_with_let(&stmt.left, true);
+    self.repairs.variables |= head_starts_with_let(&stmt.left, true);
     self.with_scope(false, |this| {
       stmt.left.visit_with(this);
       stmt.right.visit_with(this);
@@ -1135,7 +1212,7 @@ impl Visit for Syntax {
   }
 
   fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
-    self.missing_parens.variables |= head_starts_with_let(&stmt.left, false);
+    self.repairs.variables |= head_starts_with_let(&stmt.left, false);
     if stmt.is_await {
       self.awaits(stmt.span);
     }
@@ -1148,7 +1225,7 @@ impl Visit for Syntax {
 
   fn visit_for_stmt(&mut self, stmt: &ForStmt) {
     if let Some(VarDeclOrExpr::Expr(init)) = &stmt.init {
-      self.missing_parens.variables |= starts_with_let(init, true);
+      self.repairs.variables |= starts_with_let(init, true);
     }
     self.with_scope(false, |this| {
       stmt.init.visit_with(this);
@@ -1168,7 +1245,8 @@ impl Visit for Syntax {
     match id.sym.as_str() {
       "arguments" if !self.context.has_arguments => self.add(id.span, "A field and a static block have no 'arguments'"),
       "await" => match self.context.await_name {
-        AwaitName::Allowed => {}
+        // V8 does not allow this variable, although it is valid in a script.
+        AwaitName::Allowed => self.repairs.static_awaits |= self.context.in_static_field,
         AwaitName::Reserved if self.is_module => self.reserved_name(id),
         AwaitName::Reserved => self.add(id.span, "The name 'await' is not allowed here"),
         AwaitName::TopLevel => self.await_names.push(id.clone()),
@@ -1204,6 +1282,12 @@ impl Visit for Syntax {
   fn visit_import_decl(&mut self, import: &ImportDecl) {
     self.attributes(import.with.as_deref());
     for specifier in &import.specifiers {
+      if let ImportSpecifier::Named(ImportNamedSpecifier {
+        imported: Some(name), ..
+      }) = specifier
+      {
+        self.export_name(name);
+      }
       let id = specifier.local();
       self.target(id);
       self.declare(id, Declaration::Lexical);
@@ -1218,6 +1302,13 @@ impl Visit for Syntax {
 
   /// A name in JSX can have hyphens.
   fn visit_jsx_attr_name(&mut self, _: &JSXAttrName) {}
+
+  /// A string in JSX has no escape sequences.
+  fn visit_jsx_attr_value(&mut self, value: &JSXAttrValue) {
+    if !matches!(value, JSXAttrValue::Str(_)) {
+      value.visit_children_with(self);
+    }
+  }
 
   /// The name of an element is a string or was already checked.
   fn visit_jsx_element_name(&mut self, _: &JSXElementName) {}
@@ -1260,15 +1351,32 @@ impl Visit for Syntax {
   fn visit_named_export(&mut self, export: &NamedExport) {
     self.attributes(export.with.as_deref());
     for specifier in &export.specifiers {
-      if let ExportSpecifier::Named(ExportNamedSpecifier {
-        orig: ModuleExportName::Ident(id),
-        ..
-      }) = specifier
-        && export.src.is_none()
-      {
-        id.visit_with(self);
+      match specifier {
+        ExportSpecifier::Default(specifier) => self.check_name(&specifier.exported.sym, specifier.exported.span),
+        ExportSpecifier::Named(ExportNamedSpecifier { orig, exported, .. }) => {
+          if let ModuleExportName::Ident(id) = orig
+            && export.src.is_none()
+          {
+            id.visit_with(self);
+          }
+          self.export_name(orig);
+          exported.iter().for_each(|name| self.export_name(name));
+        }
+        ExportSpecifier::Namespace(specifier) => self.export_name(&specifier.name),
       }
     }
+  }
+
+  /// `new import("m")` needs parentheses around the call, which the output always has.
+  fn visit_new_expr(&mut self, new: &NewExpr) {
+    if let Some(import) = first_import(&new.callee) {
+      let start = span_to_range(new.span).start + "new".len();
+      let next = self.text.get(start..).map(|text| start + skip_space(text, 0));
+      if next == Some(span_to_range(import).start) {
+        self.add(import, "'new' cannot be used with import()");
+      }
+    }
+    new.visit_children_with(self);
   }
 
   fn visit_number(&mut self, number: &Number) {
@@ -1322,7 +1430,7 @@ impl Visit for Syntax {
 
   fn visit_private_prop(&mut self, prop: &PrivateProp) {
     prop.decorators.visit_with(self);
-    self.initializer(&prop.value);
+    self.initializer(&prop.value, prop.is_static);
   }
 
   fn visit_return_stmt(&mut self, stmt: &ReturnStmt) {

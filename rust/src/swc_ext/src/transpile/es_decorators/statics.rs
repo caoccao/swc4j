@@ -1,0 +1,342 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! The static code of a class that waits until the class has its name, which is after all decorators ran. A decorator can
+//! even replace the class.
+//!
+//! The fields become the ones of another class, whose constructor returns the final class. So they keep their keys, and
+//! their values have the same `this` and the same rules as before.
+
+use swc_common::DUMMY_SP;
+use swc_common::util::take::Take;
+use swc_ecma_ast::*;
+use swc_ecma_utils::ExprFactory;
+use swc_ecma_visit::VisitWith;
+
+use super::class::{Lowering, SUPER, private_ident, private_method};
+use super::expressions::{assign, call, computed, sequence, this};
+use super::helpers::Helper;
+use super::scan::{OuterCode, PrivateNames};
+use crate::type_only::HoistedVars;
+
+/// A part of the static code, in the order of the source.
+enum Part {
+  /// The statements of static blocks.
+  Blocks(Vec<Stmt>),
+  /// Public fields.
+  Fields(Vec<ClassMember>),
+  /// The initializers that a decorator added to the field before them.
+  Initializers(Ident),
+  /// A private field, which has to work for the code of the original class.
+  Private(PrivateName, Option<Expr>),
+}
+
+#[derive(Default)]
+pub(super) struct LateStatics(Vec<Part>);
+
+impl LateStatics {
+  /// The initializers that nothing else runs yet.
+  pub fn take_initializers(&mut self) -> Option<Ident> {
+    match self.0.pop() {
+      Some(Part::Initializers(id)) => Some(id),
+      Some(part) => {
+        self.0.push(part);
+        None
+      }
+      None => None,
+    }
+  }
+
+  pub fn add_block(&mut self, block: StaticBlock) {
+    let mut vars = HoistedVars(vec![]);
+    block.body.stmts.visit_with(&mut vars);
+    let stmts = block.body.stmts;
+    let stmt = if vars.0.is_empty() {
+      BlockStmt {
+        span: block.span,
+        stmts,
+        ..Default::default()
+      }
+      .into()
+    } else {
+      // Its variables need a function.
+      call(function(stmts), []).into_stmt()
+    };
+    match self.0.last_mut() {
+      Some(Part::Blocks(stmts)) => stmts.push(stmt),
+      _ => self.0.push(Part::Blocks(vec![stmt])),
+    }
+  }
+
+  pub fn add_field(&mut self, field: ClassProp) {
+    let field = ClassMember::ClassProp(ClassProp {
+      is_static: false,
+      ..field
+    });
+    match self.0.last_mut() {
+      Some(Part::Fields(fields)) => fields.push(field),
+      _ => self.0.push(Part::Fields(vec![field])),
+    }
+  }
+
+  pub fn add_initializers(&mut self, id: Ident) {
+    self.0.push(Part::Initializers(id));
+  }
+
+  pub fn add_private(&mut self, key: PrivateName, value: Option<Expr>) {
+    self.0.push(Part::Private(key, value));
+  }
+}
+
+/// Something that runs static code for an object.
+enum Run {
+  /// `new _static(object)`
+  Fields(Ident),
+  /// `_runInitializers(object, _extra)`
+  Initializers(Ident),
+  /// `_call(_static, object)`
+  Method(Ident),
+}
+
+fn function(stmts: Vec<Stmt>) -> Expr {
+  ArrowExpr {
+    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+    ..Default::default()
+  }
+  .into()
+}
+
+/// `new id(object)`
+fn new_object(id: Ident, object: Expr) -> Expr {
+  NewExpr {
+    callee: Box::new(id.into()),
+    args: Some(vec![object.as_arg()]),
+    ..Default::default()
+  }
+  .into()
+}
+
+/// A class whose constructor returns its argument, so that the members of its objects become the ones of the argument.
+fn members_of_argument(base: Expr, body: Vec<ClassMember>) -> Expr {
+  let class = Class {
+    super_class: Some(Box::new(base)),
+    body,
+    ..Default::default()
+  };
+  ClassExpr {
+    ident: None,
+    class: Box::new(class),
+  }
+  .into()
+}
+
+/// A class that adds private static members of another one to an object, which can be the final class.
+pub(super) struct PrivateStatics {
+  base: Expr,
+  id: Ident,
+  members: Vec<ClassMember>,
+}
+
+impl PrivateStatics {
+  fn new(base: Expr, name: &str, members: Vec<ClassMember>) -> Self {
+    Self {
+      base,
+      id: private_ident(name),
+      members,
+    }
+  }
+
+  /// `new _Statics(target)`
+  fn add_to(&self, target: &Ident) -> Expr {
+    new_object(self.id.clone(), target.clone().into())
+  }
+
+  /// The class with the original one in it, because its code uses the private names.
+  pub fn wrap(self, class: Expr) -> (Ident, Expr) {
+    let key = computed(DUMMY_SP, sequence([class], Str::from("_").into()));
+    let host = ClassProp {
+      key,
+      is_static: true,
+      ..Default::default()
+    };
+    let members = std::iter::once(ClassMember::ClassProp(host)).chain(self.members);
+    (self.id, members_of_argument(self.base, members.collect()))
+  }
+}
+
+/// What a class with late static code needs around it.
+pub(super) struct Statics {
+  /// The statements before and after the final class has its name.
+  pub before: Vec<Stmt>,
+  pub after: Vec<Stmt>,
+  pub wrappers: Vec<PrivateStatics>,
+}
+
+impl Lowering<'_> {
+  fn run_static(&mut self, run: Run, object: Expr) -> Expr {
+    match run {
+      Run::Fields(id) => new_object(id, object),
+      Run::Initializers(id) => self.run(object, id, None),
+      Run::Method(id) => self.helper(Helper::Call, [id.into(), object]),
+    }
+  }
+
+  /// The fields of a class whose objects are the final class.
+  fn static_fields(&mut self, fields: Vec<ClassMember>, block: &mut Vec<Stmt>) -> Run {
+    let code = OuterCode::of(&fields);
+    let base = self.classes.helper(Helper::ReturnObject);
+    let mut class = members_of_argument(base, fields);
+    if code.has_super || code.has_direct_eval {
+      class = self.helper(Helper::WithSuper, [class, this()]);
+    }
+    let id = self.variable("_static", None);
+    block.push(assign(id.clone(), class).into_stmt());
+    Run::Fields(id)
+  }
+
+  /// Other static code becomes a method of the original class. A direct `eval()` in it has no `arguments`, which only
+  /// the value of a field can tell.
+  fn static_code(&mut self, stmts: Vec<Stmt>, result: Option<Expr>, block: &mut Vec<Stmt>) -> (Run, Option<Expr>) {
+    let name = self.classes.private_name("_static");
+    let result_has_eval = result
+      .as_ref()
+      .is_some_and(|result| OuterCode::of(result).has_direct_eval);
+    if result_has_eval || OuterCode::of(&stmts).has_direct_eval {
+      let (value, result) = match result {
+        Some(result) => {
+          let id = self.variable("_value", None);
+          (assign(id.clone(), result), Some(id.into()))
+        }
+        None => (call(function(stmts), []), None),
+      };
+      let field = PrivateProp {
+        key: name,
+        value: Some(Box::new(value)),
+        ..Default::default()
+      };
+      return (self.static_fields(vec![ClassMember::PrivateProp(field)], block), result);
+    }
+    let mut stmts = stmts;
+    stmts.extend(result.map(|result| result.into_return_stmt().into()));
+    let id = self.variable("_static", None);
+    let member = MemberExpr {
+      span: DUMMY_SP,
+      obj: Box::new(this()),
+      prop: MemberProp::PrivateName(name.clone()),
+    };
+    block.push(assign(id.clone(), member.into()).into_stmt());
+    self
+      .body
+      .push(private_method(name, MethodKind::Method, true, vec![], stmts));
+    (Run::Method(id), None)
+  }
+
+  /// Prepares the late static code in the first static block of the class, and runs it for the final class.
+  pub fn finish_statics(&mut self, class: &mut Class, block: &mut Vec<Stmt>, target: &Ident) -> Statics {
+    let mut fields = vec![];
+    // What runs before the next private field, or after the last one.
+    let mut runs = vec![];
+    if let Some(extra) = self.static_extra.clone() {
+      runs.push(Run::Initializers(extra));
+    }
+    let mut after = vec![];
+    for part in self.late.take().into_iter().flat_map(|late| late.0) {
+      match part {
+        Part::Blocks(stmts) => {
+          let (run, _) = self.static_code(stmts, None, block);
+          runs.push(run);
+        }
+        Part::Fields(members) => runs.push(self.static_fields(members, block)),
+        Part::Initializers(extra) => runs.push(Run::Initializers(extra)),
+        Part::Private(key, value) => {
+          let mut exprs = vec![];
+          for run in runs.drain(..) {
+            exprs.push(self.run_static(run, this()));
+          }
+          let value = match value {
+            Some(value) if !value.is_lit() => {
+              let (run, result) = self.static_code(vec![], Some(value), block);
+              let value = self.run_static(run, this());
+              match result {
+                Some(result) => {
+                  exprs.push(value);
+                  Some(result)
+                }
+                None => Some(value),
+              }
+            }
+            value => value,
+          };
+          let value = match value {
+            None if exprs.is_empty() => None,
+            value => Some(sequence(exprs, value.unwrap_or_else(|| *Expr::undefined(DUMMY_SP)))),
+          };
+          fields.push(ClassMember::PrivateProp(PrivateProp {
+            key,
+            value: value.map(Box::new),
+            ..Default::default()
+          }));
+        }
+      }
+    }
+    let methods = std::mem::take(&mut self.private_methods);
+    // The base class can use the same private name of a class around all of them.
+    let mut names = PrivateNames::default();
+    fields.visit_with(&mut names);
+    methods.visit_with(&mut names);
+    if let Some(base) = &mut class.super_class
+      && !PrivateNames::of(&**base).is_disjoint(&names.0)
+    {
+      let id = self.variable(SUPER, Some(*base.take()));
+      **base = id.into();
+    }
+    let mut before = vec![];
+    let mut wrappers = vec![];
+    if !methods.is_empty() {
+      let methods = PrivateStatics::new(self.classes.helper(Helper::ReturnObject), "_Methods", methods);
+      // The decorators can already call the original class, so they have to wait until it has the methods.
+      let original = self.variable("_original", None);
+      let apply = self.variable("_apply", None);
+      let decorate = function(std::mem::take(block));
+      block.push(assign(original.clone(), this()).into_stmt());
+      block.push(assign(apply.clone(), decorate).into_stmt());
+      before.push(methods.add_to(&original).into_stmt());
+      before.push(call(Expr::from(apply), []).into_stmt());
+      let add = IfStmt {
+        span: DUMMY_SP,
+        test: Box::new(Expr::from(target.clone()).make_bin(BinaryOp::NotEqEq, original)),
+        cons: Box::new(methods.add_to(target).into_stmt()),
+        alt: None,
+      };
+      after.push(add.into());
+      wrappers.push(methods);
+    }
+    if !fields.is_empty() {
+      let fields = PrivateStatics::new(self.classes.helper(Helper::ReturnObject), "_Statics", fields);
+      after.push(fields.add_to(target).into_stmt());
+      wrappers.push(fields);
+    }
+    for run in runs {
+      after.push(self.run_static(run, target.clone().into()).into_stmt());
+    }
+    Statics {
+      before,
+      after,
+      wrappers,
+    }
+  }
+}

@@ -275,17 +275,14 @@ fn continues_name(text: &str, length: usize) -> bool {
   // Another word starts a description, and so does `in` in `h in the file`.
   if rest.starts_with(Ident::is_valid_start) {
     let word = rest.split(|c| !Ident::is_valid_continue(c)).next();
-    let end = match word {
-      // The parser only reads `in` inside of other code. Its operand is the one of any operator.
-      Some("in") => {
-        let start = text.len() - rest.len();
-        expression_end(&format!("{}&&{}", &text[..start], &rest[2..]))
-      }
-      Some("instanceof") => expression_end(text),
-      _ => return false,
-    };
-    let rest = text[end..].trim_start();
-    return end > length && (word == Some("instanceof") || !rest.starts_with(Ident::is_valid_start));
+    if word != Some("in") {
+      // No description starts with `instanceof`, even if its operand is missing.
+      return word == Some("instanceof");
+    }
+    // The parser only reads `in` inside of other code. Its operand is the one of any operator.
+    let start = text.len() - rest.len();
+    let end = expression_end(&format!("{}&&{}", &text[..start], &rest[2..]));
+    return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
   }
   // Anything can follow brackets or a conditional expression, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) || (rest.starts_with('?') && !rest.starts_with("?.") && !rest.starts_with("??"))
@@ -342,15 +339,30 @@ struct Brackets {
 }
 
 impl Brackets {
+  /// Reads the code before an error, whose strings and templates can also have brackets.
   fn read(text: &str) -> Self {
     let mut open: Vec<(usize, char)> = vec![];
     let mut closed = None;
-    for (index, c) in text.char_indices() {
+    let mut chars = text.char_indices();
+    while let Some((index, c)) = chars.next() {
+      let in_template = matches!(open.last(), Some((_, '`')));
       match c {
-        '`' if open.last().is_some_and(|(_, last)| *last == '`') => {
-          closed = open.pop().map(|(start, _)| (start, index + 1));
+        '\\' if in_template => drop(chars.next()),
+        '$' if in_template && text[index..].starts_with("${") => {
+          chars.next();
+          open.push((index, '{'));
         }
-        '(' | '[' | '`' => open.push((index, c)),
+        '`' if in_template => closed = open.pop().map(|(start, _)| (start, index + 1)),
+        _ if in_template => {}
+        '"' | '\'' => {
+          // Without its end, it is the apostrophe of a description.
+          let length = string_length(&text[index..], c).unwrap_or(1);
+          for _ in text[index + 1..index + length].chars() {
+            chars.next();
+          }
+        }
+        '(' | '[' | '`' | '{' => open.push((index, c)),
+        '}' if matches!(open.last(), Some((_, '{'))) => drop(open.pop()),
         ')' | ']' => {
           if let Some((start, _)) = open.pop() {
             closed = Some((start, index + 1));
@@ -360,10 +372,26 @@ impl Brackets {
       }
     }
     Self {
-      open: open.last().map(|(start, _)| *start),
+      open: open
+        .iter()
+        .rfind(|(_, bracket)| *bracket != '{')
+        .map(|(start, _)| *start),
       closed,
     }
   }
+}
+
+/// The length of the string at the start of a text.
+fn string_length(text: &str, quote: char) -> Option<usize> {
+  let mut chars = text.char_indices().skip(1);
+  while let Some((index, c)) = chars.next() {
+    if c == quote {
+      return Some(index + 1);
+    } else if c == '\\' {
+      chars.next();
+    }
+  }
+  None
 }
 
 /// The classic factories in effect.

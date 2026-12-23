@@ -22,7 +22,7 @@
 //! `await import()`, the same text waits for `(x).y`, and the parser has to
 //! read it again with the rules of a module.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use swc_atoms::Atom;
 use swc_common::BytePos;
@@ -107,7 +107,8 @@ impl Visit for AwaitNames {
 /// Other names of the same length replace them while the parser reads the code with the rules of a module.
 pub(crate) struct NestedAwaitNames {
   in_function: bool,
-  positions: HashSet<BytePos>,
+  /// The start and the end of each name, which can have escape sequences.
+  positions: HashMap<BytePos, BytePos>,
   replacement: Atom,
 }
 
@@ -115,7 +116,7 @@ impl NestedAwaitNames {
   pub fn find(program: &Program) -> Self {
     let mut names = Self {
       in_function: false,
-      positions: HashSet::new(),
+      positions: HashMap::new(),
       replacement: Atom::default(),
     };
     program.visit_with(&mut names);
@@ -131,17 +132,15 @@ impl NestedAwaitNames {
     let candidates = (0..10_000).map(|index| format!("_{index:04}"));
     let replacement = candidates.into_iter().find(|name| !text.contains(name));
     self.replacement = replacement.unwrap_or_else(|| "await".into()).into();
-    // An escape sequence in the name has another length.
-    self.positions.retain(|position| {
-      let start = position.0 as usize - 1;
-      let name = bytes.get_mut(start..start + self.replacement.len());
-      match name.filter(|name| **name == *b"await") {
-        Some(name) => {
-          name.copy_from_slice(self.replacement.as_bytes());
-          true
-        }
-        None => false,
-      }
+    self.positions.retain(|start, end| {
+      // A plugin can create a name with another position.
+      let name = bytes.get_mut(start.0 as usize - 1..end.0 as usize - 1);
+      let Some(name) = name.filter(|name| **name == *b"await" || name.contains(&b'\\')) else {
+        return false;
+      };
+      name.fill(b'_');
+      name[..self.replacement.len()].copy_from_slice(self.replacement.as_bytes());
+      true
     });
     String::from_utf8(bytes).unwrap_or_else(|_| text.into())
   }
@@ -182,7 +181,7 @@ impl Visit for NestedAwaitNames {
 
   fn visit_ident(&mut self, id: &Ident) {
     if self.in_function && id.sym == "await" {
-      self.positions.insert(id.span.lo);
+      self.positions.insert(id.span.lo, id.span.hi);
     }
   }
 }
@@ -191,7 +190,7 @@ impl VisitMut for NestedAwaitNames {
   noop_visit_mut_type!();
 
   fn visit_mut_ident(&mut self, id: &mut Ident) {
-    if id.sym == self.replacement && self.positions.contains(&id.span.lo) {
+    if id.sym.starts_with(&*self.replacement) && self.positions.contains_key(&id.span.lo) {
       id.sym = "await".into();
     }
   }

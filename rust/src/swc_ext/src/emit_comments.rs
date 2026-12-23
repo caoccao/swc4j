@@ -199,6 +199,11 @@ fn is_annotation(comment: &Comment) -> bool {
   has_annotation(comment, ANNOTATIONS)
 }
 
+/// Whether a comment tells a tool that it can rename the property after it.
+pub(crate) fn is_key_annotation(comment: &Comment) -> bool {
+  has_annotation(comment, &["KEY", "MANGLE_PROP"])
+}
+
 /// Whether a comment has one of these annotations, e.g. `#__PURE__` or `@__PURE__`, but not `__PURE__` or `#__PURE__LY`.
 fn has_annotation(comment: &Comment, names: &[&str]) -> bool {
   let is_known = |text: &str| {

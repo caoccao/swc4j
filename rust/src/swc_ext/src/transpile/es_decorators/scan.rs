@@ -20,16 +20,10 @@
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
-use swc_common::Span;
-use swc_common::errors::HANDLER;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::expressions::{gets_name, literal_key};
-
-pub(super) fn error(span: Span, message: &str) {
-  HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
-}
+use super::expressions::literal_key;
 
 pub(super) fn is_decorated(member: &ClassMember) -> bool {
   match member {
@@ -43,30 +37,9 @@ pub(super) fn is_decorated(member: &ClassMember) -> bool {
 }
 
 /// Whether a class changes at all. Engines do not know `accessor` either.
-pub(super) fn is_lowered(class: &Class) -> bool {
-  needs_state(class) || class.body.iter().any(ClassMember::is_auto_accessor)
-}
-
-/// Whether the lowered class can need variables for each evaluation, so that it is no longer a class expression that
-/// gets its name from its position.
-pub(super) fn needs_state(class: &Class) -> bool {
-  !class.decorators.is_empty()
-    || class.body.iter().any(|member| {
-      is_decorated(member)
-        || match member {
-          ClassMember::AutoAccessor(AutoAccessor {
-            key: Key::Public(key),
-            value: Some(value),
-            ..
-          }) => gets_name(value) && literal_key(key).is_none(),
-          ClassMember::ClassProp(ClassProp {
-            key,
-            value: Some(value),
-            ..
-          }) => literal_key(key).is_none() && anonymous_class(value).is_some_and(needs_state),
-          _ => false,
-        }
-    })
+pub(in crate::transpile) fn is_lowered(class: &Class) -> bool {
+  let is_lowered = |member: &ClassMember| member.is_auto_accessor() || is_decorated(member);
+  !class.decorators.is_empty() || class.body.iter().any(is_lowered)
 }
 
 /// The class that gets its name from its position.
@@ -77,14 +50,65 @@ pub(super) fn anonymous_class(value: &Expr) -> Option<&Class> {
   }
 }
 
-/// How some code of a class depends on the function around the class.
+/// Whether a class has a static method or accessor instead of the name of its position.
+pub(super) fn has_static_name(class: &Class) -> bool {
+  class.body.iter().any(|member| {
+    let key = match member {
+      ClassMember::AutoAccessor(AutoAccessor {
+        key: Key::Public(key),
+        is_static: true,
+        ..
+      }) => key,
+      ClassMember::Method(ClassMethod {
+        key, is_static: true, ..
+      }) => key,
+      _ => return false,
+    };
+    literal_key(key).is_some_and(|key| key.value == "name")
+  })
+}
+
+/// Visits the parts of a class that belong to the code around it.
+fn visit_outer_parts<V: Visit>(class: &Class, visitor: &mut V) {
+  class.decorators.visit_with(visitor);
+  class.super_class.visit_with(visitor);
+  for member in &class.body {
+    match member {
+      ClassMember::AutoAccessor(accessor) => {
+        accessor.decorators.visit_with(visitor);
+        accessor.key.visit_with(visitor);
+      }
+      ClassMember::ClassProp(prop) => {
+        prop.decorators.visit_with(visitor);
+        prop.key.visit_with(visitor);
+      }
+      ClassMember::Method(method) => {
+        method.function.decorators.visit_with(visitor);
+        method.key.visit_with(visitor);
+      }
+      ClassMember::PrivateMethod(method) => method.function.decorators.visit_with(visitor),
+      ClassMember::PrivateProp(prop) => prop.decorators.visit_with(visitor),
+      _ => {}
+    }
+  }
+}
+
+/// `eval("code")` can use everything that the code around it can use.
+fn is_direct_eval(call: &CallExpr) -> bool {
+  let callee = call.callee.as_expr().map(|callee| callee.unwrap_parens());
+  callee.is_some_and(|callee| callee.is_ident_ref_to("eval"))
+}
+
+/// How some code of a class depends on the function around it.
 #[derive(Default)]
 pub(super) struct OuterCode {
   in_arrow: bool,
-  /// Whether it uses `this`, `super`, `arguments` or `new.target` of the function.
-  pub is_bound: bool,
-  /// Whether it can suspend the function.
-  pub suspends: bool,
+  /// Whether it waits for a promise.
+  pub awaits: bool,
+  pub has_direct_eval: bool,
+  has_names: bool,
+  pub has_super: bool,
+  pub yields: bool,
 }
 
 impl OuterCode {
@@ -92,6 +116,11 @@ impl OuterCode {
     let mut code = Self::default();
     node.visit_with(&mut code);
     code
+  }
+
+  /// Whether it can use `this`, `super`, `arguments` or `new.target` of the function.
+  pub fn is_bound(&self) -> bool {
+    self.has_direct_eval || self.has_names || self.has_super
   }
 }
 
@@ -105,66 +134,65 @@ impl Visit for OuterCode {
   }
 
   fn visit_await_expr(&mut self, expr: &AwaitExpr) {
-    self.suspends |= !self.in_arrow;
+    self.awaits |= !self.in_arrow;
     expr.visit_children_with(self);
   }
 
-  /// Only the keys of a class belong to the code around it.
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    self.has_direct_eval |= is_direct_eval(call);
+    call.visit_children_with(self);
+  }
+
   fn visit_class(&mut self, class: &Class) {
-    class.decorators.visit_with(self);
-    class.super_class.visit_with(self);
-    for member in &class.body {
-      match member {
-        ClassMember::AutoAccessor(accessor) => {
-          accessor.decorators.visit_with(self);
-          accessor.key.visit_with(self);
-        }
-        ClassMember::ClassProp(prop) => {
-          prop.decorators.visit_with(self);
-          prop.key.visit_with(self);
-        }
-        ClassMember::Method(method) => {
-          method.function.decorators.visit_with(self);
-          method.key.visit_with(self);
-        }
-        ClassMember::PrivateMethod(method) => method.function.decorators.visit_with(self),
-        ClassMember::PrivateProp(prop) => prop.decorators.visit_with(self),
-        _ => {}
-      }
-    }
+    visit_outer_parts(class, self);
   }
 
   fn visit_function(&mut self, _: &Function) {}
 
   fn visit_ident(&mut self, id: &Ident) {
-    self.is_bound |= matches!(id.sym.as_str(), "arguments" | "await");
+    self.has_names |= matches!(id.sym.as_str(), "arguments" | "await");
   }
 
   fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
-    self.is_bound |= expr.kind == MetaPropKind::NewTarget;
+    self.has_names |= expr.kind == MetaPropKind::NewTarget;
   }
 
   fn visit_super(&mut self, _: &Super) {
-    self.is_bound = true;
+    self.has_super = true;
   }
 
   fn visit_this_expr(&mut self, _: &ThisExpr) {
-    self.is_bound = true;
+    self.has_names = true;
   }
 
   fn visit_yield_expr(&mut self, expr: &YieldExpr) {
-    self.suspends |= !self.in_arrow;
+    self.yields |= !self.in_arrow;
     expr.visit_children_with(self);
   }
 }
 
-/// Whether some code uses a variable.
+/// Whether some code can use a variable.
 pub(super) fn mentions(node: &impl VisitWith<Mentions>, id: &Ident) -> bool {
-  let mut mentions = Mentions {
-    id: id.to_id(),
-    is_found: false,
-  };
+  let mut mentions = Mentions::new(id);
   node.visit_with(&mut mentions);
+  mentions.is_found
+}
+
+/// Whether the decorators of a class can run code that uses its name. Its static fields and blocks run after them.
+pub(super) fn can_decorators_mention(class: &Class, id: &Ident) -> bool {
+  let mut mentions = Mentions::new(id);
+  visit_outer_parts(class, &mut mentions);
+  for member in &class.body {
+    match member {
+      ClassMember::AutoAccessor(accessor) if !accessor.is_static => accessor.value.visit_with(&mut mentions),
+      ClassMember::ClassProp(prop) if !prop.is_static => prop.value.visit_with(&mut mentions),
+      ClassMember::Constructor(_) | ClassMember::Method(_) | ClassMember::PrivateMethod(_) => {
+        member.visit_with(&mut mentions)
+      }
+      ClassMember::PrivateProp(prop) if !prop.is_static => prop.value.visit_with(&mut mentions),
+      _ => {}
+    }
+  }
   mentions.is_found
 }
 
@@ -173,8 +201,22 @@ pub(super) struct Mentions {
   is_found: bool,
 }
 
+impl Mentions {
+  fn new(id: &Ident) -> Self {
+    Self {
+      id: id.to_id(),
+      is_found: false,
+    }
+  }
+}
+
 impl Visit for Mentions {
   noop_visit_type!();
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    self.is_found |= is_direct_eval(call);
+    call.visit_children_with(self);
+  }
 
   fn visit_ident(&mut self, id: &Ident) {
     self.is_found |= id.sym == self.id.0 && id.ctxt == self.id.1;
@@ -201,70 +243,42 @@ impl Visit for PrivateNames {
   }
 }
 
-/// The private names that a class declares.
-pub(super) fn declared_private_names(class: &Class) -> HashSet<Atom> {
-  let names = class.body.iter().filter_map(|member| match member {
-    ClassMember::AutoAccessor(AutoAccessor {
-      key: Key::Private(name),
-      ..
-    }) => Some(&name.name),
-    ClassMember::PrivateMethod(method) => Some(&method.key.name),
-    ClassMember::PrivateProp(prop) => Some(&prop.key.name),
-    _ => None,
-  });
-  names.cloned().collect()
+/// Whether strict mode, which all code of a class has, can change what some code does.
+pub(super) fn depends_on_strict_mode(node: &impl VisitWith<StrictCode>) -> bool {
+  let mut code = StrictCode(false);
+  node.visit_with(&mut code);
+  code.0
 }
 
-/// Reports what a static block or the value of a static field cannot have, before they become a method that can.
-pub(super) struct StaticCode;
+/// Assignments can fail, a function has another `this`, and the code of a direct `eval()` can do both.
+pub(super) struct StrictCode(bool);
 
-impl Visit for StaticCode {
+impl Visit for StrictCode {
   noop_visit_type!();
 
-  /// The names of an arrow function are the ones of the code around it, but it returns itself.
-  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
-    arrow.visit_children_with(&mut StaticNames);
+  fn visit_assign_expr(&mut self, _: &AssignExpr) {
+    self.0 = true;
+  }
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    self.0 |= is_direct_eval(call);
+    call.visit_children_with(self);
   }
 
   fn visit_class(&mut self, class: &Class) {
-    class.visit_with(&mut StaticNames);
+    visit_outer_parts(class, self);
   }
 
-  fn visit_function(&mut self, _: &Function) {}
-
-  fn visit_ident(&mut self, id: &Ident) {
-    id.visit_with(&mut StaticNames);
+  fn visit_function(&mut self, _: &Function) {
+    self.0 = true;
   }
 
-  fn visit_return_stmt(&mut self, stmt: &ReturnStmt) {
-    error(stmt.span, "A static block has no 'return' statement");
-  }
-}
-
-struct StaticNames;
-
-impl Visit for StaticNames {
-  noop_visit_type!();
-
-  /// The members of a class have their own rules, which its other parts share with the code around it.
-  fn visit_class(&mut self, class: &Class) {
-    class.super_class.visit_with(self);
-    for member in &class.body {
-      match member {
-        ClassMember::ClassProp(prop) => prop.key.visit_with(self),
-        ClassMember::Method(method) => method.key.visit_with(self),
-        _ => {}
-      }
-    }
+  fn visit_unary_expr(&mut self, unary: &UnaryExpr) {
+    self.0 |= unary.op == UnaryOp::Delete;
+    unary.visit_children_with(self);
   }
 
-  fn visit_function(&mut self, _: &Function) {}
-
-  fn visit_ident(&mut self, id: &Ident) {
-    if id.sym == "arguments" {
-      error(id.span, "A field and a static block have no 'arguments'");
-    } else if id.sym == "await" {
-      error(id.span, "The name 'await' is not allowed here");
-    }
+  fn visit_update_expr(&mut self, _: &UpdateExpr) {
+    self.0 = true;
   }
 }

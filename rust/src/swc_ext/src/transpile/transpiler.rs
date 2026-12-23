@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use swc_atoms::Atom;
-use swc_common::comments::SingleThreadedComments;
+use swc_common::comments::{Comment, SingleThreadedComments};
 use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
@@ -39,12 +39,13 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_ty
 use swc_visit::Optional;
 
 use super::output_syntax::{LetParens, Output};
+use super::static_awaits::StaticAwaits;
 use super::{
   DecoratorsTranspileOption, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile, var_decl_imports,
 };
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
-use crate::emit_comments::{annotated_positions, place_annotations};
+use crate::emit_comments::{annotated_positions, is_key_annotation, place_annotations};
 use crate::emit_literals::{BaseClassParens, prepare_for_emit};
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
@@ -93,8 +94,15 @@ impl ParsedSource {
       let output = source.with_marks(|marks| {
         HANDLER.set(&diagnostics.handler(), || {
           HELPERS.set(&Helpers::new(false), || {
-            let annotated = annotations.iter().filter_map(|(_, pos)| *pos).collect();
-            run_passes(source, &options, &source_map, &comments, annotated, marks, keep_names)
+            run_passes(
+              source,
+              &options,
+              &source_map,
+              &comments,
+              &annotations,
+              marks,
+              keep_names,
+            )
           })
         })
       })?;
@@ -102,11 +110,14 @@ impl ParsedSource {
         return Ok(None);
       };
       diagnostics.check(&source_map, &source.text)?;
-      let missing_parens = super::output_syntax::check(&output, source)?;
-      if missing_parens.base_classes {
+      let repairs = super::output_syntax::check(&output, source)?;
+      if repairs.base_classes {
         output.program.visit_mut_with(&mut BaseClassParens);
       }
-      if missing_parens.variables {
+      if repairs.static_awaits {
+        output.program.visit_mut_with(&mut StaticAwaits);
+      }
+      if repairs.variables {
         output.program.visit_mut_with(&mut LetParens);
       }
       Ok(Some((output.program, comments)))
@@ -482,7 +493,7 @@ fn run_passes(
   options: &TranspileOptions,
   source_map: &Lrc<SourceMap>,
   comments: &SingleThreadedComments,
-  annotated: HashSet<BytePos>,
+  annotations: &[(&Comment, Option<BytePos>)],
   marks: &Marks,
   keep_names: bool,
 ) -> Result<Option<Output>> {
@@ -579,7 +590,8 @@ fn run_passes(
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
     _ => None,
   };
-  let mut decorator_calls = super::decorator_calls::DecoratorCalls::new(annotated);
+  let mut decorator_calls =
+    super::decorator_calls::DecoratorCalls::new(annotations.iter().filter_map(|(_, pos)| *pos).collect());
   if legacy_decorators.is_some() {
     decorator_calls.mark(&mut module);
   }
@@ -762,17 +774,26 @@ fn run_passes(
       shared: vec![],
     });
   }
-  if options.decorators == DecoratorsTranspileOption::Ecma {
-    // The types are gone, so that everything before this point knows the original classes.
-    super::es_decorators::transform(program.as_mut_module().unwrap());
-    program.mutate(inject_helpers(marks.top_level));
-    host_names.protect_decorators(&mut program);
-  }
   // The output of a script can also run as one, unless the options ask for a module. Without its imports, a module runs
   // in an async function, which has its own strictness.
   let is_module = kind == ModuleKind::Esm && !options.var_decl_imports;
+  let is_strict = is_module && (!is_script || options.module_kind.is_some());
+  if options.decorators == DecoratorsTranspileOption::Ecma {
+    // The types are gone, so that everything before this point knows the original classes. The transform moves their
+    // parts, where they could be valid.
+    super::output_syntax::check_lowered_classes(&program, is_strict, source)?;
+    let keys = annotations.iter().filter(|(comment, _)| is_key_annotation(comment));
+    let settings = super::es_decorators::Settings {
+      annotated: keys.filter_map(|(_, pos)| *pos).collect(),
+      comments: comments.clone(),
+      is_module: is_strict,
+      unresolved,
+    };
+    let constants = super::es_decorators::transform(program.as_mut_module().unwrap(), settings);
+    host_names.keep(constants);
+    host_names.protect_decorators(&mut program);
+  }
   if options.decorators != DecoratorsTranspileOption::None {
-    let is_strict = is_module && (!is_script || options.module_kind.is_some());
     host_names.protect_intrinsics(&mut program, is_strict);
   }
   // Whether the generated code compares the name of a function.

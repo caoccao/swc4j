@@ -29,6 +29,7 @@ mod emit;
 mod emit_comments;
 mod emit_literals;
 mod inference;
+mod joined_awaits;
 mod media_type;
 mod parse;
 mod single_visits;

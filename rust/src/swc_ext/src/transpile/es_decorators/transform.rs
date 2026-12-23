@@ -18,38 +18,68 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::DUMMY_SP;
+use swc_common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
 use swc_common::util::take::Take;
+use swc_common::{BytePos, DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::class::{ClassValue, Lowered, lower};
-use super::expressions::{assign, declare, literal_key, to_property_key};
+use super::expressions::{assign, call, declare, literal_key};
 use super::helpers::{Helper, UsedHelpers};
-use super::scan::{PrivateNames, anonymous_class, is_lowered, needs_state};
+use super::scan::{PrivateNames, anonymous_class, is_lowered};
+use crate::transpile::names::reserve_from;
 use crate::transpile::output_syntax::is_prototype;
 use crate::transpile::var_decl_imports::count_directives;
 
-/// Lowers the classes of a module with decorators or accessors.
-pub(in crate::transpile) fn transform(module: &mut Module) {
+/// The properties of a module that the classes in it need.
+pub(in crate::transpile) struct Settings {
+  /// The positions of the properties that a tool can rename, because an annotation tells so.
+  pub annotated: HashSet<BytePos>,
+  pub comments: SingleThreadedComments,
+  /// Whether all code has strict mode.
+  pub is_module: bool,
+  pub unresolved: SyntaxContext,
+}
+
+/// Lowers the classes of a module with decorators or accessors. Returns the constants with the names of classes, which
+/// have to keep them for `eval()`.
+pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -> Vec<Id> {
   let mut search = LoweredClass(false);
   module.visit_with(&mut search);
   if !search.0 {
-    return;
+    return vec![];
   }
+  let Settings {
+    annotated,
+    comments,
+    is_module,
+    unresolved,
+  } = settings;
   let mut classes = Classes {
+    annotated,
+    comments,
+    constants: vec![],
     helpers: UsedHelpers::default(),
-    key: None,
+    in_async: false,
+    is_module,
     private_names: PrivateNames::of(module),
+    shared_key: Ident::new_private("_key".into(), DUMMY_SP),
+    suffixes: HashMap::new(),
+    unresolved,
+    uses_shared_key: false,
   };
   module.visit_mut_with(&mut classes);
   let mut stmts = classes.helpers.declarations();
-  stmts.extend(classes.key.map(|key| declare(VarDeclKind::Var, [(key, None)])));
+  if classes.uses_shared_key {
+    stmts.push(declare(VarDeclKind::Var, [(classes.shared_key, None)]));
+  }
   let directives = count_directives(&module.body);
   module
     .body
     .splice(directives..directives, stmts.into_iter().map(ModuleItem::from));
+  classes.constants
 }
 
 struct LoweredClass(bool);
@@ -64,36 +94,82 @@ impl Visit for LoweredClass {
 }
 
 pub(super) struct Classes {
+  annotated: HashSet<BytePos>,
+  comments: SingleThreadedComments,
+  /// The constants with the names of classes.
+  pub constants: Vec<Id>,
   helpers: UsedHelpers,
-  /// A variable of the file for a key that the next expression uses.
-  key: Option<Ident>,
+  /// Whether the function around the current position is asynchronous.
+  pub in_async: bool,
+  pub is_module: bool,
   private_names: HashSet<Atom>,
+  /// A variable of the file for a key that the next expression uses.
+  shared_key: Ident,
+  /// The numbers after the last private names.
+  suffixes: HashMap<Atom, usize>,
+  pub unresolved: SyntaxContext,
+  uses_shared_key: bool,
 }
 
 impl Classes {
+  /// A new position with an annotation.
+  pub fn annotated_span(&self, annotation: &str) -> Span {
+    let span = Span::dummy_with_cmt();
+    let comment = Comment {
+      kind: CommentKind::Block,
+      span: DUMMY_SP,
+      text: annotation.into(),
+    };
+    self.comments.add_leading(span.lo, comment);
+    span
+  }
+
+  /// Another use of the same key, with its annotation.
+  pub fn copied_key(&self, key: &PropName) -> PropName {
+    let mut copy = key.clone();
+    if self.is_annotated(key) {
+      match &mut copy {
+        PropName::Computed(key) => key.expr.set_span(self.annotated_span("@__KEY__")),
+        PropName::Ident(name) => name.span = self.annotated_span("@__MANGLE_PROP__"),
+        PropName::Str(name) => name.span = self.annotated_span("@__KEY__"),
+        _ => {}
+      }
+    }
+    copy
+  }
+
   pub fn helper(&mut self, helper: Helper) -> Expr {
     self.helpers.get(helper).into()
   }
 
-  pub fn next_key(&mut self) -> Ident {
-    let key = self
-      .key
-      .get_or_insert_with(|| Ident::new_private("_key".into(), DUMMY_SP));
-    key.clone()
+  pub fn is_annotated(&self, key: &PropName) -> bool {
+    let position = match key {
+      PropName::Computed(key) => key.expr.span_lo(),
+      key => key.span_lo(),
+    };
+    self.annotated.contains(&position)
   }
 
   /// A private name that no class of the file has.
   pub fn private_name(&mut self, name: &str) -> PrivateName {
-    let mut candidate = Atom::from(name);
-    let mut index = 0;
-    while !self.private_names.insert(candidate.clone()) {
-      index += 1;
-      candidate = format!("{name}{index}").into();
-    }
+    let suffix = self.suffixes.entry(name.into()).or_default();
     PrivateName {
       span: DUMMY_SP,
-      name: candidate,
+      name: reserve_from(&mut self.private_names, name, suffix),
     }
+  }
+
+  pub fn shared_key(&mut self) -> Ident {
+    self.uses_shared_key = true;
+    self.shared_key.clone()
+  }
+
+  /// The conversion of a key happens once, although the class and its decorators use it.
+  pub fn convert_key(&mut self, expr: Expr) -> Expr {
+    if matches!(expr.unwrap_parens(), Expr::Tpl(_)) {
+      return expr;
+    }
+    call(self.helper(Helper::ToKey), [expr])
   }
 
   /// Visits a value whose position names an anonymous class.
@@ -101,25 +177,32 @@ impl Classes {
     if anonymous_class(value).is_none() {
       return value.visit_mut_with(self);
     }
-    let mut class = value;
-    while let Expr::Paren(paren) = class {
-      class = &mut paren.expr;
-    }
-    self.class_expr(class, Some(name()));
+    self.class_expr(value, Some(name()), None);
   }
 
-  fn class_expr(&mut self, expr: &mut Expr, name: Option<Expr>) {
+  /// Returns whether the class is no longer a class expression, which gets its name from its position.
+  fn class_expr(&mut self, expr: &mut Expr, name: Option<Expr>, shared_name: Option<(Ident, Ident)>) -> bool {
+    let mut expr = expr;
+    while let Expr::Paren(paren) = expr {
+      expr = &mut paren.expr;
+    }
     let Expr::Class(ClassExpr { ident, class }) = expr else {
-      return;
+      return false;
     };
     let value = ClassValue {
       name: ident.as_ref().map(|id| Str::from(id.sym.clone()).into()).or(name),
       ident: ident.clone(),
-      is_declaration: false,
+      shared_name,
     };
     match self.class(class.take(), value) {
-      Lowered::Class(lowered) => *class = lowered,
-      Lowered::Value(value) => *expr = value,
+      Lowered::Class(lowered) => {
+        *class = lowered;
+        false
+      }
+      Lowered::Value(value) => {
+        *expr = value;
+        true
+      }
     }
   }
 
@@ -160,7 +243,7 @@ impl Classes {
         _ => {}
       }
     }
-    if is_changed {
+    if is_changed || !keys.is_empty() {
       lower(self, class, value, keys)
     } else {
       Lowered::Class(class)
@@ -169,16 +252,16 @@ impl Classes {
 
   /// The value of a field. An anonymous class in it can need the key, which then needs a variable.
   fn field(&mut self, index: usize, key: &PropName, value: &mut Expr, keys: &mut HashMap<usize, Ident>) {
-    let name = match literal_key(key) {
-      Some(name) => name.into(),
-      None if anonymous_class(value).is_some_and(needs_state) => {
-        let id = Ident::new_private("_key".into(), DUMMY_SP);
-        keys.insert(index, id.clone());
-        id.into()
-      }
-      None => return value.visit_mut_with(self),
-    };
-    self.named(value, || name);
+    if let Some(name) = literal_key(key) {
+      return self.named(value, || name.into());
+    }
+    if anonymous_class(value).is_none() {
+      return value.visit_mut_with(self);
+    }
+    let id = Ident::new_private("_key".into(), DUMMY_SP);
+    if self.class_expr(value, Some(id.clone().into()), None) {
+      keys.insert(index, id);
+    }
   }
 }
 
@@ -225,7 +308,7 @@ impl VisitMut for Classes {
     let value = ClassValue {
       name: Some(Str::from(ident.sym.clone()).into()),
       ident: Some(ident.clone()),
-      is_declaration: true,
+      shared_name: None,
     };
     let span = class.span;
     match self.class(class.take(), value) {
@@ -247,12 +330,26 @@ impl VisitMut for Classes {
     }
   }
 
+  /// Parentheses around a class do not change its name.
+  fn visit_mut_export_default_expr(&mut self, export: &mut ExportDefaultExpr) {
+    self.named(&mut export.expr, || Str::from("default").into());
+  }
+
   fn visit_mut_expr(&mut self, expr: &mut Expr) {
     if expr.is_class() {
-      self.class_expr(expr, None);
+      self.class_expr(expr, None, None);
     } else {
       expr.visit_mut_children_with(self);
     }
+  }
+
+  /// The decorators of a method belong to the code around its class.
+  fn visit_mut_function(&mut self, function: &mut Function) {
+    function.decorators.visit_mut_with(self);
+    let parent = std::mem::replace(&mut self.in_async, function.is_async);
+    function.params.visit_mut_with(self);
+    function.body.visit_mut_with(self);
+    self.in_async = parent;
   }
 
   fn visit_mut_key_value_prop(&mut self, prop: &mut KeyValueProp) {
@@ -263,14 +360,19 @@ impl VisitMut for Classes {
     if let Some(name) = literal_key(&prop.key) {
       return self.named(&mut prop.value, || name.into());
     }
-    if anonymous_class(&prop.value).is_some_and(needs_state)
-      && let PropName::Computed(key) = &mut prop.key
-    {
-      let id = self.next_key();
-      *key.expr = assign(id.clone(), to_property_key(*key.expr.take()));
-      return self.named(&mut prop.value, || id.into());
+    let PropName::Computed(key) = &mut prop.key else {
+      return prop.value.visit_mut_with(self);
+    };
+    if anonymous_class(&prop.value).is_none() {
+      return prop.value.visit_mut_with(self);
     }
-    prop.value.visit_mut_with(self);
+    // The evaluation of the class can evaluate this expression again, so it has a variable of its own.
+    let name = Ident::new_private("_name".into(), DUMMY_SP);
+    let shared_name = (name.clone(), self.shared_key.clone());
+    if self.class_expr(&mut prop.value, Some(name.into()), Some(shared_name)) {
+      let id = self.shared_key();
+      *key.expr = assign(id, self.convert_key(*key.expr.take()));
+    }
   }
 
   fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
@@ -289,7 +391,7 @@ impl VisitMut for Classes {
       let value = ClassValue {
         name: Some(Str::from(name).into()),
         ident: ident.clone(),
-        is_declaration: true,
+        shared_name: None,
       };
       match self.class(class.take(), value) {
         Lowered::Class(lowered) => {

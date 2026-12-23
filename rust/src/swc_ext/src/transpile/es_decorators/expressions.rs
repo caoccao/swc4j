@@ -17,9 +17,10 @@
 
 use swc_common::{DUMMY_SP, Span};
 use swc_ecma_ast::*;
-use swc_ecma_transforms_base::helper_expr;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_utils::number::ToJsString;
+
+use super::scan::{anonymous_class, has_static_name};
 
 /// `id = value`
 pub(super) fn assign(id: Ident, value: Expr) -> Expr {
@@ -55,7 +56,7 @@ pub(super) fn declare(kind: VarDeclKind, variables: impl IntoIterator<Item = (Id
 }
 
 /// Whether a value gets the name of its variable or property.
-pub(super) fn gets_name(value: &Expr) -> bool {
+pub(in crate::transpile) fn gets_name(value: &Expr) -> bool {
   match value.unwrap_parens() {
     Expr::Arrow(_) => true,
     Expr::Class(class) => class.ident.is_none(),
@@ -65,7 +66,7 @@ pub(super) fn gets_name(value: &Expr) -> bool {
 }
 
 /// The text of a key whose evaluation does nothing.
-pub(super) fn literal_key(key: &PropName) -> Option<Str> {
+pub(in crate::transpile) fn literal_key(key: &PropName) -> Option<Str> {
   let text = |text: &str| Some(Str::from(text));
   let plain = |value: &Str| {
     Some(Str {
@@ -110,18 +111,18 @@ pub(super) fn this() -> Expr {
   ThisExpr { span: DUMMY_SP }.into()
 }
 
-/// The conversion of a key happens once, although the class and its decorators use it.
-pub(super) fn to_property_key(expr: Expr) -> Expr {
-  if matches!(expr.unwrap_parens(), Expr::Tpl(_)) {
-    return expr;
+/// `{ "name": value }["name"]`, which names an anonymous function or class. Engines disagree about the names of classes
+/// with a computed key.
+pub(in crate::transpile) fn with_name(value: Expr, name: Expr) -> Expr {
+  if anonymous_class(&value).is_some_and(has_static_name) {
+    return value;
   }
-  helper_expr!(to_property_key).as_call(DUMMY_SP, vec![expr.as_arg()])
-}
-
-/// `{ [name]: value }[name]`, which names an anonymous class before its static blocks run.
-pub(super) fn with_name(value: Expr, name: Expr) -> Expr {
+  let key = match &name {
+    Expr::Lit(Lit::Str(text)) if text.value != "__proto__" => PropName::Str(text.clone()),
+    name => computed(DUMMY_SP, name.clone()),
+  };
   let prop = KeyValueProp {
-    key: computed(DUMMY_SP, name.clone()),
+    key,
     value: Box::new(value),
   };
   let object = ObjectLit {
