@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, CacheKey, Field, IndexKeys, Kind, NumberKey, Property, Shape, TypeName, is_undefined};
+use super::declarations::{Base, CacheKey, Field, IndexKeys, Kind, NumberKey, Property, Shape, TypeName};
 use super::flow::address;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::{Key, Symbols};
@@ -498,35 +498,47 @@ impl<'a> Symbols<'a> {
   fn tuple_type(&mut self, block: usize, tuple: &'a TsTupleType) -> Option<Type> {
     let mut elements: Vec<Option<Type>> = vec![];
     let mut tail: Option<Option<Type>> = None;
-    let mut optional = 0;
+    // Only the last elements before a rest element can be missing, and only the last ones after it cannot.
+    let (mut optional, mut trailing) = (0, 0);
     for element in &tuple.elem_types {
-      optional += usize::from(element.ty.is_ts_optional_type());
-      let types = match &*element.ty {
-        TsType::TsRestType(rest) => {
-          let ty = self.type_of(block, &rest.type_ann)?;
-          match self.tuple_elements(&ty) {
-            Some(types) => {
-              optional += self.optional_elements(&ty);
-              types
-            }
-            None => {
-              let ty = self.element(&ty);
-              tail = Some(match tail {
-                Some(tail) => Type::union([tail, ty]),
-                None => ty,
-              });
-              continue;
-            }
+      let TupleElement {
+        is_optional,
+        is_rest,
+        ty,
+      } = TupleElement::new(element);
+      let mut added = usize::from(is_optional);
+      let types = if is_rest {
+        let ty = self.type_of(block, ty)?;
+        match self.tuple_elements(&ty) {
+          Some(types) => {
+            added = self.optional_elements(&ty);
+            types
+          }
+          None => {
+            let ty = self.element(&ty);
+            trailing = 0;
+            tail = Some(match tail {
+              Some(tail) => Type::union([tail, ty]),
+              None => ty,
+            });
+            continue;
           }
         }
-        ty => vec![self.type_of(block, ty)],
+      } else {
+        let ty = self.type_of(block, ty);
+        vec![if is_optional { Type::optional(ty) } else { ty }]
       };
       match &mut tail {
-        Some(tail) => *tail = Type::union(std::iter::once(tail.take()).chain(types)),
-        None => elements.extend(types),
+        Some(tail) => {
+          trailing = if added > 0 { 0 } else { trailing + types.len() };
+          *tail = Type::union(std::iter::once(tail.take()).chain(types));
+        }
+        None => {
+          optional = if added < types.len() { added } else { optional + added };
+          elements.extend(types);
+        }
       }
     }
-    let count = elements.len();
     let names = elements.into_iter().enumerate();
     Some(
       self.shape(Shape {
@@ -534,9 +546,9 @@ impl<'a> Symbols<'a> {
         names: names
           .map(|(index, ty)| (index.to_string().into(), Field::Known(ty)))
           .collect(),
-        // The ones after a rest element have no position.
-        optional: optional.min(count),
+        optional,
         tail,
+        trailing,
         ..Default::default()
       }),
     )
@@ -593,7 +605,7 @@ impl<'a> Symbols<'a> {
         self.inference.checked.insert(scope, checked);
       }
     }
-    if ty.is_any() && is_constraint(&expected) {
+    if ty.is_any() && is_constraint(&expected) && !expected.is_never() {
       let types = [self.type_of(scope, truthy), self.type_of(block, falsy)];
       return Type::union(types);
     }
@@ -610,6 +622,8 @@ impl<'a> Symbols<'a> {
   fn mapped_type(&mut self, block: usize, mapped: &'a TsMappedType) -> Option<Type> {
     self.inference.spend()?;
     let constraint = mapped.type_param.constraint.as_deref()?;
+    // The properties of this object tell which ones of the new type are optional.
+    let mut original = None;
     if let TsType::TsTypeOperator(TsTypeOperator {
       op: TsTypeOperatorOp::KeyOf,
       type_ann,
@@ -623,6 +637,7 @@ impl<'a> Symbols<'a> {
           if shape.is_list() {
             return None;
           }
+          original = Some(scope);
         }
         ty @ (Type::Literal(..) | Type::Number | Type::String) => return Some(ty),
         _ => return None,
@@ -653,7 +668,7 @@ impl<'a> Symbols<'a> {
         match name {
           Type::Literal(value, _) => {
             let name = value.name()?;
-            if is_optional {
+            if is_optional || original.is_some_and(|scope| self.is_optional(scope, &name)) {
               shape.optionals.insert(name.clone());
             }
             let is_number = matches!(value, Literal::Number(_));
@@ -816,6 +831,11 @@ impl<'a> Symbols<'a> {
         let expected = args.get(1).cloned().flatten()?;
         let mut types = vec![];
         for ty in self.expand(&first?) {
+          // Nothing is left if the condition always holds, or never does.
+          let is_always = matches!(expected, Type::Any | Type::Unknown);
+          if ty.is_any() && (name == "Exclude" && is_always || name == "Extract" && expected.is_never()) {
+            continue;
+          }
           // Both results name nothing for a type such as a branded string.
           if matches!(ty, Type::Any | Type::Other) || self.is_assignable(&ty, &expected)? == (name == "Extract") {
             types.push(Some(ty));
@@ -827,8 +847,11 @@ impl<'a> Symbols<'a> {
         Type::Object(scope) => self.instance(scope, vec![]),
         _ => None,
       },
-      // This is `T & {}`.
-      "NonNullable" => Some(first?.without_nullish().fix()),
+      // This is `T & {}`, which leaves `void`.
+      "NonNullable" => {
+        let is_removed = |ty: &Type| matches!(ty, Type::Literal(Literal::Null | Literal::Undefined, _));
+        Some(first?.without(is_removed).fix())
+      }
       "Omit" | "Partial" | "Pick" | "Required" => {
         let scope = match first? {
           Type::Object(scope) => scope,
@@ -1017,6 +1040,11 @@ impl<'a> Symbols<'a> {
     if parts.len() > 1 {
       parts.retain(|ty| *ty != Type::NonPrimitive);
     }
+    let undefined = Type::fixed(Literal::Undefined);
+    if parts.iter().any(|ty| ty.is_same(&undefined)) {
+      // `void & undefined` is `undefined`.
+      parts.retain(|ty| !ty.is_undefined() || ty.is_same(&undefined));
+    }
     if parts.len() < 2 {
       return Some(parts.pop().unwrap_or(Type::Unknown));
     }
@@ -1185,6 +1213,7 @@ impl<'a> Symbols<'a> {
       return Some(true);
     }
     match (source, target) {
+      (Type::Any | Type::Auto, target) if target.is_never() => return Some(false),
       (_, Type::Any | Type::Auto | Type::Unknown) | (Type::Any | Type::Auto, _) => return Some(true),
       (Type::Unknown, _) => return Some(false),
       (Type::Parameter(_), _) | (_, Type::Parameter(_)) => return None,
@@ -1235,7 +1264,8 @@ impl<'a> Symbols<'a> {
     match (source, target) {
       (Type::Literal(a, x), Type::Literal(b, y)) => {
         let is_number = matches!(a, Literal::Number(_)) && x.owner().is_none();
-        Some(a == b && (y.owner().is_none() || is_number))
+        let is_void = *a == Literal::Undefined && *b == Literal::Void;
+        Some(is_void || a == b && (y.owner().is_none() || is_number))
       }
       (Type::Literal(Literal::String(_), _), Type::String) | (Type::Literal(Literal::Number(_), _), Type::Number) => {
         Some(true)
@@ -1252,7 +1282,7 @@ impl<'a> Symbols<'a> {
         // `length` and some methods are the only members that a primitive value can share with an object.
         let keys = self.keys(*scope)?;
         for name in keys.names {
-          let is_required = !self.property(*scope, &name)?.members().iter().any(is_undefined);
+          let is_required = !self.is_optional(*scope, &name);
           if is_required && !super::library::is_primitive_member(&name) {
             return Some(false);
           }
@@ -1274,7 +1304,7 @@ impl<'a> Symbols<'a> {
         // A function type only has the members of all functions.
         let names = self.keys(*scope)?.names;
         for name in names {
-          let is_required = !self.property(*scope, &name)?.members().iter().any(is_undefined);
+          let is_required = !self.is_optional(*scope, &name);
           if is_required && !super::library::is_function_member(&name) {
             return Some(false);
           }
@@ -1287,7 +1317,12 @@ impl<'a> Symbols<'a> {
         if has_params(source) {
           return None;
         }
-        let (source, target) = (self.return_type(*source)?, self.return_type(*target)?);
+        // Any function can stand for one whose result nobody uses.
+        let target = self.return_type(*target)?;
+        if target.is_same(&Type::fixed(Literal::Void)) {
+          return Some(true);
+        }
+        let source = self.return_type(*source)?;
         self.is_assignable(&source, &target)
       }
       (Type::Object(source), Type::Object(target)) => {
@@ -1326,13 +1361,14 @@ impl<'a> Symbols<'a> {
   fn is_assignable_object(&mut self, source: usize, target: usize) -> Option<bool> {
     let (from, to) = (self.inference.shapes.get(&source)?, self.inference.shapes.get(&target)?);
     let is_list = |kind: Kind| matches!(kind, Kind::Array | Kind::Tuple);
+    let required = |shape: &Shape| shape.names.len() - shape.optional + shape.trailing;
     if is_list(to.kind) {
       if !is_list(from.kind) {
         return if from.is_open { None } else { Some(false) };
       }
       if to.kind == Kind::Tuple {
         // The elements that both have for certain, and the ones that the target can have.
-        let is_short = from.names.len() - from.optional < to.names.len() - to.optional;
+        let is_short = required(from) < required(to);
         let is_long = to.tail.is_none() && (from.tail.is_some() || from.names.len() > to.names.len());
         if from.kind == Kind::Array || is_short || is_long {
           return Some(false);
@@ -1344,7 +1380,27 @@ impl<'a> Symbols<'a> {
       let (source, target) = (self.element(&source)?, self.element(&target)?);
       return self.is_assignable(&source, &target);
     }
-    let names = if to.kind == Kind::Tuple {
+    let (is_tuple, has_trailing) = (to.kind == Kind::Tuple, to.trailing > 0);
+    let (known, tail, other_tail) = (to.names.len(), to.tail.clone(), from.tail.clone());
+    if is_tuple && let Some(tail) = tail {
+      // The elements that only the rest element of the target has.
+      let others = from
+        .names
+        .keys()
+        .filter(|name| name.parse().is_ok_and(|index: usize| index >= known));
+      let others: Vec<_> = others.cloned().collect();
+      let others = others
+        .into_iter()
+        .map(|name| self.property(source, &name))
+        .chain(other_tail);
+      if let Some(others) = Type::union(others.collect::<Vec<_>>())
+        && self.is_assignable(&others, &tail?) == Some(false)
+      {
+        return Some(false);
+      }
+    }
+    let to = self.inference.shapes.get(&target)?;
+    let names = if is_tuple {
       to.names.keys().cloned().collect()
     } else {
       let keys = self.keys(target)?;
@@ -1353,12 +1409,20 @@ impl<'a> Symbols<'a> {
       }
       keys.names
     };
-    let mut result = Some(true);
+    let mut result = if has_trailing { None } else { Some(true) };
+    // If all properties of the target are optional, the source needs one of them, unless it has no property at all.
+    let source_shape = self.inference.shapes.get(&source)?;
+    let mut needs_common = !is_tuple && !names.is_empty() && (source_shape.is_list() || !source_shape.names.is_empty());
     for name in names {
       let expected = self.property(target, &name);
-      let is_accepted = match (self.find_property(source, &name), expected) {
+      // The number of the elements already tells which ones of a tuple can be missing.
+      let is_required = !is_tuple && !self.is_optional(target, &name);
+      let property = self.find_property(source, &name);
+      needs_common &= !is_required && matches!(property, Property::Missing);
+      let is_accepted = match (property, expected) {
+        (Property::Known(_) | Property::Missing, _) if is_required && self.is_optional(source, &name) => Some(false),
         (Property::Known(ty), Some(expected)) => self.is_assignable(&ty, &expected),
-        (Property::Missing, expected) => Some(expected.is_some_and(|ty| ty.members().iter().any(is_undefined))),
+        (Property::Missing, _) => Some(!is_required),
         _ => None,
       };
       match is_accepted {
@@ -1367,7 +1431,44 @@ impl<'a> Symbols<'a> {
         None => result = None,
       }
     }
-    result
+    if needs_common { Some(false) } else { result }
+  }
+}
+
+/// An element of a tuple type. `[T?]` and `[a?: T]` are optional, `[...T[]]` and `[...a: T[]]` stand for any number of them.
+pub(super) struct TupleElement<'a> {
+  pub is_optional: bool,
+  pub is_rest: bool,
+  pub ty: &'a TsType,
+}
+
+impl<'a> TupleElement<'a> {
+  fn is_plain(&self) -> bool {
+    !self.is_optional && !self.is_rest
+  }
+
+  pub fn new(element: &'a TsTupleElement) -> Self {
+    let (is_optional, is_rest) = match &element.label {
+      Some(Pat::Ident(label)) => (label.optional, false),
+      label => (false, matches!(label, Some(Pat::Rest(_)))),
+    };
+    match &*element.ty {
+      TsType::TsOptionalType(ty) => Self {
+        is_optional: true,
+        is_rest,
+        ty: &ty.type_ann,
+      },
+      TsType::TsRestType(ty) => Self {
+        is_optional,
+        is_rest: true,
+        ty: &ty.type_ann,
+      },
+      ty => Self {
+        is_optional,
+        is_rest,
+        ty,
+      },
+    }
   }
 }
 
@@ -1377,8 +1478,11 @@ pub(super) fn checked_types(conditional: &TsConditionalType) -> (&TsType, &TsTyp
   let (mut check, mut extends) = (&*conditional.check_type, &*conditional.extends_type);
   while let (TsType::TsTupleType(first), TsType::TsTupleType(second)) = (check, extends)
     && let ([first], [second]) = (first.elem_types.as_slice(), second.elem_types.as_slice())
+    && let (first, second) = (TupleElement::new(first), TupleElement::new(second))
+    && first.is_plain()
+    && second.is_plain()
   {
-    (check, extends) = (&first.ty, &second.ty);
+    (check, extends) = (first.ty, second.ty);
   }
   (check, extends)
 }
@@ -1423,6 +1527,7 @@ fn keyword_type(kind: TsKeywordTypeKind) -> Option<Type> {
     TsKeywordTypeKind::TsSymbolKeyword => Type::Symbol,
     TsKeywordTypeKind::TsUndefinedKeyword => Type::fixed(Literal::Undefined),
     TsKeywordTypeKind::TsUnknownKeyword => Type::Unknown,
+    TsKeywordTypeKind::TsVoidKeyword => Type::fixed(Literal::Void),
     _ => Type::Other,
   })
 }

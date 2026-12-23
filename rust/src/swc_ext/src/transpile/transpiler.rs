@@ -115,7 +115,8 @@ impl ParsedSource {
         output.program.visit_mut_with(&mut BaseClassParens);
       }
       if repairs.static_awaits {
-        output.program.visit_mut_with(&mut StaticAwaits);
+        let mut awaits = StaticAwaits::new(&output.program);
+        output.program.visit_mut_with(&mut awaits);
       }
       if repairs.variables {
         output.program.visit_mut_with(&mut LetParens);
@@ -584,7 +585,7 @@ fn run_passes(
     || jsx.is_some()
     || options.decorators != DecoratorsTranspileOption::None
   {
-    module.visit_with(&mut host_names);
+    host_names.read(&module);
   }
   let legacy_decorators = match options.decorators {
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => Some(emit_metadata),
@@ -789,8 +790,8 @@ fn run_passes(
       is_module: is_strict,
       unresolved,
     };
-    let constants = super::es_decorators::transform(program.as_mut_module().unwrap(), settings);
-    host_names.keep(constants);
+    let class_names = super::es_decorators::transform(program.as_mut_module().unwrap(), settings);
+    host_names.keep(class_names);
     host_names.protect_decorators(&mut program);
   }
   if options.decorators != DecoratorsTranspileOption::None {
@@ -855,6 +856,7 @@ fn run_passes(
       .and_then(|d| d.import_source.as_ref().map(ToString::to_string))
       .or_else(|| jsx.automatic().and_then(|a| a.import_source.clone()));
     if let Some(precompile) = jsx.precompile() {
+      super::output_syntax::check_jsx_values(&program, is_strict, source)?;
       let mut pass = jsx_precompile::JsxPrecompile::new(
         import_source,
         precompile.skip_elements.clone(),
@@ -909,6 +911,7 @@ fn run_passes(
   prepare_for_emit(&mut program, false, false, crate::parse::ES_VERSION)
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
   block_functions.unite(&mut program);
+  host_names.hide_globals(&mut program);
   program.mutate((fixer(Some(comments)), hygiene()));
   if has_names {
     super::namespaces::BuiltInNames::update(&mut program);

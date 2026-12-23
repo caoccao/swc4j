@@ -5465,6 +5465,42 @@ fn test_annotations_stay_with_their_code() {
       ],
       3,
     ),
+    // Parentheses do not separate an annotation from its key.
+    (
+      "class A {@d [(/*@__KEY__*/'f')]() {}}",
+      &["  [/*@__KEY__*/ 'f']() {}\n", argument],
+      2,
+    ),
+    (
+      "class A {@d [/*@__KEY__*/(('f'))]() {}}",
+      &["  [/*@__KEY__*/ 'f']() {}\n", argument],
+      2,
+    ),
+    (
+      "class A {@d accessor [/*@__KEY__*/('f')]}",
+      &["get [/*@__KEY__*/ 'f']()", "set [/*@__KEY__*/ 'f'](_value)", argument],
+      3,
+    ),
+    // The name of a value is another use of the key.
+    (
+      "class A {@d /*@__MANGLE_PROP__*/ f = () => 1}",
+      &["    /*@__KEY__*/ \"f\": ()=>1\n", "  }[/*@__KEY__*/ \"f\"])", argument],
+      4,
+    ),
+    (
+      "class A {/*@__MANGLE_PROP__*/ f = @e class {}}",
+      &[
+        "    /*@__KEY__*/ \"f\": class {\n",
+        "  })[/*@__KEY__*/ \"f\"];\n",
+        "_applyDecorators(this, /*@__KEY__*/ \"f\", \"class\", ",
+      ],
+      4,
+    ),
+    (
+      "const o = {/*@__MANGLE_PROP__*/ f: @e class {}}",
+      &["_applyDecorators(this, /*@__KEY__*/ \"f\", \"class\", "],
+      4,
+    ),
     // The fields of a class that a decorator can replace.
     (
       "@d class A {static /*@__MANGLE_PROP__*/ f = 1; static [/*#__KEY__*/ 'g'] = 2}",
@@ -6367,6 +6403,20 @@ fn test_jsx_directives_with_descriptions() {
     "h instanceof UI",
     "h instanceof UI (see README)",
     "h instanceof UI note",
+    // An operator is no description, even without an operand.
+    "h * x note",
+    "h ** x note",
+    "h & x note",
+    "h | x note",
+    "h |",
+    "h ?",
+    "h ? a",
+    "h ? a :",
+    "h ? : b",
+    "h ? (maybe) note",
+    "h (/[(]/)||",
+    "h (/[)]/)|| note",
+    "h (/\\(/)||",
   ] {
     let js = run(directive);
     assert!(js.starts_with("error: Invalid @jsx factory expression"), "{js}");
@@ -6381,10 +6431,6 @@ fn test_jsx_directives_with_descriptions() {
     "h -> the factory",
     "h // the factory",
     "h : the factory",
-    "h | the factory",
-    "h & the fragment",
-    "h ? maybe",
-    "h ? see the docs : README",
     "h (((((((((((see README)))))))))))",
     "h [a (b] c)",
     "h in this file",
@@ -6394,7 +6440,6 @@ fn test_jsx_directives_with_descriptions() {
     "h (see 'README')",
     "h instances of UI",
     "h inside obj",
-    "h ? (maybe)",
     "h (see [1] there)",
     "h (see README",
     "h - the factory",
@@ -6959,6 +7004,10 @@ fn test_factory_syntax_that_depends_on_the_output() {
     r#"r["\0"]"#,
     "import.source('m')",
     "import.defer('m', {})",
+    "new (import('m'))",
+    "new (import('m').x)",
+    "new a.b('m')",
+    r"a.\u{161}",
   ] {
     let js = run(factory, "<C/>;", ModuleKind::Esm);
     assert!(js.contains("(C, null)"), "{js}");
@@ -6968,11 +7017,19 @@ fn test_factory_syntax_that_depends_on_the_output() {
     "import.source()",
     "import.source(...a)",
     "import.defer('m', {}, 1)",
+    // The program does not show these errors, because it has no positions in the text of the option.
+    "new import('m')",
+    "new import('m').x",
+    "a(new import('m')())",
+    r"\u{1_61}",
+    r"a.\u{1_61}",
+    r"({ \u{1_61}: 1 }).a",
+    r"'\u{1_61}'.a",
   ] {
     let js = run(factory, "<C/>;", ModuleKind::Esm);
     assert!(js.starts_with("error: Invalid JSX factory option."), "{js}");
     // The parser rejects the wrong number of arguments itself in some cases.
-    if factory.contains('{') != factory.contains('1') || factory.contains("...") {
+    if factory.starts_with("import") && (factory.contains('{') != factory.contains('1') || factory.contains("...")) {
       let js = run("h", &format!("{factory};"), ModuleKind::Esm);
       assert!(js.starts_with("error: SyntaxError: import"), "{js}");
     }
@@ -7003,6 +7060,33 @@ fn test_invalid_programs() {
     ("({ b\\u{1_61}: 1 });", "escape sequence", "1:4"),
     ("class A { #\\u{1_61}; }", "escape sequence", "1:11"),
     ("export { a as \\u{1_61} }; let a;", "escape sequence", "1:15"),
+    // The strings of a module.
+    ("import '\\u{1_2}';", "escape sequence", "1:8"),
+    ("import a from '\\8'; a;", "is not allowed in an ES module", "1:15"),
+    ("export * from '\\u{1_2}';", "escape sequence", "1:15"),
+    ("export * as a from '\\8';", "is not allowed in an ES module", "1:20"),
+    ("export { a } from '\\u{1_2}';", "escape sequence", "1:19"),
+    ("import { '\\u{1_2}' as a } from 'b'; a;", "escape sequence", "1:10"),
+    (
+      "export { '\\8' as a } from 'b';",
+      "is not allowed in an ES module",
+      "1:10",
+    ),
+    ("let a; export { a as '\\u{1_2}' };", "escape sequence", "1:22"),
+    ("export * as '\\u{1_2}' from 'b';", "escape sequence", "1:13"),
+    (
+      "import { '\\uD800' as a } from 'b'; a;",
+      "an unpaired surrogate",
+      "1:10",
+    ),
+    ("let a; export { a as 'b\\uDC00' };", "an unpaired surrogate", "1:22"),
+    ("import 'a' with { type: '\\u{1_2}' };", "escape sequence", "1:25"),
+    ("import 'a' with { \\u{1_61}: 'b' };", "escape sequence", "1:19"),
+    (
+      "export * from 'a' with { '\\8': 'b' };",
+      "is not allowed in an ES module",
+      "1:26",
+    ),
     // The output has parentheses around the call, which the source needs.
     ("new import('a');", "'new' cannot be used with import()", "1:5"),
     (
@@ -7211,6 +7295,8 @@ fn test_invalid_programs() {
     "let \\u{0000061}, \\u{62}c, \\u0064; a.\\u{69}f; ({ \\u{69}f: 1 });",
     "new (import('a')); new (import('a').b)(); new (import('a'))().c; new a(import('a')); new import.meta.a();",
     "f(...a,); [...a,]; const [a2,] = b; function f(a,) {} ((a,) => 1);",
+    "import '\\\\u{1_2}'; import { 'k-v' as a, '\\uD83D\\uDE00' as b } from '\\uD800'; a, b, '\\uD800';",
+    "import 'a' with { t\\u{79}pe: 'json', if: '\\\\8' }; export * as '\\u{1F600}' from 'a';",
     "import 'a' with { type: 'json', 'other': 'json' }; import('a', { with: { type: 1 } });",
     "var let = 1; let; { let; } using2: 1; for (const a of []) ;",
     "class A { #x; m() { return class { #x; n() { return this.#x; } }; } }",
@@ -7375,17 +7461,46 @@ fn test_static_fields_with_await() {
       "class A { static x = await; }",
       "class A {\n  static x = (()=>await)();\n}\n",
     ),
+    // Only the name needs a function, so that the value keeps its place and gets the name of the field.
     (
       "class A { static #x = [await]; }",
-      "class A {\n  static #x = (()=>[\n      await\n    ])();\n}\n",
+      "  static #x = [\n    (()=>await)()\n  ];\n",
+    ),
+    (
+      "class A { static x = { a: await, await, get [await]() {} }; }",
+      "    a: (()=>await)(),\n    await: (()=>await)(),\n    get [(()=>await)()] () {}\n",
+    ),
+    (
+      "class A { static x = (1, await); }",
+      "  static x = (1, (()=>await)());\n",
     ),
     (
       "class A { static x = (a = await) => a; }",
-      "class A {\n  static x = (()=>({\n      \"x\": (a = await)=>a\n    }[\"x\"]))();\n}\n",
+      "  static x = (a = (()=>await)())=>a;\n",
     ),
     (
-      "class A { static x = class { [await]() {} }; }",
-      "    }[\"x\"]))();\n}\n",
+      "class A { static [k] = class { [await]() {} }; }",
+      "  static [k] = class {\n    [(()=>await)()]() {}\n  };\n",
+    ),
+    (
+      "class A { static x = await(1) + await.y; }",
+      "  static x = (()=>await)()(1) + (()=>await)().y;\n",
+    ),
+    (
+      "class A { static x = typeof await; }",
+      "  static x = (()=>typeof await)();\n",
+    ),
+    (
+      "class A { static x = [await++, await = () => 1, { await } = y]; }",
+      "    (()=>await++)(),\n    (()=>await = ()=>1)(),\n    (()=>({ await } = y))()\n",
+    ),
+    (
+      "class A { static x = class await { static y = await; }; }",
+      "  static x = (()=>class await {\n      static y = (()=>await)();\n    })();\n",
+    ),
+    (
+      "class A { static x = (_arg, await, a = 1) => await; }",
+      "  static x = (_arg1, _arg2, ..._arg3)=>((_arg, await, a = 1)=>await)(_arg1, _arg2, ..._arg3);\n",
     ),
     (
       "class A { static accessor x = await; }",
@@ -7393,14 +7508,14 @@ fn test_static_fields_with_await() {
     ),
     (
       "class A { @d static x = await; }",
-      "    static x = (()=>_runInitializers(this, _init_x, await))();\n",
+      "    static x = _runInitializers(this, _init_x, (()=>await)());\n",
     ),
     // The late static fields of a class are the ones of an object.
     ("@d class A { static x = await; }", "          x = await;\n"),
   ] {
     let js = run(code);
     assert!(js.contains(expected), "{code}\n{js}");
-    assert_javascript(&js);
+    assert!(!run(&js).starts_with("error"), "{js}");
   }
   for code in [
     "class A {\n  static x = ()=>await;\n  static y = function(a = await) {};\n  z = await;\n}\n",
@@ -7440,16 +7555,12 @@ fn test_ecma_decorators_with_equal_keys() {
     ("class A { @d get a() {} set [k](v) {} }", false),
     ("class A { @d accessor a; set a(v) {} }", true),
     ("class A { @d [1]() {} '1'() {} }", true),
+    // A program can replace `Symbol`.
     (
-      "class A { @d [Symbol.iterator]() {} [Symbol.asyncIterator]() {} a() {} }",
-      false,
-    ),
-    // Another object, and another property, can have any value.
-    (
-      "const Symbol = {}; class A { @d [Symbol.iterator]() {} [Symbol.asyncIterator]() {} }",
+      "class A { @d [Symbol.iterator]() {} [Symbol.asyncIterator]() {} }",
       true,
     ),
-    ("class A { @d [Symbol.a]() {} [Symbol.b]() {} }", true),
+    ("class A { @d x; [Symbol.iterator]() {} a() {} }", false),
   ] {
     let js = run(code);
     assert_eq!(
@@ -7477,6 +7588,38 @@ fn test_jsx_attributes_with_backslashes() {
     "const a = <b>{\"\\u{1_2}\"}</b>;",
   ] {
     assert!(run(code).starts_with("error: "), "{code}");
+  }
+  // A template has the value of the string, but not its spelling.
+  let run = |code: &str| {
+    let options = TranspileOptions {
+      jsx: Some(JsxRuntime::Precompile(Default::default())),
+      ..Default::default()
+    };
+    transpile("a.jsx", MediaType::Jsx, code, options)
+  };
+  for (value, message) in [
+    ("{\"\\u{1_2}\"}", "escape sequence"),
+    ("{(\"\\u{1_2}\")}", "escape sequence"),
+    ("{\"\\8\"}", "is not allowed in an ES module"),
+    ("{010}", "in strict mode"),
+    ("{-010}", "in strict mode"),
+  ] {
+    for code in [
+      format!("export default <b>{value}</b>;"),
+      format!("export default <b c={value}/>;"),
+      format!("export default <b><a.b>{value}</a.b></b>;"),
+    ] {
+      let js = run(&code);
+      assert!(js.starts_with("error: ") && js.contains(message), "{code}\n{js}");
+    }
+  }
+  for code in [
+    "export default <b c=\"\\u{1_2}\" d='\\8'>\\8{\"\\\\8\"}{8}</b>;",
+    // A script can have such a string.
+    "const a = <b>{\"\\8\"}</b>;",
+  ] {
+    let js = run(code);
+    assert!(js.contains("_jsxTemplate`") || js.contains("$$_tpl"), "{code}\n{js}");
   }
 }
 
@@ -7647,7 +7790,7 @@ fn test_ecma_decorators_keep_classes_in_place() {
     ),
     (
       "class A extends B { @d m() {} }",
-      &["    constructor(){\n      _runInitializers(super(...arguments), _extra);\n    }\n"],
+      &["    constructor(){\n      _runInitializers(super(..._iterate(arguments)), _extra);\n    }\n"],
     ),
     // Such an object cannot get private fields of the class again anyway.
     (
@@ -7682,46 +7825,53 @@ fn test_ecma_decorators_keep_classes_in_place() {
       &["_defineMethod(this.prototype, \"x\", _takeMethod(this.prototype, _method2, \"x\"));\n"],
     ),
     (
-      "class A { @d x() {} [Symbol.iterator]() {} get y() {} @d set y(v) {} }",
+      "class A { @d x() {} static [k]() {} get y() {} @d set y(v) {} }",
       &[
         "    x() {}\n",
-        "    ], Symbol.iterator)]() {}\n    get y() {}\n    set y(v) {}\n",
+        "    static [(_decorators = [\n      void 0,\n      d\n    ], k)]() {}\n    get y() {}\n    set y(v) {}\n",
       ],
     ),
-    // The function around a class waits and yields with it. A class can have a static method `then`.
+    // A class that waits or yields stays in its function. The name of another class around it holds its variables.
     (
       "async () => class { @d(await a) x; @e [k()] = 1; }",
       &[
-        "(await (async ()=>{\n",
-        "d(await a)\n",
-        "    return [\n      class {\n",
-        "})())[0]",
+        "async ()=>{\n  let _key, _decorators, _decorators1, _class, _apply;\n  return (class _Scope {\n",
+        "    static [(_class = (0, class {\n",
+        "        d(await a)\n",
+        "      #_init = _runInitializers(this, _Scope._extra);\n    }), \"_\")];\n",
+        "    static _extra_x = [];\n",
+        "    static{\n      _apply();\n      _Scope._value = _class;\n    }\n  })._value;\n};\n",
       ],
     ),
     (
       "function* f() { @(yield) class A extends (yield 1) { [yield 2]() {} [this.k(arguments)]() {} } }",
       &[
-        "let A = yield* function*(_this, _arguments) {\n",
-        "class extends (yield 1) {",
+        "  let A = (class _Scope {\n    static [(_classDecorators = [\n      void 0,\n      (yield)\n    ], _classExtra = [], ",
+        "class A extends (yield 1) {",
         "[yield 2]() {}",
-        "[_this.k(_arguments)]() {}",
-        "  }(this, arguments);\n",
+        "[this.k(arguments)]() {}",
       ],
     ),
     (
-      "function* f() { class A { [eval('this')]() {} @d(yield) x; } }",
+      "async function* f() { 'use strict'; class A { @(await a) x; @(yield) async y() { A = 1; } } }",
       &[
-        "let A = yield* (()=>_call(function*() {\n",
-        "    }, this, ...arguments))();\n",
+        "  'use strict';\n  let _host, _decorators, _decorators1, _class, _apply;\n  let A = (class _Scope {\n",
+        "        _Scope._A = 1;\n",
+        "    static get _A() {\n      return _Scope._read();\n    }\n",
+        "      _Scope._read = ()=>A;\n",
       ],
-    ),
-    (
-      "async function* f() { class A { @(await a) x; @(yield) async y() {} } }",
-      &["let A = (yield* async function*() {\n", "  }())[0];\n"],
     ),
     (
       "function* f() { return class { accessor [yield] }; }",
       &["  return class {\n    get [_key = _toKey((yield))]() {\n"],
+    ),
+    // A name in JSX and a call of the class do not use the scope as `this`.
+    (
+      "async () => class A { @d x() { return [A, { A }, A(), A?.(), A``, A.b()]; } [await 1]() {} }",
+      &[
+        "          _Scope._A,\n          {\n            A: _Scope._A\n          },\n",
+        "          (0, _Scope._A)(),\n          (0, _Scope._A)?.(),\n          (0, _Scope._A)``,\n          _Scope._A.b()\n",
+      ],
     ),
     // All code of a class has strict mode.
     ("@(x = 1, d) class A {}", &["let A = (()=>{\n  \"use strict\";\n"]),
@@ -7774,9 +7924,12 @@ fn test_ecma_decorators_keep_classes_in_place() {
     "function* f() { class A { @(class { @d m() {} [yield]() {} }, d) async m() {} } }",
   );
   assert!(
-    js.matches("yield* function*(").count() == 2 && !js.contains("async function*"),
+    js.matches("class _Scope").count() == 2 && js.matches("  let _").count() == 1,
     "{js}"
   );
+  // The variables of the module are the ones of the file.
+  let js = run(MediaType::Mjs, "class A { @d x; [await 1]() {} }");
+  assert!(js.contains("\nvar _decorators, _class, _apply;\n"), "{js}");
   // The numbers of the generated private names go on, without the ones of the file.
   let js = run(
     MediaType::JavaScript,
@@ -7869,6 +8022,28 @@ fn test_ecma_decorators_with_invalid_static_code() {
       "'#x' is not a valid name",
       "1:21",
     ),
+    // The decorators have strict mode, too.
+    (
+      "@(function (a, a) {}) class A {}",
+      "Another parameter 'a' is not allowed in strict mode",
+      "1:16",
+    ),
+    ("@('\\8', d) class A {}", "is not allowed in strict mode", "1:3"),
+    (
+      "@((eval) => 1) class A {}",
+      "Another value for 'eval' is not allowed in strict mode",
+      "1:4",
+    ),
+    (
+      "@(() => { with (o) x; }) class A {}",
+      "A 'with' statement is not allowed in strict mode",
+      "1:11",
+    ),
+    // Other expressions need parentheses.
+    ("@o?.d class A {}", "A decorator needs parentheses", "1:1"),
+    ("class A { @o?.d() x; }", "A decorator needs parentheses", "1:11"),
+    ("class A { @d`` x; }", "A decorator needs parentheses", "1:11"),
+    ("class A { @(d)() x; }", "A decorator needs parentheses", "1:11"),
     // The changed classes come first.
     (
       "class B { #b; #b; } @d class A { static { await; } }",
@@ -7898,6 +8073,8 @@ fn test_ecma_decorators_with_invalid_static_code() {
     "@d class A { static get #a() {} static set #a(v) {} static ['prototype']() {} ['constructor'] = 1; }",
     "function* f() { (class A { @d(yield) x; [(() => A)()]() {} static [yield] = 1; }); }",
     "async () => { @d class A { #x; [(o => o.#x, await 1)]() {} } }",
+    "@o.d class A { @o.a.b(c) x; #p; @(o?.d) y; @(o[d]) z; @(d()()) a; @ (d``) b; @/**/d c; }",
+    "class A { #d; m() { @a.#d class B { @a.#d.e(1) x; } } }",
   ] {
     let options = TranspileOptions {
       decorators: DecoratorsTranspileOption::Ecma,
@@ -7906,6 +8083,133 @@ fn test_ecma_decorators_with_invalid_static_code() {
     let js = transpile("a.js", MediaType::JavaScript, code, options);
     assert!(!js.starts_with("error:"), "{code}\n{js}");
   }
+}
+
+/// The parser drops decorators before other code.
+#[test]
+fn test_decorators_at_invalid_positions() {
+  let run = |media_type, code: &str, decorators: &DecoratorsTranspileOption| {
+    let options = TranspileOptions {
+      decorators: decorators.clone(),
+      ..Default::default()
+    };
+    transpile("a.ts", media_type, code, options)
+  };
+  let options = [
+    DecoratorsTranspileOption::None,
+    DecoratorsTranspileOption::Ecma,
+    DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
+  ];
+  for (code, position) in [
+    ("class A { @d constructor() {} }", "1:11"),
+    ("class A { @d static {} }", "1:11"),
+    ("@d const f = 1;", "1:1"),
+    ("@d function f() {}", "1:1"),
+    ("@d async function f() {}", "1:1"),
+    ("a; @d if (a) {}", "1:4"),
+    ("@d export const a = 1;", "1:1"),
+    ("@d export function f() {}", "1:1"),
+    ("@d export default 1;", "1:1"),
+    ("@d @e a;", "1:4"),
+  ] {
+    for (media_type, decorators) in [MediaType::Mjs, MediaType::Mts]
+      .into_iter()
+      .flat_map(|media_type| options.iter().map(move |options| (media_type, options)))
+    {
+      let js = run(media_type, code, decorators);
+      assert!(
+        js.contains("Decorators are not valid here") && js.ends_with(&format!("a.ts:{position}")),
+        "{code}\n{js}"
+      );
+    }
+  }
+  for code in [
+    "@d enum E {}",
+    "@d interface I {}",
+    "@d namespace N { f(); }",
+    "class A { @d [key: string]: any; }",
+  ] {
+    let js = run(MediaType::TypeScript, code, &options[1]);
+    assert!(js.contains("Decorators are not valid here"), "{code}\n{js}");
+  }
+  // A class can have decorators before or after `export`.
+  for code in [
+    "@d export class A {}",
+    "@d export default class A {}",
+    "@d export default class {}",
+    "export @d class A {}",
+    "export default @d class {}",
+    "@(class { @e static m() {} }) class A {}",
+    "const r = /@/, s = '@d', t = `@${/@d/}@`;",
+  ] {
+    for media_type in [MediaType::Mjs, MediaType::Mts] {
+      let js = run(media_type, code, &options[1]);
+      assert!(!js.starts_with("error"), "{code}\n{js}");
+    }
+  }
+  // Only TypeScript reads this method as a constructor.
+  let js = run(MediaType::Mjs, "class A { @d static constructor() {} }", &options[1]);
+  assert!(js.contains("\"constructor\", \"method\""), "{js}");
+  let code = "class A { @d static f(): void; @d static f() {} m(@d a, b) {} constructor(@d private x) {} }";
+  let js = run(MediaType::TypeScript, code, &options[2]);
+  assert!(!js.starts_with("error"), "{js}");
+  let js = transpile("a.jsx", MediaType::Jsx, "<a b='@c'>@d {'@'}</a>;", Default::default());
+  assert_eq!("<a b='@c'>@d {'@'}</a>;\n", js);
+}
+
+/// The generated variables cannot have the names that the code of a direct `eval()` uses.
+#[test]
+fn test_names_in_direct_eval() {
+  let run = |code: &str| {
+    let options = TranspileOptions {
+      decorators: DecoratorsTranspileOption::Ecma,
+      ..Default::default()
+    };
+    transpile("a.js", MediaType::JavaScript, code, options)
+  };
+  for (code, expected, unexpected) in [
+    (
+      "class C { @d x; m() { eval('_init_x.push(1)'); } }",
+      "_init_x1 = []",
+      "_init_x = []",
+    ),
+    (
+      "class C { @d x; m() { eval(`f(_extra_x, ${y}) + _init_x1`); } }",
+      "_extra_x1 = []",
+      "_extra_x = []",
+    ),
+    (
+      "class A { @d x; } class C { @d x; m() { eval('_init_x1'); } }",
+      "_init_x2 = []",
+      "_init_x1 = []",
+    ),
+    (
+      "async () => { class C { @d x; [await 1]() { eval('_Scope'); } } }",
+      "class _Scope1 {",
+      "class _Scope {",
+    ),
+    (
+      "class C { @d x; m() { eval('_toKey'); } [k] = @d class {}; }",
+      "function _toKey1(",
+      "function _toKey(",
+    ),
+    // No code uses these strings.
+    ("class C { @d x; m() { f('_init_x'); } }", "_init_x = []", "_init_x1"),
+    (
+      "class C { @d x; m() { (0, eval)('_init_x'); } }",
+      "_init_x = []",
+      "_init_x1",
+    ),
+  ] {
+    let js = run(code);
+    assert!(js.contains(expected) && !js.contains(unexpected), "{code}\n{js}");
+  }
+  // The class keeps its name, although another function uses the global `Event`.
+  let js = run("f(Event); function g() { class Event { @d x; } } function h() { @(Event, d) class Event {} }");
+  assert!(
+    js.contains("f(Event);") && js.contains("return class Event {") && !js.contains("Event1"),
+    "{js}"
+  );
 }
 
 /// SWC visits these parts of a class twice, so that the work would double with each level.

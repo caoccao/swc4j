@@ -18,95 +18,179 @@
 //! Lets V8 read the variable `await` in a static field.
 //!
 //! `static x = await;` is valid in a script, but V8 reserves the name there, as in a static block. It accepts the name in
-//! a function, which has rules of its own.
+//! a function, which has rules of its own. So each use of the variable gets a function, and the code around it keeps its
+//! place, e.g. in a sequence, in an object or in a value that gets its name from the field.
 
+use std::collections::HashSet;
+
+use swc_atoms::Atom;
 use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
-use swc_ecma_utils::ExprFactory;
+use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
-use super::es_decorators::{gets_name, literal_key, with_name};
+use super::names::reserve;
 
 /// `static x = (() => await)();`
-pub(super) struct StaticAwaits;
+pub(super) struct StaticAwaits {
+  /// Whether the current position is in the value of a static field, outside of functions.
+  in_static_field: bool,
+  /// All names of the program.
+  names: HashSet<Atom>,
+}
 
 impl StaticAwaits {
-  fn wrap(value: &mut Option<Box<Expr>>, name: Option<Str>) {
-    let Some(value) = value.as_mut().filter(|value| AwaitName::is_in(value)) else {
-      return;
-    };
-    let mut result = *value.take();
-    if let Some(name) = name.filter(|_| gets_name(&result)) {
-      result = ParenExpr {
-        span: DUMMY_SP,
-        expr: Box::new(with_name(result, name.into())),
-      }
-      .into();
+  pub fn new(program: &Program) -> Self {
+    let mut names = Names::default();
+    program.visit_with(&mut names);
+    Self {
+      in_static_field: false,
+      names: names.0,
     }
-    let function = ArrowExpr {
-      body: Box::new(ArrowFunctionBody::Expr(Box::new(result))),
+  }
+
+  fn with_field(&mut self, in_static_field: bool, visit: impl FnOnce(&mut Self)) {
+    let parent = std::mem::replace(&mut self.in_static_field, in_static_field);
+    visit(self);
+    self.in_static_field = parent;
+  }
+
+  /// Whether an expression has to be in a function as a whole.
+  fn needs_function(expr: &Expr) -> bool {
+    match expr {
+      Expr::Assign(assign) => Names::of(&assign.left).contains(&Atom::from("await")),
+      Expr::Class(ClassExpr { ident: Some(id), .. }) | Expr::Ident(id) => id.sym == "await",
+      // `typeof` does not need a value.
+      Expr::Unary(UnaryExpr {
+        op: UnaryOp::TypeOf,
+        arg,
+        ..
+      }) => arg.is_ident_ref_to("await"),
+      Expr::Update(update) => update.arg.is_ident_ref_to("await"),
+      _ => false,
+    }
+  }
+
+  /// `(a) => ((await) => await)(a)`, which has the same length and gets the same name as `(await) => await`.
+  fn wrap_parameters(&mut self, arrow: &mut ArrowExpr) {
+    let is_plain = |pat: &&Pat| !pat.is_assign() && !pat.is_rest();
+    let length = arrow.params.iter().take_while(is_plain).count();
+    let mut params: Vec<Pat> = vec![];
+    let mut args: Vec<ExprOrSpread> = vec![];
+    for index in 0..arrow.params.len().min(length + 1) {
+      let id = Ident::new_no_ctxt(reserve(&mut self.names, "_arg"), DUMMY_SP);
+      let is_rest = index == length;
+      args.push(ExprOrSpread {
+        spread: is_rest.then_some(DUMMY_SP),
+        expr: Box::new(id.clone().into()),
+      });
+      params.push(if is_rest {
+        RestPat {
+          span: DUMMY_SP,
+          dot3_token: DUMMY_SP,
+          arg: Box::new(id.into()),
+          type_ann: None,
+        }
+        .into()
+      } else {
+        id.into()
+      });
+    }
+    let call = parenthesized(arrow.take().into()).as_call(DUMMY_SP, args);
+    *arrow = ArrowExpr {
+      params,
+      body: Box::new(ArrowFunctionBody::Expr(Box::new(call))),
       ..Default::default()
     };
-    let function = ParenExpr {
-      span: DUMMY_SP,
-      expr: Box::new(function.into()),
-    };
-    **value = function.as_call(DUMMY_SP, vec![]);
   }
+}
+
+fn parenthesized(expr: Expr) -> Expr {
+  ParenExpr {
+    span: DUMMY_SP,
+    expr: Box::new(expr),
+  }
+  .into()
 }
 
 impl VisitMut for StaticAwaits {
   noop_visit_mut_type!();
 
-  fn visit_mut_class_prop(&mut self, prop: &mut ClassProp) {
-    prop.visit_mut_children_with(self);
-    if prop.is_static {
-      Self::wrap(&mut prop.value, literal_key(&prop.key));
+  /// The parameters belong to the code around the function here.
+  fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+    let ids: Vec<Id> = find_pat_ids(&arrow.params);
+    if self.in_static_field && ids.iter().any(|(name, _)| name == "await") {
+      self.wrap_parameters(arrow);
     }
+    arrow.params.visit_mut_with(self);
+    self.with_field(false, |this| arrow.body.visit_mut_with(this));
+  }
+
+  fn visit_mut_class_prop(&mut self, prop: &mut ClassProp) {
+    prop.key.visit_mut_with(self);
+    self.with_field(prop.is_static, |this| prop.value.visit_mut_with(this));
+  }
+
+  fn visit_mut_constructor(&mut self, constructor: &mut Constructor) {
+    self.with_field(false, |this| constructor.visit_mut_children_with(this));
+  }
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    if !self.in_static_field || !Self::needs_function(expr) {
+      return expr.visit_mut_children_with(self);
+    }
+    self.with_field(false, |this| expr.visit_mut_children_with(this));
+    let is_pattern = matches!(expr, Expr::Assign(assign) if assign.left.is_pat());
+    let result = expr.take();
+    let function = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::Expr(Box::new(if is_pattern {
+        parenthesized(result)
+      } else {
+        result
+      }))),
+      ..Default::default()
+    };
+    *expr = parenthesized(function.into()).as_call(DUMMY_SP, vec![]);
+  }
+
+  fn visit_mut_function(&mut self, function: &mut Function) {
+    self.with_field(false, |this| function.visit_mut_children_with(this));
   }
 
   fn visit_mut_private_prop(&mut self, prop: &mut PrivateProp) {
-    prop.visit_mut_children_with(self);
-    if prop.is_static {
-      Self::wrap(&mut prop.value, Some(format!("#{}", prop.key.name).into()));
+    self.with_field(prop.is_static, |this| prop.value.visit_mut_with(this));
+  }
+
+  fn visit_mut_prop(&mut self, prop: &mut Prop) {
+    if let Prop::Shorthand(id) = prop
+      && self.in_static_field
+      && id.sym == "await"
+    {
+      *prop = Prop::KeyValue(KeyValueProp {
+        key: PropName::Ident(id.clone().into()),
+        value: Box::new(id.take().into()),
+      });
     }
+    prop.visit_mut_children_with(self);
   }
 }
 
-/// Finds the variable `await` outside of functions.
-struct AwaitName(bool);
+#[derive(Default)]
+struct Names(HashSet<Atom>);
 
-impl AwaitName {
-  fn is_in(value: &Expr) -> bool {
-    let mut name = Self(false);
-    value.visit_with(&mut name);
-    name.0
+impl Names {
+  fn of(node: &impl VisitWith<Self>) -> HashSet<Atom> {
+    let mut names = Self::default();
+    node.visit_with(&mut names);
+    names.0
   }
 }
 
-impl Visit for AwaitName {
+impl Visit for Names {
   noop_visit_type!();
 
-  /// The parameters belong to the code around the function here.
-  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
-    arrow.params.visit_with(self);
-  }
-
-  fn visit_class(&mut self, class: &Class) {
-    class.super_class.visit_with(self);
-    for member in &class.body {
-      match member {
-        ClassMember::ClassProp(prop) => prop.key.visit_with(self),
-        ClassMember::Method(method) => method.key.visit_with(self),
-        _ => {}
-      }
-    }
-  }
-
-  fn visit_function(&mut self, _: &Function) {}
-
   fn visit_ident(&mut self, id: &Ident) {
-    self.0 |= id.sym == "await";
+    self.0.insert(id.sym.clone());
   }
 }

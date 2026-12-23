@@ -1,0 +1,419 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! A class whose evaluation waits or yields.
+//!
+//! Only the function around the class can do that, so the variables of the evaluation cannot belong to a function of
+//! their own. Instead, the class is a part of another one, whose name is a new constant for each evaluation. All code
+//! that can run later uses its static properties:
+//!
+//! ```js
+//! async function f() { class C { @d x = 1; [await k()]() { return C; } } }
+//! // becomes
+//! async function f() {
+//!   let _class, _decorators, _apply;
+//!   let C = class _Scope {
+//!     static [(_class = class C {
+//!       static {
+//!         _apply = () => { ... };
+//!       }
+//!       x = _runInitializers(this, _Scope._init_x, 1);
+//!       [(_decorators = [void 0, d], await k())]() { return _Scope._C; }
+//!     }, "_")];
+//!     static _init_x = [];
+//!     static _read;
+//!     static _value;
+//!     static get _C() { return _Scope._read(); }
+//!     static {
+//!       _Scope._read = () => C;
+//!       _apply();
+//!       const C = _class;
+//!       _Scope._value = C;
+//!     }
+//!   }._value;
+//! }
+//! ```
+//!
+//! The function around the class declares the other variables. It runs only once at a time, so they are safe until the
+//! evaluation ends.
+
+use std::collections::{HashMap, HashSet};
+
+use swc_atoms::Atom;
+use swc_common::DUMMY_SP;
+use swc_common::util::take::Take;
+use swc_ecma_ast::*;
+use swc_ecma_utils::ExprFactory;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
+
+use super::class::{method, private_ident, wrap};
+use super::expressions::{Name, assign, sequence, static_block, without_name};
+use super::statics::{PrivateStatics, evaluated_in_key};
+use super::transform::Classes;
+use crate::transpile::names::reserve;
+
+pub(super) struct Suspended {
+  /// The variable of the name, and the one of the file that has its value when the evaluation starts.
+  pub arg: Option<(Ident, Ident)>,
+  /// The base class, if it runs before all of the class.
+  pub base: Option<(Ident, Box<Expr>)>,
+  pub class: Box<Class>,
+  /// The name of the class in its code, and the constant with its value.
+  pub constant: Option<(Ident, Ident)>,
+  pub final_class: Ident,
+  pub ident: Option<Ident>,
+  /// Whether a decorator provides the final class.
+  pub is_replaceable: bool,
+  pub name: Option<Name>,
+  /// What runs after the evaluation of the class.
+  pub stmts: Vec<Stmt>,
+  pub variables: Vec<(Ident, Option<Expr>)>,
+  pub wrappers: Vec<PrivateStatics>,
+}
+
+impl Suspended {
+  pub fn into_expr(self, classes: &mut Classes) -> Expr {
+    let Self {
+      arg,
+      mut base,
+      mut class,
+      constant,
+      final_class,
+      ident,
+      is_replaceable,
+      name,
+      mut stmts,
+      mut variables,
+      mut wrappers,
+    } = self;
+    let scope = private_ident("_Scope");
+    let mut names = HashSet::new();
+    let [read, value] = ["_read", "_value"].map(|name| reserve(&mut names, name));
+    let mut members = vec![];
+    let mut target = final_class.clone();
+    if let Some((id, constant)) = constant {
+      let property = reserve(&mut names, &format!("_{}", id.sym));
+      let mut properties = Properties {
+        names: HashMap::from([(id.to_id(), property.clone())]),
+        scope: &scope,
+      };
+      class.visit_mut_with(&mut properties);
+      base
+        .iter_mut()
+        .for_each(|(_, base)| base.visit_mut_with(&mut properties));
+      // Reading the constant too early is an error, and so is an assignment to a property with only a getter.
+      let call = property_of(&scope, &read).as_call(DUMMY_SP, vec![]);
+      let key = PropName::Ident(property.into());
+      let getter = method(
+        key,
+        MethodKind::Getter,
+        true,
+        vec![],
+        vec![call.into_return_stmt().into()],
+      );
+      members.push(ClassMember::Method(getter));
+      let reader = ArrowExpr {
+        body: Box::new(ArrowFunctionBody::Expr(Box::new(constant.clone().into()))),
+        ..Default::default()
+      };
+      stmts.insert(0, set_property(&scope, &read, reader.into()));
+      members.push(static_field(&read, None));
+      target = constant;
+    }
+    stmts.push(set_property(&scope, &value, target.into()));
+    members.push(static_field(&value, None));
+
+    // What the methods and the fields of the objects use lives longer than the evaluation. The keys run before the scope
+    // exists.
+    let known: HashSet<_> = variables.iter().map(|(id, _)| id.to_id()).collect();
+    let (mut uses, mut key_uses) = (Uses::new(&known), Uses::new(&known));
+    for member in &class.body {
+      visit_later_code(member, &mut uses);
+      visit_key(member, &mut key_uses);
+    }
+    for wrapper in &wrappers {
+      wrapper.members.visit_with(&mut uses);
+    }
+    let mut properties = Properties {
+      names: HashMap::new(),
+      scope: &scope,
+    };
+    let mut exprs = vec![];
+    if let Some((name, shared_name)) = arg {
+      exprs.push(assign(name.clone(), shared_name.into()));
+      classes.temporaries.push(name);
+    }
+    for (id, mut value) in std::mem::take(&mut variables) {
+      let is_in_key = key_uses.found.contains(&id.to_id());
+      let lives_longer = uses.found.contains(&id.to_id());
+      if lives_longer {
+        let property = reserve(&mut names, &id.sym);
+        properties.names.insert(id.to_id(), property.clone());
+        let value = if is_in_key {
+          Some(id.clone().into())
+        } else {
+          value.take()
+        };
+        members.push(static_field(&property, value));
+      }
+      if is_in_key || !lives_longer {
+        exprs.extend(value.map(|value| assign(id.clone(), value)));
+        classes.temporaries.push(id);
+      }
+    }
+    for member in &mut class.body {
+      visit_mut_static_and_later_code(member, &mut properties);
+    }
+    for wrapper in &mut wrappers {
+      wrapper.members.visit_mut_with(&mut properties);
+    }
+    stmts.visit_mut_with(&mut properties);
+
+    if let Some((id, base)) = base {
+      exprs.push(assign(id.clone(), *base));
+      classes.temporaries.push(id);
+    }
+    let mut class: Expr = ClassExpr { ident, class }.into();
+    if let Some(name) = name {
+      class = classes.with_name(class, &name);
+    }
+    if !is_replaceable {
+      class = assign(final_class, without_name(class));
+    }
+    let (mut class, id) = wrap(class, wrappers, &mut variables);
+    if let Some(id) = id {
+      class = assign(id.clone(), class);
+      classes.temporaries.push(id);
+    }
+    classes.temporaries.extend(variables.into_iter().map(|(id, _)| id));
+    members.insert(0, evaluated_in_key(sequence(exprs, class)));
+    members.push(static_block(stmts));
+    let scope = ClassExpr {
+      ident: Some(scope),
+      class: Box::new(Class {
+        body: members,
+        ..Default::default()
+      }),
+    };
+    Expr::from(scope).make_member(value.into()).into()
+  }
+}
+
+/// `_Scope._name`
+fn property_of(scope: &Ident, name: &Atom) -> MemberExpr {
+  scope.clone().make_member(name.clone().into())
+}
+
+/// `_Scope._name = value;`
+fn set_property(scope: &Ident, name: &Atom, value: Expr) -> Stmt {
+  let target = property_of(scope, name);
+  value.make_assign_to(AssignOp::Assign, target.into()).into_stmt()
+}
+
+fn static_field(name: &Atom, value: Option<Expr>) -> ClassMember {
+  ClassMember::ClassProp(ClassProp {
+    key: PropName::Ident(name.clone().into()),
+    is_static: true,
+    value: value.map(Box::new),
+    ..Default::default()
+  })
+}
+
+/// Visits the code of a class that can run after its evaluation. Its static code already waits for that.
+fn visit_later_code(member: &ClassMember, visitor: &mut Uses) {
+  match member {
+    ClassMember::ClassProp(prop) => prop.value.visit_with(visitor),
+    ClassMember::Method(method) => method.function.visit_with(visitor),
+    ClassMember::StaticBlock(_) => {}
+    member => member.visit_with(visitor),
+  }
+}
+
+/// Visits everything but the keys.
+fn visit_mut_static_and_later_code(member: &mut ClassMember, visitor: &mut Properties) {
+  match member {
+    ClassMember::ClassProp(prop) => prop.value.visit_mut_with(visitor),
+    ClassMember::Method(method) => method.function.visit_mut_with(visitor),
+    member => member.visit_mut_with(visitor),
+  }
+}
+
+fn visit_key(member: &ClassMember, visitor: &mut Uses) {
+  match member {
+    ClassMember::ClassProp(prop) => prop.key.visit_with(visitor),
+    ClassMember::Method(method) => method.key.visit_with(visitor),
+    _ => {}
+  }
+}
+
+/// The variables that some code uses.
+struct Uses<'a> {
+  found: HashSet<Id>,
+  known: &'a HashSet<Id>,
+}
+
+impl<'a> Uses<'a> {
+  fn new(known: &'a HashSet<Id>) -> Self {
+    Self {
+      found: HashSet::new(),
+      known,
+    }
+  }
+}
+
+impl Visit for Uses<'_> {
+  noop_visit_type!();
+
+  fn visit_ident(&mut self, id: &Ident) {
+    let id = id.to_id();
+    if self.known.contains(&id) {
+      self.found.insert(id);
+    }
+  }
+}
+
+/// Replaces variables with the static properties of a class around them.
+struct Properties<'a> {
+  names: HashMap<Id, Atom>,
+  scope: &'a Ident,
+}
+
+impl Properties<'_> {
+  fn get(&self, id: &Ident) -> Option<MemberExpr> {
+    let name = self.names.get(&id.to_id())?;
+    Some(property_of(self.scope, name))
+  }
+
+  /// `(0, _Scope._name)()` does not pass the scope as `this`.
+  fn callee(&self, callee: &mut Expr) {
+    if let Expr::Ident(id) = callee.unwrap_parens()
+      && let Some(member) = self.get(id)
+    {
+      *callee = sequence([0.into()], member.into());
+    }
+  }
+
+  fn jsx(&self, id: &Ident) -> Option<JSXMemberExpr> {
+    let name = self.names.get(&id.to_id())?;
+    Some(JSXMemberExpr {
+      span: id.span,
+      obj: JSXObject::Ident(self.scope.clone()),
+      prop: name.clone().into(),
+    })
+  }
+}
+
+impl VisitMut for Properties<'_> {
+  noop_visit_mut_type!();
+
+  fn visit_mut_callee(&mut self, callee: &mut Callee) {
+    if let Callee::Expr(callee) = callee {
+      self.callee(callee);
+    }
+    callee.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    match expr.as_ident().and_then(|id| self.get(id)) {
+      Some(member) => *expr = member.into(),
+      None => expr.visit_mut_children_with(self),
+    }
+  }
+
+  /// A name that starts with a lowercase letter is the one of an HTML element.
+  fn visit_mut_jsx_element_name(&mut self, name: &mut JSXElementName) {
+    match name {
+      JSXElementName::Ident(id) if !id.sym.starts_with(|c: char| c.is_ascii_lowercase()) => {
+        if let Some(member) = self.jsx(id) {
+          *name = JSXElementName::JSXMemberExpr(member);
+        }
+      }
+      name => name.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_jsx_object(&mut self, object: &mut JSXObject) {
+    match object {
+      JSXObject::Ident(id) => {
+        if let Some(member) = self.jsx(id) {
+          *object = JSXObject::JSXMemberExpr(Box::new(member));
+        }
+      }
+      object => object.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_object_pat_prop(&mut self, prop: &mut ObjectPatProp) {
+    prop.visit_mut_children_with(self);
+    if let ObjectPatProp::Assign(AssignPatProp { span, key, value }) = prop
+      && let Some(member) = self.get(&key.id)
+    {
+      let target = Pat::Expr(Box::new(member.into()));
+      let pat = match value.take() {
+        Some(right) => AssignPat {
+          span: *span,
+          left: Box::new(target),
+          right,
+        }
+        .into(),
+        None => target,
+      };
+      *prop = ObjectPatProp::KeyValue(KeyValuePatProp {
+        key: PropName::Ident(key.id.take().into()),
+        value: Box::new(pat),
+      });
+    }
+  }
+
+  fn visit_mut_opt_call(&mut self, call: &mut OptCall) {
+    self.callee(&mut call.callee);
+    call.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_pat(&mut self, pat: &mut Pat) {
+    match pat.as_ident().and_then(|id| self.get(id)) {
+      Some(member) => *pat = Pat::Expr(Box::new(member.into())),
+      None => pat.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_prop(&mut self, prop: &mut Prop) {
+    match prop {
+      Prop::Shorthand(id) => {
+        if let Some(member) = self.get(id) {
+          *prop = Prop::KeyValue(KeyValueProp {
+            key: PropName::Ident(id.take().into()),
+            value: Box::new(member.into()),
+          });
+        }
+      }
+      prop => prop.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_simple_assign_target(&mut self, target: &mut SimpleAssignTarget) {
+    match target.as_ident().and_then(|id| self.get(id)) {
+      Some(member) => *target = member.into(),
+      None => target.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_tagged_tpl(&mut self, template: &mut TaggedTpl) {
+    self.callee(&mut template.tag);
+    template.visit_mut_children_with(self);
+  }
+}

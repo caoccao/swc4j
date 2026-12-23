@@ -64,6 +64,8 @@ pub(crate) enum Literal {
   Number(Number),
   String(Atom),
   Undefined,
+  /// The type `void`, whose value is `undefined` for all that TypeScript knows.
+  Void,
 }
 
 impl Literal {
@@ -72,21 +74,30 @@ impl Literal {
     match self {
       Self::BigInt(_) => Some(Type::Other),
       Self::Boolean(_) => Some(Type::boolean()),
-      Self::Null | Self::Undefined => None,
+      Self::Null | Self::Undefined | Self::Void => None,
       Self::Number(_) => Some(Type::Number),
       Self::String(_) => Some(Type::String),
     }
   }
 
   pub fn is_nullish(&self) -> bool {
-    matches!(self, Self::Null | Self::Undefined)
+    matches!(self, Self::Null | Self::Undefined | Self::Void)
+  }
+
+  /// Whether two literal types can have the same value.
+  pub fn is_comparable(&self, other: &Literal) -> bool {
+    self == other || self.is_undefined() && other.is_undefined()
+  }
+
+  fn is_undefined(&self) -> bool {
+    matches!(self, Self::Undefined | Self::Void)
   }
 
   pub fn is_truthy(&self) -> bool {
     match self {
       Self::BigInt(value) => value != "0",
       Self::Boolean(value) => *value,
-      Self::Null | Self::Undefined => false,
+      Self::Null | Self::Undefined | Self::Void => false,
       Self::Number(value) => value.0 != 0.0 && !value.0.is_nan(),
       Self::String(value) => !value.is_empty(),
     }
@@ -112,6 +123,7 @@ impl Literal {
       Self::Boolean(value) => Some(value.to_string().into()),
       Self::Null => Some("null".into()),
       Self::Undefined => Some("undefined".into()),
+      Self::Void => None,
       _ => self.name(),
     }
   }
@@ -124,7 +136,7 @@ impl Literal {
       Self::Null => "object",
       Self::Number(_) => "number",
       Self::String(_) => "string",
-      Self::Undefined => "undefined",
+      Self::Undefined | Self::Void => "undefined",
     }
   }
 }
@@ -248,6 +260,11 @@ impl Type {
     matches!(self, Self::Literal(value, _) if value.is_nullish())
   }
 
+  /// Whether the only value is `undefined`, which includes `void`.
+  pub fn is_undefined(&self) -> bool {
+    matches!(self, Self::Literal(value, _) if value.is_undefined())
+  }
+
   /// Whether all values are truthy or all are falsy.
   fn is_truthy(&self) -> Option<bool> {
     match self.plain() {
@@ -261,16 +278,19 @@ impl Type {
 
   /// Whether the type has exactly one value.
   pub fn is_unit(&self) -> bool {
-    matches!(self, Self::Literal(..))
+    matches!(self, Self::Literal(value, _) if *value != Literal::Void)
   }
 
   /// Whether no value has both types. Objects can also exclude each other by their properties.
   pub fn is_disjoint(&self, other: &Type) -> bool {
     match (self.plain(), other.plain()) {
       (Self::Branded(primitive, _), ty) | (ty, Self::Branded(primitive, _)) => primitive.is_disjoint(ty),
+      (Self::Literal(a, _), Self::Literal(b, _)) if a.is_undefined() && b.is_undefined() => false,
       (a @ Self::Literal(..), b @ Self::Literal(..)) => !a.is_same(b),
       (Self::Literal(value, _), ty) | (ty, Self::Literal(value, _)) => match ty {
-        Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => value.is_nullish(),
+        Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::Object(_) => {
+          value.is_nullish() && *value != Literal::Void
+        }
         Self::NonPrimitive | Self::Symbol => true,
         Self::Number => !matches!(value, Literal::Number(_)),
         Self::String => !matches!(value, Literal::String(_)),
@@ -368,6 +388,17 @@ impl Type {
       }
     }
     (is_known && union.len() <= MAX_TYPES).then(|| Self::from_members(union))
+  }
+
+  /// The union of the results of an expression, e.g. of `a ? b : c`. A type with something else than its plain values is
+  /// a subtype of the plain one.
+  pub fn union_of_results(types: impl IntoIterator<Item = Option<Type>>) -> Option<Type> {
+    let mut types: Vec<_> = types.into_iter().collect();
+    if types.len() == 1 {
+      return types.remove(0);
+    }
+    let ty = Self::union(types)?;
+    Some(ty.without(|member| matches!(member, Self::Branded(plain, _) | Self::Opaque(plain) if ty.has(plain))))
   }
 
   /// The type of a mutable variable with this value.

@@ -25,6 +25,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::class::Lowering;
 use super::expressions::{sequence, this};
+use super::helpers::Helper;
 use super::scan::OuterCode;
 
 fn is_private_field(member: &ClassMember) -> bool {
@@ -65,13 +66,13 @@ impl Lowering<'_> {
       constructor.visit_mut_children_with(&mut SuperCalls(&last));
       return;
     }
-    // Unlike the ones of a rest parameter, the iterator of `arguments` always is the original one.
     let arguments = Ident::new("arguments".into(), DUMMY_SP, self.classes.unresolved);
+    let arguments = self.helper(Helper::Iterate, [arguments.into()]);
     let super_call = CallExpr {
       callee: Callee::Super(Super { span: DUMMY_SP }),
       args: vec![ExprOrSpread {
         spread: Some(DUMMY_SP),
-        expr: Box::new(arguments.into()),
+        expr: Box::new(arguments),
       }],
       ..Default::default()
     };

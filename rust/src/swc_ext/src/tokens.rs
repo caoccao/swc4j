@@ -68,6 +68,16 @@ pub(crate) struct Captured {
   had_line_break: bool,
 }
 
+impl Captured {
+  pub fn span(&self) -> Span {
+    self.span
+  }
+
+  pub fn token(&self) -> Token {
+    self.token
+  }
+}
+
 /// Passes the tokens of a lexer to the parser, and records each of them with
 /// its value if `capture` is set.
 ///
@@ -84,6 +94,8 @@ pub(crate) struct CapturingTokens<I> {
   inner: I,
   capture: bool,
   captured: Vec<Captured>,
+  /// The starts of the decorators. The parser drops the ones that are not possible at their position.
+  decorators: Vec<BytePos>,
   joining: Option<JoinedAwaits>,
   /// The starts of the tokens on another line than the `await` before them, and the start of that `await`.
   split_awaits: HashMap<BytePos, BytePos>,
@@ -95,6 +107,7 @@ impl<I: Tokens> CapturingTokens<I> {
       inner,
       capture,
       captured: vec![],
+      decorators: vec![],
       joining,
       split_awaits: HashMap::new(),
     }
@@ -110,6 +123,10 @@ impl<I: Tokens> CapturingTokens<I> {
     self.joining.as_ref().map(|joining| joining.bracket(*position))
   }
 
+  pub fn decorators(&self) -> &[BytePos] {
+    &self.decorators
+  }
+
   pub fn take(&mut self) -> Vec<Captured> {
     mem::take(&mut self.captured)
   }
@@ -117,6 +134,11 @@ impl<I: Tokens> CapturingTokens<I> {
   fn record(&mut self, next: SwcTokenAndSpan) -> SwcTokenAndSpan {
     if self.capture {
       self.capture(next);
+    }
+    // The parser can read a text twice, e.g. the one of a JSX element.
+    while self.decorators.pop_if(|last| *last >= next.span.lo).is_some() {}
+    if next.token == Token::At {
+      self.decorators.push(next.span.lo);
     }
     if next.token == Token::Await {
       let end = next.span.hi;

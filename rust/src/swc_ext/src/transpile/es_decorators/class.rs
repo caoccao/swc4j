@@ -22,19 +22,24 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, IdentRenamer};
 use swc_ecma_visit::VisitMutWith;
 
-use super::expressions::{assign, call, computed, declare, sequence, this, with_name};
+use super::expressions::{
+  Name, assign, call, computed, declare, gets_name, literal_key, sequence, static_block, this, without_name,
+};
 use super::function::Around;
 use super::helpers::Helper;
 use super::members::InstanceCode;
-use super::scan::{OuterCode, can_decorators_mention, depends_on_strict_mode, has_static_name, is_decorated, mentions};
-use super::statics::LateStatics;
+use super::scan::{
+  OuterCode, can_decorators_mention, depends_on_strict_mode, has_static_name, is_decorated, mentions, mentions_name,
+};
+use super::statics::{LateStatics, PrivateStatics, Statics};
+use super::suspended::Suspended;
 use super::transform::Classes;
 
 /// Where a class is.
 pub(super) struct ClassValue {
   pub ident: Option<Ident>,
-  /// The name of the class, which can come from its position. It has no side effects.
-  pub name: Option<Expr>,
+  /// The name of the class, which can come from its position.
+  pub name: Option<Name>,
   /// The variable in `name`, and the one of the file that has its value when the evaluation of the class starts.
   pub shared_name: Option<(Ident, Ident)>,
 }
@@ -71,6 +76,8 @@ pub(super) struct Lowering<'a> {
   pub instance: InstanceCode,
   /// Whether a decorator can replace the class.
   pub is_replaceable: bool,
+  /// Whether the evaluation of the class waits or yields. See `Suspended`.
+  pub is_suspended: bool,
   /// The static code, if it has to wait until the class has its name.
   pub late: Option<LateStatics>,
   /// The initializers of the static methods.
@@ -80,6 +87,8 @@ pub(super) struct Lowering<'a> {
   pub pending: Vec<Pending>,
   /// The private static methods of a class that a decorator can replace. They have to work for both classes.
   pub private_methods: Vec<ClassMember>,
+  /// Provides the private static methods without decorators, which the decorators of other members can already use.
+  pub ready_methods: Vec<Stmt>,
   /// The variables that an anonymous class in a field already uses for the key of the field.
   pub saved_keys: HashMap<usize, Ident>,
   /// The variables of one evaluation of the class.
@@ -87,9 +96,6 @@ pub(super) struct Lowering<'a> {
   /// The ones that only have a value for a moment.
   temporaries: Vec<Ident>,
 }
-
-/// The variable of a base class that runs before the class.
-pub(super) const SUPER: &str = "_super";
 
 pub(super) fn private_ident(name: &str) -> Ident {
   Ident::new_private(name.into(), DUMMY_SP)
@@ -188,6 +194,7 @@ impl Lowering<'_> {
         block.push(declare(VarDeclKind::Const, [(extra, Some(empty_list()))]));
       }
     }
+    block.append(&mut self.ready_methods);
     block.extend(std::mem::take(&mut self.applications).into_iter().flatten());
   }
 
@@ -238,6 +245,20 @@ fn function(params: Vec<Ident>, stmts: Vec<Stmt>) -> Box<Function> {
   })
 }
 
+/// Whether the evaluation of a class needs variables.
+fn has_variables(class: &Class, saved_keys: &HashMap<usize, Ident>) -> bool {
+  let has_variable = |member: &ClassMember| match member {
+    // The value gets the name of the accessor instead of the one of its storage.
+    ClassMember::AutoAccessor(AutoAccessor {
+      key: Key::Public(key),
+      value: Some(value),
+      ..
+    }) if gets_name(value) && literal_key(key).is_none() => true,
+    member => is_decorated(member),
+  };
+  !class.decorators.is_empty() || !saved_keys.is_empty() || class.body.iter().any(has_variable)
+}
+
 /// Lowers a class whose parts are already lowered.
 pub(super) fn lower(
   classes: &mut Classes,
@@ -250,36 +271,42 @@ pub(super) fn lower(
     name,
     shared_name,
   } = value;
+  classes.class_names.extend(ident.iter().map(Ident::to_id));
   let outer = OuterCode::of(&class);
+  let is_suspended = (outer.awaits || outer.yields) && has_variables(&class, &saved_keys);
   let decorators = std::mem::take(&mut class.decorators);
   let is_replaceable = !decorators.is_empty();
   let has_decorated_members = class.body.iter().any(is_decorated);
   let has_own_name = has_static_name(&class);
   // The name of a class has no value yet when the decorators run, but it does in the static blocks of the class. So a
   // constant around the class replaces the name, and the static code of the class runs after it.
-  let is_late =
-    is_replaceable || has_decorated_members && ident.as_ref().is_some_and(|id| can_decorators_mention(&class, id));
+  let is_late = is_replaceable
+    || is_suspended
+    || has_decorated_members && ident.as_ref().is_some_and(|id| can_decorators_mention(&class, id));
   let constant = ident
     .as_ref()
     .filter(|id| is_late && mentions(&class, id))
     .map(|id| private_ident(&id.sym));
-  classes.constants.extend(constant.iter().map(Ident::to_id));
+  // The decorators of the class see the variables of the code around it, even with the same name.
+  let is_shadowed = constant.as_ref().is_some_and(|id| mentions_name(&decorators, &id.sym));
+  let mut is_strict = depends_on_strict_mode(&decorators);
   let mut lowering = Lowering {
     classes,
     applications: Default::default(),
     body: vec![],
     instance: InstanceCode::default(),
     is_replaceable,
+    is_suspended,
     late: is_late.then(LateStatics::default),
     static_extra: None,
     metadata: private_ident("_metadata"),
     pending: vec![],
     private_methods: vec![],
+    ready_methods: vec![],
     saved_keys,
     variables: vec![],
     temporaries: vec![],
   };
-  let mut is_strict = depends_on_strict_mode(&decorators);
   let class_decorators = is_replaceable.then(|| {
     let list = lowering.decorator_list(decorators);
     lowering.variable("_classDecorators", Some(list))
@@ -296,9 +323,10 @@ pub(super) fn lower(
   if let Some(class_decorators) = class_decorators {
     let id = lowering.variable("_class", None);
     let extra = lowering.variable("_classExtra", Some(empty_list()));
+    let name = name.as_ref().map(|name| name.arg(lowering.classes));
     let args = [
       this(),
-      name.clone().unwrap_or_else(|| Str::from("").into()),
+      name.unwrap_or_else(|| Str::from("").into()),
       Str::from("class").into(),
       class_decorators.into(),
       lowering.metadata.clone().into(),
@@ -318,96 +346,111 @@ pub(super) fn lower(
 
   // Everything after the evaluation of the class.
   let mut stmts = vec![];
-  let mut wrappers = vec![];
+  let mut statics = Statics::default();
+  if is_suspended && final_class.is_none() {
+    final_class = Some(lowering.variable("_class", None));
+  }
   let target = constant.clone().or_else(|| final_class.clone());
   if let Some(target) = target.clone().filter(|_| is_late) {
-    let statics = lowering.finish_statics(&mut class, &mut block, &target);
+    statics = lowering.finish_statics(&mut class, &mut block, &target);
     if final_class.is_none() && !statics.wrappers.is_empty() {
       final_class = Some(lowering.variable("_class", None));
     }
-    stmts.extend(statics.before);
+    stmts.append(&mut statics.before);
     if let (Some(constant), Some(final_class)) = (&constant, &final_class) {
       let variable = (constant.clone(), Some(final_class.clone().into()));
       stmts.push(declare(VarDeclKind::Const, [variable]));
     }
-    stmts.extend(statics.after);
+    stmts.append(&mut statics.after);
     if let Some(extra) = class_extra {
       stmts.push(lowering.run(target.into(), extra, None).into_stmt());
     }
-    wrappers = statics.wrappers;
   }
 
   let is_value = is_late || !lowering.variables.is_empty();
-  let mut name = name.filter(|_| ident.is_none() || is_late);
+  let mut name = name.filter(|_| ident.is_none() || is_late && !is_suspended);
   if is_value
-    && let Some(id) = name.take_if(|name| !name.is_lit())
+    && let Some(name) = name.take_if(|name| name.needs_computed_key())
     && !has_own_name
   {
-    block.insert(0, lowering.helper(Helper::SetName, [this(), id]).into_stmt());
+    let args = [this(), name.arg(lowering.classes)];
+    block.insert(0, lowering.helper(Helper::SetName, args).into_stmt());
   }
   let Lowering {
-    body, mut variables, ..
+    body,
+    classes,
+    mut variables,
+    ..
   } = lowering;
   class.body = body;
   if !block.is_empty() {
-    let block = StaticBlock {
-      span: DUMMY_SP,
-      body: BlockStmt {
-        stmts: block,
-        ..Default::default()
-      },
-    };
-    class.body.insert(0, block.into());
+    class.body.insert(0, static_block(block));
   }
   if !is_value {
     return Lowered::Class(class);
+  }
+  let Statics { mut base, wrappers, .. } = statics;
+  classes.class_names.extend(constant.iter().map(Ident::to_id));
+  if let Some(final_class) = final_class.take_if(|_| is_suspended) {
+    let suspended = Suspended {
+      arg: shared_name,
+      base,
+      class,
+      constant: ident.clone().zip(constant),
+      final_class,
+      ident,
+      is_replaceable,
+      name,
+      stmts,
+      variables,
+      wrappers,
+    };
+    return Lowered::Value(suspended.into_expr(classes));
   }
   if let (Some(id), Some(constant)) = (&ident, &constant) {
     let renames = [(id.to_id(), constant.to_id())].into_iter().collect();
     let mut renamer = IdentRenamer::new(&renames);
     class.visit_mut_with(&mut renamer);
-    // The decorators of the class run outside of it.
-    for (_, value) in variables.iter_mut().filter(|(id, _)| id.sym == SUPER) {
-      value.iter_mut().for_each(|value| value.visit_mut_with(&mut renamer));
-    }
+    base.iter_mut().for_each(|(_, base)| base.visit_mut_with(&mut renamer));
   }
-  is_strict |= variables
-    .iter()
-    .filter(|(id, _)| id.sym == SUPER)
-    .any(|(_, value)| value.as_ref().is_some_and(depends_on_strict_mode));
+  is_strict |= base.as_ref().is_some_and(|(_, base)| depends_on_strict_mode(base));
   let ident = ident.filter(|_| !is_late);
   let mut class: Expr = ClassExpr { ident, class }.into();
   if let Some(name) = name {
-    class = with_name(class, name);
+    class = classes.with_name(class, &name);
   }
   let value = match (target, final_class) {
     (Some(target), Some(final_class)) if is_late => {
       if !is_replaceable {
-        class = assign(final_class, class);
+        class = assign(final_class, without_name(class));
       }
-      // Each class of private members is a part of the next one, because its code uses their names.
-      let last_wrapper = wrappers.pop();
-      for wrapper in wrappers {
-        let (id, wrapper) = wrapper.wrap(class);
-        variables.push((id.clone(), None));
-        class = assign(id, wrapper);
-      }
-      let evaluation = match last_wrapper {
-        Some(wrapper) => {
-          let (id, wrapper) = wrapper.wrap(class);
-          declare(VarDeclKind::Const, [(id, Some(wrapper))])
-        }
-        None => class.into_stmt(),
+      let evaluation = match wrap(class, wrappers, &mut variables) {
+        (class, Some(id)) => declare(VarDeclKind::Const, [(id, Some(class))]),
+        (class, None) => class.into_stmt(),
       };
       stmts.insert(0, evaluation);
       target.into()
     }
     (Some(target), None) if is_late => {
-      stmts.insert(0, declare(VarDeclKind::Const, [(target.clone(), Some(class))]));
+      stmts.insert(
+        0,
+        declare(VarDeclKind::Const, [(target.clone(), Some(without_name(class)))]),
+      );
       target.into()
     }
     _ => class,
   };
+  if let Some((id, base)) = base {
+    stmts.insert(0, declare(VarDeclKind::Const, [(id, Some(*base))]));
+  }
+  stmts.push(value.into_return_stmt().into());
+  if is_shadowed {
+    let block = BlockStmt {
+      stmts,
+      ..Default::default()
+    };
+    stmts = vec![block.into()];
+  }
   if !variables.is_empty() {
     variables.sort_by_key(|(_, value)| value.is_some());
     stmts.insert(0, declare(VarDeclKind::Let, variables));
@@ -415,9 +458,26 @@ pub(super) fn lower(
   let around = Around {
     arg: shared_name,
     is_strict: is_strict && !classes.is_module,
-    outer: &outer,
     stmts,
-    value,
   };
-  Lowered::Value(around.into_call(classes))
+  Lowered::Value(around.into_call())
+}
+
+/// Evaluates a class as a part of the ones with its private static members. Returns the last one and its variable.
+pub(super) fn wrap(
+  mut class: Expr,
+  wrappers: Vec<PrivateStatics>,
+  variables: &mut Vec<(Ident, Option<Expr>)>,
+) -> (Expr, Option<Ident>) {
+  let mut last: Option<Ident> = None;
+  for wrapper in wrappers {
+    if let Some(id) = last {
+      variables.push((id.clone(), None));
+      class = assign(id, class);
+    }
+    let (id, wrapper) = wrapper.wrap(class);
+    class = wrapper;
+    last = Some(id);
+  }
+  (class, last)
 }

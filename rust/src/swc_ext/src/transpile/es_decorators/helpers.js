@@ -1,6 +1,6 @@
 // The functions that the output of decorated classes calls. Each file gets the ones that it needs. They call functions
 // with `Reflect.apply()` and use objects without a prototype, because a program can add any property to its functions, or
-// to the objects and arrays of all code.
+// to the objects, arrays and iterators of all code. It can even replace `Symbol`.
 
 // Calls the decorators of a class or of a member, the last one first. Their list holds the receiver before each of
 // them. Returns the final value of a class or a private member, and installs the one of any other method.
@@ -25,6 +25,10 @@ function _applyDecorators(target, name, kind, decorators, metadata, extraInitial
   };
   // An argument does not get the name of a property, and only `has()` has one.
   const withoutName = (value) => value;
+  // An assignment would call an inherited setter.
+  const add = (list, value) => {
+    Object.defineProperty(list, list.length, { __proto__: null, configurable: true, enumerable: true, value, writable: true });
+  };
   const createAccess = () => {
     const get = withoutName((object) => access ? access.get(object) : toObject(object)[name]);
     const set = withoutName((object, value) => {
@@ -50,7 +54,7 @@ function _applyDecorators(target, name, kind, decorators, metadata, extraInitial
       if (typeof initializer !== "function") {
         throw new TypeError("An initializer must be a function");
       }
-      extraInitializers[extraInitializers.length] = initializer;
+      add(extraInitializers, initializer);
     };
     const context = isClass
       ? { kind, name, addInitializer, metadata: metadata?.value }
@@ -62,11 +66,11 @@ function _applyDecorators(target, name, kind, decorators, metadata, extraInitial
       value.set = toFunction(result.set) || value.set;
       const initializer = toFunction(result.init);
       if (initializer) {
-        initializers[initializers.length] = initializer;
+        add(initializers, initializer);
       }
     } else if (toFunction(isAccessor && result !== void 0 ? null : result)) {
       if (isField) {
-        initializers[initializers.length] = result;
+        add(initializers, result);
       } else {
         value = result;
       }
@@ -111,9 +115,16 @@ function _defineMethod(target, name, descriptor) {
   Object.defineProperty(target, name, descriptor);
 }
 
-// A key that no other member of a class has.
+// A key that no other member of a class has. The symbol of the iterator of `arguments` leads to the original `Symbol`.
 function _hiddenKey() {
-  return Symbol();
+  return Object(Object.getOwnPropertySymbols(arguments)[0]).constructor();
+}
+
+// The arguments of a constructor for `super()`. Their own iterator uses the `next()` of all arrays.
+function _iterate(args) {
+  let i = 0;
+  const next = () => i < args.length ? { __proto__: null, done: false, value: args[i++] } : { __proto__: null, done: true };
+  return { __proto__: null, [Object.getOwnPropertySymbols(args)[0]]: () => ({ __proto__: null, next }) };
 }
 
 // The base class of a class whose fields belong to an existing object.
@@ -164,11 +175,21 @@ function _takeMethod(target, key, name) {
 // Converts the value of a computed key as a class does, but only once.
 function _toKey(value) {
   const object = { [value]: 0 };
-  return Object.getOwnPropertyNames(object)[0] ?? Object.getOwnPropertySymbols(object)[0];
+  const names = Object.getOwnPropertyNames(object);
+  return names.length > 0 ? names[0] : Object.getOwnPropertySymbols(object)[0];
 }
 
-// Lets the fields of a class use the base class of another one with `super`.
+// Lets the fields of a class use the base class of another one with `super`, which can change at any time.
 function _withSuper(target, owner) {
-  Object.setPrototypeOf(target.prototype, Object.getPrototypeOf(owner));
+  "use strict";
+  const run = (method, receiver) => Reflect.apply(method, receiver, []);
+  Object.setPrototypeOf(target.prototype, new Proxy({}, {
+    __proto__: null,
+    get: (_, key, receiver) => run({ __proto__: Object.getPrototypeOf(owner), get() { return super[key]; } }.get, receiver),
+    set: (_, key, value, receiver) => {
+      run({ __proto__: Object.getPrototypeOf(owner), set() { super[key] = value; } }.set, receiver);
+      return true;
+    }
+  }));
   return target;
 }

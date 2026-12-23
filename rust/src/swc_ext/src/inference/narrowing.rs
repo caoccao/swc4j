@@ -33,7 +33,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::declarations::{Property, Value, VariableKind, is_undefined, pattern_annotation};
+use super::declarations::{Property, Value, VariableKind, pattern_annotation};
 use super::flow::{Assigned, Event, Node, Paths, Place, Reference, Test, UNREACHABLE, reference_expr};
 use super::types::{Literal, Type};
 use crate::symbols::{MemberName, Symbols, computed_name};
@@ -1126,7 +1126,7 @@ impl<'a> Symbols<'a> {
             _ => return None,
           };
           let is_kept = match property {
-            Property::Known(ty) => holds || ty.members().iter().any(is_undefined),
+            Property::Known(ty) => holds || ty.members().iter().any(Type::is_undefined),
             Property::Missing => !holds,
             Property::Unknown => return None,
           };
@@ -1207,7 +1207,7 @@ impl<'a> Symbols<'a> {
       if self.is_in_chain(query, block, operand) {
         // Only a value of its own can be equal to an optional chain that ends early.
         let value = self.expression_type(block, value)?;
-        let is_missing = |ty: &Type| is_undefined(ty) || (!is_strict && ty.is_nullish());
+        let is_missing = |ty: &Type| ty.is_undefined() || (!is_strict && ty.is_nullish());
         let has_missing = value.members().iter().any(|ty| is_missing(ty) || ty.is_any());
         if (holds && !has_missing) || (!holds && value.members().iter().all(is_missing)) {
           return ty.map(|ty| ty.without_nullish());
@@ -1241,7 +1241,7 @@ impl<'a> Symbols<'a> {
     left.iter().any(|left| {
       right.iter().any(|right| match (left.plain(), right.plain()) {
         (Type::Literal(a, x), Type::Literal(b, y)) => {
-          a == b && (x.owner().is_none() || y.owner().is_none() || x.owner() == y.owner())
+          a.is_comparable(b) && (x.owner().is_none() || y.owner().is_none() || x.owner() == y.owner())
         }
         (Type::Literal(Literal::String(_), _), Type::String) | (Type::String, Type::Literal(Literal::String(_), _)) => {
           true
@@ -1273,7 +1273,12 @@ impl<'a> Symbols<'a> {
       if ty == Type::Unknown {
         return Some(if holds { value } else { ty });
       }
-      let is_equal = |ty: &Type| if is_strict { ty.is_same(&value) } else { ty.is_nullish() };
+      let is_undefined = value.is_undefined();
+      let is_equal = |ty: &Type| match is_strict {
+        true if is_undefined => ty.is_undefined(),
+        true => ty.is_same(&value),
+        false => ty.is_nullish(),
+      };
       return Some(
         ty.without(|ty| is_equal(ty) != holds && ty.is_nullish() || (holds && !ty.is_nullish() && *ty != Type::Other)),
       );

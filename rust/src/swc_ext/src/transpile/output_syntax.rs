@@ -107,10 +107,30 @@ pub(super) fn check_lowered_classes(
   is_module: bool,
   source: &ParsedSourceInner,
 ) -> Result<(), ParseDiagnosticsError> {
+  check_parts(program, Part::Classes, is_module, source)
+}
+
+/// Fails if a value of an attribute or a child is invalid that can become a part of a template.
+pub(super) fn check_jsx_values(
+  program: &Program,
+  is_module: bool,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
+  check_parts(program, Part::JsxValues, is_module, source)
+}
+
+fn check_parts(
+  program: &Program,
+  part: Part,
+  is_module: bool,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
   let mut syntax = Syntax::new(program, is_module, &source.text);
-  syntax.lowered = Some(vec![]);
+  syntax.has_es_decorators = part == Part::Classes;
+  syntax.parts = Some((part, vec![]));
   program.visit_with(&mut syntax);
-  report(syntax.lowered.unwrap_or_default(), syntax.is_module, false, source)
+  let errors = syntax.parts.map(|(_, errors)| errors);
+  report(errors.unwrap_or_default(), syntax.is_module, false, source)
 }
 
 /// Fails with the first error.
@@ -239,10 +259,25 @@ pub(super) fn has_legacy_escape(raw: &str) -> bool {
   false
 }
 
+/// The spelling of a name in the source. The position of a generated name can be the one of other code.
+pub(super) fn raw_name(text: &str, span: Span) -> &str {
+  let raw = text.get(span_to_range(span)).unwrap_or_default();
+  let is_raw = |c: char| matches!(c, '\\' | '{' | '}' | '#') || Ident::is_valid_continue(c);
+  &raw[..raw.find(|c| !is_raw(c)).unwrap_or(raw.len())]
+}
+
+/// The call in `new import("m")`, which needs parentheses around it. The output always has them.
+pub(super) fn constructed_import(new: &NewExpr, text: &str) -> Option<Span> {
+  let import = first_import(&new.callee)?;
+  let start = span_to_range(new.span).start + "new".len();
+  let next = start + skip_space(text.get(start..)?, 0);
+  (next == span_to_range(import).start).then_some(import)
+}
+
 const INVALID_ESCAPE: &str = "Invalid Unicode or hexadecimal escape sequence";
 
 /// Whether a string has an escape sequence such as `\u{1_2}`, which the parser accepts.
-fn has_invalid_escape(raw: &str) -> bool {
+pub(super) fn has_invalid_escape(raw: &str) -> bool {
   let is_hex = |text: Option<&str>| text.is_some_and(|text| text.chars().all(|c| c.is_ascii_hexdigit()));
   let mut rest = raw;
   while let Some(index) = rest.find('\\') {
@@ -507,6 +542,15 @@ enum Declaration {
   Var,
 }
 
+/// What a transform changes, so that the final program does not show whether it was valid.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+  /// The classes with decorators.
+  Classes,
+  /// Strings and numbers in JSX.
+  JsxValues,
+}
+
 #[derive(Default)]
 struct Scope {
   is_function: bool,
@@ -518,14 +562,16 @@ struct Syntax<'a> {
   await_names: Vec<Ident>,
   context: Context,
   errors: Vec<(Span, Invalid)>,
+  /// Whether decorators follow the rules of ES, where few expressions need no parentheses.
+  has_es_decorators: bool,
   has_await: bool,
   /// Whether the source has a backslash.
   has_escapes: bool,
   is_module: bool,
   /// The labels around the current position in the same function, and whether each of them belongs to a loop.
   labels: Vec<(Atom, bool)>,
-  /// The errors in the classes that the transform of the decorators changes, if only they count.
-  lowered: Option<Vec<(Span, Invalid)>>,
+  /// The errors in some parts of the program, if only they count.
+  parts: Option<(Part, Vec<(Span, Invalid)>)>,
   repairs: Repairs,
   /// The private names of the classes around the current position.
   privates: Vec<HashSet<Atom>>,
@@ -567,11 +613,12 @@ impl<'a> Syntax<'a> {
         super_member: false,
       },
       errors: vec![],
+      has_es_decorators: false,
       has_await: false,
       has_escapes: text.contains('\\'),
       is_module,
       labels: vec![],
-      lowered: None,
+      parts: None,
       repairs: Repairs::default(),
       privates: vec![],
       scopes: vec![Scope {
@@ -603,15 +650,7 @@ impl<'a> Syntax<'a> {
 
   /// An escape sequence can put any character into a name. The parser also accepts invalid ones such as `\u{1_61}`.
   fn check_name(&mut self, name: &Atom, span: Span) {
-    // The position of a generated name can be the one of other code.
-    let raw = self
-      .text
-      .get(span_to_range(span))
-      .filter(|_| self.has_escapes)
-      .unwrap_or_default();
-    let is_raw = |c: char| matches!(c, '\\' | '{' | '}' | '#') || Ident::is_valid_continue(c);
-    let raw = &raw[..raw.find(|c| !is_raw(c)).unwrap_or(raw.len())];
-    if has_invalid_escape(raw) {
+    if self.has_escapes && has_invalid_escape(raw_name(self.text, span)) {
       return self.add(span, INVALID_ESCAPE);
     }
     let mut chars = name.chars();
@@ -620,9 +659,19 @@ impl<'a> Syntax<'a> {
     }
   }
 
+  /// The name of an import or an export. It has to be a text, which half of a surrogate pair is not.
   fn export_name(&mut self, name: &ModuleExportName) {
-    if let ModuleExportName::Ident(id) = name {
-      self.check_name(&id.sym, id.span);
+    match name {
+      ModuleExportName::Ident(id) => self.check_name(&id.sym, id.span),
+      ModuleExportName::Str(name) => {
+        name.visit_with(self);
+        if name.value.as_str().is_none() {
+          self.add(
+            name.span,
+            "The name of an import or an export cannot have an unpaired surrogate",
+          );
+        }
+      }
     }
   }
 
@@ -639,6 +688,7 @@ impl<'a> Syntax<'a> {
     if let Some((span, message)) = attributes.and_then(invalid_attribute) {
       self.add(span, message);
     }
+    attributes.iter().for_each(|attributes| attributes.visit_with(self));
   }
 
   /// A declared or assigned name.
@@ -688,6 +738,17 @@ impl<'a> Syntax<'a> {
         self.declare(&id, declaration);
       }
     }
+  }
+
+  /// Visits a part of the program whose errors count. Returns whether it is one.
+  fn visit_part(&mut self, part: Part, visit: impl FnOnce(&mut Self)) -> bool {
+    let Some((_, errors)) = self.parts.take_if(|(known, _)| *known == part) else {
+      return false;
+    };
+    let outer = std::mem::replace(&mut self.errors, errors);
+    visit(self);
+    self.parts = Some((part, std::mem::replace(&mut self.errors, outer)));
+    true
   }
 
   fn with_context(&mut self, context: Context, visit: impl FnOnce(&mut Self)) {
@@ -1062,15 +1123,12 @@ impl Visit for Syntax<'_> {
   }
 
   fn visit_class(&mut self, class: &Class) {
-    if let Some(lowered) = self.lowered.take_if(|_| is_lowered(class)) {
-      let outer = std::mem::replace(&mut self.errors, lowered);
-      self.visit_class(class);
-      self.lowered = Some(std::mem::replace(&mut self.errors, outer));
+    if is_lowered(class) && self.visit_part(Part::Classes, |this| this.visit_class(class)) {
       return;
     }
-    class.decorators.visit_with(self);
     self.repairs.base_classes |= class.super_class.as_deref().is_some_and(is_bare_base);
     self.with_context(self.class_context(), |this| {
+      class.decorators.visit_with(this);
       class.super_class.visit_with(this);
       let names = this.private_names(class);
       this.privates.push(names);
@@ -1132,12 +1190,23 @@ impl Visit for Syntax<'_> {
     }
   }
 
+  fn visit_decorator(&mut self, decorator: &Decorator) {
+    if self.has_es_decorators && !is_es_decorator(decorator, self.text) {
+      self.add(
+        decorator.span,
+        "A decorator needs parentheses, unless it is a name, a member such as 'a.b', or a call of one of them",
+      );
+    }
+    decorator.visit_children_with(self);
+  }
+
   fn visit_do_while_stmt(&mut self, stmt: &DoWhileStmt) {
     self.loop_body(&stmt.body);
     stmt.test.visit_with(self);
   }
 
   fn visit_export_all(&mut self, export: &ExportAll) {
+    export.src.visit_with(self);
     self.attributes(export.with.as_deref());
   }
 
@@ -1280,6 +1349,7 @@ impl Visit for Syntax<'_> {
   }
 
   fn visit_import_decl(&mut self, import: &ImportDecl) {
+    import.src.visit_with(self);
     self.attributes(import.with.as_deref());
     for specifier in &import.specifiers {
       if let ImportSpecifier::Named(ImportNamedSpecifier {
@@ -1307,6 +1377,18 @@ impl Visit for Syntax<'_> {
   fn visit_jsx_attr_value(&mut self, value: &JSXAttrValue) {
     if !matches!(value, JSXAttrValue::Str(_)) {
       value.visit_children_with(self);
+    }
+  }
+
+  fn visit_jsx_expr(&mut self, expr: &JSXExpr) {
+    let is_literal = |expr: &Expr| match expr.unwrap_parens() {
+      Expr::Unary(unary) => unary.arg.is_lit(),
+      expr => expr.is_lit(),
+    };
+    if !(matches!(expr, JSXExpr::Expr(expr) if is_literal(expr))
+      && self.visit_part(Part::JsxValues, |this| expr.visit_children_with(this)))
+    {
+      expr.visit_children_with(self);
     }
   }
 
@@ -1349,6 +1431,7 @@ impl Visit for Syntax<'_> {
 
   /// Any word can be the name of an export.
   fn visit_named_export(&mut self, export: &NamedExport) {
+    export.src.visit_with(self);
     self.attributes(export.with.as_deref());
     for specifier in &export.specifiers {
       match specifier {
@@ -1367,14 +1450,9 @@ impl Visit for Syntax<'_> {
     }
   }
 
-  /// `new import("m")` needs parentheses around the call, which the output always has.
   fn visit_new_expr(&mut self, new: &NewExpr) {
-    if let Some(import) = first_import(&new.callee) {
-      let start = span_to_range(new.span).start + "new".len();
-      let next = self.text.get(start..).map(|text| start + skip_space(text, 0));
-      if next == Some(span_to_range(import).start) {
-        self.add(import, "'new' cannot be used with import()");
-      }
+    if let Some(import) = constructed_import(new, self.text) {
+      self.add(import, "'new' cannot be used with import()");
     }
     new.visit_children_with(self);
   }
@@ -1573,6 +1651,30 @@ impl Visit for Syntax<'_> {
     }
     expr.visit_children_with(self);
   }
+}
+
+/// Whether ES allows a decorator: `@a.b.c`, `@a.b.c(x)` or `@(x)`. The parser drops the parentheses.
+fn is_es_decorator(decorator: &Decorator, text: &str) -> bool {
+  let Some(rest) = text.get(span_to_range(decorator.span).start + "@".len()..) else {
+    return true;
+  };
+  let mut expr = &*decorator.expr;
+  let call = expr.as_call().filter(|call| call.span.hi == decorator.span.hi);
+  if decorator.span.is_dummy() || rest[skip_space(rest, 0)..].starts_with('(') {
+    return call.is_none();
+  }
+  if let Some(callee) = call.and_then(|call| call.callee.as_expr()) {
+    expr = callee;
+  }
+  while let Expr::Member(MemberExpr {
+    obj,
+    prop: MemberProp::Ident(_) | MemberProp::PrivateName(_),
+    ..
+  }) = expr
+  {
+    expr = obj;
+  }
+  expr.is_ident()
 }
 
 /// The statement after all of its labels.

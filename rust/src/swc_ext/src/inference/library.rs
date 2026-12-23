@@ -305,12 +305,15 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let (index, optionals) = (shape.index.clone(), shape.optionals.clone());
+    let undefined = Type::fixed(Literal::Undefined);
     let names: Vec<_> = shape.names.keys().cloned().collect();
     let mut types = vec![];
+    let mut has_undefined = false;
     for name in names {
       let ty = self.property(scope, &name);
       types.push(if optionals.contains(&name) {
-        ty.map(|ty| ty.without(super::declarations::is_undefined))
+        has_undefined |= ty.as_ref().is_some_and(|ty| ty.is_same(&undefined));
+        ty.map(|ty| ty.without(Type::is_undefined))
       } else {
         ty
       });
@@ -328,7 +331,13 @@ impl<'a> Symbols<'a> {
     if types.is_empty() {
       return Some(Type::Unknown);
     }
-    Type::union(types).map(Type::fix)
+    let ty = Type::union(types).map(Type::fix)?;
+    // An optional property does not add `undefined` to the result. But if it has no other value, the object is only a
+    // dictionary of this type if `undefined` belongs to it, and `values(o: {}): any[]` is the next overload.
+    if has_undefined && self.is_assignable(&undefined, &ty) != Some(true) {
+      return Some(Type::Any);
+    }
+    Some(ty)
   }
 
   /// A call of a method of an array, a tuple, a map or a set.
@@ -381,7 +390,7 @@ impl<'a> Symbols<'a> {
         }
         _ => None,
       },
-      "forEach" => Some(Type::Other),
+      "forEach" => Some(Type::fixed(Literal::Void)),
       "join" | "toLocaleString" | "toString" => Some(Type::String),
       "keys" => Some(self.shape(Shape::iterable(Some(Type::Number)))),
       "flatMap" | "map" => {
@@ -594,7 +603,7 @@ impl<'a> Symbols<'a> {
           [] => true,
           [ty] => {
             let ty = ty.as_ref()?;
-            ty.is_any() || self.is_assignable(&ty.without(super::declarations::is_undefined), &Type::Number)?
+            ty.is_any() || self.is_assignable(&ty.without(Type::is_undefined), &Type::Number)?
           }
           _ => false,
         };

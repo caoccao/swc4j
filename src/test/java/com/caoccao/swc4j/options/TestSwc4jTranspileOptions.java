@@ -50,6 +50,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
+    private void assertEcmaDecoratorResults(Map<String, String> codes) throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
+        String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; const d = () => {}; "
+                + "const attempt = f => { try { return f(); } catch (e) { return e.name; } }; "
+                + "const drain = (i, value) => { let r; do { r = i.next(value); } while (!r.done); return r.value; };\n";
+        for (var entry : codes.entrySet()) {
+            String js = swc4j.transpile(prefix + entry.getKey(), options).getCode();
+            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
+                v8Runtime.getGlobalObject().set("code", js);
+                v8Runtime.getExecutor("globalThis.result = (0, eval)(code);").executeVoid();
+                v8Runtime.await();
+                String result = v8Runtime.getExecutor("JSON.stringify([result]).replace(/[\"\\[\\] ]/g, '')").executeString();
+                assertThat(result).as(js).isEqualTo(entry.getValue());
+            }
+        }
+    }
+
     @Test
     public void testAliasesWithUnknownNamesAtRuntime() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
@@ -317,11 +335,6 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
 
     @Test
     public void testEnvironmentOfClassesWithEcmaDecorators() throws Exception {
-        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
-                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
-        String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; const d = () => {}; "
-                + "const attempt = f => { try { return f(); } catch (e) { return e.name; } }; "
-                + "const drain = (i, value) => { let r; do { r = i.next(value); } while (!r.done); return r.value; };\n";
         Map<String, String> codes = SimpleMap.of(
                 // A key can evaluate the same class again.
                 "const make = k => ({ [k]: class { @d x; static y = k ? make(0) : 1; } }); "
@@ -333,6 +346,12 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "let seen; @(v => { seen = v.name; }) class C { static get name() { return 42; } } class A { @d x = class { static name() { return 1; } }; } "
                         + "[seen, C.name, new A().x.name()];",
                 "42,42,1",
+                "@d class __proto__ { static [('na' + 'me')]() { return 42; } } class A { @d __proto__ = class { static [('na' + 'me')]() { return 1; } }; } "
+                        + "[__proto__.name(), Object.getOwnPropertyDescriptor(new A(), '__proto__').value.name()];",
+                "42,1",
+                // The decorators of a class see the variables around it.
+                "let C = 42; const X = @(l(eval('C')), l(C), d) class C { static m() { return [C === this, eval('C') === this]; } }; [X.m(), log];",
+                "true,true,42,42",
                 // The name of a class has no value while any decorator runs, and is a constant afterwards.
                 "let later; const seen = attempt(() => { class C { @(() => { later = () => C; C; }) m() {} } }); [seen, attempt(later)];",
                 "ReferenceError,ReferenceError",
@@ -376,6 +395,12 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "class P { constructor() { return P.only ??= {}; } } class C extends P { @((v, c) => { c.addInitializer(() => l('init')); }) m() {} "
                         + "constructor() { (() => super())(); } } new C(); new C(); log;",
                 "init,init",
+                "class B { static x = 1; } @d class A extends B { static { Object.setPrototypeOf(this, { x: 2 }); } static y = super.x; "
+                        + "static z = () => super.x; static w = () => { super.v = 5; }; } "
+                        + "Object.setPrototypeOf(A, { x: 3, set v(v) { l(v); l(this === A); } }); A.w(); [A.y, A.z(), log];",
+                "2,3,5,true",
+                "class C { @d x = 42; m() { eval('_init_x.push(() => 0)'); } } [attempt(() => new C().m()), new C().x];",
+                "ReferenceError,42",
                 // A decorator is evaluated as a reference.
                 "let n = 0; attempt(() => { class A { @(null?.[n++]) x; } }); n;",
                 "0",
@@ -399,7 +424,17 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         + "Object.defineProperty(Object.prototype, 'name', { set() {} }); Object.prototype.get = 1; "
                         + "class A { @((v, c) => { l(c.name); l(typeof c.access); }) x() {} x() { return 1; } } delete Object.prototype.get; [log, new A().x()];",
                 "x,object,1",
-                // Any object can have the name of a global one.
+                "Array.prototype[0] = 'x'; const s = Symbol(); class A { @d [s] = 42; } delete Array.prototype[0]; new A()[s];",
+                "42",
+                "let n = 0; Object.defineProperty(Array.prototype, 0, { configurable: true, set() { n += 10; } }); "
+                        + "class A { @((v, c) => { c.addInitializer(() => n++); return () => 5; }) x; } new A(); delete Array.prototype[0]; [n, new A().x];",
+                "1,5",
+                // Any object can have the name of a global one, and a program can replace the global one.
+                "const seen = []; const f = v => { seen.push(v()); }; globalThis.Symbol = { iterator: 'x' }; "
+                        + "class A { @f [Symbol.iterator]() { return 1; } @f x() { return 2; } } seen;",
+                "1,2",
+                "const type = typeof Map; function f() { class Map { @d x; } return Map.name; } [type, f()];",
+                "function,Map",
                 "const f = v => { l(v()); }; { const Symbol = { a: 'x', b: 'x' }; class C { @f [Symbol.a]() { return 1; } @f [Symbol.b]() { return 2; } } } log;",
                 "1,2",
                 // A key is converted once, as in any class.
@@ -418,6 +453,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         + "class C { @f x; @f #y; } names;",
                 "1,2,has1,1,2,has1",
                 // The arguments of an implicit constructor do not depend on the iterator of arrays.
+                "class B { constructor(x) { this.x = x; } } class A extends B { @d y; } "
+                        + "Object.getPrototypeOf([][Symbol.iterator]()).next = () => ({ done: true }); new A(42).x;",
+                "42",
                 "class B { constructor(x) { l(x); } } class C extends B { @d m() {} } const old = Array.prototype[Symbol.iterator]; "
                         + "Array.prototype[Symbol.iterator] = null; try { new C(42); } finally { Array.prototype[Symbol.iterator] = old; } log;",
                 "42",
@@ -426,26 +464,80 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         + "class A { @d static x = await; static #y = [await]; static f() { return this.#y; } } "
                         + "[C.f(), C.x, C.y(), A.x, A.f()];",
                 "42,42,42,42,42");
-        for (var entry : codes.entrySet()) {
-            String js = swc4j.transpile(prefix + entry.getKey(), options).getCode();
-            try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
-                v8Runtime.getGlobalObject().set("code", js);
-                v8Runtime.getExecutor("globalThis.result = (0, eval)(code);").executeVoid();
-                v8Runtime.await();
-                String result = v8Runtime.getExecutor("JSON.stringify([result]).replace(/[\"\\[\\] ]/g, '')").executeString();
-                assertThat(result).as(js).isEqualTo(entry.getValue());
-            }
-        }
+        assertEcmaDecoratorResults(codes);
         // The output of the invalid classes would be valid.
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.Ecma());
         for (String code : List.of(
                 "@d class C { static #a; #a; }",
                 "class C { @d #a() {} set #a(v) {} }",
                 "class C { @d get constructor() {} [k]() {} }",
                 "@d class C { static prototype = 1; }",
-                "@d class C { static \\u0023x = 1; }")) {
-            assertThatThrownBy(() -> swc4j.transpile(prefix + code, options)).as(code)
+                "@d class C { static \\u0023x = 1; }",
+                // The parser drops these decorators, or accepts expressions that need parentheses.
+                "class C { @d constructor() {} }",
+                "class C { @d static {} }",
+                "@d const f = 1;",
+                "@d function f() {}",
+                "@o?.d class C {}",
+                // The decorators have strict mode, too.
+                "@(function (a, a) {}) class C {}",
+                "@('\\8', d) class C {}")) {
+            assertThatThrownBy(() -> swc4j.transpile(code, options)).as(code)
                     .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("SyntaxError");
         }
+    }
+
+    @Test
+    public void testEnvironmentOfSuspendedClassesWithEcmaDecorators() throws Exception {
+        String base = "class B { m(a) { return this.x + a; } get n() { return this.x; } set n(x) { this.x = x; } get r() { l('r'); return 1; } } ";
+        assertEcmaDecoratorResults(SimpleMap.of(
+                // The class waits as often as its keys do.
+                "(async () => { class A { @d x; [false && await 0]() {} } l('f'); })(); l('g'); log;",
+                "f,g",
+                "(async () => { for (const i of [0, 1, 2]) { await 0; l(i); } })(); (async () => { class A { @d x; [await 0]() {} } l('a'); })(); log;",
+                "0,a,1,2",
+                "(async () => { try { class A { @d x; [(() => { throw 1; })()]() {} [await 0]() {} } } catch { l('c'); } })(); l('e'); log;",
+                "c,e",
+                "Array.prototype.then = function (f) { f({ 0: 42 }); }; (async () => { class A { @d x; [await 0]() {} } l(typeof A); })(); log;",
+                "function",
+                // Each evaluation has its own variables.
+                "(async () => { const all = []; for (let i = 0; i < 2; i++) { class C { @(() => () => i) x; [await 'm']() { return C; } } all.push(C); } "
+                        + "all.forEach((C, i) => l([new C().x === i, new C().m() === C])); })(); log;",
+                "true,true,true,true",
+                "function* f() { const read = []; const C = class C { @((v, c) => { read.push(() => C); read.push(attempt(read[0])); }) [yield]() {} }; return [read[0]() === C, read[1]]; } "
+                        + "drain(f(), 'm');",
+                "true,ReferenceError",
+                "(async () => { @(C => class extends C { static n = 2; }) class C { static #p = 1; static [await 'm']() { return [C.n, C.#p, this === C]; } "
+                        + "static #q() { return 3; } static r = C.#q(); } l(C.m()); l(C.r); })(); log;",
+                "2,1,true,3",
+                "(async () => { class C { @d x; [await 'm']() { C = 1; } n() { return [typeof C, { C }.C === C, C.name]; } } l(attempt(() => new C().m())); l(new C().n()); })(); log;",
+                "TypeError,function,true,C",
+                // The references to `super` stay in their method.
+                base + "B.prototype.m.call = () => 42; class A extends B { x = 2; *f() { class C { @d x; [yield 1]() {} [super.n++]() {} [super.n ||= 9]() {} "
+                        + "[super.r ??= 9]() {} [super.m?.(4)]() {} [(super.m)(5)]() {} [super.m(6)]() {} [[super.n] = [20]]() {} } "
+                        + "return [Object.getOwnPropertyNames(C.prototype), this.x]; } } drain(new A().f(), 'k');",
+                "1,2,3,7,8,9,20,constructor,k,20",
+                base + "class A extends B { *f() { class C { @d x; [yield 1]() {} [delete super.r]() {} } } } [attempt(() => drain(new A().f())), log.length];",
+                "ReferenceError,0",
+                base + "const o = { __proto__: B.prototype, *f() { class C { @d x; [yield 1]() {} [super.r = 4]() {} } } }; attempt(() => drain(o.f()));",
+                "TypeError",
+                // The arguments are the ones of the function.
+                "function* f() { class A { @d x; [yield 1]() {} [({ arguments }).arguments[0]]() {} } return Object.getOwnPropertyNames(A.prototype); } drain(f(7), 'k');",
+                "7,constructor,k",
+                "function* f() { const a = arguments; let g; class C { @d x; [(g = () => arguments, yield 1)]() {} [(arguments[0] = 42, eval('arguments[0]'))]() {} } "
+                        + "return [a[0], g() === a, Object.getOwnPropertyNames(C.prototype)]; } drain(f(1), 'k');",
+                "42,true,42,constructor,k",
+                "function* f() { arguments[Symbol.iterator] = null; class A { @d x; [yield 1]() {} [eval('1')]() {} } } f().next().value;",
+                "1",
+                // The function yields its own values.
+                "function* f() { class A { @d x; [yield 1]() {} } return typeof A; } const i = f(); "
+                        + "Object.getPrototypeOf(Object.getPrototypeOf(i))[Symbol.iterator] = function* () { yield 42; }; [i.next().value, i.next().value];",
+                "1,function",
+                "function* f() { try { class A { @d x; [yield 1]() {} } } finally { l('end'); } } const i = f(); i.next(); [i.return(5).value, i.next().done, log];",
+                "5,true,end",
+                "(async () => { async function* f() { class A { @(yield 1, await 2, d) x; [yield 3]() {} } yield A.name; } for await (const v of f()) l(v); })(); log;",
+                "1,3,A"));
     }
 
     @Test

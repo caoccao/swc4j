@@ -306,6 +306,8 @@ pub(crate) struct Shape<'a> {
   pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
+  /// The number of the required elements after a rest element, whose types are a part of `tail`.
+  pub trailing: usize,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Option<Type>>,
 }
@@ -1051,9 +1053,9 @@ impl<'a> Symbols<'a> {
   fn with_default(&mut self, block: usize, source: Source, default: &'a Expr) -> Source {
     let default = self.expression_type(block, default);
     Source {
-      annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(is_undefined))),
+      annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined))),
       value: Some(match source.value {
-        Some(Some(ty)) => Type::union([Some(ty.without(is_undefined)), default]),
+        Some(Some(ty)) => Type::union_of_results([Some(ty.without(Type::is_undefined)), default]),
         Some(None) => None,
         None => default,
       }),
@@ -1171,7 +1173,7 @@ impl<'a> Symbols<'a> {
 
   fn or_default(&mut self, block: usize, ty: Option<Type>, default: &'a Expr) -> Option<Type> {
     let default = self.expression_type(block, default);
-    Type::union([Some(ty?.without(is_undefined)), default])
+    Type::union_of_results([Some(ty?.without(Type::is_undefined)), default])
   }
 
   pub(super) fn shape(&mut self, shape: Shape<'a>) -> Type {
@@ -1508,8 +1510,8 @@ impl<'a> Symbols<'a> {
         let ty = self.property(scope, &name);
         match is_optional {
           Some(true) => Type::optional(ty),
-          Some(false) => ty.map(|ty| ty.without(is_undefined)),
-          None => ty,
+          Some(false) if self.is_optional(scope, &name) => ty.map(|ty| ty.without(Type::is_undefined)),
+          _ => ty,
         }
       }
       Field::Signature(block, member) => match member {
@@ -1564,6 +1566,7 @@ impl<'a> Symbols<'a> {
         .map(|name| (name.clone(), NumberKey::Unclear))
         .collect(),
       names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
+      optionals: shape.optionals.clone(),
       ..Shape::object()
     };
     Some(self.shape(shape))
@@ -1584,7 +1587,7 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|(name, field)| (name.clone(), field.clone()))
       .collect();
-    let numbers = source.numbers.clone();
+    let (numbers, optionals) = (source.numbers.clone(), source.optionals.clone());
     if is_open {
       shape.invalidate();
     }
@@ -1596,11 +1599,18 @@ impl<'a> Symbols<'a> {
       };
       // An optional property can leave the earlier one.
       let ty = match (&ty, shape.names.get(&name)) {
-        (Some(ty), Some(Field::Known(known))) if ty.members().iter().any(is_undefined) => {
-          Type::union([Some(ty.without(is_undefined)), known.clone()])
+        (Some(ty), Some(Field::Known(known))) if ty.members().iter().any(Type::is_undefined) => {
+          Type::union([Some(ty.without(Type::is_undefined)), known.clone()])
+        }
+        (_, None) if optionals.contains(&name) => {
+          shape.optionals.insert(name.clone());
+          ty
         }
         _ => ty,
       };
+      if !optionals.contains(&name) {
+        shape.optionals.remove(&name);
+      }
       let ty = if is_constant { ty } else { ty.map(Type::widen) };
       shape.names.insert(name, Field::Known(ty));
     }
@@ -2021,7 +2031,11 @@ impl<'a> Symbols<'a> {
     let is_arrow_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
     let returns_nothing = returns_nothing || (!is_arrow_expr && self.is_reachable(end));
     if returns.is_empty() {
-      return Some(if returns_nothing { Type::Other } else { Type::never() });
+      return Some(if returns_nothing {
+        Type::fixed(Literal::Void)
+      } else {
+        Type::never()
+      });
     }
     let mut types: Vec<_> = returns
       .into_iter()
@@ -2072,10 +2086,6 @@ impl Source {
       value: map(&self.value),
     }
   }
-}
-
-pub(super) fn is_undefined(ty: &Type) -> bool {
-  matches!(ty, Type::Literal(Literal::Undefined, _))
 }
 
 pub(crate) fn pattern_annotation(pat: &Pat) -> Option<&TsType> {

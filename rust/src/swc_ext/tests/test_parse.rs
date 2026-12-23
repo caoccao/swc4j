@@ -570,10 +570,35 @@ fn test_await_names_before_line_breaks() {
       }
     }
     // The members of types have no value either.
-    let members = "(class A extends B.C { await|x = 1 }); ".repeat(100);
-    let code = format!("{members}export const r = await|p;").replace('|', line_break);
-    let js = run("a.mjs", MediaType::Mjs, &code, false).unwrap();
-    assert!(js.ends_with("export const r = await p;"), "{js}");
+    for base in [
+      "B.C",
+      "class {}",
+      "class extends class { x = { a: 1 } } {}",
+      "(function () {})",
+      "async function* f(a, b) { return {}; }",
+      "function () {}.prototype",
+      "new class { a() {} }().a",
+      "{ a: 1 }.b",
+      "f({}, () => { return {}; })",
+      "f`${{}}`",
+    ] {
+      let members = format!("(class A extends {base} {{ await|x = 1 }}); ").repeat(40);
+      let code = format!("{members}export const r = await|p;").replace('|', line_break);
+      let js = run("a.mjs", MediaType::Mjs, &code, false).unwrap();
+      assert!(js.ends_with("export const r = await p;"), "{base}\n{js}");
+    }
+    // A block after a class or a function is no body of a class.
+    for before in [
+      "class A {}",
+      "class A extends class {} {}",
+      "function f() {}",
+      "{}",
+      "x = {};",
+    ] {
+      let code = format!("{before} {{ await|p }} export {{}};").replace('|', line_break);
+      let js = run("a.mjs", MediaType::Mjs, &code, false).unwrap();
+      assert!(js.contains("{ await p; }"), "{before}\n{js}");
+    }
     let code =
       "interface I { await|x: 1; y: { await|z: 1 } } type T = { await|w: 1 }; export const r = await|(p as I);";
     let js = run("a.mts", MediaType::Mts, &code.replace('|', line_break), false);
@@ -612,6 +637,23 @@ fn test_await_names_before_line_breaks() {
           assert_eq!(expected, js, "{code}");
         }
       }
+    }
+  }
+}
+
+#[test]
+fn test_decorators_of_exported_classes() {
+  for (name, media_type) in [("a.mjs", MediaType::Mjs), ("a.ts", MediaType::TypeScript)] {
+    for code in [
+      "@d export class A {}",
+      "export default @d class {}",
+      "@d @e export default class {}",
+    ] {
+      assert!(parse_text(name, media_type, code, false).is_ok(), "{code}");
+    }
+    for code in ["@d export @e class A {}", "@d export default @e class {}"] {
+      let error = parse_text(name, media_type, code, false).err().unwrap();
+      assert!(error.to_string().contains("Decorators may not appear after"), "{error}");
     }
   }
 }

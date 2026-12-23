@@ -20,120 +20,43 @@
 use swc_common::DUMMY_SP;
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
-use swc_ecma_utils::function::FnEnvHoister;
 
-use super::expressions::{call, this};
-use super::helpers::Helper;
-use super::scan::OuterCode;
-use super::transform::Classes;
+use super::expressions::call;
 
-/// A function that is called in its place. The code of the class that belongs to the code around it can wait or yield,
-/// so the function does, too.
-pub(super) struct Around<'a> {
+/// A function that is called in its place. It keeps `this`, `super`, `arguments` and `new.target` of the code around it.
+pub(super) struct Around {
   /// Something that the function receives.
   pub arg: Option<(Ident, Ident)>,
   /// Whether it has code of the class that needs strict mode, which the code around the class does not always have.
   pub is_strict: bool,
-  /// The code of the class that belongs to the code around it.
-  pub outer: &'a OuterCode,
   pub stmts: Vec<Stmt>,
-  pub value: Expr,
 }
 
-fn arrow(params: Vec<Pat>, body: ArrowFunctionBody, is_async: bool) -> Expr {
-  ArrowExpr {
-    params,
-    body: Box::new(body),
-    is_async,
-    ..Default::default()
-  }
-  .into()
-}
-
-/// `[value]`, because the result of an asynchronous function cannot be a class with a static method `then`.
-fn wrap(value: Expr) -> Expr {
-  ArrayLit {
+fn use_strict() -> Stmt {
+  let directive = Str {
     span: DUMMY_SP,
-    elems: vec![Some(value.as_arg())],
-  }
-  .into()
+    value: "use strict".into(),
+    raw: Some("\"use strict\"".into()),
+  };
+  Expr::from(directive).into_stmt()
 }
 
-fn unwrap(value: Expr) -> Expr {
-  value.computed_member(0.0).into()
-}
-
-impl Around<'_> {
-  pub fn into_call(self, classes: &mut Classes) -> Expr {
+impl Around {
+  pub fn into_call(self) -> Expr {
     let Self {
       arg,
       is_strict,
-      outer,
       mut stmts,
-      value,
     } = self;
-    let is_async = if outer.yields { classes.in_async } else { outer.awaits };
-    let value = if is_async { wrap(value) } else { value };
-    stmts.push(value.into_return_stmt().into());
-    let mut body = FunctionBody { span: DUMMY_SP, stmts };
-    let (mut params, mut args): (Vec<_>, Vec<_>) = arg.into_iter().map(|(id, arg)| (Pat::from(id), arg.into())).unzip();
-    if outer.yields {
-      // A generator has a receiver and arguments of its own.
-      for variable in FnEnvHoister::new(classes.unresolved).capture_inline(&mut body) {
-        params.push(variable.name);
-        args.extend(variable.init.map(|init| *init));
-      }
-    }
     if is_strict {
-      body.stmts.insert(0, Expr::from(Str::from("use strict")).into_stmt());
+      stmts.insert(0, use_strict());
     }
-    let result: Expr = if outer.yields {
-      let generator = |params: Vec<Pat>| -> Expr {
-        let function = Function {
-          params: params.into_iter().map(Param::from).collect(),
-          body: Some(body),
-          is_async,
-          is_generator: true,
-          ..Default::default()
-        };
-        FnExpr {
-          ident: None,
-          function: Box::new(function),
-        }
-        .into()
-      };
-      let generator = if outer.has_direct_eval {
-        let arguments = Ident::new("arguments".into(), DUMMY_SP, classes.unresolved);
-        let spread = ExprOrSpread {
-          spread: Some(DUMMY_SP),
-          expr: Box::new(arguments.into()),
-        };
-        let mut inner = call(classes.helper(Helper::Call), [generator(vec![]), this()]);
-        if let Expr::Call(inner) = &mut inner {
-          inner.args.push(spread);
-        }
-        call(arrow(params, ArrowFunctionBody::Expr(Box::new(inner)), false), args)
-      } else {
-        call(generator(params), args)
-      };
-      YieldExpr {
-        span: DUMMY_SP,
-        arg: Some(Box::new(generator)),
-        delegate: true,
-      }
-      .into()
-    } else {
-      let function = call(arrow(params, ArrowFunctionBody::FunctionBody(body), is_async), args);
-      if is_async {
-        AwaitExpr {
-          span: DUMMY_SP,
-          arg: Box::new(function),
-        }
-        .into()
-      } else {
-        function
-      }
+    let (params, args): (Vec<_>, Vec<Expr>) = arg.into_iter().map(|(id, arg)| (Pat::from(id), arg.into())).unzip();
+    let function = ArrowExpr {
+      params,
+      body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+      ..Default::default()
     };
-    if is_async { unwrap(result) } else { result }
+    call(function, args)
   }
 }

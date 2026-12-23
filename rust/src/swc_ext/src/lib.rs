@@ -24,6 +24,7 @@
 #![deny(clippy::disallowed_methods)]
 
 mod comments;
+mod decorators;
 mod diagnostics;
 mod emit;
 mod emit_comments;

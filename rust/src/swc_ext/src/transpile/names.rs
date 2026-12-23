@@ -50,12 +50,22 @@ pub(super) fn reserve_from(names: &mut HashSet<Atom>, name: &str, next: &mut usi
 #[derive(Default)]
 pub(super) struct HostNames {
   pub names: HashSet<Atom>,
+  /// The names of the classes that decorators changed.
+  classes: HashSet<Atom>,
+  /// The names in the strings of a file with a direct `eval()`, which can use them.
+  evaluated: HashSet<Atom>,
+  has_direct_eval: bool,
   original: HashSet<Id>,
   helper_globals: HashMap<Atom, Atom>,
   unresolved: SyntaxContext,
 }
 
 impl Visit for HostNames {
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    self.has_direct_eval |= is_direct_eval(call);
+    call.visit_children_with(self);
+  }
+
   fn visit_ident(&mut self, id: &Ident) {
     if id.sym.starts_with('_') {
       self.original.insert(id.to_id());
@@ -70,6 +80,7 @@ impl Visit for HostNames {
           | "Boolean"
           | "Function"
           | "globalThis"
+          | "Proxy"
           | "Reflect"
           | "SyntaxError"
           | "Symbol"
@@ -82,17 +93,51 @@ impl Visit for HostNames {
       self.names.insert(id.sym.clone());
     }
   }
+
+  fn visit_str(&mut self, value: &Str) {
+    self.read_text(&value.value.to_string_lossy());
+  }
+
+  fn visit_tpl_element(&mut self, element: &TplElement) {
+    self.read_text(&element.raw);
+  }
+}
+
+/// `eval("code")` can use everything that the code around it can use.
+pub(super) fn is_direct_eval(call: &CallExpr) -> bool {
+  let callee = call.callee.as_expr().map(|callee| callee.unwrap_parens());
+  callee.is_some_and(|callee| callee.is_ident_ref_to("eval"))
 }
 
 impl HostNames {
+  /// Finds the names of a module. Generated variables cannot have them.
+  pub fn read(&mut self, module: &Module) {
+    module.visit_with(self);
+    if self.has_direct_eval {
+      self.names.extend(self.evaluated.iter().cloned());
+    } else {
+      self.evaluated.clear();
+    }
+  }
+
+  fn read_text(&mut self, text: &str) {
+    let words = text.split(|c| !Ident::is_valid_continue(c));
+    let names = words.filter(|word| word.starts_with('_'));
+    self.evaluated.extend(names.map(Atom::from));
+  }
+
+  /// Another name for a global until hygiene has finished. See `restore_globals`.
+  fn alias(&mut self, name: &Atom) -> Atom {
+    let alias = self.helper_globals.entry(name.clone());
+    alias
+      .or_insert_with(|| reserve(&mut self.names, &format!("_host{name}")))
+      .clone()
+  }
+
   // Hygiene reserves the spelling of an unresolved reference in every scope. Keep helper-only globals separate until it has finished renaming locals.
   fn helper_global(&mut self, name: Atom) -> Ident {
     let name = if self.names.contains(&name) {
-      self
-        .helper_globals
-        .entry(name.clone())
-        .or_insert_with(|| reserve(&mut self.names, &format!("_host{name}")))
-        .clone()
+      self.alias(&name)
     } else {
       name
     };
@@ -106,21 +151,43 @@ impl HostNames {
     }
   }
 
-  /// Generated variables that have to keep their names.
+  /// Variables with the names of classes, which have to keep them.
   pub fn keep(&mut self, ids: Vec<Id>) {
+    self.classes.extend(ids.iter().map(|(name, _)| name.clone()));
     self.original.extend(ids);
+  }
+
+  /// Hygiene would rename a class if the file also uses a global with its name, even in other code.
+  pub fn hide_globals(&mut self, program: &mut Program) {
+    let mut renames = vec![];
+    for name in std::mem::take(&mut self.classes) {
+      let alias = self.alias(&name);
+      renames.push(((name, self.unresolved), (alias, self.unresolved)));
+    }
+    if !renames.is_empty() {
+      program.visit_mut_with(&mut IdentRenamer::new(&renames.into_iter().collect()));
+    }
   }
 
   /// Use the original IDs to distinguish private decorator variables from source variables, including those declared inside functions.
   pub fn protect_decorators(&mut self, program: &mut Program) {
     let mut vars = PrivateVariables::default();
-    if !self.original.is_empty() {
+    if !self.original.is_empty() || !self.evaluated.is_empty() {
       program.visit_with(&mut vars);
+    }
+    // Several variables with the same name would get numbers, which could also lead to such a name.
+    let mut evaluated = HashSet::new();
+    for mut name in self.evaluated.iter().map(|name| &**name) {
+      while evaluated.insert(Atom::from(name))
+        && let Some(shorter) = name.strip_suffix(|c: char| c.is_ascii_digit())
+      {
+        name = shorter;
+      }
     }
     let mut renames = Vec::new();
     let mut suffixes = HashMap::new();
     for id in vars.0 {
-      if self.names.contains(&id.0) && !self.original.contains(&id) {
+      if (self.names.contains(&id.0) || evaluated.contains(&id.0)) && !self.original.contains(&id) {
         let name = reserve_from(&mut self.names, &id.0, suffixes.entry(id.0.clone()).or_default());
         let ctxt = id.1;
         renames.push((id, (name, ctxt)));
@@ -237,11 +304,22 @@ impl HostNames {
 #[derive(Default)]
 struct PrivateVariables(Vec<Id>);
 
-impl Visit for PrivateVariables {
-  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+impl PrivateVariables {
+  fn add(&mut self, id: &Ident) {
     if id.sym.starts_with('_') && id.ctxt != SyntaxContext::empty() {
       self.0.push(id.to_id());
     }
+  }
+}
+
+impl Visit for PrivateVariables {
+  fn visit_binding_ident(&mut self, id: &BindingIdent) {
+    self.add(id);
+  }
+
+  fn visit_class_expr(&mut self, class: &ClassExpr) {
+    class.ident.iter().for_each(|id| self.add(id));
+    class.visit_children_with(self);
   }
 }
 
@@ -454,7 +532,7 @@ impl VisitMut for HelperGlobals<'_> {
         };
         return;
       }
-      "Map" | "Symbol" | "Error" | "TypeError" | "BigInt" => {
+      "Map" | "Symbol" | "Error" | "TypeError" | "BigInt" | "Proxy" => {
         if self.conflicts.insert(id.sym.clone()) {
           swc_common::errors::HANDLER.with(|handler| {
             handler

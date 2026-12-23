@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::annotations::{checked_types, is_constraint};
+use super::annotations::{TupleElement, checked_types, is_constraint};
 use super::declarations::{Parameter, Property, Shape, Signature};
 use super::expressions::Context;
 use super::types::{Literal, Type};
@@ -336,7 +336,7 @@ impl<'a> Symbols<'a> {
       };
       if param.is_optional {
         // The type of the parameter is a union with `undefined`.
-        ty = ty.map(|ty| ty.without(super::declarations::is_undefined).unchecked());
+        ty = ty.map(|ty| ty.without(Type::is_undefined).unchecked());
       }
       self.infer(scope, annotation, ty.as_ref(), &names, true, &mut found);
     }
@@ -545,10 +545,18 @@ impl<'a> Symbols<'a> {
         }
       }
       (TsType::TsTupleType(tuple), Some(ty))
-        if tuple.elem_types.iter().all(|element| !element.ty.is_ts_rest_type()) =>
+        if tuple
+          .elem_types
+          .iter()
+          .all(|element| !TupleElement::new(element).is_rest) =>
       {
         for (index, element) in tuple.elem_types.iter().enumerate() {
-          parts.push((&element.ty, self.member(ty, &index.to_string().into())));
+          let element = TupleElement::new(element);
+          let mut ty = self.member(ty, &index.to_string().into());
+          if element.is_optional {
+            ty = ty.map(|ty| ty.without(Type::is_undefined));
+          }
+          parts.push((element.ty, ty));
         }
       }
       (TsType::TsTypeLit(literal), Some(ty)) => {

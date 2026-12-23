@@ -30,6 +30,7 @@ use swc_ecma_parser::{Lexer, Parser};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
+use crate::decorators::dropped_decorators;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, span_to_range};
 use crate::emit_literals::prepare_for_emit;
 use crate::joined_awaits::JoinedAwaits;
@@ -384,6 +385,8 @@ struct Reading {
   await_name: Option<BytePos>,
   output: Result<ParserOutput, Error>,
   comments: SingleThreadedComments,
+  /// The starts of all decorators.
+  decorators: Vec<BytePos>,
   has_split_await: bool,
   tokens: Vec<Captured>,
 }
@@ -407,12 +410,14 @@ impl Reading {
       Err(error) => Some(error),
     };
     let await_name = error.and_then(|error| tokens.bracket_of_name(error.span().lo));
+    let decorators = tokens.decorators().to_vec();
     let (has_split_await, tokens) = (tokens.has_split_await(), tokens.take());
     drop(parser);
     Self {
       await_name,
       output,
       comments,
+      decorators,
       has_split_await,
       tokens,
     }
@@ -490,6 +495,7 @@ pub fn parse(
   let Reading {
     output,
     comments,
+    decorators,
     tokens: captured,
     ..
   } = read(&text, media_type, parse_mode, capture_tokens);
@@ -507,6 +513,11 @@ pub fn parse(
   {
     return Err(to_diagnostic(error.clone()));
   }
+  let mut diagnostics: Vec<_> = errors.into_iter().map(to_diagnostic).collect();
+  diagnostics.extend(dropped_decorators(&program, &decorators).into_iter().map(|span| {
+    let kind = DiagnosticKind::Invalid("Decorators are not valid here".into());
+    ParseDiagnostic::new(kind, span_to_range(span), &specifier, &text)
+  }));
   fix_skipped_lines(&mut program, &text);
   let tokens = capture_tokens.then(|| finish_tokens(&text, &program, captured));
   let globals = Arc::new(Globals::new());
@@ -537,7 +548,7 @@ pub fn parse(
     })?;
   }
   Ok(ParsedSource(Arc::new(ParsedSourceInner {
-    diagnostics: errors.into_iter().map(to_diagnostic).collect(),
+    diagnostics,
     module_diagnostics: module_errors.into_iter().map(to_diagnostic).collect(),
     specifier,
     media_type,

@@ -1820,6 +1820,201 @@ fn test_alias_keys_with_object_values() {
   ]);
 }
 
+/// `Object.values()` leaves `undefined` out of an optional property, unless the property has no other value.
+#[test]
+fn test_alias_keys_with_optional_values() {
+  for value in ["Object.values(o)[0]", "Object.entries(o)[0][1]"] {
+    for (properties, is_value) in [
+      (r#"a: "x"; b?: undefined"#, false),
+      (r#"a: "x"; b?: never"#, false),
+      (r#"b?: undefined; a: "x""#, false),
+      (r#"a: "x"; b?: "x"; c?: never"#, false),
+      (r#"a: "x"; b?: void"#, true),
+      (r#"a: "x"; b?: void | undefined"#, true),
+      (r#"a: "x"; b?: "x" | void"#, true),
+      (r#"a: "x"; b?: "x" | undefined"#, true),
+      (r#"a: "x"; b: void"#, false),
+      (r#"a: "x"; b: undefined"#, false),
+      (r#"a: "x"; b: never"#, true),
+      (r#"a: "x"; b?: "y""#, false),
+    ] {
+      let code = format!("type A = {{ {properties} }}; declare const o: A; const k = {value};");
+      check_keys(&[(&code, is_value)]);
+    }
+  }
+  check_keys(&[
+    (
+      r#"type A = { a: "x"; b?: undefined; c: void }; declare const o: A; const k = Object.values(o)[0] ?? "x";"#,
+      true,
+    ),
+    (
+      r#"type A = Partial<{ a: "x"; b: never }>; declare const o: A; const k = Object.values(o)[0];"#,
+      false,
+    ),
+    (
+      r#"type A = Required<{ a: "x"; b?: void }>; declare const o: A; const k = Object.values(o)[0];"#,
+      true,
+    ),
+    (
+      r#"const o = { a: "x", ...({} as { b?: undefined }) } as const; const k = Object.values(o)[0];"#,
+      false,
+    ),
+    (
+      r#"const o = { a: "x", ...({} as { b?: void }) } as const; const k = Object.values(o)[0];"#,
+      true,
+    ),
+    (
+      r#"type C = { b?: undefined } extends { b: undefined } ? "y" : "x"; declare const k: C;"#,
+      true,
+    ),
+  ]);
+}
+
+/// The value of `void` is `undefined` in conditions, but no other type accepts it.
+#[test]
+fn test_alias_keys_with_void() {
+  for ty in [r#""x" | void"#, r#"void | undefined | "x""#, r#"null | void | "x""#] {
+    for value in [
+      r#"v ?? "x""#,
+      r#"v || "x""#,
+      "v!",
+      r#"v == null ? "x" : v"#,
+      r#"v ? v : "x""#,
+      r#"v === "x" ? v : "x""#,
+      r#"typeof v === "string" ? v : "x""#,
+      r#"(v as NonNullable<typeof v>) ?? "x""#,
+    ] {
+      check_keys(&[(&format!("declare const v: {ty}; const k = {value};"), true)]);
+    }
+    check_keys(&[(&format!("declare const v: {ty}; const k = v;"), false)]);
+  }
+  check_keys(&[
+    (
+      r#"declare const v: "x" | void; const k = v === undefined ? "x" : v;"#,
+      true,
+    ),
+    (
+      r#"declare const v: "x" | void; const k = typeof v === "undefined" ? "x" : v;"#,
+      true,
+    ),
+    (r#"declare const v: "x" | void; const k = v ?? "y";"#, false),
+    // This is `T & {}`.
+    (
+      r#"declare const v: "x" | void; const k = v as NonNullable<typeof v>;"#,
+      false,
+    ),
+    (r#"function f() {} const k = f() ?? "x";"#, true),
+    (r#"const k = [1].forEach(() => {}) ?? "x";"#, true),
+    (r#"declare const o: { a?: void }; const { a: k = "x" } = o;"#, true),
+    (
+      r#"type U = { t: "a"; v: "x" } | { t: void; v: "y" }; declare const o: U; const k = o.t ? o.v : "x";"#,
+      true,
+    ),
+    (r#"declare const k: undefined extends void ? "x" : string;"#, true),
+    (r#"declare const k: void extends undefined ? string : "x";"#, true),
+    (r#"declare const k: void extends unknown ? "x" : string;"#, true),
+    (
+      r#"declare const k: (() => "y") extends (() => void) ? "x" : string;"#,
+      true,
+    ),
+    (r#"declare const k: Exclude<"x" | void, void>;"#, true),
+    (r#"declare const k: Exclude<"x" | void, undefined>;"#, false),
+  ]);
+}
+
+/// The rules around optional properties and unions of results.
+#[test]
+fn test_alias_keys_with_optional_properties() {
+  let opaque = r#"declare const c: boolean; declare const v: "x" extends string ? "x" : "z";"#;
+  for (value, is_value) in [
+    (r#"c ? v : "x""#, true),
+    (r#"c ? "x" : v"#, true),
+    (r#"c ? v : v"#, false),
+    (r#"c ? v : "y""#, false),
+    (r#"[v, "x" as const][0]"#, true),
+    (r#"v || "x""#, false),
+  ] {
+    check_keys(&[(&format!("{opaque} const k = {value};"), is_value)]);
+  }
+  for (condition, is_value) in [
+    // A type whose properties are all optional needs one of them.
+    ("{ b: 1 } extends { a?: 1 }", false),
+    ("{ a: 1; b: 1 } extends { a?: 1 }", true),
+    ("{} extends { a?: 1 }", true),
+    ("{ [K in keyof { a?: 1 }]: 1 } extends { a: 1 }", false),
+    ("[any] extends [never]", false),
+    (r#"["x"] extends [...a: "y"[]]"#, false),
+    (r#"["x"] extends [...a: "y"[], b: "x"]"#, true),
+  ] {
+    let code = format!(r#"declare const k: {condition} ? "x" : string;"#);
+    let js = export(&format!("{code} class F {{static [k]() {{}}}}"), "x");
+    // Such a rest element is not compared.
+    let is_unknown = js.contains("getOwnPropertyDescriptor");
+    assert!(is_unknown || is_value == js.contains("module.exports"), "{code}\n{js}");
+  }
+  check_keys(&[
+    (
+      r#"type A = Required<{ a: undefined }>; declare const o: A; const k = o.a || "x";"#,
+      true,
+    ),
+    (
+      r#"type A = { a: undefined } & { a?: void }; declare const o: A; const k = o.a === undefined ? "x" : o.a;"#,
+      true,
+    ),
+    (
+      r#"declare const v: Exclude<any, unknown>; const k = typeof v === "string" ? v : "x";"#,
+      true,
+    ),
+  ]);
+}
+
+/// The marks of a labeled element of a tuple are on its label.
+#[test]
+fn test_alias_keys_with_tuple_labels() {
+  for (types, value, is_value) in [
+    ([r#"[a?: "x"]"#, r#"["x"?]"#], "o[0]", false),
+    ([r#"[a?: "x"]"#, r#"["x"?]"#], "o[0]!", true),
+    ([r#"[a?: "x"]"#, r#"["x"?]"#], r#"o[0] ?? "y""#, false),
+    ([r#"[a?: "x"]"#, r#"["x"?]"#], r#"o[0] ?? "x""#, true),
+    ([r#"[a: "x", b?: "y"]"#, r#"["x", "y"?]"#], "o[0]", true),
+    ([r#"[...a: "x"[]]"#, r#"[..."x"[]]"#], "o[0]", true),
+    ([r#"[...a: "x"[]]"#, r#"[..."x"[]]"#], "o[5]", true),
+    ([r#"[...a: "x"[]]"#, r#"[..."x"[]]"#], r#"o[0] ?? "y""#, true),
+    ([r#"[a: "y", ...b: "x"[]]"#, r#"["y", ..."x"[]]"#], "o[1]", true),
+    ([r#"[a: "y", ...b: "x"[]]"#, r#"["y", ..."x"[]]"#], "o[0]", false),
+    ([r#"[...a: ["x", "y"]]"#, r#"[...["x", "y"]]"#], "o[0]", true),
+    ([r#"[...a: ["x", "y"]]"#, r#"[...["x", "y"]]"#], "o[1]", false),
+    (
+      [r#"[...a: [b?: "x"], ...c: "x"[]]"#, r#"[...["x"?], ..."x"[]]"#],
+      "o[0]!",
+      true,
+    ),
+  ] {
+    for ty in types {
+      check_keys(&[(
+        &format!("type A = {ty}; declare const o: A; const k = {value};"),
+        is_value,
+      )]);
+    }
+  }
+  for (condition, is_value) in [
+    (r#"[] extends [a?: "x"]"#, true),
+    (r#"[a?: "x"] extends ["x"]"#, false),
+    (r#"["x"] extends [...a: "x"[]]"#, true),
+    (r#"[...a: "x"[]] extends "x"[]"#, true),
+    (r#"[] extends [...a: "x"[], b: "x"]"#, false),
+    (r#"[a?: "x"] extends [(infer P)?] ? P extends "x""#, true),
+  ] {
+    let is_nested = condition.contains("infer");
+    let end = if is_nested {
+      r#"? "x" : string : string"#
+    } else {
+      r#"? "x" : string"#
+    };
+    check_keys(&[(&format!("declare const k: {condition} {end};"), is_value)]);
+  }
+}
+
 #[test]
 fn test_alias_keys_with_array_constructors() {
   check_keys(&[

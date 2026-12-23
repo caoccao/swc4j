@@ -20,11 +20,22 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_utils::number::ToJsString;
 
-use super::scan::{anonymous_class, has_static_name};
+use super::helpers::Helper;
+use super::scan::{anonymous_class, anonymous_class_mut, has_static_name};
+use super::transform::Classes;
 
 /// `id = value`
 pub(super) fn assign(id: Ident, value: Expr) -> Expr {
   value.make_assign_to(AssignOp::Assign, id.into())
+}
+
+/// The value for a variable of the transform, whose name an anonymous class must not get.
+pub(super) fn without_name(class: Expr) -> Expr {
+  if gets_name(&class) {
+    sequence([0.into()], class)
+  } else {
+    class
+  }
 }
 
 pub(super) fn call(callee: impl Into<Expr>, args: impl IntoIterator<Item = Expr>) -> Expr {
@@ -56,7 +67,7 @@ pub(super) fn declare(kind: VarDeclKind, variables: impl IntoIterator<Item = (Id
 }
 
 /// Whether a value gets the name of its variable or property.
-pub(in crate::transpile) fn gets_name(value: &Expr) -> bool {
+pub(super) fn gets_name(value: &Expr) -> bool {
   match value.unwrap_parens() {
     Expr::Arrow(_) => true,
     Expr::Class(class) => class.ident.is_none(),
@@ -66,7 +77,7 @@ pub(in crate::transpile) fn gets_name(value: &Expr) -> bool {
 }
 
 /// The text of a key whose evaluation does nothing.
-pub(in crate::transpile) fn literal_key(key: &PropName) -> Option<Str> {
+pub(super) fn literal_key(key: &PropName) -> Option<Str> {
   let text = |text: &str| Some(Str::from(text));
   let plain = |value: &Str| {
     Some(Str {
@@ -107,27 +118,81 @@ pub(super) fn sequence(exprs: impl IntoIterator<Item = Expr>, value: Expr) -> Ex
   .into()
 }
 
+pub(super) fn static_block(stmts: Vec<Stmt>) -> ClassMember {
+  StaticBlock {
+    span: DUMMY_SP,
+    body: BlockStmt {
+      stmts,
+      ..Default::default()
+    },
+  }
+  .into()
+}
+
 pub(super) fn this() -> Expr {
   ThisExpr { span: DUMMY_SP }.into()
 }
 
-/// `{ "name": value }["name"]`, which names an anonymous function or class. Engines disagree about the names of classes
-/// with a computed key.
-pub(in crate::transpile) fn with_name(value: Expr, name: Expr) -> Expr {
-  if anonymous_class(&value).is_some_and(has_static_name) {
-    return value;
+/// The name of a class or a function, or the key of a member.
+#[derive(Clone)]
+pub(super) struct Name {
+  /// Whether an annotation tells that a tool can rename the property with this name.
+  is_annotated: bool,
+  /// A string, or the variable of a computed key.
+  pub value: Expr,
+}
+
+impl Name {
+  pub fn new(value: impl Into<Expr>, is_annotated: bool) -> Self {
+    let value = value.into();
+    Self { is_annotated, value }
   }
-  let key = match &name {
-    Expr::Lit(Lit::Str(text)) if text.value != "__proto__" => PropName::Str(text.clone()),
-    name => computed(DUMMY_SP, name.clone()),
-  };
-  let prop = KeyValueProp {
-    key,
-    value: Box::new(value),
-  };
-  let object = ObjectLit {
-    span: DUMMY_SP,
-    props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(prop)))],
-  };
-  object.computed_member(name).into()
+
+  /// Another use of the name, which has to stay the same as the one of the property.
+  pub fn arg(&self, classes: &Classes) -> Expr {
+    let mut arg = self.value.clone();
+    if let Expr::Lit(Lit::Str(name)) = &mut arg
+      && self.is_annotated
+    {
+      name.span = classes.annotated_span("@__KEY__");
+    }
+    arg
+  }
+
+  /// Whether a property with this name in an object literal needs a computed key.
+  pub fn needs_computed_key(&self) -> bool {
+    !matches!(&self.value, Expr::Lit(Lit::Str(name)) if name.value != "__proto__")
+  }
+}
+
+impl Classes {
+  /// `{ "name": value }["name"]`, which names an anonymous function or class. Engines disagree about the names of
+  /// classes with a computed key, so such a class names itself.
+  pub fn with_name(&mut self, mut value: Expr, name: &Name) -> Expr {
+    if name.needs_computed_key()
+      && let Some(class) = anonymous_class_mut(&mut value)
+    {
+      if !has_static_name(class) {
+        let set_name = call(self.helper(Helper::SetName), [this(), name.arg(self)]);
+        class.body.insert(0, static_block(vec![set_name.into_stmt()]));
+      }
+      return value;
+    }
+    if anonymous_class(&value).is_some_and(has_static_name) {
+      return value;
+    }
+    let key = match name.arg(self) {
+      Expr::Lit(Lit::Str(text)) if !name.needs_computed_key() => PropName::Str(text),
+      name => computed(DUMMY_SP, name),
+    };
+    let prop = KeyValueProp {
+      key,
+      value: Box::new(value),
+    };
+    let object = ObjectLit {
+      span: DUMMY_SP,
+      props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(prop)))],
+    };
+    object.computed_member(name.arg(self)).into()
+  }
 }

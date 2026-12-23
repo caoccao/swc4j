@@ -27,7 +27,7 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::VisitWith;
 
-use super::class::{Lowering, SUPER, private_ident, private_method};
+use super::class::{Lowering, private_ident, private_method};
 use super::expressions::{assign, call, computed, sequence, this};
 use super::helpers::Helper;
 use super::scan::{OuterCode, PrivateNames};
@@ -148,7 +148,7 @@ fn members_of_argument(base: Expr, body: Vec<ClassMember>) -> Expr {
 pub(super) struct PrivateStatics {
   base: Expr,
   id: Ident,
-  members: Vec<ClassMember>,
+  pub members: Vec<ClassMember>,
 }
 
 impl PrivateStatics {
@@ -167,22 +167,29 @@ impl PrivateStatics {
 
   /// The class with the original one in it, because its code uses the private names.
   pub fn wrap(self, class: Expr) -> (Ident, Expr) {
-    let key = computed(DUMMY_SP, sequence([class], Str::from("_").into()));
-    let host = ClassProp {
-      key,
-      is_static: true,
-      ..Default::default()
-    };
-    let members = std::iter::once(ClassMember::ClassProp(host)).chain(self.members);
+    let members = std::iter::once(evaluated_in_key(class)).chain(self.members);
     (self.id, members_of_argument(self.base, members.collect()))
   }
 }
 
+/// `static [(expr, "_")];`, which evaluates an expression in a class, but as a part of the code around the class.
+pub(super) fn evaluated_in_key(expr: Expr) -> ClassMember {
+  ClassMember::ClassProp(ClassProp {
+    key: computed(DUMMY_SP, sequence([expr], Str::from("_").into())),
+    is_static: true,
+    ..Default::default()
+  })
+}
+
 /// What a class with late static code needs around it.
+#[derive(Default)]
 pub(super) struct Statics {
   /// The statements before and after the final class has its name.
   pub before: Vec<Stmt>,
   pub after: Vec<Stmt>,
+  /// The base class, if it has to run before all of the class.
+  pub base: Option<(Ident, Box<Expr>)>,
+  /// Each of them is a part of the next one.
   pub wrappers: Vec<PrivateStatics>,
 }
 
@@ -298,24 +305,30 @@ impl Lowering<'_> {
     let mut names = PrivateNames::default();
     fields.visit_with(&mut names);
     methods.visit_with(&mut names);
-    if let Some(base) = &mut class.super_class
-      && !PrivateNames::of(&**base).is_disjoint(&names.0)
+    let outer_names = &self.classes.outer_private_names;
+    names
+      .0
+      .retain(|name| outer_names.iter().any(|names| names.contains(name)));
+    let mut base = None;
+    if let Some(class_base) = &mut class.super_class
+      && !names.0.is_empty()
+      && (OuterCode::of(&**class_base).has_direct_eval || !PrivateNames::of(&**class_base).is_disjoint(&names.0))
     {
-      let id = self.variable(SUPER, Some(*base.take()));
-      **base = id.into();
+      let id = private_ident("_super");
+      base = Some((id.clone(), class_base.take()));
+      **class_base = id.into();
     }
     let mut before = vec![];
     let mut wrappers = vec![];
+    // The decorators can already call the original class, so they have to wait until it has the private methods. If the
+    // class waits or yields, they also wait for its variables.
+    let is_waiting = !methods.is_empty() || self.is_suspended && !block.is_empty();
+    let decorate = is_waiting.then(|| function(std::mem::take(block)));
     if !methods.is_empty() {
       let methods = PrivateStatics::new(self.classes.helper(Helper::ReturnObject), "_Methods", methods);
-      // The decorators can already call the original class, so they have to wait until it has the methods.
       let original = self.variable("_original", None);
-      let apply = self.variable("_apply", None);
-      let decorate = function(std::mem::take(block));
       block.push(assign(original.clone(), this()).into_stmt());
-      block.push(assign(apply.clone(), decorate).into_stmt());
       before.push(methods.add_to(&original).into_stmt());
-      before.push(call(Expr::from(apply), []).into_stmt());
       let add = IfStmt {
         span: DUMMY_SP,
         test: Box::new(Expr::from(target.clone()).make_bin(BinaryOp::NotEqEq, original)),
@@ -324,6 +337,11 @@ impl Lowering<'_> {
       };
       after.push(add.into());
       wrappers.push(methods);
+    }
+    if let Some(decorate) = decorate {
+      let apply = self.variable("_apply", None);
+      block.push(assign(apply.clone(), decorate).into_stmt());
+      before.push(call(Expr::from(apply), []).into_stmt());
     }
     if !fields.is_empty() {
       let fields = PrivateStatics::new(self.classes.helper(Helper::ReturnObject), "_Statics", fields);
@@ -334,8 +352,9 @@ impl Lowering<'_> {
       after.push(self.run_static(run, target.clone().into()).into_stmt());
     }
     Statics {
-      before,
       after,
+      base,
+      before,
       wrappers,
     }
   }

@@ -141,7 +141,7 @@ impl<'a> Symbols<'a> {
             Expr::Cond(alternate) => cond = alternate,
             alternate => {
               types.push(self.expression(block, alternate, context));
-              return Type::union(types);
+              return Type::union_of_results(types);
             }
           }
         }
@@ -291,7 +291,7 @@ impl<'a> Symbols<'a> {
         ..Shape::tuple(elements)
       }
     } else {
-      Shape::array(Type::union(elements.into_iter().chain(tail)))
+      Shape::array(Type::union_of_results(elements.into_iter().chain(tail)))
     };
     Some(self.shape(shape))
   }
@@ -601,7 +601,11 @@ impl<'a> Symbols<'a> {
         }
       };
       let right = self.expression(block, operand, context);
-      ty = Type::union([Some(rest), right]);
+      ty = if op == BinaryOp::LogicalAnd {
+        Type::union([Some(rest), right])
+      } else {
+        Type::union_of_results([Some(rest), right])
+      };
     }
     ty
   }

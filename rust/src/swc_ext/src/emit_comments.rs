@@ -400,7 +400,7 @@ impl Visit for Annotated {
     self.add(pos, expression_kind(expr));
     if self.kinds.contains_key(&pos) {
       let inner = crate::type_only::value_expr(expr);
-      if !matches!(expression_kind(inner), Kind::Expr(_)) {
+      if !matches!(expression_kind(inner), Kind::Expr(_)) || inner.is_lit() {
         self.move_to(pos, inner.span_lo());
       }
     }

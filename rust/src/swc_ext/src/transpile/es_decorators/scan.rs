@@ -20,10 +20,12 @@
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
+use swc_common::SyntaxContext;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::expressions::literal_key;
+use crate::transpile::names::is_direct_eval;
 
 pub(super) fn is_decorated(member: &ClassMember) -> bool {
   match member {
@@ -45,6 +47,16 @@ pub(in crate::transpile) fn is_lowered(class: &Class) -> bool {
 /// The class that gets its name from its position.
 pub(super) fn anonymous_class(value: &Expr) -> Option<&Class> {
   match value.unwrap_parens() {
+    Expr::Class(ClassExpr { ident: None, class }) => Some(class),
+    _ => None,
+  }
+}
+
+pub(super) fn anonymous_class_mut(mut value: &mut Expr) -> Option<&mut Class> {
+  while let Expr::Paren(paren) = value {
+    value = &mut paren.expr;
+  }
+  match value {
     Expr::Class(ClassExpr { ident: None, class }) => Some(class),
     _ => None,
   }
@@ -91,12 +103,6 @@ fn visit_outer_parts<V: Visit>(class: &Class, visitor: &mut V) {
       _ => {}
     }
   }
-}
-
-/// `eval("code")` can use everything that the code around it can use.
-fn is_direct_eval(call: &CallExpr) -> bool {
-  let callee = call.callee.as_expr().map(|callee| callee.unwrap_parens());
-  callee.is_some_and(|callee| callee.is_ident_ref_to("eval"))
 }
 
 /// How some code of a class depends on the function around it.
@@ -178,6 +184,17 @@ pub(super) fn mentions(node: &impl VisitWith<Mentions>, id: &Ident) -> bool {
   mentions.is_found
 }
 
+/// Whether some code can use any variable with a name.
+pub(super) fn mentions_name(node: &impl VisitWith<Mentions>, name: &Atom) -> bool {
+  let mut mentions = Mentions {
+    context: None,
+    is_found: false,
+    name: name.clone(),
+  };
+  node.visit_with(&mut mentions);
+  mentions.is_found
+}
+
 /// Whether the decorators of a class can run code that uses its name. Its static fields and blocks run after them.
 pub(super) fn can_decorators_mention(class: &Class, id: &Ident) -> bool {
   let mut mentions = Mentions::new(id);
@@ -197,15 +214,17 @@ pub(super) fn can_decorators_mention(class: &Class, id: &Ident) -> bool {
 }
 
 pub(super) struct Mentions {
-  id: Id,
+  context: Option<SyntaxContext>,
   is_found: bool,
+  name: Atom,
 }
 
 impl Mentions {
   fn new(id: &Ident) -> Self {
     Self {
-      id: id.to_id(),
+      context: Some(id.ctxt),
       is_found: false,
+      name: id.sym.clone(),
     }
   }
 }
@@ -219,7 +238,7 @@ impl Visit for Mentions {
   }
 
   fn visit_ident(&mut self, id: &Ident) {
-    self.is_found |= id.sym == self.id.0 && id.ctxt == self.id.1;
+    self.is_found |= id.sym == self.name && self.context.is_none_or(|context| id.ctxt == context);
   }
 }
 
@@ -241,6 +260,18 @@ impl Visit for PrivateNames {
   fn visit_private_name(&mut self, name: &PrivateName) {
     self.0.insert(name.name.clone());
   }
+}
+
+pub(super) fn declared_private_names(class: &Class) -> HashSet<Atom> {
+  let names = class.body.iter().filter_map(|member| match member {
+    ClassMember::AutoAccessor(AutoAccessor {
+      key: Key::Private(key), ..
+    }) => Some(key.name.clone()),
+    ClassMember::PrivateMethod(method) => Some(method.key.name.clone()),
+    ClassMember::PrivateProp(prop) => Some(prop.key.name.clone()),
+    _ => None,
+  });
+  names.collect()
 }
 
 /// Whether strict mode, which all code of a class has, can change what some code does.
@@ -267,6 +298,11 @@ impl Visit for StrictCode {
 
   fn visit_class(&mut self, class: &Class) {
     visit_outer_parts(class, self);
+  }
+
+  fn visit_for_head(&mut self, head: &ForHead) {
+    self.0 |= head.is_pat();
+    head.visit_children_with(self);
   }
 
   fn visit_function(&mut self, _: &Function) {

@@ -43,7 +43,8 @@
 //! })();
 //! ```
 //!
-//! The function gives each evaluation of the class its own variables. It waits or yields if the keys of the class do.
+//! The function gives each evaluation of the class its own variables. If the keys of the class wait or yield, the class
+//! cannot be in another function. See `suspended`.
 //!
 //! The name of a class has no value until all decorators ran, and a decorator of a class can replace it. If the class
 //! can notice that, the name becomes a constant after the class, and the static fields and blocks run after it:
@@ -80,8 +81,8 @@ mod members;
 mod receivers;
 mod scan;
 mod statics;
+mod suspended;
 mod transform;
 
-pub(super) use expressions::{gets_name, literal_key, with_name};
 pub(super) use scan::is_lowered;
 pub(super) use transform::{Settings, transform};

@@ -24,13 +24,17 @@ use swc_common::sync::Lrc;
 use swc_common::{BytePos, DUMMY_SP, Mark, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
-use swc_ecma_parser::{Parser, StringInput, unstable::Token};
+use swc_ecma_parser::{Lexer, Parser, StringInput, unstable::Token};
 use swc_ecma_transforms_react::{JsxDirectives, Runtime};
 use swc_ecma_utils::{find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::jsx_precompile::attr_value_expr;
-use super::output_syntax::{has_import_arguments, has_legacy_escape, is_prototype};
+use super::output_syntax::{
+  constructed_import, has_import_arguments, has_invalid_escape, has_legacy_escape, is_prototype, raw_name,
+};
+use crate::parse::ES_VERSION;
+use crate::tokens::{Captured, CapturingTokens};
 
 /// A factory of the classic runtime. It is an expression, but not valid everywhere.
 struct Factory {
@@ -41,7 +45,10 @@ struct Factory {
 
 impl Factory {
   fn new(expr: Box<Expr>, text: String) -> Self {
-    let mut syntax = FactorySyntax::default();
+    let mut syntax = FactorySyntax {
+      text: text.clone(),
+      ..Default::default()
+    };
     expr.visit_with(&mut syntax);
     Self { expr, syntax, text }
   }
@@ -56,6 +63,9 @@ impl Factory {
       return None;
     }
     let mut factory = Self::new(expr, text.to_owned());
+    if factory.syntax.invalid {
+      return None;
+    }
     // The name `await` is only reserved in modules and async functions.
     factory.syntax.sloppy |= parser
       .take_script_module_errors()
@@ -86,12 +96,22 @@ impl Factory {
 
 #[derive(Default)]
 struct FactorySyntax {
+  /// Whether it has an error that the parser does not report. The final program does not show it, because it has no
+  /// positions in the text of the factory.
+  invalid: bool,
   /// Whether it depends on the function, the class or the module around it.
   restricted: bool,
   /// Whether strict mode forbids it, e.g. `(eval) => eval`.
   sloppy: bool,
+  text: String,
   /// Whether it has syntax in which SWC's parser does not find all errors. No factory needs that.
   unsupported: bool,
+}
+
+impl FactorySyntax {
+  fn check_name(&mut self, span: Span) {
+    self.invalid |= has_invalid_escape(raw_name(&self.text, span));
+  }
 }
 
 impl Visit for FactorySyntax {
@@ -131,12 +151,22 @@ impl Visit for FactorySyntax {
   }
 
   fn visit_ident(&mut self, id: &Ident) {
+    self.check_name(id.span);
     self.restricted |= id.sym == "arguments" || id.is_reserved_in_strict_mode(true);
+  }
+
+  fn visit_ident_name(&mut self, name: &IdentName) {
+    self.check_name(name.span);
   }
 
   /// CommonJS and scripts have no `import.meta`.
   fn visit_meta_prop_expr(&mut self, expr: &MetaPropExpr) {
     self.restricted |= expr.kind == MetaPropKind::ImportMeta;
+  }
+
+  fn visit_new_expr(&mut self, new: &NewExpr) {
+    self.invalid |= constructed_import(new, &self.text).is_some();
+    new.visit_children_with(self);
   }
 
   fn visit_object_lit(&mut self, object: &ObjectLit) {
@@ -148,7 +178,8 @@ impl Visit for FactorySyntax {
     object.visit_children_with(self);
   }
 
-  fn visit_private_name(&mut self, _: &PrivateName) {
+  fn visit_private_name(&mut self, name: &PrivateName) {
+    self.check_name(name.span);
     self.restricted = true;
   }
 
@@ -157,7 +188,10 @@ impl Visit for FactorySyntax {
   }
 
   fn visit_str(&mut self, value: &Str) {
-    self.sloppy |= value.raw.as_ref().is_some_and(|raw| has_legacy_escape(raw));
+    if let Some(raw) = &value.raw {
+      self.invalid |= has_invalid_escape(raw);
+      self.sloppy |= has_legacy_escape(raw);
+    }
   }
 
   fn visit_unary_expr(&mut self, unary: &UnaryExpr) {
@@ -174,11 +208,9 @@ fn report(span: Span, message: &str) {
   HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
 }
 
-/// The operators that no description starts with. Others, such as in `h - the factory`, only count if all of the text is
-/// an expression.
-const OPERATORS: &[&str] = &[
-  "!=", "%", "&&", "&=", "*=", "+", "-=", "/=", "<", "=", ">", "?.", "??", "^", "|=", "||",
-];
+/// The starts of the operators that no description starts with, even if an operand is missing. Only `-` and `/` can
+/// separate a description from the name, as in `h - the factory`, so they only count if all of the text is an expression.
+const OPERATORS: &[&str] = &["!=", "%", "&", "*", "+", "-=", "/=", "<", "=", ">", "?", "^", "|"];
 
 const DIRECTIVES: &[&str] = &["@jsx", "@jsxFrag", "@jsxImportSource", "@jsxRuntime"];
 
@@ -284,9 +316,8 @@ fn continues_name(text: &str, length: usize) -> bool {
     let end = expression_end(&format!("{}&&{}", &text[..start], &rest[2..]));
     return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
   }
-  // Anything can follow brackets or a conditional expression, so only the complete expression counts.
-  if rest.starts_with(['(', '[', '`']) || (rest.starts_with('?') && !rest.starts_with("?.") && !rest.starts_with("??"))
-  {
+  // A description can be in brackets, so only the complete expression counts.
+  if rest.starts_with(['(', '[', '`']) {
     return expression_end(text) > length;
   }
   // A name can follow the dot of `h . x`, but not the one of a sentence or an ellipsis.
@@ -304,7 +335,8 @@ fn expression_end(text: &str) -> usize {
   let mut rest = text;
   for _ in 0..MAX_DESCRIPTIONS {
     let input = StringInput::new(rest, BytePos(1), BytePos(1 + rest.len() as u32));
-    let mut parser = Parser::new(Default::default(), input, None);
+    let lexer = Lexer::new(Default::default(), ES_VERSION, input, None);
+    let mut parser = Parser::new_from(CapturingTokens::new(lexer, true, None));
     parser.allow_module_syntax();
     let error = match parser.parse_expr() {
       Ok(_) => match parser.take_errors().first() {
@@ -317,7 +349,7 @@ fn expression_end(text: &str) -> usize {
     let end = if error.lo.0 > 1 { error.lo } else { error.hi };
     let end = (end.0.max(1) as usize - 1).min(rest.len());
     let before = rest.get(..end).unwrap_or(rest).trim_end();
-    let brackets = Brackets::read(before);
+    let brackets = Brackets::read(&parser.input_mut().iter.take(), before.len());
     rest = match (brackets.open, brackets.closed) {
       // The brackets around the error are no part of the expression.
       (Some(start), _) => &before[..start],
@@ -339,34 +371,21 @@ struct Brackets {
 }
 
 impl Brackets {
-  /// Reads the code before an error, whose strings and templates can also have brackets.
-  fn read(text: &str) -> Self {
-    let mut open: Vec<(usize, char)> = vec![];
+  /// Reads the tokens before an error. Strings, templates and regular expressions can also have brackets in them.
+  fn read(tokens: &[Captured], end: usize) -> Self {
+    let mut open: Vec<(usize, Token)> = vec![];
     let mut closed = None;
-    let mut chars = text.char_indices();
-    while let Some((index, c)) = chars.next() {
-      let in_template = matches!(open.last(), Some((_, '`')));
-      match c {
-        '\\' if in_template => drop(chars.next()),
-        '$' if in_template && text[index..].starts_with("${") => {
-          chars.next();
-          open.push((index, '{'));
-        }
-        '`' if in_template => closed = open.pop().map(|(start, _)| (start, index + 1)),
-        _ if in_template => {}
-        '"' | '\'' => {
-          // Without its end, it is the apostrophe of a description.
-          let length = string_length(&text[index..], c).unwrap_or(1);
-          for _ in text[index + 1..index + length].chars() {
-            chars.next();
-          }
-        }
-        '(' | '[' | '`' | '{' => open.push((index, c)),
-        '}' if matches!(open.last(), Some((_, '{'))) => drop(open.pop()),
-        ')' | ']' => {
-          if let Some((start, _)) = open.pop() {
-            closed = Some((start, index + 1));
-          }
+    for token in tokens {
+      let (start, token_end) = (token.span().lo.0 as usize - 1, token.span().hi.0 as usize - 1);
+      if token_end > end {
+        break;
+      }
+      match token.token() {
+        token @ (Token::LBrace | Token::LBracket | Token::LParen | Token::TemplateHead) => open.push((start, token)),
+        Token::NoSubstitutionTemplateLiteral => closed = Some((start, token_end)),
+        Token::RBrace => drop(open.pop_if(|(_, token)| *token == Token::LBrace)),
+        Token::RBracket | Token::RParen | Token::TemplateTail => {
+          closed = open.pop().map(|(start, _)| (start, token_end)).or(closed);
         }
         _ => {}
       }
@@ -374,24 +393,11 @@ impl Brackets {
     Self {
       open: open
         .iter()
-        .rfind(|(_, bracket)| *bracket != '{')
+        .rfind(|(_, token)| *token != Token::LBrace)
         .map(|(start, _)| *start),
       closed,
     }
   }
-}
-
-/// The length of the string at the start of a text.
-fn string_length(text: &str, quote: char) -> Option<usize> {
-  let mut chars = text.char_indices().skip(1);
-  while let Some((index, c)) = chars.next() {
-    if c == quote {
-      return Some(index + 1);
-    } else if c == '\\' {
-      chars.next();
-    }
-  }
-  None
 }
 
 /// The classic factories in effect.

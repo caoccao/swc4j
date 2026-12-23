@@ -17,17 +17,15 @@
 
 use std::collections::HashMap;
 
-use swc_atoms::Atom;
 use swc_common::util::take::Take;
-use swc_common::{DUMMY_SP, Span, SyntaxContext};
+use swc_common::{DUMMY_SP, Span};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 
 use super::class::{Group, Lowering, Pending, empty_list, method, private_ident, private_method};
-use super::expressions::{assign, computed, gets_name, literal_key, sequence, this, with_name};
+use super::expressions::{Name, assign, computed, gets_name, literal_key, sequence, static_block, this};
 use super::helpers::Helper;
 use super::scan::is_decorated;
-use super::transform::Classes;
 
 /// The code that runs for each new object.
 #[derive(Default)]
@@ -62,30 +60,7 @@ impl Application {
 struct MemberKey {
   /// The variable of a method that another one could replace before the decorators run, or that a private member uses.
   hidden: Option<Ident>,
-  /// Whether an annotation tells that a tool can rename the property.
-  is_annotated: bool,
-  name: Expr,
-}
-
-impl MemberKey {
-  fn new(name: Expr) -> Self {
-    Self {
-      hidden: None,
-      is_annotated: false,
-      name,
-    }
-  }
-
-  /// The key as an argument, which has to stay the same as the one of the property.
-  fn arg(&self, classes: &Classes) -> Expr {
-    let mut arg = self.name.clone();
-    if let Expr::Lit(Lit::Str(name)) = &mut arg
-      && self.is_annotated
-    {
-      name.span = classes.annotated_span("@__KEY__");
-    }
-    arg
-  }
+  name: Name,
 }
 
 /// A field, or the storage of an accessor.
@@ -95,7 +70,7 @@ struct Field {
   /// The variables with the initializers from the decorators.
   lists: Option<(Ident, Ident)>,
   /// The name of an anonymous function in the value.
-  name: Option<Expr>,
+  name: Option<Name>,
   span: Span,
   value: Option<Box<Expr>>,
 }
@@ -111,42 +86,6 @@ enum MethodPart {
   All,
   Getter,
   Setter,
-}
-
-/// The key of a method, as far as it is known.
-#[derive(PartialEq, Eq, Hash)]
-enum KnownKey {
-  Text(Str),
-  /// `Symbol.iterator`
-  Symbol(Atom),
-}
-
-/// The symbols that no program can change.
-const SYMBOLS: &[&str] = &[
-  "asyncIterator",
-  "hasInstance",
-  "isConcatSpreadable",
-  "iterator",
-  "match",
-  "matchAll",
-  "replace",
-  "search",
-  "species",
-  "split",
-  "toPrimitive",
-  "toStringTag",
-  "unscopables",
-];
-
-fn known_key(key: &PropName, unresolved: SyntaxContext) -> Option<KnownKey> {
-  if let Some(text) = literal_key(key) {
-    return Some(KnownKey::Text(text));
-  }
-  let member = key.as_computed()?.expr.as_member()?;
-  let name = &member.prop.as_ident()?.sym;
-  let object = member.obj.as_ident()?;
-  let is_known = object.sym == "Symbol" && object.ctxt == unresolved && SYMBOLS.contains(&name.as_str());
-  is_known.then(|| KnownKey::Symbol(name.clone()))
 }
 
 /// The methods with the same key.
@@ -173,10 +112,10 @@ impl SameKey {
 }
 
 /// Whether a method could replace another one before the decorators of one of them run.
-fn has_replaced_method(members: &[ClassMember], is_static: bool, unresolved: SyntaxContext) -> bool {
+fn has_replaced_method(members: &[ClassMember], is_static: bool) -> bool {
   let mut all = SameKey::default();
   let mut unknown = SameKey::default();
-  let mut known: HashMap<KnownKey, SameKey> = HashMap::new();
+  let mut known: HashMap<Str, SameKey> = HashMap::new();
   members.iter().any(|member| {
     let (key, part) = match member {
       ClassMember::AutoAccessor(AutoAccessor {
@@ -195,13 +134,13 @@ fn has_replaced_method(members: &[ClassMember], is_static: bool, unresolved: Syn
       _ => return false,
     };
     let is_decorated = is_decorated(member);
-    let (same, has_conflict) = match known_key(key, unresolved) {
+    let (same, has_conflict) = match literal_key(key) {
       Some(key) => {
         let same = known.entry(key).or_default();
         let has_conflict = same.has_conflict(part, is_decorated) || unknown.has_conflict(part, is_decorated);
         (same, has_conflict)
       }
-      // It can be any of the other ones.
+      // It can be any of the other ones, even `Symbol.iterator` if a program replaces `Symbol`.
       None => (&mut unknown, all.has_conflict(part, is_decorated)),
     };
     same.add(part, is_decorated);
@@ -236,8 +175,8 @@ fn variable_name(prefix: &str, name: &Expr) -> String {
   }
 }
 
-fn private_text(name: &PrivateName) -> Expr {
-  Str::from(format!("#{}", name.name)).into()
+pub(super) fn private_text(name: &PrivateName) -> Name {
+  Name::new(Str::from(format!("#{}", name.name)), false)
 }
 
 fn private_member(object: Expr, name: &PrivateName) -> MemberExpr {
@@ -304,9 +243,7 @@ fn private_access(name: &PrivateName, has_get: bool, has_set: bool) -> Expr {
 impl Lowering<'_> {
   /// Lowers the members in the order of their evaluation.
   pub fn members(&mut self, members: Vec<ClassMember>, has_decorators: bool) {
-    let unresolved = self.classes.unresolved;
-    let hides_methods =
-      [false, true].map(|is_static| has_decorators && has_replaced_method(&members, is_static, unresolved));
+    let hides_methods = [false, true].map(|is_static| has_decorators && has_replaced_method(&members, is_static));
     let has_method_decorators = members.iter().any(|member| match member {
       ClassMember::Method(method) => !method.is_static && is_decorated(member),
       ClassMember::PrivateMethod(method) => !method.is_static && is_decorated(member),
@@ -331,14 +268,14 @@ impl Lowering<'_> {
           let is_named = prop.value.as_deref().is_some_and(gets_name) && has_decorators;
           let is_annotated = self.classes.is_annotated(&prop.key);
           let name = if let Some(name) = literal_key(&prop.key) {
-            Some(name.into())
+            Some(Name::new(name, is_annotated))
           } else if is_late || is_named || decorators.is_some() || saved_key.is_some() {
             let id = self.key(&mut prop.key, saved_key);
             if !is_late {
               // The field evaluates its own key.
               self.take_key(&mut prop.key);
             }
-            Some(id.into())
+            Some(Name::new(id, false))
           } else {
             self.plain_key(&mut prop.key);
             None
@@ -348,10 +285,7 @@ impl Lowering<'_> {
               access: None,
               decorators,
               is_static: prop.is_static,
-              key: MemberKey {
-                is_annotated,
-                ..MemberKey::new(name)
-              },
+              key: MemberKey { hidden: None, name },
               kind: "field",
             };
             self.decorate_field(application, None)
@@ -390,7 +324,10 @@ impl Lowering<'_> {
               access: Some(private_access(&prop.key, true, true)),
               decorators,
               is_static: prop.is_static,
-              key: MemberKey::new(name.clone()),
+              key: MemberKey {
+                hidden: None,
+                name: name.clone(),
+              },
               kind: "field",
             };
             self.decorate_field(application, None)
@@ -464,13 +401,13 @@ impl Lowering<'_> {
   fn method_key(&mut self, key: &mut PropName, saved: Option<Ident>, is_hidden: bool) -> MemberKey {
     let is_annotated = self.classes.is_annotated(key);
     let name = match literal_key(key) {
-      Some(name) => name.into(),
+      Some(name) => Name::new(name, is_annotated),
       None => {
         let id = self.key(key, saved);
         if !is_hidden {
           self.take_key(key);
         }
-        id.into()
+        Name::new(id, false)
       }
     };
     let hidden = is_hidden.then(|| {
@@ -478,11 +415,7 @@ impl Lowering<'_> {
       *key = hidden;
       id
     });
-    MemberKey {
-      hidden,
-      is_annotated,
-      name,
-    }
+    MemberKey { hidden, name }
   }
 
   /// `[_method = _hiddenKey()]`
@@ -510,9 +443,9 @@ impl Lowering<'_> {
       key,
       kind,
     } = application;
-    let name = key.arg(self.classes);
+    let name = key.name.arg(self.classes);
     let descriptor = key.hidden.clone().map(|hidden| {
-      let args = [Self::target(is_static), hidden.into(), key.arg(self.classes)];
+      let args = [Self::target(is_static), hidden.into(), key.name.arg(self.classes)];
       self.helper(Helper::TakeMethod, args)
     });
     let mut args = vec![
@@ -535,7 +468,7 @@ impl Lowering<'_> {
   /// Applies the decorators of a field or an accessor. Returns the variables with the initializers of the value, and with
   /// the ones that run after it.
   fn decorate_field(&mut self, application: Application, result: Option<Ident>) -> (Ident, Ident) {
-    let name = &application.key.name;
+    let name = &application.key.name.value;
     let (init, extra) = (variable_name("_init", name), variable_name("_extra", name));
     let initializers = self.variable(&init, Some(empty_list()));
     let extra = self.variable(&extra, Some(empty_list()));
@@ -579,11 +512,11 @@ impl Lowering<'_> {
 
   /// A method without decorators keeps its place between the others.
   fn define_method(&mut self, key: MemberKey, is_static: bool) -> Expr {
-    let name = key.arg(self.classes);
+    let name = key.name.arg(self.classes);
     let args = [
       Some(Self::target(is_static)),
       key.hidden.clone().map(Expr::from),
-      Some(key.arg(self.classes)),
+      Some(key.name.arg(self.classes)),
     ];
     let descriptor = self.helper(Helper::TakeMethod, args.into_iter().flatten());
     self.helper(Helper::DefineMethod, [Self::target(is_static), name, descriptor])
@@ -620,7 +553,7 @@ impl Lowering<'_> {
       MethodKind::Method => "",
       MethodKind::Setter => "_set",
     };
-    let result = self.variable(&variable_name(prefix, &name), None);
+    let result = self.variable(&variable_name(prefix, &name.value), None);
     let (params, stmt) = match kind {
       MethodKind::Getter => {
         let call = self.helper(Helper::Call, [result.clone().into(), this()]);
@@ -656,11 +589,10 @@ impl Lowering<'_> {
         MethodKind::Method => "value",
         MethodKind::Setter => "set",
       };
-      let args = [Self::target(is_static), hidden.into(), name];
+      let args = [Self::target(is_static), hidden.into(), name.value];
       let descriptor = self.helper(Helper::TakeMethod, args);
       let value = assign(result, descriptor.make_member(part.into()).into());
-      // The decorators of other members can already use it.
-      self.applications[group].insert(0, value.into_stmt());
+      self.ready_methods.push(value.into_stmt());
       return;
     };
     let extra = self.method_extra(is_static);
@@ -670,7 +602,7 @@ impl Lowering<'_> {
       is_static,
       key: MemberKey {
         hidden: Some(hidden),
-        ..MemberKey::new(name)
+        name,
       },
       kind: kind_name(kind),
     };
@@ -682,8 +614,8 @@ impl Lowering<'_> {
   fn accessor(&mut self, mut accessor: AutoAccessor, saved_key: Option<Ident>, is_hidden: bool) {
     let is_static = accessor.is_static;
     let decorators = self.decorators(std::mem::take(&mut accessor.decorators));
-    let storage = |lowering: &mut Self, name: &Expr| {
-      let name = variable_name("", name);
+    let storage = |lowering: &mut Self, name: &Name| {
+      let name = variable_name("", &name.value);
       lowering
         .classes
         .private_name(if name == "_member" { "_accessor" } else { &name })
@@ -722,7 +654,7 @@ impl Lowering<'_> {
           });
         };
         let (hidden, hidden_key) = self.hidden_key();
-        let result = self.variable(&variable_name("", &name), None);
+        let result = self.variable(&variable_name("", &name.value), None);
         let access = private_access(&key, true, true);
         let methods = [
           ClassMember::Method(method(
@@ -754,7 +686,7 @@ impl Lowering<'_> {
           is_static,
           key: MemberKey {
             hidden: Some(hidden),
-            ..MemberKey::new(name.clone())
+            name: name.clone(),
           },
           kind: "accessor",
         };
@@ -771,10 +703,14 @@ impl Lowering<'_> {
               let value = self.classes.convert_key(*key.expr.take());
               *key.expr = self.flush(assign(id.clone(), value));
             }
-            (MemberKey::new(Str::from("").into()), computed(DUMMY_SP, id.into()))
+            let key = MemberKey {
+              hidden: None,
+              name: Name::new(Str::from(""), false),
+            };
+            (key, computed(DUMMY_SP, id.into()))
           } else {
             let member_key = self.method_key(&mut key, saved_key, is_hidden);
-            let setter_key = match (&member_key.hidden, &member_key.name) {
+            let setter_key = match (&member_key.hidden, &member_key.name.value) {
               (Some(id), _) | (None, Expr::Ident(id)) => computed(DUMMY_SP, id.clone().into()),
               _ => self.classes.copied_key(&key),
             };
@@ -846,14 +782,16 @@ impl Lowering<'_> {
       pending.extend(extra.map(|extra| self.run(this(), extra, None)));
     }
     // The storage of an accessor has another name than the accessor.
-    let is_moved = is_late && is_private
-      || lists.is_some()
-      || !pending.is_empty()
-      || matches!((&key, &name), (FieldKey::Private(key), Some(Expr::Lit(Lit::Str(name))))
-        if name.value.as_str().and_then(|name| name.strip_prefix('#')) != Some(&*key.name))
-      || matches!((&key, &name), (FieldKey::Private(_), Some(Expr::Ident(_))));
+    let is_storage = match (&key, name.as_ref().map(|name| &name.value)) {
+      (FieldKey::Private(key), Some(Expr::Lit(Lit::Str(name)))) => {
+        name.value.as_str().and_then(|name| name.strip_prefix('#')) != Some(&*key.name)
+      }
+      (FieldKey::Private(_), Some(_)) => true,
+      _ => false,
+    };
+    let is_moved = is_late && is_private || lists.is_some() || !pending.is_empty() || is_storage;
     let mut value = value.map(|value| match name.filter(|_| is_moved && gets_name(&value)) {
-      Some(name) => Box::new(with_name(*value, name)),
+      Some(name) => Box::new(self.classes.with_name(*value, &name)),
       None => value,
     });
     let extra = lists.map(|(initializers, extra)| {
@@ -897,14 +835,7 @@ impl Lowering<'_> {
     let Some(extra) = extra else { return };
     let run = self.run(this(), extra, None);
     if is_static {
-      let block = StaticBlock {
-        span: DUMMY_SP,
-        body: BlockStmt {
-          stmts: vec![run.into_stmt()],
-          ..Default::default()
-        },
-      };
-      self.body.push(block.into());
+      self.body.push(static_block(vec![run.into_stmt()]));
     } else {
       self.instance.pending.push(run);
     }

@@ -95,7 +95,7 @@ impl MediaType {
         allow_super_outside_method: true,
         auto_accessors: true,
         decorators: true,
-        decorators_before_export: false,
+        decorators_before_export: true,
         explicit_resource_management: true,
         export_default_from: true,
         fn_bind: false,
