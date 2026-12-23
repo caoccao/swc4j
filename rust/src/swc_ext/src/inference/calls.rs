@@ -52,7 +52,7 @@ struct CallSite<'a> {
 
 /// The names after `infer` in a conditional type.
 #[derive(Default)]
-pub(super) struct InferredNames(pub Vec<Id>);
+pub(crate) struct InferredNames(pub Vec<Id>);
 
 impl Visit for InferredNames {
   fn visit_ts_conditional_type(&mut self, _: &TsConditionalType) {}
@@ -122,7 +122,9 @@ impl<'a> Symbols<'a> {
         Type::union(results)
       }
       // The methods of primitive values.
-      Type::Literal(..) | Type::Number | Type::Other | Type::String => Some(Type::Other),
+      Type::BigInt | Type::Literal(..) | Type::Number | Type::Other | Type::String | Type::Template(_) => {
+        Some(Type::Other)
+      }
       _ => None,
     }
   }
@@ -621,15 +623,21 @@ impl<'a> Symbols<'a> {
 
 /// Whether a constraint such as `T extends string` keeps the literal types of the arguments.
 fn has_primitive(constraint: &Type) -> bool {
-  let is_primitive = |ty: &Type| matches!(ty, Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String);
+  let is_primitive = |ty: &Type| {
+    matches!(
+      ty,
+      Type::BigInt | Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)
+    )
+  };
   constraint.members().iter().any(is_primitive)
 }
 
 /// A type that stands for a constraint when a literal asks whether its type stays.
 fn expected_literals(constraint: &Type) -> Type {
   match constraint {
+    Type::BigInt => Type::fixed(Literal::BigInt("0".into())),
     Type::Number => Type::fixed(Literal::number(0.0)),
-    Type::String => Type::string(""),
+    Type::String | Type::Template(_) => Type::string(""),
     ty => ty.clone(),
   }
 }

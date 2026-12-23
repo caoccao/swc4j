@@ -24,11 +24,13 @@
 //! `None` stands for a type that it does not know, such as the one of an
 //! import.
 
+use std::rc::Rc;
+
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::declarations::{Field, FunctionBody, Names, NumberKey, Shape, concatenate};
+use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, NumberKey, Shape};
 use super::flow::address;
 use super::lists::{Element, ElementKind, Part};
 use super::signatures::SignatureKind;
@@ -116,7 +118,9 @@ impl<'a> Symbols<'a> {
       Expr::Arrow(arrow) => Some(self.function_type(block, FunctionBody::Arrow(arrow))),
       Expr::Assign(assign) => self.assignment_type(block, assign, context),
       Expr::Await(e) => match self.expression(block, &e.arg, context)? {
-        ty @ (Type::Any | Type::Literal(..) | Type::Number | Type::String) => Some(ty),
+        ty @ (Type::Any | Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => {
+          Some(ty)
+        }
         _ => None,
       },
       Expr::Bin(bin) => self.binary(block, bin, context),
@@ -165,7 +169,7 @@ impl<'a> Symbols<'a> {
           return literal(value);
         }
         // A place for literal types keeps the ones in the template.
-        let is_string = |ty: &Type| matches!(ty, Type::Literal(Literal::String(_), _));
+        let is_string = |ty: &Type| matches!(ty, Type::Literal(Literal::String(_), _) | Type::Template(_));
         let expected = context.expected.as_ref().and_then(Option::as_ref);
         if !context.is_constant && !expected.is_some_and(|ty| ty.members().iter().any(is_string)) {
           return Some(Type::String);
@@ -205,11 +209,12 @@ impl<'a> Symbols<'a> {
         (UnaryOp::Minus, Expr::Lit(Lit::Num(value))) => literal(Literal::number(-value.value)),
         (UnaryOp::Plus, Expr::Lit(Lit::Num(value))) => literal(Literal::number(value.value)),
         (UnaryOp::Void, _) => literal(Literal::Undefined),
-        (UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Tilde, _) => Some(Type::Number),
+        (UnaryOp::Minus | UnaryOp::Tilde, arg) => Some(self.arithmetic_type(block, arg)),
+        (UnaryOp::Plus, _) => Some(Type::Number),
         (UnaryOp::TypeOf, _) => Some(Type::String),
         (UnaryOp::Bang | UnaryOp::Delete, _) => Some(Type::boolean()),
       },
-      Expr::Update(_) => Some(Type::Number),
+      Expr::Update(update) => Some(self.arithmetic_type(block, &update.arg)),
       _ => None,
     }
   }
@@ -373,8 +378,8 @@ impl<'a> Symbols<'a> {
           let key = self.expression_type(block, &key.expr)?;
           match self.expand(&key).as_slice() {
             [Type::Literal(value, _)] => value.name()?,
-            [Type::Number] => {
-              ty = self.element(&ty)?;
+            [key @ (Type::Number | Type::String | Type::Symbol | Type::Unique(_))] => {
+              ty = self.accessed_type(&ty, key)?;
               reference = None;
               continue;
             }
@@ -495,11 +500,16 @@ impl<'a> Symbols<'a> {
               shape.declare_key(&name, is_number.then_some(NumberKey::Number));
               name
             }
-            // This adds an index signature.
-            Names::None => {
-              shape.is_open = true;
-              continue;
-            }
+            Names::None => match key {
+              PropName::Computed(key) if let Some(Type::Unique(symbol)) = self.expression_type(block, &key.expr) => {
+                symbol.name()
+              }
+              // This adds an index signature.
+              _ => {
+                shape.is_open = true;
+                continue;
+              }
+            },
             Names::OneOf(_) | Names::Unknown => {
               shape.invalidate();
               continue;
@@ -564,7 +574,7 @@ impl<'a> Symbols<'a> {
           | BinaryOp::Mul
           | BinaryOp::RShift
           | BinaryOp::Sub
-          | BinaryOp::ZeroFillRShift => Type::Number,
+          | BinaryOp::ZeroFillRShift => self.arithmetic_type(block, &bin.right),
           _ => Type::boolean(),
         };
         return self.logical_operands(block, Some(ty), operands, context);
@@ -617,9 +627,18 @@ impl<'a> Symbols<'a> {
     ty
   }
 
+  /// The type of a calculation with an operand. All operands have the same one.
+  fn arithmetic_type(&mut self, block: usize, operand: &'a Expr) -> Type {
+    match self.expression_type(block, operand).map(|ty| ty.base()) {
+      Some(Type::BigInt) => Type::BigInt,
+      _ => Type::Number,
+    }
+  }
+
   /// The type of `a + b`, which is no literal.
   fn sum(&mut self, block: usize, mut bin: &'a BinExpr) -> Type {
-    let mut is_number = true;
+    let mut kind = None;
+    let mut is_uniform = true;
     loop {
       let left = bin.left.unwrap_parens();
       for operand in [Some(&*bin.right), (!matches!(left, Expr::Bin(_))).then_some(left)] {
@@ -627,48 +646,78 @@ impl<'a> Symbols<'a> {
         let ty = self.expression_type(block, operand);
         match ty.map(|ty| ty.base()) {
           Some(Type::String) => return Type::String,
-          ty => is_number &= ty == Some(Type::Number),
+          Some(ty @ (Type::BigInt | Type::Number)) => is_uniform &= *kind.get_or_insert_with(|| ty.clone()) == ty,
+          _ => is_uniform = false,
         }
       }
       match left {
         Expr::Bin(left) if left.op == BinaryOp::Add => bin = left,
-        Expr::Bin(_) => break,
-        _ => return if is_number { Type::Number } else { Type::Other },
+        _ => break,
       }
     }
-    if is_number { Type::Number } else { Type::Other }
+    kind.filter(|_| is_uniform).unwrap_or(Type::Other)
   }
 
   /// A template literal type names each combination of the types in it.
   pub(super) fn template(&mut self, quasis: &[TplElement], types: Vec<Option<Type>>) -> Option<Type> {
-    let mut texts: Vec<Vec<Atom>> = vec![vec![]];
+    /// The texts so far, and the types between them that have many values.
+    type Parts = (Vec<Atom>, Vec<Type>);
+    let mut alternatives: Vec<Parts> = vec![(vec![Default::default()], vec![])];
+    let append = |(texts, _): &mut Parts, text: Atom| {
+      if let Some(last) = texts.last_mut() {
+        *last = format!("{last}{text}").into();
+      }
+      texts.iter().map(|text| text.len()).sum::<usize>() <= MAX_KEY_LENGTH
+    };
     let mut types = types.into_iter();
     for quasi in quasis {
       let text = quasi.cooked.as_ref()?.to_atom_lossy().into_owned();
-      texts.iter_mut().for_each(|parts| parts.push(text.clone()));
+      if !alternatives.iter_mut().all(|parts| append(parts, text.clone())) {
+        return None;
+      }
       let Some(ty) = types.next() else { continue };
       let mut next = vec![];
       for ty in self.expand(&ty?) {
-        let Type::Literal(value, _) = ty else {
-          return if matches!(ty, Type::Parameter(_) | Type::Unknown) {
-            None
-          } else {
-            Some(Type::Other)
-          };
-        };
-        let part = value.text()?;
-        next.extend(texts.iter().map(|parts| {
-          let mut parts = parts.clone();
-          parts.push(part.clone());
-          parts
-        }));
+        for mut parts in alternatives.iter().cloned() {
+          match &ty {
+            Type::Literal(value, _) if let Some(text) = value.text() => {
+              if !append(&mut parts, text) {
+                return None;
+              }
+            }
+            Type::Template(template) => {
+              let (texts, types) = &**template;
+              if !append(&mut parts, texts[0].clone()) {
+                return None;
+              }
+              parts.0.extend(texts[1..].iter().cloned());
+              parts.1.extend(types.iter().cloned());
+            }
+            // TypeScript finds nothing in the number of an enum that it does not know.
+            Type::Literal(Literal::Computed(_), _) => return Some(Type::String),
+            Type::Any | Type::BigInt | Type::Number | Type::String => {
+              parts.0.push(Default::default());
+              parts.1.push(ty.clone().fix());
+            }
+            _ => return None,
+          }
+          next.push(parts);
+        }
         if next.len() > MAX_TYPES {
           return None;
         }
       }
-      texts = next;
+      alternatives = next;
     }
-    Type::union(texts.into_iter().map(|parts| concatenate(parts).map(Type::fixed)))
+    let types = alternatives.into_iter().map(|(mut texts, types)| {
+      Some(match types.as_slice() {
+        [] => Type::string(texts.remove(0)),
+        // `${string}` is `string`.
+        [Type::String] if texts.iter().all(|text| text.is_empty()) => Type::String,
+        _ => Type::Template(Rc::new((texts, types))),
+      })
+    });
+    Type::union(types)
   }
 }
 

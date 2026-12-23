@@ -210,14 +210,13 @@ pub(crate) struct ClassKey<'a> {
 }
 
 impl<'a> Symbols<'a> {
-  /// The declarations of a program. The nested ones are the types and classes in functions, which have names of their own.
-  pub fn new(body: &'a [ModuleItem], nested: &'a [Stmt], unresolved: SyntaxContext) -> Self {
+  /// The declarations of a program, without the ones in functions.
+  pub fn new(body: &'a [ModuleItem], unresolved: SyntaxContext) -> Self {
     let mut symbols = Self {
       unresolved,
       ..Default::default()
     };
     symbols.collect(body, 0, 0, false);
-    symbols.block_locals(0, nested);
     symbols
   }
 
@@ -278,7 +277,7 @@ impl<'a> Symbols<'a> {
           _ => self.new_scope(),
         };
         self.bind(&enumeration.id, Binding::Object(scope));
-        self.inference.enumeration(block, scope, enumeration);
+        self.inference.enumeration(block, scope, enumeration, false);
       }
       Decl::TsInterface(interface) => self.interface(block, interface),
       Decl::TsTypeAlias(alias) => {
@@ -345,7 +344,9 @@ impl<'a> Symbols<'a> {
         }
         ClassMember::Method(method) => (&method.key, method.is_static),
         ClassMember::TsIndexSignature(signature) => {
-          shapes[usize::from(!signature.is_static)].add_index(block, signature);
+          shapes[usize::from(!signature.is_static)]
+            .indexes
+            .add_signature(block, signature);
           continue;
         }
         ClassMember::PrivateMethod(method) => {
@@ -522,7 +523,7 @@ impl<'a> Symbols<'a> {
             .iter()
             .map(|member| (owner, enum_member_name(member)));
           self.values.extend(names);
-          self.inference.enumeration(block, owner, enumeration);
+          self.inference.enumeration(block, owner, enumeration, ambient);
         }
         Decl::Var(var) => {
           let is_exported = scope != block;
@@ -1238,7 +1239,7 @@ impl Visit for ValueUses<'_, '_> {
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
 pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> ResolvedNames {
-  let mut symbols = Symbols::new(body, &[], unresolved);
+  let mut symbols = Symbols::new(body, unresolved);
   let mut merged = HashSet::new();
   let has_owners = |symbols: &Symbols| {
     let mut types = symbols.member_types.iter();
@@ -1474,7 +1475,7 @@ fn condition_mentions(code: &str) -> usize {
   let unresolved = parsed
     .0
     .with_marks(|marks| SyntaxContext::empty().apply_mark(marks.unresolved));
-  let mut symbols = Symbols::new(&module.body, &[], unresolved);
+  let mut symbols = Symbols::new(&module.body, unresolved);
   crate::inference::find_members(&mut symbols, &module.body);
   assert!(symbols.statics.iter().any(|(_, name)| name == "x"));
   symbols.flow.mentions()

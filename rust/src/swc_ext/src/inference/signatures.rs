@@ -17,6 +17,8 @@
 
 //! The signatures of functions, constructors and objects that a program can call, and how TypeScript compares them.
 
+use swc_ecma_ast::*;
+
 use super::declarations::{Base, Kind, Signature};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -28,6 +30,21 @@ pub(super) enum SignatureKind {
   Call,
   /// A call with `new`.
   Construct,
+}
+
+/// How TypeScript compares two callbacks.
+#[derive(Clone, Copy, PartialEq)]
+enum Callback {
+  /// The results can match in either direction.
+  Bivariant,
+  Strict,
+}
+
+/// What a function tells about an argument, or about `this`.
+struct Predicate<'a> {
+  block: usize,
+  param: Option<usize>,
+  ty: Option<&'a TsType>,
 }
 
 /// A parameter of a signature that is compared with one at the same position. The type is unknown without an annotation.
@@ -124,12 +141,18 @@ impl<'a> Symbols<'a> {
       any(
         signatures
           .iter()
-          .map(|signature| self.is_assignable_signature(*signature, *expected)),
+          .map(|signature| self.is_assignable_signature(*signature, *expected, None)),
       )
     }))
   }
 
-  fn is_assignable_signature(&mut self, source: usize, target: usize) -> Option<bool> {
+  /// Compares two signatures as TypeScript does. `callback` tells that they are parameters of other ones, which it
+  /// compares in the other direction.
+  fn is_assignable_signature(&mut self, source: usize, target: usize, callback: Option<Callback>) -> Option<bool> {
+    self.nested(|symbols| symbols.nested_assignable_signature(source, target, callback))
+  }
+
+  fn nested_assignable_signature(&mut self, source: usize, target: usize, callback: Option<Callback>) -> Option<bool> {
     if source == target {
       return Some(true);
     }
@@ -143,12 +166,15 @@ impl<'a> Symbols<'a> {
     if from.type_params.is_some() || to.type_params.is_some() {
       return None;
     }
+    let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
-    let result = self.return_type(target);
     // `(...args: any[]) => any` accepts every function.
     if expected.list.is_empty()
       && let Some(Some(rest)) = &expected.rest
       && (rest.is_any() || rest.is_never())
+      && receivers[1]
+        .as_ref()
+        .is_none_or(|ty| ty.as_ref().is_some_and(Type::is_any))
       && result.as_ref().is_some_and(|ty| ty.is_any() || *ty == Type::Unknown)
     {
       return Some(true);
@@ -156,31 +182,35 @@ impl<'a> Symbols<'a> {
     if expected.rest.is_none() && arguments.required() > expected.count() {
       return Some(false);
     }
+    // The parameters of a method can also have more special types.
+    let is_strict = callback.is_none() && !to.is_method;
     let mut results = vec![];
+    if let [Some(source), Some(target)] = receivers
+      && !source
+        .as_ref()
+        .is_some_and(|ty| ty.is_same(&Type::fixed(Literal::Void)))
+    {
+      results.push(self.is_assignable_parameter(source, target, !is_strict));
+    }
     for index in 0..arguments.count().max(expected.count()) {
       let (Some(source), Some(target)) = (arguments.at(index), expected.at(index)) else {
         break;
       };
-      let (Some(source), Some(target)) = (source, target) else {
-        results.push(None);
-        continue;
-      };
-      let result = self.is_assignable(&target, &source);
-      results.push(if to.is_method && result != Some(true) {
-        // Another rule applies to callbacks.
-        let is_function = |ty: &Type| {
-          ty.members()
-            .iter()
-            .any(|ty| matches!(ty, Type::Function(_) | Type::Object(_)))
-        };
-        let is_reverse = self.is_assignable(&source, &target);
-        if is_function(&source) && is_function(&target) && is_reverse != Some(false) {
-          None
-        } else {
-          any([result, is_reverse])
-        }
+      let functions = if callback.is_none() {
+        self.callbacks(&source, &target)
       } else {
-        result
+        None
+      };
+      results.push(match functions {
+        Some([source, target]) => {
+          let callback = if is_strict {
+            Callback::Strict
+          } else {
+            Callback::Bivariant
+          };
+          self.is_assignable_signature(target, source, Some(callback))
+        }
+        None => self.is_assignable_parameter(source, target, !is_strict && callback.is_none()),
       });
     }
     // Any function can stand for one whose result nobody uses.
@@ -188,17 +218,120 @@ impl<'a> Symbols<'a> {
       .as_ref()
       .is_some_and(|ty| ty.is_any() || ty.is_same(&Type::fixed(Literal::Void)))
     {
-      let is_test = |signature: &Signature| signature.annotation.is_some_and(|ty| ty.is_ts_type_predicate());
-      results.push(match (is_test(&from), is_test(&to)) {
-        (true, true) => None,
-        (false, true) => Some(false),
-        _ => match (self.return_type(source), result) {
-          (Some(source), Some(target)) => self.is_assignable(&source, &target),
+      results.push(match self.predicate(&to) {
+        Some(expected) => self.has_predicate(source, &expected),
+        None => match (self.return_type(source), result) {
+          (Some(source), Some(target)) => match self.is_assignable(&source, &target) {
+            Some(false) if callback == Some(Callback::Bivariant) => self.is_assignable(&target, &source),
+            result => result,
+          },
           _ => None,
         },
       });
     }
     all(results)
+  }
+
+  /// Whether a function with a parameter of the first type accepts an argument of the second one.
+  fn is_assignable_parameter(
+    &mut self,
+    source: Option<Type>,
+    target: Option<Type>,
+    is_bivariant: bool,
+  ) -> Option<bool> {
+    let (source, target) = (source?, target?);
+    let result = self.is_assignable(&target, &source);
+    if is_bivariant && result != Some(true) {
+      any([result, self.is_assignable(&source, &target)])
+    } else {
+      result
+    }
+  }
+
+  /// The signatures of two parameters that are functions.
+  fn callbacks(&mut self, source: &Option<Type>, target: &Option<Type>) -> Option<[usize; 2]> {
+    let (source, target) = (source.as_ref()?, target.as_ref()?);
+    // Both can be missing, or none of them.
+    let has = |ty: &Type, value: Literal| ty.has(&Type::fixed(value));
+    let is_alike = |value: Literal| has(source, value.clone()) == has(target, value);
+    if !is_alike(Literal::Null) || !is_alike(Literal::Undefined) {
+      return None;
+    }
+    let functions = [self.single_signature(source)?, self.single_signature(target)?];
+    let has_predicate = |function: &usize| self.predicate(&self.inference.functions[*function]).is_some();
+    (!functions.iter().any(has_predicate)).then_some(functions)
+  }
+
+  /// The signature of a type that has nothing else.
+  fn single_signature(&self, ty: &Type) -> Option<usize> {
+    match ty.without_nullish().plain() {
+      Type::Function(function) => Some(*function),
+      Type::Object(scope) => {
+        let shape = self.inference.shapes.get(scope)?;
+        let is_plain = shape.kind == Kind::Object
+          && !shape.is_open
+          && shape.bases.is_empty()
+          && shape.computed.is_empty()
+          && shape.constructs.is_empty()
+          && shape.indexes.is_empty()
+          && shape.names.is_empty();
+        match shape.calls.as_slice() {
+          [function] if is_plain => Some(*function),
+          _ => None,
+        }
+      }
+      _ => None,
+    }
+  }
+
+  /// The test that a signature declares, e.g. `x is string`. An assertion has no result that anything compares.
+  fn predicate(&self, signature: &Signature<'a>) -> Option<Predicate<'a>> {
+    let TsType::TsTypePredicate(predicate) = signature.annotation? else {
+      return None;
+    };
+    if predicate.asserts {
+      return None;
+    }
+    let param = match &predicate.param_name {
+      TsThisTypeOrIdent::Ident(id) => {
+        let mut params = signature.params.iter();
+        Some(params.position(|param| param.name.as_ref() == Some(&id.sym))?)
+      }
+      TsThisTypeOrIdent::TsThisType(_) => None,
+    };
+    Some(Predicate {
+      block: signature.block,
+      param,
+      ty: predicate.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+    })
+  }
+
+  /// Whether a function tests the same as another one. TypeScript also finds the test of a function without an
+  /// annotation.
+  fn has_predicate(&mut self, function: usize, expected: &Predicate<'a>) -> Option<bool> {
+    let signature = self.inference.functions[function].clone();
+    let ty = match self.predicate(&signature) {
+      Some(predicate) if predicate.param != expected.param => return Some(false),
+      Some(predicate) => self.type_of(predicate.block, predicate.ty?),
+      None if signature.annotation.is_some() || signature.body.is_none() => return Some(false),
+      None => {
+        let index = expected.param?;
+        match self.tested_parameter(function, index)? {
+          (tested, Some(ty)) if tested == index => Some(ty),
+          _ => return Some(false),
+        }
+      }
+    };
+    let expected = self.type_of(expected.block, expected.ty?);
+    self.is_assignable(&ty?, &expected?)
+  }
+
+  /// The type that a signature asks of `this`. The inner option is an unknown type.
+  fn receiver(&mut self, signature: &Signature<'a>) -> Option<Option<Type>> {
+    Some(match signature.receiver? {
+      Some(annotation) => self.type_of(signature.block, annotation),
+      None => Some(Type::Any),
+    })
   }
 
   /// The types of the parameters, if the number of them is known.
@@ -208,9 +341,6 @@ impl<'a> Symbols<'a> {
       rest: None,
     };
     for param in &signature.params {
-      if param.name.as_ref().is_some_and(|name| name == "this") {
-        continue;
-      }
       let ty = match param.annotation {
         Some(annotation) => self.type_of(signature.block, annotation),
         // The code around a function can give its parameters a type.

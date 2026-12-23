@@ -162,7 +162,7 @@ impl Name {
     if let Expr::Lit(Lit::Str(name)) = &mut arg
       && self.is_annotated
     {
-      name.span = classes.annotated_span("@__KEY__");
+      name.span = classes.annotations.string_span();
     }
     arg
   }

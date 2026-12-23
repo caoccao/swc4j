@@ -334,7 +334,7 @@ impl Lowering<'_> {
           let decorators = self.decorators(std::mem::take(&mut prop.decorators));
           let is_late = prop.is_static && self.late.is_some();
           let is_named = prop.value.as_deref().is_some_and(gets_name) && has_decorators;
-          let is_annotated = self.classes.is_annotated(&prop.key);
+          let is_annotated = self.classes.annotations.applies_to(&prop.key);
           let name = if let Some(name) = known_key(&prop.key, prop.is_static) {
             Some(Name::new(name, is_annotated))
           } else if is_late || is_named || decorators.is_some() || saved_key.is_some() {
@@ -460,7 +460,7 @@ impl Lowering<'_> {
 
   /// The key of a method that needs its name. A hidden method has another key until its decorators ran.
   fn method_key(&mut self, key: &mut PropName, saved: Option<Ident>, is_static: bool, is_hidden: bool) -> MemberKey {
-    let is_annotated = self.classes.is_annotated(key);
+    let is_annotated = self.classes.annotations.applies_to(key);
     let name = match known_key(key, is_static) {
       Some(name) => Name::new(name, is_annotated),
       None => {

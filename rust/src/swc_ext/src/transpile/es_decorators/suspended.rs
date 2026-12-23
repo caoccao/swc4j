@@ -102,8 +102,8 @@ impl Suspended {
       mut wrappers,
     } = self;
     let scope = private_ident("_Scope");
-    // Without a loop, the function around the class evaluates it only once, so a variable can also be the scope. Tools
-    // such as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
+    // The code around the class evaluates it only once for its variables, except for the head of a loop. So one of them
+    // can also be the scope. Tools such as esbuild replace the name of a class in its own keys with an error, even in functions that run later.
     let has_early_use = |(id, _): &(Ident, Ident)| {
       let base = base.as_ref().map(|(_, base)| base);
       let keys = class.body.iter().filter_map(member_key);

@@ -23,12 +23,12 @@
 
 use std::collections::HashSet;
 
-use swc_common::{BytePos, Span, Spanned};
+use swc_common::{BytePos, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use crate::skipped_lines::skip_space;
-use crate::symbols::{MemberName, member_name};
+use crate::symbols::{MemberName, Symbols, member_name};
 
 /// The invalid decorators, of all the ones that start at some positions.
 pub(crate) fn invalid_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
@@ -153,18 +153,134 @@ impl Visit for DeclaredAccessors<'_> {
 }
 
 /// The decorators that the selected kind of decorators does not allow, and why.
-pub(crate) fn unsupported_decorators(module: &Module, is_legacy: bool) -> Vec<(Span, &'static str)> {
+pub(crate) fn unsupported_decorators(
+  module: &Module,
+  is_legacy: bool,
+  unresolved: SyntaxContext,
+) -> Vec<(Span, &'static str)> {
   let mut unsupported = UnsupportedDecorators {
+    accessors: vec![],
     errors: vec![],
     is_legacy,
+    namespace: None,
   };
   module.visit_with(&mut unsupported);
-  unsupported.errors
+  let UnsupportedDecorators {
+    accessors, mut errors, ..
+  } = unsupported;
+  errors.extend(repeated_accessors(module, &accessors, unresolved));
+  errors
+}
+
+/// A getter and a setter with the same name share one descriptor, so only one of them can have legacy decorators. The
+/// name can also be a constant or a symbol.
+fn repeated_accessors(
+  module: &Module,
+  classes: &[DecoratedAccessors],
+  unresolved: SyntaxContext,
+) -> Vec<(Span, &'static str)> {
+  let mut variables = Variables::default();
+  let mut symbols = None;
+  let has_entity = |class: &DecoratedAccessors| {
+    let is_entity = |accessor: &Accessor| matches!(member_name(&accessor.key), MemberName::Entity(_));
+    class.accessors.len() > 1 && class.accessors.iter().any(is_entity)
+  };
+  if classes.iter().any(has_entity) {
+    module.visit_with(&mut variables);
+    let mut known = Symbols::new(&module.body, unresolved);
+    for (namespace, stmt) in &variables.found {
+      let block = namespace.and_then(|body| known.namespace_block(body));
+      known.block_locals(block.unwrap_or_default(), std::slice::from_ref(stmt));
+    }
+    symbols = Some(known);
+  }
+  let mut errors = vec![];
+  for class in classes {
+    let mut names = HashSet::new();
+    for accessor in &class.accessors {
+      let name = match (member_name(&accessor.key), &mut symbols) {
+        (MemberName::Known(name), _) => Some(name),
+        (MemberName::Entity(key), Some(symbols)) => {
+          let block = class.namespace.and_then(|body| symbols.namespace_block(body));
+          symbols.key_name(block.unwrap_or_default(), key)
+        }
+        _ => None,
+      };
+      if name.is_some_and(|name| !names.insert((accessor.is_static, name))) {
+        let message = "Decorators cannot be applied to multiple get/set accessors of the same name";
+        errors.push((accessor.decorator, message));
+      }
+    }
+  }
+  errors
+}
+
+/// An accessor with a decorator.
+struct Accessor {
+  decorator: Span,
+  is_static: bool,
+  key: PropName,
+}
+
+/// The decorated accessors of a class, and the namespace around it.
+struct DecoratedAccessors {
+  accessors: Vec<Accessor>,
+  namespace: Option<Span>,
+}
+
+/// The declarations of variables in functions, and the namespaces around them.
+#[derive(Default)]
+struct Variables {
+  found: Vec<(Option<Span>, Stmt)>,
+  in_function: bool,
+  namespace: Option<Span>,
+}
+
+impl Variables {
+  fn with_function(&mut self, visit: impl FnOnce(&mut Self)) {
+    let parent = std::mem::replace(&mut self.in_function, true);
+    visit(self);
+    self.in_function = parent;
+  }
+}
+
+impl Visit for Variables {
+  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+    self.with_function(|this| arrow.visit_children_with(this));
+  }
+
+  fn visit_constructor(&mut self, constructor: &Constructor) {
+    self.with_function(|this| constructor.visit_children_with(this));
+  }
+
+  fn visit_function(&mut self, function: &Function) {
+    self.with_function(|this| function.visit_children_with(this));
+  }
+
+  fn visit_static_block(&mut self, block: &StaticBlock) {
+    self.with_function(|this| block.visit_children_with(this));
+  }
+
+  fn visit_stmt(&mut self, stmt: &Stmt) {
+    if self.in_function && matches!(stmt, Stmt::Decl(Decl::Var(_))) {
+      self.found.push((self.namespace, stmt.clone()));
+    }
+    stmt.visit_children_with(self);
+  }
+
+  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
+    let parent = self.namespace.replace(body.span);
+    body.visit_children_with(self);
+    self.namespace = parent;
+  }
 }
 
 struct UnsupportedDecorators {
+  /// The classes with accessors that have legacy decorators.
+  accessors: Vec<DecoratedAccessors>,
   errors: Vec<(Span, &'static str)>,
   is_legacy: bool,
+  namespace: Option<Span>,
 }
 
 impl UnsupportedDecorators {
@@ -190,21 +306,22 @@ impl UnsupportedDecorators {
 }
 
 impl Visit for UnsupportedDecorators {
-  /// A getter and a setter with the same name share one descriptor, so only one of them can have legacy decorators.
   fn visit_class(&mut self, class: &Class) {
-    let mut decorated = HashSet::new();
-    for member in &class.body {
-      if let ClassMember::Method(method) = member
-        && self.is_legacy
-        && method.kind != MethodKind::Method
-        && !method.function.decorators.is_empty()
-        && let MemberName::Known(name) = member_name(&method.key)
-        && !decorated.insert((method.is_static, name))
-      {
-        self.add(
-          &method.function.decorators,
-          "Decorators cannot be applied to multiple get/set accessors of the same name",
-        );
+    if self.is_legacy {
+      let accessors = class.body.iter().filter_map(|member| match member {
+        ClassMember::Method(method) if method.kind != MethodKind::Method => Some(Accessor {
+          decorator: method.function.decorators.first()?.span,
+          is_static: method.is_static,
+          key: method.key.clone(),
+        }),
+        _ => None,
+      });
+      let accessors: Vec<_> = accessors.collect();
+      if accessors.len() > 1 {
+        self.accessors.push(DecoratedAccessors {
+          accessors,
+          namespace: self.namespace,
+        });
       }
     }
     class.visit_children_with(self);
@@ -240,6 +357,12 @@ impl Visit for UnsupportedDecorators {
   fn visit_private_prop(&mut self, prop: &PrivateProp) {
     self.private(&prop.decorators);
     prop.visit_children_with(self);
+  }
+
+  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
+    let parent = self.namespace.replace(body.span);
+    body.visit_children_with(self);
+    self.namespace = parent;
   }
 }
 

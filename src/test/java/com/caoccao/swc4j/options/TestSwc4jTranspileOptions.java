@@ -388,6 +388,13 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
     public void testEnvironmentOfClassesWithEcmaDecorators() throws Exception {
         Map<String, String> codes = SimpleMap.of(
+                // `super` next to `eval()` waits in its function, and an optional chain ends where it did.
+                "(async () => { class B { static n = 1; static f(x) { return x + this.n; } } @d class C extends B { static n = 2; "
+                        + "static x = (eval('0'), async () => [super.f(await 1), super.f?.(await 2), super.none?.(await 3).a.b, super[await 'n'], super.n += await 4]); } "
+                        + "l(await C.x()); })(); log;",
+                "3,4,,1,5",
+                "class B {} @d class C extends B { static x = (eval('0'), [super.none?.().a, super.none?.()(), attempt(() => (super.none?.()).a)]); } C.x;",
+                "null,null,TypeError",
                 // A key can evaluate the same class again.
                 "const make = k => ({ [k]: class { @d x; static y = k ? make(0) : 1; } }); "
                         + "const o = make(1); [o[1].name, o[1].y[0].name];",
@@ -890,6 +897,23 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     "1",
                     "class A { static #p = 7; @(((n: any) => l(n, () => {}))(A.#p)) x = 1; } log;",
                     "7",
+                    // Each evaluation of a field or a default value has its own class.
+                    "let count = 0, inner: any; const r: any = () => { if (!count++) inner = new C().x; }; class C { x = class { @r m() {} }; } "
+                            + "const outer = new C().x; [outer === inner, outer.prototype === inner.prototype, count];",
+                    "false,false,2",
+                    "let count = 0, inner: any; const r: any = () => { if (!count++) inner = f(); }; function f(a: any = class { @r m() {} }) { return a; } [f() === inner, count];",
+                    "false,2",
+                    // The names of the program stay as they are, and a type is no variable with the same name.
+                    "class X {} function f(X: any) { class C { @d x!: X; } return [eval('X') === X, X]; } f(1);",
+                    "true,1",
+                    "function f() { const Promise = () => {}; class C { @d async m() {} } return [Promise.name, eval('Promise') === Promise]; } f();",
+                    "Promise,true",
+                    prefix + "log.length = 0; function f() { class A { @(e('a')) a!: Date; } const Date = 1; } f(); log;",
+                    emitMetadata ? "type:a:Object,a" : "a",
+                    // A name with several parts is only read once.
+                    prefix + "log.length = 0; let reads = 0; (globalThis as any).M = { get Foo() { return ++reads === 1 ? class First {} : null; } }; "
+                            + "declare namespace M { class Foo {} } class A { @(e('a')) a!: M.Foo; } [log, reads];",
+                    emitMetadata ? "type:a:First,a,1" : "a,0",
                     // Names stay.
                     "const A = @d class { @d m() {} }; const o = { ['b']: @d class {} }; class C { x = @d class {}; } [A.name, o.b.name, new C().x.name];",
                     "A,b,x"));

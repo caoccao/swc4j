@@ -319,14 +319,29 @@ fn continues_name(text: &str, length: usize) -> bool {
     }
     let operand = &rest["in".len()..];
     // No description goes on with another operator, even if the operand is not complete.
-    let next = operand.trim_start();
-    if next.is_empty() || next.starts_with(['-', '!', '~']) || starts_with_operator(next) {
+    let has_operator = |next: &str| next.is_empty() || next.starts_with(['-', '!', '~']) || starts_with_operator(next);
+    let mut next = operand.trim_start();
+    if has_operator(next) {
       return true;
     }
     // The parser only reads `in` inside of other code. Its operand is the one of any operator.
     let start = text.len() - rest.len();
     let end = expression_end(&format!("{}&&{operand}", &text[..start]));
-    return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
+    if end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start) {
+      return true;
+    }
+    // The same rules apply to the text after the operand, e.g. to `h in x ||`, which is no complete expression.
+    while let Some(end) = operand_end(next) {
+      let after = next[end..].trim_start();
+      if after.split(|c| !Ident::is_valid_continue(c)).next() != Some("in") {
+        return continues_name(next, end);
+      }
+      next = after["in".len()..].trim_start();
+      if has_operator(next) {
+        return true;
+      }
+    }
+    return false;
   }
   // A description can be in brackets, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) {
@@ -337,6 +352,33 @@ fn continues_name(text: &str, length: usize) -> bool {
   let is_member = |name: &str| name.starts_with("\\u") || name.starts_with(|c| c == '#' || Ident::is_valid_start(c));
   let member = rest.strip_prefix('.').map(str::trim_start);
   member.is_some_and(is_member) || starts_with_operator(rest) || Factory::parse(text).is_some()
+}
+
+/// The end of the name, the literal or the brackets at the start of a text.
+fn operand_end(text: &str) -> Option<usize> {
+  let first = text.chars().next()?;
+  if Ident::is_valid_start(first) || first.is_ascii_digit() {
+    let is_part = |c: char| c == '.' || Ident::is_valid_continue(c);
+    return Some(text.find(|c| !is_part(c)).unwrap_or(text.len()));
+  }
+  let mut open = 0;
+  let mut quote = None;
+  let mut chars = text.char_indices();
+  while let Some((index, c)) = chars.next() {
+    match (quote, c) {
+      (Some(_), '\\') => drop(chars.next()),
+      (Some(known), c) if known == c => quote = None,
+      (Some(_), _) => continue,
+      (None, '"' | '\'' | '`') => quote = Some(c),
+      (None, '(' | '[' | '{') => open += 1,
+      (None, ')' | ']' | '}') => open -= 1,
+      _ => {}
+    }
+    if open <= 0 && quote.is_none() {
+      return (open == 0 && index > 0).then_some(index + c.len_utf8());
+    }
+  }
+  None
 }
 
 /// No description has more brackets that are no part of an expression.

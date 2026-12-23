@@ -1142,7 +1142,12 @@ impl<'a> Symbols<'a> {
           return ty;
         }
         let ty = ty?;
-        let has_objects = |ty: &Type| !matches!(ty.plain(), Type::Literal(..) | Type::Number | Type::String);
+        let has_objects = |ty: &Type| {
+          !matches!(
+            ty.plain(),
+            Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)
+          )
+        };
         if ty.members().iter().any(has_objects) {
           return None;
         }
@@ -1244,17 +1249,32 @@ impl<'a> Symbols<'a> {
         (Type::Literal(a, x), Type::Literal(b, y)) => {
           a.is_comparable(b) && (x.owner().is_none() || y.owner().is_none() || x.owner() == y.owner())
         }
-        (Type::Literal(Literal::String(_), _), Type::String) | (Type::String, Type::Literal(Literal::String(_), _)) => {
-          true
+        (Type::Template(_), Type::Literal(value, _)) | (Type::Literal(value, _), Type::Template(_)) => {
+          value.is_string()
         }
-        (Type::Literal(Literal::Number(_), _), Type::Number) | (Type::Number, Type::Literal(Literal::Number(_), _)) => {
-          true
+        (Type::Literal(value, _), ty) | (ty, Type::Literal(value, _))
+          if matches!(ty, Type::BigInt | Type::Number | Type::String) =>
+        {
+          match ty {
+            Type::BigInt => matches!(value, Literal::BigInt(_)),
+            Type::Number => value.is_number(),
+            _ => value.is_string(),
+          }
         }
         (
-          Type::Function(_) | Type::Literal(..) | Type::Number | Type::Object(_) | Type::String,
-          Type::Literal(..) | Type::Number | Type::String,
+          Type::BigInt
+          | Type::Function(_)
+          | Type::Literal(..)
+          | Type::Number
+          | Type::Object(_)
+          | Type::String
+          | Type::Template(_),
+          Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_),
         )
-        | (Type::Literal(..) | Type::Number | Type::String, Type::Function(_) | Type::Object(_)) => left.is_same(right),
+        | (
+          Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_),
+          Type::Function(_) | Type::Object(_),
+        ) => left.base().is_same(&right.base()),
         _ => true,
       })
     })
@@ -1314,8 +1334,15 @@ impl<'a> Symbols<'a> {
     let literals = self.expand(literals);
     let types = ty.members().iter().map(|ty| {
       let is_kind = |literal: &&Type| match ty {
-        Type::Number => matches!(literal, Type::Literal(Literal::Number(_), _) | Type::Number),
-        Type::String => matches!(literal, Type::Literal(Literal::String(_), _) | Type::String),
+        Type::BigInt => matches!(literal, Type::BigInt | Type::Literal(Literal::BigInt(_), _)),
+        Type::Number => match literal {
+          Type::Literal(value, _) => value.is_number(),
+          literal => **literal == Type::Number,
+        },
+        Type::String => matches!(
+          literal,
+          Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_)
+        ),
         _ => false,
       };
       let same: Vec<_> = literals.iter().filter(is_kind).cloned().collect();
@@ -1332,6 +1359,7 @@ impl<'a> Symbols<'a> {
   fn narrow_type_name(&mut self, ty: Option<Type>, name: &str, holds: bool) -> Option<Type> {
     // The type of all values with this name.
     let named = match name {
+      "bigint" => Type::BigInt,
       "boolean" => Type::boolean(),
       "number" => Type::Number,
       "object" => Type::NonPrimitive,
@@ -1349,12 +1377,13 @@ impl<'a> Symbols<'a> {
       let known = match plain {
         Type::Function(_) => "function",
         Type::Literal(value, _) => value.type_name(),
+        Type::BigInt => "bigint",
         Type::Number => "number",
-        Type::String => "string",
+        Type::String | Type::Template(_) => "string",
         Type::Symbol | Type::Unique(_) => "symbol",
         Type::Any | Type::Unknown if holds => return Some(if name == "object" { Type::Other } else { named }),
         Type::Parameter(_) => return None,
-        Type::Other if !matches!(name, "boolean" | "number" | "string") => {
+        Type::Other if !matches!(name, "bigint" | "boolean" | "number" | "string") => {
           members.push(ty);
           continue;
         }
@@ -1790,7 +1819,13 @@ fn narrow_reference(
     ty.without(|ty| {
       matches!(
         ty.plain(),
-        Type::Enum(_) | Type::Function(_) | Type::Number | Type::Object(_) | Type::String
+        Type::BigInt
+          | Type::Enum(_)
+          | Type::Function(_)
+          | Type::Number
+          | Type::Object(_)
+          | Type::String
+          | Type::Template(_)
       ) || matches!(ty, Type::Literal(value, _) if !value.is_nullish())
     })
   })

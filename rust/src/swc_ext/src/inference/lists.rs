@@ -20,7 +20,7 @@
 use swc_atoms::Atom;
 
 use super::declarations::{Kind, Shape};
-use super::types::{Literal, MAX_TYPES, Type, is_numeric};
+use super::types::{Literal, MAX_TYPES, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
 
 /// The elements of a tuple that another one can contain. Longer ones have an unknown type.
@@ -209,6 +209,38 @@ impl<'a> Symbols<'a> {
     Some(elements)
   }
 
+  /// The type of an array or a tuple with other elements. The function gets the type of an element and its index, unless
+  /// the element stands for any number of them.
+  pub(super) fn changed_list(
+    &mut self,
+    scope: usize,
+    is_optional: Option<bool>,
+    is_readonly: Option<bool>,
+    mut change: impl FnMut(&mut Self, Option<usize>, Option<Type>) -> Option<Type>,
+  ) -> Option<Type> {
+    let shape = self.inference.shapes.get(&scope)?;
+    let (is_array, is_readonly) = (shape.kind == Kind::Array, is_readonly.unwrap_or(shape.is_readonly));
+    let mut parts = vec![];
+    for (index, element) in self.list_elements(scope)?.into_iter().enumerate() {
+      let is_rest = element.kind == ElementKind::Rest;
+      let ty = change(self, (!is_rest).then_some(index), element.ty);
+      let (kind, ty) = match (element.kind, is_optional) {
+        (ElementKind::Rest, Some(true)) => (ElementKind::Rest, Type::optional(ty)),
+        (ElementKind::Required, Some(true)) => (ElementKind::Optional, ty),
+        (ElementKind::Optional, Some(false)) => (ElementKind::Required, ty.map(|ty| ty.without(Type::is_undefined))),
+        (kind, _) => (kind, ty),
+      };
+      parts.push(Part::Element(Element::new(kind, ty)));
+    }
+    if is_array && let [Part::Element(element)] = parts.as_slice() {
+      return Some(self.shape(Shape {
+        is_readonly,
+        ..Shape::array(element.ty.clone())
+      }));
+    }
+    self.tuple(parts, is_readonly)
+  }
+
   /// Whether a type is an array or a tuple whose elements can change.
   pub(super) fn is_mutable_list(&self, ty: &Type) -> bool {
     let shape = match ty {
@@ -280,6 +312,12 @@ impl<'a> Symbols<'a> {
   pub(super) fn built_in_member(shape: &Shape<'a>, scope: usize, name: &Atom) -> Option<Option<Type>> {
     let is_index = is_numeric(name);
     match shape.kind {
+      Kind::Array | Kind::Tuple if is_symbol_name(name) => {
+        let symbol = UniqueSymbol::from_name(name)?;
+        let names = ["iterator", "unscopables"];
+        let is_known = matches!(&symbol, UniqueSymbol::WellKnown(name) if names.contains(&name.as_str()));
+        is_known.then_some(Some(Type::Other))
+      }
       Kind::Array if is_index => shape.element.clone(),
       Kind::Tuple if is_index => shape.tail.as_ref().map(Tail::ty),
       Kind::Tuple if name == "length" && shape.tail.is_none() && !shape.is_open => {

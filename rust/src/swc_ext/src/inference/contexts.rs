@@ -22,6 +22,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::declarations::{Field, Kind, Names, Shape};
+use super::indexes::Indexes;
 use super::lists::Tail;
 use super::types::Type;
 use crate::symbols::Symbols;
@@ -107,7 +108,7 @@ impl<'a> Symbols<'a> {
           (name, self.pattern_type(block, &pair.value, is_assignment))
         }
         ObjectPatProp::Rest(_) => {
-          shape.index = Some(Field::Known(Some(Type::Any)));
+          shape.indexes = Indexes::of_strings(Field::Known(Some(Type::Any)));
           continue;
         }
       };

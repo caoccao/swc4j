@@ -22,11 +22,11 @@ use std::collections::HashMap;
 use swc_common::{DUMMY_SP, EqIgnoreSpan, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
-use swc_ecma_visit::{Visit, VisitWith};
 
-use super::collect::is_decorated;
-use crate::inference::{NameKind, RuntimeType, pattern_annotation};
+use super::scopes::{Annotation, Annotations, read_annotations};
+use crate::inference::{NameKind, RuntimeType, library_type, pattern_annotation};
 use crate::symbols::Symbols;
+use crate::type_only::entity_root;
 
 /// A global object that the metadata uses. It stays the same if the program has a variable with this name.
 pub(super) fn intrinsic(name: &str) -> Expr {
@@ -44,7 +44,7 @@ impl RuntimeType {
       Self::Object => "Object",
       Self::String => "String",
       Self::Symbol => "Symbol",
-      Self::Void => return *Expr::undefined(DUMMY_SP),
+      Self::Never | Self::Void => return *Expr::undefined(DUMMY_SP),
     })
   }
 }
@@ -70,110 +70,6 @@ pub(super) fn parameter_type(pat: &Pat) -> Option<&TsType> {
   if pat.is_rest() { rest_element(ty) } else { Some(ty) }
 }
 
-/// An annotation that the metadata of a class can use, and the namespace around it.
-struct Annotation {
-  namespace: Option<Span>,
-  ty: TsType,
-}
-
-/// Finds everything that tells about the types of decorated classes.
-#[derive(Default)]
-struct Annotations {
-  found: Vec<Annotation>,
-  /// Whether the current position is in a function, whose declarations nothing else reads.
-  in_function: bool,
-  namespace: Option<Span>,
-  /// The types and the classes in functions.
-  nested: Vec<Stmt>,
-  /// The constraints of the type parameters.
-  params: HashMap<Id, Option<TsType>>,
-}
-
-impl Annotations {
-  fn add(&mut self, ty: Option<&TsType>) {
-    self.found.extend(ty.map(|ty| Annotation {
-      namespace: self.namespace,
-      ty: ty.clone(),
-    }));
-  }
-
-  fn with_function(&mut self, visit: impl FnOnce(&mut Self)) {
-    let parent = std::mem::replace(&mut self.in_function, true);
-    visit(self);
-    self.in_function = parent;
-  }
-}
-
-impl Visit for Annotations {
-  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
-    self.with_function(|this| arrow.visit_children_with(this));
-  }
-
-  fn visit_class(&mut self, class: &Class) {
-    if is_decorated(class) {
-      for member in &class.body {
-        match member {
-          ClassMember::AutoAccessor(accessor) => self.add(accessor.type_ann.as_ref().map(|ty| &*ty.type_ann)),
-          ClassMember::ClassProp(prop) => self.add(prop.type_ann.as_ref().map(|ty| &*ty.type_ann)),
-          ClassMember::Constructor(constructor) => {
-            for param in &constructor.params {
-              self.add(match param {
-                ParamOrTsParamProp::Param(param) => parameter_type(&param.pat),
-                ParamOrTsParamProp::TsParamProp(param) => property_type(param),
-              });
-            }
-          }
-          ClassMember::Method(method) => {
-            let params = method.function.params.iter();
-            params.for_each(|param| self.add(parameter_type(&param.pat)));
-            self.add(method.function.return_type.as_ref().map(|ty| &*ty.type_ann));
-          }
-          _ => {}
-        }
-      }
-    }
-    class.visit_children_with(self);
-  }
-
-  fn visit_function(&mut self, function: &Function) {
-    self.with_function(|this| function.visit_children_with(this));
-  }
-
-  fn visit_static_block(&mut self, block: &StaticBlock) {
-    self.with_function(|this| block.visit_children_with(this));
-  }
-
-  fn visit_stmt(&mut self, stmt: &Stmt) {
-    if self.in_function
-      && let Stmt::Decl(decl) = stmt
-    {
-      self.nested.extend(match decl {
-        // Only its name counts.
-        Decl::Class(class) => Some(Stmt::Decl(Decl::Class(ClassDecl {
-          class: Default::default(),
-          declare: class.declare,
-          ident: class.ident.clone(),
-        }))),
-        Decl::TsEnum(_) | Decl::TsInterface(_) | Decl::TsTypeAlias(_) => Some(stmt.clone()),
-        _ => None,
-      });
-    }
-    stmt.visit_children_with(self);
-  }
-
-  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
-    let parent = self.namespace.replace(body.span);
-    body.visit_children_with(self);
-    self.namespace = parent;
-  }
-
-  fn visit_ts_type_param(&mut self, param: &TsTypeParam) {
-    let constraint = param.constraint.as_deref().cloned();
-    self.params.insert(param.name.to_id(), constraint);
-    param.visit_children_with(self);
-  }
-}
-
 /// The annotation of a parameter that also declares a property.
 pub(super) fn property_type(param: &TsParamProp) -> Option<&TsType> {
   let id = crate::inference::parameter_name(param)?;
@@ -185,16 +81,22 @@ pub(super) fn property_type(param: &TsParamProp) -> Option<&TsType> {
 pub(super) struct TypeValues(HashMap<Span, Expr>);
 
 impl TypeValues {
-  pub fn read(module: &Module, unresolved: SyntaxContext) -> Self {
-    let mut annotations = Annotations::default();
-    module.visit_with(&mut annotations);
+  pub fn read(module: &mut Module, unresolved: SyntaxContext) -> Self {
+    let annotations = read_annotations(module, unresolved);
     if annotations.found.is_empty() {
       return Self::default();
     }
+    let mut symbols = Symbols::new(&module.body, unresolved);
+    for (namespace, stmt) in &annotations.nested {
+      let block = namespace.and_then(|body| symbols.namespace_block(body));
+      symbols.block_locals(block.unwrap_or_default(), std::slice::from_ref(stmt));
+    }
+    let params = annotations.params.iter();
+    symbols.add_type_params(params.map(|(id, constraint)| (id.clone(), constraint.as_ref())));
     let mut serializer = Serializer {
+      annotations: &annotations,
       block: 0,
-      params: &annotations.params,
-      symbols: Symbols::new(&module.body, &annotations.nested, unresolved),
+      symbols,
     };
     let values = annotations.found.iter().map(|Annotation { namespace, ty }| {
       let block = namespace.and_then(|body| serializer.symbols.namespace_block(body));
@@ -212,8 +114,8 @@ impl TypeValues {
 }
 
 struct Serializer<'a> {
+  annotations: &'a Annotations,
   block: usize,
-  params: &'a HashMap<Id, Option<TsType>>,
   symbols: Symbols<'a>,
 }
 
@@ -284,31 +186,48 @@ impl<'a> Serializer<'a> {
   }
 
   fn reference(&mut self, ty: &'a TsType, name: &'a TsEntityName) -> Expr {
+    let root = entity_root(name);
+    let object = RuntimeType::Object;
+    if self.annotations.unknown.contains(&root.span.lo) {
+      return object.into_expr();
+    }
     if let TsEntityName::Ident(id) = name
-      && let Some(constraint) = self.params.get(&id.to_id())
+      && let Some(constraint) = self.annotations.params.get(&id.to_id())
     {
       // Only the constraint tells something about the values of a type parameter.
       let ty = constraint
         .as_ref()
         .map(|constraint| self.symbols.runtime_type(self.block, constraint));
       let is_primitive = |ty: &RuntimeType| !matches!(ty, RuntimeType::Array | RuntimeType::Function);
-      return ty.filter(is_primitive).unwrap_or(RuntimeType::Object).into_expr();
+      return ty.filter(is_primitive).unwrap_or(object).into_expr();
     }
+    let is_hidden = self.annotations.hidden.contains(&root.span.lo);
     match self.symbols.name_kind(self.block, name) {
-      NameKind::Class { is_ambient: false } => entity(name),
-      NameKind::Class { is_ambient: true } | NameKind::Unknown => checked(name),
+      NameKind::Class { is_ambient: false } if !is_hidden => entity(name),
+      NameKind::Class { is_ambient: true } | NameKind::Unknown if !is_hidden => checked(name),
       NameKind::Global => match name.as_ident().map(|id| &*id.sym) {
-        Some("Array" | "ReadonlyArray") => RuntimeType::Array.into_expr(),
+        Some(name) if let Some(ty) = library_type(name) => ty.into_expr(),
+        _ if is_hidden => object.into_expr(),
         Some("Boolean") => RuntimeType::Boolean.into_expr(),
         Some("Function") => RuntimeType::Function.into_expr(),
         Some("Number") => RuntimeType::Number.into_expr(),
         Some("String") => RuntimeType::String.into_expr(),
         // These are functions, but no constructors of the type.
-        Some("BigInt" | "Object" | "Symbol") => RuntimeType::Object.into_expr(),
+        Some("BigInt" | "Object" | "Symbol") => object.into_expr(),
         _ => checked(name),
       },
-      NameKind::Type => self.symbols.runtime_type(self.block, ty).into_expr(),
-      NameKind::TypeImport => RuntimeType::Object.into_expr(),
+      NameKind::Type => {
+        // `type A = InstanceType<typeof A>` belongs to a constant that creates objects.
+        if name.is_ident() && self.annotations.merged.contains(&root.span.lo) {
+          match self.symbols.is_constructor(root) {
+            Some(true) => return entity(name),
+            Some(false) => {}
+            None => return checked(name),
+          }
+        }
+        self.symbols.runtime_type(self.block, ty).into_expr()
+      }
+      NameKind::Class { .. } | NameKind::TypeImport | NameKind::Unknown => object.into_expr(),
     }
   }
 }
@@ -324,27 +243,58 @@ fn entity(name: &TsEntityName) -> Expr {
   }
 }
 
-/// `typeof A !== "undefined" && typeof A.B === "function" ? A.B : Object`. A name without a known declaration can be a type.
-fn checked(name: &TsEntityName) -> Expr {
-  let test = |name: &TsEntityName, op: BinaryOp, expected: &str| {
-    let ty = UnaryExpr {
-      span: DUMMY_SP,
-      op: UnaryOp::TypeOf,
-      arg: Box::new(entity(name)),
-    };
-    ty.make_bin(op, Str::from(expected))
+/// `value === "function" ? value : Object` for the type of a value.
+fn function_or_object(value: impl Fn() -> Expr) -> Expr {
+  let ty = UnaryExpr {
+    span: DUMMY_SP,
+    op: UnaryOp::TypeOf,
+    arg: Box::new(value()),
   };
-  let mut condition = test(name, BinaryOp::EqEqEq, "function");
-  let mut parent = name;
-  while let TsEntityName::TsQualifiedName(qualified) = parent {
-    parent = &qualified.left;
-    condition = test(parent, BinaryOp::NotEqEq, "undefined").make_bin(BinaryOp::LogicalAnd, condition);
-  }
   CondExpr {
     span: DUMMY_SP,
-    test: Box::new(condition),
-    cons: Box::new(entity(name)),
+    test: Box::new(ty.make_bin(BinaryOp::EqEqEq, Str::from("function"))),
+    cons: Box::new(value()),
     alt: Box::new(intrinsic("Object")),
   }
   .into()
+}
+
+/// `typeof A === "function" ? A : Object`, because a name without a known declaration can be a type. A getter for one of
+/// several names can have another result the next time, so the code reads each of them once:
+/// `((value) => typeof value === "function" ? value : Object)(typeof A !== "undefined" && A.B?.C)`.
+fn checked(name: &TsEntityName) -> Expr {
+  let mut names = vec![];
+  let mut root = name;
+  while let TsEntityName::TsQualifiedName(qualified) = root {
+    names.push(&qualified.right);
+    root = &qualified.left;
+  }
+  let Some(first) = names.pop() else {
+    return function_or_object(|| entity(name));
+  };
+  let mut value: Expr = entity(root).make_member(first.sym.clone().into()).into();
+  for name in names.into_iter().rev() {
+    value = OptChainExpr {
+      span: DUMMY_SP,
+      optional: true,
+      base: Box::new(OptChainBase::Member(value.make_member(name.sym.clone().into()))),
+    }
+    .into();
+  }
+  let ty = UnaryExpr {
+    span: DUMMY_SP,
+    op: UnaryOp::TypeOf,
+    arg: Box::new(entity(root)),
+  };
+  let is_defined = ty.make_bin(BinaryOp::NotEqEq, Str::from("undefined"));
+  let param = Ident::new_private("_value".into(), DUMMY_SP);
+  let function = ArrowExpr {
+    params: vec![param.clone().into()],
+    body: Box::new(ArrowFunctionBody::Expr(Box::new(function_or_object(|| {
+      param.clone().into()
+    })))),
+    ..Default::default()
+  };
+  let value = is_defined.make_bin(BinaryOp::LogicalAnd, value);
+  Expr::from(function).as_call(DUMMY_SP, vec![value.as_arg()])
 }

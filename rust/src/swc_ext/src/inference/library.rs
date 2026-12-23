@@ -22,10 +22,10 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, Field, IndexKeys, Kind, NumberKey, Property, Shape, Signature, function_member};
+use super::declarations::{Base, Field, Kind, MappedKeys, NumberKey, Property, Shape, Signature, function_member};
 use super::expressions::Context;
 use super::lists::Tail;
-use super::types::{Literal, Origin, Type, UniqueSymbol, is_numeric};
+use super::types::{Literal, Origin, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
 
 /// A global name that no declaration shadows.
@@ -85,7 +85,7 @@ impl<'a> Symbols<'a> {
       | "Reflect.setPrototypeOf"
       | "isFinite"
       | "isNaN" => Some(Type::boolean()),
-      "BigInt" => Some(Type::Other),
+      "BigInt" => Some(Type::BigInt),
       "Date"
       | "JSON.stringify"
       | "String"
@@ -215,7 +215,8 @@ impl<'a> Symbols<'a> {
       }
       (Type::Object(scope), Type::Number | Type::String) => {
         let shape = self.inference.shapes.get(scope)?;
-        let is_closed = shape.kind == Kind::Object && !shape.is_open && shape.index.is_none() && shape.bases.is_empty();
+        let is_closed =
+          shape.kind == Kind::Object && !shape.is_open && shape.indexes.is_empty() && shape.bases.is_empty();
         is_closed.then_some(Type::Any)
       }
       _ => None,
@@ -234,24 +235,37 @@ impl<'a> Symbols<'a> {
         Kind::Tuple if is_index => return Some(is_number || shape.names.contains_key(name)),
         _ => {}
       }
+      if let Some(MappedKeys::Known(keys)) = &shape.mapped {
+        let key = if is_number { Type::Number } else { Type::String };
+        let is_named = |ty: &Type| match ty {
+          Type::Literal(value, _) => value.is_number() == is_number && value.name().as_ref() == Some(name),
+          ty => *ty == key,
+        };
+        if keys.members().iter().any(is_named) {
+          return Some(true);
+        }
+        declared = declared.or(Some(false));
+        continue;
+      }
       if declared.is_none() && shape.names.contains_key(name) {
         declared = Some(match shape.numbers.get(name) {
+          Some(NumberKey::Both) => true,
           Some(NumberKey::Number) => is_number,
           Some(NumberKey::Unclear) => return None,
           None => !is_number,
         });
       }
-      let is_indexed = match self.read_index_keys(scope) {
-        Some(IndexKeys::MappedStrings) => !is_number,
-        Some(IndexKeys::Numbers) => is_number,
-        Some(IndexKeys::Strings) => true,
-        Some(_) => return None,
-        None => continue,
-      };
-      if is_indexed || declared == Some(true) {
+      self.read_indexes(scope);
+      let indexes = self.inference.shapes.get(&scope)?.indexes.clone();
+      if !indexes.others.is_empty() {
+        return None;
+      }
+      if indexes.strings.is_some() || is_number && indexes.numbers.is_some() || declared == Some(true) {
         return Some(true);
       }
-      declared = Some(false);
+      if !indexes.is_empty() {
+        declared = Some(false);
+      }
     }
     // Other names, e.g. the ones of an enum, are strings.
     Some(declared.unwrap_or(!is_number))
@@ -261,8 +275,9 @@ impl<'a> Symbols<'a> {
   /// because another object of the type can have more of them.
   fn values(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
-      Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
+      Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Any
+      | Type::BigInt
       | Type::Function(_)
       | Type::Literal(..)
       | Type::NonPrimitive
@@ -287,17 +302,13 @@ impl<'a> Symbols<'a> {
       let mut is_open = false;
       let mut numbers = None;
       for scope in self.lineage(scope) {
-        let keys = self.read_index_keys(scope);
+        self.read_indexes(scope);
         let shape = self.inference.shapes.get(&scope)?;
         is_open |= shape.is_open || shape.bases.iter().any(|(_, base)| matches!(base, Base::Unknown));
-        match keys {
-          Some(keys) if keys.has_strings() => {
-            let index = shape.index.clone()?;
-            return self.declaration(|symbols| symbols.field(index));
-          }
-          Some(IndexKeys::Numbers) if numbers.is_none() => numbers = shape.index.clone(),
-          _ => {}
+        if let Some(index) = shape.indexes.strings.clone() {
+          return self.declaration(|symbols| symbols.field(index));
         }
+        numbers = numbers.or_else(|| shape.indexes.numbers.clone());
       }
       if is_open {
         return None;
@@ -316,9 +327,17 @@ impl<'a> Symbols<'a> {
     if shape.is_open || !shape.bases.is_empty() || (shape.kind != Kind::Object && !is_enum) {
       return None;
     }
-    let (index, optionals) = (shape.index.clone(), shape.optionals.clone());
+    let optionals = shape.optionals.clone();
     let undefined = Type::fixed(Literal::Undefined);
-    let names: Vec<_> = shape.names.keys().cloned().collect();
+    let names: Vec<_> = shape
+      .names
+      .keys()
+      .filter(|name| !is_symbol_name(name))
+      .cloned()
+      .collect();
+    self.read_indexes(scope);
+    let indexes = self.inference.shapes.get(&scope)?.indexes.clone();
+
     let mut types = vec![];
     let mut has_undefined = false;
     for name in names {
@@ -330,12 +349,13 @@ impl<'a> Symbols<'a> {
         ty
       });
     }
-    if let Some(index) = index {
+    let others = indexes.others.into_iter().map(|(_, field)| field);
+    for index in indexes.strings.into_iter().chain(indexes.numbers).chain(others) {
       types.push(self.declaration(|symbols| symbols.field(index)));
     }
     if is_enum {
       // The object of an enum also has the names of its numbers.
-      let is_number = |ty: &Type| matches!(ty, Type::Literal(Literal::Number(_), _) | Type::Number);
+      let is_number = |ty: &Type| matches!(ty, Type::Literal(value, _) if value.is_number());
       if types.iter().flatten().any(is_number) {
         types.push(Some(Type::String));
       }
@@ -687,17 +707,26 @@ impl<'a> Symbols<'a> {
 
   /// A member of a value that is no object, or of any value for the type `object`.
   pub(super) fn apparent_member(&mut self, ty: &Type, name: &Atom) -> Property {
-    let base = ty.base();
+    let base = match ty.plain() {
+      Type::Literal(value, _) if value.is_number() => Type::Number,
+      ty => ty.base(),
+    };
     let is_member = match (&base, ty) {
       (Type::Function(_), _) => {
         return match function_member(name) {
           Some(ty) => Property::Known(ty),
           None if is_object_member(name) => Property::Known(self.object_member(name)),
           None if is_function_member(name) => Property::Known(Type::Other),
+          // Each function has a member for `Symbol.hasInstance`.
+          None if is_symbol_name(name) => Property::Unknown,
           None => Property::Missing,
         };
       }
-      (Type::Number, _) | (_, Type::Literal(Literal::Number(_), _)) => is_number_member(name),
+      // The library declares some of them, depending on its version.
+      (Type::BigInt | Type::String | Type::Symbol, _) if is_symbol_name(name) => return Property::Unknown,
+      (Type::BigInt, _) => matches!(name.as_str(), "toLocaleString" | "toString" | "valueOf") || is_object_member(name),
+      (Type::Number, _) => is_number_member(name),
+      (_, Type::Literal(value, _)) if value.is_number() => is_number_member(name),
       (Type::String, _) | (_, Type::Literal(Literal::String(_), _)) => is_string_member(name),
       // The members of these depend on the version of the library.
       (Type::Symbol, _) if name == "description" => return Property::Unknown,
@@ -705,6 +734,9 @@ impl<'a> Symbols<'a> {
     };
     if !is_member {
       return Property::Missing;
+    }
+    if is_recent(name) {
+      return Property::Unknown;
     }
     Property::Known(match name.as_str() {
       "length" => Type::Number,
@@ -725,16 +757,10 @@ pub(super) fn has_own_member(ty: &Type, name: &str) -> bool {
     // The type of a function has only its signature.
     _ if matches!(base, Type::Function(_)) => false,
     "constructor" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" => false,
-    "toLocaleString" => base == Type::Number,
+    "toLocaleString" => matches!(base, Type::BigInt | Type::Number),
     "toString" => !is_boolean,
     _ => true,
   }
-}
-
-/// The type of the values that a number names, e.g. a character of a string.
-pub(super) fn primitive_index(ty: &Type) -> Option<Type> {
-  let is_string = matches!(ty.plain(), Type::Literal(Literal::String(_), _) | Type::String);
-  is_string.then_some(Type::String)
 }
 
 /// Whether all members of a union are of one kind. The other ones do not combine to the type of a type parameter.
@@ -791,6 +817,14 @@ pub(super) fn is_object_member(name: &str) -> bool {
       | "toLocaleString"
       | "toString"
       | "valueOf"
+  )
+}
+
+/// Whether only libraries after ES2022 have a member of arrays or strings with this name.
+pub(super) fn is_recent(name: &str) -> bool {
+  matches!(
+    name,
+    "findLast" | "findLastIndex" | "isWellFormed" | "toReversed" | "toSorted" | "toSpliced" | "toWellFormed" | "with"
   )
 }
 

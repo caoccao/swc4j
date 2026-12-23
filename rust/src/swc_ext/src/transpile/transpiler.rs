@@ -36,6 +36,7 @@ use swc_ecma_transforms_typescript::typescript;
 use swc_ecma_utils::is_maybe_branch_directive;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type, visit_mut_pass};
 
+use super::key_annotations::KeyAnnotations;
 use super::output_syntax::{LetParens, Output};
 use super::static_awaits::StaticAwaits;
 use super::{
@@ -44,7 +45,7 @@ use super::{
 use crate::decorators::{AmbientDecorators, unsupported_decorators};
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
-use crate::emit_comments::{annotated_positions, is_key_annotation, is_string_annotation, place_annotations};
+use crate::emit_comments::{annotated_positions, place_annotations};
 use crate::emit_literals::{BaseClassParens, prepare_for_emit};
 use crate::parse::{Marks, ParsedSourceInner};
 use crate::{MediaType, ParsedSource};
@@ -604,13 +605,14 @@ fn run_passes(
     _ => None,
   };
   if options.decorators != DecoratorsTranspileOption::None {
-    for (span, message) in unsupported_decorators(&module, legacy_decorators.is_some()) {
+    for (span, message) in unsupported_decorators(&module, legacy_decorators.is_some(), unresolved) {
       HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
     }
   }
+  let key_annotations = KeyAnnotations::new(annotations, comments);
   let legacy_keys = legacy_decorators.map(|emit_metadata| {
     module.visit_mut_with(&mut AmbientDecorators::default());
-    super::legacy_decorators::collect(&mut module, emit_metadata, unresolved)
+    super::legacy_decorators::collect(&mut module, emit_metadata, &key_annotations, unresolved)
   });
   let mut program = Program::Module(module);
   let module = program.as_mut_module().unwrap();
@@ -796,14 +798,8 @@ fn run_passes(
     if legacy_keys.is_none() {
       super::output_syntax::check_lowered_classes(&program, is_strict, source)?;
     }
-    let positions = |is_known: fn(&Comment) -> bool| {
-      let annotations = annotations.iter().filter(|(comment, _)| is_known(comment));
-      annotations.filter_map(|(_, pos)| *pos).collect()
-    };
     let settings = super::es_decorators::Settings {
-      annotated: positions(is_key_annotation),
-      annotated_strings: positions(is_string_annotation),
-      comments: comments.clone(),
+      annotations: key_annotations,
       evaluated: host_names.evaluated().clone(),
       is_module: is_strict,
       legacy_keys,

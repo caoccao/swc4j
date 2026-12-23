@@ -34,13 +34,14 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::builder::Declaration;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
+use super::indexes::{IndexKey, Indexes};
 use super::lists::Tail;
 use super::narrowing::FINAL;
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
 /// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
-const MAX_KEY_LENGTH: usize = 1000;
+pub(super) const MAX_KEY_LENGTH: usize = 1000;
 /// References to later declarations nest. Earlier ones are already known.
 const MAX_DEPTH: usize = 20;
 /// An expression that nests deeper has an unknown type, so that the stack does not overflow.
@@ -131,6 +132,13 @@ impl<'a> FunctionBody<'a> {
     }
   }
 
+  /// The type of `this` that a function declares. See `Signature`.
+  fn receiver(self) -> Option<Option<&'a TsType>> {
+    let Self::Function(function) = self else { return None };
+    let annotation = function.this_param.as_ref()?.type_ann.as_ref();
+    Some(annotation.map(|annotation| &*annotation.type_ann))
+  }
+
   pub fn return_type(self) -> Option<&'a TsType> {
     let annotation = match self {
       Self::Arrow(arrow) => &arrow.return_type,
@@ -214,8 +222,25 @@ pub(crate) struct Signature<'a> {
   /// Whether it belongs to a method, whose parameters TypeScript compares in both directions.
   pub is_method: bool,
   pub params: Vec<Parameter<'a>>,
+  /// The type of `this`, which is no argument, if the signature declares it.
+  pub receiver: Option<Option<&'a TsType>>,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
+}
+
+impl<'a> Signature<'a> {
+  /// The same signature with the parameters of a type.
+  pub fn with_params(mut self, params: &'a [TsFnParam]) -> Self {
+    for param in params {
+      let param = Parameter::of_type(param);
+      if param.name.as_ref().is_some_and(|name| name == "this") {
+        self.receiver = Some(param.annotation);
+      } else {
+        self.params.push(param);
+      }
+    }
+    self
+  }
 }
 
 /// A member of an object. Its type is inferred when it is needed.
@@ -330,29 +355,19 @@ pub(crate) enum Kind {
   Tuple,
 }
 
-/// The names that an index signature covers.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(crate) enum IndexKeys<'a> {
-  /// The type in the signature.
-  Annotated(usize, &'a TsType),
-  /// The strings of a mapped type such as `Record<string, 1>`. Its `keyof` has no numbers, unlike the one of a signature.
-  MappedStrings,
-  Numbers,
-  /// Some strings, e.g. the ones of a template literal type.
-  SomeStrings,
-  #[default]
-  Strings,
-}
-
-impl IndexKeys<'_> {
-  pub fn has_strings(self) -> bool {
-    matches!(self, Self::MappedStrings | Self::Strings)
-  }
+/// The type that `keyof` gives for a mapped type, which is the one of its keys.
+#[derive(Clone)]
+pub(crate) enum MappedKeys {
+  /// The keys of another object.
+  Of(usize),
+  Known(Type),
 }
 
 /// The name of a property that a number declares.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum NumberKey {
+  /// A mapped type has the number and the string.
+  Both,
   Number,
   /// The number becomes a string if a spread or a rest element changes whether the property is `readonly`.
   Unclear,
@@ -370,10 +385,8 @@ pub(crate) struct Shape<'a> {
   pub constructs: Vec<usize>,
   /// The union of all elements of an array or a tuple.
   pub element: Option<Option<Type>>,
-  /// The type of a member with any other name.
-  pub index: Option<Field<'a>>,
-  /// The names that the index signature covers.
-  pub index_keys: IndexKeys<'a>,
+  /// The types of the members with other names.
+  pub indexes: Indexes<'a>,
   /// Whether the class has members such as `#a`. Only an object of this class has its type.
   pub has_private_names: bool,
   /// Whether it is the type of the objects of a class.
@@ -383,10 +396,15 @@ pub(crate) struct Shape<'a> {
   pub kind: Kind,
   /// Whether it belongs to an interface, which declares each of its members.
   pub is_interface: bool,
-  /// Whether it is a type with the name `Record`.
-  pub is_record: bool,
+  /// Whether it is an intersection with the type `object`, which no primitive value has.
+  pub is_nonprimitive: bool,
   /// Whether nothing can change the elements of an array or a tuple.
   pub is_readonly: bool,
+  /// Whether it is a mapped type with `?`, which accepts an empty object.
+  pub is_partial: bool,
+  /// The keys, if it is a mapped type.
+  pub mapped: Option<MappedKeys>,
+  /// The members. The name of one with a symbol comes from `UniqueSymbol::name`.
   pub names: BTreeMap<Atom, Field<'a>>,
   /// The members of a class that not all code can use.
   pub hidden: BTreeMap<Atom, Visibility>,
@@ -396,8 +414,8 @@ pub(crate) struct Shape<'a> {
   pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
-  /// The names of the members that are symbols.
-  pub symbols: Vec<Type>,
+  /// The type of the values if it is a type with the name `Record`. The inner option is an unknown type.
+  pub record: Option<Option<Type>>,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Tail>,
 }
@@ -449,41 +467,34 @@ impl<'a> Shape<'a> {
     }
   }
 
-  pub fn add_index(&mut self, block: usize, signature: &'a TsIndexSignature) {
-    if has_symbol_key(signature) {
-      self.symbols.push(Type::Symbol);
-      return;
-    }
-    let annotation = signature.type_ann.as_ref().map(|annotation| &*annotation.type_ann);
-    let keys = index_annotation(signature);
-    let is_number =
-      |keys: &TsType| matches!(keys, TsType::TsKeywordType(keys) if keys.kind == TsKeywordTypeKind::TsNumberKeyword);
-    if self.index.is_some() {
-      // An object can have several of them. The one for strings also covers the numbers.
-      self.is_open = true;
-      if keys.is_some_and(is_number) {
-        return;
+  /// Adds the member of a mapped type for a key, which can also be an index signature. Returns the name of a property, or
+  /// nothing if the key is not known.
+  pub fn insert_key(&mut self, key: &Type, field: Field<'a>) -> Option<Option<Atom>> {
+    let (name, number) = match key {
+      Type::Literal(value, _) if let Some(name) = value.name() => {
+        (name, value.is_number().then_some(NumberKey::Number))
       }
-    }
-    self.index = Some(Field::Mapped(block, annotation, false));
-    if let Some(keys) = keys {
-      self.index_keys = IndexKeys::Annotated(block, keys);
-    }
-  }
-
-  /// The type of all members that `string` or `number` name. A signature for strings also covers the numbers.
-  pub fn set_index(&mut self, keys: &Type, field: Field<'a>) {
-    let is_number = *keys == Type::Number;
-    let has_strings = self.index.is_some() && self.index_keys.has_strings();
-    let has_numbers = self.index.is_some() && self.index_keys == IndexKeys::Numbers;
-    self.index_keys = match (is_number, *keys == Type::Any || has_numbers || has_strings) {
-      (true, false) => IndexKeys::Numbers,
-      (false, false) => IndexKeys::MappedStrings,
-      _ => IndexKeys::Strings,
+      Type::Literal(value, _) if value.is_number() => {
+        self.indexes.insert(&Type::Number, &field);
+        return Some(None);
+      }
+      Type::Unique(symbol) => (symbol.name(), None),
+      Type::Any | Type::Number | Type::String | Type::Symbol | Type::Template(_) => {
+        self.indexes.insert(key, &field);
+        return Some(None);
+      }
+      // TypeScript finds no name in such a type.
+      Type::Literal(..) | Type::Opaque(_) => return Some(None),
+      _ => return None,
     };
-    if !is_number || !has_strings {
-      self.index = Some(field);
+    let is_known = self.names.contains_key(&name);
+    if is_known && self.numbers.contains_key(&name) != number.is_some() {
+      self.declare_key(&name, Some(NumberKey::Both));
+    } else if !is_known {
+      self.declare_key(&name, number);
     }
+    self.names.insert(name.clone(), field);
+    Some(Some(name))
   }
 
   /// Add a member with everything that its declaration says about it.
@@ -530,21 +541,8 @@ impl<'a> Shape<'a> {
   }
 }
 
-fn index_annotation(signature: &TsIndexSignature) -> Option<&TsType> {
-  match signature.params.first() {
-    Some(TsFnParam::Ident(id)) => id.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
-    _ => None,
-  }
-}
-
-fn has_symbol_key(signature: &TsIndexSignature) -> bool {
-  index_annotation(signature).is_some_and(|annotation| {
-    matches!(annotation, TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsSymbolKeyword)
-  })
-}
-
 fn is_number_literal(ty: &Type) -> bool {
-  matches!(ty.plain(), Type::Literal(Literal::Number(_), _))
+  matches!(ty.plain(), Type::Literal(value, _) if value.is_number())
 }
 
 /// What a result belongs to.
@@ -569,6 +567,14 @@ enum Unread<'a> {
   Base(usize, Base<'a>),
   Field(Field<'a>),
   None,
+}
+
+/// A declaration of an enum.
+#[derive(Clone, Copy)]
+struct Enumeration<'a> {
+  block: usize,
+  decl: &'a TsEnumDecl,
+  is_ambient: bool,
 }
 
 /// A generic type and its arguments.
@@ -601,13 +607,17 @@ pub(crate) struct Inference<'a> {
   assigned: HashMap<Node, Option<Type>>,
   /// The checked types of the conditional types around some scopes.
   pub(super) checked: HashMap<usize, Type>,
+  /// The constraints of the type parameters, for the metadata of decorators.
+  pub(super) constraints: HashMap<Id, &'a TsType>,
+  /// The constructors of the types in the metadata of decorators.
+  pub(super) runtime_types: HashMap<(usize, usize), super::metadata::RuntimeType>,
   /// The type parameters such as `const T`, and whether an array for one of them can change.
   pub(super) const_params: HashMap<Id, bool>,
   depth: usize,
   /// The scope of the type `{}`.
   pub(super) empty_object: Option<usize>,
   enum_members: HashMap<usize, Vec<Type>>,
-  enums: HashMap<usize, Vec<(usize, &'a TsEnumDecl)>>,
+  enums: HashMap<usize, Vec<Enumeration<'a>>>,
   /// The enum whose initializers are being read.
   enumeration: Option<usize>,
   folded: HashMap<Id, Option<Literal>>,
@@ -619,6 +629,8 @@ pub(crate) struct Inference<'a> {
   is_exhausted: bool,
   /// Whether something nests too deeply in the current declaration.
   is_too_deep: bool,
+  /// The generic types with an argument that is not known. The same one can stand for different types.
+  pub(super) unclear: HashSet<Type>,
   nesting: usize,
   /// The types of the parts of a destructured value.
   parts: HashMap<usize, HashMap<usize, Option<Type>>>,
@@ -645,28 +657,32 @@ impl<'a> Inference<'a> {
     for member in members {
       let (key, computed) = match member {
         TsTypeElement::TsCallSignatureDecl(call) => {
-          shape.calls.push(self.add_signature(Signature {
+          let signature = Signature {
             block,
             annotation: call.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
-            params: call.params.iter().map(Parameter::of_type).collect(),
             type_params: call.type_params.as_deref(),
             ..Default::default()
-          }));
+          };
+          shape
+            .calls
+            .push(self.add_signature(signature.with_params(&call.params)));
           continue;
         }
         TsTypeElement::TsConstructSignatureDecl(construct) => {
-          shape.constructs.push(self.add_signature(Signature {
+          let signature = Signature {
             block,
             annotation: construct.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
-            params: construct.params.iter().map(Parameter::of_type).collect(),
             type_params: construct.type_params.as_deref(),
             ..Default::default()
-          }));
+          };
+          shape
+            .constructs
+            .push(self.add_signature(signature.with_params(&construct.params)));
           continue;
         }
         TsTypeElement::TsGetterSignature(getter) => (&getter.key, getter.computed),
         TsTypeElement::TsIndexSignature(signature) => {
-          shape.add_index(block, signature);
+          shape.indexes.add_signature(block, signature);
           continue;
         }
         TsTypeElement::TsMethodSignature(method) => (&method.key, method.computed),
@@ -701,6 +717,7 @@ impl<'a> Inference<'a> {
       annotation: function.return_type(),
       body: function.has_body().then_some(function),
       params: function.params().into_iter().map(Parameter::new).collect(),
+      receiver: function.receiver(),
       type_params: function.type_params(),
       result: function.is_deferred().then_some(Some(Type::Other)),
       ..Default::default()
@@ -714,8 +731,15 @@ impl<'a> Inference<'a> {
     self.functions[function].annotation
   }
 
-  pub fn enumeration(&mut self, block: usize, scope: usize, enumeration: &'a TsEnumDecl) {
-    self.enums.entry(scope).or_default().push((block, enumeration));
+  /// `is_ambient` tells that the code around the enum only declares it.
+  pub fn enumeration(&mut self, block: usize, scope: usize, decl: &'a TsEnumDecl, is_ambient: bool) {
+    let is_ambient = is_ambient || decl.declare;
+    let enumeration = Enumeration {
+      block,
+      decl,
+      is_ambient,
+    };
+    self.enums.entry(scope).or_default().push(enumeration);
   }
 
   /// Whether a scope belongs to an enum.
@@ -809,7 +833,7 @@ impl<'a> Inference<'a> {
   /// Whether two enums have the same name and the same members, so that TypeScript treats them alike.
   pub(super) fn is_similar_enum(&self, first: usize, second: usize) -> bool {
     let name = |scope| {
-      let (_, enumeration) = self.enums.get(&scope)?.first()?;
+      let enumeration = self.enums.get(&scope)?.first()?.decl;
       (!enumeration.is_const).then_some(&enumeration.id.sym)
     };
     let (Some(from), Some(to)) = (self.shapes.get(&first), self.shapes.get(&second)) else {
@@ -822,8 +846,14 @@ impl<'a> Inference<'a> {
     name(first).is_some()
       && name(first) == name(second)
       && from.names.iter().all(|(name, field)| {
-        let expected = value(to.names.get(name));
-        expected.is_some() && expected == value(Some(field))
+        let (Some(expected), Some(value)) = (value(to.names.get(name)), value(Some(field))) else {
+          return false;
+        };
+        // A number that is not known can be the same.
+        let is_computed = [&expected, &value]
+          .iter()
+          .any(|value| matches!(value, Literal::Computed(_)));
+        expected == value || is_computed && expected.is_number() && value.is_number()
       })
   }
 
@@ -1014,13 +1044,13 @@ impl<'a> Symbols<'a> {
 
   /// The signature of a function type.
   pub(super) fn function_signature(&mut self, block: usize, function: &'a TsFnType) -> usize {
-    self.inference.add_signature(Signature {
+    let signature = Signature {
       block,
       annotation: Some(&function.type_ann.type_ann),
-      params: function.params.iter().map(Parameter::of_type).collect(),
       type_params: function.type_params.as_deref(),
       ..Default::default()
-    })
+    };
+    self.inference.add_signature(signature.with_params(&function.params))
   }
 
   /// The value of a constant without a type annotation.
@@ -1234,20 +1264,44 @@ impl<'a> Symbols<'a> {
 
   /// The type of a constant with a new symbol, e.g. `const s = Symbol()`. No other declaration has it.
   fn own_symbol(&mut self, block: usize, value: &'a Expr, ty: Option<Type>) -> Option<Type> {
-    if ty == Some(Type::Symbol)
-      && let Expr::Call(call) = value.unwrap_parens()
-      && let Callee::Expr(callee) = &call.callee
-      && matches!(self.expression_type(block, callee), Some(Type::Global(name)) if name == "Symbol")
-    {
-      return Some(Type::Unique(UniqueSymbol::Declared(address(call))));
+    match self.new_symbol(block, value) {
+      Some(symbol) => Some(Type::Unique(symbol)),
+      None => ty,
     }
-    ty
+  }
+
+  /// The symbol of a call `Symbol()` or `Symbol.for()`. As in TypeScript, only these names of the function count, and only
+  /// parentheses can be around the call.
+  fn new_symbol(&mut self, block: usize, value: &'a Expr) -> Option<UniqueSymbol> {
+    let value = value.unwrap_parens();
+    let mut callee = match value {
+      Expr::Call(CallExpr {
+        callee: Callee::Expr(callee),
+        ..
+      }) => &**callee,
+      Expr::OptChain(chain) => &*chain.base.as_call()?.callee,
+      _ => return None,
+    };
+    let member = match callee {
+      Expr::Member(member) => Some(member),
+      Expr::OptChain(chain) => chain.base.as_member(),
+      _ => None,
+    };
+    if let Some(member) = member {
+      if !matches!(&member.prop, MemberProp::Ident(name) if name.sym == "for") {
+        return None;
+      }
+      callee = &member.obj;
+    }
+    let is_global = matches!(callee, Expr::Ident(id) if id.sym == "Symbol")
+      && matches!(self.expression_type(block, callee), Some(Type::Global(name)) if name == "Symbol");
+    is_global.then(|| UniqueSymbol::Declared(address(value)))
   }
 
   /// Whether the first value of a constant creates a symbol.
   fn is_own_symbol(&self, id: &Ident, symbol: &UniqueSymbol) -> bool {
     match self.variable_of(&id.to_id()).map(|variable| variable.value) {
-      Some(Value::Expr(Expr::Call(call))) => *symbol == UniqueSymbol::Declared(address(call)),
+      Some(Value::Expr(value)) => *symbol == UniqueSymbol::Declared(address(value.unwrap_parens())),
       _ => false,
     }
   }
@@ -1416,11 +1470,12 @@ impl<'a> Symbols<'a> {
         Type::union(types)
       }
       ty if ty.is_nullish() => None,
-      ty @ (Type::Literal(..) | Type::Number | Type::String) => {
+      ty @ (Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => {
         let base = ty.base();
         Some(self.primitive_member(&base, name))
       }
-      Type::Enum(_)
+      Type::BigInt
+      | Type::Enum(_)
       | Type::Method(..)
       | Type::NonPrimitive
       | Type::Opaque(_)
@@ -1511,6 +1566,11 @@ impl<'a> Symbols<'a> {
     object
   }
 
+  pub(super) fn is_intersection(&self, scope: usize) -> bool {
+    let shape = self.inference.shapes.get(&scope);
+    shape.is_some_and(|shape| shape.kind == Kind::Intersection)
+  }
+
   /// All objects that describe the parts of an intersection.
   pub(super) fn parts(&self, scope: usize) -> Vec<usize> {
     match self.inference.shapes.get(&scope) {
@@ -1531,6 +1591,7 @@ impl<'a> Symbols<'a> {
     let mut visited = HashSet::new();
     let mut is_closed = true;
     let mut is_callable = false;
+    let mut has_index = false;
     while let Some(scope) = scopes.pop() {
       if visited.len() == MAX_TYPES {
         return Property::Unknown;
@@ -1549,10 +1610,7 @@ impl<'a> Symbols<'a> {
       if shape.is_open {
         return Property::Unknown;
       }
-      if let Some(index) = shape.index.clone() {
-        let ty = self.declaration(|symbols| symbols.field(index));
-        return ty.map_or(Property::Unknown, Property::Known);
-      }
+      has_index |= !shape.indexes.is_empty() || self.inference.is_enum(scope);
       if shape.kind == Kind::Intersection {
         return self.shared_property(scope, name);
       }
@@ -1562,6 +1620,12 @@ impl<'a> Symbols<'a> {
           return Property::Unknown;
         };
         scopes.push(base);
+      }
+    }
+    if has_index {
+      match self.index_type(scope, IndexKey::of(name)) {
+        Property::Missing => {}
+        property => return property,
       }
     }
     if is_callable && super::library::is_function_member(name) {
@@ -1578,30 +1642,54 @@ impl<'a> Symbols<'a> {
 
   /// The type of a property that an object declares by its name, not by an index signature or as an element of an array.
   pub(super) fn explicit_property(&mut self, scope: usize, name: &Atom) -> Property {
-    if self.parts(scope).len() > 1 {
-      return self.combined_property(scope, name, Self::explicit_property);
+    if self.is_intersection(scope) {
+      return match self.combined_property(scope, name, Self::own_explicit_property) {
+        Property::Missing => self.combined_property(scope, name, Self::explicit_property),
+        property => property,
+      };
     }
     let is_index = is_numeric(name);
     let mut is_indexed = false;
+    let mut is_declared = false;
     for scope in self.lineage(scope) {
       let Some(shape) = self.inference.shapes.get(&scope) else {
+        is_declared = true;
         continue;
       };
       if shape.names.contains_key(name) {
         return self.find_property(scope, name);
       }
-      is_indexed |= shape.index.is_some() || (is_index && shape.is_list());
+      is_indexed |= !shape.indexes.is_empty() || self.inference.is_enum(scope) || (is_index && shape.is_list());
+      is_declared |= Self::built_in_member(shape, scope, name).is_some();
     }
     if is_indexed {
+      return Property::Missing;
+    }
+    match self.find_property(scope, name) {
+      // This is a member of all objects.
+      Property::Known(_) if !is_declared && super::library::is_object_member(name) => Property::Missing,
+      property => property,
+    }
+  }
+
+  /// The same without the members that all functions have.
+  fn own_explicit_property(&mut self, scope: usize, name: &Atom) -> Property {
+    let is_inherited = super::library::is_function_member(name) && !self.is_intersection(scope) && {
+      let scopes = self.lineage(scope);
+      let mut shapes = scopes.iter().map(|scope| self.inference.shapes.get(scope));
+      shapes
+        .all(|shape| shape.is_some_and(|shape| !shape.is_list() && !shape.is_open && !shape.names.contains_key(name)))
+    };
+    if is_inherited {
       Property::Missing
     } else {
-      self.find_property(scope, name)
+      self.explicit_property(scope, name)
     }
   }
 
   /// A member of an intersection has all types that its parts give it. An index only counts if no part has its name.
   fn shared_property(&mut self, scope: usize, name: &Atom) -> Property {
-    match self.combined_property(scope, name, Self::explicit_property) {
+    match self.explicit_property(scope, name) {
       Property::Missing => self.combined_property(scope, name, Self::find_property),
       property => property,
     }
@@ -1613,26 +1701,26 @@ impl<'a> Symbols<'a> {
     name: &Atom,
     find: impl Fn(&mut Self, usize, &Atom) -> Property,
   ) -> Property {
-    let mut shared: Option<Type> = None;
+    let mut types: Vec<Type> = vec![];
     for part in self.parts(scope) {
       match find(self, part, name) {
-        Property::Known(ty) => {
-          let ty = match shared {
-            // A call uses the first of several methods, but one of the arrays can be `readonly`.
-            Some(known @ Type::Method(..)) if matches!(ty, Type::Method(..)) => {
-              (!super::library::is_mutating(name)).then_some(known)
-            }
-            Some(known) => self.intersection([Some(known), Some(ty)]),
-            None => Some(ty),
-          };
-          let Some(ty) = ty else { return Property::Unknown };
-          shared = Some(ty);
+        // A call uses the first of several methods, but one of the arrays can be `readonly`.
+        Property::Known(Type::Method(..)) if types.iter().any(|ty| matches!(ty, Type::Method(..))) => {
+          if super::library::is_mutating(name) {
+            return Property::Unknown;
+          }
         }
+        Property::Known(ty) => types.push(ty),
         Property::Missing => {}
         Property::Unknown => return Property::Unknown,
       }
     }
-    shared.map_or(Property::Missing, Property::Known)
+    if types.len() < 2 {
+      return types.pop().map_or(Property::Missing, Property::Known);
+    }
+    // All of them together tell whether they exclude each other.
+    let ty = self.intersection(types.into_iter().map(Some));
+    ty.map_or(Property::Unknown, Property::Known)
   }
 
   pub(super) fn property(&mut self, scope: usize, name: &Atom) -> Option<Type> {
@@ -1657,15 +1745,14 @@ impl<'a> Symbols<'a> {
         return;
       };
       match names {
+        Some((Names::None, Some(Type::Unique(symbol)))) => shape.declare(symbol.name(), field),
         Some((Names::Known(name), ty)) => {
           if ty.is_some_and(|ty| is_number_literal(&ty)) {
             shape.numbers.insert(name.clone(), NumberKey::Number);
           }
           shape.declare(name, field);
         }
-        Some((Names::None, ty)) => shape
-          .symbols
-          .extend(ty.filter(|ty| matches!(ty, Type::Symbol | Type::Unique(_)))),
+        Some((Names::None, _)) => {}
         _ => shape.is_open = true,
       }
     }
@@ -1697,6 +1784,7 @@ impl<'a> Symbols<'a> {
                 annotation: body.return_type(),
                 body: body.has_body().then_some(body),
                 params: body.params().into_iter().map(Parameter::new).collect(),
+                receiver: body.receiver(),
                 type_params: body.type_params(),
                 result: body.is_deferred().then_some(Some(Type::Other)),
                 ..Default::default()
@@ -1718,8 +1806,12 @@ impl<'a> Symbols<'a> {
         }
         let ty = self.expression_type(block, value?)?;
         match (&ty, member) {
-          (Type::Symbol, ClassMember::ClassProp(prop)) if readonly && prop.is_static => {
-            self.own_symbol(block, value?, Some(ty))
+          (_, ClassMember::ClassProp(prop))
+            if readonly
+              && prop.is_static
+              && let Some(symbol) = self.new_symbol(block, value?) =>
+          {
+            Some(Type::Unique(symbol))
           }
           (Type::Unique(_), _) => Some(Type::Symbol),
           _ => Some(if readonly { ty } else { ty.widen() }),
@@ -1758,14 +1850,14 @@ impl<'a> Symbols<'a> {
       Field::Signature(block, member) => match member {
         TsTypeElement::TsGetterSignature(getter) => self.type_of(block, &getter.type_ann.as_ref()?.type_ann),
         TsTypeElement::TsMethodSignature(method) => {
-          let function = self.inference.add_signature(Signature {
+          let signature = Signature {
             block,
             annotation: method.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
             is_method: true,
-            params: method.params.iter().map(Parameter::of_type).collect(),
             type_params: method.type_params.as_deref(),
             ..Default::default()
-          });
+          };
+          let function = self.inference.add_signature(signature.with_params(&method.params));
           optional(Some(Type::Function(function)), method.optional)
         }
         TsTypeElement::TsPropertySignature(prop) => {
@@ -1797,8 +1889,7 @@ impl<'a> Symbols<'a> {
     let shape = self.copyable_shape(*scope)?;
     let names = shape.names.iter().filter(|(name, _)| includes(name));
     let shape = Shape {
-      index: shape.index.clone(),
-      index_keys: shape.index_keys,
+      indexes: shape.indexes.clone(),
       is_open: shape.is_open,
       numbers: shape
         .numbers
@@ -1807,7 +1898,6 @@ impl<'a> Symbols<'a> {
         .collect(),
       names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
       optionals: shape.optionals.clone(),
-      symbols: shape.symbols.clone(),
       ..Shape::object()
     };
     Some(self.shape(shape))
@@ -1822,7 +1912,7 @@ impl<'a> Symbols<'a> {
     let Some(source) = source else {
       return shape.invalidate();
     };
-    let is_open = source.is_open || source.index.is_some();
+    let is_open = source.is_open || !source.indexes.is_empty();
     let fields: Vec<_> = source
       .names
       .iter()
@@ -1864,7 +1954,7 @@ impl<'a> Symbols<'a> {
       return Type::union(types);
     }
     match ty {
-      Type::Literal(Literal::String(_), _) | Type::String => Some(Type::String),
+      Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => Some(Type::String),
       ty => self.member(ty, &index.to_string().into()),
     }
   }
@@ -1873,7 +1963,7 @@ impl<'a> Symbols<'a> {
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
       Type::Any | Type::Auto => return Some(Type::Any),
-      Type::Literal(Literal::String(_), _) | Type::String => return Some(Type::String),
+      Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Object(scope) => *scope,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.element(ty)).collect();
@@ -1945,29 +2035,34 @@ impl<'a> Symbols<'a> {
     self.declaration(|symbols| {
       let parent = symbols.inference.enumeration.replace(scope);
       let mut values = HashSet::new();
-      for (block, enumeration) in enums {
+      for enumeration in enums {
+        let decl = enumeration.decl;
+        let has_numbers = !enumeration.is_ambient || decl.is_const;
         let mut next = Some(0.0);
-        for member in &enumeration.members {
+        for member in &decl.members {
           let value = match member.init.as_deref() {
-            Some(init) => symbols.fold(block, init),
-            None => next.map(Literal::number),
+            Some(init) => symbols.fold(enumeration.block, init),
+            // Other code can give the members of a declared enum any numbers.
+            None => next.filter(|_| has_numbers).map(Literal::number),
           };
           next = match value {
             Some(Literal::Number(value)) => Some(value.0 + 1.0),
             _ => None,
           };
+          let name = enum_member_name(member);
+          let value = value.unwrap_or_else(|| Literal::Computed(name.clone()));
           // Members with the same value have the same type.
           let is_new = values.insert(value.clone());
           let origin = Origin::Member {
             owner: scope,
             fresh: true,
           };
-          let ty = value.map_or(Type::Number, |value| Type::Literal(value, origin));
+          let ty = Type::Literal(value, origin);
           if is_new {
             members.push(ty.clone().fix());
           }
           if let Some(shape) = symbols.inference.shapes.get_mut(&scope) {
-            shape.names.insert(enum_member_name(member), Field::Known(Some(ty)));
+            shape.names.insert(name, Field::Known(Some(ty)));
           }
         }
       }
@@ -2001,7 +2096,7 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Num(value)) => Literal::number(value.value),
       Expr::Lit(Lit::Str(value)) => Literal::String(value.value.to_atom_lossy().into_owned()),
       expr @ Expr::Member(_) => match self.expression_type(block, expr)? {
-        Type::Literal(value, Origin::Member { .. }) => value,
+        Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => value,
         _ => return None,
       },
       Expr::Tpl(template) => {
@@ -2033,7 +2128,7 @@ impl<'a> Symbols<'a> {
       && let Some(Field::Known(ty)) = self.inference.shapes.get(&scope)?.names.get(&id.sym)
     {
       return match ty {
-        Some(Type::Literal(value, _)) => Some(value.clone()),
+        Some(Type::Literal(value, _)) => Some(value.clone()).filter(|value| value.name().is_some()),
         _ => None,
       };
     }
@@ -2078,6 +2173,7 @@ impl<'a> Symbols<'a> {
     };
     match members.as_slice() {
       [Type::Parameter(_)] => Names::Unknown,
+      [ty] if ty.is_recent() => Names::Unknown,
       [ty] => name(ty).map_or(Names::None, Names::Known),
       members => {
         let names: Vec<_> = members.iter().filter_map(name).collect();
@@ -2087,6 +2183,16 @@ impl<'a> Symbols<'a> {
           Names::OneOf(names)
         }
       }
+    }
+  }
+
+  /// The only name that a computed key can have, also the one of a symbol.
+  pub(crate) fn key_name(&mut self, block: usize, expr: &'a Expr) -> Option<Atom> {
+    match self.request(|symbols| symbols.expression_type(block, expr))? {
+      ty if ty.is_recent() => None,
+      Type::Literal(value, _) => value.name(),
+      Type::Unique(symbol) => Some(symbol.name()),
+      _ => None,
     }
   }
 
@@ -2363,7 +2469,7 @@ fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
   Some(Literal::number(*value))
 }
 
-pub(super) fn concatenate(parts: impl IntoIterator<Item = Atom>) -> Option<Literal> {
+fn concatenate(parts: impl IntoIterator<Item = Atom>) -> Option<Literal> {
   let mut text = String::new();
   for part in parts {
     text.push_str(&part);

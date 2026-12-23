@@ -65,6 +65,8 @@ impl PartialEq for Number {
 pub(crate) enum Literal {
   BigInt(Atom),
   Boolean(bool),
+  /// The number of an enum member with this name that only the running program knows, e.g. of `A = f()`.
+  Computed(Atom),
   Null,
   Number(Number),
   String(Atom),
@@ -77,16 +79,24 @@ impl Literal {
   /// The type of all values of the same kind. Null and undefined have none.
   fn base(&self) -> Option<Type> {
     match self {
-      Self::BigInt(_) => Some(Type::Other),
+      Self::BigInt(_) => Some(Type::BigInt),
       Self::Boolean(_) => Some(Type::boolean()),
       Self::Null | Self::Undefined | Self::Void => None,
-      Self::Number(_) => Some(Type::Number),
+      Self::Computed(_) | Self::Number(_) => Some(Type::Number),
       Self::String(_) => Some(Type::String),
     }
   }
 
   pub fn is_nullish(&self) -> bool {
     matches!(self, Self::Null | Self::Undefined | Self::Void)
+  }
+
+  pub fn is_number(&self) -> bool {
+    matches!(self, Self::Computed(_) | Self::Number(_))
+  }
+
+  pub fn is_string(&self) -> bool {
+    matches!(self, Self::String(_))
   }
 
   /// Whether two literal types can have the same value.
@@ -98,14 +108,15 @@ impl Literal {
     matches!(self, Self::Undefined | Self::Void)
   }
 
-  pub fn is_truthy(&self) -> bool {
-    match self {
+  fn is_truthy(&self) -> Option<bool> {
+    Some(match self {
       Self::BigInt(value) => value != "0",
       Self::Boolean(value) => *value,
+      Self::Computed(_) => return None,
       Self::Null | Self::Undefined | Self::Void => false,
       Self::Number(value) => value.0 != 0.0 && !value.0.is_nan(),
       Self::String(value) => !value.is_empty(),
-    }
+    })
   }
 
   /// The property that a string or a number names.
@@ -128,7 +139,7 @@ impl Literal {
       Self::Boolean(value) => Some(value.to_string().into()),
       Self::Null => Some("null".into()),
       Self::Undefined => Some("undefined".into()),
-      Self::Void => None,
+      Self::Computed(_) | Self::Void => None,
       _ => self.name(),
     }
   }
@@ -139,7 +150,7 @@ impl Literal {
       Self::BigInt(_) => "bigint",
       Self::Boolean(_) => "boolean",
       Self::Null => "object",
-      Self::Number(_) => "number",
+      Self::Computed(_) | Self::Number(_) => "number",
       Self::String(_) => "string",
       Self::Undefined | Self::Void => "undefined",
     }
@@ -155,6 +166,8 @@ pub(crate) enum Origin {
   Fresh,
   /// The member of an enum. It has another type than the same value elsewhere.
   Member { owner: usize, fresh: bool },
+  /// A key that only some versions of the library have, so that the type might not have it.
+  Recent,
 }
 
 impl Origin {
@@ -162,6 +175,7 @@ impl Origin {
     match self {
       Self::Fixed | Self::Fresh => Self::Fixed,
       Self::Member { owner, .. } => Self::Member { owner, fresh: false },
+      Self::Recent => Self::Recent,
     }
   }
 
@@ -186,11 +200,38 @@ pub(crate) enum UniqueSymbol {
   WellKnown(Atom),
 }
 
+/// The start of a name that stands for a symbol. No property that a program spells has one.
+const SYMBOL_NAME: &str = "\0@";
+
+/// Whether the name of a member stands for a symbol.
+pub(crate) fn is_symbol_name(name: &str) -> bool {
+  name.starts_with(SYMBOL_NAME)
+}
+
+impl UniqueSymbol {
+  /// The name of the member with this symbol as its key. So it has the same rules as all other members.
+  pub fn name(&self) -> Atom {
+    match self {
+      Self::Declared(address) => format!("{SYMBOL_NAME}{address}").into(),
+      Self::WellKnown(name) => format!("{SYMBOL_NAME}{name}").into(),
+    }
+  }
+
+  pub fn from_name(name: &str) -> Option<Self> {
+    let name = name.strip_prefix(SYMBOL_NAME)?;
+    Some(match name.parse() {
+      Ok(address) => Self::Declared(address),
+      Err(_) => Self::WellKnown(name.into()),
+    })
+  }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Type {
   Any,
   /// A variable without a type. Its type follows from the assignments.
   Auto,
+  BigInt,
   /// A primitive type with the members of an object, e.g. `string & { a: 1 }` or `void & {}`. It names nothing.
   Branded(Rc<Type>, usize),
   /// All members of an enum.
@@ -210,12 +251,14 @@ pub(crate) enum Type {
   /// A type with the values of another one that TypeScript treats as neither a literal nor a primitive type, so that it
   /// names nothing and stays in a union: `string & {}`, or the checked type of a conditional type in its true branch.
   Opaque(Rc<Type>),
-  /// Any other type. No value of it names a member.
+  /// Any other type. No value of it names a member, and nothing tells whether two of them are the same.
   Other,
   /// The type parameter of a function whose body is read.
   Parameter(Id),
   String,
   Symbol,
+  /// The strings that a template literal type describes, e.g. `a${string}`: the texts and the types between them.
+  Template(Rc<(Vec<Atom>, Vec<Type>)>),
   Union(Rc<[Type]>),
   /// The type `unique symbol`, which has one value.
   Unique(UniqueSymbol),
@@ -229,6 +272,7 @@ impl Type {
       Self::Literal(_, Origin::Member { owner, .. }) => Self::Enum(*owner),
       Self::Literal(value, _) => value.base().unwrap_or_else(|| self.clone()),
       Self::Opaque(ty) => ty.base(),
+      Self::Template(_) => Self::String,
       Self::Union(types) => Self::union(types.iter().map(|ty| Some(ty.base()))).unwrap_or(Self::Any),
       Self::Unique(_) => Self::Symbol,
       ty => ty.clone(),
@@ -301,9 +345,14 @@ impl Type {
       | Self::Object(_)
       | Self::Symbol
       | Self::Unique(_) => Some(true),
-      Self::Literal(value, _) => Some(value.is_truthy()),
+      Self::Literal(value, _) => value.is_truthy(),
       _ => None,
     }
+  }
+
+  /// Whether only some versions of the library have the key with this type.
+  pub fn is_recent(&self) -> bool {
+    matches!(self, Self::Literal(_, Origin::Recent))
   }
 
   /// Whether the type has exactly one value.
@@ -327,14 +376,29 @@ impl Type {
           value.is_nullish() && *value != Literal::Void
         }
         Self::NonPrimitive | Self::Symbol => true,
-        Self::Number => !matches!(value, Literal::Number(_)),
-        Self::String => !matches!(value, Literal::String(_)),
+        Self::BigInt => !matches!(value, Literal::BigInt(_)),
+        Self::Number => !value.is_number(),
+        Self::String | Self::Template(_) => !value.is_string(),
         _ => false,
       },
-      (Self::Enum(_) | Self::Number | Self::String | Self::Symbol, Self::NonPrimitive)
-      | (Self::NonPrimitive, Self::Enum(_) | Self::Number | Self::String | Self::Symbol) => true,
-      (a @ (Self::Number | Self::String | Self::Symbol), b @ (Self::Number | Self::String | Self::Symbol)) => a != b,
-      _ => false,
+      (Self::Enum(_), Self::NonPrimitive) | (Self::NonPrimitive, Self::Enum(_)) => true,
+      (a, b) => match (a.primitive_name(), b.primitive_name()) {
+        (Some(a), Some(b)) => a != b,
+        (Some(_), None) => *b == Self::NonPrimitive,
+        (None, Some(_)) => *a == Self::NonPrimitive,
+        (None, None) => false,
+      },
+    }
+  }
+
+  /// The name of a primitive type that has many values.
+  fn primitive_name(&self) -> Option<&'static str> {
+    match self {
+      Self::BigInt => Some("bigint"),
+      Self::Number => Some("number"),
+      Self::String | Self::Template(_) => Some("string"),
+      Self::Symbol => Some("symbol"),
+      _ => None,
     }
   }
 
@@ -376,6 +440,7 @@ impl Type {
     match (self, other) {
       (Self::Literal(a, x), Self::Literal(b, y)) => a == b && x.owner() == y.owner(),
       (Self::Opaque(a), Self::Opaque(b)) => a.is_same(b),
+      (Self::Other, Self::Other) => false,
       (Self::Union(a), Self::Union(b)) => a.len() == b.len() && a.iter().all(|ty| other.has(ty)),
       (a, b) => a == b,
     }
@@ -402,19 +467,28 @@ impl Type {
           continue;
         }
         let known = union.iter_mut().find(|known| match (&**known, ty) {
-          (Self::String, Self::Literal(Literal::String(_), _))
-          | (Self::Number, Self::Literal(Literal::Number(_), _))
+          (Self::BigInt, Self::Literal(Literal::BigInt(_), _))
+          | (Self::Number, Self::Literal(Literal::Computed(_) | Literal::Number(_), _))
+          | (Self::Other, Self::Other)
+          | (Self::String, Self::Literal(Literal::String(_), _) | Self::Template(_))
           | (Self::Symbol, Self::Unique(_)) => true,
           (known, ty) => known.is_same(ty),
         });
         match (known, ty) {
           // A fixed literal type replaces the same one of an expression.
-          (Some(Self::Literal(_, known)), Self::Literal(_, origin)) if !origin.is_fresh() => *known = *origin,
+          (Some(Self::Literal(_, known)), Self::Literal(_, origin))
+            if !origin.is_fresh() && *origin != Origin::Recent =>
+          {
+            *known = *origin
+          }
           (Some(_), _) => {}
           (None, _) => {
             match ty {
-              Self::String => union.retain(|known| !matches!(known, Self::Literal(Literal::String(_), _))),
-              Self::Number => union.retain(|known| !matches!(known, Self::Literal(Literal::Number(_), _))),
+              Self::BigInt => union.retain(|known| !matches!(known, Self::Literal(Literal::BigInt(_), _))),
+              Self::Number => union.retain(|known| !matches!(known, Self::Literal(value, _) if value.is_number())),
+              Self::String => {
+                union.retain(|known| !matches!(known, Self::Literal(Literal::String(_), _) | Self::Template(_)))
+              }
               Self::Symbol => union.retain(|known| !matches!(known, Self::Unique(_))),
               Self::Unknown => union.clear(),
               _ => {}
@@ -464,6 +538,7 @@ impl Type {
   pub fn falsy_values(&self) -> Type {
     let members = self.with_truthiness(false).without(|ty| matches!(ty, Self::Opaque(_)));
     let members = members.members().iter().map(|ty| match ty {
+      Self::BigInt => Self::fixed(Literal::BigInt("0".into())),
       Self::Number => Self::fixed(Literal::number(0.0)),
       Self::String => Self::string(""),
       ty => ty.clone(),

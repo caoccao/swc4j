@@ -3456,3 +3456,583 @@ fn test_alias_keys_with_contexts() {
   );
   assert!(js.contains("if (_own) module.exports = V;"), "{js}");
 }
+
+/// Index signatures, symbols, receivers, callbacks and computed enums decide about `A extends B`, too. The first list has
+/// types that are assignable to the second one, and the second list the other ones.
+#[test]
+fn test_alias_keys_with_compared_signatures() {
+  for (expected, rows) in [
+    (
+      true,
+      &[
+        // Tests and assertions. An assertion has the result `void`.
+        ("", "() => never", "(x: unknown) => asserts x is string"),
+        ("", "() => void", "(x: unknown) => asserts x is string"),
+        ("", "() => undefined", "(x: unknown) => asserts x is string"),
+        ("", "() => 1", "(x: unknown) => asserts x is string"),
+        ("", "() => boolean", "(x: unknown) => asserts x is string"),
+        ("", "() => any", "(x: unknown) => asserts x is string"),
+        ("", "() => unknown", "(x: unknown) => asserts x is string"),
+        ("", "() => void", "(x: unknown) => asserts x"),
+        ("", "() => never", "(x: unknown) => asserts x"),
+        ("", "() => 1", "(x: unknown) => asserts x"),
+        ("", "{ m(): void }", "{ m(x: unknown): asserts x }"),
+        (
+          "",
+          "(x: unknown) => asserts x is string",
+          "(x: unknown) => asserts x is string",
+        ),
+        (
+          "",
+          "(x: unknown) => asserts x is string",
+          "(x: unknown) => asserts x is number",
+        ),
+        // Every object has members of any type.
+        ("", "object", "Record<string, any>"),
+        ("", "object", "{ [k: string]: any }"),
+        ("", "() => number", "Record<string, any>"),
+        ("", "() => number", "{ [k: string]: any }"),
+        ("", "string & { a: 1 }", "{ [k: string]: any }"),
+        ("", "object", "Record<PropertyKey, any>"),
+        ("", "() => 1", "Record<PropertyKey, any>"),
+        ("", "{ a: 1 }", "{ [k: symbol]: any }"),
+        ("", "{ a: 1 }", "{ [k: symbol]: 1 }"),
+        ("", "{ a: 1 }", "{ [k: string]: any; [n: number]: 1 }"),
+        ("", "{ a: 1 }", "Record<PropertyKey, any>"),
+        ("", "{ a: 1 }", "Record<PropertyKey, 1>"),
+        // The numbers of an enum that only the running program knows.
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "E.X & E.Y", "never"),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "E.X & 1", "never"),
+        ("declare enum E { X, Y }", "1", "E.X"),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "`${E.X}`", "string"),
+        // A name can be a number and a string at once.
+        ("", "1", r#"keyof ({ 1: 1 } & { "1": 1 })"#),
+        ("", r#""1""#, r#"keyof ({ "1": 1 } & { 1: 1 })"#),
+        ("", "1", r#"keyof (({ 1: 1 } & { "1": 1 }) & { a: 1 })"#),
+        ("", "1", r#"keyof Partial<{ 1: 1 } & { "1": 1 }>"#),
+        ("", "1", r#"keyof ({ 1: 1; a: 1 } & { "1": 1 } | { 1: 2 })"#),
+        (r#"type T = { 1: 1 } & { "1": 1 };"#, r#"1 | "1""#, "keyof T"),
+        (r#"type T = { "1": 1 } & { 1: 1 };"#, r#"1 | "1""#, "keyof T"),
+        ("", "1", r#"keyof ({ [P in 1]: 1 } & { [P in "1"]: 1 })"#),
+        ("", "1", r#"keyof (Record<1, 1> & Record<"1", 1>)"#),
+        ("", "1", r#"keyof Record<1 | "1", 1>"#),
+        ("", r#""1""#, r#"keyof Record<"1" | 1, 1>"#),
+        // Private members of several declarations exclude each other.
+        ("class A { private x = 1 }", "A & { x: number }", "never"),
+        ("class A { private x = 1 } class B { private x = 1 }", "A & B", "never"),
+        (
+          "class A { protected x = 1 } class B { private x = 1 }",
+          "A & B",
+          "never",
+        ),
+        ("class A { private x = 1 }", "A & { x?: number }", "never"),
+        ("class A { private x = 1 }", "A & { readonly x: number }", "never"),
+        ("class A { private x: any = 1 }", "A & { x: any }", "never"),
+        ("class A { private x() {} }", "A & { x(): void }", "never"),
+        ("class A { private get x() { return 1 } }", "A & { x: number }", "never"),
+        (
+          "class A { constructor(private x: number) {} }",
+          "A & { x: number }",
+          "never",
+        ),
+        ("class A { private x = 1 } interface I { x: number }", "A & I", "never"),
+        ("class A { private x = 1 }", r#"(A & { x: number }) | "a""#, r#""a""#),
+        ("class A { private x = 1 }", r#""zz""#, "keyof (A & { x: number })"),
+        ("class A { private x = 1 } class B { x = 1 }", "A & B", "never"),
+        // Members with symbols.
+        ("const s = Symbol();", "{ [s]: 1 } & { [s]: 2 }", "never"),
+        ("const s = Symbol();", "{ [s]: number }", "{ [s]?: number }"),
+        ("const s = Symbol();", "{ [s]: number }", "{ [s]?: number; x?: 1 }"),
+        ("const s = Symbol();", "{}", "{ [s]?: number }"),
+        ("const s = Symbol();", "{ [s]: 1 }", "{ [s]: 1 }"),
+        ("const s = Symbol();", "{ [s]: 1 }", "{ [s]: number }"),
+        (
+          "",
+          "{ [Symbol.iterator](): number }",
+          "{ [Symbol.iterator]?(): number }",
+        ),
+        ("", "{ [Symbol.iterator](): number }", "{ [Symbol.iterator](): number }"),
+        ("", "{ [Symbol.iterator](): 1 }", "{ [Symbol.iterator](): number }"),
+        ("const s = Symbol(); class A { [s] = 1 }", "A", "{ [s]: number }"),
+        ("const s = Symbol();", "{ [s]: 1 }[typeof s]", "1"),
+        ("", "{ x: 1 }", "{ x?: 1; [Symbol.iterator]?: 1 }"),
+        // Index signatures of base types.
+        (
+          "interface A extends Record<string, number> { [n: number]: 1 }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "interface A extends Record<number, 1> { [n: string]: number }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "interface B { [n: number]: 1 } interface A extends B { [n: string]: number }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "interface B { [n: string]: number } interface A extends B { [n: number]: 1 }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "class B { [n: string]: number } class A extends B { [n: number]: 1 }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "class B { [n: number]: 1 } class A extends B { [n: string]: number }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          r#"interface A extends Array<string> { [n: number]: "a" }"#,
+          "A",
+          r#"{ [n: number]: "a" }"#,
+        ),
+        (
+          "interface A extends Record<string, number> { [n: number]: 1 }",
+          "number",
+          "keyof A",
+        ),
+        ("interface A extends Record<string, number> {}", "number", "keyof A"),
+        (
+          "class A { static [n: string]: number }",
+          "typeof A",
+          "{ [n: string]: number }",
+        ),
+        (
+          "class A { static [n: string]: number; static [n: number]: 1 }",
+          "typeof A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "interface A { [n: string]: number; [n: number]: 1 }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        (
+          "interface A { [n: number]: 1; [n: string]: number }",
+          "A",
+          "{ [n: number]: 1 }",
+        ),
+        // Tests that TypeScript infers.
+        (
+          r#"const f = (x: unknown) => typeof x === "string";"#,
+          "typeof f",
+          "(x: unknown) => x is string",
+        ),
+        (
+          r#"const f = (x: unknown) => typeof x === "string";"#,
+          "typeof f",
+          "(x: unknown) => asserts x",
+        ),
+        (
+          r#"const f = (x: string | number) => typeof x === "string";"#,
+          "typeof f",
+          "(x: string | number) => x is string",
+        ),
+        (
+          r#"const f = (y: 1, x: string | number) => typeof x === "string";"#,
+          "typeof f",
+          "(y: 1, x: string | number) => x is string",
+        ),
+        (
+          r#"function f(x: string | number) { return x === "a" }"#,
+          "typeof f",
+          r#"(x: string | number) => x is "a""#,
+        ),
+        (
+          r#"function f(x: string | number) { return x === "a" || x === 1 }"#,
+          "typeof f",
+          r#"(x: string | number) => x is "a" | 1"#,
+        ),
+        (
+          r#"class A { m(x: string | number) { return typeof x === "string" } }"#,
+          "A",
+          "{ m(x: string | number): x is string }",
+        ),
+        (
+          r#"function f(x: string | number): x is string { return typeof x === "string" }"#,
+          "typeof f",
+          "(x: string | number) => x is string",
+        ),
+        // Mapped types.
+        (
+          "interface B { a: 1 } interface A extends B { [k: string]: number }",
+          r#"A["a"]"#,
+          "1",
+        ),
+        ("", "{ [P in keyof { [k: string]: 1; a: 1 }]: P }", r#"{ a: "a" }"#),
+        (
+          r#"enum E { X = "abc".length, Y = 1 }"#,
+          "Record<E.X, 1>",
+          "Record<2, 1>",
+        ),
+        (
+          r#"enum E { X = "abc".length, Y = 1 }"#,
+          "Record<number, 1>",
+          "Record<2, 1>",
+        ),
+        ("", "1", r#"Partial<Omit<{ 1: 1 } & { "1": 1 }, "a">>"#),
+        ("", "{ b: 1 }", r#"Partial<Omit<{ 1: 1 } & { "1": 1 }, "a">>"#),
+        ("", "{ b: 1 }", r#"Partial<Pick<{ 1: 1 } & { "1": 1 }, 1 | "1">>"#),
+        ("enum G { a }", "G.a & boolean & any", "never"),
+        ("enum G { a }", "{ r: G.a } & { r: boolean } & { r: any }", "never"),
+        (
+          "enum G { a }",
+          r#"{ r: G.a } & { r: boolean } & { k?: "z" } & Readonly<{ r: any }>"#,
+          "never",
+        ),
+        ("enum G { a }", "{ r: 1 } & { r: boolean } & { r: any }", "never"),
+        ("const s = Symbol();", "Pick<{ [s]: 1; a: 2 }, typeof s>", "{ [s]: 1 }"),
+        ("const s = Symbol();", "Omit<{ [s]: 1; a: 2 }, typeof s>", "{ a: 2 }"),
+        // Members that all objects have.
+        ("", "string[] & { toString?: never }", "never"),
+        ("", "string[] & { slice?: never }", "never"),
+        ("", r#"string[] & { length: "a" }"#, "never"),
+        // Index signatures of the parts of an intersection.
+        (
+          "",
+          "{ [k: string]: 1 | 2 } & { [k: string]: 2 | 3 }",
+          "{ [k: string]: 2 }",
+        ),
+        (
+          "",
+          "{ [k: string]: 1 | 2 } & { [k: string]: 2 | 3 }",
+          "{ [k: number]: 2 }",
+        ),
+        ("", "{ [k: string]: number; [n: number]: 1 }", "{ [n: number]: 1 }"),
+        ("", "{ [k: string]: number; [n: number]: 1 }", "{ [k: string]: number }"),
+        ("", "{ [k: string]: 1 }", "{ [k: string]: number; [n: number]: 1 }"),
+        (
+          "",
+          "{ [k: string]: number; [n: number]: 1 }",
+          "{ [k: string]: number; [n: number]: 1 }",
+        ),
+        ("", "({ [k: string]: number } & { [n: number]: 1 })[number]", "1"),
+        ("", "{ [k: string]: number; [n: number]: 1 }[number]", "1"),
+        ("", r#"{ [k: string]: number; [n: number]: 1 }["1"]"#, "1"),
+        ("", r#"{ [k: string]: number; [n: number]: 1 }["a"]"#, "number"),
+        ("", "{ [k: symbol]: 2 }", "{ [Symbol.iterator]?: 1 }"),
+        // Parameters that are functions.
+        ("", r#"{ m(f: () => "a"): void }"#, "{ m(f: () => string): void }"),
+        (
+          "",
+          "(f: (x: unknown) => x is string) => void",
+          r#"(f: (x: unknown) => x is "a") => void"#,
+        ),
+        // Big integers and template literal types.
+        ("", "1n", "bigint"),
+        ("", "bigint", "{ toString(): string }"),
+        ("", "bigint & string", "never"),
+        ("", "bigint & 1n", "1n"),
+        ("", "1n | bigint", "bigint"),
+        ("const a = 1n, b = a * 2n;", "typeof b", "bigint"),
+        ("const a = 1n, b = -a;", "typeof b", "bigint"),
+        (
+          r#"declare let a: string | bigint; const b = typeof a === "bigint" ? a : 1n;"#,
+          "typeof b",
+          "bigint",
+        ),
+        (
+          r#"declare let a: string | bigint; const b = typeof a === "bigint" ? "x" : a;"#,
+          "typeof b",
+          "string",
+        ),
+        ("", "`a${string}`", "string"),
+        ("", "string", "`${string}`"),
+        ("", "`a${string}`", "{ length: number }"),
+        ("", "`a${string}` & string", "`a${string}`"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        // The type of `this`.
+        ("", "(this: string) => void", "(this: number) => void"),
+        ("", r#"(this: "a") => void"#, "(this: string) => void"),
+        ("", "(this: string) => void", "(this: void) => void"),
+        ("", "(this: string) => void", "(this: unknown) => void"),
+        ("", "(this: never) => void", "(this: string) => void"),
+        ("", "(this: { a: 1; b: 2 }) => void", "(this: { a: 1 }) => void"),
+        ("", "{ m(this: string): void }", "{ m(this: number): void }"),
+        ("", "{ (this: string): void }", "(this: number) => void"),
+        ("", "(this: string, a: 1) => void", "(this: number, a: 1) => void"),
+        ("", "(this: string) => void", "(this: number, ...args: any[]) => any"),
+        (
+          "class A { m(this: string) {} } class B { m(this: number) {} }",
+          "A",
+          "B",
+        ),
+        ("function f(this: string) {}", "typeof f", "(this: number) => void"),
+        ("", "(this: string) => void", "(this: string | number) => void"),
+        // The numbers of an enum that only the running program knows.
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "E.X", "E.Y"),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "E.Y", "E.X"),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "E", "E.X"),
+        (r#"enum E { X = "abc".length, Y = "ab".length }"#, "E.X", "E.Y"),
+        (r#"enum E { X = "abc".length, Y = "ab".length }"#, "E", "E.X"),
+        (
+          r#"enum E { X = "abc".length, Y = 1 } enum F1 { X = "abc".length }"#,
+          "E.X",
+          "F1.X",
+        ),
+        (
+          r#"enum E { X = "abc".length, Y = 1 } enum F1 { X = "abc".length }"#,
+          "E.X",
+          "F1",
+        ),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "Exclude<E, E.X>", "never"),
+        (r#"enum E { X = "abc".length, Y = 1 }"#, "{ a: E.X }", "{ a: E.Y }"),
+        ("declare const n: number; enum E { X = n, Y = 1 }", "E.X", "E.Y"),
+        ("declare const n: number; enum E { X = n + 1, Y = 1 }", "E.X", "E.Y"),
+        ("enum E { X = Math.random(), Y = Math.random() }", "E.X", "E.Y"),
+        (r#"enum E { X = "abc".length, Y = X }"#, "E.X", "E.Y"),
+        // A name can be a number and a string at once.
+        ("", r#""1""#, r#"keyof Pick<{ 1: 1 } & { "1": 1 }, 1>"#),
+        // Members with symbols.
+        ("const s = Symbol();", "{ [s]: number }", "{ x?: string }"),
+        ("", "{ [Symbol.iterator](): number }", "{ x?: string }"),
+        ("const s = Symbol();", "{ [s]?: 1 }", "{ a?: 1 }"),
+        ("const s = Symbol(); interface A { [s]: 1 }", "A", "{ x?: string }"),
+        (
+          "const s = Symbol(); interface A { [s]: 1 } interface B extends A {}",
+          "B",
+          "{ x?: string }",
+        ),
+        ("const s = Symbol();", "{ [s]: number }", "{ [s]?: string }"),
+        (
+          "const s = Symbol(), t = Symbol();",
+          "{ [s]: number }",
+          "{ [t]?: number }",
+        ),
+        (
+          "const s = Symbol(), t = Symbol();",
+          "{ [s]: number }",
+          "{ [t]: number }",
+        ),
+        ("const s = Symbol();", "{ a: 1 }", "{ [s]?: number }"),
+        ("const s = Symbol();", "{ [s]: 1 }", "{ [s]: 2 }"),
+        ("const s = Symbol();", "{ a: 1 }", "{ [s]: 2 }"),
+        ("const s = Symbol();", "{ [s]?: 1 }", "{ [s]: 1 }"),
+        ("", "{ [Symbol.iterator](): number }", "{ [Symbol.iterator](): string }"),
+        // Index signatures of the parts of an intersection.
+        ("", "{ [n: number]: 1 } & { [k: string]: number }", "{ [k: string]: 1 }"),
+        ("", "{ [k: string]: number } & { [n: number]: 1 }", "{ [k: string]: 1 }"),
+        ("", "{ [n: number]: 1 } & { a: 2 }", "{ [k: string]: 1 }"),
+        ("", r#"({ [k: string]: number } & { [n: number]: 1 })["a"]"#, "1"),
+        (
+          "",
+          "string[] & { [k: string]: {} }",
+          "{ [k: number]: { [k: string]: number } }",
+        ),
+        ("", "{ [k: string]: number } & { [n: number]: 1 }", "{ [k: number]: 2 }"),
+        ("", "{ [k: string]: number; [n: number]: 1 }", "{ [k: string]: 1 }"),
+        ("", "{ [k: string]: number }", "{ [k: string]: number; [n: number]: 1 }"),
+        (
+          "",
+          "{ [k: string]: number; [n: number]: 1 }",
+          "{ [k: string]: number; [n: number]: 2 }",
+        ),
+        ("", "({ [k: string]: number } & { [n: number]: 1 })[string]", "1"),
+        ("", r#"{ [k: string]: number; [n: number]: 1 }["a"]"#, "1"),
+        // Parameters that are functions.
+        (
+          "",
+          "(f: (this: number) => void) => void",
+          "(f: (this: string) => void) => void",
+        ),
+        (
+          "",
+          "{ m(f: (a: string) => void): void }",
+          r#"{ m(f: (a: "a") => void): void }"#,
+        ),
+        (
+          "",
+          r#"{ m(f: (g: (a: "a") => void) => void): void }"#,
+          "{ m(f: (g: (a: string) => void) => void): void }",
+        ),
+        // Big integers and template literal types.
+        ("const a = 1n, b = a * 2n;", "typeof b", "number"),
+        ("", "bigint", "number"),
+        ("", "bigint", "1n"),
+        ("", "bigint", "object"),
+        ("", "bigint", "{ toFixed(): string }"),
+        ("let a = 1n;", "typeof a", "1n"),
+        ("", "`a${string}`", "number"),
+        ("", "string", "`a${string}`"),
+        ("", "`a${string}`", "object"),
+        // Mapped types.
+        ("", r#"Omit<{ [k: string]: number; a: 1 }, "b">"#, "{ a: 1 }"),
+        ("", r#"Omit<{ [k: string]: number; a: 1 }, "b">"#, "{ a: number }"),
+        ("", "Record<string, 1>", "Record<2, 1>"),
+        ("", "Record<string, 1>", r#"Record<"a" | 1, 1>"#),
+        ("", r#"{ q: object } & Readonly<{ q: ["x"] } & { q: 1 | 2 }>"#, "never"),
+        ("", r#"({ a?: "y" } & { a: "x" } & { a: any })["a"]"#, "never"),
+        ("const s = Symbol();", "Pick<{ [s]: 1; a: 2 }, typeof s>", "{ a: 2 }"),
+        ("const s = Symbol();", "Omit<{ [s]: 1; a: 2 }, typeof s>", "{ [s]: 1 }"),
+        ("const s = Symbol();", "Partial<{ [s]: 1; a: 2 }>", "{ [s]: 1 }"),
+        ("const s = Symbol();", "Record<typeof s, 1>", "{ [s]: 2 }"),
+        (
+          "const s = Symbol(); const o = { [s]: 1, a: 2 };",
+          "typeof o",
+          "{ [s]: string }",
+        ),
+        (
+          "const s = Symbol(); const o = { [s]: 1, a: 2 };",
+          "keyof typeof o",
+          r#""a""#,
+        ),
+        // The type `object`.
+        ("", r#""a""#, "object & { length: number }"),
+        ("", r#""a""#, "object & {}"),
+        ("", r#""a""#, "object & Partial<{ length: number }>"),
+        ("", "1", "object & { toFixed(): string }"),
+        (
+          r#"enum E { X = "abc".length, Y = 1 }"#,
+          "E.X",
+          "object & { toString: () => string }",
+        ),
+        // Members of primitive values.
+        ("", "symbol & { [k: string]: number }", "{ a?: 1 }"),
+        ("", "string & { [k: string]: number }", "{ a?: 1 }"),
+        ("", "string & { b: 1 }", "{ a?: 1 }"),
+        // Members that all objects have.
+        ("", "{ a?: 1 } & { toString?: null }", "{ [k: string]: number }"),
+        // Tests and assertions. An assertion has the result `void`.
+        ("", "(x: unknown) => asserts x is string", "(x: unknown) => undefined"),
+        ("", "(x: unknown) => asserts x is string", "(x: unknown) => boolean"),
+        ("", "(x: unknown) => asserts x is string", "(x: unknown) => x is string"),
+        ("", "(x: unknown) => x is string", "(x: unknown) => x is number"),
+        ("", "(x: unknown) => x is string", r#"(x: unknown) => x is "a""#),
+        (
+          "",
+          "(x: unknown, y: unknown) => x is string",
+          "(x: unknown, y: unknown) => y is string",
+        ),
+        (
+          "",
+          "(y: unknown, x: unknown) => x is string",
+          "(x: unknown, y: unknown) => x is string",
+        ),
+        ("", "ReturnType<(x: unknown) => asserts x>", "undefined"),
+        // Every object has members of any type.
+        ("", "bigint", "{ [k: string]: any }"),
+        ("class A { a = 1 }", "typeof A", "{ [k: string]: unknown }"),
+        ("function f() {}", "typeof f", "{ [k: string]: unknown }"),
+        ("", "object", "{ [k: symbol]: any }"),
+        ("", "{ 1: 2 }", "{ [k: string]: any; [n: number]: 1 }"),
+        // Index signatures of base types.
+        ("interface A { [n: number]: 1; [n: string]: number }", r#"A["b"]"#, "1"),
+        (
+          "",
+          "{ [n: string]: number; [n: symbol]: string }",
+          "{ [n: symbol]: number }",
+        ),
+        ("", "{ [n: symbol]: string }", r#"{ [n: symbol]: "a" }"#),
+        ("const s = Symbol();", "{ [s]: 1 }", "{ [n: symbol]: string }"),
+      ],
+    ),
+  ] {
+    for (declarations, source, target) in rows {
+      assert_eq!(
+        expected,
+        is_assignable(declarations, source, target),
+        "{declarations} {source} | {target}"
+      );
+    }
+  }
+}
+
+/// Only libraries after ES2022 have some members of arrays and strings, so the generated code looks for the member.
+#[test]
+fn test_alias_keys_with_recent_library_members() {
+  for (source, target, expected) in [
+    ("'toSorted'", "keyof string[]", None),
+    ("'with'", "keyof [1]", None),
+    ("string[]", "{ toSorted: unknown }", None),
+    ("'a'", "{ toWellFormed: unknown }", None),
+    ("'at'", "keyof string[]", Some(true)),
+    ("'slice'", "keyof string[]", Some(true)),
+    ("'a'", "keyof string[]", Some(false)),
+    ("keyof string[]", "keyof number[]", Some(true)),
+    ("keyof string[]", "PropertyKey", Some(true)),
+    ("'toSorted'", "keyof string[] | 'toSorted'", Some(true)),
+  ] {
+    let js = export(
+      &format!("declare const k: ({source}) extends {target} ? 'x' : 'z'; class F {{static [k]() {{}}}}"),
+      "x",
+    );
+    let result = (!js.contains("_own")).then(|| js.contains("module.exports"));
+    assert_eq!(expected, result, "{source} | {target}\n{js}");
+  }
+}
+
+/// Only a constant with a direct call of `Symbol()` or `Symbol.for()` has a type of its own.
+#[test]
+fn test_alias_keys_with_new_symbols() {
+  for (declaration, is_own) in [
+    ("const s = Symbol();", true),
+    ("const s = Symbol.for('a');", true),
+    ("const s = ((Symbol()));", true),
+    ("const s = (Symbol.for('a'));", true),
+    ("const s = Symbol?.();", true),
+    ("const s = Symbol.for?.('a');", true),
+    ("const s = Symbol?.for('a');", true),
+    ("const s: unique symbol = (Symbol());", true),
+    ("const s = Symbol.iterator;", false),
+    ("const s = globalThis.Symbol();", false),
+    ("const S = Symbol; const s = S();", false),
+    ("const s = (Symbol)();", false),
+    ("const s = Symbol!();", false),
+    ("const s = Symbol['for']('a');", false),
+    ("const s = (Symbol.for)('a');", false),
+    ("const s = (Symbol).for('a');", false),
+    ("const s = Symbol() as symbol;", false),
+    ("const s = true ? Symbol() : Symbol();", false),
+    ("let s = Symbol();", false),
+    ("const r = (Symbol()), s = r;", false),
+  ] {
+    assert_eq!(
+      !is_own,
+      is_assignable(declaration, "symbol", "typeof s"),
+      "{declaration}"
+    );
+  }
+  for (declaration, is_own) in [
+    ("static readonly s = Symbol();", true),
+    ("static readonly s = (Symbol());", true),
+    ("static readonly s = globalThis.Symbol();", false),
+    ("static s = Symbol();", false),
+  ] {
+    let declaration = format!("class A {{ {declaration} }}");
+    assert_eq!(
+      !is_own,
+      is_assignable(&declaration, "symbol", "typeof A.s"),
+      "{declaration}"
+    );
+  }
+}
+
+/// The same generic type with arguments that are not known can stand for different types.
+#[test]
+fn test_alias_keys_with_unknown_type_arguments() {
+  for (types, expected) in [
+    ("G<X>, G<Y>", None),
+    ("G<X>[], G<Y>[]", None),
+    ("G<1>, G<1>", Some(true)),
+  ] {
+    let (source, target) = types.split_once(", ").unwrap();
+    let js = export(
+      &format!(
+        "import {{ X, Y }} from 'm'; type G<T> = {{ a: T }}; declare const k: {source} extends {target} ? 'x' : 'z'; class F {{static [k]() {{}}}}"
+      ),
+      "x",
+    );
+    let result = (!js.contains("_own")).then(|| js.contains("module.exports"));
+    assert_eq!(expected, result, "{types}\n{js}");
+  }
+}

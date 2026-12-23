@@ -25,6 +25,7 @@ mod contexts;
 mod declarations;
 mod expressions;
 mod flow;
+mod indexes;
 mod library;
 mod lists;
 mod members;
@@ -34,11 +35,12 @@ mod relations;
 mod signatures;
 mod types;
 
+pub(crate) use calls::InferredNames;
 pub(crate) use declarations::{
   Base, Binding, Field, FunctionBody, Inference, NumberKey, Parameter, Shape, TypeName, Value, Variable, VariableKind,
   parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
 pub(crate) use members::find_members;
-pub(crate) use metadata::{NameKind, RuntimeType};
+pub(crate) use metadata::{NameKind, RuntimeType, library_type};
 pub(crate) use narrowing::FlowTypes;

@@ -30,8 +30,10 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Helper {
   ApplyDecorators,
+  Bind,
   Call,
   CreateMetadata,
+  CreateReference,
   DefineMetadata,
   DefineMethod,
   Iterate,
@@ -47,8 +49,10 @@ impl Helper {
   fn name(self) -> &'static str {
     match self {
       Self::ApplyDecorators => "_applyDecorators",
+      Self::Bind => "_bind",
       Self::Call => "_call",
       Self::CreateMetadata => "_createMetadata",
+      Self::CreateReference => "_createReference",
       Self::DefineMetadata => "_defineMetadata",
       Self::DefineMethod => "_defineMethod",
       Self::Iterate => "_iterate",
@@ -122,8 +126,10 @@ fn test_helpers() {
   use Helper::*;
   let helpers = [
     ApplyDecorators,
+    Bind,
     Call,
     CreateMetadata,
+    CreateReference,
     DefineMetadata,
     DefineMethod,
     Iterate,

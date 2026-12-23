@@ -28,43 +28,99 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::metadata::{TypeValues, intrinsic, parameter_type, property_type};
 use crate::symbols::{MemberName, member_name};
+use crate::transpile::key_annotations::KeyAnnotations;
+use crate::type_only::value_expr;
+
+/// Whether a method or one of its parameters has a decorator.
+fn is_decorated_method(function: &Function) -> bool {
+  !function.decorators.is_empty() || function.params.iter().any(|param| !param.decorators.is_empty())
+}
+
+fn has_decorated_params(constructor: &Constructor) -> bool {
+  constructor.params.iter().any(|param| match param {
+    ParamOrTsParamProp::Param(param) => !param.decorators.is_empty(),
+    ParamOrTsParamProp::TsParamProp(param) => !param.decorators.is_empty(),
+  })
+}
 
 /// Whether a class, one of its members or a parameter there has a decorator.
-pub(super) fn is_decorated(class: &Class) -> bool {
-  let has_param = |params: &[Param]| params.iter().any(|param| !param.decorators.is_empty());
+fn is_decorated(class: &Class) -> bool {
   let is_decorated_member = |member: &ClassMember| match member {
     ClassMember::AutoAccessor(accessor) => !accessor.decorators.is_empty(),
     ClassMember::ClassProp(prop) => !prop.decorators.is_empty(),
-    ClassMember::Constructor(constructor) => constructor.params.iter().any(|param| match param {
-      ParamOrTsParamProp::Param(param) => !param.decorators.is_empty(),
-      ParamOrTsParamProp::TsParamProp(param) => !param.decorators.is_empty(),
-    }),
-    ClassMember::Method(method) => !method.function.decorators.is_empty() || has_param(&method.function.params),
+    ClassMember::Constructor(constructor) => has_decorated_params(constructor),
+    ClassMember::Method(method) => is_decorated_method(&method.function),
     _ => false,
   };
   !class.decorators.is_empty() || class.body.iter().any(is_decorated_member)
+}
+
+/// The types that the metadata of a class uses, and the type parameters of the methods around them.
+pub(super) fn annotated_types(class: &Class) -> Vec<(&TsType, Option<&TsTypeParamDecl>)> {
+  if !is_decorated(class) {
+    return vec![];
+  }
+  let accessors = accessors(&class.body);
+  let mut types = vec![];
+  for (index, member) in class.body.iter().enumerate() {
+    match member {
+      ClassMember::AutoAccessor(accessor) if !accessor.decorators.is_empty() => {
+        types.extend(accessor.type_ann.as_ref().map(|ty| (&*ty.type_ann, None)));
+      }
+      ClassMember::ClassProp(prop) if !prop.decorators.is_empty() => {
+        types.extend(prop.type_ann.as_ref().map(|ty| (&*ty.type_ann, None)));
+      }
+      ClassMember::Constructor(constructor) if !class.decorators.is_empty() || has_decorated_params(constructor) => {
+        types.extend(constructor.params.iter().filter_map(|param| {
+          let ty = match param {
+            ParamOrTsParamProp::Param(param) => parameter_type(&param.pat),
+            ParamOrTsParamProp::TsParamProp(param) => property_type(param),
+          };
+          Some((ty?, None))
+        }));
+      }
+      ClassMember::Method(method) => {
+        // The decorators of an accessor also belong to the other one with the same name.
+        let is_decorated = match accessors.get(&index) {
+          Some(accessors) => [accessors.getter, accessors.setter]
+            .into_iter()
+            .any(|index| method_at(&class.body, index).is_some_and(is_decorated_method)),
+          None => is_decorated_method(&method.function),
+        };
+        if is_decorated {
+          let function = &method.function;
+          let params = function.params.iter().filter_map(|param| parameter_type(&param.pat));
+          let result = function.return_type.as_ref().map(|ty| &*ty.type_ann);
+          types.extend(params.chain(result).map(|ty| (ty, function.type_params.as_deref())));
+        }
+      }
+      _ => {}
+    }
+  }
+  types
 }
 
 /// Makes the calls of all decorators. Returns the variables for the keys of members by the positions of the keys.
 pub(in crate::transpile) fn collect(
   module: &mut Module,
   emit_metadata: bool,
+  annotations: &KeyAnnotations,
   unresolved: SyntaxContext,
 ) -> HashMap<BytePos, Ident> {
   let mut collector = Collector {
+    annotations,
     keys: HashMap::new(),
     types: emit_metadata.then(|| TypeValues::read(module, unresolved)),
-    unresolved,
   };
   module.visit_mut_with(&mut collector);
   collector.keys
 }
 
-struct Collector {
+struct Collector<'a> {
+  annotations: &'a KeyAnnotations,
   keys: HashMap<BytePos, Ident>,
   /// The values for the metadata, if the options ask for it.
   types: Option<TypeValues>,
-  unresolved: SyntaxContext,
 }
 
 /// The getter and the setter of a property. They share one descriptor.
@@ -115,7 +171,7 @@ fn accessors(members: &[ClassMember]) -> HashMap<usize, Accessors> {
   found
 }
 
-impl Collector {
+impl Collector<'_> {
   /// `_ts_param(index, decorator)` for each decorator of a parameter. `this` is no parameter at runtime.
   fn params<'a>(params: impl Iterator<Item = (bool, &'a mut Vec<Decorator>)>, list: &mut Vec<Expr>) {
     let params = params.filter(|(is_this, _)| !is_this);
@@ -183,7 +239,7 @@ impl Collector {
     Metadata {
       params: Some(Self::param_types(types, Some(&method.function))),
       result: Some(match result {
-        None if method.function.is_async => Ident::new("Promise".into(), DUMMY_SP, self.unresolved).into(),
+        None if method.function.is_async && !method.function.is_generator => intrinsic("Promise"),
         None => *Expr::undefined(DUMMY_SP),
         result => types.get(result),
       }),
@@ -195,7 +251,9 @@ impl Collector {
   fn key(&mut self, key: &PropName, is_erased: bool) -> Expr {
     let mut value: Expr = match key {
       PropName::BigInt(value) => value.clone().into(),
-      PropName::Computed(key) if is_erased || key.expr.is_lit() => (*key.expr).clone(),
+      // The brackets can also have types and parentheses around the text.
+      PropName::Computed(key) if value_expr(&key.expr).is_lit() => value_expr(&key.expr).clone(),
+      PropName::Computed(key) if is_erased => (*key.expr).clone(),
       PropName::Computed(key) => {
         let id = Ident::new_private("_key".into(), DUMMY_SP);
         self.keys.insert(key.span.lo, id.clone());
@@ -207,7 +265,12 @@ impl Collector {
     };
     if value.is_lit() {
       // The comments at its position belong to the class.
-      value.set_span(DUMMY_SP);
+      let is_marked = matches!(value, Expr::Lit(Lit::Str(_))) && self.annotations.applies_to(key);
+      value.set_span(if is_marked {
+        self.annotations.string_span()
+      } else {
+        DUMMY_SP
+      });
     }
     value
   }
@@ -344,7 +407,7 @@ impl IntoCall for Callee {
   }
 }
 
-impl VisitMut for Collector {
+impl VisitMut for Collector<'_> {
   noop_visit_mut_type!();
 
   fn visit_mut_class(&mut self, class: &mut Class) {

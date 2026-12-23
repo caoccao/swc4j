@@ -88,6 +88,11 @@ function _applyDecorators(target, name, kind, decorators, metadata, extraInitial
   Object.defineProperty(target, name, Object.setPrototypeOf(descriptor, null));
 }
 
+// A function that has its receiver. Another value fails when it is called, after the evaluation of the arguments.
+function _bind(target, receiver) {
+  return typeof target === "function" ? (...args) => Reflect.apply(target, receiver, args) : target;
+}
+
 // Calls a function, which can have a property `call` of its own.
 function _call(target, receiver, ...args) {
   return Reflect.apply(target, receiver, args);
@@ -103,6 +108,19 @@ function _createMetadata(target) {
   // Without a base class, this is the prototype of all functions.
   const hasBase = base !== Object.getPrototypeOf(_createMetadata);
   return { key, value: Object.create(hasBase ? base[key] ?? null : null) };
+}
+
+// A property that only the code of a class can use.
+function _createReference(get, set) {
+  return {
+    __proto__: null,
+    get value() {
+      return get();
+    },
+    set value(value) {
+      set(value);
+    }
+  };
 }
 
 function _defineMetadata(target, metadata) {

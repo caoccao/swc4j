@@ -84,6 +84,7 @@ impl Visit for HostNames {
           | "Boolean"
           | "Function"
           | "globalThis"
+          | "Promise"
           | "Proxy"
           | "Reflect"
           | "SyntaxError"
@@ -619,6 +620,14 @@ impl VisitMut for HelperGlobals<'_> {
       "Number" => 0.into(),
       "Boolean" => true.into(),
       "Function" => ObjectLit::default().make_member("constructor".into()).into(),
+      "Promise" => {
+        let function = ArrowExpr {
+          is_async: true,
+          body: Box::new(ArrowFunctionBody::FunctionBody(Default::default())),
+          ..Default::default()
+        };
+        Expr::from(function).as_call(DUMMY_SP, vec![])
+      }
       "Reflect" => {
         *expr = if self.is_legacy {
           // Reflection is optional. Fall back to the helper's own decorator loop.

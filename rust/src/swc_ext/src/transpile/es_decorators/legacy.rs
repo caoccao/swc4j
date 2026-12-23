@@ -17,8 +17,6 @@
 
 //! Places the calls of legacy decorators, which `legacy_decorators` made. See there.
 
-use std::collections::HashSet;
-
 use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
@@ -26,7 +24,7 @@ use swc_ecma_utils::{ExprFactory, IdentRenamer};
 use swc_ecma_visit::VisitMutWith;
 
 use super::class::{ClassValue, private_ident};
-use super::expressions::{assign, declare, literal_key, sequence, static_block, this, without_name};
+use super::expressions::{assign, call, declare, sequence, static_block, this, without_name};
 use super::scan::{PrivateNames, declared_private_names, mentions};
 use super::transform::Classes;
 
@@ -65,7 +63,6 @@ impl Classes {
       self.legacy_keys = Some(keys);
       return None;
     }
-    let mut annotated = HashSet::new();
     let mut variables = vec![];
     for member in &mut class.body {
       let key = match member {
@@ -76,17 +73,12 @@ impl Classes {
         ClassMember::Method(method) => &mut method.key,
         _ => continue,
       };
-      if self.is_annotated(key)
-        && let Some(name) = literal_key(key)
-      {
-        self.unify_annotation(key);
-        annotated.insert(name.value);
-      }
-      if let PropName::Computed(key) = key
-        && let Some(id) = keys.get(&key.span.lo)
-      {
-        *key.expr = assign(id.clone(), *key.expr.take());
-        variables.push(id.clone());
+      match key {
+        PropName::Computed(key) if let Some(id) = keys.get(&key.span.lo) => {
+          *key.expr = assign(id.clone(), *key.expr.take());
+          variables.push(id.clone());
+        }
+        key => self.unify_annotation(key),
       }
     }
     self.legacy_keys = Some(keys);
@@ -99,14 +91,6 @@ impl Classes {
       keys: variables,
       members,
     };
-    for call in &mut calls.members {
-      if let Expr::Call(call) = call
-        && let Some(Expr::Lit(Lit::Str(name))) = call.args.get_mut(2).map(|arg| &mut *arg.expr)
-        && annotated.contains(&name.value)
-      {
-        name.span = self.annotated_span("@__KEY__");
-      }
-    }
     // Only the code in the class can use its private names.
     let names = declared_private_names(class);
     if calls
@@ -160,12 +144,13 @@ impl Classes {
 
   /// Decorates a class that is a part of an expression: `(_class = class {}, _ts_decorate([...], _class), _class)`.
   pub fn decorate_expression(&mut self, class: Expr, value: ClassValue, calls: LegacyCalls) -> Expr {
+    let mut variables = vec![];
     let mut exprs = vec![];
     let class = match (&class, value.name) {
       (Expr::Class(ClassExpr { ident: None, .. }), Some(name)) => {
         if let Some((name, shared_name)) = value.shared_name {
           exprs.push(assign(name.clone(), shared_name.into()));
-          self.temporaries.push(name);
+          variables.push(name);
         }
         self.with_name(class, &name)
       }
@@ -181,7 +166,19 @@ impl Classes {
       set_target(&mut call, &id);
       exprs.push(assign(id.clone(), call));
     }
-    self.temporaries.extend(calls.keys.into_iter().chain([id.clone()]));
-    sequence(exprs, id.into())
+    variables.extend(calls.keys.into_iter().chain([id.clone()]));
+    if !self.is_reentrant {
+      self.temporaries.extend(variables);
+      return sequence(exprs, id.into());
+    }
+    let variables = variables.into_iter().map(|id| (id, None));
+    let mut stmts = vec![declare(VarDeclKind::Let, variables)];
+    stmts.extend(exprs.into_iter().map(Expr::into_stmt));
+    stmts.push(Expr::from(id).into_return_stmt().into());
+    let function = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+      ..Default::default()
+    };
+    call(function, [])
   }
 }

@@ -41,5 +41,6 @@
 
 mod collect;
 mod metadata;
+mod scopes;
 
 pub(super) use collect::collect;

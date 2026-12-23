@@ -21,8 +21,8 @@ use std::collections::BTreeSet;
 
 use swc_atoms::Atom;
 
-use super::declarations::{Base, CacheKey, IndexKeys, Kind, Property, Shape, Visibility};
-use super::library::{has_own_member, is_object_member, primitive_index};
+use super::declarations::{Base, CacheKey, Kind, MappedKeys, Property, Shape, Visibility};
+use super::library::{has_own_member, is_object_member};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
 use super::types::{Literal, MAX_TYPES, Type, is_numeric};
@@ -72,8 +72,21 @@ impl<'a> Symbols<'a> {
   }
 
   fn nested_assignable(&mut self, source: &Type, target: &Type) -> Option<bool> {
+    if let Type::Literal(value, _) = source
+      && source.is_recent() != target.is_recent()
+    {
+      if target.is_recent() {
+        return (!source.is_same(target)).then_some(false);
+      }
+      if !target.members().iter().any(|ty| ty.is_recent() && ty.is_same(source)) {
+        // Without this key, the type has no value, which is assignable to everything.
+        let source = Type::fixed(value.clone());
+        return self.is_assignable(&source, target).filter(|result| *result);
+      }
+    }
     if source.is_same(target) {
-      return Some(true);
+      let is_unclear = |ty: &Type| self.inference.unclear.contains(ty);
+      return (!source.members().iter().any(is_unclear)).then_some(true);
     }
     match (source, target) {
       (Type::Any | Type::Auto, target) if target.is_never() => return Some(false),
@@ -116,42 +129,62 @@ impl<'a> Symbols<'a> {
       if result == Some(true) || !matches!(target, Type::NonPrimitive | Type::Object(_)) {
         return result;
       }
-      // Only an object type alone has an index signature that follows from its members.
       if let Type::Object(target) = target
-        && self.keys(*target).is_some_and(|keys| keys.index.is_some())
-        && self.keys(*scope)?.index.is_none()
+        && self.is_weak(*target)?
       {
-        return result;
+        // The value needs one of the names, wherever it comes from.
+        let names = self.all_keys(*target)?.names;
+        let has_name = |symbols: &mut Self, name: &Atom| {
+          let member = symbols.apparent_member(primitive, name);
+          has_own_member(primitive, name) && !matches!(member, Property::Missing)
+            || !matches!(symbols.explicit_property(*scope, name), Property::Missing)
+        };
+        let has_property = !primitive.is_nullish() || !self.has_nothing(*scope)?;
+        if has_property && !names.iter().any(|name| has_name(self, name)) {
+          return Some(false);
+        }
       }
       // The members of a string or a number and the ones of the object can also be enough together.
-      let object = self.is_assignable(&Type::Object(*scope), target);
+      let object = match target {
+        Type::Object(target) => self.is_assignable_object(*scope, *target, true),
+        target => self.is_assignable(&Type::Object(*scope), target),
+      };
       return object.filter(|is_assignable| *is_assignable || primitive.is_nullish());
     }
     match (source, target) {
       (Type::Literal(a, x), Type::Literal(b, y)) => {
         let is_void = *a == Literal::Undefined && *b == Literal::Void;
-        let is_number = matches!(a, Literal::Number(_));
         Some(match (x.owner(), y.owner()) {
+          // The number of such a member is not known, so any number can be it.
+          (None, Some(_)) if matches!(b, Literal::Computed(_)) => a.is_number(),
           _ if a != b => is_void,
           (_, None) => true,
-          (None, Some(_)) => is_number,
+          (None, Some(_)) => a.is_number(),
           (Some(x), Some(y)) => self.is_same_enum(x, y),
         })
       }
-      (Type::Literal(Literal::String(_), _), Type::String) | (Type::Literal(Literal::Number(_), _), Type::Number) => {
-        Some(true)
-      }
+      (Type::Literal(value, _), Type::BigInt | Type::Number | Type::String) => Some(
+        source.base().is_same(target) || {
+          let is_string = value.is_string() && *target == Type::String;
+          is_string || value.is_number() && *target == Type::Number
+        },
+      ),
+      (Type::Template(_), Type::String) => Some(true),
+      (Type::Literal(value, _), Type::Template(_)) => (!value.is_string()).then_some(false),
+      (Type::Template(_), Type::Template(_)) => None,
       // Any number is assignable to the member of an enum.
-      (Type::Number, Type::Literal(Literal::Number(_), origin)) => Some(origin.owner().is_some()),
+      (Type::Number, Type::Literal(value, origin)) if value.is_number() => Some(origin.owner().is_some()),
       (Type::Unique(_), Type::Symbol) => Some(true),
       (Type::Literal(value, _), Type::Object(_)) if value.is_nullish() => Some(false),
       (
-        Type::Function(_)
+        Type::BigInt
+        | Type::Function(_)
         | Type::Literal(..)
         | Type::NonPrimitive
         | Type::Number
         | Type::String
         | Type::Symbol
+        | Type::Template(_)
         | Type::Unique(_),
         Type::Object(scope),
       ) => self.has_members(source, *scope),
@@ -167,7 +200,7 @@ impl<'a> Symbols<'a> {
           return known;
         }
         self.inference.assignable.insert(key, Some(true));
-        let (is_assignable, origin) = self.track(|symbols| symbols.is_assignable_object(*source, *target));
+        let (is_assignable, origin) = self.track(|symbols| symbols.is_assignable_object(*source, *target, false));
         self.inference.assignable.insert(key, is_assignable);
         self.unsettle(CacheKey::Assignable(key), origin);
         is_assignable
@@ -177,43 +210,66 @@ impl<'a> Symbols<'a> {
       (_, Type::Object(scope)) if self.is_empty_object(*scope) => Some(true),
       (Type::NonPrimitive, _) | (_, Type::NonPrimitive) if source.is_disjoint(target) => Some(false),
       (Type::Other, Type::Other) => None,
-      (Type::Other, Type::Literal(..) | Type::Number | Type::String) => None,
+      (Type::Other, Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)) => None,
       (_, Type::Other) => match source {
-        Type::Literal(Literal::Number(_) | Literal::String(_), _) => Some(false),
+        Type::Literal(value, _) if value.name().is_some() => Some(false),
         _ => None,
       },
       (
-        Type::Function(_)
+        Type::BigInt
+        | Type::Function(_)
         | Type::Literal(..)
         | Type::Number
         | Type::Object(_)
         | Type::String
         | Type::Symbol
+        | Type::Template(_)
         | Type::Unique(_),
-        Type::Literal(..) | Type::Number | Type::String | Type::Symbol | Type::Unique(_),
+        Type::BigInt
+        | Type::Literal(..)
+        | Type::Number
+        | Type::String
+        | Type::Symbol
+        | Type::Template(_)
+        | Type::Unique(_),
       )
-      | (Type::Literal(..) | Type::Number | Type::String | Type::Symbol | Type::Unique(_), Type::Function(_)) => {
-        Some(false)
-      }
+      | (
+        Type::BigInt
+        | Type::Literal(..)
+        | Type::Number
+        | Type::String
+        | Type::Symbol
+        | Type::Template(_)
+        | Type::Unique(_),
+        Type::Function(_),
+      ) => Some(false),
       _ => None,
     }
   }
 
   /// Compares a value that is no object with an object type by the members that all values of its kind have.
   fn has_members(&mut self, source: &Type, target: usize) -> Option<bool> {
-    let parts = self.parts(target);
-    if parts.len() > 1 {
+    if self.is_intersection(target) {
+      let parts = self.parts(target);
+      let is_nonprimitive = self.inference.shapes.get(&target)?.is_nonprimitive;
+      if is_nonprimitive && !matches!(source, Type::Function(_) | Type::NonPrimitive) {
+        return Some(false);
+      }
       return all(parts.into_iter().map(|part| self.has_members(source, part)));
     }
     if self.is_empty_object(target) {
       return Some(true);
     }
-    if self.inference.shapes.get(&target)?.is_list() {
+    let shape = self.inference.shapes.get(&target)?;
+    if shape.is_list() {
       return Some(false);
     }
     let keys = self.all_keys(target)?;
     if !keys.lists.is_empty() || keys.has_private_names {
       return Some(false);
+    }
+    if *source == Type::NonPrimitive && self.inference.shapes.get(&target)?.is_partial {
+      return Some(true);
     }
     let mut results = vec![];
     let mut has_common = *source == Type::NonPrimitive;
@@ -236,30 +292,26 @@ impl<'a> Symbols<'a> {
       });
     }
     results.push(self.has_signatures(source, target));
-    if let Some(index) = keys.index {
-      results.push(match primitive_index(source) {
-        Some(ty) if keys.index_keys == IndexKeys::Numbers => {
-          let expected = self.declaration(|symbols| symbols.field(index));
-          expected.and_then(|expected| self.is_assignable(&ty, &expected))
-        }
-        Some(_) if keys.index_keys == IndexKeys::SomeStrings => None,
-        _ => Some(false),
-      });
-    }
-    if !keys.symbols.is_empty() {
-      results.push(None);
-    }
+    results.push(self.has_indexes(source, &keys.indexes, false));
     if !has_common && self.is_weak(target)? {
       return Some(false);
     }
     all(results)
   }
 
-  fn is_assignable_object(&mut self, source: usize, target: usize) -> Option<bool> {
+  /// `is_part` tells that the source is a part of an intersection, whose other parts can have more members.
+  pub(super) fn is_assignable_object(&mut self, source: usize, target: usize, is_part: bool) -> Option<bool> {
     if self.lacks_common_property(source, target)? {
       return Some(false);
     }
-    self.has_type_of_object(source, target, &BTreeSet::new())
+    if self.inference.shapes.get(&target)?.is_partial && self.has_nothing(source)? {
+      return Some(true);
+    }
+    let are_records = self.are_records(source, target);
+    if are_records != Some(false) {
+      return are_records;
+    }
+    self.has_type_of_object(source, target, &BTreeSet::new(), is_part)
   }
 
   /// Whether a type has properties, but all of them can be missing. TypeScript wants a common one then.
@@ -274,8 +326,7 @@ impl<'a> Symbols<'a> {
         return Some(false);
       }
       let keys = self.all_keys(part)?;
-      let has_other =
-        !keys.lists.is_empty() || keys.index.is_some() || !keys.symbols.is_empty() || keys.has_private_names;
+      let has_other = !keys.lists.is_empty() || !keys.indexes.is_empty() || keys.has_private_names;
       let mut names = keys.names.iter().chain(&keys.hidden).peekable();
       if has_other || names.peek().is_none() || names.any(|name| !self.is_optional(part, name)) {
         return Some(false);
@@ -304,7 +355,8 @@ impl<'a> Symbols<'a> {
       if shape.is_open {
         return Some(false);
       }
-      has_property |= shape.is_list() || !shape.names.is_empty() || self.inference.is_callable(scope);
+      has_property |=
+        shape.is_list() || !shape.names.is_empty() || shape.has_private_names || self.inference.is_callable(scope);
       let is_built_in = |name: &Atom| shape.is_list() && Self::built_in_member(shape, scope, name).is_some();
       let is_known = |name: &&Atom| shape.names.contains_key(*name) || !is_numeric(name) && is_built_in(name);
       if names.iter().any(|name| is_known(&name)) {
@@ -322,29 +374,32 @@ impl<'a> Symbols<'a> {
   }
 
   /// Compares the members of two objects, except the ones that something else has compared already.
-  fn has_type_of_object(&mut self, source: usize, target: usize, compared: &BTreeSet<Atom>) -> Option<bool> {
-    let parts = self.parts(target);
-    if parts.len() > 1 {
+  fn has_type_of_object(
+    &mut self,
+    source: usize,
+    target: usize,
+    compared: &BTreeSet<Atom>,
+    is_part: bool,
+  ) -> Option<bool> {
+    if self.is_intersection(target) {
+      let parts = self.parts(target);
       let results = parts
         .iter()
-        .map(|part| self.has_type_of_object(source, *part, compared));
-      return all(results.collect::<Vec<_>>());
-    }
-    let parts = self.parts(source);
-    if parts.len() > 1 && compared.is_empty() {
-      // An index signature does not follow from the members of a single part.
-      let needs_index = self.all_keys(target).is_some_and(|keys| {
-        let has_any =
-          |symbols: &mut Self, index| symbols.declaration(|symbols| symbols.field(index)) == Some(Type::Any);
-        let index = keys.index;
-        index.is_some_and(|index| !(keys.index_keys.has_strings() && has_any(self, index)))
-      });
-      let results = parts.iter().map(|part| {
-        if needs_index && self.all_keys(*part)?.index.is_none() {
-          return Some(false);
+        .map(|part| self.has_type_of_object(source, *part, compared, is_part));
+      let mut results: Vec<_> = results.collect();
+      if results.iter().all(|result| *result != Some(false)) && !is_part {
+        // TypeScript also looks at the properties of all parts together.
+        for name in self.all_keys(target)?.names {
+          if !compared.contains(&name) {
+            results.push(self.has_type_of_property(source, target, &name));
+          }
         }
-        self.is_assignable_object(*part, target)
-      });
+      }
+      return all(results);
+    }
+    if self.is_intersection(source) && compared.is_empty() {
+      let parts = self.parts(source);
+      let results = parts.iter().map(|part| self.is_assignable_object(*part, target, true));
       if any(results.collect::<Vec<_>>()) == Some(true) {
         // Another part can still have an optional property with a different type.
         return if parts.contains(&target) || self.inference.shapes.get(&target)?.is_list() {
@@ -357,7 +412,7 @@ impl<'a> Symbols<'a> {
     if self.inference.shapes.get(&target)?.is_list() {
       return self.has_type_of_list(source, target, compared);
     }
-    let mut results = vec![self.has_properties(source, target, compared)];
+    let mut results = vec![self.has_properties(source, target, compared, is_part)];
     if results[0] != Some(false) {
       results.push(self.has_signatures(&Type::Object(source), target));
     }
@@ -436,14 +491,14 @@ impl<'a> Symbols<'a> {
   }
 
   /// Whether an object has the properties of another one, which are not the elements of a list.
-  fn has_properties(&mut self, source: usize, target: usize, compared: &BTreeSet<Atom>) -> Option<bool> {
+  fn has_properties(&mut self, source: usize, target: usize, compared: &BTreeSet<Atom>, is_part: bool) -> Option<bool> {
     let keys = self.all_keys(target)?;
     let mut results = vec![];
     if keys.has_private_names {
       results.push(self.has_private_names_of(source, target));
     }
     for list in keys.lists {
-      results.push(self.has_type_of_object(source, list, compared));
+      results.push(self.has_type_of_object(source, list, compared, is_part));
     }
     for name in keys.names.iter().chain(&keys.hidden) {
       if compared.contains(name) {
@@ -455,13 +510,7 @@ impl<'a> Symbols<'a> {
       }
       results.push(result);
     }
-    if let Some(index) = keys.index {
-      let expected = self.declaration(|symbols| symbols.field(index));
-      results.push(self.has_index(source, keys.index_keys, expected?));
-    }
-    if !keys.symbols.is_empty() {
-      results.push(None);
-    }
+    results.push(self.has_indexes(&Type::Object(source), &keys.indexes, is_part));
     all(results)
   }
 
@@ -479,12 +528,10 @@ impl<'a> Symbols<'a> {
 
   fn has_type_of_property(&mut self, source: usize, target: usize, name: &Atom) -> Option<bool> {
     let is_required = !self.is_optional(target, name);
+    if super::library::is_recent(name) && !self.lists_of(source).is_empty() {
+      return None;
+    }
     match self.declared_property(source, name) {
-      // TypeScript compares the arguments of `Record` before the properties.
-      Property::Missing if is_required && self.are_records(source, target) => {
-        let (ty, expected) = (self.property(source, name)?, self.property(target, name)?);
-        self.is_assignable(&ty, &expected)
-      }
       Property::Missing => Some(!is_required),
       _ if is_required && self.is_optional(source, name) => Some(false),
       property => match (self.is_visible(source, target, name)?, property) {
@@ -498,11 +545,34 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Whether two objects have the type `Record`, and the first one of them for all strings.
-  fn are_records(&self, source: usize, target: usize) -> bool {
-    let shapes = [source, target].map(|scope| self.inference.shapes.get(&scope));
-    let has_strings = shapes[0].is_some_and(|shape| shape.index.is_some() && shape.index_keys.has_strings());
-    has_strings && shapes.iter().all(|shape| shape.is_some_and(|shape| shape.is_record))
+  /// Whether two objects have the type `Record`, whose arguments TypeScript compares before the members.
+  fn are_records(&mut self, source: usize, target: usize) -> Option<bool> {
+    let args = [source, target].map(|scope| match self.inference.shapes.get(&scope) {
+      Some(Shape {
+        mapped: Some(MappedKeys::Known(keys)),
+        record: Some(value),
+        ..
+      }) => Some((keys.clone(), value.clone())),
+      _ => None,
+    });
+    let [Some((source, value)), Some((target, expected))] = args else {
+      return Some(false);
+    };
+    let has_keys = self.is_assignable(&target, &source);
+    if has_keys == Some(false) {
+      return has_keys;
+    }
+    all([has_keys, self.is_assignable(&value?, &expected?)])
+  }
+
+  /// Whether the type of an object has no members at all.
+  fn has_nothing(&mut self, scope: usize) -> Option<bool> {
+    if self.inference.is_callable(scope) || !self.lists_of(scope).is_empty() {
+      return Some(false);
+    }
+    let keys = self.all_keys(scope)?;
+    let has_names = !keys.names.is_empty() || !keys.hidden.is_empty() || keys.has_private_names;
+    Some(!has_names && keys.indexes.is_empty())
   }
 
   /// Whether an object belongs to the classes of the target that have names such as `#a`, which have no known types.
@@ -549,6 +619,22 @@ impl<'a> Symbols<'a> {
     sites.into_iter().min_by_key(rank)
   }
 
+  /// Whether several objects declare a private member with the same name, so that no object can be all of them.
+  pub(super) fn has_private_conflict(&mut self, objects: &[usize], name: &Atom) -> bool {
+    let mut declarations = BTreeSet::new();
+    let mut is_private = false;
+    for object in objects {
+      let Some(site) = self.site(*object, name) else { continue };
+      let shape = self.inference.shapes.get(&site.scope);
+      // The properties of a mapped type have no declaration.
+      if shape.is_some_and(|shape| shape.mapped.is_none()) {
+        is_private |= site.visibility == Some(Visibility::Private);
+        declarations.insert(site.class.unwrap_or(site.scope));
+      }
+    }
+    is_private && declarations.len() > 1
+  }
+
   /// Whether a member of an object is as visible as the target asks. A private one must be the same, and a protected one
   /// can only be replaced in a derived class.
   fn is_visible(&mut self, source: usize, target: usize, name: &Atom) -> Option<bool> {
@@ -580,80 +666,6 @@ impl<'a> Symbols<'a> {
       Property::Missing if is_object_member(name) => Property::Known(self.object_member(name)),
       property => property,
     }
-  }
-
-  /// Whether all members of an object that an index signature covers have its type.
-  fn has_index(&mut self, source: usize, index_keys: IndexKeys<'a>, expected: Type) -> Option<bool> {
-    let has_strings = index_keys.has_strings();
-    if index_keys == IndexKeys::SomeStrings {
-      return None;
-    }
-    if has_strings && expected.is_any() {
-      return Some(true);
-    }
-    if !self.lists_of(source).is_empty() {
-      if has_strings {
-        return Some(false);
-      }
-      let element = self.element(&Type::Object(source))?;
-      return self.is_assignable(&element, &expected);
-    }
-    let keys = self.keys(source)?;
-    let mut results = vec![];
-    if self.inference.is_enum(source) {
-      // The object of an enum also has the names of its numbers.
-      let members = self.expand(&Type::Enum(source));
-      let is_number = |ty: &Type| matches!(ty, Type::Literal(Literal::Number(_), _) | Type::Number);
-      if members.iter().any(is_number) {
-        results.push(self.is_assignable(&Type::String, &expected));
-      }
-    }
-    let parts = self.parts(source).into_iter();
-    let indices = parts.filter(|part| {
-      self
-        .inference
-        .shapes
-        .get(part)
-        .is_some_and(|shape| shape.index.is_some())
-    });
-    if indices.count() > 1 {
-      return None;
-    }
-    if let Some(index) = keys.index {
-      if keys.index_keys == IndexKeys::SomeStrings {
-        return None;
-      }
-      let ty = self.declaration(|symbols| symbols.field(index))?;
-      let result = self.is_assignable(&ty, &expected);
-      if keys.index_keys.has_strings() || !has_strings {
-        return result;
-      }
-      results.push(result);
-    }
-    // Other code can add members to an interface, and a class can have more of them.
-    let scopes = self.lineage(source);
-    let mut shapes = scopes.iter().filter_map(|scope| self.inference.shapes.get(scope));
-    let is_complete = |shape: &Shape| !shape.is_interface && !shape.is_instance && shape.kind != Kind::Class;
-    if !shapes.all(is_complete) || scopes.iter().any(|scope| self.inference.is_callable(*scope)) {
-      return Some(false);
-    }
-    for name in keys.names {
-      if !has_strings && !is_numeric(&name) {
-        continue;
-      }
-      let ty = self.property(source, &name);
-      let undefined = Type::fixed(Literal::Undefined);
-      results.push(ty.and_then(|ty| {
-        let is_optional = has_strings && !ty.is_same(&undefined) && self.is_optional(source, &name);
-        let ty = if is_optional {
-          ty.without(Type::is_undefined)
-        } else {
-          ty
-        };
-        self.is_assignable(&ty, &expected)
-      }));
-    }
-    all(results)
   }
 
   /// The names of the properties that tell the members of a union apart. TypeScript only looks at the ones whose types
@@ -726,7 +738,10 @@ impl<'a> Symbols<'a> {
         Property::Known(ty) => ty,
         _ => return None,
       };
-      let values = self.expand(&ty);
+      let mut values = self.expand(&ty);
+      if values.is_empty() {
+        values.push(Type::never());
+      }
       if combinations.len() * values.len() > MAX_COMBINATIONS {
         return Some(false);
       }
@@ -767,7 +782,7 @@ impl<'a> Symbols<'a> {
     let compared: BTreeSet<_> = names.into_iter().collect();
     let results = matching
       .into_iter()
-      .map(|target| self.has_type_of_object(source, target, &compared));
+      .map(|target| self.has_type_of_object(source, target, &compared, false));
     all(results.collect::<Vec<_>>())
   }
 }

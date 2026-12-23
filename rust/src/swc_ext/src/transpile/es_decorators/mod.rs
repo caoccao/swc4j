@@ -82,6 +82,7 @@ mod members;
 mod receivers;
 mod scan;
 mod statics;
+mod super_properties;
 mod suspended;
 mod transform;
 
