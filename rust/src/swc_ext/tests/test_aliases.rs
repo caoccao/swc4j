@@ -2931,3 +2931,167 @@ fn test_aliases_of_decorated_classes() {
     assert!(js.ends_with(expected), "{code}\n{js}");
   }
 }
+
+/// `A extends B` compares arrays, tuples, objects and `void` as TypeScript does. The first list has types that are
+/// assignable to the second one of their pair, and the second list the other ones.
+#[test]
+fn test_alias_keys_with_compared_types() {
+  let run = |declarations: &str, source: &str, target: &str| {
+    let code = format!(
+      "{declarations} declare const k: ({source}) extends {target} ? \"x\" : \"z\"; class F {{static [k]() {{}}}} namespace F {{export interface x {{}}}} import V = F.x; export = V;"
+    );
+    let js = transpile(&code);
+    assert!(!js.starts_with("error"), "{js}");
+    assert!(!js.contains("_own"), "{source} | {target}\n{js}");
+    js.contains("module.exports")
+  };
+  for (is_assignable, pairs) in [
+    (
+      true,
+      &[
+        // Arrays and tuples.
+        ("string[]", "[...string[]]"),
+        ("string[]", "[string?, ...string[]]"),
+        ("string[]", "[string?, ...number[]]"),
+        ("string[]", "readonly string[]"),
+        ("[\"a\"]", "readonly [string]"),
+        ("readonly [\"a\"]", "readonly string[]"),
+        ("Readonly<[\"a\"]>", "ReadonlyArray<string>"),
+        ("[\"a\", ...string[], \"b\"]", "[string, ...string[]]"),
+        ("[\"a\", 1, \"b\"]", "[string, ...number[], string]"),
+        ("[...string[], 1]", "[...string[], number]"),
+        ("[\"a\", \"b\", 1]", "[...string[], number]"),
+        ("[\"a\"]", "[string, number?]"),
+        ("[[\"a\"]]", "[string[]]"),
+        ("[...([\"a\"] | [1, 2])]", "[string] | [number, number]"),
+        ("string[] & { a: 1 }", "string[]"),
+        ("[\"a\"]", "{ 0: string; length: 1 }"),
+        ("string[]", "{ length: number; push: any }"),
+        ("string[]", "Record<number, string>"),
+        // Index signatures.
+        ("{ [k: string]: string }", "{ a?: void }"),
+        ("{ [k: string]: string }", "{ a?: number }"),
+        ("{ [k: string]: string }", "{ toString: any }"),
+        ("{ a: \"b\" }", "Record<string, string>"),
+        ("{ a?: \"b\" }", "Record<string, string>"),
+        ("{ a: 1; 1: \"b\" }", "{ [k: number]: string }"),
+        ("I", "Record<string, any>"),
+        // The type `void`.
+        ("NonNullable<void>", "{}"),
+        ("void & {}", "object"),
+        ("void & {}", "void"),
+        ("NonNullable<unknown>", "{ a?: 1 }"),
+        ("unknown", "{} | null | undefined"),
+        // Classes.
+        ("{ b: 1 }", "C"),
+        ("D", "P"),
+        ("P", "{ b: 1 }"),
+      ][..],
+    ),
+    (
+      false,
+      &[
+        ("[...string[], \"a\"]", "[string, ...string[]]"),
+        ("[\"a\", ...string[], \"b\"]", "[string, string, ...string[]]"),
+        ("string[]", "[string]"),
+        ("string[]", "[string?]"),
+        ("string[]", "[...number[]]"),
+        ("string[]", "[string, ...string[]]"),
+        ("readonly string[]", "string[]"),
+        ("readonly [\"a\"]", "[\"a\"]"),
+        ("Readonly<string[]>", "[...string[]]"),
+        ("ReadonlyArray<string>", "string[]"),
+        ("readonly string[]", "{ push: any }"),
+        ("[1, \"a\", \"b\"]", "[...string[], string]"),
+        ("[\"a\", 1]", "[string]"),
+        ("[\"a\"?]", "[\"a\"]"),
+        ("string[]", "{ 0: string }"),
+        ("string[]", "{ a?: 1 }"),
+        ("string[]", "Record<string, string>"),
+        ("{ [k: string]: string }", "{ a: string }"),
+        ("{ [k: string]: string | 1; a: 1 }", "{ a: string }"),
+        ("{ a: string }", "{ a?: void }"),
+        ("{ a: 1 }", "Record<string, string>"),
+        ("I", "Record<string, number>"),
+        ("Partial<Record<number, string>>", "Record<number, string>"),
+        ("void", "{}"),
+        ("void", "NonNullable<unknown>"),
+        ("NonNullable<void>", "Record<string, never>"),
+        ("void | \"a\"", "(void | string) & {}"),
+        ("unknown", "{} | null"),
+        ("{ b: 1 }", "P"),
+        ("{ b: 1; a: 1 }", "P"),
+        ("P", "{ a: 1 }"),
+        ("Q", "P"),
+        ("{ b: 1 }", "H"),
+      ],
+    ),
+  ] {
+    let declarations = "interface I { a: 1 } class C { a?: 1; b: 1 = 1 } class P { private a: 1 = 1; b: 1 = 1 } class D extends P {} class Q { private a: 1 = 1; b: 1 = 1 } class H { #a = 1; b: 1 = 1 }";
+    for (source, target) in pairs {
+      assert_eq!(is_assignable, run(declarations, source, target), "{source} | {target}");
+    }
+  }
+}
+
+/// Only the type of a value tells whether nothing can change an array.
+#[test]
+fn test_alias_keys_with_readonly_arrays() {
+  let check = |is_assignable: bool, code: &str, target: &str| {
+    let code = format!(
+      "{code} declare const k: typeof a extends {target} ? \"x\" : \"z\"; class F {{static [k]() {{}}}} namespace F {{export interface x {{}}}} import V = F.x; export = V;"
+    );
+    let js = transpile(&code);
+    assert!(!js.starts_with("error") && !js.contains("_own"), "{code}\n{js}");
+    assert_eq!(is_assignable, js.contains("module.exports"), "{code}\n{js}");
+  };
+  for (is_mutable, code) in [
+    (false, "const a = ['b'] as const;"),
+    (false, "const { a } = { a: ['b'] } as const;"),
+    (false, "const a = [...(['b'] as const)] as const;"),
+    (true, "const [, ...a] = ['b', 'c'] as const;"),
+    (true, "declare const b: readonly string[]; const [, ...a] = b;"),
+    (true, "declare const b: readonly string[]; const a = b.slice();"),
+    (false, "const a = Object.freeze(['b']);"),
+    (false, "function f<const T>(b: T) { return b; } const a = f(['b']);"),
+    (
+      true,
+      "function f<const T extends unknown[]>(b: T) { return b; } const a = f(['b']);",
+    ),
+    (
+      false,
+      "function f<const T extends readonly unknown[]>(b: T) { return b; } const a = f(['b']);",
+    ),
+  ] {
+    check(true, code, "readonly string[]");
+    check(is_mutable, code, "string[]");
+  }
+}
+
+/// `object.toString` is the method of all objects, and `object["toString"]` what an index signature tells.
+#[test]
+fn test_alias_keys_with_members_of_all_objects() {
+  for (is_value, code) in [
+    (true, "declare const o: Record<string, 'x'>; const k = o['toString'];"),
+    (true, "declare const o: Record<string, 'x'>; const k = o.a;"),
+    (
+      false,
+      "declare const o: Record<string, () => 'x'>; const k = o.toString();",
+    ),
+    (
+      true,
+      "declare const o: Record<string, () => 'x'>; const k = o['toString']();",
+    ),
+    (true, "declare const v: NonNullable<void> | 'x'; const k = v ?? 'x';"),
+    (
+      true,
+      "declare const v: NonNullable<void | 'x'>; const k = typeof v === 'undefined' ? 'x' : v;",
+    ),
+  ] {
+    let js = transpile(&format!(
+      "{code} class F {{static [k]() {{}}}} namespace F {{export interface x {{}}}} import V = F.x; export = V;"
+    ));
+    let is_kept = js.contains("module.exports") && !js.contains("_own");
+    assert_eq!(is_value, is_kept, "{code}\n{js}");
+  }
+}

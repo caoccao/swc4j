@@ -177,7 +177,7 @@ pub(crate) enum Type {
   Any,
   /// A variable without a type. Its type follows from the assignments.
   Auto,
-  /// A primitive type with the members of an object, e.g. `string & { a: 1 }`. It names nothing.
+  /// A primitive type with the members of an object, e.g. `string & { a: 1 }` or `void & {}`. It names nothing.
   Branded(Rc<Type>, usize),
   /// All members of an enum.
   Enum(usize),
@@ -257,17 +257,26 @@ impl Type {
   }
 
   pub fn is_nullish(&self) -> bool {
-    matches!(self, Self::Literal(value, _) if value.is_nullish())
+    match self {
+      Self::Branded(primitive, _) => primitive.is_nullish(),
+      Self::Literal(value, _) => value.is_nullish(),
+      _ => false,
+    }
   }
 
   /// Whether the only value is `undefined`, which includes `void`.
   pub fn is_undefined(&self) -> bool {
-    matches!(self, Self::Literal(value, _) if value.is_undefined())
+    match self {
+      Self::Branded(primitive, _) => primitive.is_undefined(),
+      Self::Literal(value, _) => value.is_undefined(),
+      _ => false,
+    }
   }
 
   /// Whether all values are truthy or all are falsy.
   fn is_truthy(&self) -> Option<bool> {
     match self.plain() {
+      Self::Branded(primitive, _) => primitive.is_truthy(),
       Self::Function(_) | Self::Global(_) | Self::Method(..) | Self::NonPrimitive | Self::Object(_) | Self::Symbol => {
         Some(true)
       }

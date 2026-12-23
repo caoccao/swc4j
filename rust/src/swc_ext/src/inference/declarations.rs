@@ -34,6 +34,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::builder::Declaration;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
+use super::lists::Tail;
 use super::narrowing::FINAL;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
@@ -220,10 +221,41 @@ pub(crate) enum Field<'a> {
   Known(Option<Type>),
   /// A property of a mapped type, and whether it is optional.
   Mapped(usize, Option<&'a TsType>, bool),
-  Parameter(usize, Option<&'a TsTypeAnn>),
+  Parameter(usize, &'a TsParamProp),
   /// A property of another object, which `Partial` or `Required` can change.
   Property(usize, Atom, Option<bool>),
   Signature(usize, &'a TsTypeElement),
+}
+
+pub(crate) fn is_accessible(accessibility: Option<Accessibility>) -> bool {
+  matches!(accessibility, None | Some(Accessibility::Public))
+}
+
+/// Whether all code can use a member of a class.
+pub(crate) fn is_public(member: &ClassMember) -> bool {
+  is_accessible(match member {
+    ClassMember::AutoAccessor(accessor) => accessor.accessibility,
+    ClassMember::ClassProp(prop) => prop.accessibility,
+    ClassMember::Method(method) => method.accessibility,
+    _ => None,
+  })
+}
+
+/// Whether the objects of a class can be without one of its members.
+pub(crate) fn is_optional_member(member: &ClassMember) -> bool {
+  match member {
+    ClassMember::ClassProp(prop) => prop.is_optional,
+    ClassMember::Method(method) => method.is_optional,
+    _ => false,
+  }
+}
+
+/// The name of a parameter that also declares a property.
+pub(crate) fn parameter_name(param: &TsParamProp) -> Option<&BindingIdent> {
+  match &param.param {
+    TsParamPropParam::Ident(id) => Some(id),
+    TsParamPropParam::Assign(assign) => assign.left.as_ident(),
+  }
 }
 
 /// Where an object gets more members from.
@@ -299,17 +331,21 @@ pub(crate) struct Shape<'a> {
   pub kind: Kind,
   /// Whether it belongs to an interface, which declares each of its members.
   pub is_interface: bool,
+  /// Whether nothing can change the elements of an array or a tuple.
+  pub is_readonly: bool,
   pub names: BTreeMap<Atom, Field<'a>>,
+  /// The members of a class that other code cannot use.
+  pub hidden: BTreeSet<Atom>,
+  /// The scope of a class with such members. Only an object of this class has its type.
+  pub nominal: Option<usize>,
   /// The names that a number declares. `keyof` has the number then, which is another type than the string.
   pub numbers: BTreeMap<Atom, NumberKey>,
   /// The properties that can be missing.
   pub optionals: BTreeSet<Atom>,
   /// The number of the last elements of a tuple that can be missing.
   pub optional: usize,
-  /// The number of the required elements after a rest element, whose types are a part of `tail`.
-  pub trailing: usize,
   /// The elements of a tuple after the ones with a known position.
-  pub tail: Option<Option<Type>>,
+  pub tail: Option<Tail>,
 }
 
 impl<'a> Shape<'a> {
@@ -524,9 +560,11 @@ pub(crate) struct Inference<'a> {
   assigned: HashMap<Node, Option<Type>>,
   /// The checked types of the conditional types around some scopes.
   pub(super) checked: HashMap<usize, Type>,
-  /// The type parameters such as `const T`.
-  pub(super) const_params: HashSet<Id>,
+  /// The type parameters such as `const T`, and whether an array for one of them can change.
+  pub(super) const_params: HashMap<Id, bool>,
   depth: usize,
+  /// The scope of the type `{}`.
+  pub(super) empty_object: Option<usize>,
   enum_members: HashMap<usize, Vec<Type>>,
   enums: HashMap<usize, Vec<(usize, &'a TsEnumDecl)>>,
   /// The enum whose initializers are being read.
@@ -1007,7 +1045,7 @@ impl<'a> Symbols<'a> {
             ObjectPatProp::Assign(assign) => {
               let name = &assign.key.sym;
               names.insert(name.clone());
-              let mut source = source.map(|ty| self.member(ty, name));
+              let mut source = source.map(|ty| self.named_member(ty, name));
               if let Some(default) = assign.value.as_deref() {
                 source = self.with_default(block, source, default);
               }
@@ -1016,7 +1054,7 @@ impl<'a> Symbols<'a> {
             ObjectPatProp::KeyValue(pair) => {
               let source = match self.object_key(block, &pair.key) {
                 Names::Known(name) => {
-                  let source = source.map(|ty| self.member(ty, &name));
+                  let source = source.map(|ty| self.named_member(ty, &name));
                   names.insert(name);
                   source
                 }
@@ -1138,7 +1176,7 @@ impl<'a> Symbols<'a> {
     for prop in &object.props {
       match prop {
         ObjectPatProp::Assign(assign) => {
-          let mut ty = ty.as_ref().and_then(|ty| self.member(ty, &assign.key.sym));
+          let mut ty = ty.as_ref().and_then(|ty| self.named_member(ty, &assign.key.sym));
           if let Some(default) = assign.value.as_deref() {
             ty = self.or_default(block, ty, default);
           }
@@ -1146,7 +1184,7 @@ impl<'a> Symbols<'a> {
         }
         ObjectPatProp::KeyValue(pair) => {
           let ty = match self.object_key(block, &pair.key) {
-            Names::Known(name) => ty.as_ref().and_then(|ty| self.member(ty, &name)),
+            Names::Known(name) => ty.as_ref().and_then(|ty| self.named_member(ty, &name)),
             _ => None,
           };
           self.pattern_parts(block, parts, &pair.value, ty);
@@ -1210,6 +1248,17 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The type of `object.name`. An index signature does not hide a member of all objects there, unlike in `object["name"]`.
+  pub(super) fn named_member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
+    match ty.plain() {
+      Type::Object(scope) if super::library::is_object_member(name) => match self.declared_property(*scope, name) {
+        Property::Known(ty) => Some(ty),
+        _ => None,
+      },
+      ty => self.member(ty, name),
+    }
+  }
+
   fn own_property(&mut self, scope: usize, name: &Atom) -> Option<Option<Type>> {
     self.read_enum(scope);
     self.read_computed(scope);
@@ -1231,22 +1280,9 @@ impl<'a> Symbols<'a> {
           .unsettle(CacheKey::Field(scope, name.clone()), Unread::Field(field));
         return Some(ty);
       }
-      let is_index = name.parse::<usize>().is_ok();
-      match shape.kind {
-        Kind::Array if is_index => return shape.element.clone(),
-        Kind::Tuple if shape.tail.is_some() && is_index => return shape.tail.clone(),
-        Kind::Tuple if name == "length" && shape.tail.is_none() && !shape.is_open => {
-          let lengths = shape.names.len() - shape.optional..=shape.names.len();
-          return Some(Type::union(
-            lengths.map(|length| Some(Type::fixed(Literal::number(length as f64)))),
-          ));
-        }
-        Kind::Array | Kind::Tuple if name == "length" => return Some(Some(Type::Number)),
-        Kind::Map | Kind::Set if name == "size" => return Some(Some(Type::Number)),
-        kind if super::library::is_method(kind, name) => {
-          return Some(Some(Type::Method(scope, name.clone())));
-        }
-        _ => {}
+      let member = Self::built_in_member(shape, scope, name);
+      if member.is_some() {
+        return member;
       }
     }
     let key = (scope, name.clone());
@@ -1354,21 +1390,20 @@ impl<'a> Symbols<'a> {
     if is_callable && let Some(ty) = function_member(name) {
       return Property::Known(ty);
     }
-    match name.as_str() {
-      "constructor"
-      | "hasOwnProperty"
-      | "isPrototypeOf"
-      | "propertyIsEnumerable"
-      | "toLocaleString"
-      | "toString"
-      | "valueOf" => Property::Known(Type::Other),
-      _ if is_closed => Property::Missing,
-      _ => Property::Unknown,
+    if super::library::is_object_member(name) {
+      Property::Known(Type::Other)
+    } else if is_closed {
+      Property::Missing
+    } else {
+      Property::Unknown
     }
   }
 
   /// The type of a property that an object declares by its name, not by an index signature or as an element of an array.
   pub(super) fn explicit_property(&mut self, scope: usize, name: &Atom) -> Property {
+    if self.parts(scope).len() > 1 {
+      return self.combined_property(scope, name, Self::explicit_property);
+    }
     let is_index = name.parse::<usize>().is_ok();
     let mut is_indexed = false;
     for scope in self.lineage(scope) {
@@ -1505,7 +1540,10 @@ impl<'a> Symbols<'a> {
       }
       Field::Known(ty) => ty,
       Field::Mapped(block, ty, is_optional) => optional(self.type_of(block, ty?), is_optional),
-      Field::Parameter(block, annotation) => self.type_of(block, &annotation?.type_ann),
+      Field::Parameter(block, param) => {
+        let id = parameter_name(param)?;
+        optional(self.type_of(block, &id.type_ann.as_ref()?.type_ann), id.optional)
+      }
       Field::Property(scope, name, is_optional) => {
         let ty = self.property(scope, &name);
         match is_optional {
@@ -1647,9 +1685,8 @@ impl<'a> Symbols<'a> {
     if shape.kind != Kind::Tuple || shape.is_open {
       return None;
     }
-    let tail = shape.tail.clone();
+    let mut element = shape.tail.as_ref().map_or_else(|| Some(Type::never()), Tail::ty);
     let fields: Vec<_> = shape.names.values().cloned().collect();
-    let mut element = tail.unwrap_or_else(|| Some(Type::never()));
     for field in fields {
       if element.is_none() {
         break;
@@ -1659,54 +1696,6 @@ impl<'a> Symbols<'a> {
     }
     self.inference.shapes.get_mut(&scope)?.element = Some(element.clone());
     element
-  }
-
-  /// The types of all elements of a tuple, if it has a fixed length.
-  pub(super) fn tuple_elements(&mut self, ty: &Type) -> Option<Vec<Option<Type>>> {
-    let Type::Object(scope) = ty.plain() else {
-      return None;
-    };
-    let shape = self.inference.shapes.get(scope)?;
-    if shape.kind != Kind::Tuple || shape.is_open || shape.tail.is_some() || shape.names.len() > MAX_TYPES {
-      return None;
-    }
-    let names: Vec<Atom> = (0..shape.names.len()).map(|index| index.to_string().into()).collect();
-    Some(names.iter().map(|name| self.property(*scope, name)).collect())
-  }
-
-  /// The number of the last elements of a tuple that can be missing.
-  pub(super) fn optional_elements(&self, ty: &Type) -> usize {
-    match ty.plain() {
-      Type::Object(scope) => self.inference.shapes.get(scope).map_or(0, |shape| shape.optional),
-      _ => 0,
-    }
-  }
-
-  /// The elements of an array after the first ones.
-  fn rest(&mut self, ty: &Type, start: usize) -> Option<Type> {
-    let Type::Object(scope) = ty.plain() else {
-      return None;
-    };
-    let shape = self.inference.shapes.get(scope)?;
-    match shape.kind {
-      Kind::Array => Some(ty.clone()),
-      Kind::Tuple if shape.names.len() <= MAX_TYPES => {
-        let names = (start..shape.names.len()).filter_map(|index| {
-          let field = shape.names.get(&Atom::from(index.to_string()))?;
-          Some(((index - start).to_string().into(), field.clone()))
-        });
-        let shape = Shape {
-          is_open: shape.is_open,
-          kind: Kind::Tuple,
-          names: names.collect(),
-          optional: shape.optional.min(shape.names.len().saturating_sub(start)),
-          tail: shape.tail.clone(),
-          ..Default::default()
-        };
-        Some(self.shape(shape))
-      }
-      _ => None,
-    }
   }
 
   /// The single members of a type.

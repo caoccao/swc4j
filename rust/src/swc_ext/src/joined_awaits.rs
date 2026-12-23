@@ -73,6 +73,37 @@ fn is_closing(token: Token) -> bool {
   matches!(token, Token::RBrace | Token::RBracket | Token::RParen)
 }
 
+/// Whether an expression or a type follows a token, so that a brace starts an object. A `>` can also end a type.
+fn is_before_operand(token: Token) -> bool {
+  let is_operator = token.is_assign_op() || token.is_bin_op();
+  let can_end_type = matches!(token, Token::Gt | Token::GtEq | Token::RShift | Token::ZeroFillRShift);
+  is_operator && !can_end_type
+    || matches!(
+      token,
+      Token::Await
+        | Token::Bang
+        | Token::Case
+        | Token::Comma
+        | Token::Delete
+        | Token::DotDotDot
+        | Token::Extends
+        | Token::In
+        | Token::InstanceOf
+        | Token::LBracket
+        | Token::LParen
+        | Token::New
+        | Token::QuestionMark
+        | Token::Return
+        | Token::TemplateHead
+        | Token::TemplateMiddle
+        | Token::Throw
+        | Token::Tilde
+        | Token::TypeOf
+        | Token::Void
+        | Token::Yield
+    )
+}
+
 impl JoinedAwaits {
   pub fn new(members: HashSet<BytePos>) -> Self {
     Self {
@@ -131,27 +162,18 @@ impl JoinedAwaits {
       body: Body::Object,
       ..block
     };
-    match self.tokens.last().map(|token| token.token) {
-      // An operand or a type follows these tokens.
-      Some(
-        Token::Ampersand
-        | Token::Comma
-        | Token::Eq
-        | Token::Extends
-        | Token::LBracket
-        | Token::LParen
-        | Token::Lt
-        | Token::Pipe
-        | Token::QuestionMark
-        | Token::Return
-        | Token::TemplateHead
-        | Token::TemplateMiddle,
-      ) => return object,
+    let count = self.tokens.len();
+    let previous = self.token(count.checked_sub(1)).filter(|_| !self.is_member(count - 1));
+    match previous {
+      // The value of an attribute in JSX is an expression.
+      Some(Token::Eq) if self.token(count.checked_sub(2)) == Some(Token::JSXName) => return block,
+      Some(token) if is_before_operand(token) => return object,
       // Otherwise a label or a `case` can have a block.
       Some(Token::Colon) => {
         let outer = bracket.map(|index| &self.tokens[index]);
-        let is_block = outer.is_none_or(|outer| outer.token == Token::LBrace && outer.brace.body == Body::Block);
-        return if is_block { block } else { object };
+        if outer.is_some_and(|outer| outer.token != Token::LBrace || outer.brace.body != Body::Block) {
+          return object;
+        }
       }
       _ => {}
     }
@@ -161,55 +183,74 @@ impl JoinedAwaits {
         ..block
       };
     }
+    match self.class_head(bracket) {
+      Some((_, is_type)) if is_type || matches!(previous, Some(Token::Arrow | Token::Colon)) => object,
+      Some((head, _)) => Brace {
+        body: Body::Class,
+        head: Some(head),
+      },
+      None => block,
+    }
+  }
+
+  /// The start of a class or an interface whose body did not start yet, and whether the current position is between the
+  /// `<` and the `>` of a type there. Nothing but the body can end a head, so its other tokens do not matter.
+  fn class_head(&self, bracket: Option<usize>) -> Option<(usize, bool)> {
+    let start = bracket.map_or(0, |index| index + 1);
     let mut end = self.tokens.len();
-    while let Some(index) = end.checked_sub(1) {
+    let mut angles = 0;
+    while end > start {
+      let index = end - 1;
       let token = self.tokens[index];
       end = index;
+      if self.is_member(index) {
+        continue;
+      }
       match token.token {
-        Token::Class | Token::Interface => {
-          let previous = self.token(index.checked_sub(1));
-          return if matches!(previous, Some(Token::Dot | Token::OptionalChain)) {
-            block
-          } else {
-            Brace {
-              body: Body::Class,
-              head: Some(index),
-            }
-          };
-        }
+        Token::Class | Token::Interface if !self.is_member_name(index) => return Some((index, angles < 0)),
+        Token::Gt | Token::GtEq => angles += 1,
+        Token::Lt => angles -= 1,
+        Token::RShift => angles += 2,
+        Token::ZeroFillRShift => angles += 3,
+        Token::Semi => return None,
         // The base class can have braces of its own, e.g. in `class A extends class {} {}`.
         Token::RBrace if self.token(token.bracket) == Some(Token::LBrace) => {
-          let Some(start) = token.bracket else { return block };
+          let start = token.bracket?;
           let Brace { body, head } = self.tokens[start].brace;
           end = match head {
             Some(head) if matches!(self.token(head.checked_sub(1)), Some(Token::Extends | Token::New)) => head,
             None if body == Body::Object => start,
-            _ => return block,
+            _ => return None,
           };
         }
-        closing if is_closing(closing) => match token.bracket {
-          Some(start) => end = start,
-          None => return block,
-        },
-        // What the head of a class can have.
-        Token::Comma
-        | Token::Dot
-        | Token::Extends
-        | Token::Gt
-        | Token::Ident
-        | Token::Lt
-        | Token::New
-        | Token::NoSubstitutionTemplateLiteral
-        | Token::Null
-        | Token::OptionalChain
-        | Token::Super
-        | Token::TemplateTail
-        | Token::This => {}
-        token if token.is_known_ident() => {}
-        _ => return block,
+        closing if is_closing(closing) => end = token.bracket?,
+        _ => {}
       }
     }
-    block
+    None
+  }
+
+  /// Whether a token comes after a dot, where any word is a name.
+  fn is_member(&self, index: usize) -> bool {
+    let previous = self.token(index.checked_sub(1));
+    matches!(previous, Some(Token::Dot | Token::OptionalChain))
+  }
+
+  /// Whether a word is the name of a property or a method, as in `{ class: 1 }`.
+  fn is_member_name(&self, index: usize) -> bool {
+    matches!(
+      self.token(Some(index + 1)),
+      Some(
+        Token::Bang
+          | Token::Colon
+          | Token::Comma
+          | Token::Eq
+          | Token::LParen
+          | Token::QuestionMark
+          | Token::RBrace
+          | Token::Semi
+      )
+    )
   }
 
   /// The start of a function whose body comes next, e.g. `async function* f(a, b)`.
@@ -233,7 +274,7 @@ impl JoinedAwaits {
   pub fn is_operator(&self, position: BytePos) -> bool {
     let index = self.index_of(position);
     let previous = self.token(index.checked_sub(1));
-    if matches!(previous, Some(Token::Dot | Token::Hash | Token::OptionalChain)) {
+    if self.is_member(index) || previous == Some(Token::Hash) {
       return false;
     }
     let Some(bracket) = self.tokens.get(index).and_then(|token| token.bracket) else {

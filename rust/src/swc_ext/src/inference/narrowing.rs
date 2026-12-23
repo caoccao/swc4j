@@ -1331,7 +1331,11 @@ impl<'a> Symbols<'a> {
   fn narrow_type_name(&mut self, ty: Option<Type>, name: &str, holds: bool) -> Option<Type> {
     let mut members = vec![];
     for ty in self.expand(&ty?) {
-      let known = match ty.plain() {
+      let plain = match ty.plain() {
+        Type::Branded(primitive, _) => primitive,
+        plain => plain,
+      };
+      let known = match plain {
         Type::Function(_) => "function",
         Type::Literal(value, _) => value.type_name(),
         Type::Number => "number",

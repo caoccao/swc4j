@@ -35,8 +35,8 @@ use crate::type_only::HoistedVars;
 
 /// A part of the static code, in the order of the source.
 enum Part {
-  /// The statements of static blocks.
-  Blocks(Vec<Stmt>),
+  /// The statements of static blocks without a direct `eval()`, or of one that has it. See `static_code`.
+  Blocks { has_direct_eval: bool, stmts: Vec<Stmt> },
   /// Public fields.
   Fields(Vec<ClassMember>),
   /// The initializers that a decorator added to the field before them.
@@ -76,9 +76,16 @@ impl LateStatics {
       // Its variables need a function.
       call(function(stmts), []).into_stmt()
     };
+    let has_direct_eval = OuterCode::of(&stmt).has_direct_eval;
     match self.0.last_mut() {
-      Some(Part::Blocks(stmts)) => stmts.push(stmt),
-      _ => self.0.push(Part::Blocks(vec![stmt])),
+      Some(Part::Blocks {
+        has_direct_eval: false,
+        stmts,
+      }) if !has_direct_eval => stmts.push(stmt),
+      _ => self.0.push(Part::Blocks {
+        has_direct_eval,
+        stmts: vec![stmt],
+      }),
     }
   }
 
@@ -181,6 +188,13 @@ pub(super) fn evaluated_in_key(expr: Expr) -> ClassMember {
   })
 }
 
+/// Whether the value of a field uses `super`, so that it has to stay in a method of its class. The code of an `eval()`
+/// would find the `arguments` of the method.
+pub(super) fn needs_home_object(value: &Expr) -> bool {
+  let code = OuterCode::of(value);
+  code.has_super && !code.has_direct_eval
+}
+
 /// What a class with late static code needs around it.
 #[derive(Default)]
 pub(super) struct Statics {
@@ -203,11 +217,19 @@ impl Lowering<'_> {
   }
 
   /// The fields of a class whose objects are the final class.
-  fn static_fields(&mut self, fields: Vec<ClassMember>, block: &mut Vec<Stmt>) -> Run {
+  fn static_fields(&mut self, mut fields: Vec<ClassMember>, block: &mut Vec<Stmt>) -> Run {
+    for field in &mut fields {
+      if let ClassMember::ClassProp(ClassProp { value: Some(value), .. }) = field
+        && needs_home_object(value)
+      {
+        let (run, _) = self.static_code(vec![], Some(*value.take()), block);
+        **value = self.run_static(run, this());
+      }
+    }
     let code = OuterCode::of(&fields);
     let base = self.classes.helper(Helper::ReturnObject);
     let mut class = members_of_argument(base, fields);
-    if code.has_super || code.has_direct_eval {
+    if code.has_direct_eval {
       class = self.helper(Helper::WithSuper, [class, this()]);
     }
     let id = self.variable("_static", None);
@@ -263,7 +285,7 @@ impl Lowering<'_> {
     let mut after = vec![];
     for part in self.late.take().into_iter().flat_map(|late| late.0) {
       match part {
-        Part::Blocks(stmts) => {
+        Part::Blocks { stmts, .. } => {
           let (run, _) = self.static_code(stmts, None, block);
           runs.push(run);
         }

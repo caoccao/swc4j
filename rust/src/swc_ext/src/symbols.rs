@@ -33,7 +33,8 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
   Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, TypeName, Value,
-  Variable, VariableKind, pattern_annotation, variable_names,
+  Variable, VariableKind, is_accessible, is_optional_member, is_public, parameter_name, pattern_annotation,
+  variable_names,
 };
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
@@ -304,6 +305,7 @@ impl<'a> Symbols<'a> {
       self.inference.constructors.insert(scope, constructor);
     }
     let mut shapes = [Shape::default(), Shape::default()];
+    let mut has_private_names = false;
     if let Some(base) = class.super_class.as_deref()
       && !matches!(base.unwrap_parens(), Expr::Lit(Lit::Null(_)))
     {
@@ -316,22 +318,23 @@ impl<'a> Symbols<'a> {
       let (key, is_static) = match member {
         ClassMember::AutoAccessor(accessor) => match &accessor.key {
           swc_ecma_ast::Key::Public(key) => (key, accessor.is_static),
-          swc_ecma_ast::Key::Private(_) => continue,
+          swc_ecma_ast::Key::Private(_) => {
+            has_private_names |= !accessor.is_static;
+            continue;
+          }
         },
         ClassMember::ClassProp(prop) => (&prop.key, prop.is_static && !prop.is_abstract),
         ClassMember::Constructor(constructor) => {
           for param in &constructor.params {
             if let ParamOrTsParamProp::TsParamProp(param) = param {
-              let id = match &param.param {
-                TsParamPropParam::Ident(id) => id,
-                TsParamPropParam::Assign(assign) => match &*assign.left {
-                  Pat::Ident(id) => id,
-                  _ => continue,
-                },
-              };
-              shapes[1]
-                .names
-                .insert(id.sym.clone(), Field::Parameter(block, id.type_ann.as_deref()));
+              let Some(id) = parameter_name(param) else { continue };
+              if !is_accessible(param.accessibility) {
+                shapes[1].hidden.insert(id.sym.clone());
+              }
+              if id.optional {
+                shapes[1].optionals.insert(id.sym.clone());
+              }
+              shapes[1].names.insert(id.sym.clone(), Field::Parameter(block, param));
             }
           }
           continue;
@@ -341,11 +344,25 @@ impl<'a> Symbols<'a> {
           shapes[usize::from(!signature.is_static)].add_index(block, signature);
           continue;
         }
+        ClassMember::PrivateMethod(method) => {
+          has_private_names |= !method.is_static;
+          continue;
+        }
+        ClassMember::PrivateProp(prop) => {
+          has_private_names |= !prop.is_static;
+          continue;
+        }
         _ => continue,
       };
       let shape = &mut shapes[usize::from(!is_static)];
       match member_name(key) {
         MemberName::Known(name) => {
+          if is_optional_member(member) {
+            shape.optionals.insert(name.clone());
+          }
+          if !is_public(member) {
+            shape.hidden.insert(name.clone());
+          }
           if is_static {
             self.statics.insert((scope, name.clone()));
           }
@@ -375,6 +392,7 @@ impl<'a> Symbols<'a> {
     }
     let [statics, mut members] = shapes;
     members.is_instance = true;
+    members.nominal = (has_private_names || !members.hidden.is_empty()).then_some(instance);
     self.inference.shapes.insert(scope, statics);
     self.inference.shapes.insert(instance, members);
     self.inference.instances.insert(scope, instance);
@@ -585,6 +603,7 @@ impl<'a> Symbols<'a> {
       .or_default()
       .push((block, interface));
     let shape = self.inference.shapes.entry(scope).or_default();
+    shape.is_interface = true;
     let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
     shape.bases.extend(bases);
     shape.add_signatures(block, &interface.body.body);

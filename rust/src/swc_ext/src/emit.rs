@@ -71,14 +71,14 @@ pub(crate) fn emit(
   let (code, mut mappings) = if options.remove_comments {
     print(program, None, source_map)?
   } else {
-    let printed = PrintedComments::new(comments);
+    let printed = PrintedComments::new(comments, program);
     let output = print(program, Some(&printed), source_map)?;
     let end = source_map
       .files()
       .first()
       .map_or(BytePos::DUMMY, |source| source.end_pos);
     if printed.relocate(program, source_comments, end) {
-      print(program, Some(&PrintedComments::new(comments)), source_map)?
+      print(program, Some(&PrintedComments::new(comments, program)), source_map)?
     } else {
       output
     }

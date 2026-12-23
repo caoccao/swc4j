@@ -1,0 +1,273 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! The elements of arrays and tuples, with the rules that TypeScript has for rest elements and optional ones.
+
+use swc_atoms::Atom;
+
+use super::declarations::{Kind, Shape};
+use super::types::{Literal, MAX_TYPES, Type};
+use crate::symbols::Symbols;
+
+/// How often an element of a tuple exists.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ElementKind {
+  Optional,
+  Required,
+  /// Any number of elements.
+  Rest,
+}
+
+#[derive(Clone)]
+pub(super) struct Element {
+  pub kind: ElementKind,
+  pub ty: Option<Type>,
+}
+
+impl Element {
+  pub fn new(kind: ElementKind, ty: Option<Type>) -> Self {
+    let ty = if kind == ElementKind::Optional {
+      Type::optional(ty)
+    } else {
+      ty
+    };
+    Self { kind, ty }
+  }
+}
+
+/// A part of a tuple in the source.
+pub(super) enum Part {
+  Element(Element),
+  /// `...value`, which has the elements of the value.
+  Spread(Type),
+}
+
+/// The elements of a tuple from its rest element on, which have no known position.
+#[derive(Clone)]
+pub(crate) struct Tail {
+  /// The elements after the rest element. All of them exist.
+  pub ends: Vec<Option<Type>>,
+  pub rest: Option<Type>,
+}
+
+impl Tail {
+  /// The type of an element at any position after the known ones.
+  pub fn ty(&self) -> Option<Type> {
+    Type::union(std::iter::once(&self.rest).chain(&self.ends).cloned())
+  }
+}
+
+/// A tuple or an array with these elements. Only the last ones can be optional, and all other elements between the first and the
+/// last one without a fixed number belong to one rest element.
+fn tuple<'a>(mut elements: Vec<Element>) -> Shape<'a> {
+  let first_rest = elements.iter().position(|element| element.kind == ElementKind::Rest);
+  let last_open = elements
+    .iter()
+    .rposition(|element| element.kind != ElementKind::Required);
+  let last_required = elements
+    .iter()
+    .rposition(|element| element.kind == ElementKind::Required);
+  for element in &mut elements[..last_required.unwrap_or_default()] {
+    if element.kind == ElementKind::Optional {
+      element.kind = ElementKind::Required;
+    }
+  }
+  let tail = first_rest.zip(last_open).map(|(first, last)| {
+    let ends = elements.split_off(last + 1);
+    let rest = elements.split_off(first);
+    Tail {
+      ends: ends.into_iter().map(|element| element.ty).collect(),
+      rest: Type::union(rest.into_iter().map(|element| element.ty)),
+    }
+  });
+  // `[...T[]]` is `T[]`.
+  if elements.is_empty()
+    && let Some(Tail { ends, rest }) = &tail
+    && ends.is_empty()
+  {
+    return Shape::array(rest.clone());
+  }
+  let is_optional = |element: &&Element| element.kind == ElementKind::Optional;
+  Shape {
+    optional: elements.iter().filter(is_optional).count(),
+    tail,
+    ..Shape::tuple(elements.into_iter().map(|element| element.ty))
+  }
+}
+
+impl<'a> Symbols<'a> {
+  /// The type of a tuple with these parts. A spread union gives a union of tuples.
+  pub(super) fn tuple(&mut self, parts: Vec<Part>, is_readonly: bool) -> Option<Type> {
+    let mut alternatives = vec![vec![]];
+    for part in parts {
+      let spread = match part {
+        Part::Element(element) => {
+          alternatives
+            .iter_mut()
+            .for_each(|elements| elements.push(element.clone()));
+          continue;
+        }
+        Part::Spread(ty) => ty,
+      };
+      let members: Vec<_> = spread.members().iter().map(|ty| self.spread_elements(ty)).collect();
+      if alternatives.len() * members.len() > MAX_TYPES {
+        return None;
+      }
+      let combine = |elements: Vec<Element>| {
+        let combined = members
+          .iter()
+          .map(move |member| elements.iter().chain(member).cloned().collect::<Vec<_>>());
+        combined.collect::<Vec<_>>()
+      };
+      alternatives = alternatives.into_iter().flat_map(combine).collect();
+    }
+    let types: Vec<_> = alternatives
+      .into_iter()
+      .map(|elements| {
+        Some(self.shape(Shape {
+          is_readonly,
+          ..tuple(elements)
+        }))
+      })
+      .collect();
+    Type::union(types)
+  }
+
+  /// The elements that a spread value adds to a tuple.
+  fn spread_elements(&mut self, ty: &Type) -> Vec<Element> {
+    let elements = match ty.plain() {
+      Type::Object(scope) => self.list_elements(*scope),
+      _ => None,
+    };
+    elements.unwrap_or_else(|| vec![Element::new(ElementKind::Rest, self.element(ty))])
+  }
+
+  /// The elements of an array, which is one rest element, or of a tuple.
+  pub(super) fn list_elements(&mut self, scope: usize) -> Option<Vec<Element>> {
+    let shape = self.inference.shapes.get(&scope)?;
+    if !shape.is_list() || shape.is_open || shape.names.len() > MAX_TYPES {
+      return None;
+    }
+    if shape.kind == Kind::Array {
+      let element = self.element(&Type::Object(scope));
+      return Some(vec![Element::new(ElementKind::Rest, element)]);
+    }
+    let (count, optional, tail) = (shape.names.len(), shape.optional, shape.tail.clone());
+    let mut elements = vec![];
+    for index in 0..count {
+      let kind = if index < count - optional {
+        ElementKind::Required
+      } else {
+        ElementKind::Optional
+      };
+      let ty = self.property(scope, &index.to_string().into());
+      elements.push(Element { kind, ty });
+    }
+    if let Some(Tail { ends, rest }) = tail {
+      elements.push(Element::new(ElementKind::Rest, rest));
+      let ends = ends.into_iter().map(|ty| Element::new(ElementKind::Required, ty));
+      elements.extend(ends);
+    }
+    Some(elements)
+  }
+
+  /// Whether a type is an array or a tuple whose elements can change.
+  pub(super) fn is_mutable_list(&self, ty: &Type) -> bool {
+    let shape = match ty {
+      Type::Object(scope) => self.inference.shapes.get(scope),
+      _ => None,
+    };
+    shape.is_some_and(|shape| shape.is_list() && !shape.is_readonly)
+  }
+
+  /// The same type, but the elements of its arrays and tuples can change, or cannot.
+  pub(super) fn with_mutability(&mut self, ty: Type, is_mutable: bool) -> Option<Type> {
+    let members: Vec<_> = ty
+      .members()
+      .iter()
+      .map(|ty| {
+        let shape = match ty {
+          Type::Object(scope) => self.inference.shapes.get(scope),
+          _ => None,
+        };
+        let shape = shape.filter(|shape| shape.is_list() && shape.is_readonly == is_mutable);
+        Some(match shape.cloned() {
+          Some(shape) => self.shape(Shape {
+            is_readonly: !is_mutable,
+            ..shape
+          }),
+          None => ty.clone(),
+        })
+      })
+      .collect();
+    Type::union(members)
+  }
+
+  /// The elements of an array after the first ones, which a pattern puts into a new array.
+  pub(super) fn rest(&mut self, ty: &Type, start: usize) -> Option<Type> {
+    let Type::Object(scope) = ty.plain() else {
+      return None;
+    };
+    let shape = self.inference.shapes.get(scope)?;
+    match shape.kind {
+      Kind::Array if !shape.is_readonly => Some(ty.clone()),
+      Kind::Array => {
+        let element = self.element(ty);
+        Some(self.shape(Shape::array(element)))
+      }
+      Kind::Tuple if shape.names.len() <= MAX_TYPES => {
+        if let Some(tail) = shape.tail.as_ref().filter(|_| start > shape.names.len()) {
+          let ty = tail.ty();
+          return Some(self.shape(Shape::array(ty)));
+        }
+        let names = (start..shape.names.len()).filter_map(|index| {
+          let field = shape.names.get(&Atom::from(index.to_string()))?;
+          Some(((index - start).to_string().into(), field.clone()))
+        });
+        let shape = Shape {
+          is_open: shape.is_open,
+          kind: Kind::Tuple,
+          names: names.collect(),
+          optional: shape.optional.min(shape.names.len().saturating_sub(start)),
+          tail: shape.tail.clone(),
+          ..Default::default()
+        };
+        Some(self.shape(shape))
+      }
+      _ => None,
+    }
+  }
+
+  /// The type of a member that the kind of a shape tells.
+  pub(super) fn built_in_member(shape: &Shape<'a>, scope: usize, name: &Atom) -> Option<Option<Type>> {
+    let is_index = name.parse::<usize>().is_ok();
+    match shape.kind {
+      Kind::Array if is_index => shape.element.clone(),
+      Kind::Tuple if is_index => shape.tail.as_ref().map(Tail::ty),
+      Kind::Tuple if name == "length" && shape.tail.is_none() && !shape.is_open => {
+        let lengths = shape.names.len() - shape.optional..=shape.names.len();
+        Some(Type::union(
+          lengths.map(|length| Some(Type::fixed(Literal::number(length as f64)))),
+        ))
+      }
+      Kind::Array | Kind::Tuple if name == "length" => Some(Some(Type::Number)),
+      Kind::Map | Kind::Set if name == "size" => Some(Some(Type::Number)),
+      Kind::Array | Kind::Tuple if shape.is_readonly && super::library::is_mutating(name) => None,
+      kind => super::library::is_method(kind, name).then(|| Some(Type::Method(scope, name.clone()))),
+    }
+  }
+}

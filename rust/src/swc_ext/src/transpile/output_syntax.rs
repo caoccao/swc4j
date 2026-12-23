@@ -26,6 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
+use swc_common::errors::HANDLER;
 use swc_common::util::take::Take;
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
@@ -107,22 +108,31 @@ pub(super) fn check_lowered_classes(
   is_module: bool,
   source: &ParsedSourceInner,
 ) -> Result<(), ParseDiagnosticsError> {
-  check_parts(program, Part::Classes, is_module, source)
+  check_parts(program, Part::Classes, is_module, false, source)
 }
 
-/// Fails if a value of an attribute or a child is invalid that can become a part of a template.
+/// Fails if a value of an attribute or a child is invalid that can become a part of a template. `loads_runtime` tells that
+/// only the import of the JSX runtime makes the program a module.
 pub(super) fn check_jsx_values(
   program: &Program,
   is_module: bool,
+  loads_runtime: bool,
   source: &ParsedSourceInner,
 ) -> Result<(), ParseDiagnosticsError> {
-  check_parts(program, Part::JsxValues, is_module, source)
+  check_parts(
+    program,
+    Part::JsxValues,
+    is_module || loads_runtime,
+    loads_runtime,
+    source,
+  )
 }
 
 fn check_parts(
   program: &Program,
   part: Part,
   is_module: bool,
+  loads_runtime: bool,
   source: &ParsedSourceInner,
 ) -> Result<(), ParseDiagnosticsError> {
   let mut syntax = Syntax::new(program, is_module, &source.text);
@@ -130,7 +140,43 @@ fn check_parts(
   syntax.parts = Some((part, vec![]));
   program.visit_with(&mut syntax);
   let errors = syntax.parts.map(|(_, errors)| errors);
-  report(errors.unwrap_or_default(), syntax.is_module, false, source)
+  report(errors.unwrap_or_default(), syntax.is_module, loads_runtime, source)
+}
+
+/// Reports what is invalid in an import whose declaration does not stay in the output.
+pub(super) fn check_import(import: &ImportDecl, text: &str) {
+  check_module_syntax(import, text);
+}
+
+/// Reports what is invalid in `export { a as b }` or `export { a } from "m"`.
+pub(super) fn check_named_export(export: &NamedExport, text: &str) {
+  check_module_syntax(export, text);
+}
+
+/// Reports what is invalid in `export * from "m"`.
+pub(super) fn check_export_all(export: &ExportAll, text: &str) {
+  check_module_syntax(export, text);
+}
+
+/// Reports what is invalid in the name of a module, e.g. of `import a = require("m")`.
+pub(super) fn check_module_source(source: &Str, text: &str) {
+  check_module_syntax(source, text);
+}
+
+/// All of these have the rules of an ES module, whatever the output is.
+fn check_module_syntax<'a>(node: &impl VisitWith<Syntax<'a>>, text: &'a str) {
+  let mut syntax = Syntax::new(&Program::Module(Default::default()), true, text);
+  node.visit_with(&mut syntax);
+  for (span, error) in syntax.errors {
+    let message = match error {
+      Invalid::Expression => "Expression expected".to_owned(),
+      Invalid::InModule(feature) | Invalid::InStrictMode(feature) => {
+        format!("{feature} is not allowed in an import or an export")
+      }
+      Invalid::Syntax(message) => message,
+    };
+    HANDLER.with(|handler| handler.struct_span_err(span, &message).emit());
+  }
 }
 
 /// Fails with the first error.

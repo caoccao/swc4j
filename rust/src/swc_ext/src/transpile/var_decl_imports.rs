@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use swc_atoms::{Atom, Wtf8Atom};
-use swc_common::errors::HANDLER;
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
@@ -27,7 +26,7 @@ use swc_ecma_utils::{ExprFactory, find_pat_ids, is_maybe_branch_directive};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
-use super::output_syntax::invalid_attribute;
+use super::output_syntax::{check_export_all, check_import, check_named_export};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body, refers_to_type_only};
 
 /// Removes the local exports of a module, so that its code runs as a script.
@@ -46,14 +45,17 @@ use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body,
 /// them in order with the imports. A string that becomes the first statement
 /// after the directives is wrapped in parentheses, so that it does not become a
 /// directive.
-pub(crate) struct StripExports;
+pub(crate) struct StripExports<'a> {
+  /// The source.
+  pub text: &'a str,
+}
 
-impl VisitMut for StripExports {
+impl VisitMut for StripExports<'_> {
   fn visit_mut_module(&mut self, module: &mut Module) {
     module.body = mem::take(&mut module.body)
       .into_iter()
       .filter_map(|item| match item {
-        ModuleItem::ModuleDecl(declaration) => strip_export(declaration),
+        ModuleItem::ModuleDecl(declaration) => strip_export(declaration, self.text),
         item => Some(item),
       })
       .collect();
@@ -82,9 +84,12 @@ pub(crate) fn guard_directive(first: Option<&mut Stmt>) {
   }
 }
 
-fn strip_export(declaration: ModuleDecl) -> Option<ModuleItem> {
+fn strip_export(declaration: ModuleDecl, text: &str) -> Option<ModuleItem> {
   let statement = match declaration {
-    ModuleDecl::ExportNamed(NamedExport { src: None, .. }) => return None,
+    ModuleDecl::ExportNamed(export) if export.src.is_none() => {
+      check_named_export(&export, text);
+      return None;
+    }
     ModuleDecl::ExportDefaultExpr(ExportDefaultExpr { span, expr }) => match *expr {
       // `export default (class {})` names the class `default` as well.
       expr if matches!(expr.unwrap_parens(), Expr::Class(ClassExpr { ident: None, .. })) => {
@@ -158,6 +163,8 @@ fn default_class_statement(class: Expr, span: Span) -> Stmt {
 pub(crate) struct ImportsToVarDecls<'a> {
   pub emptied: EmptiedDeclarations,
   pub error: &'a Expr,
+  /// The source.
+  pub text: &'a str,
   pub types: &'a HashSet<Atom>,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
@@ -182,26 +189,31 @@ impl VisitMut for ImportsToVarDecls<'_> {
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => {
           if !export.type_only {
+            check_export_all(&export, self.text);
             loads.push(expression_statement(
               await_import(*export.src, export.with, ImportPhase::Evaluation, export.span),
               export.span,
             ));
           }
         }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(NamedExport {
-          span,
-          src: Some(src),
-          specifiers,
-          type_only,
-          with,
-        })) => {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(mut export)) if export.src.is_some() => {
           let is_type_only =
             |specifier: &ExportSpecifier| matches!(specifier, ExportSpecifier::Named(named) if named.is_type_only);
-          if !type_only && (!is_emptied(&specifiers, is_type_only) || self.emptied.keep_exports) {
+          if !export.type_only && (!is_emptied(&export.specifiers, is_type_only) || self.emptied.keep_exports) {
+            export.specifiers.retain(|specifier| !is_type_only(specifier));
+            check_named_export(&export, self.text);
+            let NamedExport {
+              span,
+              src: Some(src),
+              specifiers,
+              with,
+              ..
+            } = export
+            else {
+              continue;
+            };
             let names = specifiers.iter().filter_map(|specifier| match specifier {
-              ExportSpecifier::Named(named) if !named.is_type_only => {
-                Some((named.orig.atom().into_owned(), named.span))
-              }
+              ExportSpecifier::Named(named) => Some((named.orig.atom().into_owned(), named.span)),
               ExportSpecifier::Default(default) => Some(("default".into(), default.exported.span)),
               _ => None,
             });
@@ -232,6 +244,7 @@ impl ImportsToVarDecls<'_> {
     if import.phase == ImportPhase::Evaluation || !self.emptied.keep_imports {
       import.specifiers.retain(|specifier| !self.remove_specifier(specifier));
     }
+    check_import(&import, self.text);
     Some(import_to_statement(import, self.error))
   }
 
@@ -711,10 +724,6 @@ fn await_import(
     }))),
   }];
   if let Some(mut attributes) = attributes {
-    // An object could have such attributes.
-    if let Some((span, message)) = invalid_attribute(&attributes) {
-      HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
-    }
     // A colon-form __proto__ would set the prototype instead of passing
     // an own property to the host's import attribute validation.
     for property in &mut attributes.props {

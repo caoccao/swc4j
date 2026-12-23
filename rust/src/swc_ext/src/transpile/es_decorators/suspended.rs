@@ -108,6 +108,8 @@ impl Suspended {
     if let Some((id, constant)) = constant {
       let property = reserve(&mut names, &format!("_{}", id.sym));
       let mut properties = Properties {
+        constant: Some(id.to_id()),
+        is_assigned: false,
         names: HashMap::from([(id.to_id(), property.clone())]),
         scope: &scope,
       };
@@ -115,17 +117,40 @@ impl Suspended {
       base
         .iter_mut()
         .for_each(|(_, base)| base.visit_mut_with(&mut properties));
-      // Reading the constant too early is an error, and so is an assignment to a property with only a getter.
+      // Reading the constant too early is an error.
       let call = property_of(&scope, &read).as_call(DUMMY_SP, vec![]);
       let key = PropName::Ident(property.into());
       let getter = method(
-        key,
+        key.clone(),
         MethodKind::Getter,
         true,
         vec![],
         vec![call.into_return_stmt().into()],
       );
       members.push(ClassMember::Method(getter));
+      if properties.is_assigned {
+        // An assignment always is, but the time decides about its kind.
+        let write = reserve(&mut names, "_write");
+        let value = private_ident("_value");
+        let call = property_of(&scope, &write).as_call(DUMMY_SP, vec![Expr::from(value.clone()).as_arg()]);
+        let setter = method(
+          key,
+          MethodKind::Setter,
+          true,
+          vec![value.clone()],
+          vec![call.into_stmt()],
+        );
+        members.extend([ClassMember::Method(setter), static_field(&write, None)]);
+        let writer = ArrowExpr {
+          params: vec![value.clone().into()],
+          body: Box::new(ArrowFunctionBody::Expr(Box::new(assign(
+            constant.clone(),
+            value.into(),
+          )))),
+          ..Default::default()
+        };
+        stmts.insert(0, set_property(&scope, &write, writer.into()));
+      }
       let reader = ArrowExpr {
         body: Box::new(ArrowFunctionBody::Expr(Box::new(constant.clone().into()))),
         ..Default::default()
@@ -149,6 +174,8 @@ impl Suspended {
       wrapper.members.visit_with(&mut uses);
     }
     let mut properties = Properties {
+      constant: None,
+      is_assigned: false,
       names: HashMap::new(),
       scope: &scope,
     };
@@ -288,6 +315,9 @@ impl Visit for Uses<'_> {
 
 /// Replaces variables with the static properties of a class around them.
 struct Properties<'a> {
+  /// The name of the class, which code of the source can try to assign.
+  constant: Option<Id>,
+  is_assigned: bool,
   names: HashMap<Id, Atom>,
   scope: &'a Ident,
 }
@@ -296,6 +326,40 @@ impl Properties<'_> {
   fn get(&self, id: &Ident) -> Option<MemberExpr> {
     let name = self.names.get(&id.to_id())?;
     Some(property_of(self.scope, name))
+  }
+
+  fn is_constant(&self, id: &Ident) -> bool {
+    self.constant.as_ref().is_some_and(|constant| id.to_id() == *constant)
+  }
+
+  /// The target of an assignment. The one to the name of the class fails, but only after everything that provides its
+  /// value. The scope may not even exist yet, so another object leads to it:
+  /// `({ set _(value) { _Scope._C = value; } })._`
+  fn target(&mut self, id: &Ident) -> Option<MemberExpr> {
+    let target = self.get(id)?;
+    if !self.is_constant(id) {
+      return Some(target);
+    }
+    self.is_assigned = true;
+    let value = private_ident("_value");
+    let assignment = Expr::from(value.clone()).make_assign_to(AssignOp::Assign, target.into());
+    let setter = SetterProp {
+      span: DUMMY_SP,
+      key: PropName::Ident("_".into()),
+      function: Box::new(Function {
+        params: vec![Pat::from(value).into()],
+        body: Some(FunctionBody {
+          span: DUMMY_SP,
+          stmts: vec![assignment.into_stmt()],
+        }),
+        ..Default::default()
+      }),
+    };
+    let object = ObjectLit {
+      span: DUMMY_SP,
+      props: vec![PropOrSpread::Prop(Box::new(Prop::Setter(setter)))],
+    };
+    Some(object.make_member("_".into()))
   }
 
   /// `(0, _Scope._name)()` does not pass the scope as `this`.
@@ -319,6 +383,16 @@ impl Properties<'_> {
 
 impl VisitMut for Properties<'_> {
   noop_visit_mut_type!();
+
+  fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
+    // Every other operator reads the variable first.
+    if assign.op == AssignOp::Assign
+      && let Some(target) = assign.left.as_ident().cloned().and_then(|id| self.target(&id))
+    {
+      assign.left = target.into();
+    }
+    assign.visit_mut_children_with(self);
+  }
 
   fn visit_mut_callee(&mut self, callee: &mut Callee) {
     if let Callee::Expr(callee) = callee {
@@ -360,7 +434,7 @@ impl VisitMut for Properties<'_> {
   fn visit_mut_object_pat_prop(&mut self, prop: &mut ObjectPatProp) {
     prop.visit_mut_children_with(self);
     if let ObjectPatProp::Assign(AssignPatProp { span, key, value }) = prop
-      && let Some(member) = self.get(&key.id)
+      && let Some(member) = self.target(&key.id)
     {
       let target = Pat::Expr(Box::new(member.into()));
       let pat = match value.take() {
@@ -385,7 +459,7 @@ impl VisitMut for Properties<'_> {
   }
 
   fn visit_mut_pat(&mut self, pat: &mut Pat) {
-    match pat.as_ident().and_then(|id| self.get(id)) {
+    match pat.as_ident().cloned().and_then(|id| self.target(&id)) {
       Some(member) => *pat = Pat::Expr(Box::new(member.into())),
       None => pat.visit_mut_children_with(self),
     }
@@ -406,14 +480,23 @@ impl VisitMut for Properties<'_> {
   }
 
   fn visit_mut_simple_assign_target(&mut self, target: &mut SimpleAssignTarget) {
-    match target.as_ident().and_then(|id| self.get(id)) {
-      Some(member) => *target = member.into(),
-      None => target.visit_mut_children_with(self),
+    let Some(id) = target.as_ident() else {
+      return target.visit_mut_children_with(self);
+    };
+    self.is_assigned |= self.is_constant(id);
+    if let Some(member) = self.get(id) {
+      *target = member.into();
     }
   }
 
   fn visit_mut_tagged_tpl(&mut self, template: &mut TaggedTpl) {
     self.callee(&mut template.tag);
     template.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_update_expr(&mut self, update: &mut UpdateExpr) {
+    let id = update.arg.unwrap_parens().as_ident();
+    self.is_assigned |= id.is_some_and(|id| self.is_constant(id));
+    update.visit_mut_children_with(self);
   }
 }

@@ -15,54 +15,199 @@
 * limitations under the License.
 */
 
-//! Finds decorators at positions where no JavaScript or TypeScript can have them.
+//! Finds decorators at positions where no JavaScript or TypeScript can have them, and removes the ones of declarations
+//! that have no code.
 //!
 //! The parser reads decorators before any statement and any member of a class, and drops them if the syntax tree has no
-//! place for them, e.g. before a constructor.
+//! place for them, e.g. before a constructor. It keeps other ones that are errors in TypeScript, e.g. before an overload.
 
 use std::collections::HashSet;
 
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::*;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-/// The decorators that the syntax tree does not have, of all the ones that start at some positions.
-pub(crate) fn dropped_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
+/// The invalid decorators, of all the ones that start at some positions.
+pub(crate) fn invalid_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
   if positions.is_empty() {
     return vec![];
   }
-  let mut known = Decorators::default();
-  program.visit_with(&mut known);
-  let dropped = positions.iter().filter(|position| !known.0.contains(position));
-  dropped
+  let mut valid = ValidDecorators::default();
+  program.visit_with(&mut valid);
+  let invalid = positions.iter().filter(|position| !valid.0.contains(position));
+  invalid
     .map(|position| Span::new(*position, *position + BytePos(1)))
     .collect()
 }
 
+/// The decorators of classes, of their members and of the parameters there. An overload has none.
 #[derive(Default)]
-struct Decorators(HashSet<BytePos>);
+struct ValidDecorators(HashSet<BytePos>);
 
-impl Decorators {
-  /// Only the functions in a class can have decorators, and so can their parameters.
-  fn plain_function(&mut self, function: &Function) {
-    for param in &function.params {
-      param.pat.visit_with(self);
+impl ValidDecorators {
+  fn add(&mut self, decorators: &[Decorator]) {
+    self.0.extend(decorators.iter().map(|decorator| decorator.span.lo));
+  }
+
+  /// The decorators of a method and of its parameters.
+  fn method(&mut self, function: &Function) {
+    if function.body.is_none() {
+      return;
     }
-    function.body.visit_with(self);
+    self.add(&function.decorators);
+    for param in &function.params {
+      let is_this = param.pat.as_ident().is_some_and(|id| id.sym == "this");
+      if !is_this {
+        self.add(&param.decorators);
+      }
+    }
   }
 }
 
-impl Visit for Decorators {
-  fn visit_decorator(&mut self, decorator: &Decorator) {
-    self.0.insert(decorator.span.lo);
-    decorator.visit_children_with(self);
+impl Visit for ValidDecorators {
+  fn visit_auto_accessor(&mut self, accessor: &AutoAccessor) {
+    self.add(&accessor.decorators);
+    accessor.visit_children_with(self);
   }
 
-  fn visit_fn_decl(&mut self, function: &FnDecl) {
-    self.plain_function(&function.function);
+  fn visit_class(&mut self, class: &Class) {
+    self.add(&class.decorators);
+    class.visit_children_with(self);
   }
 
-  fn visit_fn_expr(&mut self, function: &FnExpr) {
-    self.plain_function(&function.function);
+  fn visit_class_method(&mut self, method: &ClassMethod) {
+    self.method(&method.function);
+    method.visit_children_with(self);
+  }
+
+  fn visit_class_prop(&mut self, prop: &ClassProp) {
+    self.add(&prop.decorators);
+    prop.visit_children_with(self);
+  }
+
+  fn visit_constructor(&mut self, constructor: &Constructor) {
+    if constructor.body.is_some() {
+      for param in &constructor.params {
+        self.add(match param {
+          ParamOrTsParamProp::Param(param) => &param.decorators,
+          ParamOrTsParamProp::TsParamProp(param) => &param.decorators,
+        });
+      }
+    }
+    constructor.visit_children_with(self);
+  }
+
+  fn visit_private_method(&mut self, method: &PrivateMethod) {
+    self.method(&method.function);
+    method.visit_children_with(self);
+  }
+
+  fn visit_private_prop(&mut self, prop: &PrivateProp) {
+    self.add(&prop.decorators);
+    prop.visit_children_with(self);
+  }
+}
+
+/// The decorators that the selected kind of decorators does not allow, and why.
+pub(crate) fn unsupported_decorators(module: &Module, is_legacy: bool) -> Vec<(Span, &'static str)> {
+  let mut unsupported = UnsupportedDecorators {
+    errors: vec![],
+    is_legacy,
+  };
+  module.visit_with(&mut unsupported);
+  unsupported.errors
+}
+
+struct UnsupportedDecorators {
+  errors: Vec<(Span, &'static str)>,
+  is_legacy: bool,
+}
+
+impl UnsupportedDecorators {
+  fn add(&mut self, decorators: &[Decorator], message: &'static str) {
+    self
+      .errors
+      .extend(decorators.first().map(|decorator| (decorator.span, message)));
+  }
+
+  /// A legacy decorator gets the name of the member, which no code outside of the class can use.
+  fn private(&mut self, decorators: &[Decorator]) {
+    if self.is_legacy {
+      self.add(decorators, "A private member cannot have a legacy decorator");
+    }
+  }
+
+  /// Nothing is left of these fields at runtime. Legacy decorators run nevertheless.
+  fn erased(&mut self, decorators: &[Decorator]) {
+    if !self.is_legacy {
+      self.add(decorators, "A field without code cannot have a decorator");
+    }
+  }
+}
+
+impl Visit for UnsupportedDecorators {
+  fn visit_auto_accessor(&mut self, accessor: &AutoAccessor) {
+    if accessor.key.is_private() {
+      self.private(&accessor.decorators);
+    }
+    if accessor.is_abstract {
+      self.erased(&accessor.decorators);
+    }
+    accessor.visit_children_with(self);
+  }
+
+  fn visit_class_prop(&mut self, prop: &ClassProp) {
+    if prop.is_abstract || prop.declare {
+      self.erased(&prop.decorators);
+    }
+    prop.visit_children_with(self);
+  }
+
+  fn visit_private_method(&mut self, method: &PrivateMethod) {
+    self.private(&method.function.decorators);
+    method
+      .function
+      .params
+      .iter()
+      .for_each(|param| self.private(&param.decorators));
+    method.visit_children_with(self);
+  }
+
+  fn visit_private_prop(&mut self, prop: &PrivateProp) {
+    self.private(&prop.decorators);
+    prop.visit_children_with(self);
+  }
+}
+
+/// Removes the decorators of ambient classes, e.g. of `declare class C { @d x: number }`. No code runs for them.
+#[derive(Default)]
+pub(crate) struct AmbientDecorators {
+  is_ambient: bool,
+}
+
+impl AmbientDecorators {
+  fn with_ambient(&mut self, is_ambient: bool, visit: impl FnOnce(&mut Self)) {
+    let parent = self.is_ambient;
+    self.is_ambient |= is_ambient;
+    visit(self);
+    self.is_ambient = parent;
+  }
+}
+
+impl VisitMut for AmbientDecorators {
+  fn visit_mut_class_decl(&mut self, class: &mut ClassDecl) {
+    self.with_ambient(class.declare, |this| class.visit_mut_children_with(this));
+  }
+
+  fn visit_mut_decorators(&mut self, decorators: &mut Vec<Decorator>) {
+    if self.is_ambient {
+      decorators.clear();
+    }
+    decorators.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_ts_module_decl(&mut self, module: &mut TsModuleDecl) {
+    let is_ambient = module.declare || module.global || module.id.is_str();
+    self.with_ambient(is_ambient, |this| module.visit_mut_children_with(this));
   }
 }

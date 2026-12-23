@@ -30,13 +30,13 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
-use super::names::reserve;
+use super::names::{read_names, reserve};
 
 /// `static x = (() => await)();`
 pub(super) struct StaticAwaits {
   /// Whether the current position is in the value of a static field, outside of functions.
   in_static_field: bool,
-  /// All names of the program.
+  /// All names of the program, also the ones in strings.
   names: HashSet<Atom>,
 }
 
@@ -72,36 +72,56 @@ impl StaticAwaits {
     }
   }
 
-  /// `(a) => ((await) => await)(a)`, which has the same length and gets the same name as `(await) => await`.
+  /// `(a, b = void 0, ...c) => ((await, b = 1, c) => await)(a, b, c)`, which has the same length and gets the same name as
+  /// `(await, b = 1, ...c) => await`.
   fn wrap_parameters(&mut self, arrow: &mut ArrowExpr) {
-    let is_plain = |pat: &&Pat| !pat.is_assign() && !pat.is_rest();
-    let length = arrow.params.iter().take_while(is_plain).count();
     let mut params: Vec<Pat> = vec![];
-    let mut args: Vec<ExprOrSpread> = vec![];
-    for index in 0..arrow.params.len().min(length + 1) {
+    let mut args = vec![];
+    for pat in &mut arrow.params {
       let id = Ident::new_no_ctxt(reserve(&mut self.names, "_arg"), DUMMY_SP);
-      let is_rest = index == length;
-      args.push(ExprOrSpread {
-        spread: is_rest.then_some(DUMMY_SP),
-        expr: Box::new(id.clone().into()),
-      });
-      params.push(if is_rest {
-        RestPat {
+      args.push(Expr::from(id.clone()).as_arg());
+      params.push(match pat {
+        Pat::Assign(_) => AssignPat {
           span: DUMMY_SP,
-          dot3_token: DUMMY_SP,
-          arg: Box::new(id.into()),
-          type_ann: None,
+          left: Box::new(id.into()),
+          right: Expr::undefined(DUMMY_SP),
         }
-        .into()
-      } else {
-        id.into()
+        .into(),
+        // The inner function gets the other arguments as a list, so that nothing iterates them.
+        Pat::Rest(rest) => {
+          let target = rest.arg.take();
+          *pat = *target;
+          RestPat {
+            span: DUMMY_SP,
+            dot3_token: DUMMY_SP,
+            arg: Box::new(id.into()),
+            type_ann: None,
+          }
+          .into()
+        }
+        _ => id.into(),
       });
     }
+    let span = arrow.span;
     let call = parenthesized(arrow.take().into()).as_call(DUMMY_SP, args);
     *arrow = ArrowExpr {
+      // An annotation of the function belongs to the one that other code gets.
+      span,
       params,
       body: Box::new(ArrowFunctionBody::Expr(Box::new(call))),
       ..Default::default()
+    };
+  }
+}
+
+/// Whether a callee starts with a call, which `new` would take for its own arguments.
+fn starts_with_call(mut callee: &Expr) -> bool {
+  loop {
+    callee = match callee {
+      Expr::Call(_) => return true,
+      Expr::Member(member) => &member.obj,
+      Expr::TaggedTpl(template) => &template.tag,
+      _ => return false,
     };
   }
 }
@@ -158,6 +178,13 @@ impl VisitMut for StaticAwaits {
     self.with_field(false, |this| function.visit_mut_children_with(this));
   }
 
+  fn visit_mut_new_expr(&mut self, new: &mut NewExpr) {
+    new.visit_mut_children_with(self);
+    if starts_with_call(&new.callee) {
+      *new.callee = parenthesized(*new.callee.take());
+    }
+  }
+
   fn visit_mut_private_prop(&mut self, prop: &mut PrivateProp) {
     self.with_field(prop.is_static, |this| prop.value.visit_mut_with(this));
   }
@@ -192,5 +219,14 @@ impl Visit for Names {
 
   fn visit_ident(&mut self, id: &Ident) {
     self.0.insert(id.sym.clone());
+  }
+
+  /// A direct `eval()` can use the names in it.
+  fn visit_str(&mut self, value: &Str) {
+    read_names(&value.value.to_string_lossy(), &mut self.0);
+  }
+
+  fn visit_tpl_element(&mut self, element: &TplElement) {
+    read_names(&element.raw, &mut self.0);
   }
 }

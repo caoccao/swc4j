@@ -261,23 +261,27 @@ impl<'a> Symbols<'a> {
       .collect();
     let mut found = Candidates::new();
     // An argument for `const T` is read like one with `as const`.
-    let constants = type_params.params.iter().filter(|param| param.is_const);
-    self
-      .inference
-      .const_params
-      .extend(constants.map(|param| param.name.to_id()));
     let constraints: Vec<_> = type_params
       .params
       .iter()
       .map(|param| param.constraint.as_deref().map(|ty| self.type_of(scope, ty)))
       .collect();
+    for (param, constraint) in type_params.params.iter().zip(&constraints) {
+      if param.is_const {
+        let is_mutable = constraint
+          .iter()
+          .flatten()
+          .any(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+        self.inference.const_params.insert(param.name.to_id(), is_mutable);
+      }
+    }
     // A parameter with a primitive constraint keeps the literal types of properties and elements.
     let expected: Vec<_> = constraints
       .iter()
       .zip(&whole)
       .zip(&names)
       .map(|((constraint, is_whole), name)| match (&site.result, constraint) {
-        _ if self.inference.const_params.contains(name) => Some(Type::Parameter(name.clone())),
+        _ if self.inference.const_params.contains_key(name) => Some(Type::Parameter(name.clone())),
         (_, Some(Some(ty))) if has_primitive(ty) => Some(expected_literals(ty)),
         // The place for the result says more about it.
         (Some(result), _) if !matches!(result, Type::Any | Type::Unknown) && *is_whole => Some(result.clone()),
@@ -391,7 +395,7 @@ impl<'a> Symbols<'a> {
     match ty {
       TsType::TsConditionalType(ty) => {
         // `T extends U ? T : never` has another type than `T` in its true branch, unless `U` accepts anything.
-        let (check, extends) = checked_types(ty);
+        let (check, extends, _) = checked_types(ty);
         let is_checked = matches!(check, TsType::TsTypeRef(TsTypeRef {
           type_name: TsEntityName::Ident(name),
           ..

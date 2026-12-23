@@ -39,6 +39,8 @@ pub(in crate::transpile) struct Settings {
   /// The positions of the properties that a tool can rename, because an annotation tells so.
   pub annotated: HashSet<BytePos>,
   pub comments: SingleThreadedComments,
+  /// The names in strings that a direct `eval()` can use.
+  pub evaluated: HashSet<Atom>,
   /// Whether all code has strict mode.
   pub is_module: bool,
   pub unresolved: SyntaxContext,
@@ -55,9 +57,12 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
   let Settings {
     annotated,
     comments,
+    evaluated,
     is_module,
     unresolved,
   } = settings;
+  let mut private_names = PrivateNames::of(module);
+  private_names.extend(evaluated);
   let mut classes = Classes {
     annotated,
     class_names: vec![],
@@ -65,7 +70,7 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
     helpers: UsedHelpers::default(),
     is_module,
     outer_private_names: vec![],
-    private_names: PrivateNames::of(module),
+    private_names,
     shared_key: Ident::new_private("_key".into(), DUMMY_SP),
     suffixes: HashMap::new(),
     temporaries: vec![],
@@ -140,6 +145,8 @@ impl Classes {
             key.expr = paren.expr.take();
           }
           key.expr.set_span(self.annotated_span("@__KEY__"));
+          // This is the position of the original annotation.
+          key.span = DUMMY_SP;
         }
         PropName::Ident(name) => name.span = self.annotated_span("@__MANGLE_PROP__"),
         PropName::Str(name) => name.span = self.annotated_span("@__KEY__"),
@@ -153,11 +160,12 @@ impl Classes {
     self.helpers.get(helper).into()
   }
 
-  /// The annotation can also be before parentheses around the key.
+  /// The annotation can also be before the brackets or before parentheses around the key.
   pub fn is_annotated(&self, key: &PropName) -> bool {
-    let PropName::Computed(key) = key else {
-      return self.annotated.contains(&key.span_lo());
-    };
+    if self.annotated.contains(&key.span_lo()) {
+      return true;
+    }
+    let PropName::Computed(key) = key else { return false };
     let mut expr = &key.expr;
     loop {
       if self.annotated.contains(&expr.span_lo()) {
@@ -182,12 +190,14 @@ impl Classes {
     self.shared_key.clone()
   }
 
-  /// The conversion of a key happens once, although the class and its decorators use it.
-  pub fn convert_key(&mut self, expr: Expr) -> Expr {
-    if matches!(expr.unwrap_parens(), Expr::Tpl(_)) {
+  /// The conversion of a key happens once, although the class and its decorators use it. The class does not check a key
+  /// that moves, so the conversion does for the one of a static member.
+  pub fn convert_key(&mut self, expr: Expr, is_moved_static: bool) -> Expr {
+    if matches!(expr.unwrap_parens(), Expr::Tpl(_)) && !is_moved_static {
       return expr;
     }
-    call(self.helper(Helper::ToKey), [expr])
+    let is_static = is_moved_static.then(|| true.into());
+    call(self.helper(Helper::ToKey), std::iter::once(expr).chain(is_static))
   }
 
   /// Visits a value whose position names an anonymous class.
@@ -414,7 +424,7 @@ impl VisitMut for Classes {
     let shared_name = (name.clone(), self.shared_key.clone());
     if self.class_expr(&mut prop.value, Some(Name::new(name, false)), Some(shared_name)) {
       let id = self.shared_key();
-      *key.expr = assign(id, self.convert_key(*key.expr.take()));
+      *key.expr = assign(id, self.convert_key(*key.expr.take(), false));
     }
   }
 
@@ -473,6 +483,22 @@ impl VisitMut for Classes {
           ))),
         },
       }
+    }
+  }
+
+  /// The object of the statement can have properties with the names of the variables, so they belong into its body.
+  fn visit_mut_with_stmt(&mut self, stmt: &mut WithStmt) {
+    stmt.obj.visit_mut_with(self);
+    let parent = std::mem::take(&mut self.temporaries);
+    stmt.body.visit_mut_with(self);
+    let variables = std::mem::replace(&mut self.temporaries, parent);
+    if !variables.is_empty() {
+      let variables = declare(VarDeclKind::Let, variables.into_iter().map(|id| (id, None)));
+      let block = BlockStmt {
+        stmts: vec![variables, *stmt.body.take()],
+        ..Default::default()
+      };
+      *stmt.body = block.into();
     }
   }
 

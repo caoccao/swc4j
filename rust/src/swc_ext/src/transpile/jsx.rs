@@ -210,7 +210,9 @@ fn report(span: Span, message: &str) {
 
 /// The starts of the operators that no description starts with, even if an operand is missing. Only `-` and `/` can
 /// separate a description from the name, as in `h - the factory`, so they only count if all of the text is an expression.
-const OPERATORS: &[&str] = &["!=", "%", "&", "*", "+", "-=", "/=", "<", "=", ">", "?", "^", "|"];
+const OPERATORS: &[&str] = &[
+  "!=", "%", "&", "*", "+", ",", "--", "-=", "/=", "<", "=", ">", "?", "^", "|",
+];
 
 const DIRECTIVES: &[&str] = &["@jsx", "@jsxFrag", "@jsxImportSource", "@jsxRuntime"];
 
@@ -311,18 +313,24 @@ fn continues_name(text: &str, length: usize) -> bool {
       // No description starts with `instanceof`, even if its operand is missing.
       return word == Some("instanceof");
     }
+    let operand = &rest["in".len()..];
+    if operand.trim_start().is_empty() {
+      return true;
+    }
     // The parser only reads `in` inside of other code. Its operand is the one of any operator.
     let start = text.len() - rest.len();
-    let end = expression_end(&format!("{}&&{}", &text[..start], &rest[2..]));
+    let end = expression_end(&format!("{}&&{operand}", &text[..start]));
     return end > length && !text[end..].trim_start().starts_with(Ident::is_valid_start);
   }
   // A description can be in brackets, so only the complete expression counts.
   if rest.starts_with(['(', '[', '`']) {
     return expression_end(text) > length;
   }
-  // A name can follow the dot of `h . x`, but not the one of a sentence or an ellipsis.
+  // A name can follow the dot of `h . x`, also one that starts with an escape sequence, but not the one of a sentence or
+  // an ellipsis.
+  let is_member = |name: &str| name.starts_with("\\u") || name.starts_with(|c| c == '#' || Ident::is_valid_start(c));
   let member = rest.strip_prefix('.').map(str::trim_start);
-  member.is_some_and(|name| name.starts_with(|c| c == '#' || Ident::is_valid_start(c)))
+  member.is_some_and(is_member)
     || OPERATORS.iter().any(|operator| rest.starts_with(operator))
     || Factory::parse(text).is_some()
 }

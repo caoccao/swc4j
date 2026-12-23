@@ -26,6 +26,7 @@ use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::namespaces::define_property;
+use super::output_syntax::{check_import, check_module_source, check_named_export};
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::parse::ParsedSourceInner;
 use crate::type_only::{HoistedVars, refers_to_type_only};
@@ -98,13 +99,15 @@ pub(crate) fn lower_assignments(
   unresolved: SyntaxContext,
   object: &Expr,
   owns: &HashMap<Atom, Ident>,
+  text: &str,
 ) -> HashSet<&'static str> {
   let mut references = HashSet::new();
   let mut export_assignment = None;
   for item in mem::take(&mut module.body) {
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
-        if matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)) {
+        if let TsModuleRef::TsExternalModuleRef(module) = &import.module_ref {
+          check_module_source(&module.expr, text);
           references.insert("require");
         }
         if import.is_export {
@@ -188,9 +191,11 @@ pub(crate) fn to_commonjs_script(
         continue;
       }
       ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if import.specifiers.is_empty() => {
+        check_import(&import, &source.text);
         (import.src, import.span, import.with)
       }
       ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.specifiers.is_empty() => {
+        check_named_export(&export, &source.text);
         let Some(src) = export.src else { continue };
         (src, export.span, export.with)
       }

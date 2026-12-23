@@ -1,6 +1,6 @@
 // The functions that the output of decorated classes calls. Each file gets the ones that it needs. They call functions
 // with `Reflect.apply()` and use objects without a prototype, because a program can add any property to its functions, or
-// to the objects, arrays and iterators of all code. It can even replace `Symbol`.
+// to the objects, arrays, iterators and symbols of all code. It can even replace `Symbol`.
 
 // Calls the decorators of a class or of a member, the last one first. Their list holds the receiver before each of
 // them. Returns the final value of a class or a private member, and installs the one of any other method.
@@ -115,11 +115,6 @@ function _defineMethod(target, name, descriptor) {
   Object.defineProperty(target, name, descriptor);
 }
 
-// A key that no other member of a class has. The symbol of the iterator of `arguments` leads to the original `Symbol`.
-function _hiddenKey() {
-  return Object(Object.getOwnPropertySymbols(arguments)[0]).constructor();
-}
-
 // The arguments of a constructor for `super()`. Their own iterator uses the `next()` of all arrays.
 function _iterate(args) {
   let i = 0;
@@ -145,20 +140,21 @@ function _runInitializers(receiver, initializers, value) {
   }
 }
 
-// Names an anonymous class, unless it has a static member with this key.
+// Names an anonymous class, unless it has a static member with this key. A function with a symbol as its key has a name
+// that no code can change.
 function _setName(target, name) {
   const descriptor = Object.getOwnPropertyDescriptor(target, "name");
   if (!descriptor || descriptor.value === "" && !descriptor.writable) {
-    const value = typeof name !== "symbol" ? name : name.description === void 0 ? "" : "[" + name.description + "]";
+    const { name: value } = { [name]: () => {} }[name];
     Object.defineProperty(target, "name", { __proto__: null, configurable: true, value });
   }
 }
 
-// Removes a method with a hidden key, and gives its functions their names.
+// Removes a method with a temporary key, and gives its functions their names.
 function _takeMethod(target, key, name) {
   const descriptor = Object.setPrototypeOf(Object.getOwnPropertyDescriptor(target, key), null);
   delete target[key];
-  const text = typeof name !== "symbol" ? name : name.description === void 0 ? "" : "[" + name.description + "]";
+  const { name: text } = { [name]: () => {} }[name];
   const setName = (part, prefix) => {
     if (descriptor[part]) {
       Object.defineProperty(descriptor[part], "name", { __proto__: null, configurable: true, value: prefix + text });
@@ -172,14 +168,20 @@ function _takeMethod(target, key, name) {
   return descriptor;
 }
 
-// Converts the value of a computed key as a class does, but only once.
-function _toKey(value) {
+// Converts the value of a computed key as a class does, but only once. A class has a prototype already, which only
+// matters for the key of a static member that moves.
+function _toKey(value, isStatic) {
   const object = { [value]: 0 };
   const names = Object.getOwnPropertyNames(object);
-  return names.length > 0 ? names[0] : Object.getOwnPropertySymbols(object)[0];
+  const key = names.length > 0 ? names[0] : Object.getOwnPropertySymbols(object)[0];
+  if (isStatic && key === "prototype") {
+    throw new TypeError("Classes may not have a static property named 'prototype'");
+  }
+  return key;
 }
 
-// Lets the fields of a class use the base class of another one with `super`, which can change at any time.
+// Lets the code of an `eval()` in the fields of a class use the base class of another one with `super`, which can change
+// at any time.
 function _withSuper(target, owner) {
   "use strict";
   const run = (method, receiver) => Reflect.apply(method, receiver, []);

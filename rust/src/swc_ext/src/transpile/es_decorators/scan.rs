@@ -128,6 +128,11 @@ impl OuterCode {
   pub fn is_bound(&self) -> bool {
     self.has_direct_eval || self.has_names || self.has_super
   }
+
+  /// Whether it can run in a static block of the class, which has the environment of a method and cannot wait.
+  pub fn is_movable(&self) -> bool {
+    !self.is_bound() && !self.awaits && !self.yields
+  }
 }
 
 impl Visit for OuterCode {

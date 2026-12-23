@@ -30,6 +30,7 @@ use swc_ecma_ast::*;
 use super::builder::is_logical_assignment;
 use super::declarations::{Field, FunctionBody, Names, NumberKey, Shape, concatenate};
 use super::flow::address;
+use super::lists::{Element, ElementKind, Part};
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
@@ -98,16 +99,17 @@ impl<'a> Symbols<'a> {
     if is_literal
       && !context.is_constant
       && let Some(Some(expected)) = &context.expected
-      && expected
-        .members()
-        .iter()
-        .any(|ty| matches!(ty, Type::Parameter(id) if self.inference.const_params.contains(id)))
+      && let Some(is_mutable) = expected.members().iter().find_map(|ty| match ty {
+        Type::Parameter(id) => self.inference.const_params.get(id).copied(),
+        _ => None,
+      })
     {
       let context = Context {
         is_constant: true,
         ..Default::default()
       };
-      return self.nested_expression(block, expr, &context).map(Type::fix);
+      let ty = self.nested_expression(block, expr, &context)?.fix();
+      return self.with_mutability(ty, is_mutable);
     }
     let literal = |value| {
       let origin = if context.is_constant {
@@ -250,50 +252,44 @@ impl<'a> Symbols<'a> {
   }
 
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
+    let is_tuple = context.is_constant || context.is_tuple;
+    let mut parts = vec![];
     let mut elements = vec![];
-    let mut tail: Option<Option<Type>> = None;
-    let mut optional = 0;
+    // The number of the elements before the first spread one, whose positions are known.
+    let mut index = Some(0);
     for element in &array.elems {
-      let mut spread = false;
-      // Only the last elements can be missing.
-      optional = 0;
-      let types = match element {
+      let ty = match element {
         Some(element) if element.spread.is_some() => {
+          index = None;
           let source = self.expression(block, &element.expr, context);
-          match source.as_ref().and_then(|ty| self.tuple_elements(ty)) {
-            Some(types) => {
-              optional = source.map_or(0, |ty| self.optional_elements(&ty));
-              types
-            }
-            None => {
-              spread = true;
-              vec![source.and_then(|ty| self.element(&ty))]
-            }
+          if is_tuple {
+            parts.push(match source {
+              Some(source) => Part::Spread(source),
+              None => Part::Element(Element::new(ElementKind::Rest, None)),
+            });
+          } else {
+            elements.push(source.and_then(|ty| self.element(&ty)));
           }
+          continue;
         }
         Some(element) => {
-          let index = if tail.is_some() { 0 } else { elements.len() };
-          let member = self.member_context(context, &index.to_string().into());
-          vec![self.mutable(block, &element.expr, &member)]
+          let name = index.unwrap_or_default().to_string().into();
+          let member = self.member_context(context, &name);
+          self.mutable(block, &element.expr, &member)
         }
-        None => vec![Some(Type::fixed(Literal::Undefined))],
+        None => Some(Type::fixed(Literal::Undefined)),
       };
-      if spread || tail.is_some() {
-        tail = Some(Type::union(tail.into_iter().chain(types)));
+      index = index.map(|index| index + 1);
+      if is_tuple {
+        parts.push(Part::Element(Element::new(ElementKind::Required, ty)));
       } else {
-        elements.extend(types);
+        elements.push(ty);
       }
     }
-    let shape = if context.is_constant || context.is_tuple {
-      Shape {
-        optional: if tail.is_some() { 0 } else { optional },
-        tail,
-        ..Shape::tuple(elements)
-      }
-    } else {
-      Shape::array(Type::union_of_results(elements.into_iter().chain(tail)))
-    };
-    Some(self.shape(shape))
+    if is_tuple {
+      return self.tuple(parts, context.is_constant);
+    }
+    Some(self.shape(Shape::array(Type::union_of_results(elements))))
   }
 
   /// The type of a name at its position.
@@ -397,7 +393,10 @@ impl<'a> Symbols<'a> {
         MemberProp::PrivateName(_) => return None,
       };
       let owner = std::mem::replace(&mut ty, Type::Other);
-      ty = self.member(&owner, &name)?;
+      ty = match &member.prop {
+        MemberProp::Ident(_) => self.named_member(&owner, &name)?,
+        _ => self.member(&owner, &name)?,
+      };
       if let Some(reference) = &mut reference {
         reference.1.push(name);
         // No condition changes the member of an enum.

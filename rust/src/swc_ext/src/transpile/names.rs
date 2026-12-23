@@ -52,9 +52,13 @@ pub(super) struct HostNames {
   pub names: HashSet<Atom>,
   /// The names of the classes that decorators changed.
   classes: HashSet<Atom>,
-  /// The names in the strings of a file with a direct `eval()`, which can use them.
+  /// The names in the strings of a file with a direct `eval()`, which can use them. With a `with` statement, these are
+  /// also the names of all properties.
   evaluated: HashSet<Atom>,
   has_direct_eval: bool,
+  has_with: bool,
+  /// The names of properties.
+  properties: HashSet<Atom>,
   original: HashSet<Id>,
   helper_globals: HashMap<Atom, Atom>,
   unresolved: SyntaxContext,
@@ -94,12 +98,109 @@ impl Visit for HostNames {
     }
   }
 
+  fn visit_ident_name(&mut self, name: &IdentName) {
+    if name.sym.starts_with('_') {
+      self.properties.insert(name.sym.clone());
+    }
+  }
+
   fn visit_str(&mut self, value: &Str) {
-    self.read_text(&value.value.to_string_lossy());
+    read_names(&value.value.to_string_lossy(), &mut self.evaluated);
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {
-    self.read_text(&element.raw);
+    read_names(&element.raw, &mut self.evaluated);
+  }
+
+  fn visit_with_stmt(&mut self, stmt: &WithStmt) {
+    self.has_with = true;
+    stmt.visit_children_with(self);
+  }
+}
+
+/// Adds the names in a string that generated names can have, too. An escape sequence can be a part of a name, or of a
+/// string in the code of an `eval()`.
+pub(super) fn read_names(text: &str, names: &mut HashSet<Atom>) {
+  let mut add = |text: &str| {
+    let words = text.split(|c| !Ident::is_valid_continue(c));
+    names.extend(words.filter(|word| word.starts_with('_')).map(Atom::from));
+  };
+  add(text);
+  if text.contains('\\') {
+    add(&unescaped(text));
+  }
+}
+
+/// Reads the number at the end of a reversed text.
+fn take_digits(rest: &mut Vec<char>, radix: u32, count: usize) -> Option<u32> {
+  let mut code = None;
+  for _ in 0..count {
+    let Some(digit) = rest.last().and_then(|c| c.to_digit(radix)) else {
+      break;
+    };
+    rest.pop();
+    // This is larger than any character.
+    code = Some((code.unwrap_or(0) * radix + digit).min(0x11_0000));
+  }
+  code
+}
+
+/// The text without its escape sequences, and also without the ones that they make.
+fn unescaped(text: &str) -> String {
+  let mut rest: Vec<char> = text.chars().rev().collect();
+  let mut result = String::with_capacity(text.len());
+  while let Some(c) = rest.pop() {
+    if c != '\\' {
+      result.push(c);
+      continue;
+    }
+    let Some(c) = rest.pop() else { break };
+    let code = match c {
+      '0'..='7' => {
+        rest.push(c);
+        take_digits(&mut rest, 8, 3)
+      }
+      'u' if rest.last() == Some(&'{') => {
+        rest.pop();
+        let code = take_digits(&mut rest, 16, usize::MAX);
+        rest.pop_if(|c| *c == '}');
+        code
+      }
+      'u' => take_digits(&mut rest, 16, 4),
+      'x' => take_digits(&mut rest, 16, 2),
+      'b' | 'f' | 'n' | 'r' | 't' | 'v' => None,
+      '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+        rest.pop_if(|next| c == '\r' && *next == '\n');
+        continue;
+      }
+      c => Some(c.into()),
+    };
+    // Anything else ends a name. The result can start the next escape sequence.
+    rest.push(code.and_then(char::from_u32).unwrap_or(' '));
+  }
+  result
+}
+
+/// Names, by the part before the digits at their end.
+struct NumberedNames<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> NumberedNames<'a> {
+  fn new(names: impl Iterator<Item = &'a Atom>) -> Self {
+    let mut names: Vec<_> = names.map(|name| Self::split(name)).collect();
+    names.sort_unstable();
+    Self(names)
+  }
+
+  fn split(name: &str) -> (&str, &str) {
+    name.split_at(name.trim_end_matches(|c: char| c.is_ascii_digit()).len())
+  }
+
+  /// Whether one of the names is this one, maybe with more digits after it.
+  fn has_prefix(&self, name: &str) -> bool {
+    let (start, digits) = Self::split(name);
+    let index = self.0.partition_point(|known| *known < (start, digits));
+    let next = self.0.get(index);
+    next.is_some_and(|(known, more)| *known == start && more.starts_with(digits))
   }
 }
 
@@ -113,17 +214,18 @@ impl HostNames {
   /// Finds the names of a module. Generated variables cannot have them.
   pub fn read(&mut self, module: &Module) {
     module.visit_with(self);
-    if self.has_direct_eval {
-      self.names.extend(self.evaluated.iter().cloned());
-    } else {
+    let properties = std::mem::take(&mut self.properties);
+    if self.has_with {
+      self.evaluated.extend(properties);
+    } else if !self.has_direct_eval {
       self.evaluated.clear();
     }
+    self.names.extend(self.evaluated.iter().cloned());
   }
 
-  fn read_text(&mut self, text: &str) {
-    let words = text.split(|c| !Ident::is_valid_continue(c));
-    let names = words.filter(|word| word.starts_with('_'));
-    self.evaluated.extend(names.map(Atom::from));
+  /// The names in strings that code of the file can use.
+  pub fn evaluated(&self) -> &HashSet<Atom> {
+    &self.evaluated
   }
 
   /// Another name for a global until hygiene has finished. See `restore_globals`.
@@ -176,18 +278,11 @@ impl HostNames {
       program.visit_with(&mut vars);
     }
     // Several variables with the same name would get numbers, which could also lead to such a name.
-    let mut evaluated = HashSet::new();
-    for mut name in self.evaluated.iter().map(|name| &**name) {
-      while evaluated.insert(Atom::from(name))
-        && let Some(shorter) = name.strip_suffix(|c: char| c.is_ascii_digit())
-      {
-        name = shorter;
-      }
-    }
+    let evaluated = NumberedNames::new(self.evaluated.iter());
     let mut renames = Vec::new();
     let mut suffixes = HashMap::new();
     for id in vars.0 {
-      if (self.names.contains(&id.0) || evaluated.contains(&id.0)) && !self.original.contains(&id) {
+      if (self.names.contains(&id.0) || evaluated.has_prefix(&id.0)) && !self.original.contains(&id) {
         let name = reserve_from(&mut self.names, &id.0, suffixes.entry(id.0.clone()).or_default());
         let ctxt = id.1;
         renames.push((id, (name, ctxt)));
@@ -595,6 +690,60 @@ impl VisitMut for HelperGlobals<'_> {
     stmt.discriminant.visit_mut_with(self);
     let names = block_names(stmt.cases.iter().flat_map(|case| &case.cons));
     self.with_scope(names, |this| stmt.cases.visit_mut_with(this));
+  }
+}
+
+#[test]
+fn test_names_in_strings() {
+  let read = |text: &str| {
+    let mut names = HashSet::new();
+    read_names(text, &mut names);
+    let mut names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    names.sort();
+    names.join(" ")
+  };
+  for (text, expected) in [
+    ("typeof _a, b._c1 + d_", "_a _c1"),
+    (r"\x5finit_x.push()", "_init_x"),
+    (r"\u005finit_x", "_init_x"),
+    (r"\u{5F}init_x", "_init_x"),
+    (r"\137init_x", "_init_x"),
+    (r"eval('\\u005finit' + '\\\\x5fa')", "_a _init"),
+    (r"\x5cx5fa", "_a"),
+    (r"_a\n_b\u_c", "_a _b _c"),
+    (r"_a\u{110000}b\u{ffffffffffffffffffff}\ud83d\", "_a"),
+  ] {
+    assert_eq!(read(text), expected, "{text}");
+  }
+}
+
+/// Names that end with many digits need no more memory than their text.
+#[test]
+fn test_numbered_names() {
+  let has = |known: &[&str], name: &str| {
+    let known: Vec<_> = known.iter().map(|name| Atom::from(*name)).collect();
+    NumberedNames::new(known.iter()).has_prefix(name)
+  };
+  for (known, name, expected) in [
+    (&["_init_x1"][..], "_init_x", true),
+    (&["_init_x1"], "_init_x1", true),
+    (&["_init_x1"], "_init_x12", false),
+    (&["_init_x12", "_init_x2"], "_init_x1", true),
+    (&["_init_x12", "_init_x2"], "_init_x3", false),
+    (&["_init_x1a"], "_init_x", false),
+    (&["_init_x"], "_init_x", true),
+    (&["_init_x"], "_init", false),
+    (&["_"], "_", true),
+    (&["_0123"], "_01", true),
+    (&[], "_", false),
+  ] {
+    assert_eq!(has(known, name), expected, "{known:?} {name}");
+  }
+  for count in [1000, 2000] {
+    let name = Atom::from(format!("_{}", "0".repeat(count)));
+    let names = NumberedNames::new([&name].into_iter());
+    assert_eq!(names.0, [("_", &name[1..])]);
+    assert!(names.has_prefix("_000") && names.has_prefix("_") && !names.has_prefix("_1"));
   }
 }
 

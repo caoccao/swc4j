@@ -15,8 +15,9 @@
 * limitations under the License.
 */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use swc_atoms::Atom;
 use swc_common::DUMMY_SP;
 use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, IdentRenamer};
@@ -34,6 +35,7 @@ use super::scan::{
 use super::statics::{LateStatics, PrivateStatics, Statics};
 use super::suspended::Suspended;
 use super::transform::Classes;
+use crate::transpile::names::{reserve, reserve_from};
 
 /// Where a class is.
 pub(super) struct ClassValue {
@@ -56,6 +58,53 @@ pub(super) struct Pending {
   /// Whether only the first static block uses the variable.
   pub is_local: bool,
   pub value: Expr,
+}
+
+/// What the next key evaluates before its own value.
+#[derive(Default)]
+pub(super) struct PendingExprs {
+  exprs: Vec<Pending>,
+  /// Whether one of them cannot run in a static block.
+  is_bound: bool,
+}
+
+impl PendingExprs {
+  pub fn is_movable(&self) -> bool {
+    !self.is_bound
+  }
+
+  pub fn push(&mut self, id: Ident, is_local: bool, value: Expr) {
+    self.is_bound |= !OuterCode::of(&value).is_movable();
+    self.exprs.push(Pending { id, is_local, value });
+  }
+
+  /// Takes back the last one.
+  pub fn pop(&mut self) -> Option<Pending> {
+    self.exprs.pop()
+  }
+}
+
+/// The keys that a temporary one cannot have.
+#[derive(Default)]
+pub(super) struct TemporaryKeys {
+  keys: HashSet<Atom>,
+  /// The number after the last key of a method.
+  next: usize,
+}
+
+impl TemporaryKeys {
+  pub fn new(keys: HashSet<Atom>) -> Self {
+    Self { keys, next: 0 }
+  }
+
+  /// A key for a method that only evaluates something.
+  pub fn host(&mut self) -> Atom {
+    reserve(&mut self.keys, "_host")
+  }
+
+  pub fn method(&mut self) -> Atom {
+    reserve_from(&mut self.keys, "_method", &mut self.next)
+  }
 }
 
 /// The order in which the decorators of the members run.
@@ -83,14 +132,16 @@ pub(super) struct Lowering<'a> {
   /// The initializers of the static methods.
   pub static_extra: Option<Ident>,
   pub metadata: Ident,
-  /// What the next key evaluates before its own value.
-  pub pending: Vec<Pending>,
+  pub pending: PendingExprs,
   /// The private static methods of a class that a decorator can replace. They have to work for both classes.
   pub private_methods: Vec<ClassMember>,
   /// Provides the private static methods without decorators, which the decorators of other members can already use.
   pub ready_methods: Vec<Stmt>,
   /// The variables that an anonymous class in a field already uses for the key of the field.
   pub saved_keys: HashMap<usize, Ident>,
+  /// The constants with the methods that had a temporary key.
+  pub taken_methods: Vec<(Ident, Option<Expr>)>,
+  pub temporary_keys: TemporaryKeys,
   /// The variables of one evaluation of the class.
   pub variables: Vec<(Ident, Option<Expr>)>,
   /// The ones that only have a value for a moment.
@@ -129,7 +180,7 @@ impl Lowering<'_> {
   /// The pending expressions, and then a key.
   pub fn flush(&mut self, key: Expr) -> Expr {
     let pending = std::mem::take(&mut self.pending);
-    let exprs = pending.into_iter().map(|Pending { id, value, .. }| {
+    let exprs = pending.exprs.into_iter().map(|Pending { id, value, .. }| {
       self.variables.push((id.clone(), None));
       assign(id, value)
     });
@@ -138,28 +189,22 @@ impl Lowering<'_> {
 
   /// Evaluates what follows the last key. Returns the first statements of the class.
   fn finish_pending(&mut self) -> Vec<Stmt> {
-    // The static block has the environment of a method, and cannot wait.
-    let is_movable = |pending: &Pending| {
-      let code = OuterCode::of(&pending.value);
-      !code.is_bound() && !code.awaits && !code.yields
-    };
-    if !self.pending.iter().all(is_movable) {
+    if !self.pending.is_movable() {
       // A method that only exists to evaluate them.
-      let host = self.variable("_host", None);
-      let key = self.helper(Helper::HiddenKey, []);
-      let key = self.flush(assign(host.clone(), key));
+      let host = self.temporary_keys.host();
+      let key = self.flush(Str::from(host.clone()).into());
       let method = method(computed(DUMMY_SP, key), MethodKind::Method, true, vec![], vec![]);
       self.body.push(ClassMember::Method(method));
       let delete = UnaryExpr {
         span: DUMMY_SP,
         op: UnaryOp::Delete,
-        arg: Box::new(this().computed_member(Expr::from(host)).into()),
+        arg: Box::new(this().make_member(host.into()).into()),
       };
       return vec![delete.into_stmt()];
     }
     let mut stmts = vec![];
     let mut constants = vec![];
-    for Pending { id, is_local, value } in std::mem::take(&mut self.pending) {
+    for Pending { id, is_local, value } in std::mem::take(&mut self.pending).exprs {
       if is_local {
         constants.push((id, Some(value)));
         continue;
@@ -181,6 +226,13 @@ impl Lowering<'_> {
     let args = [receiver, initializers.into()].into_iter().chain(value);
     let args: Vec<_> = args.collect();
     self.helper(Helper::RunInitializers, args)
+  }
+
+  /// Gives the methods with temporary keys their own ones.
+  fn take_methods(&mut self, block: &mut Vec<Stmt>) {
+    if !self.taken_methods.is_empty() {
+      block.push(declare(VarDeclKind::Const, std::mem::take(&mut self.taken_methods)));
+    }
   }
 
   /// The metadata and the calls of all decorators.
@@ -300,10 +352,12 @@ pub(super) fn lower(
     late: is_late.then(LateStatics::default),
     static_extra: None,
     metadata: private_ident("_metadata"),
-    pending: vec![],
+    pending: PendingExprs::default(),
     private_methods: vec![],
     ready_methods: vec![],
     saved_keys,
+    taken_methods: vec![],
+    temporary_keys: TemporaryKeys::default(),
     variables: vec![],
     temporaries: vec![],
   };
@@ -311,12 +365,15 @@ pub(super) fn lower(
     let list = lowering.decorator_list(decorators);
     lowering.variable("_classDecorators", Some(list))
   });
-  lowering.members(std::mem::take(&mut class.body), has_decorated_members);
+  lowering.members(std::mem::take(&mut class.body), has_decorated_members, &outer);
   let mut block = lowering.finish_pending();
   lowering.finish_instance(&mut class);
 
+  lowering.take_methods(&mut block);
   if is_replaceable || has_decorated_members {
     lowering.apply_all(&mut block);
+  } else {
+    block.extend(std::mem::take(&mut lowering.applications).into_iter().flatten());
   }
   let mut final_class = None;
   let mut class_extra = None;

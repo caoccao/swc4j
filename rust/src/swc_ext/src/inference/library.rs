@@ -25,6 +25,7 @@ use swc_ecma_utils::number::ToJsString;
 
 use super::declarations::{Base, Field, IndexKeys, Kind, NumberKey, Property, Shape, Signature};
 use super::expressions::Context;
+use super::lists::Tail;
 use super::types::{Literal, Origin, Type};
 use crate::symbols::Symbols;
 
@@ -171,7 +172,10 @@ impl<'a> Symbols<'a> {
           _ => vec![],
         };
         let is_list = |scope: &usize| matches!(self.inference.shapes.get(scope), Some(shape) if shape.is_list());
-        (parts.len() < 2 || !parts.iter().any(is_list)).then_some(ty)
+        if parts.len() > 1 && parts.iter().any(is_list) {
+          return None;
+        }
+        self.with_mutability(ty, false)
       }
       "Object.defineProperties"
       | "Object.defineProperty"
@@ -500,7 +504,11 @@ impl<'a> Symbols<'a> {
         Some(new)
       };
       shape.element = shape.element.map(|ty| change(symbols, ty));
-      shape.tail = shape.tail.map(|ty| change(symbols, ty));
+      if let Some(Tail { ends, rest }) = &mut shape.tail {
+        for ty in ends.iter_mut().chain([rest]) {
+          *ty = change(symbols, ty.take());
+        }
+      }
       let names: Vec<_> = shape.names.keys().cloned().collect();
       for name in names {
         let ty = symbols.property(scope, &name);
@@ -695,18 +703,18 @@ fn primitive_method(name: &str) -> Option<Type> {
 pub(super) fn is_function_member(name: &str) -> bool {
   matches!(
     name,
-    "apply"
-      | "arguments"
-      | "bind"
-      | "call"
-      | "caller"
-      | "constructor"
+    "apply" | "arguments" | "bind" | "call" | "caller" | "length" | "name" | "prototype"
+  ) || is_object_member(name)
+}
+
+/// Whether each object has a member with this name.
+pub(super) fn is_object_member(name: &str) -> bool {
+  matches!(
+    name,
+    "constructor"
       | "hasOwnProperty"
       | "isPrototypeOf"
-      | "length"
-      | "name"
       | "propertyIsEnumerable"
-      | "prototype"
       | "toLocaleString"
       | "toString"
       | "valueOf"

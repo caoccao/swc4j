@@ -52,6 +52,9 @@ struct Log {
   /// The starts of the comments. A transform can copy a node with its position, and the parser can read a token twice.
   printed: HashSet<BytePos>,
   sites: Vec<Site>,
+  /// The starts of the keys whose annotations wait until the generator prints the key itself. For a method such as
+  /// `static key() {}`, it asks for the comments of the key before `static`.
+  waiting_keys: HashSet<BytePos>,
 }
 
 pub(crate) struct PrintedComments<'a> {
@@ -60,10 +63,19 @@ pub(crate) struct PrintedComments<'a> {
 }
 
 impl<'a> PrintedComments<'a> {
-  pub fn new(comments: &'a SingleThreadedComments) -> Self {
+  pub fn new(comments: &'a SingleThreadedComments, program: &Program) -> Self {
+    let mut keys = MethodKeys::default();
+    let has_keys = comments.borrow_all().0.values().flatten().any(is_key_annotation);
+    if has_keys {
+      program.visit_with(&mut keys);
+    }
+    let log = Log {
+      waiting_keys: keys.0,
+      ..Default::default()
+    };
     Self {
       comments,
-      log: Default::default(),
+      log: log.into(),
     }
   }
 
@@ -125,8 +137,9 @@ impl<'a> PrintedComments<'a> {
     let mut log = self.log.borrow_mut();
     let is_program = log.sites.is_empty();
     log.sites.push(site);
+    let is_early_key = !site.trailing && log.waiting_keys.remove(&site.pos);
     let mut list = list?;
-    if is_program {
+    if is_program || is_early_key {
       // The first statement can come from somewhere else.
       let (annotations, others) = list.into_iter().partition(is_annotation);
       list = others;
@@ -291,6 +304,7 @@ pub(crate) fn place_annotations(
     };
     let positions = [Some(*pos), before.moves.get(pos).copied()];
     if let Some(pos) = positions.into_iter().flatten().find(survives) {
+      let pos = after.brackets.get(&pos).copied().unwrap_or(pos);
       placed.entry(pos).or_default().push((*comment).clone());
     }
   }
@@ -323,8 +337,36 @@ enum Kind {
   Variable,
 }
 
+/// Whether something comes before the key of a method.
+fn has_modifiers(method: &ClassMethod) -> bool {
+  let Function {
+    decorators,
+    is_async,
+    is_generator,
+    ..
+  } = &*method.function;
+  method.is_static || method.kind != MethodKind::Method || *is_async || *is_generator || !decorators.is_empty()
+}
+
+/// The starts of the keys of methods with something before them.
+#[derive(Default)]
+struct MethodKeys(HashSet<BytePos>);
+
+impl Visit for MethodKeys {
+  noop_visit_type!();
+
+  fn visit_class_method(&mut self, method: &ClassMethod) {
+    if !method.key.is_computed() && has_modifiers(method) {
+      self.0.insert(method.key.span_lo());
+    }
+    method.visit_children_with(self);
+  }
+}
+
 /// The nodes that start at some positions.
 struct Annotated {
+  /// The keys in brackets where the generator prints no comment before the bracket. It does before the expression.
+  brackets: HashMap<BytePos, BytePos>,
   kinds: HashMap<BytePos, Vec<Kind>>,
   /// Parentheses, type assertions and `export` can disappear before the annotated node.
   moves: HashMap<BytePos, BytePos>,
@@ -333,8 +375,19 @@ struct Annotated {
 impl Annotated {
   fn new(positions: impl Iterator<Item = BytePos>) -> Self {
     Self {
+      brackets: HashMap::new(),
       kinds: positions.map(|pos| (pos, vec![])).collect(),
       moves: HashMap::new(),
+    }
+  }
+
+  /// `has_modifiers` tells whether something comes before the key.
+  fn add_member(&mut self, key: &PropName, has_modifiers: bool) {
+    if let PropName::Computed(key) = key
+      && has_modifiers
+      && !key.expr.span_lo().is_dummy()
+    {
+      self.brackets.insert(key.span.lo, key.expr.span_lo());
     }
   }
 
@@ -384,8 +437,25 @@ impl Visit for Annotated {
     prop.visit_children_with(self);
   }
 
+  fn visit_auto_accessor(&mut self, accessor: &AutoAccessor) {
+    if let swc_ecma_ast::Key::Public(key) = &accessor.key {
+      self.add_member(key, true);
+    }
+    accessor.visit_children_with(self);
+  }
+
   fn visit_binding_ident(&mut self, id: &BindingIdent) {
     self.add(id.span.lo, Kind::Binding);
+  }
+
+  fn visit_class_method(&mut self, method: &ClassMethod) {
+    self.add_member(&method.key, has_modifiers(method));
+    method.visit_children_with(self);
+  }
+
+  fn visit_class_prop(&mut self, prop: &ClassProp) {
+    self.add_member(&prop.key, prop.span.lo != prop.key.span_lo());
+    prop.visit_children_with(self);
   }
 
   fn visit_decl(&mut self, decl: &Decl) {
@@ -407,6 +477,11 @@ impl Visit for Annotated {
     expr.visit_children_with(self);
   }
 
+  fn visit_getter_prop(&mut self, getter: &GetterProp) {
+    self.add_member(&getter.key, true);
+    getter.visit_children_with(self);
+  }
+
   fn visit_jsx_attr_name(&mut self, name: &JSXAttrName) {
     self.add(name.span_lo(), Kind::Key);
   }
@@ -416,6 +491,11 @@ impl Visit for Annotated {
       self.add(name.span.lo, Kind::Key);
     }
     prop.visit_children_with(self);
+  }
+
+  fn visit_method_prop(&mut self, method: &MethodProp) {
+    self.add_member(&method.key, method.function.is_async || method.function.is_generator);
+    method.visit_children_with(self);
   }
 
   fn visit_module_decl(&mut self, decl: &ModuleDecl) {
@@ -447,6 +527,11 @@ impl Visit for Annotated {
   fn visit_prop_name(&mut self, name: &PropName) {
     self.add(name.span_lo(), Kind::Key);
     name.visit_children_with(self);
+  }
+
+  fn visit_setter_prop(&mut self, setter: &SetterProp) {
+    self.add_member(&setter.key, true);
+    setter.visit_children_with(self);
   }
 
   fn visit_super_prop(&mut self, prop: &SuperProp) {

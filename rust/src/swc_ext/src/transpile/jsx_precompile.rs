@@ -580,7 +580,7 @@ pub(crate) struct JsxPrecompile {
   template_index: usize,
   /// The templates in the order they are completed, with their numbers.
   templates: Vec<(usize, Vec<String>)>,
-  pub requires_runtime: bool,
+  pub loads_runtime: bool,
   uses_jsx: bool,
   uses_fragment: bool,
   uses_template: bool,
@@ -608,7 +608,7 @@ impl JsxPrecompile {
       dynamic_props: dynamic_props.unwrap_or_default(),
       template_index: 0,
       templates: vec![],
-      requires_runtime: false,
+      loads_runtime: false,
       uses_jsx: false,
       uses_fragment: false,
       uses_template: false,
@@ -1276,7 +1276,9 @@ impl VisitMut for JsxPrecompile {
       .map_or(module.body.len(), |index| directives + index);
     let declarations = self.template_declarations().into_iter().map(ModuleItem::Stmt);
     module.body.splice(position..position, declarations);
-    for import in self.runtime_imports().into_iter().rev() {
+    let imports = self.runtime_imports();
+    self.loads_runtime = !imports.is_empty();
+    for import in imports.into_iter().rev() {
       prepend_stmt(&mut module.body, import);
     }
   }
@@ -1293,7 +1295,7 @@ impl VisitMut for JsxPrecompile {
       .take_while(|statement| is_maybe_branch_directive(statement))
       .count();
     let requires = self.runtime_requires();
-    self.requires_runtime = !requires.is_empty();
+    self.loads_runtime = !requires.is_empty();
     let statements: Vec<Stmt> = requires.into_iter().chain(self.template_declarations()).collect();
     script.body.splice(directives..directives, statements);
   }

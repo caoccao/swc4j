@@ -25,13 +25,15 @@ mod declarations;
 mod expressions;
 mod flow;
 mod library;
+mod lists;
 mod members;
 mod narrowing;
+mod relations;
 mod types;
 
 pub(crate) use declarations::{
   Base, Binding, Field, FunctionBody, Inference, NumberKey, Parameter, Shape, TypeName, Value, Variable, VariableKind,
-  pattern_annotation, variable_names,
+  is_accessible, is_optional_member, is_public, parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
 pub(crate) use members::find_members;

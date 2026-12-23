@@ -25,8 +25,8 @@ use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, Lit, Module, ModuleDecl, ModuleItem, Program, Stmt,
-  TsImportEqualsDecl, TsModuleRef,
+  ComputedPropName, Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, KeyValueProp, Lit, Module,
+  ModuleDecl, ModuleItem, Program, Prop, PropName, Stmt, Str, TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
@@ -43,6 +43,7 @@ use super::static_awaits::StaticAwaits;
 use super::{
   DecoratorsTranspileOption, JsxRuntime, ModuleKind, TranspileOptions, cjs, jsx_precompile, var_decl_imports,
 };
+use crate::decorators::{AmbientDecorators, unsupported_decorators};
 use crate::diagnostics::{ParseDiagnosticsError, TransformDiagnostics};
 use crate::emit::{EmitOptions, EmittedSourceText, emit};
 use crate::emit_comments::{annotated_positions, is_key_annotation, place_annotations};
@@ -308,25 +309,6 @@ impl VisitMut for TypeScriptSyntax {
     body.visit_mut_children_with(self);
   }
 
-  fn visit_mut_prop(&mut self, prop: &mut swc_ecma_ast::Prop) {
-    use swc_ecma_ast::{ComputedPropName, KeyValueProp, Prop, PropName, Str};
-    // SWC expands namespace shorthands to key-value pairs. A bare __proto__ key would set the prototype.
-    if self.in_namespace
-      && let Prop::Shorthand(id) = prop
-      && id.sym == "__proto__"
-    {
-      *prop = Prop::KeyValue(KeyValueProp {
-        key: PropName::Computed(ComputedPropName {
-          span: id.span,
-          expr: Box::new(Str::from(id.sym.clone()).into()),
-        }),
-        value: Box::new(Expr::Ident(id.clone())),
-      });
-    } else {
-      prop.visit_mut_children_with(self);
-    }
-  }
-
   fn visit_mut_ts_enum_member(&mut self, member: &mut swc_ecma_ast::TsEnumMember) {
     use swc_ecma_ast::TsEnumMemberId;
     if match &member.id {
@@ -461,6 +443,35 @@ impl VisitMut for AliasReferences {
   }
 }
 
+/// `{ __proto__ }` defines a property. With another name for the variable, `{ __proto__: name }` would set the prototype.
+struct PrototypeShorthands;
+
+impl PrototypeShorthands {
+  /// Whether a text can have the name, which can also have escape sequences.
+  fn is_possible(text: &str) -> bool {
+    text.contains("__proto__") || text.contains('\\')
+  }
+}
+
+impl VisitMut for PrototypeShorthands {
+  noop_visit_mut_type!();
+
+  fn visit_mut_prop(&mut self, prop: &mut Prop) {
+    prop.visit_mut_children_with(self);
+    if let Prop::Shorthand(id) = prop
+      && id.sym == "__proto__"
+    {
+      *prop = Prop::KeyValue(KeyValueProp {
+        key: PropName::Computed(ComputedPropName {
+          span: id.span,
+          expr: Box::new(Str::from(id.sym.clone()).into()),
+        }),
+        value: Box::new(id.clone().into()),
+      });
+    }
+  }
+}
+
 struct GuardDirectives(HashMap<Span, usize>);
 
 impl VisitMut for GuardDirectives {
@@ -499,6 +510,9 @@ fn run_passes(
   keep_names: bool,
 ) -> Result<Option<Output>> {
   let mut program = (*source.program).clone();
+  if PrototypeShorthands::is_possible(&source.text) {
+    program.visit_mut_with(&mut PrototypeShorthands);
+  }
   let script = program.is_script();
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
@@ -593,7 +607,13 @@ fn run_passes(
   };
   let mut decorator_calls =
     super::decorator_calls::DecoratorCalls::new(annotations.iter().filter_map(|(_, pos)| *pos).collect());
+  if options.decorators != DecoratorsTranspileOption::None {
+    for (span, message) in unsupported_decorators(&module, legacy_decorators.is_some()) {
+      HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
+    }
+  }
   if legacy_decorators.is_some() {
+    module.visit_mut_with(&mut AmbientDecorators::default());
     decorator_calls.mark(&mut module);
   }
   let mut program = Program::Module(module).apply((
@@ -707,7 +727,7 @@ fn run_passes(
     }
   }
   let mut references = if kind == ModuleKind::Cjs {
-    cjs::lower_assignments(module, unresolved, &object, &owns)
+    cjs::lower_assignments(module, unresolved, &object, &owns, &source.text)
   } else {
     Default::default()
   };
@@ -718,6 +738,7 @@ fn run_passes(
       emptied,
       types: &types,
       error,
+      text: &source.text,
       type_uses,
       directives,
     }));
@@ -787,6 +808,7 @@ fn run_passes(
     let settings = super::es_decorators::Settings {
       annotated: keys.filter_map(|(_, pos)| *pos).collect(),
       comments: comments.clone(),
+      evaluated: host_names.evaluated().clone(),
       is_module: is_strict,
       unresolved,
     };
@@ -837,7 +859,7 @@ fn run_passes(
     )?);
   } else {
     if variable_imports {
-      program.mutate(visit_mut_pass(var_decl_imports::StripExports));
+      program.mutate(visit_mut_pass(var_decl_imports::StripExports { text: &source.text }));
       cjs::check_script_import_meta(program.as_module().unwrap(), source, &jsx_syntax.calls)?;
     }
     // Type erasure can expose a string even in ordinary output.
@@ -856,7 +878,13 @@ fn run_passes(
       .and_then(|d| d.import_source.as_ref().map(ToString::to_string))
       .or_else(|| jsx.automatic().and_then(|a| a.import_source.clone()));
     if let Some(precompile) = jsx.precompile() {
-      super::output_syntax::check_jsx_values(&program, is_strict, source)?;
+      super::output_syntax::check_jsx_values(&program, is_strict, false, source)?;
+      // The template does not show the spelling of a string any more, but its import gives all code strict mode.
+      let strict_values = if kind == ModuleKind::Esm && !variable_imports && !is_strict {
+        super::output_syntax::check_jsx_values(&program, false, true, source)
+      } else {
+        Ok(())
+      };
       let mut pass = jsx_precompile::JsxPrecompile::new(
         import_source,
         precompile.skip_elements.clone(),
@@ -865,10 +893,11 @@ fn run_passes(
         variable_imports,
       );
       program.visit_mut_with(&mut pass);
-      if let Program::Script(script) = &program
-        && pass.requires_runtime
-      {
-        cjs::check_runtime_require(script, source)?;
+      if pass.loads_runtime {
+        strict_values?;
+        if let Program::Script(script) = &program {
+          cjs::check_runtime_require(script, source)?;
+        }
       }
     }
     program.mutate(react::react(
@@ -902,6 +931,7 @@ fn run_passes(
       emptied,
       types: &types,
       error,
+      text: &source.text,
       type_uses: Default::default(),
       directives,
     }));

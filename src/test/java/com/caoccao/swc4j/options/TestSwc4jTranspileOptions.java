@@ -132,6 +132,50 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testChangedObjectsWithEcmaDecorators() throws Exception {
+        String bases = "class B { static x = 1; } class D { static x = 2; } ";
+        assertEcmaDecoratorResults(SimpleMap.of(
+                // A static member cannot have this key. The class fails where it is, before any decorator runs.
+                "const e = () => l('d'); try { class C { @e static [Symbol.iterator]() {} static ['prototype']() {} [l('k')]() {} } } catch (e) { l(e.name); } log;",
+                "TypeError",
+                "const e = () => l('d'); try { @e class C { static ['prototype'] = l('v'); [l('k')]() {} } } catch (e) { l(e.name); } log;",
+                "TypeError",
+                "try { @d class C { static [(l('a'), `prototype`)] = l('v'); static [l('b')] = 1; } } catch (e) { l(e.name); } log;",
+                "a,TypeError",
+                "class C { @d static [Symbol.iterator]() {} ['prototype']() { return 1; } @d ['prototype2'] = 2; } [C.prototype.prototype(), new C().prototype2];",
+                "1,2",
+                // Each reference to `super` finds the base class of its time.
+                bases + "@d class C extends B { static y = super.x; static z = Object.setPrototypeOf(C, D) && super.x; } [C.y, C.z];",
+                "1,2",
+                bases + "@d class C extends B { static f = () => super.x; } const f = C.f; Object.setPrototypeOf(C, D); [f.name, f()];",
+                "f,2",
+                // Other code can change symbols.
+                "Symbol.prototype.constructor = undefined; class C { @d m() { return 1; } [Symbol.iterator]() { return 2; } @d #p() { return 3; } q() { return this.#p(); } } "
+                        + "[new C().m(), new C()[Symbol.iterator](), new C().q()];",
+                "1,2,3",
+                "Object.defineProperty(Symbol.prototype, 'description', { get() { throw 1; } }); "
+                        + "class C { @d m() {} [Symbol.iterator]() {} get [Symbol('')]() {} static x = { [Symbol('a')]: @d class {} }; } "
+                        + "const o = C.prototype; [o[Symbol.iterator].name, C.x[Object.getOwnPropertySymbols(C.x)[0]].name, "
+                        + "Object.getOwnPropertyDescriptor(o, Object.getOwnPropertySymbols(o)[1]).get.name];",
+                "Symbol.iterator,a,get",
+                // The temporary key of a method is not the one of another one.
+                "const k = '_method', j = '_method1'; class C { @d #a() { return 1; } [k]() { return 2; } @d [j]() { return 3; } _method2() { return 4; } b() { return this.#a(); } } "
+                        + "const o = new C(); [o.b(), o._method(), o._method1(), o._method2(), Object.getOwnPropertyNames(C.prototype)];",
+                "1,2,3,4,constructor,_method,_method1,_method2,b",
+                "const k = '_host'; class C { static [k]() { return 1; } @(this, d) x = 2; } [C._host(), new C().x, Object.getOwnPropertyNames(C)];",
+                "1,2,length,name,prototype,_host",
+                // An `eval()` finds none of the generated names.
+                "class C { @d x = 42; m() { eval(`\\x5finit_x.push(() => 0)`); } } attempt(() => new C().m()); new C().x;",
+                "42",
+                "class C { @d x = 42; m() { eval('\\\\u005finit_x.push(() => 0)'); } } attempt(() => new C().m()); new C().x;",
+                "42",
+                "class C { @d x = 42; m() { return eval('this.#_init'); } } attempt(() => new C().m());",
+                "SyntaxError",
+                "class C { @d accessor x = 42; #y = 1; m() { return eval('this.#y'); } n() { return eval('this.#_x'); } } [new C().m(), attempt(() => new C().n())];",
+                "1,SyntaxError"));
+    }
+
+    @Test
     public void testClassEvaluationWithEcmaDecorators() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.JavaScript)
                 .setDecorators(Swc4jDecoratorsTranspileOption.Ecma()).setSourceMap(Swc4jSourceMapOption.None);
@@ -513,6 +557,22 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "2,1,true,3",
                 "(async () => { class C { @d x; [await 'm']() { C = 1; } n() { return [typeof C, { C }.C === C, C.name]; } } l(attempt(() => new C().m())); l(new C().n()); })(); log;",
                 "TypeError,function,true,C",
+                // An assignment to the class fails after its value, and the reason depends on the time.
+                "function* f() { let a = 0; try { class C { @d x; [yield 1]() {} [C = ++a]() {} } } catch (e) { return [e.name, a]; } } drain(f(), 'k');",
+                "ReferenceError,1",
+                "function* f() { let a = 0; try { class C { @d x; [yield 1]() {} [(() => { [C = ++a] = []; })()]() {} } } catch (e) { return [e.name, a]; } } drain(f(), 'k');",
+                "ReferenceError,1",
+                "const e = c => { l(attempt(() => c.f())); }; function* f() { @e class C { [yield 1]() {} static f() { C = l('v'); } } return attempt(() => C.f()); } [drain(f(), 'k'), log];",
+                "TypeError,v,ReferenceError,v",
+                "function* f() { class C { @d x; [yield 1]() {} static f() { ({ C } = { get C() { l('get'); } }); } static g() { C += l('g'); } static h() { return C ||= l('h'); } } "
+                        + "return [attempt(() => C.f()), attempt(() => C.g()), C.h() === C]; } [drain(f(), 'k'), log];",
+                "TypeError,TypeError,true,get,g",
+                "function* f() { class __proto__ { @d x; [yield 1]() {} static f() { return { __proto__ }; } } return [Object.keys(__proto__.f()), __proto__.f().__proto__ === __proto__]; } drain(f(), 'k');",
+                "__proto__,true",
+                // Ordinary code finds the class when all of its decorators ran, but an `eval()` always does.
+                "const e = c => { l(attempt(() => c.f())); l(attempt(() => c.g())); }; "
+                        + "function* f() { @e class C { [yield 1]() {} static f() { return C.name; } static g() { return eval('C').name; } } return [C.f(), C.g()]; } [drain(f(), 'k'), log];",
+                "C,C,ReferenceError,C",
                 // The references to `super` stay in their method.
                 base + "B.prototype.m.call = () => 42; class A extends B { x = 2; *f() { class C { @d x; [yield 1]() {} [super.n++]() {} [super.n ||= 9]() {} "
                         + "[super.r ??= 9]() {} [super.m?.(4)]() {} [(super.m)(5)]() {} [super.m(6)]() {} [[super.n] = [20]]() {} } "
@@ -917,6 +977,19 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
      * swc panics while transpiling an assignment to a parenthesized call, and jni turns the panic
      * into a {@link RuntimeException}. This pins the behavior until swc is upgraded.
      */
+    @Test
+    public void testStaticFieldsWithAwait() throws Exception {
+        String pre = "class await { static B = class { constructor(x) { this.x = x; } }; constructor() { this.x = 42; } } ";
+        String post = "Array.prototype[Symbol.iterator] = function* () { yield 8; }; ";
+        assertEcmaDecoratorResults(SimpleMap.of(
+                pre + "class C { static x = new await(); static #y = new await.B(7); static y = C.#y; static z = new await; } `${C.x.x},${C.y.x},${C.z.x}`;",
+                "42,7,42",
+                "class C { static f = (await = 1, b = 2) => await * 10 + b; static g = (a, ...await) => await.length; } " + post + "`${C.f(3, 4)},${C.f()},${C.g(1, 2, 3)},${C.f.length},${C.g.length},${C.f.name}`;",
+                "34,12,2,0,1,f",
+                "class C { static f = (await) => eval('typeof _arg + await'); static g = (await = 1) => eval('typeof _\\\\u0061rg + await'); } `${C.f(42)},${C.g()}`;",
+                "undefined42,undefined1"));
+    }
+
     @Test
     public void testSwcPanicOnAssignmentToParenthesizedCall() {
         String code = "(f()) += 1;";
