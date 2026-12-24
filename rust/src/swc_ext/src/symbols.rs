@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::{DUMMY_SP, Span, SyntaxContext};
+use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
@@ -233,6 +233,9 @@ impl<'a> Symbols<'a> {
     declarations: &'a LocalDeclarations,
   ) -> Self {
     let mut symbols = Self::new(body, unresolved);
+    if !symbols.functions.is_empty() {
+      symbols.collect_properties(body);
+    }
     symbols.inference.last_assignments = last_assignments(body);
     symbols.flow_types.set_work(body.len());
     for (namespace, declaration) in declarations {
@@ -433,6 +436,16 @@ impl<'a> Symbols<'a> {
         ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
         ModuleItem::Stmt(stmt) => {
           self.block_declarations(block, stmt);
+          if global {
+            let mut vars = HoistedVars(vec![]);
+            stmt.visit_with(&mut vars);
+            for id in vars.0 {
+              let key = (exports, id.sym.clone());
+              self.inference.global_properties.insert(id.sym.clone());
+              self.inference.exported.insert(key.clone(), id.to_id());
+              self.values.insert(key);
+            }
+          }
           continue;
         }
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
@@ -520,11 +533,23 @@ impl<'a> Symbols<'a> {
       }
       match decl {
         Decl::TsInterface(interface) => {
-          if global {
+          let augmented = if global {
+            Some(interface.id.sym.clone())
+          } else if self
+            .inference
+            .global_scope
+            .and_then(|scope| self.object(&(scope, "Intl".into())))
+            == Some(scope)
+          {
+            Some(format!("Intl.{}", interface.id.sym).into())
+          } else {
+            None
+          };
+          if let Some(name) = augmented {
             self
               .inference
               .augmentations
-              .entry(interface.id.sym.clone())
+              .entry(name)
               .or_default()
               .push((block, interface));
           }
@@ -558,6 +583,9 @@ impl<'a> Symbols<'a> {
               self.inference.global_scope = Some(exports);
               self.namespace_body(block, exports, namespace.body.as_ref(), true);
               continue;
+            }
+            if global && namespace.body.as_ref().is_some_and(is_instantiated_namespace_body) {
+              self.inference.global_properties.insert(id.sym.clone());
             }
             self.namespace(block, scope, id, namespace.body.as_ref(), ambient || namespace.declare);
           }
@@ -616,9 +644,6 @@ impl<'a> Symbols<'a> {
           self.values.extend(ids.map(|id| (scope, id.sym)));
         }
       }
-    }
-    if !self.functions.is_empty() {
-      self.function_properties(body, block);
     }
   }
 
@@ -827,41 +852,6 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// TypeScript collects function properties from the declaring container, including branches and assignment chains.
-  fn function_properties(&mut self, body: &'a [ModuleItem], block: usize) {
-    for item in body {
-      if let ModuleItem::Stmt(stmt) = item {
-        self.statement_properties(stmt, block);
-      }
-    }
-  }
-
-  fn statement_properties(&mut self, stmt: &'a Stmt, block: usize) {
-    let Stmt::Expr(stmt) = stmt else {
-      return for_each_child(stmt, &mut |child| self.statement_properties(child, block));
-    };
-    let mut expr = &*stmt.expr;
-    while let Expr::Assign(assign) = expr.unwrap_parens() {
-      expr = &assign.right;
-      let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
-        continue;
-      };
-      if assign.op != AssignOp::Assign {
-        continue;
-      }
-      let Some(scope) = self.assigned_function(block, &member.obj) else {
-        continue;
-      };
-      let shape = self.inference.shapes.entry(scope).or_insert_with(Shape::object);
-      let field = Field::Assigned(block, &assign.right);
-      match &member.prop {
-        MemberProp::Ident(id) => shape.declare(id.sym.clone(), field),
-        MemberProp::Computed(key) => shape.computed.push((block, &key.expr, field)),
-        MemberProp::PrivateName(_) => {}
-      }
-    }
-  }
-
   /// The private scope of a namespace declaration.
   pub fn namespace_block(&self, body: Span) -> Option<usize> {
     self.block_scopes.get(&body).copied()
@@ -878,7 +868,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The function whose property an assignment such as `F.x = 1` declares. TypeScript looks for it in the same namespace, or in the program.
-  pub fn assigned_function(&self, block: usize, mut object: &Expr) -> Option<usize> {
+  pub fn assigned_function(&self, block: usize, lexical: Option<Span>, mut object: &Expr) -> Option<usize> {
     let mut path = vec![];
     let root = loop {
       match object {
@@ -902,6 +892,10 @@ impl<'a> Symbols<'a> {
     let exports = self.blocks.get(&block).map(|scope| scope.exports);
     let is_shadowed = match self.inference.bindings.get(&root.to_id()) {
       Some(Binding::Object(object)) => *object != scope,
+      // The TypeScript binder checks the immediate block and then the declaring container. A separate loop head between them is skipped.
+      Some(Binding::Variable(index)) => {
+        lexical.is_none_or(|span| span.contains(self.inference.variables[*index].pat.span()))
+      }
       Some(_) => true,
       None => !self.is_unresolved(root),
     };
@@ -1020,6 +1014,29 @@ impl<'a> Symbols<'a> {
     self.unknown_statics.insert(scope);
   }
 
+  /// A file can add members to a library namespace and values to library types.
+  fn library_member(&self, root: &Atom, name: &Atom) -> Option<Key> {
+    let global = self.inference.global_scope?;
+    let scope = if root == "globalThis" {
+      global
+    } else {
+      self.object(&(global, root.clone()))?
+    };
+    let key = (scope, name.clone());
+    (self.is_declared(&key) || self.types.contains(&key) || self.namespaces.contains_key(&key)).then_some(key)
+  }
+
+  /// Keep the export scope even when a namespace itself has no runtime value.
+  fn member_key(&self, target: &Target, name: &Atom) -> Option<Key> {
+    let scope = match target {
+      Target::Namespace(scope) => *scope,
+      Target::Type(key) => self.object(key)?,
+      Target::Library(root) => return self.library_member(root, name),
+      _ => return None,
+    };
+    Some((scope, name.clone()))
+  }
+
   /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
   fn resolve(&self, key: Key, cache: &mut HashMap<Key, Target>) -> Target {
     enum Step {
@@ -1032,7 +1049,10 @@ impl<'a> Symbols<'a> {
     while let Some(step) = steps.pop() {
       match step {
         Step::Lookup(key) => {
-          result = if self.values.contains(&key) {
+          let global = Some(key.0) == self.inference.global_scope;
+          result = if global && crate::inference::is_library_namespace(&key.1) && self.namespaces.contains_key(&key) {
+            Target::Library(key.1)
+          } else if self.values.contains(&key) {
             self
               .namespaces
               .get(&key)
@@ -1045,29 +1065,21 @@ impl<'a> Symbols<'a> {
           } else if let Some(Alias { block, path, .. }) = self.aliases.get(&key) {
             cache.insert(key.clone(), Target::Value);
             steps.push(Step::Finish(key));
-            if let [root, member] = &path[..] {
-              let root_key = self.lookup(*block, root, true);
-              if !self.is_declared(&root_key) && crate::inference::library_type_only(root, member) {
-                result = Target::Type((0, member.clone()));
-                continue;
-              }
-              if root == "globalThis"
-                && !self.is_declared(&root_key)
-                && let Some(global) = self.inference.global_scope
-              {
-                steps.push(Step::Lookup((global, member.clone())));
-                continue;
-              }
-            }
             steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
             steps.push(Step::Lookup(self.lookup(*block, &path[0], path.len() > 1)));
             continue;
           } else if self.possible_values.contains(&key) {
             Target::Possible(key)
-          } else if Some(key.0) == self.inference.global_scope && crate::inference::library_has_value(&key.1) {
+          } else if (key.0 == 0 || global)
+            && crate::inference::is_library_namespace(&key.1)
+            && !self.type_imports.contains(&key)
+            && !self.namespaces.contains_key(&key)
+          {
+            Target::Library(key.1)
+          } else if global && crate::inference::library_has_value(&key.1) {
             Target::Value
           } else if self.types.contains(&key)
-            || (key.0 == 0 && crate::inference::library_type_only("globalThis", &key.1))
+            || ((key.0 == 0 || global) && crate::inference::library_type_only("globalThis", &key.1))
           {
             Target::Type(key)
           } else {
@@ -1075,11 +1087,18 @@ impl<'a> Symbols<'a> {
           };
         }
         Step::Member(name) => {
-          match result {
-            Target::Namespace(exports) => steps.push(Step::Lookup((exports, name))),
-            // Only a type can have another type as its member.
-            Target::Possible(key) => result = Target::Type(key),
-            Target::Type(_) | Target::Value => {}
+          if let Some(key) = self.member_key(&result, &name) {
+            steps.push(Step::Lookup(key));
+          } else if let Target::Library(root) = result {
+            result = if crate::inference::library_type_only(&root, &name) {
+              Target::Type((0, name))
+            } else if root == "globalThis" && crate::inference::is_library_namespace(&name) {
+              Target::Library(name)
+            } else {
+              Target::Value
+            };
+          } else if let Target::Possible(key) = result {
+            result = Target::Type(key);
           }
         }
         Step::Finish(key) => {
@@ -1232,6 +1251,7 @@ pub(crate) fn for_each_child<'a>(stmt: &'a Stmt, visit: &mut impl FnMut(&'a Stmt
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
+  Library(Atom),
   Namespace(usize),
   /// A type with the name of a member that may exist.
   Possible(Key),
@@ -1393,7 +1413,7 @@ impl<'s, 'a> ValueUses<'s, 'a> {
           Some(scope) => self.symbols.resolve((scope, name.clone()), &mut self.cache),
           None => return false,
         },
-        Target::Value => return true,
+        Target::Library(_) | Target::Value => return true,
       };
     }
     true
@@ -1482,10 +1502,26 @@ struct EnumUses<'s, 'a> {
 }
 
 impl EnumUses<'_, '_> {
+  fn member_name(prop: &MemberProp) -> Option<Atom> {
+    match prop {
+      MemberProp::Ident(id) => Some(id.sym.clone()),
+      MemberProp::Computed(key) => match computed_name(crate::type_only::value_expr(&key.expr)) {
+        MemberName::Known(name) => Some(name),
+        _ => None,
+      },
+      _ => None,
+    }
+  }
+
   fn owner(&mut self, mut expr: &Expr) -> Option<usize> {
     let mut path = vec![];
-    while let Expr::Member(member) = crate::type_only::value_expr(expr) {
-      path.push(member.prop.as_ident()?.sym.clone());
+    loop {
+      let member = match crate::type_only::value_expr(expr) {
+        Expr::Member(member) => member,
+        Expr::OptChain(chain) => chain.base.as_member()?,
+        _ => break,
+      };
+      path.push(Self::member_name(&member.prop)?);
       expr = &member.obj;
     }
     let id = crate::type_only::value_expr(expr).as_ident()?;
@@ -1498,13 +1534,13 @@ impl EnumUses<'_, '_> {
       }
     }
     loop {
-      let Target::Namespace(scope) = self.symbols.resolve(key, self.cache) else {
-        return None;
-      };
-      let Some(name) = path.pop() else {
+      let target = self.symbols.resolve(key, self.cache);
+      if let Some(name) = path.pop() {
+        key = self.symbols.member_key(&target, &name)?;
+      } else {
+        let Target::Namespace(scope) = target else { return None };
         return self.symbols.const_enums.contains(&scope).then_some(scope);
-      };
-      key = (scope, name);
+      }
     }
   }
 }
@@ -1513,14 +1549,7 @@ impl Visit for EnumUses<'_, '_> {
   noop_visit_type!();
   fn visit_member_expr(&mut self, member: &MemberExpr) {
     if let Some(scope) = self.owner(&member.obj) {
-      let name = match &member.prop {
-        MemberProp::Ident(id) => Some(id.sym.clone()),
-        MemberProp::Computed(key) => match crate::type_only::value_expr(&key.expr) {
-          Expr::Lit(Lit::Str(name)) => Some(string_name(&name.value)),
-          _ => None,
-        },
-        _ => None,
-      };
+      let name = Self::member_name(&member.prop);
       let value = name.and_then(|name| self.symbols.enum_literal(scope, &name));
       self.constants.record(member.span, value);
     } else {
@@ -1653,7 +1682,10 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
       if let Target::Namespace(scope) = symbols.resolve(key.clone(), &mut cache)
         && symbols.const_enums.contains(&scope)
       {
-        constants.erased.insert(span);
+        // The normal type erasure pass preserves a public alias's namespace initializer.
+        if key.0 != 0 {
+          merged.insert(span);
+        }
       } else if let Some((scope, name)) = member
         && symbols.const_enums.contains(&scope)
       {
@@ -1726,13 +1758,9 @@ impl Symbols<'_> {
     };
     let mut target = self.resolve(self.lookup(alias.block, root, true), cache);
     for name in path {
-      let Target::Namespace(scope) = target else { return None };
-      target = self.resolve((scope, name.clone()), cache);
+      target = self.resolve(self.member_key(&target, name)?, cache);
     }
-    match target {
-      Target::Namespace(scope) => Some((scope, name.clone())),
-      _ => None,
-    }
+    self.member_key(&target, name)
   }
 
   /// A program can only use an alias as a value if its target is one. This settles the names that the inference does not know.

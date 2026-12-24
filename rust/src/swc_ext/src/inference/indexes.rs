@@ -310,6 +310,13 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  pub(super) fn has_any_string_index(&mut self, scope: usize) -> Option<bool> {
+    let Some(field) = self.indexes(scope)?.strings else {
+      return Some(false);
+    };
+    Some(self.declaration(|symbols| symbols.field(field))?.is_any())
+  }
+
   /// Whether a value of any type satisfies the index signatures of a target. An object alone also does if all of its
   /// members have the right types, but not a part of an intersection.
   pub(super) fn has_indexes(&mut self, source: &Type, target: &Indexes<'a>, is_part: bool) -> Option<bool> {

@@ -148,6 +148,7 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Bool(value)) => literal(Literal::Boolean(value.value)),
       Expr::Lit(Lit::Null(_)) => literal(Literal::Null),
       Expr::Lit(Lit::Num(value)) => literal(Literal::number(value.value)),
+      Expr::Lit(Lit::Regex(_)) => self.library_type(&"RegExp".into(), &[]),
       Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.as_str()?.into())),
       Expr::Lit(_) => Some(Type::Other),
       Expr::OptChain(chain) if let OptChainBase::Call(call) = &*chain.base => {
@@ -309,6 +310,9 @@ impl<'a> Symbols<'a> {
 
   /// The type of a name at its position.
   pub(super) fn identifier(&mut self, block: usize, id: &'a Ident) -> Option<Type> {
+    if let Some(ty) = self.inference.initializer_parameters.get(&id.to_id()) {
+      return ty.clone();
+    }
     if let Some(binding) = self.binding(block, id) {
       let declared = self.declared(&binding);
       let reference = (binding, vec![]);
@@ -473,6 +477,11 @@ impl<'a> Symbols<'a> {
       Type::Global(name) => {
         let args = new.args.as_deref().unwrap_or_default();
         self.new_global(block, &name, args, new.type_args.as_deref())
+      }
+      Type::Library(library) if new.type_args.is_none() => {
+        let signatures = self.signatures_of(&Type::Library(library), SignatureKind::Construct)?;
+        let [function] = signatures.as_slice() else { return None };
+        self.return_type(*function)
       }
       Type::Object(scope) => {
         if new.type_args.is_none()

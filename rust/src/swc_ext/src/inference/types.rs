@@ -73,6 +73,8 @@ pub(crate) enum Literal {
   Null,
   Number(Number),
   String(Atom),
+  /// A JavaScript string with an unpaired UTF-16 surrogate.
+  Surrogate(Wtf8Atom),
   Undefined,
   /// The type `void`, whose value is `undefined` for all that TypeScript knows.
   Void,
@@ -86,7 +88,7 @@ impl Literal {
       Self::Boolean(_) => Some(Type::boolean()),
       Self::Null | Self::Undefined | Self::Void => None,
       Self::Computed(_) | Self::Number(_) => Some(Type::Number),
-      Self::String(_) => Some(Type::String),
+      Self::String(_) | Self::Surrogate(_) => Some(Type::String),
     }
   }
 
@@ -99,7 +101,7 @@ impl Literal {
   }
 
   pub fn is_string(&self) -> bool {
-    matches!(self, Self::String(_))
+    matches!(self, Self::String(_) | Self::Surrogate(_))
   }
 
   /// Whether two literal types can have the same value.
@@ -119,6 +121,7 @@ impl Literal {
       Self::Null | Self::Undefined | Self::Void => false,
       Self::Number(value) => value.0 != 0.0 && !value.0.is_nan(),
       Self::String(value) => !value.is_empty(),
+      Self::Surrogate(_) => true,
     })
   }
 
@@ -127,6 +130,7 @@ impl Literal {
     match self {
       Self::Number(value) => Some(value.0.to_js_string().into()),
       Self::String(value) => Some(property_name(value)),
+      Self::Surrogate(value) => Some(string_name(value)),
       _ => None,
     }
   }
@@ -140,7 +144,7 @@ impl Literal {
     match self {
       Self::BigInt(value) => Some(value.clone()),
       Self::Boolean(value) => Some(value.to_string().into()),
-      Self::Computed(_) | Self::Void => None,
+      Self::Computed(_) | Self::Surrogate(_) | Self::Void => None,
       Self::Null => Some("null".into()),
       Self::Number(_) => self.name(),
       Self::String(value) => Some(value.clone()),
@@ -155,7 +159,7 @@ impl Literal {
       Self::Boolean(_) => "boolean",
       Self::Null => "object",
       Self::Computed(_) | Self::Number(_) => "number",
-      Self::String(_) => "string",
+      Self::String(_) | Self::Surrogate(_) => "string",
       Self::Undefined | Self::Void => "undefined",
     }
   }
@@ -516,7 +520,7 @@ impl Type {
           (Self::BigInt, Self::Literal(Literal::BigInt(_), _))
           | (Self::Number, Self::Literal(Literal::Computed(_) | Literal::Number(_), _))
           | (Self::Other, Self::Other)
-          | (Self::String, Self::Literal(Literal::String(_), _) | Self::Template(_))
+          | (Self::String, Self::Literal(Literal::String(_) | Literal::Surrogate(_), _) | Self::Template(_))
           | (Self::Symbol, Self::Unique(_)) => true,
           (known, ty) => known.is_same(ty),
         });
@@ -532,9 +536,12 @@ impl Type {
             match ty {
               Self::BigInt => union.retain(|known| !matches!(known, Self::Literal(Literal::BigInt(_), _))),
               Self::Number => union.retain(|known| !matches!(known, Self::Literal(value, _) if value.is_number())),
-              Self::String => {
-                union.retain(|known| !matches!(known, Self::Literal(Literal::String(_), _) | Self::Template(_)))
-              }
+              Self::String => union.retain(|known| {
+                !matches!(
+                  known,
+                  Self::Literal(Literal::String(_) | Literal::Surrogate(_), _) | Self::Template(_)
+                )
+              }),
               Self::Symbol => union.retain(|known| !matches!(known, Self::Unique(_))),
               Self::Unknown => union.clear(),
               _ => {}

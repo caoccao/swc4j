@@ -90,14 +90,15 @@ fn sources() -> HashMap<&'static str, Source> {
 impl Source {
   /// The declaration in TypeScript.
   fn text(&self, name: &str) -> String {
+    let local = name.rsplit('.').next().unwrap_or(name);
     if self.is_alias {
-      return format!("type {name}{}", self.head);
+      return format!("type {local}{}", self.head);
     }
     let head = match self.head.rsplit_once(" : ") {
       Some((params, base)) => format!("{params} extends {base}"),
       None => self.head.to_owned(),
     };
-    let mut text = format!("interface {name}{head} {{");
+    let mut text = format!("interface {local}{head} {{");
     for member in &self.members {
       let end = member.find(['(', '<', '?', ':', '[']).unwrap_or_default();
       let (names, ty) = member.split_at(end);
@@ -186,7 +187,7 @@ pub(super) fn global_values() -> impl Iterator<Item = &'static str> {
 }
 
 /// Whether this is the value of a namespace instead of an open interface.
-pub(super) fn is_namespace(name: &str) -> bool {
+pub(crate) fn is_namespace(name: &str) -> bool {
   NAMESPACES.contains(&name)
 }
 
@@ -194,6 +195,7 @@ pub(super) fn is_namespace(name: &str) -> bool {
 pub(super) fn type_of_value(name: &str) -> Option<Atom> {
   match name {
     "Atomics" | "JSON" | "Math" | "Intl" | "Reflect" | "globalThis" => Some(name.into()),
+    name if name.contains('.') => None,
     name => {
       let constructor = format!("{name}Constructor");
       let is_value = !matches!(name, "AsyncGeneratorFunction" | "GeneratorFunction") && is_declared(&constructor);

@@ -653,9 +653,7 @@ fn run_passes(
   } else {
     Default::default()
   };
-  if has_assignments {
-    cjs::inline_constants(module, &constants, source)?;
-  }
+  cjs::inline_constants(module, &constants, source)?;
   if !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
       aliases: Default::default(),

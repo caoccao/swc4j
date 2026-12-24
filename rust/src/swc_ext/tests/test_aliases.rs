@@ -2949,6 +2949,40 @@ fn test_aliases_of_constant_enums_and_globals() {
       "{code}\n{js}"
     );
   }
+  for kind in [None, Some(ModuleKind::Cjs), Some(ModuleKind::Esm)] {
+    let options = TranspileOptions {
+      module_kind: kind,
+      ..Default::default()
+    };
+    let js = transpile_with(
+      "declare const enum E{A=42} namespace N{export import V=E} const x=N.V?.['A']",
+      &options,
+    );
+    assert!(
+      js.contains("const x = 42;") && js.contains("var N;") && !js.contains("N.V"),
+      "{js}"
+    );
+  }
+  for code in [
+    "declare global {namespace N {type T=number}} import V=globalThis.N.T; export=V",
+    "declare global {namespace Intl {type T=number}} export import V=Intl.T",
+    "declare global {namespace Reflect {type T=number}} export import V=Reflect.T",
+    "import G=globalThis; import H=G; import V=H.Record; export=V",
+    "import G=Intl; import V=G.CollatorOptions; export=V",
+    "namespace N {namespace X {export const enum E{A=1}}} export=N",
+    "namespace N {const enum E{A=1}} export import V=N",
+  ] {
+    let js = transpile_with(code, &options);
+    assert!(!js.contains("exports") && !js.contains("var N"), "{code}\n{js}");
+  }
+  let js = transpile_with(
+    "declare global {var Record:number} export import V=globalThis.Record",
+    &options,
+  );
+  assert!(
+    js.contains("exports.V = V;") && js.contains("globalThis.Record"),
+    "{js}"
+  );
   let js = transpile_with("declare const enum E { A=42 }; import V=E; export=V.B", &options);
   assert!(
     js.contains("Cannot resolve const enum member") && js.contains("file:///a.ts:1:"),
@@ -2956,6 +2990,278 @@ fn test_aliases_of_constant_enums_and_globals() {
   );
   let js = transpile_with("declare global { interface Date {tag:1} }; export=Date", &options);
   assert!(js.contains("module.exports = Date;"), "{js}");
+}
+
+#[test]
+fn test_alias_keys_of_augmented_interfaces() {
+  for (decl, source, target, expected) in [
+    (
+      "declare global { interface Array<T> {7:T} }",
+      "'7'",
+      "keyof number[]",
+      false,
+    ),
+    (
+      "declare global { interface ReadonlyArray<T> {7:T} }",
+      "'7'",
+      "keyof readonly number[]",
+      false,
+    ),
+    (
+      "declare global { interface Array<T> {'7':T} }",
+      "'7'",
+      "keyof number[]",
+      true,
+    ),
+    (
+      "declare global { interface Array<T> {[Symbol.toStringTag]:string} }",
+      "typeof Symbol.toStringTag",
+      "keyof number[]",
+      true,
+    ),
+    (
+      "declare const sym:unique symbol; declare global {interface ReadonlyArray<T> {[sym]:T}}",
+      "typeof sym",
+      "keyof readonly number[]",
+      true,
+    ),
+    (
+      "declare const a:unique symbol, b:unique symbol; declare global {interface Array<T> {[a]:T}}",
+      "typeof b",
+      "keyof number[]",
+      false,
+    ),
+    (
+      "declare global {interface Array<T> {[k:`abc${string}`]:T}}",
+      "'abc1'",
+      "keyof number[]",
+      true,
+    ),
+    (
+      "declare global {interface ReadonlyArray<T> {[k:`abc${string}`]:T}}",
+      "'def'",
+      "keyof readonly [1]",
+      false,
+    ),
+    (
+      "declare global {interface Array<T> {():T}}",
+      "number[]",
+      "()=>number",
+      true,
+    ),
+    (
+      "declare global {interface ReadonlyArray<T> {new():T}}",
+      "readonly number[]",
+      "new()=>number",
+      true,
+    ),
+    ("", "number[]", "()=>number", false),
+    ("", "readonly number[]", "new()=>number", false),
+    (
+      "declare global {interface Object {foo:number}}",
+      "{x:1}['foo']",
+      "number",
+      true,
+    ),
+    (
+      "declare global {interface Object {foo:number}}",
+      "(new()=>number)['foo']",
+      "number",
+      true,
+    ),
+    (
+      "declare global {interface Object {foo:number}}",
+      "{foo:string}['foo']",
+      "string",
+      true,
+    ),
+    (
+      "declare global {interface Object {foo:number}}",
+      "'foo'",
+      "keyof {x:1}",
+      false,
+    ),
+    (
+      "declare global {interface Array<T> {foo:T}}",
+      "'map'",
+      "keyof globalThis.Array<number>",
+      true,
+    ),
+    (
+      "declare global {interface Array<T> {foo:T}}",
+      "globalThis.Array<number>['foo']",
+      "number",
+      true,
+    ),
+    (
+      "declare global {interface Date {extra:string}}",
+      "'getTime'",
+      "keyof globalThis.Date",
+      true,
+    ),
+    (
+      "declare global {interface Map<K,V> {extra:K}}",
+      "'get'",
+      "keyof globalThis.Map<string,number>",
+      true,
+    ),
+    (
+      "declare global {interface Promise<T> {extra:T}}",
+      "'then'",
+      "keyof globalThis.Promise<string>",
+      true,
+    ),
+    (
+      "declare global {interface Number {extra:number}}",
+      "globalThis.Number",
+      "Number",
+      true,
+    ),
+  ] {
+    assert_eq!(
+      is_assignable(decl, source, target),
+      expected,
+      "{decl} {source} | {target}"
+    );
+  }
+}
+
+#[test]
+fn test_alias_keys_of_bound_functions_and_collections() {
+  for (decl, source, target, expected) in [
+    (
+      "function g(this:unknown,x:number){} g.y=1; const h=g.bind(null);",
+      "'y'",
+      "keyof typeof h",
+      true,
+    ),
+    (
+      "function g(this:any,x:number){} g.y=1; const h=g.bind(null);",
+      "'y'",
+      "keyof typeof h",
+      true,
+    ),
+    (
+      "function g(this:number,x:number){} g.y=1; const h=g.bind(2);",
+      "'y'",
+      "keyof typeof h",
+      false,
+    ),
+    (
+      "function g(x:number,...rest:[string]|[boolean]){} const h=g.bind(null,1);",
+      "Parameters<typeof h>",
+      "[string]",
+      true,
+    ),
+    (
+      "function g(x:number,...rest:[boolean]|[string]){} const h=g.bind(null,1);",
+      "Parameters<typeof h>",
+      "[boolean]",
+      true,
+    ),
+    (
+      "function g(x:number,y:string|boolean){} const h=g.bind(null,1);",
+      "Parameters<typeof h>",
+      "[boolean]",
+      false,
+    ),
+    ("const g=new WeakMap([]);", "typeof g", "WeakMap<WeakKey,number>", false),
+    ("const g=new WeakMap([]);", "WeakMap<WeakKey,number>", "typeof g", true),
+    (
+      "const g=new WeakMap(new Set<never>());",
+      "WeakMap<WeakKey,number>",
+      "typeof g",
+      true,
+    ),
+    (
+      "const g=new WeakMap([[{},1]]);",
+      "typeof g",
+      "WeakMap<WeakKey,string>",
+      false,
+    ),
+    (
+      "const g=new WeakMap(null);",
+      "WeakMap<WeakKey,number>",
+      "typeof g",
+      true,
+    ),
+    ("const g=new WeakMap(null);", "typeof g", "WeakMap<object,never>", false),
+    (
+      "const g=new WeakMap(undefined);",
+      "typeof g",
+      "WeakMap<object,number>",
+      true,
+    ),
+    ("const g=new WeakMap();", "typeof g", "WeakMap<object,number>", true),
+    (
+      "const g=new WeakMap<object,string>(null);",
+      "typeof g",
+      "WeakMap<object,number>",
+      false,
+    ),
+  ] {
+    assert_eq!(
+      is_assignable(decl, source, target),
+      expected,
+      "{decl} {source} | {target}"
+    );
+  }
+}
+
+#[test]
+fn test_alias_keys_of_global_declarations_and_expressions() {
+  assert!(is_assignable(
+    "declare global {namespace N {const x:number}}",
+    "'N'",
+    "keyof typeof globalThis"
+  ));
+  assert!(!is_assignable(
+    "declare global {namespace N {type T=string}}",
+    "'N'",
+    "keyof typeof globalThis"
+  ));
+  assert!(!is_assignable(
+    "declare global {namespace N {const enum E{A}}}",
+    "'N'",
+    "keyof typeof globalThis"
+  ));
+  for (assignment, expected) in [
+    ("const z=g.y=42", true),
+    ("g.y=42,g.y", true),
+    ("true && (g.y=42)", true),
+    ("if(g.y=42){}", true),
+    ("for(g.y=42;false;){}", true),
+    ("function f(){g.y=42}", false),
+    ("{let g:any={};g.y=42}", false),
+    // TypeScript looks in the immediate block and then the declaring container.
+    ("for(const g of [{} as any]){g.y=42}", true),
+    ("for(const g of [{} as any])g.y=42", false),
+  ] {
+    let code = format!("function g(){{}} {assignment};");
+    assert_eq!(is_assignable(&code, "'y'", "keyof typeof g"), expected, "{code}");
+  }
+  assert!(is_assignable("function g(){} const z=g.y=42;", "typeof g.y", "number"));
+}
+
+#[test]
+fn test_alias_keys_of_intl_constructors() {
+  assert!(is_assignable(
+    "declare global { namespace Intl { interface NumberFormatPartTypeRegistry { custom: never } } }",
+    "'custom'",
+    "Intl.NumberFormatPartTypes"
+  ));
+  for (source, target, expected) in [
+    ("typeof Intl.DateTimeFormat", "(...a:any[])=>any", true),
+    ("'supportedLocalesOf'", "keyof typeof Intl.DateTimeFormat", true),
+    ("typeof Intl.DateTimeFormat", "new(x:number)=>any", false),
+    ("typeof Intl.DisplayNames", "new()=>any", false),
+    ("typeof Intl.Segmenter", "(...a:any[])=>any", false),
+    ("'segment'", "keyof InstanceType<typeof Intl.Segmenter>", true),
+    ("'language'", "keyof InstanceType<typeof Intl.Locale>", true),
+    ("'supportedLocalesOf'", "keyof typeof Intl.Locale", false),
+  ] {
+    assert_eq!(is_assignable("", source, target), expected, "{source} | {target}");
+  }
 }
 
 #[test]
@@ -4661,6 +4967,16 @@ fn test_alias_keys_with_indexed_and_mapped_types() {
     ("", "Uppercase<`a${number}`>", "Uppercase<`${string}${number}`>", true),
     ("", "Capitalize<`${number}a`>", "Capitalize<`${number}${string}`>", true),
     ("", "`a${number}`", "Uppercase<`${string}${number}`>", false),
+    ("", "number & {}", "Record<string,any>", true),
+    ("", "string & {}", "{[key:string]:any}", true),
+    ("", "bigint & {}", "{[key:string]:any}", true),
+    ("", "number & {}", "Record<string,unknown>", false),
+    ("", "number & {}", "Record<number,any>", false),
+    ("", "number & {}", "Record<symbol,any>", false),
+    ("", "(number|string) & {}", "object", false),
+    ("", "(number|null) & {}", "object", false),
+    ("", "NonNullable<number & {}>", "object", false),
+    ("", "NonNullable<number & {x:1}>", "object", true),
     ("", "string & {}", "object", true),
     ("", "bigint & {}", "object", true),
     ("", "number & NonNullable<unknown>", "object", true),

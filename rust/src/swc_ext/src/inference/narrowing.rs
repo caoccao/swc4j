@@ -1535,7 +1535,7 @@ impl<'a> Symbols<'a> {
       return flow;
     };
     let mut params = signature.params.iter();
-    let index = params.position(|param| param.name.as_ref() == Some(&name.sym));
+    let index = params.position(|param| param.name.map(|name| &name.sym) == Some(&name.sym));
     let Some(arg) = index.and_then(|index| call.args.get(index)) else {
       return flow;
     };

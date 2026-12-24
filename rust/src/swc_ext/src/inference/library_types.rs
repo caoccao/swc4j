@@ -119,67 +119,7 @@ pub(crate) fn library_has_value(name: &str) -> bool {
 pub(crate) fn library_type_only(namespace: &str, name: &str) -> bool {
   match namespace {
     "globalThis" => (is_declared(name) || is_library_alias(name)) && type_of_value(name).is_none(),
-    "Intl" => matches!(
-      name,
-      "CollatorConstructor"
-        | "CollatorOptions"
-        | "DateTimeFormatConstructor"
-        | "DateTimeFormatOptions"
-        | "DateTimeFormatPart"
-        | "DateTimeFormatPartTypes"
-        | "DateTimeFormatPartTypesRegistry"
-        | "DateTimeRangeFormatPart"
-        | "DisplayNamesFallback"
-        | "DisplayNamesLanguageDisplay"
-        | "DisplayNamesOptions"
-        | "DisplayNamesType"
-        | "LDMLPluralRule"
-        | "ListFormatLocaleMatcher"
-        | "ListFormatOptions"
-        | "ListFormatStyle"
-        | "ListFormatType"
-        | "LocaleCollationCaseFirst"
-        | "LocaleHourCycleKey"
-        | "LocaleOptions"
-        | "LocalesArgument"
-        | "NumberFormatConstructor"
-        | "NumberFormatOptions"
-        | "NumberFormatOptionsCurrencyDisplay"
-        | "NumberFormatOptionsCurrencyDisplayRegistry"
-        | "NumberFormatOptionsSignDisplay"
-        | "NumberFormatOptionsSignDisplayRegistry"
-        | "NumberFormatOptionsStyle"
-        | "NumberFormatOptionsStyleRegistry"
-        | "NumberFormatOptionsUseGrouping"
-        | "NumberFormatOptionsUseGroupingRegistry"
-        | "NumberFormatPart"
-        | "NumberFormatPartTypeRegistry"
-        | "NumberFormatPartTypes"
-        | "PluralRuleType"
-        | "PluralRulesConstructor"
-        | "PluralRulesOptions"
-        | "RelativeTimeFormatLocaleMatcher"
-        | "RelativeTimeFormatNumeric"
-        | "RelativeTimeFormatOptions"
-        | "RelativeTimeFormatPart"
-        | "RelativeTimeFormatStyle"
-        | "RelativeTimeFormatUnit"
-        | "RelativeTimeFormatUnitSingular"
-        | "ResolvedCollatorOptions"
-        | "ResolvedDateTimeFormatOptions"
-        | "ResolvedDisplayNamesOptions"
-        | "ResolvedListFormatOptions"
-        | "ResolvedNumberFormatOptions"
-        | "ResolvedNumberFormatOptionsUseGrouping"
-        | "ResolvedPluralRulesOptions"
-        | "ResolvedRelativeTimeFormatOptions"
-        | "ResolvedSegmenterOptions"
-        | "SegmentData"
-        | "SegmentIterator"
-        | "SegmenterOptions"
-        | "Segments"
-        | "UnicodeBCP47LocaleIdentifier"
-    ),
+    "Intl" => is_declared(&format!("Intl.{name}")) && !is_declared(&format!("Intl.{name}Constructor")),
     _ => false,
   }
 }
@@ -243,6 +183,11 @@ impl<'a> Symbols<'a> {
         .augmentations
         .get(&id.sym)
         .is_some_and(|items| self.is_unresolved(id) || items.iter().any(|(_, item)| item.id.ctxt == id.ctxt))
+  }
+
+  /// A qualified reference uses the whole library interface, including its additions.
+  pub(super) fn augments_global_interface(&self, key: &crate::symbols::Key) -> bool {
+    is_declared(&key.1) && self.inference.augmentations.contains_key(&key.1) && self.object(key).is_none()
   }
 
   /// The scope around the declarations of the library.
@@ -489,7 +434,7 @@ impl<'a> Symbols<'a> {
         Literal::Boolean(_) => "Boolean",
         Literal::Computed(_) | Literal::Number(_) => "Number",
         Literal::Null | Literal::Undefined | Literal::Void => return None,
-        Literal::String(_) => "String",
+        Literal::String(_) | Literal::Surrogate(_) => "String",
       },
       Type::Number => "Number",
       Type::String | Type::Template(_) => "String",

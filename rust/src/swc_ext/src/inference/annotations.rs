@@ -737,10 +737,18 @@ impl<'a> Symbols<'a> {
       TsEntityName::Ident(id) => return self.type_reference(block, id, args),
       TsEntityName::TsQualifiedName(qualified) => qualified,
     };
+    if self.is_intl_namespace(block, &qualified.left) {
+      let name = format!("Intl.{}", qualified.right.sym);
+      if super::library_declarations::is_declared(&name) {
+        return self.library_type(&name.into(), &args);
+      }
+    }
     if self.is_global_namespace(block, &qualified.left) {
       if let Some(scope) = self.inference.global_scope {
         let key = (scope, qualified.right.sym.clone());
-        if self.inference.exported_types.contains_key(&key) || self.object(&key).is_some() {
+        if !self.augments_global_interface(&key)
+          && (self.inference.exported_types.contains_key(&key) || self.object(&key).is_some())
+        {
           return self.exported_type(&key, args);
         }
       }
@@ -754,6 +762,23 @@ impl<'a> Symbols<'a> {
       return self.property(scope, name).map(Type::fix);
     }
     self.exported_type(&(scope, name.clone()), args)
+  }
+
+  pub(super) fn is_intl_namespace(&self, block: usize, name: &TsEntityName) -> bool {
+    match name {
+      TsEntityName::Ident(id) if id.sym == "Intl" => {
+        let key = self.lookup(block, &id.sym, true);
+        if Self::is_library_name(id) || self.is_unresolved(id) && self.is_global_type(block, &id.sym) {
+          return true;
+        }
+        Some(key.0) == self.inference.global_scope
+          && self
+            .object(&key)
+            .is_some_and(|scope| self.is_unresolved(id) || self.declared_object(id) == Some(scope))
+      }
+      TsEntityName::TsQualifiedName(path) => path.right.sym == "Intl" && self.is_global_namespace(block, &path.left),
+      _ => false,
+    }
   }
 
   pub(super) fn is_global_namespace(&self, block: usize, name: &TsEntityName) -> bool {
@@ -1348,21 +1373,29 @@ impl<'a> Symbols<'a> {
   /// `keyof` an array or a tuple, which also has the names of its methods.
   fn list_keys(&mut self, scope: usize) -> Option<Type> {
     let extra = match self.augmented_list(scope) {
-      Some(array) => self.all_keys(array)?.names,
+      Some(array) => {
+        let keys = self.all_keys(array)?;
+        keys
+          .names
+          .iter()
+          .map(|name| keys.ty(name))
+          .chain(keys.indexes.keys())
+          .collect()
+      }
       None => vec![],
     };
     let shape = self.inference.shapes.get(&scope).filter(|shape| !shape.is_open)?;
     let methods = super::library::LIST_METHODS.iter().copied();
     let methods = methods.filter(|name| !shape.is_readonly || !super::library::is_mutating(name));
     let elements = shape.names.keys().cloned();
-    let names = methods.chain(["length"]).map(Atom::from).chain(elements).chain(extra);
+    let names = methods.chain(["length"]).map(Atom::from).chain(elements);
     let symbols = ["iterator", "unscopables"].map(|name| Type::Unique(UniqueSymbol::WellKnown(name.into())));
     let keys = names.map(|name| match super::library::is_recent(&name) {
       true => Type::Literal(Literal::String(name), Origin::Recent),
       false => Type::string(name),
     });
     let keys = keys.chain([Type::Number]).chain(symbols);
-    Type::union(keys.map(Some))
+    Type::union(keys.map(Some).chain(extra))
   }
 
   /// The generic types of TypeScript itself.
@@ -1407,6 +1440,9 @@ impl<'a> Symbols<'a> {
             Type::Literal(Literal::Null | Literal::Undefined, _) => continue,
             Type::Literal(Literal::Void, _) => self.intersection([Some(ty.clone()), Some(object)]),
             Type::Unknown => Some(object),
+            Type::Branded(primitive, scope) if self.is_empty_object(*scope) && !primitive.is_nullish() => {
+              Some((**primitive).clone())
+            }
             ty => Some(ty.clone()),
           });
         }
@@ -1671,7 +1707,12 @@ impl<'a> Symbols<'a> {
     let mut parts = types.iter().filter(|ty| !matches!(ty, Type::Unknown));
     let first = parts.next();
     let is_limited = parts.any(|ty| first.is_some_and(|first| !first.is_same(ty)));
-    let types: Vec<_> = alternatives.into_iter().map(|parts| self.combine(parts)).collect();
+    // Only a direct intersection such as string & {} keeps the empty object alongside the primitive. Distribution reduces it in each alternative.
+    let preserve_empty = types.len() == 2 && types.iter().all(|ty| !matches!(ty, Type::Union(_) | Type::Branded(..)));
+    let types: Vec<_> = alternatives
+      .into_iter()
+      .map(|parts| self.combine(parts, preserve_empty))
+      .collect();
     Type::union(types).map(|ty| {
       let ty = if is_limited { ty.fix() } else { ty };
       if is_opaque && ty.is_unit() {
@@ -1759,7 +1800,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of all values that have several different types.
-  fn combine(&mut self, mut parts: Vec<Type>) -> Option<Type> {
+  fn combine(&mut self, mut parts: Vec<Type>, preserve_empty: bool) -> Option<Type> {
     // `string & "x"` is `"x"`, and `object & {}` is `{}`.
     let is_primitive = |ty: &Type| {
       matches!(
@@ -1870,7 +1911,9 @@ impl<'a> Symbols<'a> {
         // Not even `{}` has the value of `void`.
         Type::Literal(Literal::Void, _) => Type::Branded(ty.clone().into(), self.empty_object()),
         // `string & {}` stays next to a literal type in a union.
-        Type::BigInt | Type::Number | Type::String => Type::Branded(ty.clone().into(), self.empty_object()),
+        Type::BigInt | Type::Number | Type::String if preserve_empty => {
+          Type::Branded(ty.clone().into(), self.empty_object())
+        }
         ty => ty.clone(),
       });
     }

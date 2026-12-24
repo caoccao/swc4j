@@ -153,7 +153,35 @@ impl<'a> Symbols<'a> {
       })
       .collect();
     self.inference.shapes.get_mut(&scope)?.constructs.clone_from(&functions);
+    for &id in &functions {
+      self.constructor_defaults(id);
+    }
     Some(functions)
+  }
+
+  /// Earlier parameters are available by their resolved bindings inside a default initializer. Only their types inside the constructor count, without the optional undefined of the call site.
+  fn constructor_defaults(&mut self, function: usize) {
+    let signature = &self.inference.functions[function];
+    if signature.type_params.is_some()
+      || !signature
+        .params
+        .iter()
+        .any(|param| param.initializer.is_some() && param.inferred.is_none())
+    {
+      return;
+    }
+    let signature = signature.clone();
+    let outer = std::mem::take(&mut self.inference.initializer_parameters);
+    for (index, param) in signature.params.iter().enumerate() {
+      let ty = self.declaration(|symbols| symbols.parameter_type(&signature, param));
+      if param.initializer.is_some() && param.annotation.is_none() {
+        self.inference.functions[function].params[index].inferred = ty.clone();
+      }
+      if let Some(id) = param.name {
+        self.inference.initializer_parameters.insert(id.to_id(), ty);
+      }
+    }
+    self.inference.initializer_parameters = outer;
   }
 
   /// Resolve each extends clause in the derived scope and bind its arguments in the base scope.
@@ -204,7 +232,7 @@ impl<'a> Symbols<'a> {
       }
       Type::Object(scope) => match self.collection_type(ty) {
         Some(library) => self.library_object(&library)?,
-        None => *scope,
+        None => self.augmented_list(*scope).unwrap_or(*scope),
       },
       // The signatures of these are not known.
       Type::Branded(..) | Type::Other | Type::Parameter(_) => return None,
@@ -277,19 +305,25 @@ impl<'a> Symbols<'a> {
       // of that parameter can accept an argument outside its constraint.
       let from = self.inference.functions[*signature].clone();
       let to = self.inference.functions[*expected].clone();
-      if from.class.is_some()
+      if let Some(class) = from.class
         && to.type_params.is_none()
         && let Some(params) = from.type_params
       {
+        // Follow inherited type arguments without erasing the identity of the derived parameters.
+        let scope = self.parameter_scope(from.block, params);
+        let scope = match from.inherited {
+          Some(base) => self.constructor_scope(class, scope, base)?,
+          None => scope,
+        };
         for (param, required) in from.params.iter().zip(&to.params) {
           if !param.is_rest
             && !required.is_rest
-            && let Some(TsType::TsTypeRef(reference)) = param.annotation
-            && let Some(name) = reference.type_name.as_ident()
+            && let Some(annotation) = param.annotation
+            && let Some(Type::Parameter(name)) = self.type_of(scope, annotation)
             && let Some(constraint) = params
               .params
               .iter()
-              .find(|ty| ty.name.to_id() == name.to_id())
+              .find(|ty| ty.name.to_id() == name)
               .and_then(|ty| ty.constraint.as_deref())
             && let Some(limit) = self.type_of(from.block, constraint)
             && let Some(argument) = self.parameter_type(&to, required)
@@ -375,12 +409,17 @@ impl<'a> Symbols<'a> {
       _ => scope,
     };
     let result = signature.class.map(|class| self.instance(class, args));
-    Some(self.inference.add_signature(Signature {
+    let constructor = signature.class.is_some();
+    let function = self.inference.add_signature(Signature {
       block: scope,
       result,
       type_params: None,
       ..signature
-    }))
+    });
+    if constructor {
+      self.constructor_defaults(function);
+    }
+    Some(function)
   }
 
   /// The type `ReturnType<F>` or `InstanceType<F>`, which belongs to the last one of several signatures.
@@ -625,7 +664,7 @@ impl<'a> Symbols<'a> {
     let param = match &predicate.param_name {
       TsThisTypeOrIdent::Ident(id) => {
         let mut params = signature.params.iter();
-        Some(params.position(|param| param.name.as_ref() == Some(&id.sym))?)
+        Some(params.position(|param| param.name.map(|name| &name.sym) == Some(&id.sym))?)
       }
       TsThisTypeOrIdent::TsThisType(_) => None,
     };
@@ -657,7 +696,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type that a signature asks of `this`. The inner option is an unknown type.
-  fn receiver(&mut self, signature: &Signature<'a>) -> Option<Option<Type>> {
+  pub(super) fn receiver(&mut self, signature: &Signature<'a>) -> Option<Option<Type>> {
     Some(match signature.receiver? {
       Some(annotation) => self.type_of(signature.block, annotation),
       None => Some(Type::Any),
@@ -713,7 +752,7 @@ impl<'a> Symbols<'a> {
   }
 
   fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
-    if let Some(ty) = &param.bound_rest {
+    if let Some(ty) = &param.inferred {
       return Some(ty.clone());
     }
     match param.annotation {

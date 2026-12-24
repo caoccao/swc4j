@@ -142,7 +142,9 @@ impl<'a> Symbols<'a> {
     context: &Context,
   ) -> Option<Type> {
     let args = call.args.as_slice();
-    if name == "Array" {
+    if name == "Array"
+      || name.starts_with("Intl.") && super::library_declarations::is_declared(&format!("{name}Constructor"))
+    {
       return self.new_global(block, name, args, call.type_args.as_deref());
     }
     if args.iter().any(|arg| arg.spread.is_some()) {
@@ -695,23 +697,36 @@ impl<'a> Symbols<'a> {
       ("Date", None, _) => self.library_type(&"Date".into(), &[]),
       ("Map", None, []) => Some(self.map_type(Some(Type::Any), Some(Type::Any))),
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
-      ("Map", None, [ExprOrSpread { spread: None, expr }]) => {
-        // The place is for pairs of any keys and values.
+      ("Map" | "WeakMap", None, [ExprOrSpread { spread: None, expr }]) => {
+        // Both constructors give array literals a context of key-value pairs.
         let entry = self.shape(Shape::tuple([Some(Type::Any), Some(Type::Any)]));
         let expected = self.shape(Shape::array(Some(entry)));
         let entries = self.initializer(block, expr, Some(Some(expected)))?;
-        if entries.is_nullish() {
-          return Some(self.map_type(Some(Type::Unknown), Some(Type::Unknown)));
+        let entry = if entries.is_nullish() {
+          Type::never()
+        } else {
+          self.element(&entries)?
+        };
+        let [key, value] = if entry.is_never() {
+          // No inference candidates. Only the optional WeakMap overload has a default value type.
+          match name {
+            "WeakMap" => [
+              Some(Type::NonPrimitive),
+              Some(if entries.is_nullish() { Type::Any } else { Type::Unknown }),
+            ],
+            _ => [Some(Type::Unknown), Some(Type::Unknown)],
+          }
+        } else {
+          ["0", "1"].map(|index| {
+            let ty = self.member(&entry, &index.into())?.widen();
+            has_one_base(&ty).then_some(ty)
+          })
+        };
+        if name == "WeakMap" {
+          self.library_type(&"WeakMap".into(), &[key, value])
+        } else {
+          Some(self.map_type(key, value))
         }
-        let entry = self.element(&entries)?;
-        if entry.is_never() {
-          return Some(self.map_type(Some(Type::Unknown), Some(Type::Unknown)));
-        }
-        let [key, value] = ["0", "1"].map(|index| {
-          let ty = self.member(&entry, &index.into())?.widen();
-          has_one_base(&ty).then_some(ty)
-        });
-        Some(self.map_type(key, value))
       }
       ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Unknown)))),
       ("Set", Some([element]), _) => Some(self.shape(Shape::set(element.clone()))),

@@ -26,7 +26,7 @@
 //!
 //! `~` is in front of the names that later versions of the library add. They might exist.
 //!
-//! The table includes the value names of `Intl`. Its option types have no runtime representation.
+//! Qualified declarations are scoped to their namespace. In particular, the constructors of Intl are not globals.
 
 pub(super) const LIBRARY: &str = r#"
 type ArrayBufferLike = ArrayBuffer | SharedArrayBuffer
@@ -675,9 +675,254 @@ Math
   @toStringTag: string
 
 Intl
-  Collator DateTimeFormat DisplayNames ListFormat Locale NumberFormat PluralRules RelativeTimeFormat Segmenter: new (...args: any[]) => object
+  Collator: Intl.CollatorConstructor
+  DateTimeFormat: Intl.DateTimeFormatConstructor
+  DisplayNames: Intl.DisplayNamesConstructor
+  ListFormat: Intl.ListFormatConstructor
+  Locale: Intl.LocaleConstructor
+  NumberFormat: Intl.NumberFormatConstructor
+  PluralRules: Intl.PluralRulesConstructor
+  RelativeTimeFormat: Intl.RelativeTimeFormatConstructor
+  Segmenter: Intl.SegmenterConstructor
   getCanonicalLocales(locales?: string | readonly string[]): string[]
   supportedValuesOf(key: string): string[]
+
+type Intl.UnicodeBCP47LocaleIdentifier = string
+type Intl.LocalesArgument = string | Intl.Locale | readonly (string | Intl.Locale)[] | undefined
+type Intl.LDMLPluralRule = "zero" | "one" | "two" | "few" | "many" | "other"
+type Intl.PluralRuleType = "cardinal" | "ordinal"
+type Intl.RelativeTimeFormatUnitSingular = "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second"
+type Intl.RelativeTimeFormatUnit = Intl.RelativeTimeFormatUnitSingular | "years" | "quarters" | "months" | "weeks" | "days" | "hours" | "minutes" | "seconds"
+Intl.NumberFormatPartTypeRegistry
+  currency decimal exponentInteger exponentMinusSign exponentSeparator fraction group infinity integer literal minusSign nan percent percentSign plusSign unit compact unknown: never
+type Intl.NumberFormatPartTypes = keyof Intl.NumberFormatPartTypeRegistry
+Intl.DateTimeFormatPartTypesRegistry
+  day dayPeriod era hour literal minute month second timeZoneName weekday year fractionalSecond: any
+  unknown: never
+type Intl.DateTimeFormatPartTypes = keyof Intl.DateTimeFormatPartTypesRegistry
+type Intl.LocaleHourCycleKey = "h11" | "h12" | "h23" | "h24"
+type Intl.LocaleCollationCaseFirst = "upper" | "lower" | "false"
+type Intl.DisplayNamesFallback = "code" | "none"
+type Intl.DisplayNamesType = "language" | "region" | "script" | "currency" | "calendar" | "dateTimeField"
+type Intl.DisplayNamesLanguageDisplay = "dialect" | "standard"
+type Intl.ListFormatType = "conjunction" | "disjunction" | "unit"
+type Intl.ListFormatStyle = "long" | "short" | "narrow"
+type Intl.RelativeTimeFormatStyle = "long" | "short" | "narrow"
+type Intl.RelativeTimeFormatNumeric = "always" | "auto"
+type Intl.ListFormatLocaleMatcher = "lookup" | "best fit"
+type Intl.RelativeTimeFormatLocaleMatcher = "lookup" | "best fit"
+Intl.NumberFormatOptionsCurrencyDisplayRegistry
+  code symbol name narrowSymbol: never
+type Intl.NumberFormatOptionsCurrencyDisplay = keyof Intl.NumberFormatOptionsCurrencyDisplayRegistry
+Intl.NumberFormatOptionsStyleRegistry
+  decimal percent currency unit: never
+type Intl.NumberFormatOptionsStyle = keyof Intl.NumberFormatOptionsStyleRegistry
+Intl.NumberFormatOptionsSignDisplayRegistry
+  auto never always exceptZero: never
+type Intl.NumberFormatOptionsSignDisplay = keyof Intl.NumberFormatOptionsSignDisplayRegistry
+Intl.NumberFormatOptionsUseGroupingRegistry
+type Intl.NumberFormatOptionsUseGrouping = {} extends Intl.NumberFormatOptionsUseGroupingRegistry ? boolean : keyof Intl.NumberFormatOptionsUseGroupingRegistry | "true" | "false" | boolean
+type Intl.ResolvedNumberFormatOptionsUseGrouping = {} extends Intl.NumberFormatOptionsUseGroupingRegistry ? boolean : keyof Intl.NumberFormatOptionsUseGroupingRegistry | false
+
+Intl.CollatorConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.CollatorOptions): Self
+  (locales?: Intl.LocalesArgument, options?: Intl.CollatorOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: Intl.CollatorOptions): string[]
+Intl.DateTimeFormatConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions): Self
+  (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions): string[]
+  prototype: Self
+Intl.DisplayNamesConstructor
+  new (locales: Intl.LocalesArgument, options: Intl.DisplayNamesOptions): Self
+  supportedLocalesOf(locales?: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+  prototype: Self
+Intl.ListFormatConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.ListFormatOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+  prototype: Self
+Intl.LocaleConstructor
+  new (tag: string | Intl.Locale, options?: Intl.LocaleOptions): Self
+Intl.NumberFormatConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions): Self
+  (locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: Intl.NumberFormatOptions): string[]
+  prototype: Self
+Intl.PluralRulesConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.PluralRulesOptions): Self
+  (locales?: Intl.LocalesArgument, options?: Intl.PluralRulesOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+Intl.RelativeTimeFormatConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.RelativeTimeFormatOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+Intl.SegmenterConstructor
+  new (locales?: Intl.LocalesArgument, options?: Intl.SegmenterOptions): Self
+  supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+  prototype: Self
+
+Intl.CollatorOptions
+  usage?: "sort" | "search"
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  numeric ignorePunctuation?: boolean
+  caseFirst?: Intl.LocaleCollationCaseFirst
+  sensitivity?: "base" | "accent" | "case" | "variant"
+  collation?: "big5han" | "compat" | "dict" | "direct" | "ducet" | "emoji" | "eor" | "gb2312" | "phonebk" | "phonetic" | "pinyin" | "reformed" | "searchjl" | "stroke" | "trad" | "unihan" | "zhuyin"
+Intl.ResolvedCollatorOptions
+  locale usage sensitivity collation caseFirst: string
+  ignorePunctuation numeric: boolean
+Intl.DateTimeFormatOptions
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  weekday era dayPeriod?: Intl.ListFormatStyle
+  year day hour minute second?: "numeric" | "2-digit"
+  month?: "numeric" | "2-digit" | Intl.ListFormatStyle
+  timeZoneName?: "short" | "long" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric"
+  formatMatcher?: "best fit" | "basic"
+  hour12?: boolean
+  timeZone calendar numberingSystem?: string
+  dateStyle timeStyle?: "full" | "long" | "medium" | "short"
+  hourCycle?: Intl.LocaleHourCycleKey
+  fractionalSecondDigits?: 1 | 2 | 3
+Intl.ResolvedDateTimeFormatOptions
+  locale calendar numberingSystem timeZone: string
+  hour12?: boolean
+  weekday era year month day hour minute second timeZoneName?: string
+  formatMatcher?: "best fit" | "basic"
+  dateStyle timeStyle?: "full" | "long" | "medium" | "short"
+  hourCycle?: Intl.LocaleHourCycleKey
+  dayPeriod?: Intl.ListFormatStyle
+  fractionalSecondDigits?: 1 | 2 | 3
+Intl.DateTimeFormatPart
+  type: Intl.DateTimeFormatPartTypes
+  value: string
+Intl.DateTimeRangeFormatPart : Intl.DateTimeFormatPart
+  source: "startRange" | "endRange" | "shared"
+Intl.ResolvedDisplayNamesOptions
+  locale: string
+  style: Intl.RelativeTimeFormatStyle
+  type: Intl.DisplayNamesType
+  fallback: Intl.DisplayNamesFallback
+  languageDisplay?: Intl.DisplayNamesLanguageDisplay
+Intl.ListFormatOptions
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  type?: Intl.ListFormatType
+  style?: Intl.ListFormatStyle
+Intl.ResolvedListFormatOptions
+  locale: string
+  type: Intl.ListFormatType
+  style: Intl.ListFormatStyle
+Intl.LocaleOptions
+  baseName calendar collation language numberingSystem region script?: string
+  caseFirst?: Intl.LocaleCollationCaseFirst
+  hourCycle?: Intl.LocaleHourCycleKey
+  numeric?: boolean
+Intl.NumberFormatOptions
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  style?: Intl.NumberFormatOptionsStyle
+  currency numberingSystem unit?: string
+  currencyDisplay?: Intl.NumberFormatOptionsCurrencyDisplay
+  useGrouping?: Intl.NumberFormatOptionsUseGrouping
+  minimumIntegerDigits minimumFractionDigits maximumFractionDigits minimumSignificantDigits maximumSignificantDigits?: number
+  compactDisplay?: "short" | "long"
+  notation?: "standard" | "scientific" | "engineering" | "compact"
+  signDisplay?: Intl.NumberFormatOptionsSignDisplay
+  unitDisplay?: Intl.ListFormatStyle
+  currencySign?: "standard" | "accounting"
+Intl.ResolvedNumberFormatOptions
+  locale numberingSystem: string
+  style: Intl.NumberFormatOptionsStyle
+  currency unit?: string
+  currencyDisplay?: Intl.NumberFormatOptionsCurrencyDisplay
+  minimumIntegerDigits: number
+  minimumFractionDigits maximumFractionDigits minimumSignificantDigits maximumSignificantDigits?: number
+  useGrouping: Intl.ResolvedNumberFormatOptionsUseGrouping
+  compactDisplay?: "short" | "long"
+  notation: "standard" | "scientific" | "engineering" | "compact"
+  signDisplay: Intl.NumberFormatOptionsSignDisplay
+  unitDisplay?: Intl.ListFormatStyle
+  currencySign?: "standard" | "accounting"
+Intl.NumberFormatPart
+  type: Intl.NumberFormatPartTypes
+  value: string
+Intl.PluralRulesOptions
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  type?: Intl.PluralRuleType
+  minimumIntegerDigits minimumFractionDigits maximumFractionDigits minimumSignificantDigits maximumSignificantDigits?: number
+Intl.ResolvedPluralRulesOptions
+  locale: string
+  pluralCategories: Intl.LDMLPluralRule[]
+  type: Intl.PluralRuleType
+  minimumIntegerDigits minimumFractionDigits maximumFractionDigits: number
+  minimumSignificantDigits maximumSignificantDigits?: number
+Intl.RelativeTimeFormatOptions
+  localeMatcher?: Intl.RelativeTimeFormatLocaleMatcher
+  numeric?: Intl.RelativeTimeFormatNumeric
+  style?: Intl.RelativeTimeFormatStyle
+Intl.ResolvedRelativeTimeFormatOptions
+  locale numberingSystem: string
+  numeric: Intl.RelativeTimeFormatNumeric
+  style: Intl.RelativeTimeFormatStyle
+type Intl.RelativeTimeFormatPart = {type: "literal", value: string} | {type: Exclude<Intl.NumberFormatPartTypes, "literal">, value: string, unit: Intl.RelativeTimeFormatUnitSingular}
+Intl.SegmenterOptions
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+  granularity?: "grapheme" | "word" | "sentence"
+Intl.ResolvedSegmenterOptions
+  locale: string
+  granularity: "grapheme" | "word" | "sentence"
+Intl.SegmentIterator<T> : IteratorObject<T, BuiltinIteratorReturn, unknown>
+  @iterator(): Intl.SegmentIterator<T>
+
+Intl.Collator
+  compare(a: string, b: string): number
+  resolvedOptions(): Intl.ResolvedCollatorOptions
+Intl.DateTimeFormat
+  format(date?: Date | number): string
+  formatToParts(date?: Date | number): Intl.DateTimeFormatPart[]
+  formatRange(a: Date | number | bigint, b: Date | number | bigint): string
+  formatRangeToParts(a: Date | number | bigint, b: Date | number | bigint): Intl.DateTimeRangeFormatPart[]
+  resolvedOptions(): Intl.ResolvedDateTimeFormatOptions
+Intl.DisplayNamesOptions
+  type: Intl.DisplayNamesType
+  style?: Intl.ListFormatStyle
+  fallback?: Intl.DisplayNamesFallback
+  languageDisplay?: Intl.DisplayNamesLanguageDisplay
+  localeMatcher?: Intl.ListFormatLocaleMatcher
+Intl.DisplayNames
+  of(code: string): string | undefined
+  resolvedOptions(): Intl.ResolvedDisplayNamesOptions
+Intl.ListFormat
+  format(list: Iterable<string>): string
+  formatToParts(list: Iterable<string>): {type: "element" | "literal", value: string}[]
+  resolvedOptions(): Intl.ResolvedListFormatOptions
+Intl.Locale
+  baseName language: string
+  calendar collation numberingSystem region script?: string
+  hourCycle?: Intl.LocaleHourCycleKey
+  caseFirst?: Intl.LocaleCollationCaseFirst
+  numeric?: boolean
+  maximize minimize(): Intl.Locale
+  toString(): string
+Intl.NumberFormat
+  format(value: number | bigint): string
+  formatToParts(value?: number | bigint): Intl.NumberFormatPart[]
+  resolvedOptions(): Intl.ResolvedNumberFormatOptions
+Intl.PluralRules
+  select(n: number): Intl.LDMLPluralRule
+  resolvedOptions(): Intl.ResolvedPluralRulesOptions
+Intl.RelativeTimeFormat
+  format(value: number, unit: Intl.RelativeTimeFormatUnit): string
+  formatToParts(value: number, unit: Intl.RelativeTimeFormatUnit): Intl.RelativeTimeFormatPart[]
+  resolvedOptions(): Intl.ResolvedRelativeTimeFormatOptions
+Intl.Segmenter
+  segment(input: string): Intl.Segments
+  resolvedOptions(): Intl.ResolvedSegmenterOptions
+Intl.Segments
+  containing(index?: number): Intl.SegmentData | undefined
+  @iterator(): Intl.SegmentIterator<Intl.SegmentData>
+Intl.SegmentData
+  segment input: string
+  index: number
+  isWordLike?: boolean
+
 Reflect
   apply<T, A extends readonly any[], R>(a: (this: T, ...a: A) => R, b: T, c: Readonly<A>): R
   apply(a: Function, b: any, c: ArrayLike<any>): any

@@ -162,8 +162,10 @@ impl<'a> Symbols<'a> {
       };
       if result == Some(false)
         && !primitive.is_nullish()
-        && matches!(declared, Type::Object(_))
+        && let Type::Object(target) = declared
         && self.has_nothing(*scope)?
+        // The intersection is still an object for the permissive string index signature.
+        && !self.has_any_string_index(target)?
       {
         return result;
       }
@@ -973,18 +975,26 @@ impl<'a> Symbols<'a> {
   /// The type of a property of an object that surely exists, or that the object declares as an optional one.
   pub(super) fn declared_property(&mut self, scope: usize, name: &Atom) -> Property {
     match self.explicit_property(scope, name) {
-      Property::Missing if is_object_member(name) => Property::Known(self.object_member(name)),
-      Property::Missing if self.inference.augmentations.contains_key(&Atom::from("Object")) => {
-        let Some(object) = self
-          .library_interface("Object", &[])
-          .and_then(|library| self.library_object(&library))
-        else {
-          return Property::Unknown;
-        };
-        self.explicit_property(object, name)
-      }
+      Property::Missing => self.inherited_object_property(name),
       property => property,
     }
+  }
+
+  /// A property inherited from Object in both indexed access and structural comparisons.
+  pub(super) fn inherited_object_property(&mut self, name: &Atom) -> Property {
+    if is_object_member(name) {
+      return Property::Known(self.object_member(name));
+    }
+    if !self.inference.augmentations.contains_key(&Atom::from("Object")) {
+      return Property::Missing;
+    }
+    let Some(object) = self
+      .library_interface("Object", &[])
+      .and_then(|library| self.library_object(&library))
+    else {
+      return Property::Unknown;
+    };
+    self.explicit_property(object, name)
   }
 
   /// The names of the properties that tell the members of a union apart. TypeScript only looks at the ones whose types

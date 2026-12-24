@@ -26,7 +26,7 @@ use swc_ecma_visit::VisitMutWith;
 use super::class::{ClassValue, method, private_ident};
 use super::expressions::{assign, call, computed, declare, literal_key, sequence, static_block, this, without_name};
 use super::legacy_scopes::{OuterNames, can_move, function, member_decorators, param_decorators, use_name};
-use super::scan::{OuterCode, PrivateReferences, declared_private_names, mentions};
+use super::scan::{OuterCode, PrivateReferences, declared_private_names, depends_on_strict_mode, mentions};
 use super::suspended::constant_object;
 use super::transform::Classes;
 
@@ -67,6 +67,25 @@ impl LegacyCalls {
       };
       exprs.push(assign(variable.clone(), thunk.into()));
       self.keys.push(variable);
+    }
+  }
+
+  /// Decorators that remain outside the class still have its strict semantics. Keep the surrounding lexical bindings and evaluation order.
+  fn preserve_strict_mode(&mut self) {
+    let members = self.members.iter_mut().flat_map(member_decorators);
+    let params = self.class.iter_mut().flat_map(param_decorators);
+    for decorator in members.chain(params) {
+      if depends_on_strict_mode(decorator) {
+        let code = OuterCode::of(decorator);
+        if !code.awaits && !code.yields {
+          *decorator = super::function::Around {
+            arg: None,
+            is_strict: true,
+            stmts: vec![decorator.take().into_return_stmt().into()],
+          }
+          .into_call();
+        }
+      }
     }
   }
 
@@ -252,7 +271,10 @@ impl Classes {
   }
 
   /// Decorates a declared class in the statements after it.
-  pub fn decorate_declaration(&mut self, class: &mut Class, id: &Ident, calls: LegacyCalls) {
+  pub fn decorate_declaration(&mut self, class: &mut Class, id: &Ident, mut calls: LegacyCalls) {
+    if !self.is_module {
+      calls.preserve_strict_mode();
+    }
     let id = Ident {
       span: DUMMY_SP,
       ..id.clone()
@@ -305,6 +327,9 @@ impl Classes {
     }
     if let Some(name) = &value.ident {
       calls.defer_decorators(name, &id, &mut exprs);
+    }
+    if !self.is_module {
+      calls.preserve_strict_mode();
     }
     // Only the code in the class can use its name, which stands for the original class.
     let original = value.ident.filter(|name| calls.mention(name)).map(|name| {

@@ -45,6 +45,7 @@ pub(crate) use declarations::{
   parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::Graph;
+pub(crate) use library_declarations::is_namespace as is_library_namespace;
 pub(crate) use library_types::{is_library_alias, library_has_value, library_type, library_type_only, library_value};
 pub(crate) use members::{find_members, last_assignments};
 pub(crate) use metadata::{NameKind, RuntimeType};

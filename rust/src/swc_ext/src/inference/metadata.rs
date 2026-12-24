@@ -75,6 +75,8 @@ impl RuntimeType {
 pub(crate) enum NameKind {
   /// A class of the program. Its name is also a value, unless the class is only declared.
   Class { is_ambient: bool },
+  /// A constructor reached through the global namespace is serialized as Function.
+  Function,
   /// Something that TypeScript itself declares.
   Global,
   /// An alias, an interface, an enum or a type parameter. A namespace can also export a variable with the name.
@@ -120,7 +122,18 @@ impl<'a> Symbols<'a> {
   /// What the name of a type refers to in a namespace.
   pub(crate) fn name_kind(&mut self, block: usize, name: &'a TsEntityName) -> NameKind {
     let kind = self.nested(|symbols| Some(symbols.nested_name_kind(block, name)));
-    kind.unwrap_or(NameKind::Unknown)
+    let root = entity_root(name);
+    match kind.unwrap_or(NameKind::Unknown) {
+      NameKind::Class { .. }
+        if !name.is_ident()
+          && root.sym == "globalThis"
+          && self.is_unresolved(root)
+          && self.is_global_type(block, &root.sym) =>
+      {
+        NameKind::Function
+      }
+      kind => kind,
+    }
   }
 
   fn nested_name_kind(&mut self, block: usize, name: &'a TsEntityName) -> NameKind {
@@ -158,9 +171,20 @@ impl<'a> Symbols<'a> {
         }
       }
       TsEntityName::TsQualifiedName(qualified) => {
+        if self.is_intl_namespace(block, &qualified.left) {
+          let name = &qualified.right.sym;
+          if super::library_types::library_type_only("Intl", name) {
+            return NameKind::Type { variable: None };
+          }
+          if super::library_declarations::is_declared(&format!("Intl.{name}Constructor")) {
+            return NameKind::Class { is_ambient: false };
+          }
+        }
         if self.is_global_namespace(block, &qualified.left) {
           if let Some(scope) = self.inference.global_scope
-            && let Some(kind) = self.exported_kind(&(scope, qualified.right.sym.clone()))
+            && let key = (scope, qualified.right.sym.clone())
+            && !self.augments_global_interface(&key)
+            && let Some(kind) = self.exported_kind(&key)
           {
             return kind;
           }
@@ -454,17 +478,13 @@ impl<'a> Symbols<'a> {
         Literal::Boolean(_) => RuntimeType::Boolean,
         Literal::Computed(_) | Literal::Number(_) => RuntimeType::Number,
         Literal::Null | Literal::Undefined | Literal::Void => RuntimeType::Void,
-        Literal::String(_) => RuntimeType::String,
+        Literal::String(_) | Literal::Surrogate(_) => RuntimeType::String,
       },
       Type::Number => RuntimeType::Number,
       Type::Object(scope) => {
         let shape = self.inference.shapes.get(scope);
         if shape.is_some_and(Shape::is_list) {
-          if let Some(array) = self.augmented_list(*scope)
-            && !self
-              .signatures_of(&Type::Object(array), SignatureKind::Call)?
-              .is_empty()
-          {
+          if !self.signatures_of(ty, SignatureKind::Call)?.is_empty() {
             RuntimeType::Function
           } else {
             RuntimeType::Array

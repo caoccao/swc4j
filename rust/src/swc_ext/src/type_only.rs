@@ -87,6 +87,7 @@ pub(crate) fn is_instantiated_namespace(ts_module: &TsModuleDecl) -> bool {
 fn declares_value(decl: &Decl) -> bool {
   match decl {
     Decl::TsInterface(_) | Decl::TsTypeAlias(_) => false,
+    Decl::TsEnum(enumeration) => !enumeration.is_const,
     Decl::TsModule(namespace) => namespace.body.as_ref().is_some_and(is_instantiated_namespace_body),
     _ => true,
   }

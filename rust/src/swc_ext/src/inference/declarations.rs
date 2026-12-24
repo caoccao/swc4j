@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use swc_atoms::Atom;
+use swc_atoms::{Atom, Wtf8Atom, wtf8::Wtf8Buf};
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
 use swc_ecma_utils::number::JsNumber;
@@ -159,9 +159,9 @@ impl<'a> FunctionBody<'a> {
 #[derive(Clone)]
 pub(crate) struct Parameter<'a> {
   pub initializer: Option<&'a Expr>,
-  /// The remainder of a tuple after partial application.
-  pub bound_rest: Option<Type>,
-  pub name: Option<Atom>,
+  /// The type inferred from a constructor default or the rest tuple after partial application.
+  pub inferred: Option<Type>,
+  pub name: Option<&'a Ident>,
   pub annotation: Option<&'a TsType>,
   pub is_optional: bool,
   pub is_rest: bool,
@@ -175,10 +175,10 @@ impl<'a> Parameter<'a> {
       _ => (None, false),
     };
     Self {
-      name: name.map(|id| id.sym.clone()),
+      name: name.map(|id| &id.id),
       annotation: pattern_annotation(pat),
       initializer: pat.as_assign().map(|assign| &*assign.right),
-      bound_rest: None,
+      inferred: None,
       is_optional,
       is_rest: pat.is_rest(),
     }
@@ -195,13 +195,13 @@ impl<'a> Parameter<'a> {
     };
     let annotation = id.and_then(|id| id.type_ann.as_ref());
     Self {
-      name: id.map(|id| id.sym.clone()),
+      name: id.map(|id| &id.id),
       annotation: annotation.map(|annotation| &*annotation.type_ann),
       initializer: param
         .as_ts_param_prop()
         .and_then(|param| param.param.as_assign())
         .map(|assign| &*assign.right),
-      bound_rest: None,
+      inferred: None,
       is_optional,
       is_rest: false,
     }
@@ -215,10 +215,10 @@ impl<'a> Parameter<'a> {
       TsFnParam::Rest(pat) => (None, &pat.type_ann),
     };
     Self {
-      name: id.map(|id| id.sym.clone()),
+      name: id.map(|id| &id.id),
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
       initializer: None,
-      bound_rest: None,
+      inferred: None,
       is_optional: id.is_some_and(|id| id.optional),
       is_rest: param.is_rest(),
     }
@@ -250,7 +250,7 @@ impl<'a> Signature<'a> {
   pub fn with_params(mut self, params: &'a [TsFnParam]) -> Self {
     for param in params {
       let param = Parameter::of_type(param);
-      if param.name.as_ref().is_some_and(|name| name == "this") {
+      if param.name.is_some_and(|name| name.sym == "this") {
         self.receiver = Some(param.annotation);
       } else {
         self.params.push(param);
@@ -657,7 +657,9 @@ pub(crate) struct AliasOrigin {
 pub(crate) struct Inference<'a> {
   /// Interfaces added to this file's view of the standard library.
   pub augmentations: HashMap<Atom, Vec<(usize, &'a TsInterfaceDecl)>>,
-  /// Only global functions and var declarations are properties of the global object.
+  /// Names available while inferring the next constructor parameter's default.
+  pub(super) initializer_parameters: HashMap<Id, Option<Type>>,
+  /// Global functions, instantiated namespaces and var declarations are properties of the global object.
   pub global_properties: HashSet<Atom>,
   pub global_scope: Option<usize>,
   pub classes: HashMap<usize, (usize, &'a Class)>,
@@ -1785,8 +1787,9 @@ impl<'a> Symbols<'a> {
         return Property::Known(ty);
       }
     }
-    if super::library::is_object_member(name) {
-      Property::Known(self.object_member(name))
+    let inherited = self.inherited_object_property(name);
+    if !matches!(inherited, Property::Missing) {
+      inherited
     } else if !self.inference.library_objects.is_empty() && self.is_recent_member(visited, name) {
       Property::Unknown
     } else if is_closed {
@@ -2237,7 +2240,10 @@ impl<'a> Symbols<'a> {
       return None;
     };
     match value {
+      // TypeScript prints either signed zero as the numeric literal 0.
+      Literal::Number(value) if value.0 == 0.0 => Some(0.0.into()),
       Literal::Number(value) if value.0.is_finite() => Some(value.0.into()),
+      Literal::Surrogate(text) => Some(Str::from(text.clone()).into()),
       Literal::String(text) => Some(Str::from(text.clone()).into()),
       _ => None,
     }
@@ -2315,7 +2321,7 @@ impl<'a> Symbols<'a> {
     let mut value = match expr.unwrap_parens() {
       Expr::Ident(id) => self.fold_name(block, id)?,
       Expr::Lit(Lit::Num(value)) => Literal::number(value.value),
-      Expr::Lit(Lit::Str(value)) => Literal::String(value.value.as_str()?.into()),
+      Expr::Lit(Lit::Str(value)) => string_literal(value.value.clone()),
       expr @ Expr::Member(_) => match self.expression_type(block, expr)? {
         Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => value,
         _ => return None,
@@ -2323,9 +2329,9 @@ impl<'a> Symbols<'a> {
       Expr::Tpl(template) => {
         let mut parts = vec![];
         for (index, quasi) in template.quasis.iter().enumerate() {
-          parts.push(quasi.cooked.as_ref()?.as_str()?.into());
+          parts.push(quasi.cooked.clone()?);
           if let Some(expr) = template.exprs.get(index) {
-            parts.push(self.nested(|symbols| symbols.fold(block, expr))?.text()?);
+            parts.push(literal_text(self.nested(|symbols| symbols.fold(block, expr))?)?);
           }
         }
         concatenate(parts)?
@@ -2361,6 +2367,12 @@ impl<'a> Symbols<'a> {
       }
       .filter(|_| self.is_unresolved(id));
     };
+    if matches!(self.inference.bindings.get(&id), Some(Binding::Alias(..))) {
+      return match self.declared(&id)? {
+        Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => Some(value),
+        _ => None,
+      };
+    }
     if let Some(value) = self.inference.folded.get(&id) {
       return value.clone();
     }
@@ -2514,7 +2526,7 @@ impl<'a> Symbols<'a> {
         type_ann: Some(annotation),
         ..
       })) => {
-        if Some(&tested.sym) != param.name.as_ref() {
+        if Some(&tested.sym) != param.name.map(|id| &id.sym) {
           return Some((index, None));
         }
         if signature.type_params.is_some() {
@@ -2661,7 +2673,7 @@ pub(crate) fn pattern_annotation(pat: &Pat) -> Option<&TsType> {
 fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
   let (Literal::Number(left), Literal::Number(right)) = (&left, &right) else {
     return if op == BinaryOp::Add {
-      concatenate([left.text()?, right.text()?])
+      concatenate([literal_text(left)?, literal_text(right)?])
     } else {
       None
     };
@@ -2685,15 +2697,29 @@ fn binary(op: BinaryOp, left: Literal, right: Literal) -> Option<Literal> {
   Some(Literal::number(*value))
 }
 
-fn concatenate(parts: impl IntoIterator<Item = Atom>) -> Option<Literal> {
-  let mut text = String::new();
+fn literal_text(value: Literal) -> Option<Wtf8Atom> {
+  match value {
+    Literal::Surrogate(text) => Some(text),
+    value => Some(value.text()?.into()),
+  }
+}
+
+fn string_literal(value: Wtf8Atom) -> Literal {
+  match value.as_str() {
+    Some(text) => Literal::String(text.into()),
+    None => Literal::Surrogate(value),
+  }
+}
+
+fn concatenate(parts: impl IntoIterator<Item = Wtf8Atom>) -> Option<Literal> {
+  let mut text = Wtf8Buf::new();
   for part in parts {
-    text.push_str(&part);
+    text.push_wtf8(&part);
     if text.len() > MAX_KEY_LENGTH {
       return None;
     }
   }
-  Some(Literal::String(text.into()))
+  Some(string_literal(text.into()))
 }
 
 /// The names of a variable declaration in the order of the code.

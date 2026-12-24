@@ -159,14 +159,18 @@ function _readName(read, globalName) {
   try {
     return read();
   } catch (error) {
-    if (globalThis !== void 0 && globalName in globalThis) {
+    let global;
+    try {
+      global = globalThis;
+    } catch {}
+    if (global !== null && (typeof global === "object" || typeof global === "function") && globalName in global) {
       throw error;
     }
-    // A script can replace the global ReferenceError binding. Use an intrinsic lexical error instead.
+    // A lexical error has the intrinsic prototype even if the script changes the constructor or its instance check.
     try {
       let missing = missing;
     } catch (reference) {
-      if (!(error instanceof reference.constructor)) {
+      if (error === null || typeof error !== "object" || Object.getPrototypeOf(error) !== Object.getPrototypeOf(reference)) {
         throw error;
       }
     }

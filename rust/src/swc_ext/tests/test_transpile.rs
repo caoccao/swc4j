@@ -6819,6 +6819,67 @@ fn test_legacy_decorator_metadata_with_tables_of_names() {
 #[test]
 fn test_legacy_decorator_metadata_of_global_types() {
   for (declarations, ty, expected) in [
+    (
+      "namespace N {export const x=1} type T='N' extends keyof typeof globalThis ? string : number;",
+      "T",
+      "String",
+    ),
+    (
+      "if (true) {var x=42} type T=typeof globalThis.x extends number ? string : number;",
+      "T",
+      "String",
+    ),
+    (
+      "for(var x=0;x<1;x++){} type T='x' extends keyof typeof globalThis ? string : number;",
+      "T",
+      "String",
+    ),
+    (
+      "if (true) {var {x}={x:42}} type T='x' extends keyof typeof globalThis ? string : number;",
+      "T",
+      "String",
+    ),
+    (
+      "if (true) {let x=42} type T='x' extends keyof typeof globalThis ? string : number;",
+      "T",
+      "Number",
+    ),
+    (
+      "function f(){var x=42} type T='x' extends keyof typeof globalThis ? string : number;",
+      "T",
+      "Number",
+    ),
+    ("interface Date {extra:1}", "globalThis.Date", "Function"),
+    (
+      "interface Promise<T> {extra:T}",
+      "globalThis.Promise<string>",
+      "globalThis.Promise",
+    ),
+    ("interface Array<T> {extra:T}", "globalThis.Array<number>", "Function"),
+    (
+      "interface Array<T> {extra:T} type T=globalThis.Array<number>;",
+      "T",
+      "Array",
+    ),
+    ("class X {}", "globalThis.X", "Function"),
+    ("class X {}", "X", "X"),
+    ("namespace N { export class X {} }", "globalThis.N.X", "Function"),
+    ("", "globalThis.Intl.DateTimeFormat", "Function"),
+    ("type T=Intl.PluralRuleType;", "T", "String"),
+    ("", "Intl.NumberFormatPartTypes", "String"),
+    ("", "Intl.LDMLPluralRule", "String"),
+    ("", "Intl.RelativeTimeFormatUnit", "String"),
+    (
+      "type X=string; const X=new Intl.Collator().resolvedOptions;",
+      "X",
+      "String",
+    ),
+    (
+      "type X=string; const X=new Intl.DateTimeFormat().resolvedOptions;",
+      "X",
+      "String",
+    ),
+    ("type X=string; const X=class {};", "X", "X"),
     ("", "globalThis.Date", "Function"),
     ("", "globalThis.DateConstructor", "Function"),
     ("", "globalThis.Symbol", "Object"),
@@ -6839,6 +6900,48 @@ fn test_legacy_decorator_metadata_of_global_types() {
     ),
   ] {
     let code = format!("{declarations} class C {{ @d p!: {ty}; }}");
+    let js = legacy_metadata(&code);
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{code}\n{js}"
+    );
+  }
+}
+
+#[test]
+fn test_legacy_decorator_metadata_of_inherited_and_default_parameters() {
+  let base = "class A<T> {constructor(x:T){}} class D<U extends number> extends A<U> {}";
+  for (declarations, condition, expected) in [
+    (base, "typeof D extends new(x:unknown)=>any", "Number"),
+    (base, "typeof D extends new(x:string)=>any", "Number"),
+    (base, "typeof D extends new(x:number)=>any", "String"),
+    (
+      "class D{constructor(x=1,y=x){}}",
+      "typeof D extends new(x:number,y:number)=>any",
+      "String",
+    ),
+    (
+      "const x='other'; class D{constructor(x=1,y=x+1){}}",
+      "ConstructorParameters<typeof D> extends [number?,number?]",
+      "String",
+    ),
+    (
+      "class D{constructor(x=/re/){}}",
+      "typeof D extends new(x:string)=>any",
+      "Number",
+    ),
+    (
+      "class D{constructor(public x=/re/){}}",
+      "ConstructorParameters<typeof D> extends [RegExp?]",
+      "String",
+    ),
+    (
+      "class D{constructor(x=new RegExp('re')){}}",
+      "ConstructorParameters<typeof D> extends [RegExp?]",
+      "String",
+    ),
+  ] {
+    let code = format!("{declarations} type T={condition} ? string : number; class C {{ @d p!: T; }}");
     let js = legacy_metadata(&code);
     assert!(
       js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),

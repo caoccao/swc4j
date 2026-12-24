@@ -35,7 +35,7 @@ Kind of decorators to use. Defaults to `None`. The values are as follows:
 * None
 * Ecma - The current version of the [decorators proposal](https://github.com/tc39/proposal-decorators), as in TypeScript 5 without `experimentalDecorators`. The proposal has no decorators for parameters, so these stay in the output. The output needs an engine with private members and static blocks (ES2022).
 * LegacyTypeScript - The decorators of TypeScript with `experimentalDecorators`. The output needs an engine with private members and static blocks (ES2022).
-  * Member and constructor parameter decorators can capture private names together with the surrounding function's `this`, `arguments`, `super` and `new.target`. A direct `eval()` can use private names too. The expression cannot itself suspend with `await` or `yield` if it needs the private environment.
+  * Member and constructor parameter decorators can capture private names together with the surrounding function's `this`, `arguments`, `super` and `new.target`. In a classic script, non-suspending expressions for these decorators keep the strict semantics of the class. A direct `eval()` can use private names without leaking its variables into the surrounding scope. The expression cannot itself suspend with `await` or `yield` if it needs the private environment.
   * Emit Metadata - Emit type information for legacy decorators. Defaults to `false`. The transform resolves declarations in the file and uses the ES2022 library. A same-named variable can supply a constructor. For example, in `type X = string` with `const X = Array.from.bind(null)`, the bound function has no construct signature, so a decorated field of type `X` keeps `String`. See the [migration guide](migration/migrate_from_v2_to_v3.md) for namespace merging, library types and the runtime checks for missing names.
 
 ### Imports Not Used As Values
@@ -86,7 +86,7 @@ Bare boolean attributes and literal `true` or `false` can be precompiled. The re
 
 By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only and unused assignments. A local alias such as `import x = A.B` alone keeps ES output. Other files default to ES output. Declaration files emit no executable body.
 
-CommonJS output drops assignments that export only a type or a constant enum. Members of a constant enum declared in the file can be used through aliases. For example, `declare const enum E { A = 42 }` followed by `import V = E` and `export = V.A` emits `module.exports = 42`.
+CommonJS output drops assignments that export only a type or a constant enum. Members of a constant enum declared in the file can be used through aliases, optional access and static keys such as `N["E"].A`. For example, `declare const enum E { A = 42 }` followed by `import V = E` and `export = V.A` emits `module.exports = 42`. A namespace containing only constant enums disappears. If the namespace instead exports an import alias of a constant enum, the namespace object remains and the alias disappears.
 
 ES output rejects external import assignments and export assignments that survive TypeScript elision. An unused import assignment or one used only in types can disappear without a diagnostic. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the diagnostic.
 

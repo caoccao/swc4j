@@ -54,12 +54,24 @@ pub(crate) fn inline_constants(
     noop_visit_mut_type!();
 
     fn visit_mut_expr(&mut self, expr: &mut Expr) {
-      if let Expr::Member(member) = expr
-        && let Some(value) = self.0.literals.get(&member.span)
-      {
+      let member = match expr {
+        Expr::Member(member) => Some(&*member),
+        Expr::OptChain(chain) => chain.base.as_member(),
+        _ => None,
+      };
+      if let Some(value) = member.and_then(|member| self.0.literals.get(&member.span)) {
         *expr = value.clone();
       } else {
         expr.visit_mut_children_with(self);
+      }
+    }
+
+    fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
+      // A synthesized string must end the directive prologue even before TypeScript stripping.
+      let was_member = matches!(stmt, Stmt::Expr(stmt) if matches!(&*stmt.expr, Expr::Member(_) | Expr::OptChain(_)));
+      stmt.visit_mut_children_with(self);
+      if was_member {
+        super::var_decl_imports::guard_directive(Some(stmt));
       }
     }
 
@@ -75,12 +87,11 @@ pub(crate) fn inline_constants(
             } else {
               Stmt::Decl(decl).into()
             };
-            true
-          } else {
-            !self.0.erased.contains(&alias.id.span)
           }
+          true
         }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+        ModuleItem::Stmt(Stmt::Decl(Decl::TsEnum(decl)))
+        | ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
           decl: Decl::TsEnum(decl),
           ..
         })) => !self.0.erased.contains(&decl.id.span),

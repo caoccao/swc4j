@@ -180,20 +180,29 @@ impl<'a> Symbols<'a> {
       }
     }
     let count = count.saturating_sub(1);
-    if count == 0 && self.inference.functions[function].receiver.is_none() {
-      return Some(receiver.clone());
+    if count == 0 {
+      // OmitThisParameter keeps the entire callable when unknown extends its receiver.
+      let signature = self.inference.functions[function].clone();
+      match self.receiver(&signature) {
+        None => return Some(receiver.clone()),
+        Some(Some(ref ty)) if self.is_assignable(&Type::Unknown, ty)? => return Some(receiver.clone()),
+        Some(None) => return None,
+        _ => {}
+      }
     }
     let function = self.base_signature(function)?;
     let mut signature = self.inference.functions[function].clone();
     let fixed = signature.params.iter().take_while(|param| !param.is_rest).count();
     signature.params.drain(..count.min(fixed));
-    if count > fixed {
-      let rest = signature.params.first_mut()?;
-      let ty = match rest.bound_rest.take() {
+    if count > 0 && signature.params.last().is_some_and(|param| param.is_rest) {
+      let rest = signature.params.last_mut()?;
+      let ty = match rest.inferred.take() {
         Some(ty) => ty,
         None => self.type_of(signature.block, rest.annotation?)?,
       };
-      rest.bound_rest = Some(self.rest(&ty, count - fixed)?);
+      // Partial application infers one argument list from the first tuple alternative, even when only the fixed parameters were supplied.
+      let list = ty.members().first()?;
+      rest.inferred = Some(self.rest(list, count.saturating_sub(fixed))?);
     }
     signature.receiver = None;
     let bound = self.inference.add_signature(signature);

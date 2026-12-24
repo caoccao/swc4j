@@ -26,15 +26,23 @@
 use std::collections::HashMap;
 
 use swc_atoms::Atom;
+use swc_common::Span;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::declarations::{FunctionBody, Value};
+use super::declarations::{Field, FunctionBody, Shape, Value};
 use super::flow::{
   Assigned, Event, FunctionFlow, Node, Part, Paths, Pattern, Place, Switch, Targets, Test, UNREACHABLE, address,
   reference_expr,
 };
 use crate::symbols::{ClassKey, MemberName, Symbols, computed_name};
+
+impl<'a> Symbols<'a> {
+  /// Metadata and decorator keys need the same assigned properties as computed exports.
+  pub(crate) fn collect_properties(&mut self, body: &'a [ModuleItem]) {
+    Builder::new(self, 0).program(body);
+  }
+}
 
 /// A declaration in the order of the program. Types are read in this order, so that references to earlier ones do not nest.
 pub(crate) enum Declaration<'a> {
@@ -76,6 +84,7 @@ pub(crate) struct Builder<'s, 'a> {
   current: Node,
   /// Whether an assignment declares a property here.
   declares: bool,
+  lexical: Option<Span>,
   /// Whether an expression had an assignment or a call that can change a type.
   has_effects: bool,
   exception_target: Option<usize>,
@@ -94,6 +103,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       container: 0,
       current: UNREACHABLE,
       declares: false,
+      lexical: None,
       has_effects: false,
       exception_target: None,
       function: Default::default(),
@@ -883,10 +893,20 @@ impl<'s, 'a> Builder<'s, 'a> {
     let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left else {
       return None;
     };
-    if !self.declares || assign.op != AssignOp::Assign || is_void(&assign.right) {
+    if !self.declares || assign.op != AssignOp::Assign {
       return None;
     }
-    let scope = self.symbols.assigned_function(self.block, &member.obj)?;
+    let scope = self.symbols.assigned_function(self.block, self.lexical, &member.obj)?;
+    let shape = self.symbols.inference.shapes.entry(scope).or_insert_with(Shape::object);
+    let field = Field::Assigned(self.block, &assign.right);
+    match &member.prop {
+      MemberProp::Ident(id) => shape.declare(id.sym.clone(), field),
+      MemberProp::Computed(key) => shape.computed.push((self.block, &key.expr, field)),
+      MemberProp::PrivateName(_) => return None,
+    }
+    if is_void(&assign.right) {
+      return None;
+    }
     let name = match &member.prop {
       MemberProp::Computed(key) => match computed_name(&key.expr) {
         MemberName::Known(name) => name,
@@ -1180,7 +1200,11 @@ impl<'s, 'a> Builder<'s, 'a> {
 
   fn labeled_statement(&mut self, stmt: &'a Stmt, labels: Vec<Atom>) {
     match stmt {
-      Stmt::Block(block) => self.statements(&block.stmts),
+      Stmt::Block(block) => {
+        let parent = self.lexical.replace(block.span);
+        self.statements(&block.stmts);
+        self.lexical = parent;
+      }
       Stmt::Break(stmt) => {
         let label = stmt.label.as_ref();
         let target = self.targets.iter().rev().find(|target| match label {

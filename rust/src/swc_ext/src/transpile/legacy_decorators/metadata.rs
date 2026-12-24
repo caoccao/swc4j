@@ -227,6 +227,7 @@ impl<'a> Serializer<'a> {
     }
     let is_hidden = self.annotations.hidden.contains(&root.span.lo);
     match self.symbols.name_kind(self.block, name) {
+      NameKind::Function => RuntimeType::Function.into_expr(),
       NameKind::Class { is_ambient: false } if !is_hidden => entity(name),
       NameKind::Class { is_ambient: true } if !is_hidden => checked(&mut self.helpers, name, Access::Global),
       NameKind::Unknown if !is_hidden => {
