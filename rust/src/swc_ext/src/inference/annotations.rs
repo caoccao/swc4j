@@ -237,6 +237,7 @@ impl<'a> Symbols<'a> {
   fn named_or_global_type(&mut self, block: usize, id: &Ident, args: Vec<Option<Type>>) -> Option<Type> {
     if !Self::is_library_name(id)
       && !self.augments_library(id)
+      && !self.extends_library_namespace(block, id)
       && (!self.is_unresolved(id) || !self.is_global_type(block, &id.sym))
     {
       return self.type_reference(block, id, args);
@@ -308,11 +309,11 @@ impl<'a> Symbols<'a> {
         // Reduce a grouped primitive or empty object before counting the operands of its parent.
         // Keep object members together until all constraints on a shared property are known.
         let simple = |ty: &Type| match ty {
-          Type::BigInt | Type::Branded(..) | Type::Number | Type::String | Type::Unknown => true,
+          Type::BigInt | Type::Branded(..) | Type::Literal(..) | Type::Number | Type::String | Type::Unknown => true,
           Type::Object(scope) => self.is_empty_object(*scope),
           _ => false,
         };
-        if parts.iter().flatten().all(simple) || parts.iter().flatten().any(Type::is_any) {
+        if parts.iter().flatten().flat_map(Type::members).all(simple) || parts.iter().flatten().any(Type::is_any) {
           types.push(self.intersection(parts));
         } else {
           types.extend(parts);
@@ -680,21 +681,25 @@ impl<'a> Symbols<'a> {
         prop: MemberProp::Ident(name),
         ..
       }) => {
-        let namespace = match &**obj {
-          Expr::Ident(id) => self.library_namespace(block, id),
-          Expr::Member(MemberExpr {
-            obj,
-            prop: MemberProp::Ident(part),
-            ..
-          }) if part.sym == "Intl"
-            && self.library_namespace(block, obj.as_ident()?).as_deref() == Some("globalThis") =>
-          {
-            Some(part.sym.clone())
+        let mut path = vec![];
+        let mut root = &**obj;
+        while let Expr::Member(MemberExpr {
+          obj,
+          prop: MemberProp::Ident(part),
+          ..
+        }) = root
+        {
+          path.push(part.sym.clone());
+          root = obj;
+        }
+        if let Expr::Ident(id) = root {
+          let (namespace, member) = self.type_member(block, id, path, &name.sym);
+          if let Some(ty) = self.qualified_library_type(namespace.as_deref(), &name.sym, &args) {
+            return ty;
           }
-          _ => None,
-        };
-        if let Some(ty) = self.qualified_library_type(namespace.as_deref(), &name.sym, &args) {
-          return ty;
+          if let Some(key) = member {
+            return self.exported_type(&key, args);
+          }
         }
         let Type::Object(scope) = self.expression_type(block, obj)? else {
           return None;
@@ -761,9 +766,12 @@ impl<'a> Symbols<'a> {
       TsEntityName::Ident(id) => return self.type_reference(block, id, args),
       TsEntityName::TsQualifiedName(qualified) => qualified,
     };
-    let namespace = self.library_qualifier(block, &qualified.left);
+    let (namespace, member) = self.qualified_member(block, qualified);
     if let Some(ty) = self.qualified_library_type(namespace.as_deref(), &qualified.right.sym, &args) {
       return ty;
+    }
+    if let Some(key) = member {
+      return self.exported_type(&key, args);
     }
     let Type::Object(scope) = self.declaration(|symbols| symbols.namespace_type(block, &qualified.left))? else {
       return None;
@@ -797,19 +805,6 @@ impl<'a> Symbols<'a> {
           }
         }
         Some(self.utility_with_origin(name, args.to_vec()))
-      }
-      _ => None,
-    }
-  }
-
-  pub(super) fn library_qualifier(&self, block: usize, name: &TsEntityName) -> Option<Atom> {
-    match name {
-      TsEntityName::Ident(id) => self.library_namespace(block, id),
-      TsEntityName::TsQualifiedName(path)
-        if path.right.sym == "Intl"
-          && self.library_namespace(block, path.left.as_ident()?).as_deref() == Some("globalThis") =>
-      {
-        Some(path.right.sym.clone())
       }
       _ => None,
     }
@@ -1949,6 +1944,9 @@ impl<'a> Symbols<'a> {
     }
     if objects.len() < parts.len() {
       return None;
+    }
+    if !is_nonprimitive && objects.iter().all(|scope| self.is_empty_object(*scope)) {
+      return Some(Type::Object(self.empty_object()));
     }
     Some(Type::Object(self.intersected_object(objects, is_nonprimitive)))
   }

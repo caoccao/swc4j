@@ -186,6 +186,8 @@ pub(crate) struct FunctionFlow<'a> {
   /// Whether a `return` has no value.
   pub returns_nothing: bool,
   pub returns: Vec<&'a Expr>,
+  pub yields: Vec<&'a YieldExpr>,
+  pub yield_inputs: Vec<&'a TsType>,
 }
 
 type Mentions = HashMap<(usize, Id, Part), Vec<Node>>;

@@ -3209,7 +3209,82 @@ fn test_alias_keys_of_bound_functions_and_collections() {
 }
 
 #[test]
+fn test_alias_keys_of_constructor_defaults() {
+  for (params, target, expected) in [
+    ("y=this", "D", false),
+    ("y=this", "{v:number}", false),
+    ("y=()=>this", "()=>D", false),
+    ("y=this.v", "number", true),
+    ("y=()=>this.v", "()=>number", true),
+    ("{p,...r}={p:1,q:1},y=r.q", "any,y:string", false),
+    ("{p:a,...r}={p:1,q:1},y=r.q", "any,y:number", true),
+    ("{['p']:a,...r}={p:1,q:1},y=r", "any,y:{q:number}", true),
+    ("{p,...r}={p:1,q:1},y=r", "any,y:{p:number}", false),
+    ("x=1,y=async()=>x", "any,y:()=>number", false),
+    ("x=1,y=async()=>Promise.resolve(x)", "any,y:()=>Promise<number>", true),
+    ("x=1,y=async():Promise<number>=>x", "any,y:()=>Promise<string>", false),
+    ("x=1,y=function*(){yield x}", "any,y:()=>number", false),
+    (
+      "x=1,y=function*(){yield x}",
+      "any,y:()=>Generator<number,void,unknown>",
+      true,
+    ),
+    (
+      "x=1,y=function*(){const a:string=yield x;return a}",
+      "any,y:()=>Generator<number,string,string>",
+      true,
+    ),
+  ] {
+    let code = format!("class D{{v=1;constructor({params}){{}}}}");
+    assert_eq!(
+      is_assignable(&code, "typeof D", &format!("new(y0:{target})=>any")),
+      expected,
+      "{code} | {target}"
+    );
+  }
+  let code = "class A {v=1} class D extends A {constructor(y=()=>this){super()}}";
+  assert!(!is_assignable(code, "typeof D", "new(y:()=>D)=>any"));
+}
+
+#[test]
 fn test_alias_keys_of_entry_types() {
+  for name in ["Map", "WeakMap"] {
+    for entries in [
+      "Iterable<[object,number|string]>",
+      "([object,number]|[object,string|number])[]",
+      "([object,string|number]|[object,number])[]|null",
+    ] {
+      let code = format!("const h=new {name}([] as {entries});");
+      assert!(!is_assignable(&code, "typeof h", &format!("{name}<object,number>")));
+      assert!(is_assignable(
+        &code,
+        "typeof h",
+        &format!("{name}<object,number|string>")
+      ));
+    }
+  }
+  for entries in [
+    "[] as Iterable<number>",
+    "[] as readonly number[]|null",
+    "[] as number[]|undefined",
+    "new Uint8Array(8)",
+    "items",
+  ] {
+    let code = format!("interface I extends Iterable<number>{{}} declare const items:I; const h=new Set({entries});");
+    assert!(is_assignable(&code, "typeof h", "Set<number>"));
+    assert!(!is_assignable(&code, "typeof h", "Set<string>"));
+  }
+  assert!(is_assignable(
+    "const h=new Set([] as never[]|null);",
+    "typeof h",
+    "Set<number>"
+  ));
+  assert!(!is_assignable("const h=new Set(null);", "typeof h", "Set<number>"));
+  for entries in ["Iterable<{a:number}>", "{a:number}[]|undefined"] {
+    let code = format!("const h=new WeakSet([] as {entries});");
+    assert!(!is_assignable(&code, "typeof h", "WeakSet<{b:number}>"));
+    assert!(is_assignable(&code, "typeof h", "WeakSet<{a:number}>"));
+  }
   for entries in ["null as [object,number][]|null", "[] as [object,number][]|undefined"] {
     let code = format!("const h=new WeakMap({entries});");
     assert!(is_assignable(&code, "typeof h", "WeakMap<object,number>"));
@@ -3279,6 +3354,9 @@ fn test_alias_keys_of_global_declarations_and_expressions() {
 fn test_alias_keys_of_grouped_intersections() {
   for primitive in ["number", "bigint", "string"] {
     for source in [
+      format!("(({primitive} | undefined) & {{}}) & {{}}"),
+      format!("(({primitive} | boolean) & {primitive}) & {{}}"),
+      format!("(({primitive} & {{}}) & ({{}} & {{}})) & {{}}"),
       format!("{primitive} & ({{}} & {{}})"),
       format!("({primitive} & unknown) & {{}}"),
       format!("{primitive} & ({{}} & unknown)"),
@@ -3296,6 +3374,33 @@ fn test_alias_keys_of_grouped_intersections() {
 
 #[test]
 fn test_alias_keys_of_intl_aliases_and_bases() {
+  for root in ["Intl", "globalThis.Intl"] {
+    let target = format!("Parameters<typeof {root}.supportedValuesOf>");
+    for key in [
+      "calendar",
+      "collation",
+      "currency",
+      "numberingSystem",
+      "timeZone",
+      "unit",
+    ] {
+      assert!(is_assignable("", &format!("['{key}']"), &target));
+    }
+    for args in ["[]", "[string]", "['invalid']"] {
+      assert!(!is_assignable("", args, &target));
+    }
+  }
+  for root in ["N.I", "N.G.Intl"] {
+    let decl = "namespace N{export import I=Intl; export import G=globalThis}";
+    let target = format!("keyof {root}.Collator");
+    assert!(is_assignable(decl, "'compare'", &target));
+    assert!(!is_assignable(decl, "'format'", &target));
+    assert!(is_assignable(
+      &format!("{decl} interface A extends {root}.Collator{{}}"),
+      "'compare'",
+      "keyof A"
+    ));
+  }
   for declaration in ["import I=Intl;", "import G=globalThis; import I=G.Intl;"] {
     assert!(!is_assignable(declaration, "'format'", "keyof I.Collator"));
     assert!(is_assignable(declaration, "'compare'", "keyof I.Collator"));
@@ -3346,6 +3451,49 @@ fn test_alias_keys_of_intl_constructors() {
 #[test]
 fn test_alias_keys_of_merged_declarations_and_signatures() {
   for (decl, source, target, expected) in [
+    (
+      "declare namespace Intl {interface Collator {extra:number}}",
+      "'NumberFormat'",
+      "keyof typeof Intl",
+      true,
+    ),
+    (
+      "declare namespace Intl {interface Collator {extra:number}}",
+      "'supportedLocalesOf'",
+      "keyof typeof Intl.Collator",
+      true,
+    ),
+    (
+      "namespace Reflect{export type U=string}",
+      "'get'",
+      "keyof typeof Reflect",
+      true,
+    ),
+    (
+      "namespace globalThis{export type U=string}",
+      "'Date'",
+      "keyof typeof globalThis",
+      true,
+    ),
+    (
+      "namespace Intl{export const x=1}",
+      "'Collator'",
+      "keyof typeof Intl",
+      false,
+    ),
+    ("declare namespace Date{type T=string}", "'getTime'", "keyof Date", true),
+    (
+      "declare namespace Array{type T=string}",
+      "'bad'",
+      "keyof Array<number>",
+      false,
+    ),
+    (
+      "interface Date {x:42} namespace Date {export type T=string}",
+      "'getTime'",
+      "keyof Date",
+      false,
+    ),
     (
       "namespace global { export const tag=1 }; declare global { var hello: number };",
       "'tag'",

@@ -216,10 +216,15 @@ pub(super) fn value_of_type(name: &str) -> Option<&str> {
 
 /// Whether a function or a number is a member of the global object.
 pub(super) fn is_global_name(name: &str) -> bool {
-  let source = SOURCES.get("globalThis");
+  has_member("globalThis", name)
+}
+
+/// Whether a library object already supplies the value of an added type declaration.
+pub(crate) fn has_member(namespace: &str, name: &str) -> bool {
+  let source = SOURCES.get(namespace);
   source.is_some_and(|source| {
     let mut names = source.members.iter().map(|member| {
-      let end = member.find(['(', ':']).unwrap_or_default();
+      let end = member.find(['(', '<', '?', ':']).unwrap_or_default();
       member[..end].split_ascii_whitespace()
     });
     names.any(|mut names| names.any(|known| known == name))

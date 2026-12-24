@@ -513,6 +513,18 @@ fn run_passes(
     program.visit_mut_with(&mut PrototypeShorthands);
   }
   let script = program.is_script();
+  // An unexported internal alias alone does not make a script an external TypeScript module.
+  // Classify the original program before any pass can add or remove a module declaration.
+  let global = script
+    || program.as_module().is_some_and(|module| {
+      module.body.iter().all(|item| match item {
+        ModuleItem::Stmt(_) => true,
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(alias)) => {
+          !alias.is_export && alias.module_ref.is_ts_entity_name()
+        }
+        _ => false,
+      }) && !super::output_syntax::has_import_meta(&program)
+    });
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
   }
@@ -591,6 +603,7 @@ fn run_passes(
     module = into_module(program);
   }
   let unresolved = SyntaxContext::empty().apply_mark(marks.unresolved);
+  let scope = crate::symbols::ProgramScope { global, unresolved };
   let block_functions = super::block_functions::BlockFunctions::find(&module, unresolved);
   let mut host_names = super::names::HostNames::new(unresolved);
   if options.var_decl_imports
@@ -606,7 +619,7 @@ fn run_passes(
   };
   let mut accessor_names = AccessorNames::default();
   if options.decorators != DecoratorsTranspileOption::None {
-    let checks = DecoratorChecks::new(&module, legacy_decorators.is_some(), unresolved);
+    let checks = DecoratorChecks::new(&module, legacy_decorators.is_some(), scope);
     for (span, message) in checks.errors {
       HANDLER.with(|handler| handler.struct_span_err(span, message).emit());
     }
@@ -615,13 +628,7 @@ fn run_passes(
   let key_annotations = KeyAnnotations::new(annotations, comments);
   let legacy_calls = legacy_decorators.map(|emit_metadata| {
     module.visit_mut_with(&mut AmbientDecorators::default());
-    super::legacy_decorators::collect(
-      &mut module,
-      emit_metadata,
-      &key_annotations,
-      &accessor_names,
-      unresolved,
-    )
+    super::legacy_decorators::collect(&mut module, emit_metadata, &key_annotations, &accessor_names, scope)
   });
   let mut program = Program::Module(module);
   let module = program.as_mut_module().unwrap();
@@ -651,12 +658,13 @@ fn run_passes(
     possible_aliases,
     possible_names,
   } = if needs_names || source.media_type.is_typed() {
-    crate::symbols::resolve_names(module, unresolved, needs_names)
+    crate::symbols::resolve_names(module, scope, needs_names)
   } else {
     Default::default()
   };
   cjs::inline_constants(module, &constants, source)?;
-  if !merged_types.is_empty() {
+  let script_aliases = has_assignments && scope.global;
+  if script_aliases || !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
       aliases: Default::default(),
       unresolved,
@@ -723,7 +731,9 @@ fn run_passes(
       }
     }
   }
-  let mut references = if kind == ModuleKind::Cjs {
+  // Internal aliases in a script have already passed value-use analysis. Lower them before
+  // stripping an ambient namespace can discard its live library bindings.
+  let mut references = if kind == ModuleKind::Cjs || script_aliases {
     cjs::lower_assignments(module, unresolved, &object, &owns, &constants, &source.text)
   } else {
     Default::default()

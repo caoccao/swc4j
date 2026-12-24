@@ -19,14 +19,14 @@
 
 use std::collections::HashMap;
 
-use swc_common::{DUMMY_SP, EqIgnoreSpan, Span, Spanned, SyntaxContext};
+use swc_common::{DUMMY_SP, EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 
 use super::scopes::{Annotation, Annotations, read_annotations};
 use crate::decorators::AccessorNames;
 use crate::inference::{NameKind, RuntimeType, is_library_alias, library_type, library_value, pattern_annotation};
-use crate::symbols::Symbols;
+use crate::symbols::{ProgramScope, Symbols};
 use crate::transpile::es_decorators::{Helper, UsedHelpers};
 use crate::type_only::entity_root;
 
@@ -87,12 +87,12 @@ pub(super) struct TypeValues {
 }
 
 impl TypeValues {
-  pub fn read(module: &mut Module, names: &AccessorNames, unresolved: SyntaxContext) -> Self {
-    let annotations = read_annotations(module, names, unresolved);
+  pub fn read(module: &mut Module, names: &AccessorNames, scope: ProgramScope) -> Self {
+    let annotations = read_annotations(module, names, scope);
     if annotations.found.is_empty() {
       return Self::default();
     }
-    let mut symbols = Symbols::with_local_declarations(&module.body, unresolved, &annotations.nested);
+    let mut symbols = Symbols::with_local_declarations(&module.body, scope, &annotations.nested);
     let params = annotations.params.iter();
     symbols.add_type_params(params.map(|(id, constraint)| (id.clone(), constraint.as_ref())));
     let mut serializer = Serializer {

@@ -685,7 +685,7 @@ Intl
   RelativeTimeFormat: Intl.RelativeTimeFormatConstructor
   Segmenter: Intl.SegmenterConstructor
   getCanonicalLocales(locales?: string | readonly string[]): string[]
-  supportedValuesOf(key: string): string[]
+  supportedValuesOf(key: "calendar" | "collation" | "currency" | "numberingSystem" | "timeZone" | "unit"): string[]
 
 type Intl.UnicodeBCP47LocaleIdentifier = string
 type Intl.LocalesArgument = string | Intl.Locale | readonly (string | Intl.Locale)[] | undefined

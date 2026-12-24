@@ -156,24 +156,22 @@ function _readLocal(read) {
 // The value of a name that other code declares, or that has no value yet. The metadata of a class can do without it. But the
 // getter of a global object can also fail, and the program has to know that.
 function _readName(read, globalName) {
+  // The getter can delete its own property before throwing.
+  let present;
+  try {
+    present = globalName in globalThis;
+  } catch {}
   try {
     return read();
   } catch (error) {
-    let global;
-    try {
-      global = globalThis;
-    } catch {}
-    if (global !== null && (typeof global === "object" || typeof global === "function")) {
-      if (globalName in global) {
-        throw error;
-      }
-      return;
+    if (present || error === null || typeof error !== "object") {
+      throw error;
     }
-    // A lexical error has the intrinsic prototype even if the script changes the constructor or its instance check.
+    // A replacement globalThis can hide a getter. Only a lexical error can mean a missing name.
     try {
       let missing = missing;
     } catch (reference) {
-      if (error === null || typeof error !== "object" || Object.getPrototypeOf(error) !== Object.getPrototypeOf(reference)) {
+      if (Reflect.getPrototypeOf(error) !== Reflect.getPrototypeOf(reference)) {
         throw error;
       }
     }

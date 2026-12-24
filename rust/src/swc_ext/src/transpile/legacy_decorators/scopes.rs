@@ -36,6 +36,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::collect::annotated_types;
 use crate::decorators::AccessorNames;
 use crate::local_declarations::{LocalDeclarations, local_declarations};
+use crate::symbols::ProgramScope;
 use crate::type_only::{HoistedVars, is_instantiated_namespace_body};
 
 /// The declared names of a scope with their contexts.
@@ -134,8 +135,7 @@ impl Names {
   }
 
   /// The names of a program, which has no other table for its exports.
-  fn add_items(&mut self, items: &[ModuleItem]) {
-    let script = items.iter().all(|item| matches!(item, ModuleItem::Stmt(_)));
+  fn add_items(&mut self, items: &[ModuleItem], script: bool) {
     let mut vars = HoistedVars(vec![]);
     items.visit_with(&mut vars);
     vars.0.iter().for_each(|id| self.add_variable(id));
@@ -241,7 +241,7 @@ pub(super) struct Annotations {
 }
 
 /// Resolves the names in all types of a module, and finds the ones in decorated classes.
-pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, unresolved: SyntaxContext) -> Annotations {
+pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, program: ProgramScope) -> Annotations {
   let mut exports = Exports::default();
   exports.collect(&module.body, None, false, &mut HashMap::new());
   let mut scopes = Scopes {
@@ -252,7 +252,7 @@ pub(super) fn read_annotations(module: &mut Module, names: &AccessorNames, unres
     is_ambient: false,
     namespace: None,
     scopes: vec![],
-    unresolved,
+    program,
   };
   module.visit_mut_with(&mut scopes);
   let mut annotations = scopes.annotations;
@@ -385,7 +385,7 @@ struct Scopes<'a> {
   is_ambient: bool,
   namespace: Option<Span>,
   scopes: Vec<Scope>,
-  unresolved: SyntaxContext,
+  program: ProgramScope,
 }
 
 impl Scopes<'_> {
@@ -420,7 +420,7 @@ impl Scopes<'_> {
     match (found, value) {
       (Some(found), _) => id.ctxt = found.context,
       // A value is no type.
-      (None, Some(value)) if value.context == id.ctxt => id.ctxt = self.unresolved,
+      (None, Some(value)) if value.context == id.ctxt => id.ctxt = self.program.unresolved,
       _ => {}
     }
     let Some(params) = &self.in_annotation else { return };
@@ -613,7 +613,7 @@ impl VisitMut for Scopes<'_> {
 
   fn visit_mut_module(&mut self, module: &mut Module) {
     let mut names = Names::default();
-    names.add_items(&module.body);
+    names.add_items(&module.body, self.program.global);
     self.with_names(names, |this| module.visit_mut_children_with(this));
   }
 

@@ -180,7 +180,7 @@ impl<'a> Symbols<'a> {
         }
       }
       TsEntityName::TsQualifiedName(qualified) => {
-        let namespace = self.library_qualifier(block, &qualified.left);
+        let (namespace, member) = self.qualified_member(block, qualified);
         if namespace.as_deref() == Some("Intl") {
           let name = &qualified.right.sym;
           if super::library_types::library_type_only("Intl", name) {
@@ -199,6 +199,11 @@ impl<'a> Symbols<'a> {
             return kind;
           }
           return NameKind::Global(qualified.right.sym.clone());
+        }
+        if let Some(key) = member
+          && let Some(kind) = self.exported_kind(&key)
+        {
+          return kind;
         }
         let namespace = self.request(|symbols| symbols.namespace_type(block, &qualified.left));
         if let Some(Type::Object(scope)) = namespace {

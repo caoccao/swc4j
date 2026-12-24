@@ -143,6 +143,13 @@ impl<'a> Symbols<'a> {
         _ => result,
       };
     }
+    // A concrete instance cannot stand in for every subtype of the receiver.
+    if matches!(target, Type::This(_)) {
+      return Some(false);
+    }
+    if let Type::This(scope) = source {
+      return self.is_assignable(&Type::Object(*scope), target);
+    }
     if let Type::Branded(primitive, scope) = target {
       let parts = [&**primitive, &Type::Object(*scope)];
       return self.with_target_part(|symbols| all(parts.map(|part| symbols.is_assignable(source, part))));

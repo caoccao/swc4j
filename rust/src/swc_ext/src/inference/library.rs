@@ -150,6 +150,16 @@ impl<'a> Symbols<'a> {
     if args.iter().any(|arg| arg.spread.is_some()) {
       return None;
     }
+    if name == "Promise.resolve" {
+      let value = match (call.type_args.as_deref(), args) {
+        (Some(types), _) => self.type_of(block, types.params.first()?),
+        (None, []) => Some(Type::fixed(Literal::Void)),
+        (None, [arg]) => self.expression_type(block, &arg.expr).map(Type::widen),
+        _ => return None,
+      };
+      let value = value.and_then(|ty| self.awaited_type(&ty));
+      return self.library_type(&"Promise".into(), &[value]);
+    }
     if let Some(type_args) = &call.type_args {
       return match (name, type_args.params.as_slice()) {
         ("Array.from" | "Array.of" | "Object.values", [element]) | ("Array.from", [_, element]) => {
@@ -720,11 +730,7 @@ impl<'a> Symbols<'a> {
             _ => [Some(Type::Unknown), Some(Type::Unknown)],
           }
         } else {
-          ["0", "1"].map(|index| {
-            let ty = self.member(&entry, &index.into())?.widen();
-            // Only distinct entries need a common base. A single tuple can declare a union in either slot.
-            (entry.members().len() == 1 || has_one_base(&ty)).then_some(ty)
-          })
+          ["0", "1"].map(|index| self.entry_argument(&entry, &index.into()))
         };
         if name == "WeakMap" {
           self.library_type(&"WeakMap".into(), &[key, value])
@@ -734,17 +740,43 @@ impl<'a> Symbols<'a> {
       }
       ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Unknown)))),
       ("Set", Some([element]), _) => Some(self.shape(Shape::set(element.clone()))),
-      ("Set", None, [ExprOrSpread { spread: None, expr }]) => {
-        let items = self.expression_type(block, expr)?;
-        let element = if items.is_nullish() {
-          Some(Type::Unknown)
+      ("Set" | "WeakSet", None, [ExprOrSpread { spread: None, expr }]) => {
+        let items = self.expression_type(block, expr)?.without_nullish();
+        let element = if items.is_never() {
+          Some(if name == "WeakSet" {
+            Type::NonPrimitive
+          } else {
+            Type::Unknown
+          })
         } else {
           self.element(&items)
         };
-        Some(self.shape(Shape::set(element)))
+        if name == "WeakSet" {
+          if self.is_assignable(element.as_ref()?, &Type::NonPrimitive) == Some(false) {
+            return None;
+          }
+          self.library_type(&"WeakSet".into(), &[element])
+        } else {
+          Some(self.shape(Shape::set(element)))
+        }
       }
       _ => self.library_instance(block, name, args, types.as_deref()),
     }
+  }
+
+  /// A tuple slot can already have the common type of all the candidates, including a union.
+  fn entry_argument(&mut self, entry: &Type, index: &Atom) -> Option<Type> {
+    let mut candidates = vec![];
+    for pair in entry.members() {
+      candidates.push(self.member(pair, index)?.widen());
+    }
+    let ty = Type::union(candidates.iter().cloned().map(Some))?;
+    if candidates.len() == 1 || has_one_base(&ty) {
+      return Some(ty);
+    }
+    candidates
+      .into_iter()
+      .find(|candidate| self.is_assignable(&ty, candidate) == Some(true))
   }
 
   /// Use the declarations for constructors without special inference rules.

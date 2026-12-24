@@ -307,6 +307,8 @@ pub(crate) enum Type {
   Symbol,
   /// The strings that a template literal type describes, e.g. `a${string}`: the texts and the types between them.
   Template(Rc<Template>),
+  /// The polymorphic receiver of a constructor, constrained by its instance.
+  This(usize),
   Union(Rc<[Type]>),
   /// The type `unique symbol`, which has one value.
   Unique(UniqueSymbol),

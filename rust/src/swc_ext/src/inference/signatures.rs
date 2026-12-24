@@ -173,8 +173,11 @@ impl<'a> Symbols<'a> {
     let mut signature = signature.clone();
     let block = self.type_scope(signature.block);
     signature.block = block;
-    if let Some(Some(instance)) = &signature.result {
-      self.inference.initializer_receivers.insert(block, instance.clone());
+    if let Some(Some(Type::Object(instance))) = &signature.result {
+      self
+        .inference
+        .initializer_receivers
+        .insert(block, Type::This(*instance));
     }
     for (index, param) in signature.params.iter().enumerate() {
       let mut ty = self.declaration(|symbols| symbols.parameter_type(&signature, param));

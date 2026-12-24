@@ -79,6 +79,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         for (boolean scopeAnalysis : List.of(false, true)) {
             for (var row : List.of(
                     List.of("'Date' extends keyof typeof globalThis", "42"),
+                    List.of("['unit'] extends Parameters<typeof Intl.supportedValuesOf>", "42"),
+                    List.of("[string] extends Parameters<typeof globalThis.Intl.supportedValuesOf>", "{}"),
+                    List.of("((number | undefined) & {}) & {} extends object", "42"),
                     List.of("typeof D extends NewableFunction", "42"),
                     List.of("typeof D extends () => string", "{}"),
                     List.of("number[][never] extends never", "{}"))) {
@@ -334,6 +337,8 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("const enum E{A=42} function f(){const enum E{A=-0} return Object.is(E.A,-0)} export=[E.A,f(),Object.is(-0,-0)]", "[42,false,true]"),
                 List.of("namespace N{export const k=40} import v=N.k; const enum E{A=v,B=E?.A+2} export=E.B", "42"),
                 List.of("const key='E'; namespace N {export const enum E {A=42}} export=N[key]?.A", "42"),
+                List.of("let i=0; function key():'E'{i++;return 'E'} namespace N{export const enum E{A=42}} export=[N[key()].A,i]", "[42,0]"),
+                List.of("namespace K{export const k='E'} namespace N{export const enum E{A=42}} export=N?.[K.k]?.A", "42"),
                 List.of("namespace N {export const enum E {A=42}} function f(){const k='E' as const; return N[k].A} export=f()", "42"),
                 List.of("namespace N {export const enum E {A='abc'}} export=N.E.A.length", "3"),
                 List.of("let i=0; namespace N{export const E={A:42}} const enum K{A=1} export=[N[(++i,'E')].A,i,K.A]", "[42,1,1]"),
@@ -362,6 +367,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
         String original = "module.exports === exports && Object.keys(exports).length === 0 && reads === 0";
         for (var row : List.of(
+                List.of("declare global{namespace Intl{interface Collator{extra?:42}}} import V=Intl.Collator; export=V", "module.exports === Intl.Collator"),
+                List.of("declare global{namespace Reflect{type ownKeys=string}} import V=Reflect.ownKeys; export=V", "module.exports === Reflect.ownKeys"),
+                List.of("namespace N{export type A=string} import Intl=N.A; import V=Intl.Collator; export=V", "module.exports === Intl.Collator"),
+                List.of("namespace N{export interface A{}} import Reflect=N.A; import V=Reflect.get; export=V", "module.exports === Reflect.get"),
+                List.of("namespace N{export const A={get CollatorOptions(){reads++;throw Error('read')}}} import Intl=N.A; import V=Intl.CollatorOptions; export=V", original),
+                List.of("namespace N{export class A{static get DateConstructor(){reads++;throw Error('read')}}} import globalThis=N.A; import V=globalThis.DateConstructor; export=V", original),
+                List.of("declare global{namespace globalThis{namespace N{type K=string}}} import V=globalThis.globalThis.N.K; export=V", original),
+                List.of("declare global{namespace globalThis{type K=string}} import V=globalThis.globalThis.Date; export=V", "module.exports === Date"),
                 List.of("type globalThis=string; export=globalThis", original),
                 List.of("type Intl=string; export=Intl", original),
                 List.of("interface Reflect{} export=Reflect", original),
@@ -378,7 +391,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("namespace Intl {export const CollatorOptions=42} import V=Intl.CollatorOptions; export=V", "module.exports === 42"))) {
             String js = swc4j.transpile(row.get(0), options).getCode();
             try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
-                String script = "let reads=0; const exports={}, module={exports}; globalThis.N={x:42}; "
+                String script = "let reads=0; const exports={}, module={exports}; globalThis.N={x:42}; globalThis.Intl ??= {Collator:class Collator{}}; "
                         + "(function(module,exports){" + js + "\n})(module,exports); " + row.get(1);
                 assertThat(runtime.getExecutor(script).executeBoolean()).as(row.get(0)).isTrue();
             }
@@ -1070,6 +1083,12 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         String hook = "const types=[]; Reflect.metadata=(k,v)=>(t,p)=>{if(k==='design:type')types.push(v)}; ";
         String getter = "let reads=0; Object.defineProperty(globalThis,'X',{get(){reads++;throw Error('read')}}); ";
         assertDecoratorResults(options, Map.ofEntries(
+                Map.entry(hook + getter + "export {}; declare global{namespace Date{type K=string}} import X=globalThis.Date.K; class C {@d p!:X} reads===0 && types[0]===String", "true"),
+                Map.entry(hook + "let reads=0; Object.defineProperty(globalThis,'DateConstructor',{get(){reads++;throw Error('read')}}); "
+                        + "namespace N{export import G=globalThis} class C {@d p!:N.G.DateConstructor} reads===0 && types[0]===Function", "true"),
+                Map.entry(hook + "globalThis.Intl ??= {Collator:class Collator{}}; declare namespace Intl {interface Collator {extra:number}} import X=Intl.Collator; class C {@d p!:X} types[0]===Intl.Collator", "true"),
+                Map.entry(hook + "declare namespace Date {type T=string} import X=Date; X===Date", "true"),
+                Map.entry(hook + "namespace Q {export const enum E{A=42}} import G=globalThis; G.Q.E.A", "42"),
                 Map.entry(hook + getter + "import X=globalThis.DateConstructor; class C {@d p!:X} reads===0 && types[0]===Function", "true"),
                 Map.entry(hook + getter + "import X=globalThis.ClassDecorator; class C {@d p!:X} reads===0 && types[0]===Function", "true"),
                 Map.entry(hook + getter + "import X=globalThis.Record; class C {@d p!:X<string,number>} reads===0 && types[0]===Object", "true"),
@@ -1128,6 +1147,10 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 Map.entry("globalThis.globalThis=null; " + missing, "42"),
                 Map.entry("delete globalThis.globalThis; " + missing, "42"),
                 Map.entry("globalThis.globalThis=1; " + missing, "42"),
+                Map.entry("let reads=0,caught; const err=new Error('gone'); Object.defineProperty(globalThis,'Missing',{configurable:true,get(){reads++;delete globalThis.Missing;throw err}}); "
+                        + "try { " + missing + " } catch(e) {caught=e} caught===err && reads===1", "true"),
+                Map.entry("let reads=0,caught; Object.defineProperty(globalThis,'Missing',{get(){reads++;throw 42}}); globalThis.globalThis={}; "
+                        + "try { " + missing + " } catch(e) {caught=e} caught===42 && reads===1", "true"),
                 Map.entry("const err=new ReferenceError(); Object.defineProperty(globalThis,'Missing',{get(){throw err}}); "
                         + "let caught; try { " + missing + " } catch(e) {caught=e} caught===err", "true"),
                 Map.entry("let r; class X { " + check + " p } r", "undefined,true"),

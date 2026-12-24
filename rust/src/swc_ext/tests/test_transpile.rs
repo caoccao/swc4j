@@ -1310,6 +1310,20 @@ fn test_commonjs_with_types_of_other_kinds() {
 
 #[test]
 fn test_commonjs_constant_enum_paths() {
+  for (decl, key) in [
+    ("namespace K {export const k='E'}", "K.k"),
+    ("enum K {k='E'}", "K.k"),
+    ("const k=['E'] as const", "k[0]"),
+    ("const k=Object.freeze({e:'E'})", "k.e"),
+    ("const {k}={k:'E'} as const", "k"),
+    ("const k:'E'='E'; const alias=k", "alias"),
+    ("let k='E' as const", "k"),
+    ("function key():'E'{return 'E'}", "key()"),
+  ] {
+    let code = format!("{decl}; namespace N{{export const enum E{{A=42}}}} export=N?.[{key}]?.A");
+    let js = transpile("a.ts", MediaType::TypeScript, &code, TranspileOptions::default());
+    assert!(js.contains("module.exports = 42;"), "{code}\n{js}");
+  }
   for (code, value) in [
     (
       "declare global {namespace N{const enum E{A=42}}} namespace N{export const enum E{A=7}} export=N.E.A",
@@ -1351,6 +1365,7 @@ fn test_commonjs_constant_enum_paths() {
     assert!(js.contains(&format!("module.exports = {value};")), "{code}\n{js}");
   }
   for code in [
+    "declare const k:string; namespace N{export const enum E{A=42}} export=N[k].A",
     "const enum E{A=E?.Missing} export=E.A",
     "namespace N {export let k=42} const enum E{A=N.k} export=E.A",
     "const k=v, v=k; const enum E{A=k} export=E.A",
@@ -6897,6 +6912,12 @@ fn test_legacy_decorator_metadata_with_tables_of_names() {
 #[test]
 fn test_legacy_decorator_metadata_of_constructor_bindings() {
   for (params, target, expected) in [
+    ("x=1,y=this", "D", "Number"),
+    ("x=1,y=()=>this", "()=>D", "Number"),
+    ("{p,...r}={p:1,q:1},y=r.q", "number", "String"),
+    ("{p,...r}={p:1,q:1},y=r.q", "string", "Number"),
+    ("x=1,y=async()=>x", "()=>Promise<number>", "String"),
+    ("x=1,y=function*(){yield x}", "()=>number", "Number"),
     ("x=1,y=()=>x", "()=>number", "String"),
     ("x=1,y=function(){return x}", "()=>number", "String"),
     ("x=1,y=(a=x)=>a", "()=>number", "String"),
@@ -6929,6 +6950,67 @@ fn test_legacy_decorator_metadata_of_constructor_bindings() {
 #[test]
 fn test_legacy_decorator_metadata_of_global_types() {
   for (declarations, ty, expected) in [
+    (
+      "namespace N {export import G=globalThis}",
+      "N.G.DateConstructor",
+      "Function",
+    ),
+    (
+      "namespace N {export import G=globalThis}",
+      "N.G.Intl.RelativeTimeFormatStyle",
+      "String",
+    ),
+    (
+      "namespace N {export import G=globalThis}",
+      "N.G.ReadonlyArray<number>",
+      "Array",
+    ),
+    (
+      "namespace Intl {export const k=1} export {}; import X=globalThis.Intl.NumberFormatPartTypes;",
+      "X",
+      "String",
+    ),
+    (
+      "declare namespace Intl {type T=string} export {}; import X=globalThis.Intl.RelativeTimeFormatUnit;",
+      "X",
+      "String",
+    ),
+    ("declare namespace Intl {type T=number} export {};", "Intl.T", "Number"),
+    (
+      "declare namespace Array {type T=string} type X=Array<number>;",
+      "X",
+      "Array",
+    ),
+    (
+      "declare namespace DateConstructor {type T=string} type X=DateConstructor;",
+      "X",
+      "Function",
+    ),
+    (
+      "declare global{namespace Reflect{type ownKeys=string}} import V=globalThis.Reflect.ownKeys; export {};",
+      "V",
+      "String",
+    ),
+    (
+      "declare global{namespace Date{type K=string}} import V=globalThis.Date.K; export {};",
+      "V",
+      "String",
+    ),
+    (
+      "declare namespace Intl{interface Collator{extra:number}} import G=globalThis; type T='extra' extends keyof InstanceType<typeof Intl.Collator>?string:number;",
+      "T",
+      "String",
+    ),
+    (
+      "var a=1; import G=globalThis; type T='a' extends keyof typeof globalThis?string:number;",
+      "T",
+      "String",
+    ),
+    (
+      "var a=1; import G=globalThis; export {}; type T='a' extends keyof typeof globalThis?string:number;",
+      "T",
+      "Number",
+    ),
     (
       "namespace N {export const x=1} type T='N' extends keyof typeof globalThis ? string : number;",
       "T",

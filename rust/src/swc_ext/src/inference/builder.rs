@@ -715,6 +715,12 @@ impl<'s, 'a> Builder<'s, 'a> {
     self.declare(&decl.name);
     self.pattern(&decl.name);
     if let Some(init) = &decl.init {
+      if let Expr::Yield(value) = init.unwrap_parens()
+        && !value.delegate
+        && let Some(annotation) = super::declarations::pattern_annotation(&decl.name)
+      {
+        self.function.yield_inputs.push(annotation);
+      }
       self.expression(init);
     }
     self.declared(&decl.name, decl.init.is_some());
@@ -845,6 +851,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         self.assignment(Place::Expr(&update.arg), Assigned::Compound);
       }
       Expr::Yield(e) => {
+        self.function.yields.push(e);
         if let Some(arg) = &e.arg {
           self.expression(arg);
         }

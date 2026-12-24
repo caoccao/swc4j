@@ -24,13 +24,13 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::{BytePos, Span, Spanned, SyntaxContext};
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use crate::local_declarations::local_declarations;
 use crate::skipped_lines::skip_space;
-use crate::symbols::{MemberName, Symbols, member_name};
+use crate::symbols::{MemberName, ProgramScope, Symbols, member_name};
 
 /// The invalid decorators, of all the ones that start at some positions.
 pub(crate) fn invalid_decorators(program: &Program, positions: &[BytePos]) -> Vec<Span> {
@@ -165,7 +165,7 @@ pub(crate) struct DecoratorChecks {
 }
 
 impl DecoratorChecks {
-  pub fn new(module: &Module, is_legacy: bool, unresolved: SyntaxContext) -> Self {
+  pub fn new(module: &Module, is_legacy: bool, scope: ProgramScope) -> Self {
     let mut unsupported = UnsupportedDecorators {
       accessors: vec![],
       errors: vec![],
@@ -173,7 +173,7 @@ impl DecoratorChecks {
       namespace: None,
     };
     module.visit_with(&mut unsupported);
-    let accessor_names = accessor_names(module, &unsupported.accessors, unresolved);
+    let accessor_names = accessor_names(module, &unsupported.accessors, scope);
     let mut errors = unsupported.errors;
     errors.extend(repeated_accessors(&unsupported.accessors, &accessor_names));
     Self { accessor_names, errors }
@@ -181,7 +181,7 @@ impl DecoratorChecks {
 }
 
 /// Finds out which names the computed keys of accessors stand for, such as the one of a constant or a symbol.
-fn accessor_names(module: &Module, classes: &[DecoratedAccessors], unresolved: SyntaxContext) -> AccessorNames {
+fn accessor_names(module: &Module, classes: &[DecoratedAccessors], scope: ProgramScope) -> AccessorNames {
   let keys = classes.iter().flat_map(|class| &class.accessors);
   let roots = keys.filter_map(|accessor| match member_name(&accessor.key) {
     MemberName::Entity(key) => entity_root(key),
@@ -192,7 +192,7 @@ fn accessor_names(module: &Module, classes: &[DecoratedAccessors], unresolved: S
     return Default::default();
   }
   let declarations = local_declarations(module, roots);
-  let mut symbols = Symbols::with_local_declarations(&module.body, unresolved, &declarations);
+  let mut symbols = Symbols::with_local_declarations(&module.body, scope, &declarations);
   let mut names = HashMap::new();
   for class in classes {
     let block = class.namespace.and_then(|body| symbols.namespace_block(body));

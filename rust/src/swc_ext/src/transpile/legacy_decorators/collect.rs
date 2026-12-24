@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use swc_atoms::Atom;
-use swc_common::{BytePos, DUMMY_SP, SyntaxContext};
+use swc_common::{BytePos, DUMMY_SP};
 use swc_ecma_ast::*;
 use swc_ecma_transforms_base::helper;
 use swc_ecma_utils::ExprFactory;
@@ -28,6 +28,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::metadata::{TypeValues, intrinsic, parameter_type, property_type};
 use crate::decorators::{AccessorNames, accessor_name};
+use crate::symbols::ProgramScope;
 use crate::transpile::es_decorators::UsedHelpers;
 use crate::transpile::key_annotations::KeyAnnotations;
 use crate::type_only::value_expr;
@@ -111,13 +112,13 @@ pub(in crate::transpile) fn collect(
   emit_metadata: bool,
   annotations: &KeyAnnotations,
   names: &AccessorNames,
-  unresolved: SyntaxContext,
+  scope: ProgramScope,
 ) -> (HashMap<BytePos, Ident>, UsedHelpers) {
   let mut collector = Collector {
     annotations,
     keys: HashMap::new(),
     names,
-    types: emit_metadata.then(|| TypeValues::read(module, names, unresolved)),
+    types: emit_metadata.then(|| TypeValues::read(module, names, scope)),
   };
   module.visit_mut_with(&mut collector);
   let helpers = collector.types.map(|types| types.helpers);

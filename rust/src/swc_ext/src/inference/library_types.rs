@@ -185,6 +185,18 @@ impl<'a> Symbols<'a> {
         .is_some_and(|items| self.is_unresolved(id) || items.iter().any(|(_, item)| item.id.ctxt == id.ctxt))
   }
 
+  /// A namespace can add members without declaring a replacement for the type itself.
+  pub(super) fn extends_library_namespace(&self, block: usize, id: &Ident) -> bool {
+    let key = self.lookup(block, &id.sym, false);
+    (is_declared(&key.1) || is_library_alias(&key.1))
+      && !self.inference.exported_types.contains_key(&key)
+      && self.object(&key).is_some_and(|scope| {
+        (self.is_unresolved(id) || self.declared_object(id) == Some(scope))
+          && !self.inference.instances.contains_key(&scope)
+          && !self.inference.is_enum(scope)
+      })
+  }
+
   /// A qualified reference uses the whole library interface, including its additions.
   pub(super) fn augments_global_interface(&self, key: &crate::symbols::Key) -> bool {
     is_declared(&key.1)
@@ -424,6 +436,7 @@ impl<'a> Symbols<'a> {
         return self.object_of(&ty);
       }
       Type::NonPrimitive => return Some(self.empty_object()),
+      Type::This(scope) => return Some(*scope),
       Type::Object(scope) => {
         return match self.collection_type(ty) {
           Some(library) => self.library_object(&library),

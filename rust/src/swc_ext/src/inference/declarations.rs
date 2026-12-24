@@ -118,12 +118,15 @@ impl<'a> FunctionBody<'a> {
     }
   }
 
-  /// An async function or a generator returns an object.
-  fn is_deferred(self) -> bool {
+  fn is_async(self) -> bool {
     match self {
-      Self::Arrow(arrow) => arrow.is_async || arrow.is_generator,
-      Self::Function(function) => function.is_async || function.is_generator,
+      Self::Arrow(arrow) => arrow.is_async,
+      Self::Function(function) => function.is_async,
     }
+  }
+
+  fn is_generator(self) -> bool {
+    matches!(self, Self::Function(function) if function.is_generator)
   }
 
   pub fn params(self) -> Vec<&'a Pat> {
@@ -831,7 +834,6 @@ impl<'a> Inference<'a> {
       params: function.params().into_iter().map(Parameter::new).collect(),
       receiver: function.receiver(),
       type_params: function.type_params(),
-      result: function.is_deferred().then_some(Some(Type::Other)),
       ..Default::default()
     });
     self.function_indices.insert(function.address(), index);
@@ -1358,7 +1360,7 @@ impl<'a> Symbols<'a> {
               self.bind_pattern(block, &pair.value, source, constant);
             }
             ObjectPatProp::Rest(rest) => {
-              let source = source.map(|ty| self.copy_object(ty, |name| !names.contains(name)));
+              let source = source.map(|ty| self.object_rest(ty, &names));
               self.bind_pattern(block, &rest.arg, source, constant);
             }
           }
@@ -1526,9 +1528,11 @@ impl<'a> Symbols<'a> {
   }
 
   fn object_parts(&mut self, place: Place, parts: &mut Parts, object: &'a ObjectPat, ty: Option<Type>) {
+    let mut names = HashSet::new();
     for prop in &object.props {
       match prop {
         ObjectPatProp::Assign(assign) => {
+          names.insert(assign.key.sym.clone());
           let mut ty = ty.as_ref().and_then(|ty| self.named_member(ty, &assign.key.sym));
           if let Some(default) = assign.value.as_deref() {
             ty = self.or_default(place.block, ty, default, Some(Type::Any));
@@ -1537,12 +1541,19 @@ impl<'a> Symbols<'a> {
         }
         ObjectPatProp::KeyValue(pair) => {
           let ty = match self.object_key(place.block, &pair.key) {
-            Names::Known(name) => ty.as_ref().and_then(|ty| self.named_member(ty, &name)),
+            Names::Known(name) => {
+              let member = ty.as_ref().and_then(|ty| self.named_member(ty, &name));
+              names.insert(name);
+              member
+            }
             _ => None,
           };
           self.pattern_parts(place, parts, &pair.value, ty);
         }
-        ObjectPatProp::Rest(rest) => self.pattern_parts(place, parts, &rest.arg, None),
+        ObjectPatProp::Rest(rest) => {
+          let rest_type = ty.as_ref().and_then(|ty| self.object_rest(ty, &names));
+          self.pattern_parts(place, parts, &rest.arg, rest_type);
+        }
       }
     }
   }
@@ -1594,7 +1605,7 @@ impl<'a> Symbols<'a> {
           _ => None,
         }
       }
-      Type::Object(scope) => self.property(*scope, name),
+      Type::Object(scope) | Type::This(scope) => self.property(*scope, name),
       Type::Parameter(_) | Type::Unknown => None,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
@@ -1976,7 +1987,6 @@ impl<'a> Symbols<'a> {
                 params: body.params().into_iter().map(Parameter::new).collect(),
                 receiver: body.receiver(),
                 type_params: body.type_params(),
-                result: body.is_deferred().then_some(Some(Type::Other)),
                 ..Default::default()
               })
             } else {
@@ -2101,25 +2111,34 @@ impl<'a> Symbols<'a> {
     (shape.kind == Kind::Object && shape.bases.is_empty() && shape.names.len() <= MAX_TYPES).then_some(shape)
   }
 
-  pub(super) fn copy_object(&mut self, ty: &Type, includes: impl Fn(&Atom) -> bool) -> Option<Type> {
+  /// Copy the remaining properties into a mutable object, widening fresh literals from the initializer.
+  fn object_rest(&mut self, ty: &Type, excluded: &HashSet<Atom>) -> Option<Type> {
     let Type::Object(scope) = ty.plain() else {
       return None;
     };
-    let shape = self.copyable_shape(*scope)?;
-    let names = shape.names.iter().filter(|(name, _)| includes(name));
-    let shape = Shape {
-      indexes: shape.indexes.clone(),
-      is_open: shape.is_open,
-      numbers: shape
-        .numbers
-        .keys()
-        .map(|name| (name.clone(), NumberKey::Unclear))
-        .collect(),
-      names: names.map(|(name, field)| (name.clone(), field.clone())).collect(),
-      optionals: shape.optionals.clone(),
+    let source = self.copyable_shape(*scope)?;
+    let mut rest = Shape {
+      indexes: source.indexes.clone(),
+      is_open: source.is_open,
       ..Shape::object()
     };
-    Some(self.shape(shape))
+    for (name, field) in &source.names {
+      if excluded.contains(name) {
+        continue;
+      }
+      if source.numbers.contains_key(name) {
+        rest.numbers.insert(name.clone(), NumberKey::Unclear);
+      }
+      if source.optionals.contains(name) {
+        rest.optionals.insert(name.clone());
+      }
+      let field = match field {
+        Field::Known(ty) => Field::Known(ty.clone().map(Type::widen)),
+        field => field.clone(),
+      };
+      rest.names.insert(name.clone(), field);
+    }
+    Some(self.shape(rest))
   }
 
   /// The properties of an object that is copied into another one.
@@ -2178,13 +2197,47 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Follow the iterator method, including one inherited from an interface or a library base.
+  fn iterator_element(&mut self, ty: &Type) -> Option<Type> {
+    self.nested(|symbols| {
+      let key = UniqueSymbol::WellKnown("iterator".into()).name();
+      let method = symbols.member(ty, &key)?;
+      let iterator = symbols.result_type(&method, SignatureKind::Call)?;
+      if let Type::Library(library) = &iterator
+        && matches!(
+          library.name.as_str(),
+          "Iterator"
+            | "IterableIterator"
+            | "IteratorObject"
+            | "Generator"
+            | "ArrayIterator"
+            | "MapIterator"
+            | "RegExpStringIterator"
+            | "SetIterator"
+            | "StringIterator"
+        )
+      {
+        return library.args.first()?.clone();
+      }
+      let next = symbols.member(&iterator, &"next".into())?;
+      let result = symbols.result_type(&next, SignatureKind::Call)?;
+      let mut elements = vec![];
+      for part in result.members() {
+        let done = symbols.member(part, &"done".into());
+        if !matches!(done, Some(Type::Literal(Literal::Boolean(true), _))) {
+          elements.push(symbols.member(part, &"value".into()));
+        }
+      }
+      Type::union(elements)
+    })
+  }
+
   /// The type of each value that `for...of` reads.
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
       Type::Any | Type::Auto => return Some(Type::Any),
-      Type::Library(library) if matches!(library.name.as_str(), "ArrayIterator" | "MapIterator" | "SetIterator") => {
-        return library.args.first()?.clone();
-      }
+      Type::Library(library) if library.name == "Iterable" => return library.args.first()?.clone(),
+      Type::Library(_) => return self.iterator_element(ty),
       Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Object(scope) => *scope,
       Type::Union(types) => {
@@ -2198,6 +2251,7 @@ impl<'a> Symbols<'a> {
       // An interface or a class can extend an array. An intersection can have several of them.
       return match self.lists_of(scope).as_slice() {
         [list] => self.element(&Type::Object(*list)),
+        [] => self.iterator_element(ty),
         _ => None,
       };
     }
@@ -2636,7 +2690,11 @@ impl<'a> Symbols<'a> {
   /// The types that a function returns, before they get wider.
   pub(super) fn returned_literal(&mut self, function: usize) -> Option<Type> {
     let signature = &self.inference.functions[function];
-    if signature.annotation.is_some() {
+    if signature.annotation.is_some()
+      || signature
+        .body
+        .is_some_and(|body| body.is_async() || body.is_generator())
+    {
       return self.return_type(function);
     }
     let (block, body) = (signature.block, signature.body?);
@@ -2649,9 +2707,48 @@ impl<'a> Symbols<'a> {
     Type::union(types)
   }
 
-  /// The type that follows from the `return` statements of a function.
+  /// An async function or a generator keeps its wrapper even when an inner type is unknown.
   fn returned_type(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
     self.read_function(block, body);
+    let mut result = self.returned_value(block, body);
+    if body.is_async() {
+      result = result.and_then(|ty| self.awaited_type(&ty));
+    }
+    if body.is_generator() {
+      let flow = self.flow.functions.get(&body.address())?;
+      let (yields, inputs) = (flow.yields.clone(), flow.yield_inputs.clone());
+      let mut elements = vec![];
+      for value in yields {
+        let mut ty = match value.arg.as_deref() {
+          Some(arg) => self.expression_type(block, arg),
+          None => Some(Type::fixed(Literal::Undefined)),
+        };
+        if value.delegate {
+          ty = ty.and_then(|ty| self.element(&ty));
+        }
+        if body.is_async() {
+          ty = ty.and_then(|ty| self.awaited_type(&ty));
+        }
+        elements.push(ty);
+      }
+      let element = Type::union(elements).map(Type::widen);
+      let inputs: Vec<_> = inputs.into_iter().map(|ty| self.type_of(block, ty)).collect();
+      let input = if inputs.is_empty() {
+        Some(Type::Unknown)
+      } else {
+        self.intersection(inputs)
+      };
+      let name = if body.is_async() { "AsyncGenerator" } else { "Generator" };
+      self.library_type(&name.into(), &[element, result, input])
+    } else if body.is_async() {
+      self.library_type(&"Promise".into(), &[result])
+    } else {
+      result
+    }
+  }
+
+  /// The type that follows from the `return` statements of a function.
+  fn returned_value(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
     let flow = self.flow.functions.get(&body.address())?;
     let (end, returns_nothing, returns) = (flow.end, flow.returns_nothing, flow.returns.clone());
     let is_arrow_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());

@@ -84,11 +84,11 @@ Bare boolean attributes and literal `true` or `false` can be precompiled. The re
 
 ### Module Kind
 
-By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only and unused assignments. A local alias such as `import x = A.B` alone keeps ES output. Other files default to ES output. Declaration files emit no executable body.
+By default, `.cjs` and `.cts` use CommonJS. A `.ts` or `.tsx` file uses CommonJS when an external `import x = require()` or `export =` remains after removing type-only and unused assignments. A local alias such as `import x = A.B` alone keeps ES output and preserves the global declarations of a script. Other files default to ES output. Declaration files emit no executable body.
 
 CommonJS output drops assignments that export only a type or a constant enum. A bare export uses the local declaration. For example, with `type Date = string`, `export = Date` disappears and `export = Date.name` reads the name of the global constructor.
 
-Scripts and modules inline members of constant enums declared in the file, including local enums. Access can use aliases, optional chains and constant keys such as `N[key].A` with `const key = "E"`. For example, `declare const enum E { A = 42 }` followed by `import V = E` and `export = V.A` emits `module.exports = 42`. A namespace containing only constant enums disappears. If the namespace instead exports an import alias of a constant enum, the namespace object remains and the alias disappears.
+Scripts and modules inline members of constant enums declared in the file, including local enums. Access can use aliases, optional chains and constant keys such as `N[key].A` with `const key = "E"`. For example, `declare const enum E { A = 42 }` followed by `import V = E` and `export = V.A` emits `module.exports = 42`. A computed key with a single literal type can also identify the enum. If `key()` has return type `"E"` and `N.E` is a constant enum, inlining `N[key()].A` removes the call to `key()`. A namespace containing only constant enums disappears. If the namespace instead exports an import alias of a constant enum, the namespace object remains and the alias disappears.
 
 ES output rejects external import assignments and export assignments that survive TypeScript elision. An unused import assignment or one used only in types can disappear without a diagnostic. A runtime use or `verbatimModuleSyntax` keeps the binding and triggers the diagnostic.
 

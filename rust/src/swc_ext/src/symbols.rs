@@ -174,6 +174,8 @@ pub(crate) struct Symbols<'a> {
   namespaces: HashMap<Key, usize>,
   /// Explicit namespaces and whether they contribute a value to type queries, including an erased constant enum.
   namespace_declarations: HashMap<Key, bool>,
+  /// The export tables of actual namespaces, distinct from the static members of a class or function.
+  namespace_scopes: HashSet<usize>,
   blocks: HashMap<usize, Block>,
   block_scopes: HashMap<Span, usize>,
   member_types: Vec<(Key, Span)>,
@@ -215,16 +217,22 @@ pub(crate) struct ClassKey<'a> {
   pub is_assigned: bool,
 }
 
+/// The scope of the original TypeScript program, before lowering or erasing any declarations.
+#[derive(Clone, Copy)]
+pub(crate) struct ProgramScope {
+  pub global: bool,
+  pub unresolved: SyntaxContext,
+}
+
 impl<'a> Symbols<'a> {
   /// The declarations of a program, without the ones in functions.
-  pub fn new(body: &'a [ModuleItem], unresolved: SyntaxContext) -> Self {
+  pub fn new(body: &'a [ModuleItem], scope: ProgramScope) -> Self {
     let mut symbols = Self {
-      unresolved,
+      unresolved: scope.unresolved,
       ..Default::default()
     };
-    let script = body.iter().all(|item| matches!(item, ModuleItem::Stmt(_)));
-    symbols.inference.global_scope = script.then_some(0);
-    symbols.collect(body, 0, 0, false, script);
+    symbols.inference.global_scope = scope.global.then_some(0);
+    symbols.collect(body, 0, 0, false, scope.global);
     symbols.namespace_members();
     symbols
   }
@@ -232,10 +240,10 @@ impl<'a> Symbols<'a> {
   /// The declarations of a program, and the ones in functions that some names depend on.
   pub fn with_local_declarations(
     body: &'a [ModuleItem],
-    unresolved: SyntaxContext,
+    scope: ProgramScope,
     declarations: &'a LocalDeclarations,
   ) -> Self {
-    let mut symbols = Self::new(body, unresolved);
+    let mut symbols = Self::new(body, scope);
     if !symbols.functions.is_empty() {
       symbols.collect_properties(body);
     }
@@ -497,6 +505,9 @@ impl<'a> Symbols<'a> {
             self.type_imports.insert(key.clone());
             self.types.insert(key);
           } else if let TsModuleRef::TsEntityName(name) = &import.module_ref {
+            if global {
+              self.inference.global_properties.insert(import.id.sym.clone());
+            }
             self.bind(&import.id, Binding::Alias(block, name));
             self.inference.exported.insert(key.clone(), import.id.to_id());
             let mut target = vec![];
@@ -615,6 +626,7 @@ impl<'a> Symbols<'a> {
         }
         Decl::TsEnum(enumeration) => {
           let owner = self.value_scope(scope, &enumeration.id);
+          self.namespace_scopes.insert(owner);
           if enumeration.is_const {
             self.const_enums.insert(owner);
           }
@@ -797,6 +809,7 @@ impl<'a> Symbols<'a> {
     // Allocate one export scope per merged namespace and a fresh private
     // scope for each declaration.
     let exports = self.exports(name);
+    self.namespace_scopes.insert(exports);
     self.bind(id, Binding::Object(exports));
     self.namespace_body(parent, exports, body, ambient);
   }
@@ -1035,20 +1048,54 @@ impl<'a> Symbols<'a> {
       })
   }
 
-  /// Follow import assignments in the namespace space, using the same cycle handling as export resolution.
-  pub fn library_namespace(&self, block: usize, id: &Ident) -> Option<Atom> {
+  /// A type-only namespace has no receiver for a value query. A script namespace extends the library object.
+  pub fn uses_library_value(&self, block: usize, id: &Ident) -> bool {
+    if !crate::inference::is_library_namespace(&id.sym) {
+      return false;
+    }
     let key = self.lookup(block, &id.sym, true);
-    if self.is_library_root(&key) {
-      return Some(key.1);
+    self.namespace_declarations.contains_key(&key)
+      && (self.is_unresolved(id) || self.declared_object(id) == self.object(&key))
+      && (Some(key.0) == self.inference.global_scope || !self.is_declared(&key))
+  }
+
+  /// A type can come from the standard library, an export of the file, or both.
+  pub fn qualified_member(&self, block: usize, name: &TsQualifiedName) -> (Option<Atom>, Option<Key>) {
+    let mut path = vec![];
+    let mut root = &name.left;
+    while let TsEntityName::TsQualifiedName(part) = root {
+      path.push(part.right.sym.clone());
+      root = &part.left;
     }
-    let alias = self.aliases.get(&key)?;
-    if !self.is_unresolved(id) && alias.id.to_id() != id.to_id() {
-      return None;
+    self.type_member(block, entity_root(root), path, &name.right.sym)
+  }
+
+  /// Follow the qualifier from its lexical root, then look up the last member in the type space.
+  pub fn type_member(&self, block: usize, id: &Ident, path: Vec<Atom>, name: &Atom) -> (Option<Atom>, Option<Key>) {
+    // Declarations in the library table have no syntax context. A local namespace cannot shadow their references.
+    if id.ctxt == SyntaxContext::empty() {
+      return (
+        crate::inference::is_library_namespace(&id.sym).then(|| id.sym.clone()),
+        None,
+      );
     }
-    match self.resolve(key, &mut HashMap::new()) {
-      Target::Library(name) => Some(name),
+    let key = self.lookup(block, &id.sym, true);
+    if !self.is_unresolved(id)
+      && !self.is_library_root(&key)
+      && self.aliases.get(&key).map(|alias| alias.id.to_id()) != Some(id.to_id())
+      && self.declared_object(id) != self.object(&key)
+    {
+      return (None, None);
+    }
+    let target = self.resolve_path(key, Some(path), &mut HashMap::new());
+    let member = self
+      .member_key(&target, name)
+      .filter(|key| self.inference.exported_types.contains_key(key));
+    let namespace = match target {
+      Target::Library(root) => Some(root),
       _ => None,
-    }
+    };
+    (namespace, member)
   }
 
   fn is_library_root(&self, key: &Key) -> bool {
@@ -1058,6 +1105,22 @@ impl<'a> Symbols<'a> {
       && (!self.values.contains(key) || self.inference.exported.contains_key(key) || self.object(key).is_some())
       && (!self.namespace_declarations.contains_key(key)
         || key.1 != "globalThis" && Some(key.0) == self.inference.global_scope)
+  }
+
+  /// A qualified alias needs a namespace. A variable, class or type alone cannot hide a library namespace.
+  fn qualifier(&self, name: &Atom, target: Target) -> Target {
+    if crate::inference::is_library_namespace(name) {
+      let scope = match &target {
+        Target::Library(_) => return target,
+        Target::Namespace(scope) => Some(*scope),
+        Target::Type(key) => self.object(key),
+        _ => None,
+      };
+      if !scope.is_some_and(|scope| self.namespace_scopes.contains(&scope)) {
+        return Target::Library(name.clone());
+      }
+    }
+    target
   }
 
   /// A file can add members to a library namespace and values to library types.
@@ -1080,20 +1143,49 @@ impl<'a> Symbols<'a> {
       Target::Library(root) => return self.library_member(root, name),
       _ => return None,
     };
+    // The global object refers to itself. An explicit namespace on it supplies the nested declarations.
+    if name == "globalThis"
+      && let Some(global) = self.inference.global_scope
+    {
+      let key = (global, name.clone());
+      if self.object(&key) == Some(scope) {
+        return Some(key);
+      }
+    }
     Some((scope, name.clone()))
   }
 
   /// Resolve an alias before following the caller's remaining members. A provisional value breaks cycles. Completed entries retain the namespace for subsequent lookups.
   fn resolve(&self, key: Key, cache: &mut HashMap<Key, Target>) -> Target {
+    self.resolve_path(key, None, cache)
+  }
+
+  /// A path is stored from the last member back to its root. Even an empty path can qualify a type.
+  fn resolve_path(&self, key: Key, path: Option<Vec<Atom>>, cache: &mut HashMap<Key, Target>) -> Target {
     enum Step {
+      Root(Key),
       Lookup(Key),
       Member(Atom),
+      Qualify(Atom),
       Finish(Key),
     }
-    let mut steps = vec![Step::Lookup(key)];
+    let mut steps = match path {
+      Some(path) => path.into_iter().map(Step::Member).chain([Step::Root(key)]).collect(),
+      None => vec![Step::Lookup(key)],
+    };
     let mut result = Target::Value;
     while let Some(step) = steps.pop() {
       match step {
+        Step::Root(key) => {
+          if self.is_library_root(&key) {
+            result = Target::Library(key.1);
+          } else {
+            if self.aliases.contains_key(&key) && crate::inference::is_library_namespace(&key.1) {
+              steps.push(Step::Qualify(key.1.clone()));
+            }
+            steps.push(Step::Lookup(key));
+          }
+        }
         Step::Lookup(key) => {
           let global = Some(key.0) == self.inference.global_scope;
           result = if global && self.is_library_root(&key) && self.namespaces.contains_key(&key) {
@@ -1113,12 +1205,11 @@ impl<'a> Symbols<'a> {
             steps.push(Step::Finish(key));
             steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
             let key = self.lookup(*block, &path[0], path.len() > 1);
-            // A variable or function can shadow a value, but cannot supply the namespace of an import assignment.
-            if path.len() > 1 && self.is_library_root(&key) {
-              result = Target::Library(key.1);
+            steps.push(if path.len() > 1 {
+              Step::Root(key)
             } else {
-              steps.push(Step::Lookup(key));
-            }
+              Step::Lookup(key)
+            });
             continue;
           } else if self.possible_values.contains(&key) {
             Target::Possible(key)
@@ -1138,9 +1229,17 @@ impl<'a> Symbols<'a> {
             Target::Value
           };
         }
+        Step::Qualify(name) => result = self.qualifier(&name, result),
         Step::Member(name) => {
           if let Some(key) = self.member_key(&result, &name) {
-            steps.push(Step::Lookup(key));
+            if let Target::Library(root) = &result
+              && crate::inference::library_has_member(root, &name)
+              && !self.is_declared(&key)
+            {
+              result = self.object(&key).map_or(Target::Value, Target::Namespace);
+            } else {
+              steps.push(Step::Lookup(key));
+            }
           } else if let Target::Library(root) = result {
             result = if crate::inference::library_type_only(&root, &name) {
               Target::Type((0, name))
@@ -1550,6 +1649,7 @@ struct EnumUses<'s, 'a> {
   symbols: &'s mut Symbols<'a>,
   cache: &'s mut HashMap<Key, Target>,
   constants: EnumConstants,
+  keys: &'a HashMap<Span, Box<Expr>>,
   block: usize,
 }
 
@@ -1565,6 +1665,7 @@ impl EnumUses<'_, '_> {
           MemberName::Entity(Expr::Ident(id)) => self.symbols.constant_name(self.block, id),
           _ => None,
         }
+        .or_else(|| self.symbols.key_name(self.block, self.keys.get(&key.span)?))
       }
       _ => None,
     }
@@ -1578,7 +1679,7 @@ impl EnumUses<'_, '_> {
         Expr::OptChain(chain) => chain.base.as_member()?,
         _ => break,
       };
-      path.push(self.member_name(&member.prop)?);
+      path.push((self.member_name(&member.prop), member.span));
       expr = &member.obj;
     }
     let id = crate::type_only::value_expr(expr).as_ident()?;
@@ -1603,7 +1704,17 @@ impl EnumUses<'_, '_> {
     }
     loop {
       let target = self.symbols.resolve(key, self.cache);
-      if let Some(name) = path.pop() {
+      if let Some((name, span)) = path.pop() {
+        let Some(name) = name else {
+          // A namespace with only constant enums has no receiver for a dynamic property read.
+          if let Target::Type(key) = &target
+            && self.symbols.namespace_declarations.get(key) == Some(&true)
+            && !self.symbols.values.contains(key)
+          {
+            self.constants.record(span, None);
+          }
+          return None;
+        };
         key = self.symbols.member_key(&target, &name)?;
       } else {
         let Target::Namespace(scope) = target else { return None };
@@ -1648,23 +1759,13 @@ impl Visit for EnumUses<'_, '_> {
 }
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
-pub(crate) fn resolve_names(module: &Module, unresolved: SyntaxContext, required: bool) -> ResolvedNames {
+pub(crate) fn resolve_names(module: &Module, scope: ProgramScope, required: bool) -> ResolvedNames {
   #[derive(Default)]
   struct Candidates {
     enums: Vec<Id>,
-    keys: Vec<Id>,
   }
   impl Visit for Candidates {
     noop_visit_type!();
-
-    fn visit_member_expr(&mut self, member: &MemberExpr) {
-      if let MemberProp::Computed(key) = &member.prop
-        && let Expr::Ident(id) = crate::type_only::value_expr(&key.expr)
-      {
-        self.keys.push(id.to_id());
-      }
-      member.visit_children_with(self);
-    }
 
     fn visit_ts_enum_decl(&mut self, decl: &TsEnumDecl) {
       if decl.is_const {
@@ -1677,15 +1778,45 @@ pub(crate) fn resolve_names(module: &Module, unresolved: SyntaxContext, required
   if !required && candidates.enums.is_empty() {
     return ResolvedNames::default();
   }
-  let body = &module.body;
-  let mut symbols = Symbols::new(body, unresolved);
-  if !candidates.enums.is_empty() {
-    candidates.enums.extend(candidates.keys);
+  // The inference caches borrow their expressions. Keep computed keys alive for the entire pass,
+  // and collect the local declarations used by the keys only in files with constant enums.
+  #[derive(Default)]
+  struct Keys {
+    expressions: HashMap<Span, Box<Expr>>,
+    names: Vec<Id>,
+    in_key: bool,
   }
+  impl Visit for Keys {
+    noop_visit_type!();
+
+    fn visit_member_prop(&mut self, prop: &MemberProp) {
+      let MemberProp::Computed(key) = prop else { return };
+      let parent = self.in_key;
+      self.in_key = true;
+      if !matches!(computed_name(&key.expr), MemberName::Known(_)) {
+        self.expressions.insert(key.span, key.expr.clone());
+      }
+      key.visit_children_with(self);
+      self.in_key = parent;
+    }
+
+    fn visit_ident(&mut self, id: &Ident) {
+      if self.in_key {
+        self.names.push(id.to_id());
+      }
+    }
+  }
+  let mut keys = Keys::default();
+  if !candidates.enums.is_empty() {
+    module.visit_with(&mut keys);
+    candidates.enums.extend(keys.names);
+  }
+  let body = &module.body;
+  let mut symbols = Symbols::new(body, scope);
   let missing = candidates
     .enums
     .into_iter()
-    .filter(|id| id.1 != unresolved && !symbols.inference.bindings.contains_key(id));
+    .filter(|id| id.1 != scope.unresolved && !symbols.inference.bindings.contains_key(id));
   let locals = crate::local_declarations::local_declarations(module, missing);
   for (namespace, decl) in &locals {
     symbols.local_declaration(*namespace, decl);
@@ -1804,6 +1935,7 @@ pub(crate) fn resolve_names(module: &Module, unresolved: SyntaxContext, required
     let mut uses = EnumUses {
       symbols: &mut symbols,
       cache: &mut cache,
+      keys: &keys.expressions,
       constants,
       block: 0,
     };
@@ -2006,7 +2138,13 @@ pub(crate) fn read_members<T>(code: &str, read: impl FnOnce(&Symbols) -> T) -> T
   let unresolved = parsed
     .0
     .with_marks(|marks| SyntaxContext::empty().apply_mark(marks.unresolved));
-  let mut symbols = Symbols::new(&module.body, unresolved);
+  let mut symbols = Symbols::new(
+    &module.body,
+    ProgramScope {
+      global: false,
+      unresolved,
+    },
+  );
   crate::inference::find_members(&mut symbols, &module.body);
   assert!(symbols.statics.iter().any(|(_, name)| name == "x"));
   read(&symbols)

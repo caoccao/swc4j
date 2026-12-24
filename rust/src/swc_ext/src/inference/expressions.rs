@@ -339,6 +339,9 @@ impl<'a> Symbols<'a> {
         scope = self.parent_block(parent);
       }
     }
+    if self.uses_library_value(block, id) {
+      return super::library_types::global(&id.sym);
+    }
     if let Some(binding) = self.binding(block, id) {
       let declared = self.declared(&binding);
       let reference = (binding, vec![]);
