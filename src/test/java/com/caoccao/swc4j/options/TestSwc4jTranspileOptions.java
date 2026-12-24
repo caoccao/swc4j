@@ -329,6 +329,14 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("namespace N {export const enum E{A=42}} export=N", "{}", "true"),
                 List.of("const enum E{A=42} namespace N {export import V=E} export import W=N", "{\"W\":{}}"),
                 List.of("const enum E{A=42} namespace N {export import V=E} export=N", "{}", "false"),
+                List.of("declare global {namespace N {const enum E{A=42}}} namespace N{export type X=string} export=[N.E.A,N?.E.A]", "[42,42]"),
+                List.of("declare global {namespace N {const enum E{A=42}}} const N={E:{A:7}}; export=N.E.A", "7"),
+                List.of("const enum E{A=42} function f(){const enum E{A=-0} return Object.is(E.A,-0)} export=[E.A,f(),Object.is(-0,-0)]", "[42,false,true]"),
+                List.of("namespace N{export const k=40} import v=N.k; const enum E{A=v,B=E?.A+2} export=E.B", "42"),
+                List.of("const key='E'; namespace N {export const enum E {A=42}} export=N[key]?.A", "42"),
+                List.of("namespace N {export const enum E {A=42}} function f(){const k='E' as const; return N[k].A} export=f()", "42"),
+                List.of("namespace N {export const enum E {A='abc'}} export=N.E.A.length", "3"),
+                List.of("let i=0; namespace N{export const E={A:42}} const enum K{A=1} export=[N[(++i,'E')].A,i,K.A]", "[42,1,1]"),
                 List.of("declare const enum E{A=42} namespace N {export import V=E} const x=N.V.A", "{}"),
                 List.of("declare global {namespace N {const enum E{A=42}}} import V=globalThis.N.E; export=[globalThis.N.E.A,V.A]", "[42,42]"),
                 List.of("const globalThis={N:{E:{A:7}}}; declare global {namespace N {const enum E{A=42}}} export=globalThis.N.E.A", "7"),
@@ -344,6 +352,35 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                     assertThat(runtime.getExecutor("module.exports === exports").executeBoolean()).as(js)
                             .isEqualTo(Boolean.parseBoolean(row.get(2)));
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testCommonJsGlobalBindingsAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        String original = "module.exports === exports && Object.keys(exports).length === 0 && reads === 0";
+        for (var row : List.of(
+                List.of("type globalThis=string; export=globalThis", original),
+                List.of("type Intl=string; export=Intl", original),
+                List.of("interface Reflect{} export=Reflect", original),
+                List.of("const Intl={get CollatorOptions(){reads++;throw Error('read')}}; import V=Intl.CollatorOptions; export=V", original),
+                List.of("const globalThis={get Record(){reads++;return 42}}; import V=globalThis.Record; export=V", original),
+                List.of("declare global {namespace Date {namespace T {type K=string}}} import V=globalThis.Date.T.K; export=V", original),
+                List.of("declare global {namespace Date {type T=string}} export=Date.now", "module.exports === Date.now"),
+                List.of("type Date=string; export=Date", original),
+                List.of("type Date=string; export=Date.name", "module.exports === 'Date'"),
+                List.of("type Date=string; export=Date['name']", "module.exports === 'Date'"),
+                List.of("interface Array<T>{} export=Array.length", "module.exports === 1"),
+                List.of("type N=string; declare global{var N:{x:number}} export=N.x", "module.exports === 42"),
+                List.of("const Intl=42; export=Intl", "module.exports === 42"),
+                List.of("namespace Intl {export const CollatorOptions=42} import V=Intl.CollatorOptions; export=V", "module.exports === 42"))) {
+            String js = swc4j.transpile(row.get(0), options).getCode();
+            try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
+                String script = "let reads=0; const exports={}, module={exports}; globalThis.N={x:42}; "
+                        + "(function(module,exports){" + js + "\n})(module,exports); " + row.get(1);
+                assertThat(runtime.getExecutor(script).executeBoolean()).as(row.get(0)).isTrue();
             }
         }
     }
@@ -1027,6 +1064,23 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testLegacyDecoratorGlobalAliasesAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true));
+        String hook = "const types=[]; Reflect.metadata=(k,v)=>(t,p)=>{if(k==='design:type')types.push(v)}; ";
+        String getter = "let reads=0; Object.defineProperty(globalThis,'X',{get(){reads++;throw Error('read')}}); ";
+        assertDecoratorResults(options, Map.ofEntries(
+                Map.entry(hook + getter + "import X=globalThis.DateConstructor; class C {@d p!:X} reads===0 && types[0]===Function", "true"),
+                Map.entry(hook + getter + "import X=globalThis.ClassDecorator; class C {@d p!:X} reads===0 && types[0]===Function", "true"),
+                Map.entry(hook + getter + "import X=globalThis.Record; class C {@d p!:X<string,number>} reads===0 && types[0]===Object", "true"),
+                Map.entry(hook + "globalThis.X=class X{}; export {}; declare global {class X{}} import V=globalThis.X; class C {@d p!:V} types[0]===globalThis.X", "true"),
+                Map.entry(hook + "globalThis.N={X:class X{}}; export {}; declare global {namespace N{class X{}}} import V=globalThis.N.X; class C {@d p!:V} types[0]===globalThis.N.X", "true"),
+                Map.entry(hook + "import G=globalThis; class C {@d p!:G.DateConstructor; @d q!:G.ReadonlyArray<number>} types[0]===Function && types[1]===Array", "true"),
+                Map.entry(hook + "import X=globalThis.Symbol; import Y=globalThis.BigInt; class C {@d p!:X; @d q!:Y; @d r!:symbol; @d s!:bigint} "
+                        + "types[0]===Object && types[1]===Object && types[2]===Symbol && types[3]===BigInt", "true")));
+    }
+
+    @Test
     public void testLegacyDecoratorPrivateEnvironmentsAtRuntime() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
                 .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true));
@@ -1065,6 +1119,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         String check = "@(() => {eval('var leaked=1'); r = [typeof leaked, (function(){return this})() === undefined]})";
         String hook = "const types=[]; Reflect.metadata=(k,v)=>(t,p)=>{if(k==='design:type')types.push(v)}; ";
         assertDecoratorResults(options, Map.ofEntries(
+                Map.entry(hook + "Object.getPrototypeOf=()=>{throw Error('unused')}; " + missing + "; types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "Object.getPrototypeOf=()=>({}); " + missing + "; types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "Object.defineProperty(Object,'getPrototypeOf',{get(){throw Error('unused')}}); " + missing + "; types.length===1 && types[0]===Object", "true"),
                 Map.entry("ReferenceError.prototype.constructor=null; " + missing, "42"),
                 Map.entry("ReferenceError.prototype.constructor=class Custom{}; " + missing, "42"),
                 Map.entry("Object.defineProperty(ReferenceError, Symbol.hasInstance,{value:()=>false}); " + missing, "42"),

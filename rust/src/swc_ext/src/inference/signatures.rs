@@ -170,18 +170,46 @@ impl<'a> Symbols<'a> {
     {
       return;
     }
-    let signature = signature.clone();
-    let outer = std::mem::take(&mut self.inference.initializer_parameters);
+    let mut signature = signature.clone();
+    let block = self.type_scope(signature.block);
+    signature.block = block;
+    if let Some(Some(instance)) = &signature.result {
+      self.inference.initializer_receivers.insert(block, instance.clone());
+    }
     for (index, param) in signature.params.iter().enumerate() {
-      let ty = self.declaration(|symbols| symbols.parameter_type(&signature, param));
-      if param.initializer.is_some() && param.annotation.is_none() {
-        self.inference.functions[function].params[index].inferred = ty.clone();
+      let mut ty = self.declaration(|symbols| symbols.parameter_type(&signature, param));
+      if let Some(init) = param.initializer {
+        if param.annotation.is_none() {
+          self.inference.functions[function].params[index].inferred = ty.clone();
+        } else if let Some(declared) = &ty
+          && declared.members().iter().any(Type::is_undefined)
+          && let Some(value) = self.expression_type(block, init)
+          && !value
+            .members()
+            .iter()
+            .any(|ty| ty.is_undefined() || matches!(ty, Type::Any | Type::Unknown))
+        {
+          // The caller can still omit the argument or pass undefined. Only later defaults see the narrowed binding.
+          ty = Some(declared.without(Type::is_undefined));
+        }
       }
       if let Some(id) = param.name {
-        self.inference.initializer_parameters.insert(id.to_id(), ty);
+        self
+          .inference
+          .initializer_parameters
+          .entry(block)
+          .or_default()
+          .insert(id.to_id(), ty);
+      } else if let Some(pattern) = param.pattern {
+        let bindings = self.parameter_bindings(block, pattern, ty);
+        self
+          .inference
+          .initializer_parameters
+          .entry(block)
+          .or_default()
+          .extend(bindings);
       }
     }
-    self.inference.initializer_parameters = outer;
   }
 
   /// Resolve each extends clause in the derived scope and bind its arguments in the base scope.
@@ -757,7 +785,13 @@ impl<'a> Symbols<'a> {
     }
     match param.annotation {
       Some(annotation) => self.type_of(signature.block, annotation),
-      None if let Some(value) = param.initializer => self.expression_type(signature.block, value).map(Type::widen),
+      None if let Some(value) = param.initializer => {
+        if param.pattern.is_some() {
+          self.destructured_type(signature.block, value, None).map(Type::widen)
+        } else {
+          self.expression_type(signature.block, value).map(Type::widen)
+        }
+      }
       None if signature.body.is_some() => None,
       None => Some(Type::Any),
     }

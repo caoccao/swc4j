@@ -218,9 +218,11 @@ impl<'a> Symbols<'a> {
           name => self.type_name(block, name, args),
         }
       }
-      TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(_)) => {
+      TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(intersection)) => {
         let mut types = vec![];
-        self.intersected_types(block, ty, &mut types);
+        for ty in &intersection.types {
+          self.intersected_types(block, ty, &mut types);
+        }
         self.intersection(types)
       }
       TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
@@ -303,8 +305,14 @@ impl<'a> Symbols<'a> {
         for ty in &intersection.types {
           self.intersected_types(block, ty, &mut parts);
         }
-        if parts.iter().flatten().any(Type::is_any) {
-          // This is `any` already, whatever is around it.
+        // Reduce a grouped primitive or empty object before counting the operands of its parent.
+        // Keep object members together until all constraints on a shared property are known.
+        let simple = |ty: &Type| match ty {
+          Type::BigInt | Type::Branded(..) | Type::Number | Type::String | Type::Unknown => true,
+          Type::Object(scope) => self.is_empty_object(*scope),
+          _ => false,
+        };
+        if parts.iter().flatten().all(simple) || parts.iter().flatten().any(Type::is_any) {
           types.push(self.intersection(parts));
         } else {
           types.extend(parts);
@@ -672,6 +680,22 @@ impl<'a> Symbols<'a> {
         prop: MemberProp::Ident(name),
         ..
       }) => {
+        let namespace = match &**obj {
+          Expr::Ident(id) => self.library_namespace(block, id),
+          Expr::Member(MemberExpr {
+            obj,
+            prop: MemberProp::Ident(part),
+            ..
+          }) if part.sym == "Intl"
+            && self.library_namespace(block, obj.as_ident()?).as_deref() == Some("globalThis") =>
+          {
+            Some(part.sym.clone())
+          }
+          _ => None,
+        };
+        if let Some(ty) = self.qualified_library_type(namespace.as_deref(), &name.sym, &args) {
+          return ty;
+        }
         let Type::Object(scope) = self.expression_type(block, obj)? else {
           return None;
         };
@@ -737,22 +761,9 @@ impl<'a> Symbols<'a> {
       TsEntityName::Ident(id) => return self.type_reference(block, id, args),
       TsEntityName::TsQualifiedName(qualified) => qualified,
     };
-    if self.is_intl_namespace(block, &qualified.left) {
-      let name = format!("Intl.{}", qualified.right.sym);
-      if super::library_declarations::is_declared(&name) {
-        return self.library_type(&name.into(), &args);
-      }
-    }
-    if self.is_global_namespace(block, &qualified.left) {
-      if let Some(scope) = self.inference.global_scope {
-        let key = (scope, qualified.right.sym.clone());
-        if !self.augments_global_interface(&key)
-          && (self.inference.exported_types.contains_key(&key) || self.object(&key).is_some())
-        {
-          return self.exported_type(&key, args);
-        }
-      }
-      return self.utility_with_origin(&qualified.right.sym, args);
+    let namespace = self.library_qualifier(block, &qualified.left);
+    if let Some(ty) = self.qualified_library_type(namespace.as_deref(), &qualified.right.sym, &args) {
+      return ty;
     }
     let Type::Object(scope) = self.declaration(|symbols| symbols.namespace_type(block, &qualified.left))? else {
       return None;
@@ -764,25 +775,44 @@ impl<'a> Symbols<'a> {
     self.exported_type(&(scope, name.clone()), args)
   }
 
-  pub(super) fn is_intl_namespace(&self, block: usize, name: &TsEntityName) -> bool {
-    match name {
-      TsEntityName::Ident(id) if id.sym == "Intl" => {
-        let key = self.lookup(block, &id.sym, true);
-        if Self::is_library_name(id) || self.is_unresolved(id) && self.is_global_type(block, &id.sym) {
-          return true;
-        }
-        Some(key.0) == self.inference.global_scope
-          && self
-            .object(&key)
-            .is_some_and(|scope| self.is_unresolved(id) || self.declared_object(id) == Some(scope))
+  /// The outer option distinguishes a library member of unknown type from a member of a local namespace.
+  fn qualified_library_type(
+    &mut self,
+    namespace: Option<&str>,
+    name: &Atom,
+    args: &[Option<Type>],
+  ) -> Option<Option<Type>> {
+    match namespace? {
+      "Intl" => {
+        let name = format!("Intl.{name}");
+        super::library_declarations::is_declared(&name).then(|| self.library_type(&name.into(), args))
       }
-      TsEntityName::TsQualifiedName(path) => path.right.sym == "Intl" && self.is_global_namespace(block, &path.left),
-      _ => false,
+      "globalThis" => {
+        if let Some(scope) = self.inference.global_scope {
+          let key = (scope, name.clone());
+          if !self.augments_global_interface(&key)
+            && (self.inference.exported_types.contains_key(&key) || self.object(&key).is_some())
+          {
+            return Some(self.exported_type(&key, args.to_vec()));
+          }
+        }
+        Some(self.utility_with_origin(name, args.to_vec()))
+      }
+      _ => None,
     }
   }
 
-  pub(super) fn is_global_namespace(&self, block: usize, name: &TsEntityName) -> bool {
-    matches!(name, TsEntityName::Ident(id) if id.sym == "globalThis" && self.is_unresolved(id) && self.is_global_type(block, &id.sym))
+  pub(super) fn library_qualifier(&self, block: usize, name: &TsEntityName) -> Option<Atom> {
+    match name {
+      TsEntityName::Ident(id) => self.library_namespace(block, id),
+      TsEntityName::TsQualifiedName(path)
+        if path.right.sym == "Intl"
+          && self.library_namespace(block, path.left.as_ident()?).as_deref() == Some("globalThis") =>
+      {
+        Some(path.right.sym.clone())
+      }
+      _ => None,
+    }
   }
 
   /// The namespace or enum before the last name of a type.

@@ -3209,6 +3209,28 @@ fn test_alias_keys_of_bound_functions_and_collections() {
 }
 
 #[test]
+fn test_alias_keys_of_entry_types() {
+  for entries in ["null as [object,number][]|null", "[] as [object,number][]|undefined"] {
+    let code = format!("const h=new WeakMap({entries});");
+    assert!(is_assignable(&code, "typeof h", "WeakMap<object,number>"));
+    assert!(!is_assignable(&code, "WeakMap<object,unknown>", "typeof h"));
+  }
+  let code = "const h=new WeakMap([] as [object,number|string][]);";
+  assert!(!is_assignable(code, "typeof h", "WeakMap<object,number>"));
+  assert!(is_assignable(code, "WeakMap<object,number>", "typeof h"));
+  assert!(is_assignable(
+    "const h=new WeakMap(null as null|undefined);",
+    "typeof h",
+    "WeakMap<object,number>"
+  ));
+  assert!(is_assignable(
+    "const h=new WeakMap([] as [Date|RegExp,string][]);",
+    "WeakMap<object,never>",
+    "typeof h"
+  ));
+}
+
+#[test]
 fn test_alias_keys_of_global_declarations_and_expressions() {
   assert!(is_assignable(
     "declare global {namespace N {const x:number}}",
@@ -3220,8 +3242,18 @@ fn test_alias_keys_of_global_declarations_and_expressions() {
     "'N'",
     "keyof typeof globalThis"
   ));
-  assert!(!is_assignable(
+  assert!(is_assignable(
     "declare global {namespace N {const enum E{A}}}",
+    "'N'",
+    "keyof typeof globalThis"
+  ));
+  assert!(is_assignable(
+    "declare global {namespace N {namespace M {const enum E{A}}}}",
+    "'N'",
+    "keyof typeof globalThis"
+  ));
+  assert!(!is_assignable(
+    "declare global {namespace N {interface I {}}}",
     "'N'",
     "keyof typeof globalThis"
   ));
@@ -3241,6 +3273,53 @@ fn test_alias_keys_of_global_declarations_and_expressions() {
     assert_eq!(is_assignable(&code, "'y'", "keyof typeof g"), expected, "{code}");
   }
   assert!(is_assignable("function g(){} const z=g.y=42;", "typeof g.y", "number"));
+}
+
+#[test]
+fn test_alias_keys_of_grouped_intersections() {
+  for primitive in ["number", "bigint", "string"] {
+    for source in [
+      format!("{primitive} & ({{}} & {{}})"),
+      format!("({primitive} & unknown) & {{}}"),
+      format!("{primitive} & ({{}} & unknown)"),
+      format!("(({primitive} & {{}}) & {{}}) & {{}}"),
+    ] {
+      for target in ["object", "{[k:string]:any}"] {
+        assert!(is_assignable("", &source, target), "{source} | {target}");
+      }
+    }
+  }
+  for source in ["number & {} & {}", "(number & {}) & {}", "(number | string) & {}"] {
+    assert!(!is_assignable("", source, "object"), "{source}");
+  }
+}
+
+#[test]
+fn test_alias_keys_of_intl_aliases_and_bases() {
+  for declaration in ["import I=Intl;", "import G=globalThis; import I=G.Intl;"] {
+    assert!(!is_assignable(declaration, "'format'", "keyof I.Collator"));
+    assert!(is_assignable(declaration, "'compare'", "keyof I.Collator"));
+  }
+  for key in ["type", "value", "source", "x"] {
+    assert_eq!(
+      is_assignable("", &format!("'{key}'"), "keyof Intl.DateTimeRangeFormatPart"),
+      key != "x"
+    );
+  }
+  assert!(is_assignable(
+    "interface N extends Intl.DateTimeFormatPart {}",
+    "'type'",
+    "keyof N"
+  ));
+  let target = "Parameters<typeof Intl.RelativeTimeFormat.supportedLocalesOf>";
+  assert!(is_assignable("", "[]", target));
+  assert!(is_assignable("", "[string,{style:'narrow'}]", target));
+  assert!(!is_assignable("", "[string,{style:'wrong'}]", target));
+  assert!(!is_assignable(
+    "",
+    "[]",
+    "Parameters<typeof Intl.Collator.supportedLocalesOf>"
+  ));
 }
 
 #[test]

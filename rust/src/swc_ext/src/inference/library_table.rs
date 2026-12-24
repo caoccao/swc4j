@@ -754,7 +754,7 @@ Intl.PluralRulesConstructor
   supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
 Intl.RelativeTimeFormatConstructor
   new (locales?: Intl.LocalesArgument, options?: Intl.RelativeTimeFormatOptions): Self
-  supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]
+  supportedLocalesOf(locales?: Intl.LocalesArgument, options?: Intl.RelativeTimeFormatOptions): string[]
 Intl.SegmenterConstructor
   new (locales?: Intl.LocalesArgument, options?: Intl.SegmenterOptions): Self
   supportedLocalesOf(locales: Intl.LocalesArgument, options?: {localeMatcher?: Intl.ListFormatLocaleMatcher}): string[]

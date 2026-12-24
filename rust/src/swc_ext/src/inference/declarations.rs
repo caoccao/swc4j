@@ -159,6 +159,7 @@ impl<'a> FunctionBody<'a> {
 #[derive(Clone)]
 pub(crate) struct Parameter<'a> {
   pub initializer: Option<&'a Expr>,
+  pub pattern: Option<&'a Pat>,
   /// The type inferred from a constructor default or the rest tuple after partial application.
   pub inferred: Option<Type>,
   pub name: Option<&'a Ident>,
@@ -176,6 +177,7 @@ impl<'a> Parameter<'a> {
     };
     Self {
       name: name.map(|id| &id.id),
+      pattern: Some(pat.as_assign().map_or(pat, |assign| &assign.left)).filter(|pat| pat.is_object() || pat.is_array()),
       annotation: pattern_annotation(pat),
       initializer: pat.as_assign().map(|assign| &*assign.right),
       inferred: None,
@@ -196,6 +198,7 @@ impl<'a> Parameter<'a> {
     let annotation = id.and_then(|id| id.type_ann.as_ref());
     Self {
       name: id.map(|id| &id.id),
+      pattern: None,
       annotation: annotation.map(|annotation| &*annotation.type_ann),
       initializer: param
         .as_ts_param_prop()
@@ -216,6 +219,7 @@ impl<'a> Parameter<'a> {
     };
     Self {
       name: id.map(|id| &id.id),
+      pattern: None,
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
       initializer: None,
       inferred: None,
@@ -657,8 +661,9 @@ pub(crate) struct AliasOrigin {
 pub(crate) struct Inference<'a> {
   /// Interfaces added to this file's view of the standard library.
   pub augmentations: HashMap<Atom, Vec<(usize, &'a TsInterfaceDecl)>>,
-  /// Names available while inferring the next constructor parameter's default.
-  pub(super) initializer_parameters: HashMap<Id, Option<Type>>,
+  /// Bindings of constructor defaults, by lexical scope. A deferred callback can still read them.
+  pub(super) initializer_parameters: HashMap<usize, HashMap<Id, Option<Type>>>,
+  pub(super) initializer_receivers: HashMap<usize, Type>,
   /// Global functions, instantiated namespaces and var declarations are properties of the global object.
   pub global_properties: HashSet<Atom>,
   pub global_scope: Option<usize>,
@@ -2322,10 +2327,8 @@ impl<'a> Symbols<'a> {
       Expr::Ident(id) => self.fold_name(block, id)?,
       Expr::Lit(Lit::Num(value)) => Literal::number(value.value),
       Expr::Lit(Lit::Str(value)) => string_literal(value.value.clone()),
-      expr @ Expr::Member(_) => match self.expression_type(block, expr)? {
-        Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => value,
-        _ => return None,
-      },
+      Expr::Member(member) => self.fold_member(block, member)?,
+      Expr::OptChain(chain) => self.fold_member(block, chain.base.as_member()?)?,
       Expr::Tpl(template) => {
         let mut parts = vec![];
         for (index, quasi) in template.quasis.iter().enumerate() {
@@ -2350,6 +2353,45 @@ impl<'a> Symbols<'a> {
     Some(value)
   }
 
+  /// Only a binding with a constant initializer can replace a computed name.
+  pub(crate) fn constant_name(&mut self, block: usize, id: &Ident) -> Option<Atom> {
+    let binding = self.binding(block, id)?;
+    if let Some(Variable {
+      kind: VariableKind::Const,
+      pat: Pat::Ident(_),
+      value: Value::Expr(init),
+      ..
+    }) = self.variable_of(&binding)
+      && let MemberName::Known(name) = computed_name(crate::type_only::value_expr(init))
+    {
+      return Some(name);
+    }
+    self.fold_binding(binding)?.name()
+  }
+
+  fn fold_member(&mut self, block: usize, member: &'a MemberExpr) -> Option<Literal> {
+    let Type::Object(scope) = self.expression_type(block, &member.obj)? else {
+      return None;
+    };
+    let name = match &member.prop {
+      MemberProp::Ident(name) => name.sym.clone(),
+      MemberProp::Computed(key) => self.nested(|symbols| symbols.fold(block, &key.expr))?.name()?,
+      _ => return None,
+    };
+    self.fold_property(scope, name)
+  }
+
+  fn fold_property(&mut self, scope: usize, name: Atom) -> Option<Literal> {
+    if self.inference.is_enum(scope) {
+      return match self.property(scope, &name)? {
+        Type::Literal(value, Origin::Member { .. }) => Some(value),
+        _ => None,
+      };
+    }
+    let id = self.inference.exported.get(&(scope, name))?.clone();
+    self.fold_binding(id)
+  }
+
   fn fold_name(&mut self, block: usize, id: &Ident) -> Option<Literal> {
     if let Some(scope) = self.inference.enumeration
       && let Some(Field::Known(ty)) = self.inference.shapes.get(&scope)?.names.get(&id.sym)
@@ -2367,31 +2409,45 @@ impl<'a> Symbols<'a> {
       }
       .filter(|_| self.is_unresolved(id));
     };
-    if matches!(self.inference.bindings.get(&id), Some(Binding::Alias(..))) {
-      return match self.declared(&id)? {
-        Type::Literal(value, Origin::Member { .. }) if value.name().is_some() => Some(value),
-        _ => None,
-      };
-    }
+    self.fold_binding(id)
+  }
+
+  fn fold_binding(&mut self, id: Id) -> Option<Literal> {
     if let Some(value) = self.inference.folded.get(&id) {
       return value.clone();
+    }
+    self.inference.folded.insert(id.clone(), None);
+    let enumeration = self.inference.enumeration.take();
+    let value = self.declaration(|symbols| symbols.fold_initializer(&id));
+    self.inference.enumeration = enumeration;
+    self.inference.folded.insert(id.clone(), value.clone());
+    self.inference.unsettle(CacheKey::Folded(id), Unread::None);
+    value
+  }
+
+  fn fold_initializer(&mut self, id: &Id) -> Option<Literal> {
+    if let Some(Binding::Alias(block, name)) = self.inference.bindings.get(id) {
+      let (block, name) = (*block, *name);
+      return match name {
+        TsEntityName::Ident(id) => self.fold_name(block, id),
+        TsEntityName::TsQualifiedName(path) => {
+          let Type::Object(scope) = self.entity(block, &path.left)? else {
+            return None;
+          };
+          self.fold_property(scope, path.right.sym.clone())
+        }
+      };
     }
     let Variable {
       block,
       pat: Pat::Ident(BindingIdent { type_ann: None, .. }),
       value: Value::Expr(init),
       kind: VariableKind::Const,
-    } = *self.variable_of(&id)?
+    } = *self.variable_of(id)?
     else {
       return None;
     };
-    self.inference.folded.insert(id.clone(), None);
-    let enumeration = self.inference.enumeration.take();
-    let value = self.declaration(|symbols| symbols.fold(block, init));
-    self.inference.enumeration = enumeration;
-    self.inference.folded.insert(id.clone(), value.clone());
-    self.inference.unsettle(CacheKey::Folded(id), Unread::None);
-    value
+    self.fold(block, init)
   }
 
   /// The members that a computed name declares.
@@ -2500,19 +2556,27 @@ impl<'a> Symbols<'a> {
       if pattern_annotation(pat).is_some() || pat.is_rest() {
         continue;
       }
-      let mut parts = HashMap::new();
-      let place = Place {
-        block,
-        is_assignment: false,
-      };
-      self.pattern_parts(place, &mut parts, pat, ty.clone());
-      let mut variables = PatternVariables(vec![]);
-      pat.visit_with(&mut variables);
-      for (id, address) in variables.0 {
-        let ty = parts.get(&address).cloned().flatten();
+      for (id, ty) in self.parameter_bindings(block, pat, ty.clone()) {
         self.inference.types.entry(id).or_insert(ty);
       }
     }
+  }
+
+  /// Project an argument or a constructor default onto the names of its binding pattern.
+  pub(super) fn parameter_bindings(&mut self, block: usize, pat: &'a Pat, ty: Option<Type>) -> Vec<(Id, Option<Type>)> {
+    let mut parts = HashMap::new();
+    let place = Place {
+      block,
+      is_assignment: false,
+    };
+    self.pattern_parts(place, &mut parts, pat, ty);
+    let mut variables = PatternVariables(vec![]);
+    pat.visit_with(&mut variables);
+    variables
+      .0
+      .into_iter()
+      .map(|(id, address)| (id, parts.remove(&address).flatten()))
+      .collect()
   }
 
   /// The parameter that a function tests, and the type for which it returns a truthy value. The inner option is none if it tells nothing about the type.

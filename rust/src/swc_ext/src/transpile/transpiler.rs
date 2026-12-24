@@ -641,15 +641,17 @@ fn run_passes(
         }))
     )
   });
+  let needs_names = has_assignments || has_namespace || options.var_decl_imports;
   let crate::symbols::ResolvedNames {
     constants,
     types,
+    type_exports,
     merged_types,
     properties,
     possible_aliases,
     possible_names,
-  } = if has_assignments || has_namespace || options.var_decl_imports {
-    crate::symbols::resolve_names(&module.body, unresolved)
+  } = if needs_names || source.media_type.is_typed() {
+    crate::symbols::resolve_names(module, unresolved, needs_names)
   } else {
     Default::default()
   };
@@ -667,7 +669,7 @@ fn run_passes(
   };
   let emptied = options.emptied_declarations();
   if has_assignments {
-    cjs::filter_assignments(module, &types, &type_uses, emptied, source)?;
+    cjs::filter_assignments(module, &types, &type_exports, &type_uses, emptied, source)?;
   }
   let kind = module_kind(options, source.media_type, module);
   check_parse_diagnostics(source, kind)?;
@@ -732,7 +734,7 @@ fn run_passes(
   if let Some(error) = &import_error {
     let mut imports = var_decl_imports::ImportsToVarDecls {
       emptied,
-      types: &types,
+      type_exports: &type_exports,
       error,
       exports,
       text: &source.text,
@@ -935,7 +937,7 @@ fn run_passes(
   {
     program.mutate(visit_mut_pass(var_decl_imports::ImportsToVarDecls {
       emptied,
-      types: &types,
+      type_exports: &type_exports,
       error,
       exports: vec![],
       text: &source.text,

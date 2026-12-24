@@ -1309,12 +1309,71 @@ fn test_commonjs_with_types_of_other_kinds() {
 }
 
 #[test]
+fn test_commonjs_constant_enum_paths() {
+  for (code, value) in [
+    (
+      "declare global {namespace N{const enum E{A=42}}} namespace N{export const enum E{A=7}} export=N.E.A",
+      7,
+    ),
+    (
+      "const enum K{E='E'} namespace N{export const enum E{A=42}} export=N[K['E']].A",
+      42,
+    ),
+    (
+      "const key='E'; namespace N {export const enum E {A=42}} export=N[key].A",
+      42,
+    ),
+    (
+      "const enum K{E='E'} namespace N{export const enum E{A=42} export const v=1} export=N[K.E].A",
+      42,
+    ),
+    (
+      "const key='E'; namespace N{export const enum E{A=42} export const v=1} export=N[key]?.A",
+      42,
+    ),
+    ("const enum E{A=4,B=E?.A} export=E.B", 4),
+    ("const enum E{A=4,B=E?.['A']+2} export=E.B", 6),
+    ("namespace N {export const k=42} const enum E{A=N.k} export=E.A", 42),
+    (
+      "namespace N {export const k=1+2} import v=N.k; const enum E{A=v} export=E.A",
+      3,
+    ),
+    (
+      "declare global {namespace N{const enum E{A=42}}} type N=string; export=N.E.A",
+      42,
+    ),
+    (
+      "declare global {namespace N{const enum E{A=42}}} namespace N{export type X=string} export=N?.E.A",
+      42,
+    ),
+  ] {
+    let js = transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default());
+    assert!(js.contains(&format!("module.exports = {value};")), "{code}\n{js}");
+  }
+  for code in [
+    "const enum E{A=E?.Missing} export=E.A",
+    "namespace N {export let k=42} const enum E{A=N.k} export=E.A",
+    "const k=v, v=k; const enum E{A=k} export=E.A",
+  ] {
+    let js = transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default());
+    assert!(js.contains("Cannot resolve const enum member"), "{code}\n{js}");
+  }
+}
+
+#[test]
 fn test_commonjs_export_of_types() {
   // An export of a name that is only a type is removed, as TypeScript does,
   // unless the name is a value too.
   for code in [
     "import type { Foo } from \"types\";\nexport = Foo;",
     "interface Foo {}\nexport = Foo;",
+    "type globalThis=string; export=globalThis",
+    "type Intl=string; export=Intl",
+    "interface Reflect{} export=Reflect",
+    "type Date=string; export=Date",
+    "declare global {namespace Date {type T=string}} import V=Date.T; export=V",
+    "declare global {namespace Date {namespace T {type K=string}}} import V=globalThis.Date.T.K; export=V",
+    "declare global {namespace Promise {namespace T {type K=string}}} import V=globalThis.Promise.T.K; export=V",
     "type Foo = string;\nexport = Foo;",
     "namespace Foo { export type T = string; }\nexport = Foo.T;",
   ] {
@@ -2136,6 +2195,25 @@ fn test_precompile_surrogates_and_entity_spaces() {
   ] {
     let output = run(&format!("const x=<C>{text}</C>; const y=<p>{text}</p>;"));
     assert_eq!(2, output.matches(expected).count(), "{output}");
+  }
+}
+
+#[test]
+fn test_script_and_local_constant_enums() {
+  for prefix in ["", "namespace Other {export type T=string} "] {
+    for access in ["E?.A", "E?.['A']"] {
+      let code = format!("{prefix}declare const enum E{{A=42}} {access}");
+      let js = transpile("a.ts", MediaType::TypeScript, &code, TranspileOptions::default());
+      assert_eq!(js.trim(), "42;", "{code}");
+    }
+  }
+  for code in [
+    "const enum E{A=-0} Object.is(E.A,-0)",
+    "function f(){const enum E{A=-0} return Object.is(E.A,-0)} export=f()",
+    "{const enum E{A=-0} (globalThis as any).r=Object.is(E.A,-0)} export=(globalThis as any).r",
+  ] {
+    let js = transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default());
+    assert!(js.contains("Object.is(0, -0)") && !js.contains("E."), "{code}\n{js}");
   }
 }
 
@@ -6817,6 +6895,38 @@ fn test_legacy_decorator_metadata_with_tables_of_names() {
 
 /// TypeScript distinguishes a direct reference to a global from an alias and a script interface from a module-local one.
 #[test]
+fn test_legacy_decorator_metadata_of_constructor_bindings() {
+  for (params, target, expected) in [
+    ("x=1,y=()=>x", "()=>number", "String"),
+    ("x=1,y=function(){return x}", "()=>number", "String"),
+    ("x=1,y=(a=x)=>a", "()=>number", "String"),
+    ("{p}={p:1},y=p", "number", "String"),
+    ("[p]=[1],y=p", "number", "String"),
+    ("{q:p}={q:1},y=p", "number", "String"),
+    ("{p=1}:{p?:number}={},y=p", "number", "String"),
+    ("x=1,y=this.value", "number", "String"),
+    ("x=1,y=this.value", "string", "Number"),
+    ("x=1,y=()=>this.value", "()=>number", "String"),
+    (
+      "x=1,y=function(this:{value:string}){return this.value}",
+      "()=>number",
+      "Number",
+    ),
+    ("x:number|undefined=1,y=x+1", "number", "String"),
+    ("x:number|undefined=1,y=x+1", "string", "Number"),
+  ] {
+    let code = format!(
+      "const p='outer'; class D {{value=1;constructor({params}){{}}}} type T=typeof D extends new(x:any,y:{target})=>any ? string:number; class C {{@d p!:T}}"
+    );
+    let js = legacy_metadata(&code);
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{code}\n{js}"
+    );
+  }
+}
+
+#[test]
 fn test_legacy_decorator_metadata_of_global_types() {
   for (declarations, ty, expected) in [
     (
@@ -6860,6 +6970,59 @@ fn test_legacy_decorator_metadata_of_global_types() {
       "interface Array<T> {extra:T} type T=globalThis.Array<number>;",
       "T",
       "Array",
+    ),
+    (
+      "namespace N {export const enum E {A=42}} type T='N' extends keyof typeof globalThis ? string:number;",
+      "T",
+      "String",
+    ),
+    ("declare namespace Date {type T=string}", "globalThis.Date", "Function"),
+    (
+      "declare namespace Number {type T=string}",
+      "globalThis.Number",
+      "Function",
+    ),
+    (
+      "declare namespace SymbolConstructor {type T=string}",
+      "SymbolConstructor",
+      "Function",
+    ),
+    ("declare namespace BigInt {type T=string}", "BigInt", "Object"),
+    ("import G=globalThis;", "G.DateConstructor", "Function"),
+    ("import G=globalThis;", "G.ClassDecorator", "Function"),
+    ("import G=globalThis; type T=G.Array<number>;", "T", "Array"),
+    ("import G=globalThis;", "G.ReadonlyArray<number>", "Array"),
+    ("import G=globalThis;", "G.Symbol", "Object"),
+    ("import X=globalThis.Symbol;", "X", "Object"),
+    ("import X=globalThis.BigInt;", "X", "Object"),
+    ("import X=globalThis.Date;", "X", "X"),
+    ("import X=globalThis.Intl.NumberFormat;", "X", "X"),
+    ("import X=globalThis.Intl.Collator;", "X", "X"),
+    ("import I=Intl;", "I.NumberFormatPartTypes", "String"),
+    ("import I=Intl;", "I.NumberFormatConstructor", "Function"),
+    ("import G=globalThis;", "G.Intl.PluralRuleType", "String"),
+    (
+      "import I=Intl; type T='x' extends keyof I.Collator ? string:number;",
+      "T",
+      "Number",
+    ),
+    (
+      "declare namespace Intl {interface Collator {extra:42}}",
+      "Intl.Collator",
+      "Intl.Collator",
+    ),
+    ("declare namespace Intl {type X=42}", "Intl.Collator", "Intl.Collator"),
+    (
+      "declare namespace Intl {interface Segmenter {extra:42}}",
+      "Intl.Segmenter",
+      "Intl.Segmenter",
+    ),
+    ("type T=Intl.DateTimeRangeFormatPart['value'];", "T", "String"),
+    ("type T=Intl.DateTimeRangeFormatPart['type'];", "T", "String"),
+    (
+      "interface N extends Intl.DateTimeFormatPart{} type T='type' extends keyof N ? string:number;",
+      "T",
+      "String",
     ),
     ("class X {}", "globalThis.X", "Function"),
     ("class X {}", "X", "X"),
@@ -6913,6 +7076,31 @@ fn test_legacy_decorator_metadata_of_inherited_and_default_parameters() {
   let base = "class A<T> {constructor(x:T){}} class D<U extends number> extends A<U> {}";
   for (declarations, condition, expected) in [
     (base, "typeof D extends new(x:unknown)=>any", "Number"),
+    (
+      "class D{constructor({p}={p:1},y=p){}}",
+      "ConstructorParameters<typeof D> extends [any?,number?]",
+      "String",
+    ),
+    (
+      "class D{value='x';constructor(x=1,y=this.value){}}",
+      "typeof D extends new(x:any,y:string)=>any",
+      "String",
+    ),
+    (
+      "class D{constructor(x:number|undefined=1,y=x){}}",
+      "[undefined] extends ConstructorParameters<typeof D>",
+      "String",
+    ),
+    (
+      "class D{constructor(x:number|undefined=1,y=x){}}",
+      "[] extends ConstructorParameters<typeof D>",
+      "String",
+    ),
+    (
+      "class D{constructor(x:number|null|undefined=1,y=x){}}",
+      "null extends ConstructorParameters<typeof D>[1]",
+      "String",
+    ),
     (base, "typeof D extends new(x:string)=>any", "Number"),
     (base, "typeof D extends new(x:number)=>any", "String"),
     (

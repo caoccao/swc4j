@@ -163,8 +163,11 @@ function _readName(read, globalName) {
     try {
       global = globalThis;
     } catch {}
-    if (global !== null && (typeof global === "object" || typeof global === "function") && globalName in global) {
-      throw error;
+    if (global !== null && (typeof global === "object" || typeof global === "function")) {
+      if (globalName in global) {
+        throw error;
+      }
+      return;
     }
     // A lexical error has the intrinsic prototype even if the script changes the constructor or its instance check.
     try {

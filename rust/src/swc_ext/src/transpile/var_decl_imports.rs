@@ -27,7 +27,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
 use super::cjs::EmptiedDeclarations;
 use super::output_syntax::{check_export_all, check_import, check_named_export, exported_names};
-use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body, refers_to_type_only};
+use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace_body};
 
 /// Removes the local exports of a module, so that its code runs as a script.
 /// Only the top-level items change:
@@ -167,7 +167,7 @@ pub(crate) struct ImportsToVarDecls<'a> {
   pub exports: Vec<(Atom, Span)>,
   /// The source.
   pub text: &'a str,
-  pub types: &'a HashSet<Atom>,
+  pub type_exports: &'a HashSet<Span>,
   pub type_uses: HashSet<Id>,
   pub directives: usize,
 }
@@ -229,8 +229,7 @@ impl VisitMut for ImportsToVarDecls<'_> {
             loads.push(expression_statement(load, span));
           }
         }
-        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export))
-          if refers_to_type_only(&export.expr, self.types) => {}
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) if self.type_exports.contains(&export.span) => {}
         item => body.push(item),
       }
     }

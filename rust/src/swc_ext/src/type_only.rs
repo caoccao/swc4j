@@ -18,9 +18,6 @@
 //! Module declarations and names that only declare types, which transpiling
 //! removes. See `symbols` for the names of a whole program.
 
-use std::collections::HashSet;
-
-use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
@@ -84,28 +81,40 @@ pub(crate) fn is_instantiated_namespace(ts_module: &TsModuleDecl) -> bool {
   !ts_module.declare && ts_module.body.as_ref().is_some_and(is_instantiated_namespace_body)
 }
 
-fn declares_value(decl: &Decl) -> bool {
+fn declares_value(decl: &Decl, include_constants: bool) -> bool {
   match decl {
     Decl::TsInterface(_) | Decl::TsTypeAlias(_) => false,
-    Decl::TsEnum(enumeration) => !enumeration.is_const,
-    Decl::TsModule(namespace) => namespace.body.as_ref().is_some_and(is_instantiated_namespace_body),
+    Decl::TsEnum(enumeration) => include_constants || !enumeration.is_const,
+    Decl::TsModule(namespace) => namespace
+      .body
+      .as_ref()
+      .is_some_and(|body| namespace_has_value(body, include_constants)),
     _ => true,
   }
 }
 
 pub(crate) fn instantiates_namespace(item: &ModuleItem) -> bool {
+  item_has_value(item, false)
+}
+
+fn item_has_value(item: &ModuleItem, include_constants: bool) -> bool {
   match item {
-    ModuleItem::Stmt(Stmt::Decl(decl)) => declares_value(decl),
-    ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => declares_value(&export.decl),
+    ModuleItem::Stmt(Stmt::Decl(decl)) => declares_value(decl, include_constants),
+    ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => declares_value(&export.decl, include_constants),
     ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => import.is_export && !import.is_type_only,
     _ => true,
   }
 }
 
 pub(crate) fn is_instantiated_namespace_body(body: &TsNamespaceBody) -> bool {
+  namespace_has_value(body, false)
+}
+
+/// A constant enum contributes to the type of its namespace even though it emits no initializer.
+pub(crate) fn namespace_has_value(body: &TsNamespaceBody, include_constants: bool) -> bool {
   match body {
-    TsNamespaceBody::TsModuleBlock(block) => block.body.iter().any(instantiates_namespace),
-    TsNamespaceBody::TsNamespaceDecl(namespace) => is_instantiated_namespace_body(&namespace.body),
+    TsNamespaceBody::TsModuleBlock(block) => block.body.iter().any(|item| item_has_value(item, include_constants)),
+    TsNamespaceBody::TsNamespaceDecl(namespace) => namespace_has_value(&namespace.body, include_constants),
   }
 }
 
@@ -122,20 +131,6 @@ pub(crate) fn value_expr(mut expr: &Expr) -> &Expr {
       Expr::TsTypeAssertion(e) => &e.expr,
       _ => return expr,
     };
-  }
-}
-
-/// Whether an expression is a name that is only a type, or a member of one,
-/// e.g. `T` or `N.T`, so that TypeScript removes an export of it.
-pub(crate) fn refers_to_type_only(expr: &Expr, type_only_names: &HashSet<Atom>) -> bool {
-  match expr {
-    Expr::Ident(ident) => type_only_names.contains(&ident.sym),
-    Expr::Member(MemberExpr {
-      obj,
-      prop: MemberProp::Ident(_),
-      ..
-    }) => refers_to_type_only(obj, type_only_names),
-    _ => false,
   }
 }
 

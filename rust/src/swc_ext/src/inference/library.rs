@@ -702,7 +702,10 @@ impl<'a> Symbols<'a> {
         let entry = self.shape(Shape::tuple([Some(Type::Any), Some(Type::Any)]));
         let expected = self.shape(Shape::array(Some(entry)));
         let entries = self.initializer(block, expr, Some(Some(expected)))?;
-        let entry = if entries.is_nullish() {
+        // The optional overload infers from the arrays in a nullable union. An empty iterable still selects the iterable overload.
+        let nullable = entries.members().iter().any(Type::is_nullish);
+        let entries = entries.without_nullish();
+        let entry = if entries.is_never() {
           Type::never()
         } else {
           self.element(&entries)?
@@ -712,14 +715,15 @@ impl<'a> Symbols<'a> {
           match name {
             "WeakMap" => [
               Some(Type::NonPrimitive),
-              Some(if entries.is_nullish() { Type::Any } else { Type::Unknown }),
+              Some(if nullable { Type::Any } else { Type::Unknown }),
             ],
             _ => [Some(Type::Unknown), Some(Type::Unknown)],
           }
         } else {
           ["0", "1"].map(|index| {
             let ty = self.member(&entry, &index.into())?.widen();
-            has_one_base(&ty).then_some(ty)
+            // Only distinct entries need a common base. A single tuple can declare a union in either slot.
+            (entry.members().len() == 1 || has_one_base(&ty)).then_some(ty)
           })
         };
         if name == "WeakMap" {

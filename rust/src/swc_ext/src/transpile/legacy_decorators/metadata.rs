@@ -239,8 +239,8 @@ impl<'a> Serializer<'a> {
           checked(&mut self.helpers, name, Access::Declared)
         }
       }
-      NameKind::Global if let TsEntityName::TsQualifiedName(qualified) = name => {
-        let id = &qualified.right.sym;
+      NameKind::Global(id) if !name.is_ident() && root.sym == "globalThis" && self.symbols.is_unresolved(root) => {
+        let id = &id;
         if id == "Promise" {
           entity(name)
         } else if library_value(id) == Some(true) {
@@ -253,18 +253,23 @@ impl<'a> Serializer<'a> {
           checked(&mut self.helpers, name, Access::Global)
         }
       }
-      NameKind::Global => match name.as_ident().map(|id| &*id.sym) {
-        Some(name) if let Some(ty) = library_type(name) => ty.into_expr(),
-        Some(name) if is_library_alias(name) => object.into_expr(),
+      NameKind::Global(id)
+        if (root.sym != id || !name.is_ident()) && library_value(&id) == Some(true) && !is_hidden =>
+      {
+        entity(name)
+      }
+      NameKind::Global(id) => match id.as_str() {
+        name if let Some(ty) = library_type(name) => ty.into_expr(),
+        name if is_library_alias(name) => object.into_expr(),
         _ if is_hidden => object.into_expr(),
-        Some("Boolean") => RuntimeType::Boolean.into_expr(),
-        Some("Function") => RuntimeType::Function.into_expr(),
-        Some("Number") => RuntimeType::Number.into_expr(),
-        Some("String") => RuntimeType::String.into_expr(),
+        "Boolean" => RuntimeType::Boolean.into_expr(),
+        "Function" => RuntimeType::Function.into_expr(),
+        "Number" => RuntimeType::Number.into_expr(),
+        "String" => RuntimeType::String.into_expr(),
         // These are functions, but no constructors of the type.
-        Some("BigInt" | "Object" | "Symbol") => object.into_expr(),
-        Some(name) if library_value(name) == Some(false) => object.into_expr(),
-        Some(id) if library_value(id) == Some(true) => entity(name),
+        "BigInt" | "Object" | "Symbol" => object.into_expr(),
+        name if library_value(name) == Some(false) => object.into_expr(),
+        id if library_value(id) == Some(true) => entity(name),
         _ => checked(&mut self.helpers, name, Access::Global),
       },
       NameKind::Type { variable } => {

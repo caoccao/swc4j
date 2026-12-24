@@ -78,7 +78,7 @@ pub(crate) enum NameKind {
   /// A constructor reached through the global namespace is serialized as Function.
   Function,
   /// Something that TypeScript itself declares.
-  Global,
+  Global(swc_atoms::Atom),
   /// An alias, an interface, an enum or a type parameter. A namespace can also export a variable with the name.
   Type { variable: Option<Id> },
   /// An import that never has a value.
@@ -140,19 +140,28 @@ impl<'a> Symbols<'a> {
     let root = entity_root(name);
     let object = match name {
       TsEntityName::Ident(id) => {
+        if let Some(scope) = self.inference.global_scope
+          && let key = (scope, id.sym.clone())
+          && self.augments_global_interface(&key)
+          && self
+            .object(&key)
+            .is_some_and(|object| self.is_unresolved(id) || self.declared_object(id) == Some(object))
+        {
+          return NameKind::Global(id.sym.clone());
+        }
         if self.augments_library(id) && !self.inference.bindings.contains_key(&id.to_id()) {
           // A direct annotation prefers the library's constructor. Interfaces without one
           // can acquire call signatures from any of their declarations or bases.
           if super::library_types::library_value(&id.sym) == Some(false) {
             return NameKind::Type { variable: None };
           }
-          return NameKind::Global;
+          return NameKind::Global(id.sym.clone());
         }
         let key = id.to_id();
         match self.inference.bindings.get(&key) {
           Some(Binding::Alias(block, name)) => {
             let (block, name) = (*block, *name);
-            return self.name_kind(block, name);
+            return self.alias_kind(block, name);
           }
           Some(Binding::Object(scope)) => Some(*scope),
           _ if self.inference.type_names.contains_key(&key) => return NameKind::Type { variable: None },
@@ -161,7 +170,7 @@ impl<'a> Symbols<'a> {
           None => {
             let key = self.lookup(block, &id.sym, false);
             if self.is_global_type(block, &id.sym) {
-              return NameKind::Global;
+              return NameKind::Global(id.sym.clone());
             }
             if let Some(kind) = self.exported_kind(&key) {
               return kind;
@@ -171,7 +180,8 @@ impl<'a> Symbols<'a> {
         }
       }
       TsEntityName::TsQualifiedName(qualified) => {
-        if self.is_intl_namespace(block, &qualified.left) {
+        let namespace = self.library_qualifier(block, &qualified.left);
+        if namespace.as_deref() == Some("Intl") {
           let name = &qualified.right.sym;
           if super::library_types::library_type_only("Intl", name) {
             return NameKind::Type { variable: None };
@@ -180,7 +190,7 @@ impl<'a> Symbols<'a> {
             return NameKind::Class { is_ambient: false };
           }
         }
-        if self.is_global_namespace(block, &qualified.left) {
+        if namespace.as_deref() == Some("globalThis") {
           if let Some(scope) = self.inference.global_scope
             && let key = (scope, qualified.right.sym.clone())
             && !self.augments_global_interface(&key)
@@ -188,7 +198,7 @@ impl<'a> Symbols<'a> {
           {
             return kind;
           }
-          return NameKind::Global;
+          return NameKind::Global(qualified.right.sym.clone());
         }
         let namespace = self.request(|symbols| symbols.namespace_type(block, &qualified.left));
         if let Some(Type::Object(scope)) = namespace {
@@ -216,6 +226,13 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Only the annotation as written can be directly qualified by globalThis. A value alias retains the constructor.
+  fn alias_kind(&mut self, block: usize, name: &'a TsEntityName) -> NameKind {
+    self
+      .nested(|symbols| Some(symbols.nested_name_kind(block, name)))
+      .unwrap_or(NameKind::Unknown)
+  }
+
   fn exported_kind(&mut self, key: &crate::symbols::Key) -> Option<NameKind> {
     let object = self.object(key).map(|scope| self.object_kind(scope));
     match object {
@@ -235,7 +252,7 @@ impl<'a> Symbols<'a> {
     match self.inference.bindings.get(id)? {
       Binding::Alias(block, name) => {
         let (block, name) = (*block, *name);
-        Some(self.name_kind(block, name))
+        Some(self.alias_kind(block, name))
       }
       _ => None,
     }

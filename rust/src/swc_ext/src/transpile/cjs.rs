@@ -29,7 +29,7 @@ use super::namespaces::define_property;
 use super::output_syntax::{check_import, check_module_source, check_named_export};
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::parse::ParsedSourceInner;
-use crate::type_only::{HoistedVars, refers_to_type_only};
+use crate::type_only::HoistedVars;
 
 /// What an import or a re-export with only types, e.g.
 /// `import { type T } from "m"`, becomes: nothing, or a load of the module for
@@ -119,6 +119,7 @@ pub(crate) fn inline_constants(
 pub(crate) fn filter_assignments(
   module: &mut Module,
   types: &HashSet<Atom>,
+  type_exports: &HashSet<Span>,
   type_uses: &HashSet<Id>,
   emptied: EmptiedDeclarations,
   source: &ParsedSourceInner,
@@ -149,8 +150,8 @@ pub(crate) fn filter_assignments(
         || !type_uses.contains(&import.id.to_id())
         || (emptied.keep_imports && matches!(import.module_ref, TsModuleRef::TsExternalModuleRef(_)))
     }
-    ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !refers_to_type_only(&export.expr, types),
-    ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !refers_to_type_only(&export.expr, types),
+    ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => !type_exports.contains(&export.span),
+    ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => !type_exports.contains(&export.span),
     ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if export.src.is_none() => {
       export.specifiers.retain(|specifier| !matches!(specifier,
         ExportSpecifier::Named(ExportNamedSpecifier { orig: ModuleExportName::Ident(id), .. }) if types.contains(&id.sym)));

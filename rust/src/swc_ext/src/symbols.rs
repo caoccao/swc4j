@@ -51,6 +51,7 @@ struct Block {
 #[derive(Default)]
 pub(crate) struct ResolvedNames {
   pub types: HashSet<Atom>,
+  pub type_exports: HashSet<Span>,
   pub constants: EnumConstants,
   pub merged_types: HashSet<Span>,
   pub properties: NamespaceProperties,
@@ -171,6 +172,8 @@ pub(crate) struct Symbols<'a> {
   values: HashSet<Key>,
   aliases: HashMap<Key, Alias<'a>>,
   namespaces: HashMap<Key, usize>,
+  /// Explicit namespaces and whether they contribute a value to type queries, including an erased constant enum.
+  namespace_declarations: HashMap<Key, bool>,
   blocks: HashMap<usize, Block>,
   block_scopes: HashMap<Span, usize>,
   member_types: Vec<(Key, Span)>,
@@ -302,6 +305,9 @@ impl<'a> Symbols<'a> {
           _ => self.new_scope(),
         };
         self.bind(&enumeration.id, Binding::Object(scope));
+        if enumeration.is_const {
+          self.const_enums.insert(scope);
+        }
         self.inference.enumeration(block, scope, enumeration, false);
       }
       Decl::TsInterface(interface) => self.interface(block, interface),
@@ -584,9 +590,6 @@ impl<'a> Symbols<'a> {
               self.namespace_body(block, exports, namespace.body.as_ref(), true);
               continue;
             }
-            if global && namespace.body.as_ref().is_some_and(is_instantiated_namespace_body) {
-              self.inference.global_properties.insert(id.sym.clone());
-            }
             self.namespace(block, scope, id, namespace.body.as_ref(), ambient || namespace.declare);
           }
         }
@@ -778,9 +781,15 @@ impl<'a> Symbols<'a> {
 
   fn namespace(&mut self, parent: usize, scope: usize, id: &Ident, body: Option<&'a TsNamespaceBody>, ambient: bool) {
     let name = (scope, id.sym.clone());
+    let instantiated = body.is_some_and(is_instantiated_namespace_body);
+    let has_value = instantiated || body.is_some_and(|body| crate::type_only::namespace_has_value(body, true));
+    *self.namespace_declarations.entry(name.clone()).or_default() |= has_value;
+    if has_value && Some(scope) == self.inference.global_scope {
+      self.inference.global_properties.insert(id.sym.clone());
+    }
     // An ambient namespace emits no initializer, but may describe a real
     // external object. Its members are implicitly exported.
-    if body.is_some_and(is_instantiated_namespace_body) {
+    if instantiated {
       self.values.insert(name.clone());
     } else {
       self.types.insert(name.clone());
@@ -835,7 +844,11 @@ impl<'a> Symbols<'a> {
       .filter(|key| scopes.contains(&key.0) && !matches!(self.resolve((*key).clone(), &mut cache), Target::Type(_)))
       .cloned()
       .collect();
-    for key in self.values.iter().chain(&aliases) {
+    let erased_namespaces = self
+      .namespace_declarations
+      .iter()
+      .filter_map(|(key, has_value)| (*has_value && !self.values.contains(key)).then_some(key));
+    for key in self.values.iter().chain(&aliases).chain(erased_namespaces) {
       if !scopes.contains(&key.0)
         || (Some(key.0) == self.inference.global_scope && !self.inference.global_properties.contains(&key.1))
       {
@@ -1014,6 +1027,39 @@ impl<'a> Symbols<'a> {
     self.unknown_statics.insert(scope);
   }
 
+  fn has_global_value(&self, name: &Atom) -> bool {
+    crate::inference::library_has_value(name)
+      || self.inference.global_scope.is_some_and(|scope| {
+        let key = (scope, name.clone());
+        self.is_declared(&key) || self.inference.global_properties.contains(name)
+      })
+  }
+
+  /// Follow import assignments in the namespace space, using the same cycle handling as export resolution.
+  pub fn library_namespace(&self, block: usize, id: &Ident) -> Option<Atom> {
+    let key = self.lookup(block, &id.sym, true);
+    if self.is_library_root(&key) {
+      return Some(key.1);
+    }
+    let alias = self.aliases.get(&key)?;
+    if !self.is_unresolved(id) && alias.id.to_id() != id.to_id() {
+      return None;
+    }
+    match self.resolve(key, &mut HashMap::new()) {
+      Target::Library(name) => Some(name),
+      _ => None,
+    }
+  }
+
+  fn is_library_root(&self, key: &Key) -> bool {
+    crate::inference::is_library_namespace(&key.1)
+      && !self.aliases.contains_key(key)
+      && !self.type_imports.contains(key)
+      && (!self.values.contains(key) || self.inference.exported.contains_key(key) || self.object(key).is_some())
+      && (!self.namespace_declarations.contains_key(key)
+        || key.1 != "globalThis" && Some(key.0) == self.inference.global_scope)
+  }
+
   /// A file can add members to a library namespace and values to library types.
   fn library_member(&self, root: &Atom, name: &Atom) -> Option<Key> {
     let global = self.inference.global_scope?;
@@ -1050,7 +1096,7 @@ impl<'a> Symbols<'a> {
       match step {
         Step::Lookup(key) => {
           let global = Some(key.0) == self.inference.global_scope;
-          result = if global && crate::inference::is_library_namespace(&key.1) && self.namespaces.contains_key(&key) {
+          result = if global && self.is_library_root(&key) && self.namespaces.contains_key(&key) {
             Target::Library(key.1)
           } else if self.values.contains(&key) {
             self
@@ -1066,18 +1112,24 @@ impl<'a> Symbols<'a> {
             cache.insert(key.clone(), Target::Value);
             steps.push(Step::Finish(key));
             steps.extend(path[1..].iter().rev().cloned().map(Step::Member));
-            steps.push(Step::Lookup(self.lookup(*block, &path[0], path.len() > 1)));
+            let key = self.lookup(*block, &path[0], path.len() > 1);
+            // A variable or function can shadow a value, but cannot supply the namespace of an import assignment.
+            if path.len() > 1 && self.is_library_root(&key) {
+              result = Target::Library(key.1);
+            } else {
+              steps.push(Step::Lookup(key));
+            }
             continue;
           } else if self.possible_values.contains(&key) {
             Target::Possible(key)
           } else if (key.0 == 0 || global)
             && crate::inference::is_library_namespace(&key.1)
-            && !self.type_imports.contains(&key)
+            && !self.types.contains(&key)
             && !self.namespaces.contains_key(&key)
           {
             Target::Library(key.1)
           } else if global && crate::inference::library_has_value(&key.1) {
-            Target::Value
+            self.object(&key).map_or(Target::Value, Target::Namespace)
           } else if self.types.contains(&key)
             || ((key.0 == 0 || global) && crate::inference::library_type_only("globalThis", &key.1))
           {
@@ -1502,13 +1554,18 @@ struct EnumUses<'s, 'a> {
 }
 
 impl EnumUses<'_, '_> {
-  fn member_name(prop: &MemberProp) -> Option<Atom> {
+  fn member_name(&mut self, prop: &MemberProp) -> Option<Atom> {
     match prop {
       MemberProp::Ident(id) => Some(id.sym.clone()),
-      MemberProp::Computed(key) => match computed_name(crate::type_only::value_expr(&key.expr)) {
-        MemberName::Known(name) => Some(name),
-        _ => None,
-      },
+      MemberProp::Computed(key) => {
+        let expr = crate::type_only::value_expr(&key.expr);
+        let expr = self.constants.literals.get(&expr.span()).unwrap_or(expr);
+        match computed_name(expr) {
+          MemberName::Known(name) => Some(name),
+          MemberName::Entity(Expr::Ident(id)) => self.symbols.constant_name(self.block, id),
+          _ => None,
+        }
+      }
       _ => None,
     }
   }
@@ -1521,17 +1578,28 @@ impl EnumUses<'_, '_> {
         Expr::OptChain(chain) => chain.base.as_member()?,
         _ => break,
       };
-      path.push(Self::member_name(&member.prop)?);
+      path.push(self.member_name(&member.prop)?);
       expr = &member.obj;
     }
     let id = crate::type_only::value_expr(expr).as_ident()?;
     let mut key = self.symbols.lookup(self.block, &id.sym, true);
-    if !self.symbols.is_unresolved(id) {
+    if !self.symbols.is_unresolved(id)
+      && self.symbols.inference.exported_types.get(&(0, id.sym.clone())) != Some(&id.to_id())
+    {
       match self.symbols.inference.bindings.get(&id.to_id())? {
+        Binding::Object(scope) if path.is_empty() && self.symbols.const_enums.contains(scope) => return Some(*scope),
         Binding::Object(scope) if self.symbols.object(&key) == Some(*scope) => {}
         Binding::Alias(..) if self.symbols.aliases.get(&key)?.id.to_id() == id.to_id() => {}
         _ => return None,
       }
+    }
+    // A type-only namespace has no receiver. An ambient global of the same name can supply it.
+    if !self.symbols.is_declared(&key)
+      && self.symbols.namespace_declarations.get(&key) != Some(&true)
+      && let Some(global) = self.symbols.inference.global_scope
+      && self.symbols.inference.global_properties.contains(&id.sym)
+    {
+      key = (global, id.sym.clone());
     }
     loop {
       let target = self.symbols.resolve(key, self.cache);
@@ -1548,12 +1616,12 @@ impl EnumUses<'_, '_> {
 impl Visit for EnumUses<'_, '_> {
   noop_visit_type!();
   fn visit_member_expr(&mut self, member: &MemberExpr) {
+    // Resolve computed keys first so a reference such as N[K.E].A can use the literal of K.E.
+    member.visit_children_with(self);
     if let Some(scope) = self.owner(&member.obj) {
-      let name = Self::member_name(&member.prop);
+      let name = self.member_name(&member.prop);
       let value = name.and_then(|name| self.symbols.enum_literal(scope, &name));
       self.constants.record(member.span, value);
-    } else {
-      member.visit_children_with(self);
     }
   }
 
@@ -1580,8 +1648,48 @@ impl Visit for EnumUses<'_, '_> {
 }
 
 /// Top-level type names and the type declarations which overlap runtime members in a merged namespace.
-pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> ResolvedNames {
+pub(crate) fn resolve_names(module: &Module, unresolved: SyntaxContext, required: bool) -> ResolvedNames {
+  #[derive(Default)]
+  struct Candidates {
+    enums: Vec<Id>,
+    keys: Vec<Id>,
+  }
+  impl Visit for Candidates {
+    noop_visit_type!();
+
+    fn visit_member_expr(&mut self, member: &MemberExpr) {
+      if let MemberProp::Computed(key) = &member.prop
+        && let Expr::Ident(id) = crate::type_only::value_expr(&key.expr)
+      {
+        self.keys.push(id.to_id());
+      }
+      member.visit_children_with(self);
+    }
+
+    fn visit_ts_enum_decl(&mut self, decl: &TsEnumDecl) {
+      if decl.is_const {
+        self.enums.push(decl.id.to_id());
+      }
+    }
+  }
+  let mut candidates = Candidates::default();
+  module.visit_with(&mut candidates);
+  if !required && candidates.enums.is_empty() {
+    return ResolvedNames::default();
+  }
+  let body = &module.body;
   let mut symbols = Symbols::new(body, unresolved);
+  if !candidates.enums.is_empty() {
+    candidates.enums.extend(candidates.keys);
+  }
+  let missing = candidates
+    .enums
+    .into_iter()
+    .filter(|id| id.1 != unresolved && !symbols.inference.bindings.contains_key(id));
+  let locals = crate::local_declarations::local_declarations(module, missing);
+  for (namespace, decl) in &locals {
+    symbols.local_declaration(*namespace, decl);
+  }
   let mut merged = HashSet::new();
   let has_owners = |symbols: &Symbols| {
     let mut types = symbols.member_types.iter();
@@ -1702,9 +1810,37 @@ pub(crate) fn resolve_names(body: &[ModuleItem], unresolved: SyntaxContext) -> R
     body.visit_with(&mut uses);
     constants = uses.constants;
   }
+  // A bare assignment may export a type. In a dotted expression the receiver can instead be a global value of the same name.
+  let mut type_exports = HashSet::new();
+  for item in body {
+    let (span, expr) = match item {
+      ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => (export.span, &*export.expr),
+      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => (export.span, &*export.expr),
+      _ => continue,
+    };
+    let mut root = expr;
+    while let Expr::Member(MemberExpr {
+      obj,
+      prop: MemberProp::Ident(_),
+      ..
+    }) = root
+    {
+      if constants.literals.contains_key(&root.span()) {
+        break;
+      }
+      root = obj;
+    }
+    if let Expr::Ident(id) = root
+      && types.contains(&id.sym)
+      && (expr.is_ident() || !symbols.has_global_value(&id.sym))
+    {
+      type_exports.insert(span);
+    }
+  }
   ResolvedNames {
     constants,
     types,
+    type_exports,
     merged_types: merged,
     properties: symbols.properties,
     possible_aliases,

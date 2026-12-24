@@ -160,6 +160,14 @@ impl Names {
           self.add_type(&interface.id);
           self.add_value(&interface.id);
         }
+        ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(namespace)))
+          if script
+            && let TsModuleName::Ident(id) = &namespace.id
+            && id.sym == "Intl" =>
+        {
+          self.namespaces.insert(id.sym.clone(), id.ctxt);
+          self.add_value(id);
+        }
         ModuleItem::Stmt(stmt) => self.add_stmts([stmt]),
       }
     }

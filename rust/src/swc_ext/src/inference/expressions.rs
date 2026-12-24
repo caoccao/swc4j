@@ -115,6 +115,7 @@ impl<'a> Symbols<'a> {
     };
     match expr {
       Expr::Array(array) => self.array(block, array, context),
+      Expr::This(_) => self.inference.initializer_receivers.get(&block).cloned(),
       Expr::Arrow(arrow) => Some(self.function_type(block, FunctionBody::Arrow(arrow))),
       Expr::Assign(assign) => self.assignment_type(block, assign, context),
       Expr::Await(e) => {
@@ -228,6 +229,20 @@ impl<'a> Symbols<'a> {
   }
 
   fn function_type(&mut self, block: usize, function: FunctionBody<'a>) -> Type {
+    // Ordinary functions capture the parameters but have their own receiver. Arrows retain both.
+    let block = if let FunctionBody::Function(body) = function
+      && self.inference.initializer_receivers.contains_key(&block)
+    {
+      let scope = self.type_scope(block);
+      if let Some(annotation) = body.this_param.as_ref().and_then(|param| param.type_ann.as_ref())
+        && let Some(receiver) = self.type_of(block, &annotation.type_ann)
+      {
+        self.inference.initializer_receivers.insert(scope, receiver);
+      }
+      scope
+    } else {
+      block
+    };
     Type::Function(self.inference.add_function(block, function))
   }
 
@@ -310,8 +325,19 @@ impl<'a> Symbols<'a> {
 
   /// The type of a name at its position.
   pub(super) fn identifier(&mut self, block: usize, id: &'a Ident) -> Option<Type> {
-    if let Some(ty) = self.inference.initializer_parameters.get(&id.to_id()) {
-      return ty.clone();
+    if !self.inference.initializer_parameters.is_empty() {
+      let mut scope = Some(block);
+      while let Some(parent) = scope {
+        if let Some(ty) = self
+          .inference
+          .initializer_parameters
+          .get(&parent)
+          .and_then(|params| params.get(&id.to_id()))
+        {
+          return ty.clone();
+        }
+        scope = self.parent_block(parent);
+      }
     }
     if let Some(binding) = self.binding(block, id) {
       let declared = self.declared(&binding);

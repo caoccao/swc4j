@@ -187,7 +187,11 @@ impl<'a> Symbols<'a> {
 
   /// A qualified reference uses the whole library interface, including its additions.
   pub(super) fn augments_global_interface(&self, key: &crate::symbols::Key) -> bool {
-    is_declared(&key.1) && self.inference.augmentations.contains_key(&key.1) && self.object(key).is_none()
+    is_declared(&key.1)
+      && (self.inference.augmentations.contains_key(&key.1) || self.object(key).is_some())
+      && !self
+        .object(key)
+        .is_some_and(|scope| self.inference.instances.contains_key(&scope) || self.inference.is_enum(scope))
   }
 
   /// The scope around the declarations of the library.
@@ -345,22 +349,19 @@ impl<'a> Symbols<'a> {
 
   /// The declared type of a global value or of one of its members, e.g. of `Date` or of `Date.now`.
   pub(super) fn declared_global(&mut self, name: &str) -> Option<Type> {
-    let (object, member) = match name.split_once('.') {
-      Some((object, member)) => (object, Some(member)),
-      None if is_global_name(name) => ("globalThis", Some(name)),
-      None => (name, None),
+    // A callable constructor can itself have methods, as in Intl.Collator.supportedLocalesOf.
+    let mut path = name.split('.');
+    let root = path.next()?;
+    let (object, members) = if is_global_name(root) {
+      ("globalThis", name.split('.'))
+    } else {
+      (root, path)
     };
-    let library = self.library_interface(&type_of_value(object)?, &[])?;
-    match member {
-      Some(member) => {
-        let scope = self.library_object(&library)?;
-        match self.find_property(scope, &member.into()) {
-          Property::Known(ty) => Some(ty),
-          _ => None,
-        }
-      }
-      None => Some(Type::Library(library)),
+    let mut ty = Type::Library(self.library_interface(&type_of_value(object)?, &[])?);
+    for member in members {
+      ty = self.member(&ty, &member.into())?;
     }
+    Some(ty)
   }
 
   /// Lists use a compact shape. Consult the merged interface when a program extends it.
