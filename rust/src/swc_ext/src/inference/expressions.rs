@@ -75,9 +75,14 @@ impl<'a> Symbols<'a> {
     self.expression(block, expr, &context)
   }
 
-  pub(super) fn element_type(&mut self, block: usize, expr: &'a Expr) -> Option<Type> {
+  /// The type of each value that a loop reads from an expression.
+  pub(super) fn element_type(&mut self, block: usize, expr: &'a Expr, is_await: bool) -> Option<Type> {
     let ty = self.expression_type(block, expr)?;
-    self.element(&ty)
+    if is_await {
+      self.iteration(&ty, true)?.yielded
+    } else {
+      self.element(&ty)
+    }
   }
 
   pub(super) fn expression(&mut self, block: usize, expr: &'a Expr, context: &Context) -> Option<Type> {
@@ -224,6 +229,7 @@ impl<'a> Symbols<'a> {
         (UnaryOp::Bang | UnaryOp::Delete, _) => Some(Type::boolean()),
       },
       Expr::Update(update) => Some(self.arithmetic_type(block, &update.arg)),
+      Expr::Yield(value) => self.yield_type(block, value),
       _ => None,
     }
   }
@@ -542,6 +548,9 @@ impl<'a> Symbols<'a> {
         PropOrSpread::Prop(prop) => &**prop,
         PropOrSpread::Spread(spread) => {
           let source = self.expression_type(block, &spread.expr);
+          if source.as_ref().is_some_and(Type::is_any) {
+            return Some(Type::Any);
+          }
           self.spread(source, &mut shape, context.is_constant);
           continue;
         }
@@ -724,6 +733,11 @@ impl<'a> Symbols<'a> {
   pub(super) fn template(&mut self, quasis: &[TplElement], types: Vec<Option<Type>>) -> Option<Type> {
     /// The texts so far, and the types between them that have many values.
     type Parts = (Vec<Atom>, Vec<Type>);
+    if types.iter().flatten().any(Type::is_deferred) {
+      let limits = types.into_iter().map(|ty| ty?.limit()).collect();
+      let limit = self.template(quasis, limits).unwrap_or(Type::String);
+      return Some(Type::deferred(Some(limit), None));
+    }
     let mut alternatives: Vec<Parts> = vec![(vec![Default::default()], vec![])];
     let append = |(texts, _): &mut Parts, text: Atom| {
       if let Some(last) = texts.last_mut() {
@@ -757,7 +771,7 @@ impl<'a> Symbols<'a> {
             }
             // TypeScript finds nothing in the number of an enum that it does not know.
             Type::Literal(Literal::Computed(_), _) => return Some(Type::String),
-            Type::Any | Type::BigInt | Type::Number | Type::String => {
+            Type::Any | Type::BigInt | Type::Number | Type::Parameter(_) | Type::String => {
               parts.0.push(Default::default());
               parts.1.push(ty.clone().fix());
             }

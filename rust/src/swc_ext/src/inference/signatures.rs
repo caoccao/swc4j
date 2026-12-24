@@ -17,10 +17,13 @@
 
 //! The signatures of functions, constructors and objects that a program can call, and how TypeScript compares them.
 
+use std::collections::HashSet;
+
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::declarations::{Base, Kind, Parameter, Shape, Signature};
+use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Shape, Signature};
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -35,18 +38,20 @@ pub(super) enum SignatureKind {
 }
 
 /// How TypeScript compares two callbacks.
-#[derive(Clone, Copy, PartialEq)]
-enum Callback {
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum Callback {
   /// The results can match in either direction.
   Bivariant,
   Strict,
 }
 
 /// What a function tells about an argument, or about `this`.
-struct Predicate<'a> {
-  block: usize,
-  param: Option<usize>,
-  ty: Option<&'a TsType>,
+pub(super) struct Predicate<'a> {
+  pub block: usize,
+  /// Whether the function only returns if the test is true.
+  pub is_assertion: bool,
+  pub param: Option<usize>,
+  pub ty: Option<&'a TsType>,
 }
 
 /// A parameter of a signature that is compared with one at the same position. The type is unknown without an annotation.
@@ -56,20 +61,20 @@ struct Argument {
 }
 
 /// The parameters of a signature.
-struct Arguments {
+pub(super) struct Arguments {
   list: Vec<Argument>,
   /// The type of all further arguments. The inner option is an unknown type.
-  rest: Option<Option<Type>>,
+  pub rest: Option<Option<Type>>,
 }
 
 impl Arguments {
   /// The number of parameters, of which the last one can stand for all further arguments.
-  fn count(&self) -> usize {
+  pub fn count(&self) -> usize {
     self.list.len() + usize::from(self.rest.is_some())
   }
 
   /// The number of arguments that a call needs. The last ones with the type `void` can be missing, too.
-  fn required(&self) -> usize {
+  pub fn required(&self) -> usize {
     let has_void = |ty: &Type| ty.has(&Type::fixed(Literal::Void));
     let is_required = |argument: &Argument| !argument.is_optional;
     let count = self.list.iter().rposition(is_required).map_or(0, |last| last + 1);
@@ -81,10 +86,41 @@ impl Arguments {
   }
 
   /// The type of the argument at a position, if there can be one.
-  fn at(&self, index: usize) -> Option<Option<Type>> {
+  pub fn at(&self, index: usize) -> Option<Option<Type>> {
     let argument = self.list.get(index).map(|argument| argument.ty.clone());
     argument.or_else(|| self.rest.clone())
   }
+}
+
+/// Finds `this` in code, except in functions and classes with a `this` of their own.
+struct Receivers(bool);
+
+impl Visit for Receivers {
+  noop_visit_type!();
+
+  fn visit_class(&mut self, _: &Class) {}
+
+  fn visit_function(&mut self, _: &Function) {}
+
+  fn visit_this_expr(&mut self, _: &ThisExpr) {
+    self.0 = true;
+  }
+}
+
+fn mentions_receiver(expr: &Expr) -> bool {
+  let mut receivers = Receivers(false);
+  expr.visit_with(&mut receivers);
+  receivers.0
+}
+
+fn body_mentions_receiver(body: FunctionBody) -> bool {
+  let mut receivers = Receivers(false);
+  match body {
+    FunctionBody::Arrow(arrow) => arrow.visit_with(&mut receivers),
+    FunctionBody::Constructor(constructor) => constructor.visit_children_with(&mut receivers),
+    FunctionBody::Function(function) => function.visit_children_with(&mut receivers),
+  }
+  receivers.0
 }
 
 impl<'a> Symbols<'a> {
@@ -506,6 +542,22 @@ impl<'a> Symbols<'a> {
   pub(super) fn first_argument(&mut self, function: usize) -> Option<Option<Type>> {
     let function = self.base_signature(function)?;
     let signature = self.inference.functions[function].clone();
+    if signature.params.len() == 1
+      && let Some(lists) = self.rest_union(&signature)
+    {
+      let mut types = vec![];
+      for list in lists.members() {
+        let Type::Object(scope) = list.plain() else { return None };
+        types.push(match self.find_property(*scope, &"0".into()) {
+          Property::Known(ty) => Some(ty),
+          // The library uses `[]` for a call without the argument.
+          Property::Missing if self.is_library_block(signature.block) => continue,
+          Property::Missing => Some(Type::fixed(Literal::Undefined)),
+          Property::Unknown => None,
+        });
+      }
+      return Type::union(types).map(Some);
+    }
     match self.arguments(&signature)?.at(0) {
       Some(ty) => ty.map(Some),
       None => Some(None),
@@ -515,7 +567,10 @@ impl<'a> Symbols<'a> {
   /// Compares two signatures as TypeScript does. `callback` tells that they are parameters of other ones, which it
   /// compares in the other direction.
   fn is_assignable_signature(&mut self, source: usize, target: usize, callback: Option<Callback>) -> Option<bool> {
-    self.nested(|symbols| symbols.nested_assignable_signature(source, target, callback))
+    let comparison = Comparison::Functions(source, target, callback, self.inference.is_target_part);
+    self.compared(comparison, |symbols| {
+      symbols.nested(|symbols| symbols.nested_assignable_signature(source, target, callback))
+    })
   }
 
   fn nested_assignable_signature(&mut self, source: usize, target: usize, callback: Option<Callback>) -> Option<bool> {
@@ -559,9 +614,9 @@ impl<'a> Symbols<'a> {
           .and_then(Option::as_ref)
           .is_some_and(Type::is_any))
       {
-        let accepted = self.parameter_list(source)?;
-        let supplied = self.parameter_list(target)?;
-        results.push(self.is_assignable(&supplied, &accepted));
+        let accepted = self.parameter_list(source);
+        let supplied = self.parameter_list(target);
+        results.push(self.is_assignable_parameter(accepted, supplied, !is_strict && callback.is_none()));
       }
       0
     } else {
@@ -686,12 +741,16 @@ impl<'a> Symbols<'a> {
 
   /// The test that a signature declares, e.g. `x is string`. An assertion has no result that anything compares.
   fn predicate(&self, signature: &Signature<'a>) -> Option<Predicate<'a>> {
+    self
+      .declared_predicate(signature)
+      .filter(|predicate| !predicate.is_assertion)
+  }
+
+  /// The same, also for an assertion.
+  pub(super) fn declared_predicate(&self, signature: &Signature<'a>) -> Option<Predicate<'a>> {
     let TsType::TsTypePredicate(predicate) = signature.annotation? else {
       return None;
     };
-    if predicate.asserts {
-      return None;
-    }
     let param = match &predicate.param_name {
       TsThisTypeOrIdent::Ident(id) => {
         let mut params = signature.params.iter();
@@ -701,6 +760,7 @@ impl<'a> Symbols<'a> {
     };
     Some(Predicate {
       block: signature.block,
+      is_assertion: predicate.asserts,
       param,
       ty: predicate.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
     })
@@ -767,7 +827,15 @@ impl<'a> Symbols<'a> {
         // TypeScript takes the last one of several.
         Some([.., function]) => {
           let function = self.base_signature(*function);
-          function.and_then(|function| self.parameter_list(function))
+          let list = function.and_then(|function| self.parameter_list(function));
+          match self.has_open_defaults(function) {
+            Some(false) => list,
+            Some(true) => {
+              let accepted = list.clone().map(|list| vec![list, Type::never()]);
+              return Some(Type::deferred(list, accepted));
+            }
+            None => return None,
+          }
         }
         None => None,
       },
@@ -780,6 +848,92 @@ impl<'a> Symbols<'a> {
         ..Default::default()
       }))
     })
+  }
+
+  /// Whether the type of a parameter with a default value depends on `this`, which can be an object of a derived class. The
+  /// result is none if that is not known.
+  fn has_open_defaults(&mut self, function: Option<usize>) -> Option<bool> {
+    let signature = self.inference.functions[function?].clone();
+    let mut results = vec![];
+    for param in &signature.params {
+      let (Some(init), None) = (param.initializer, param.annotation) else {
+        continue;
+      };
+      results.push(match &param.inferred {
+        Some(ty) => self.has_receiver(ty),
+        None => (!mentions_receiver(init)).then_some(false),
+      });
+    }
+    any(results)
+  }
+
+  /// Whether a type has a part that is the type of `this` in a constructor, if that is known.
+  pub(super) fn has_receiver(&mut self, ty: &Type) -> Option<bool> {
+    let has_receiver = |ty: &Type| matches!(ty, Type::This(_));
+    if self.inference.initializer_receivers.values().any(has_receiver) {
+      self.nested(|symbols| symbols.has_nested_receiver(ty, &mut HashSet::new()))
+    } else {
+      Some(false)
+    }
+  }
+
+  fn has_nested_receiver(&mut self, ty: &Type, visited: &mut HashSet<Type>) -> Option<bool> {
+    let types: Vec<Option<Type>> = match ty {
+      Type::Branded(_, scope) => vec![Some(Type::Object(*scope))],
+      Type::Deferred(deferred) => vec![deferred.limit.clone()],
+      Type::Function(function) if visited.insert(ty.clone()) => {
+        let signature = self.inference.functions[*function].clone();
+        if signature.type_params.is_some() {
+          return Some(false);
+        }
+        let params = signature.params.iter();
+        let mut types: Vec<_> = params
+          .filter(|param| param.annotation.is_some() || param.initializer.is_some())
+          .map(|param| self.parameter_type(&signature, param))
+          .collect();
+        let result = self.return_type(*function);
+        if result.is_none() && signature.annotation.is_none() {
+          let body = signature.body?;
+          return if body_mentions_receiver(body) {
+            None
+          } else {
+            Some(false)
+          };
+        }
+        types.push(result);
+        types
+      }
+      Type::Library(library) => library.args.clone(),
+      Type::Object(scope) if visited.insert(ty.clone()) => {
+        let shape = self.inference.shapes.get(scope)?;
+        if shape.has_receiver {
+          return Some(true);
+        }
+        if shape.is_instance || shape.is_interface || shape.class.is_some() {
+          return Some(false);
+        }
+        if visited.len() > MAX_TYPES {
+          return None;
+        }
+        let functions: Vec<_> = shape.calls.iter().chain(&shape.constructs).copied().collect();
+        let mut types: Vec<_> = shape.element.iter().cloned().collect();
+        let tail = shape.tail.iter().flat_map(|tail| tail.ends.iter().chain([&tail.rest]));
+        types.extend(tail.cloned());
+        let names: Vec<_> = shape.names.keys().cloned().collect();
+        types.extend(functions.into_iter().map(|function| Some(Type::Function(function))));
+        types.extend(names.iter().map(|name| self.property(*scope, name)));
+        types
+      }
+      Type::Opaque(ty) => vec![Some((**ty).clone())],
+      Type::This(_) => return Some(true),
+      Type::Union(types) => types.iter().cloned().map(Some).collect(),
+      _ => return Some(false),
+    };
+    let results = types
+      .into_iter()
+      .flatten()
+      .map(|ty| self.has_nested_receiver(&ty, visited));
+    any(results.collect::<Vec<_>>())
   }
 
   fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
@@ -800,10 +954,27 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  fn parameter_list(&mut self, function: usize) -> Option<Type> {
+  pub(super) fn parameter_list(&mut self, function: usize) -> Option<Type> {
     let signature = self.inference.functions[function].clone();
     if signature.type_params.is_some() {
       return None;
+    }
+    if self.rest_union(&signature).is_none()
+      && let Some(arguments) = self.arguments(&signature)
+    {
+      // The last parameters with the type `void` are optional, too.
+      let required = arguments.required();
+      let kind = |index| {
+        if index < required {
+          ElementKind::Required
+        } else {
+          ElementKind::Optional
+        }
+      };
+      let list = arguments.list.into_iter().enumerate();
+      let elements = list.map(|(index, argument)| Element::new(kind(index), argument.ty));
+      let rest = arguments.rest.map(|ty| Element::new(ElementKind::Rest, ty));
+      return self.tuple(elements.chain(rest).map(Part::Element).collect(), false);
     }
     let mut parts = vec![];
     for param in &signature.params {
@@ -820,7 +991,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The types of the parameters, if the number of them is known.
-  fn arguments(&mut self, signature: &Signature<'a>) -> Option<Arguments> {
+  pub(super) fn arguments(&mut self, signature: &Signature<'a>) -> Option<Arguments> {
     let mut arguments = Arguments {
       list: vec![],
       rest: None,

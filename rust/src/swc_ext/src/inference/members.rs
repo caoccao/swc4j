@@ -19,7 +19,7 @@
 //! functions, e.g. `F[k] = 1`, with the names that TypeScript knows from
 //! their types.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{BytePos, Spanned};
 use swc_ecma_ast::*;
@@ -27,23 +27,41 @@ use swc_ecma_utils::find_pat_ids;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::builder::{Builder, Declaration};
-use super::declarations::Names;
+use super::declarations::{FunctionBody, Names, TypeName};
+use super::flow::NestedFunction;
 use crate::symbols::Symbols;
 
-/// Records each computed member. Types only matter if there is one.
-pub(crate) fn find_members<'a>(symbols: &mut Symbols<'a>, body: &'a [ModuleItem]) {
+/// Finds the paths through a program and the declarations in it. `functions` has the addresses of the functions whose bodies
+/// are read, too, and then `Operands` has the parts of the code whose types something asks for later.
+pub(crate) fn read_program<'a>(
+  symbols: &mut Symbols<'a>,
+  body: &'a [ModuleItem],
+  functions: Option<&HashSet<usize>>,
+) -> Vec<Declaration<'a>> {
+  symbols.flow.operands = functions.is_some().then(Default::default);
   let mut builder = Builder::new(symbols, 0);
   builder.program(body);
   let declarations = builder.declarations;
-  if !declarations
-    .iter()
-    .any(|declaration| matches!(declaration, Declaration::Key(..)))
+  symbols.inference.last_assignments = last_assignments(body);
+  symbols.flow_types.set_work(symbols.flow.steps.len());
+  if let Some(functions) = functions {
+    symbols.read_nested_functions(functions);
+    symbols.flow_types.set_work(symbols.flow.steps.len());
+  }
+  declarations
+}
+
+/// Reads the declarations of a program and records each computed member. Types only matter if there is one, or if `is_typed`
+/// tells that something else needs them.
+pub(crate) fn find_members<'a>(symbols: &mut Symbols<'a>, declarations: &[Declaration<'a>], is_typed: bool) {
+  if !is_typed
+    && !declarations
+      .iter()
+      .any(|declaration| matches!(declaration, Declaration::Key(..)))
   {
     return;
   }
-  symbols.inference.last_assignments = last_assignments(body);
-  symbols.flow_types.set_work(symbols.flow.steps.len());
-  for declaration in &declarations {
+  for declaration in declarations {
     let Declaration::Key(scope, key) = declaration else {
       symbols.read_declaration(declaration);
       continue;
@@ -65,8 +83,45 @@ pub(crate) fn find_members<'a>(symbols: &mut Symbols<'a>, body: &'a [ModuleItem]
   }
 }
 
+impl<'a> Symbols<'a> {
+  /// Read the bodies of some functions, from the outer ones to the ones in them.
+  fn read_nested_functions(&mut self, functions: &HashSet<usize>) {
+    while let Some(function) = self
+      .flow
+      .operands
+      .as_mut()
+      .and_then(|operands| operands.functions.pop())
+    {
+      let NestedFunction {
+        mut block,
+        body,
+        params,
+        receiver,
+      } = function;
+      if !functions.contains(&body.address()) {
+        continue;
+      }
+      // An arrow function has the receiver of the code around it.
+      if !matches!(body, FunctionBody::Arrow(_)) {
+        let receiver = match body.receiver() {
+          Some(annotation) => {
+            annotation.and_then(|annotation| self.request(|symbols| symbols.type_of(block, annotation)))
+          }
+          None => receiver,
+        };
+        block = self.receiver_scope(block, receiver);
+      }
+      for param in params.iter().flat_map(|params| &params.params) {
+        let name = TypeName::Parameter(block, param.constraint.as_deref());
+        self.inference.type_names.entry(param.name.to_id()).or_insert(name);
+      }
+      self.read_function(block, body);
+    }
+  }
+}
+
 /// For each variable the end of the last statement that assigns it. The end of the file stands for an assignment in another function.
-pub(crate) fn last_assignments(body: &[ModuleItem]) -> HashMap<Id, BytePos> {
+fn last_assignments(body: &[ModuleItem]) -> HashMap<Id, BytePos> {
   let mut assignments = Assignments::default();
   body.visit_with(&mut assignments);
   let mut last = HashMap::new();

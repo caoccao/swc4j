@@ -112,7 +112,7 @@ impl<'a> Symbols<'a> {
         .inference
         .type_names
         .entry(id.clone())
-        .or_insert(TypeName::Parameter);
+        .or_insert(TypeName::Parameter(0, None));
       if let Some(constraint) = constraint {
         self.inference.constraints.insert(id, constraint);
       }
@@ -478,6 +478,22 @@ impl<'a> Symbols<'a> {
   }
 
   fn runtime_member(&mut self, ty: &Type) -> Option<Member<'a>> {
+    if let Type::Deferred(deferred) = ty {
+      let members = match &deferred.limit {
+        Some(limit) => self.runtime_members(limit)?,
+        None => vec![],
+      };
+      let types = members.into_iter().map(|member| match member {
+        Member::Known(ty) => ty,
+        Member::Parameter(_) => RuntimeType::Object,
+      });
+      // TypeScript only finds a primitive type behind it.
+      let ty = Some(types.collect::<Vec<_>>())
+        .filter(|types| !types.is_empty())
+        .map(common);
+      let ty = ty.filter(|ty| ty.is_primitive());
+      return Some(Member::Known(ty.unwrap_or(RuntimeType::Object)));
+    }
     Some(Member::Known(match ty.plain() {
       Type::BigInt => RuntimeType::BigInt,
       Type::Branded(primitive, _) => return self.runtime_member(primitive),

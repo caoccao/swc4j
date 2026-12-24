@@ -18,14 +18,61 @@
 //! What the place of a value says about its type. TypeScript reads an array literal as a tuple if the place is for one, and
 //! a pattern that takes a value apart is such a place.
 
+use std::rc::Rc;
+
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Field, Kind, Names, Shape};
+use super::declarations::{Field, Kind, Names, Property, Shape};
 use super::indexes::Indexes;
 use super::lists::Tail;
+use super::signatures::SignatureKind;
 use super::types::Type;
 use crate::symbols::Symbols;
+
+/// A call with its arguments.
+#[derive(Clone, Copy)]
+pub(crate) struct Call<'a> {
+  pub args: &'a [ExprOrSpread],
+  pub callee: &'a Expr,
+  pub is_new: bool,
+}
+
+/// Where a value goes. The type of this place tells what a generator expects as the result of `yield`.
+pub(crate) enum Destination<'a> {
+  /// A variable or an assertion with a type.
+  Annotation(&'a TsType),
+  /// The argument with this index.
+  Argument(Call<'a>, usize),
+  Assigned(&'a AssignTarget),
+  /// `await` for the value of another place.
+  Awaited(Rc<Destination<'a>>),
+  /// An element of an array literal.
+  Element(Rc<Destination<'a>>, usize),
+  /// The second operand of `a || b`, which gets the type of the first one.
+  Operand(&'a Expr),
+  /// A declaration without a type that takes the value apart.
+  Pattern(&'a Pat),
+  /// A property of an object literal.
+  Property(Rc<Destination<'a>>, &'a PropName),
+  /// A place whose type nothing reads.
+  Unknown,
+}
+
+/// Whether a pattern has a default value, also for one of its parts.
+fn has_defaults(pat: &Pat) -> bool {
+  match pat {
+    Pat::Array(array) => array.elems.iter().flatten().any(has_defaults),
+    Pat::Assign(_) => true,
+    Pat::Object(object) => object.props.iter().any(|prop| match prop {
+      ObjectPatProp::Assign(assign) => assign.value.is_some(),
+      ObjectPatProp::KeyValue(pair) => has_defaults(&pair.value),
+      ObjectPatProp::Rest(rest) => has_defaults(&rest.arg),
+    }),
+    Pat::Rest(rest) => has_defaults(&rest.arg),
+    Pat::Expr(_) | Pat::Ident(_) | Pat::Invalid(_) => false,
+  }
+}
 
 impl<'a> Symbols<'a> {
   /// The type that a pattern asks of its value. A name accepts any value, and a target of an assignment one of its type.
@@ -44,6 +91,135 @@ impl<'a> Symbols<'a> {
       Pat::Object(object) => self.object_pattern_type(block, object, is_assignment),
       _ => Some(Type::Any),
     }
+  }
+
+  /// The type that a place asks of its value. The outer option is none if it asks for nothing, and the inner one if that is
+  /// not known.
+  pub(super) fn destination_type(&mut self, block: usize, destination: &Destination<'a>) -> Option<Option<Type>> {
+    match destination {
+      Destination::Annotation(annotation) => Some(self.type_of(block, annotation)),
+      Destination::Argument(call, index) => Some(self.argument_type(block, *call, *index)),
+      Destination::Assigned(target) => match target {
+        AssignTarget::Simple(SimpleAssignTarget::Member(member)) => {
+          let object = self.expression_type(block, &member.obj);
+          Some(object.and_then(|object| self.target_member(block, &object, &member.prop)))
+        }
+        target => self.assigned_context(block, target).or(Some(None)),
+      },
+      Destination::Awaited(place) => {
+        let ty = self.destination_type(block, place)?;
+        let ty = ty.and_then(|ty| self.awaited_type(&ty));
+        let promise = self.library_type(&"PromiseLike".into(), std::slice::from_ref(&ty));
+        Some(Type::union([ty, promise]))
+      }
+      Destination::Element(place, index) => {
+        let ty = self.destination_type(block, place)?;
+        self.part_of_destination(ty, |symbols, ty| {
+          if let Type::Object(scope) = ty.plain() {
+            let index = index.to_string().into();
+            return match symbols.find_property(*scope, &index) {
+              Property::Known(ty) => Some(Some(ty)),
+              Property::Missing => None,
+              Property::Unknown => Some(None),
+            };
+          }
+          symbols.iteration(ty, false).map(|iteration| iteration.yielded)
+        })
+      }
+      Destination::Operand(operand) => Some(self.expression_type(block, operand)),
+      // The default values of a pattern change what it asks for.
+      Destination::Pattern(pat) => Some(self.pattern_type(block, pat, false).filter(|_| !has_defaults(pat))),
+      Destination::Property(place, key) => {
+        let ty = self.destination_type(block, place)?;
+        let Names::Known(name) = self.object_key(block, key) else {
+          return Some(None);
+        };
+        self.part_of_destination(ty, |symbols, ty| {
+          let scope = symbols.object_of(ty)?;
+          match symbols.find_property(scope, &name) {
+            Property::Known(ty) => Some(Some(ty)),
+            Property::Missing => None,
+            Property::Unknown => Some(None),
+          }
+        })
+      }
+      Destination::Unknown => Some(None),
+    }
+  }
+
+  /// Read a part of each type that a place accepts, as far as it has the part.
+  fn part_of_destination(
+    &mut self,
+    ty: Option<Type>,
+    mut part: impl FnMut(&mut Self, &Type) -> Option<Option<Type>>,
+  ) -> Option<Option<Type>> {
+    let Some(ty) = ty else { return Some(None) };
+    if ty.is_any() {
+      return Some(Some(ty));
+    }
+    let mut types = vec![];
+    for ty in ty.members() {
+      types.extend(part(self, ty));
+    }
+    (!types.is_empty()).then(|| Type::union(types))
+  }
+
+  /// The declared type of a member that an assignment writes.
+  fn target_member(&mut self, block: usize, object: &Type, prop: &'a MemberProp) -> Option<Type> {
+    let name = match prop {
+      MemberProp::Computed(key) => match self.names(block, &key.expr) {
+        Names::Known(name) => name,
+        _ => return None,
+      },
+      MemberProp::Ident(name) => return self.named_member(object, &name.sym),
+      MemberProp::PrivateName(_) => return None,
+    };
+    self.member(object, &name)
+  }
+
+  /// The type of a parameter without a type of its own, which follows from the place of the function.
+  pub(super) fn contextual_parameter(&mut self, function: usize, index: usize) -> Option<Type> {
+    let (block, place) = self.flow.function_places.get(&function)?.clone();
+    let ty = self.destination_type(block, &place)??.without_nullish();
+    let functions = self.signatures_of(&ty, SignatureKind::Call)?;
+    let [function] = functions.as_slice() else { return None };
+    let signature = self.inference.functions[*function].clone();
+    if signature.type_params.is_some() {
+      return None;
+    }
+    let ty = self.arguments(&signature)?.at(index)??;
+    let has_parameter = ty.members().iter().any(|ty| matches!(ty, Type::Parameter(_)));
+    (!has_parameter).then_some(ty)
+  }
+
+  /// The type of the parameter for an argument.
+  fn argument_type(&mut self, block: usize, call: Call<'a>, index: usize) -> Option<Type> {
+    let Call { args, callee, is_new } = call;
+    if args.iter().any(|arg| arg.spread.is_some()) {
+      return None;
+    }
+    let ty = self.expression_type(block, callee)?;
+    if ty.is_any() {
+      return Some(Type::Any);
+    }
+    let kind = if is_new {
+      SignatureKind::Construct
+    } else {
+      SignatureKind::Call
+    };
+    let functions = self.signatures_of(&ty, kind)?;
+    let function = match functions.as_slice() {
+      [function] => *function,
+      functions => self.applicable_overload(block, functions, args, index)?,
+    };
+    let mut signature = self.inference.functions[function].clone();
+    if let Some(params) = signature.type_params.take() {
+      // The arguments tell the type parameters, which only matter if the parameter depends on them.
+      signature.block = self.parameter_scope(signature.block, params);
+    }
+    let ty = self.arguments(&signature)?.at(index)??;
+    let has_parameter = ty.members().iter().any(|ty| matches!(ty, Type::Parameter(_)));
+    (!has_parameter).then_some(ty)
   }
 
   /// The type that the target of an assignment asks of the value.

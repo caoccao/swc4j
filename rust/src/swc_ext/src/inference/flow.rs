@@ -31,6 +31,10 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
+use super::contexts::Destination;
+use super::declarations::FunctionBody;
+use super::types::Type;
+
 /// An index in the graph.
 pub(crate) type Node = usize;
 
@@ -66,8 +70,8 @@ pub(crate) enum Assigned<'a> {
   Declared,
   /// `delete a.b`.
   Deleted,
-  /// An element of the iterated object in `for...of`.
-  Element(&'a Expr),
+  /// An element of the iterated object in `for...of`, or in `for await`.
+  Element(&'a Expr, bool),
   /// A key in `for...in`.
   Key,
   /// A part of the pattern with this index. The address identifies the target.
@@ -178,6 +182,25 @@ pub(crate) struct Switch<'a> {
   pub stmt: &'a SwitchStmt,
 }
 
+/// A function in the code that was read.
+pub(crate) struct NestedFunction<'a> {
+  pub block: usize,
+  pub body: FunctionBody<'a>,
+  /// The type parameters of the class around it.
+  pub params: Option<&'a TsTypeParamDecl>,
+  /// The type of `this`, unless the function belongs to the `this` around it.
+  pub receiver: Option<Type>,
+}
+
+/// The parts of the code whose types something asks for later.
+#[derive(Default)]
+pub(crate) struct Operands<'a> {
+  /// The objects and the computed keys of members by their addresses, and their scopes.
+  pub expressions: HashMap<usize, (usize, &'a Expr)>,
+  /// The functions whose bodies nothing has read yet.
+  pub functions: Vec<NestedFunction<'a>>,
+}
+
 /// The paths through the body of a function.
 #[derive(Default)]
 pub(crate) struct FunctionFlow<'a> {
@@ -186,8 +209,14 @@ pub(crate) struct FunctionFlow<'a> {
   /// Whether a `return` has no value.
   pub returns_nothing: bool,
   pub returns: Vec<&'a Expr>,
-  pub yields: Vec<&'a YieldExpr>,
-  pub yield_inputs: Vec<&'a TsType>,
+  pub yields: Vec<Yield<'a>>,
+}
+
+/// `yield` in a generator, and where its result goes, if that place has a type.
+#[derive(Clone)]
+pub(crate) struct Yield<'a> {
+  pub expr: &'a YieldExpr,
+  pub destination: Option<Rc<Destination<'a>>>,
 }
 
 type Mentions = HashMap<(usize, Id, Part), Vec<Node>>;
@@ -198,6 +227,15 @@ pub(crate) struct Graph<'a> {
   /// The container of the declaration of each variable.
   pub declared_in: HashMap<Id, usize>,
   pub functions: HashMap<usize, FunctionFlow<'a>>,
+  /// The function expressions and the methods of object literals by their addresses. Only these can have the result `never`
+  /// without an expression of this type.
+  pub function_expressions: HashSet<usize>,
+  /// The generator around each `yield` by the address of that expression.
+  pub generators: HashMap<usize, FunctionBody<'a>>,
+  /// Where the function expressions with parameters without a type go, by their addresses, and their scopes.
+  pub function_places: HashMap<usize, (usize, Rc<Destination<'a>>)>,
+  /// Only code with constant enums needs them.
+  pub operands: Option<Operands<'a>>,
   /// The position of each name, member and function expression by its address.
   pub positions: HashMap<usize, Node>,
   pub patterns: Vec<Pattern<'a>>,
@@ -233,6 +271,10 @@ impl Default for Graph<'_> {
       containers: vec![],
       declared_in: HashMap::new(),
       functions: HashMap::new(),
+      function_expressions: HashSet::new(),
+      function_places: HashMap::new(),
+      operands: None,
+      generators: HashMap::new(),
       positions: HashMap::new(),
       patterns: vec![],
       switches: vec![],

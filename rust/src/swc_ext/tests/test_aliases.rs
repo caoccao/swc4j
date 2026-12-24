@@ -3372,6 +3372,326 @@ fn test_alias_keys_of_grouped_intersections() {
   }
 }
 
+/// The three types of a generator without an annotation: what it yields, what it returns and what `next` sends to it.
+#[test]
+fn test_alias_keys_of_generators() {
+  for (declarations, ty, expected) in [
+    (
+      "function* g(){yield 'x';yield 'y'}",
+      "ReturnType<typeof g>",
+      "Generator<'x'|'y',void,unknown>",
+    ),
+    (
+      "function* g(){yield 'x'}",
+      "ReturnType<typeof g>",
+      "Generator<string,void,unknown>",
+    ),
+    (
+      "async function* g(){yield 1;yield 2}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<1|2,void,unknown>",
+    ),
+    (
+      "function* g(){let x:number; x=yield 1}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,number>",
+    ),
+    (
+      "async function* g(){let x:number; x=yield 1}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<number,void,number>",
+    ),
+    (
+      "function* g(){const f=(x:number)=>{};f(yield 1)}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,number>",
+    ),
+    (
+      "function* g(){const x:number=yield 1;const y:string|number=yield 1}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,number>",
+    ),
+    (
+      "function* g(){const x:number=yield 1;const y:string=yield 1}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,never>",
+    ),
+    (
+      "function* g(){const x:{a:1}={a:yield 1}}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,1>",
+    ),
+    (
+      "function* g(){const x:[1,2]=[yield 1,yield 1]}",
+      "ReturnType<typeof g>",
+      "Generator<number,void,never>",
+    ),
+    (
+      "declare function h():Generator<string,number,boolean>; function* g(){yield* h()}",
+      "ReturnType<typeof g>",
+      "Generator<string,void,boolean>",
+    ),
+    (
+      "declare function h():AsyncGenerator<string,number,boolean>; async function* g(){yield* h()}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<string,void,boolean>",
+    ),
+    (
+      "declare function h():Generator<string,number,boolean>; function* g(){return yield* h()}",
+      "ReturnType<typeof g>",
+      "Generator<string,number,boolean>",
+    ),
+    (
+      "declare function h():Generator<string,number,boolean>; function* g(){const x=yield* h();return x+1}",
+      "ReturnType<typeof g>",
+      "Generator<string,number,boolean>",
+    ),
+    (
+      "declare function h():Generator<string,number,boolean>; async function* g(){return yield* h()}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<string,number,boolean>",
+    ),
+    (
+      "declare function h():AsyncIterable<string>; async function* g(){yield* h()}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<string,void,unknown>",
+    ),
+    (
+      "function* g(){yield* ['x','y']}",
+      "ReturnType<typeof g>",
+      "Generator<string,void,unknown>",
+    ),
+    (
+      "function* g(){yield* [1,2] as const;return 'E' as const}",
+      "ReturnType<typeof g>",
+      "Generator<1|2,'E',unknown>",
+    ),
+    (
+      "async function* g(){yield Promise.resolve(1)}",
+      "ReturnType<typeof g>",
+      "AsyncGenerator<number,void,unknown>",
+    ),
+    (
+      "function* g():Generator<number,void,'E'>{const x=yield 1; f(x)} function f<T>(x:T){return x} const r=g().next('E');",
+      "typeof r",
+      "IteratorResult<number,void>",
+    ),
+    (
+      "function* g():Generator<number,'E','F'>{return yield* h()} function* h():Generator<number,'E','F'>{const k=yield 1;return 'E'}",
+      "ReturnType<typeof h>",
+      "ReturnType<typeof g>",
+    ),
+    (
+      "async function f(p:AsyncIterable<'E'>){for await(const x of p)return x;return null}",
+      "Awaited<ReturnType<typeof f>>",
+      "'E'|null",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Calls of generic functions infer from all parts of the arguments.
+#[test]
+fn test_alias_keys_of_inferred_calls() {
+  for (declarations, ty, expected) in [
+    (
+      "declare function f<T>(x:Map<string,T>):T; const r=f(null! as Map<string,'E'>);",
+      "typeof r",
+      "'E'",
+    ),
+    (
+      "declare function f<T>(x:{a:T}):T; const r=f({a:1});",
+      "typeof r",
+      "number",
+    ),
+    (
+      "declare function f<T>(x:(v:T)=>void):T; const r=f((v:'E')=>{});",
+      "typeof r",
+      "'E'",
+    ),
+    (
+      "declare function f<T extends any[]>(...x:T):T; const r=f(1,'a');",
+      "typeof r",
+      "[number,string]",
+    ),
+    (
+      "class B<T>{constructor(public v:T){}} const r=new B('E' as const);",
+      "typeof r",
+      "B<'E'>",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// `infer` in tuples and template literals.
+#[test]
+fn test_alias_keys_of_inferred_lists_and_templates() {
+  for (declarations, ty, expected) in [
+    ("", "['E',1] extends [infer V,...any]?V:never", "'E'"),
+    ("", "['x','E'] extends ['x',...infer V]?V:never", "['E']"),
+    ("", "[1,2,3] extends [...infer A,infer B]?[A,B]:never", "[[1,2],3]"),
+    (
+      "",
+      "[1,2,3,4] extends [infer A,...infer B,infer C]?[A,B,C]:never",
+      "[1,[2,3],4]",
+    ),
+    (
+      "",
+      "readonly [1,2] extends readonly [infer A,...infer B]?[A,B]:never",
+      "[1,[2]]",
+    ),
+    ("", "[1,...2[]] extends [infer A,...infer B]?[A,B]:never", "[1,2[]]"),
+    (
+      "type L<T extends any[]>=T extends [any,...infer R]?R extends []?T[0]:L<R>:never",
+      "L<[1,2,3]>",
+      "3",
+    ),
+    ("", "'preE' extends `pre${infer V}`?V:never", "'E'"),
+    ("", "'a-b-c' extends `${infer A}-${infer B}`?[A,B]:never", "['a','b-c']"),
+    ("", "'abc' extends `${infer A}${infer B}`?[A,B]:never", "['a','bc']"),
+    ("", "'42' extends `${infer V extends number}`?V:never", "42"),
+    ("", "'true' extends `${infer V extends boolean}`?V:never", "true"),
+    ("", "`a${number}` extends `a${infer V}`?V:never", "`${number}`"),
+    (
+      "type J<T extends string>=T extends `${infer A},${infer B}`?A|J<B>:T",
+      "J<'a,b,c'>",
+      "'a'|'b'|'c'",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// `infer` in the parameters of a function, which gets the common subtype of its candidates.
+#[test]
+fn test_alias_keys_of_inferred_parameters() {
+  for (declarations, ty, expected) in [
+    ("", "((x:number)=>string) extends ((x:infer V)=>any)?V:never", "number"),
+    (
+      "",
+      "((x:number,y:string)=>boolean) extends ((x:number,y:infer V)=>boolean)?V:never",
+      "string",
+    ),
+    (
+      "",
+      "((x:number,y:string)=>boolean) extends ((...args:infer V)=>any)?V:never",
+      "[number,string]",
+    ),
+    (
+      "",
+      "((x:number,...y:string[])=>boolean) extends ((x:number,...args:infer V)=>any)?V:never",
+      "string[]",
+    ),
+    (
+      "",
+      "((x?:number)=>string) extends ((x:infer V)=>any)?V:never",
+      "number|undefined",
+    ),
+    ("", "(new(x:number)=>{}) extends (new(x:infer V)=>{})?V:never", "number"),
+    (
+      "class X{constructor(v:'E'){}}",
+      "typeof X extends new(v:infer V)=>X?V:never",
+      "'E'",
+    ),
+    (
+      "",
+      "((x:1|2,y:2|3)=>1) extends ((x:infer V,y:infer V)=>any)?V:never",
+      "2",
+    ),
+    (
+      "",
+      "{a:(x:1|2)=>void,b:(x:2|3)=>void} extends {a:(x:infer V)=>void,b:(x:infer V)=>void}?V:never",
+      "2",
+    ),
+    ("", "{a:1,b:2} extends {a:infer V,b:infer V}?V:never", "1|2"),
+    ("", "((x:1)=>2) extends ((x:infer A)=>infer B)?[A,B]:never", "[1,2]"),
+    (
+      "",
+      "((this:Date,x:1)=>2) extends ((this:infer V,...args:any)=>any)?V:never",
+      "Date",
+    ),
+    (
+      "",
+      "((x:unknown)=>x is 'E') extends ((x:any)=>x is infer V)?V:never",
+      "'E'",
+    ),
+    (
+      "",
+      "{(x:1):2;(x:3):4} extends (x:infer A)=>infer B?[A,B]:never",
+      "[3,4]",
+    ),
+    (
+      "",
+      "(number|((x:'E')=>void)) extends infer T?T extends (x:infer V)=>void?V:0:never",
+      "0|'E'",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// `infer` in the arguments of library types, aliases, interfaces and classes.
+#[test]
+fn test_alias_keys_of_inferred_type_arguments() {
+  for (declarations, ty, expected) in [
+    ("", "Promise<'E'> extends Promise<infer V>?V:never", "'E'"),
+    ("", "PromiseLike<'E'> extends PromiseLike<infer V>?V:never", "'E'"),
+    ("", "Promise<'E'> extends PromiseLike<infer V>?V:never", "'E'"),
+    (
+      "",
+      "Map<number,'E'> extends Map<infer K,infer V>?[K,V]:never",
+      "[number,'E']",
+    ),
+    ("", "ReadonlyMap<1,'E'> extends ReadonlyMap<1,infer V>?V:never", "'E'"),
+    (
+      "",
+      "WeakMap<Date,'E'> extends WeakMap<infer K,infer V>?[K,V]:never",
+      "[Date,'E']",
+    ),
+    (
+      "",
+      "Generator<1,'E',3> extends Generator<infer A,infer B,infer C>?[A,B,C]:never",
+      "[1,'E',3]",
+    ),
+    (
+      "",
+      "AsyncGenerator<1,'E',3> extends AsyncGenerator<infer A,infer B,infer C>?[A,B,C]:never",
+      "[1,'E',3]",
+    ),
+    ("", "'E'[] extends Iterable<infer V>?V:never", "'E'"),
+    ("type W<T>={v:T}", "W<'E'> extends W<infer V>?V:never", "'E'"),
+    ("type W<T>={v:T}", "{v:'E'} extends W<infer V>?V:never", "'E'"),
+    ("interface B<T>{v:T}", "B<'E'> extends B<infer V>?V:never", "'E'"),
+    (
+      "interface B<T>{v:T} interface S extends B<'E'>{}",
+      "S extends B<infer V>?V:never",
+      "'E'",
+    ),
+    ("class B<T>{v!:T}", "B<'E'> extends B<infer V>?V:never", "'E'"),
+    (
+      "class B<T>{v!:T} class S extends B<'E'>{}",
+      "S extends B<infer V>?V:never",
+      "'E'",
+    ),
+    ("type F<T>=(x:T)=>void", "F<'E'> extends F<infer V>?V:never", "'E'"),
+    ("type U<T>=T|{v:T}", "U<'E'> extends U<infer V>?V:never", "'E'"),
+    ("", "Promise<'E'|1> extends Promise<infer V extends string>?V:0", "0"),
+    ("", "Promise<'E'> extends Promise<infer V extends string>?V:0", "'E'"),
+    ("", "Record<string,'E'> extends Record<string,infer V>?V:never", "'E'"),
+    ("", "{[k:string]:'E'} extends {[k:string]:infer V}?V:never", "'E'"),
+    ("", "{a:1,b:'E'} extends {[K in 'a'|'b']:infer V}?V:never", "1|'E'"),
+    (
+      "",
+      "({a: 1} & {b: never}) extends (infer V) & {b?: infer V} ? V : 0",
+      "0",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
 #[test]
 fn test_alias_keys_of_intl_aliases_and_bases() {
   for root in ["Intl", "globalThis.Intl"] {
@@ -3701,6 +4021,16 @@ fn test_alias_keys_of_merged_declarations_and_signatures() {
   }
 }
 
+/// Checks a type by its assignability to another one in both directions. Only `any` and `never` could hide a difference.
+fn assert_type(declarations: &str, ty: &str, expected: &str) {
+  let declarations = format!("{declarations}; type Actual = {ty}; type Expected = {expected};");
+  let source = "[Actual, Expected, [Actual] extends [{ missing: 1 }] ? 1 : 0]";
+  assert!(
+    is_assignable(&declarations, source, "[Expected, Actual, 0]"),
+    "{declarations}"
+  );
+}
+
 /// Whether `A extends B` holds, for which there must be a definite answer.
 fn is_assignable(declarations: &str, source: &str, target: &str) -> bool {
   let js = export(
@@ -3714,6 +4044,372 @@ fn is_assignable(declarations: &str, source: &str, target: &str) -> bool {
 
 /// `A extends B` compares arrays, tuples, objects and `void` as TypeScript does. The first list has types that are
 /// assignable to the second one of their pair, and the second list the other ones.
+/// The rest of an object has copies of its own properties for each member of a union, without methods, accessors and
+/// private properties.
+#[test]
+fn test_alias_keys_of_object_rests() {
+  let types = "interface B{b:2} interface S extends B{a:1} class K{a=1;b=2 as const;m(){} get g(){return 3 as const} set s(v:4){} static t=5; private p=6; #h=1; readonly r=9}";
+  for (declarations, source, target, expected) in [
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;b:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;b:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2|3}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;b:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:number}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;b:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{a:any}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;c:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;c:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}|{c:3}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as {a:number;b:2}|{a:string;c:3},v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b?:2,c?:3}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as S,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as S,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:1}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as S,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{a:1}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:number}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{m():void}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{g:3}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{r:number}",
+      true,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{s:any}",
+      false,
+    ),
+    (
+      "class D{constructor({a,...r}=null! as K,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{p:any}",
+      false,
+    ),
+    (
+      "class D{constructor({['a']:x,...r}=null! as S,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{b:2}",
+      true,
+    ),
+    (
+      "class D{constructor({['a']:x,...r}=null! as S,v=r){}} type R=ConstructorParameters<typeof D>[1];",
+      "NonNullable<R>",
+      "{a:1}",
+      false,
+    ),
+    ("const {a,...r}=new K;", "typeof r", "{b:2}", true),
+    ("const {a,...r}=new K;", "typeof r", "{m():void}", false),
+    ("const r={...new K,c:1};", "typeof r", "{b:2,c:number}", true),
+    ("const r={...new K,c:1};", "typeof r", "{m():void}", false),
+    ("const r={...(null! as {b?:'x'}),};", "typeof r", "{b?:'x'}", true),
+    (
+      "const r={b:1,...(null! as {b?:'x'})};",
+      "typeof r",
+      "{b:number|string}",
+      true,
+    ),
+    ("const r={b:1,...(null! as {b?:'x'})};", "typeof r", "{b:number}", false),
+  ] {
+    let declarations = format!("{types} {declarations}");
+    assert_eq!(
+      is_assignable(&declarations, source, target),
+      expected,
+      "{declarations} {source} | {target}"
+    );
+  }
+}
+
+/// TypeScript does not decide conditions on `this` in the default of a constructor parameter, so they give no name for
+/// a member.
+#[test]
+fn test_alias_keys_of_polymorphic_receivers() {
+  let declarations =
+    "class D{v=1;constructor(y=this,z=()=>this,w=this.v){}}; type P=ConstructorParameters<typeof D>; type Y=P[0];";
+  for (source, target, expected) in [
+    ("Y", "D|undefined", false),
+    ("Y", "unknown", false),
+    ("Y", "string", false),
+    ("NonNullable<Y>", "D", false),
+    ("[Y]", "[D|undefined]", false),
+    ("D", "Y", false),
+    ("[string]", "[Y]", false),
+    ("P[1]", "(()=>D)|undefined", false),
+    ("P[2]", "number|undefined", false),
+    ("number|undefined", "P[2]", false),
+    ("undefined", "Y", false),
+    ("P", "[y?:any,z?:any,w?:number]", false),
+    ("typeof D", "new()=>{v:number}", true),
+  ] {
+    assert_eq!(
+      is_assignable(declarations, source, target),
+      expected,
+      "{source} | {target}"
+    );
+  }
+}
+
+/// An object can have other members than a primitive type next to it.
+#[test]
+fn test_alias_keys_of_primitives_with_optional_members() {
+  for (source, target, expected) in [
+    ("{a?: unknown} & 'p'", "{a?: 1} & 'p'", false),
+    ("{a?: 1} & 'p'", "{a?: unknown} & 'p'", true),
+    ("{a?: 1} & 'p'", "{a?: 2} & 'p'", false),
+    ("{a?: 1} & 'p'", "{a?: number; b?: 2} & string", true),
+    ("'p'", "{a?: 1} & 'p'", true),
+  ] {
+    assert_eq!(is_assignable("", source, target), expected, "{source} | {target}");
+  }
+}
+
+/// Types can contain themselves. A result that is only right if an unfinished comparison succeeds does not outlast its failure.
+#[test]
+fn test_alias_keys_of_recursive_comparisons() {
+  for (declarations, source, target, expected) in [
+    (
+      "interface P{n:Q;v:1} interface Q{p:P} interface P2{n:Q2;v:2} interface Q2{p:P2} type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[0,0]",
+      true,
+    ),
+    (
+      "interface P{n:Q;v:1} interface Q{p:P} interface P2{n:Q2;v:2} interface Q2{p:P2} type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[Y,X]",
+      "[0,0]",
+      true,
+    ),
+    (
+      "interface P{n:Q;v:1} interface Q{p:P} interface P2{n:Q2;v:number} interface Q2{p:P2} type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[1,1]",
+      true,
+    ),
+    (
+      "interface P{n:Q;v:1} interface Q{p:P;w:1} interface P2{n:Q2;v:2} interface Q2{p:P2;w:1} type X=P extends P2?1:0; type Y=Q extends Q2?1:0; type Z=[X,Y];",
+      "Z",
+      "[0,0]",
+      true,
+    ),
+    (
+      "interface P{a:R;n:Q;v:1} interface Q{p:P} interface R{q:Q} interface P2{a:R2;n:Q2;v:2} interface Q2{p:P2} interface R2{q:Q2} type X=P extends P2?1:0; type Y=Q extends Q2?1:0; type Z=R extends R2?1:0;",
+      "[X,Y,Z]",
+      "[0,0,0]",
+      true,
+    ),
+    (
+      "type P=(a:1)=>{n:Q;v:1}; type Q=()=>P; type P2=(a:1)=>{n:Q2;v:2}; type Q2=()=>P2; type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[0,0]",
+      true,
+    ),
+    (
+      "type P=(a:1)=>{n:Q;v:1}; type Q=()=>P; type P2=(a:1)=>{n:Q2;v:2}; type Q2=()=>P2; type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[Y,X]",
+      "[0,0]",
+      true,
+    ),
+    (
+      "type P=(a:1)=>{n:Q;v:1}; type Q=()=>P; type P2=(a:1)=>{n:Q2;v:number}; type Q2=()=>P2; type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[1,1]",
+      true,
+    ),
+    (
+      "type P=(q:Q,v:1)=>1; type Q=()=>P; type P2=(q:Q2,v:2)=>1; type Q2=()=>P2; type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[0,0]",
+      true,
+    ),
+    (
+      "type P=(q:Q,v:1)=>1; type Q=()=>P; type P2=(q:Q2,v:1)=>1; type Q2=()=>P2; type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[1,1]",
+      true,
+    ),
+    (
+      "type P=(a:P)=>P; type P2=(a:P2)=>P2; type X=P extends P2?1:0;",
+      "X",
+      "1",
+      true,
+    ),
+    (
+      "type P=(a:P)=>P; type P2=(a:P2)=>(P2|1); type X=P extends P2?1:0; type Y=P2 extends P?1:0;",
+      "[X,Y]",
+      "[1,0]",
+      false,
+    ),
+    (
+      "type P=(a:P)=>P; type P2=(a:P2)=>(P2|1); type X=P extends P2?1:0; type Y=P2 extends P?1:0;",
+      "[Y,X]",
+      "[0,1]",
+      false,
+    ),
+    (
+      "type P=(a:P,b:1)=>P; type P2=(a:P2,b:number)=>P2; type X=P extends P2?1:0; type Y=P2 extends P?1:0;",
+      "[X,Y]",
+      "[0,1]",
+      false,
+    ),
+    (
+      "type P=()=>()=>P; type P2=()=>P2; type X=P extends P2?1:0; type Y=P2 extends P?1:0;",
+      "[X,Y]",
+      "[1,1]",
+      true,
+    ),
+    (
+      "interface P{(a:1):P;q:Q;v:1} interface Q{m():P} interface P2{(a:1):P2;q:Q2;v:2} interface Q2{m():P2} type X=P extends P2?1:0; type Y=Q extends Q2?1:0;",
+      "[X,Y]",
+      "[0,0]",
+      true,
+    ),
+    (
+      r#"interface P{m(a:P):P;v:1} interface P2{m(a:P2):P2;v:2} type M=P["m"]; type M2=P2["m"]; type X=P extends P2?1:0; type Y=M extends M2?1:0;"#,
+      "[X,Y]",
+      "[0,0]",
+      true,
+    ),
+    (
+      r#"interface P{m(a:P):P;v:1} interface P2{m(a:P2):P2;v:number} type M=P["m"]; type M2=P2["m"]; type X=P2 extends P?1:0; type Y=M extends M2?1:0; type Z=M2 extends M?1:0;"#,
+      "[X,Y,Z]",
+      "[0,1,0]",
+      true,
+    ),
+  ] {
+    assert_eq!(
+      is_assignable(declarations, source, target),
+      expected,
+      "{declarations} {source} | {target}"
+    );
+  }
+}
+
+/// Each level uses the one before it twice, so reading every path would never end.
+#[test]
+fn test_alias_keys_of_shared_types() {
+  let levels = |name: &str, first: &str, next: &dyn Fn(String) -> String| {
+    let mut code = format!("type {name}0{first};");
+    for level in 0..20 {
+      code += &format!("type {name}{}{};", level + 1, next(format!("{name}{level}")));
+    }
+    code
+  };
+  let functions = |name: &str| levels(name, "='x'", &|last| format!("=(a: {last}) => {last}"));
+  let code = format!("{} {}", functions("A"), functions("B"));
+  assert!(is_assignable(&code, "A20", "B20"));
+  let code = format!(
+    "{} {} type R = A16 extends B16<infer V> ? V : never;",
+    levels("A", "='x'", &|last| format!("=[{last}, {last}]")),
+    levels("B", "<T>=T", &|last| format!("<T>=[{last}<T>, {last}<T>]"))
+  );
+  assert_type(&code, "R", "'x'");
+}
+
+/// TypeScript forgets that the name of a property is a number if several parts of an intersection declare it.
+#[test]
+fn test_alias_keys_of_merged_numbers() {
+  for (ty, expected) in [
+    ("{1: 1} & {1: number}", "'1'"),
+    ("{1: 1} & {'1': 1}", "'1'"),
+    ("{1: 1} & {a: 1}", "1"),
+    ("A & {b: 1} & A", "1"),
+  ] {
+    let code = format!("type A = {{1: 1}}; type M = {ty}; type T = {{[P in keyof M]: P}}");
+    assert_type(&code, "T[1]", expected);
+  }
+}
+
+/// An intersection is `never` if a member with a literal type has no common value with another one, which can also be a member
+/// of an array or of the interface of a primitive type.
+#[test]
+fn test_alias_keys_of_reduced_intersections() {
+  for (source, expected) in [
+    ("{[Symbol.iterator]: undefined} & 1[]", true),
+    ("{[Symbol.iterator]?: undefined} & readonly [1]", true),
+    ("{[Symbol.unscopables]: null} & [1, 2]", true),
+    ("{[Symbol.iterator]: () => 1} & 1[]", false),
+    ("{push: undefined} & 1[]", true),
+    ("{push: undefined} & readonly 1[]", false),
+    ("{length: 'x'} & string", true),
+    ("{length: 5} & 'abc'", false),
+    ("{charAt: undefined} & 'abc'", true),
+    ("{toFixed: null} & 1", true),
+    ("{toFixed: undefined} & string", false),
+    ("{valueOf: undefined} & boolean", true),
+    ("{valueOf: undefined} & {a: 1}", false),
+    ("{description: 1} & symbol", true),
+    ("{__brand: 'x'} & string", false),
+  ] {
+    assert_eq!(is_assignable("", source, "never"), expected, "{source}");
+  }
+}
+
 #[test]
 fn test_alias_keys_with_compared_types() {
   for (expected, pairs) in [

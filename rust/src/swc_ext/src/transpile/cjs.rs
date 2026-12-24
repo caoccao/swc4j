@@ -165,15 +165,23 @@ pub(crate) fn filter_assignments(
 /// Lower TypeScript assignments before the TypeScript pass can discard
 /// duplicates or change exported aliases to ES exports. Leave ES declarations
 /// for that pass to elide. Only generated references reserve wrapper names.
-/// `owns` has the variables that tell whether an alias has a value.
+/// `owns` has the variables that tell whether an alias has a value. An alias
+/// of a script is a property of the global object, so it needs `var`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_assignments(
   module: &mut Module,
   unresolved: SyntaxContext,
   object: &Expr,
   owns: &HashMap<Atom, Ident>,
   constants: &crate::symbols::EnumConstants,
+  is_global: bool,
   text: &str,
 ) -> HashSet<&'static str> {
+  let kind = if is_global {
+    VarDeclKind::Var
+  } else {
+    VarDeclKind::Const
+  };
   let mut references = HashSet::new();
   let mut export_assignment = None;
   for item in mem::take(&mut module.body) {
@@ -188,7 +196,7 @@ pub(crate) fn lower_assignments(
         }
         let own = owns.get(&import.id.sym);
         let literal = constants.literals.get(&import.id.span);
-        push_import_equals(*import, &mut module.body, unresolved, object, own, literal);
+        push_import_equals(*import, kind, &mut module.body, unresolved, object, own, literal);
       }
       ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => {
         export_assignment = Some(export);
@@ -579,6 +587,7 @@ fn require_call(src: Str, span: Span, unresolved: SyntaxContext) -> Expr {
 
 fn push_import_equals(
   import: TsImportEqualsDecl,
+  kind: VarDeclKind,
   body: &mut Vec<ModuleItem>,
   unresolved: SyntaxContext,
   object: &Expr,
@@ -595,7 +604,7 @@ fn push_import_equals(
     Stmt::Decl(Decl::Var(Box::new(VarDecl {
       span: import.span,
       ctxt: id.ctxt,
-      kind: VarDeclKind::Const,
+      kind,
       declare: false,
       decls: vec![VarDeclarator {
         // Only the outer declaration owns a trailing comment.

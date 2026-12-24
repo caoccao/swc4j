@@ -22,7 +22,7 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, CacheKey, Field, Kind, Property, Shape};
+use super::declarations::{Base, Field, Kind, Property, Shape};
 use super::library_declarations::{
   Declaration, declaration, global_values, is_declared, is_global_name, is_namespace, recent_members, type_of_value,
   value_of_type,
@@ -215,6 +215,18 @@ impl<'a> Symbols<'a> {
         *self.inference.library_block.insert(block)
       }
     }
+  }
+
+  /// Whether a declaration of the library is around a scope.
+  pub(super) fn is_library_block(&self, block: usize) -> bool {
+    let mut scope = Some(block);
+    while let Some(block) = scope {
+      if self.inference.library_block == Some(block) {
+        return true;
+      }
+      scope = self.parent_block(block);
+    }
+    false
   }
 
   /// Whether a name belongs to a declaration of the library.
@@ -500,20 +512,15 @@ impl<'a> Symbols<'a> {
 
   /// Compares the arguments of two types with the same name, in the direction that TypeScript finds in the declaration.
   pub(super) fn has_arguments(&mut self, source: &Rc<LibraryType>, target: &Rc<LibraryType>) -> Option<bool> {
-    let key = self.relation_key(source.scope, target.scope);
-    if let Some(known) = self.inference.assignable.get(&key).copied() {
-      self.recall(&CacheKey::Assignable(key));
-      return known;
-    }
     let Declaration::Interface(interface) = declaration(&source.name)? else {
       return None;
     };
-    #[cfg(test)]
-    {
-      self.inference.compared_types += 1;
-    }
-    self.inference.assignable.insert(key, Some(true));
-    let (result, origin) = self.track(|symbols| {
+    let comparison = self.object_comparison(source.scope, target.scope);
+    self.compared(comparison, |symbols| {
+      #[cfg(test)]
+      {
+        symbols.inference.compared_types += 1;
+      }
       let params = interface.type_params.iter().flat_map(|params| &params.params);
       let args = source.args.iter().zip(&target.args);
       let results = params.zip(args).map(|(param, (source, target))| {
@@ -526,10 +533,7 @@ impl<'a> Symbols<'a> {
         }
       });
       all(results.collect::<Vec<_>>())
-    });
-    self.inference.assignable.insert(key, result);
-    self.unsettle(CacheKey::Assignable(key), origin);
-    result
+    })
   }
 }
 

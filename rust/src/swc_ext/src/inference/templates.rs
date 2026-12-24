@@ -125,6 +125,10 @@ fn change_first(text: &str, change: impl Fn(&str) -> String) -> String {
 
 /// Whether all strings of a template belong to another one, if that is known.
 pub(super) fn is_part_of(source: &Template, target: &Template) -> Option<bool> {
+  let mut types = source.1.iter().chain(&target.1);
+  if types.any(|ty| matches!(ty, Type::Parameter(_))) {
+    return None;
+  }
   let is_single = |template: &Template| template.1.len() == 1 && template.0.iter().all(|text| text.is_empty());
   if is_single(source)
     && is_single(target)
@@ -243,7 +247,7 @@ fn is_bigint(text: &str) -> bool {
 
 /// The parts of a template that stand for the types between the texts of another one. The inner option is none if the
 /// texts do not match.
-fn parts(source: &Template, target: &Template) -> Option<Option<Vec<Template>>> {
+pub(super) fn parts(source: &Template, target: &Template) -> Option<Option<Vec<Template>>> {
   let (texts, targets) = (&source.0, &target.0);
   let (Some(first), Some(last), Some(start), Some(end)) =
     (texts.first(), texts.last(), targets.first(), targets.last())

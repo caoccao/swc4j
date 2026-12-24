@@ -342,6 +342,18 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("namespace N {export const enum E {A=42}} function f(){const k='E' as const; return N[k].A} export=f()", "42"),
                 List.of("namespace N {export const enum E {A='abc'}} export=N.E.A.length", "3"),
                 List.of("let i=0; namespace N{export const E={A:42}} const enum K{A=1} export=[N[(++i,'E')].A,i,K.A]", "[42,1,1]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} let k:'E'|'F'='E'; const x=N[k].A; k='F'; export=[x,N[k].A]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} function f(k:'E'|'F'){return k==='E'?N[k].A:N[k].A+1} export=[f('E'),f('F')]", "[42,8]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} function f(k:'E'|'F'){switch(k){case 'E':return N[k].A;default:return N[k].A}} export=[f('E'),f('F')]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} function f(k:'E',b=true){if(b)throw Error('unexpected');return k} export=N[f('E')].A", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} function f<T extends 'E'>(k:T){return N[k].A} export=f('E')", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const a=['E'] as const; const f=()=>a[0]; export=N[f()].A", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} type R=Promise<'E'> extends Promise<infer V>?V:never; function key():R{throw Error('unexpected')} export=N[key()].A", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} type R=((x:'F')=>string) extends (...args:infer V)=>string?V:never; function key():R{throw Error('unexpected')} export=N[key()[0]].A", "7"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} type R='preE' extends `pre${infer V}`?V:never; function key():R{throw Error('unexpected')} export=N[key()].A", "42"),
+                List.of("namespace N {export const enum E{A=42} export const F={get A(){throw Error('unexpected')}}} const key='F' as 'E'; export=[N[key].A,N[key!].A]", "[42,42]"),
+                List.of("declare global {namespace N {const enum E{A=42}}} import G=globalThis; export=[globalThis.globalThis.N.E.A,G.globalThis.N['E'].A]", "[42,42]"),
+                List.of("const enum Unused {A} const a=[0]; export=a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[0]]]]]]]]]]]]]]]]", "0"),
                 List.of("declare const enum E{A=42} namespace N {export import V=E} const x=N.V.A", "{}"),
                 List.of("declare global {namespace N {const enum E{A=42}}} import V=globalThis.N.E; export=[globalThis.N.E.A,V.A]", "[42,42]"),
                 List.of("const globalThis={N:{E:{A:7}}}; declare global {namespace N {const enum E{A=42}}} export=globalThis.N.E.A", "7"),
@@ -1141,6 +1153,16 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 Map.entry(hook + "Object.getPrototypeOf=()=>{throw Error('unused')}; " + missing + "; types.length===1 && types[0]===Object", "true"),
                 Map.entry(hook + "Object.getPrototypeOf=()=>({}); " + missing + "; types.length===1 && types[0]===Object", "true"),
                 Map.entry(hook + "Object.defineProperty(Object,'getPrototypeOf',{get(){throw Error('unused')}}); " + missing + "; types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "Reflect.getPrototypeOf=()=>{throw Error('unused')}; " + missing + "; types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "Reflect.getPrototypeOf=undefined; Object.getPrototypeOf=()=>TypeError.prototype; " + missing + "; types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "let reads=0; const g=globalThis; g.Missing=Date; Object.defineProperty(g,'globalThis',{get(){reads++;g.Missing=Number;return g}}); " + missing
+                        + "; reads===0 && types[0]===Date", "true"),
+                Map.entry(hook + "let reads=0; const g=globalThis; g.Missing=Date; g.globalThis=new Proxy(g,{has(){reads++;delete g.Missing;return false}}); " + missing
+                        + "; reads===0 && types[0]===Date", "true"),
+                Map.entry("const err=new Proxy({},{getPrototypeOf(){throw Error('secondary')}}); Object.defineProperty(globalThis,'Missing',{get(){throw err}}); delete globalThis.globalThis; "
+                        + "let caught; try { " + missing + " } catch(e) {caught=e} caught===err", "true"),
+                Map.entry("const err=new TypeError('original'); Object.defineProperty(globalThis,'Missing',{get(){throw err}}); globalThis.globalThis={}; "
+                        + "Reflect.getPrototypeOf=()=>{throw Error('secondary')}; let caught; try { " + missing + " } catch(e) {caught=e} caught===err", "true"),
                 Map.entry("ReferenceError.prototype.constructor=null; " + missing, "42"),
                 Map.entry("ReferenceError.prototype.constructor=class Custom{}; " + missing, "42"),
                 Map.entry("Object.defineProperty(ReferenceError, Symbol.hasInstance,{value:()=>false}); " + missing, "42"),
@@ -1422,6 +1444,28 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
             outputs.add(output.getCode() + output.getSourceMap());
         }
         assertThat(outputs).hasSize(1);
+    }
+
+    @Test
+    public void testScriptAliasesAtRuntime() throws Exception {
+        for (var moduleKind : List.of(Swc4jModuleKind.Auto, Swc4jModuleKind.Cjs)) {
+            var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                    .setModuleKind(moduleKind).setSourceMap(Swc4jSourceMapOption.None);
+            for (var row : List.of(
+                    List.of("namespace N {export const k=42} import V=N.k;", "globalThis.V === 42"),
+                    List.of("namespace N {export class C {}} import V=N.C; V;", "globalThis.V === N.C"),
+                    List.of("import V=globalThis;", "globalThis.V === globalThis"),
+                    List.of("declare namespace Reflect {interface get {}} import V=Reflect.get;", "globalThis.V === Reflect.get"),
+                    List.of("namespace N {export const k=42} import V=N.k; (globalThis as any).V=7;", "V === 7"),
+                    List.of("namespace N {export type T=string} import V=N.T; let x: V;", "!('V' in globalThis)"),
+                    List.of("namespace N {export const enum E {A=42}} import V=N.E; V.A;", "!('V' in globalThis)"))) {
+                String js = swc4j.transpile(row.get(0), options).getCode();
+                try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
+                    runtime.getExecutor(js).executeVoid();
+                    assertThat(runtime.getExecutor(row.get(1)).executeBoolean()).as(js).isTrue();
+                }
+            }
+        }
     }
 
     @Test

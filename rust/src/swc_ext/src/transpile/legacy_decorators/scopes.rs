@@ -639,7 +639,7 @@ impl VisitMut for Scopes<'_> {
     let mut inferred = crate::inference::InferredNames::default();
     ty.extends_type.visit_with(&mut inferred);
     let mut names = Names::default();
-    for (name, context) in inferred.0 {
+    for (name, context) in inferred.names {
       names.types.insert(name, context);
     }
     self.with_names(names, |this| {

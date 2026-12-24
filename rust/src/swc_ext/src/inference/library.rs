@@ -175,7 +175,7 @@ impl<'a> Symbols<'a> {
     let first = args.first().map(|arg| &*arg.expr);
     match name {
       "Array.from" => {
-        let mut element = self.element_type(block, first?);
+        let mut element = self.element_type(block, first?, false);
         if let [_, callback, ..] = args {
           element = self.callback_type(block, &callback.expr, &[element, Some(Type::Number)]);
         }
@@ -683,7 +683,7 @@ impl<'a> Symbols<'a> {
         let mut types = vec![];
         for arg in args {
           types.push(match arg.spread {
-            Some(_) => self.element_type(block, &arg.expr),
+            Some(_) => self.element_type(block, &arg.expr, false),
             None => self.expression_type(block, &arg.expr),
           });
         }

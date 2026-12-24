@@ -154,26 +154,50 @@ function _readLocal(read) {
 }
 
 // The value of a name that other code declares, or that has no value yet. The metadata of a class can do without it. But the
-// getter of a global object can also fail, and the program has to know that.
+// getter of a global object can also fail, and the program has to know that. Nothing else runs if the name has a value.
 function _readName(read, globalName) {
-  // The getter can delete its own property before throwing.
-  let present;
-  try {
-    present = globalName in globalThis;
-  } catch {}
   try {
     return read();
   } catch (error) {
-    if (present || error === null || typeof error !== "object") {
-      throw error;
-    }
-    // A replacement globalThis can hide a getter. Only a lexical error can mean a missing name.
+    // Only an error of the engine itself can mean a missing name. The program can have replaced each of the functions that
+    // tell the prototype of an error, so each result is compared with the real prototypes, which `instanceof` uses.
+    const readers = [(value) => Reflect.getPrototypeOf(value), (value) => Object.getPrototypeOf(value), (value) => value.__proto__];
+    const isReferenceError = (reference, other) => {
+      for (let i = 0; i < readers.length; i++) {
+        const Errors = function () {};
+        try {
+          Errors.prototype = readers[i](reference);
+          if (!(reference instanceof Errors) || other instanceof Errors) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        return error instanceof Errors && readers[i](error) === Errors.prototype;
+      }
+      return false;
+    };
+    let isMissing = false;
     try {
       let missing = missing;
     } catch (reference) {
-      if (Reflect.getPrototypeOf(error) !== Reflect.getPrototypeOf(reference)) {
-        throw error;
+      try {
+        null.missing;
+      } catch (other) {
+        // The error can be a proxy, whose own errors must not replace it.
+        try {
+          isMissing = isReferenceError(reference, other);
+        } catch {}
       }
+    }
+    if (isMissing) {
+      // The getter still exists, unless it deleted itself or `globalThis` is another object.
+      try {
+        isMissing = !(globalName in globalThis);
+      } catch {}
+    }
+    if (!isMissing) {
+      throw error;
     }
   }
 }

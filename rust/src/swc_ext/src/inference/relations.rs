@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use swc_atoms::Atom;
 
-use super::declarations::{AliasOrigin, Base, CacheKey, Kind, Property, Shape, Visibility};
+use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Shape, Visibility};
 use super::library::{has_own_member, is_object_member};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
@@ -105,7 +105,15 @@ impl<'a> Symbols<'a> {
       (_, Type::Any | Type::Auto | Type::Unknown) | (Type::Any | Type::Auto, _) => return Some(true),
       (_, target) if self.has_all_values(target) => return Some(true),
       (Type::Unknown, _) => return Some(false),
-      (Type::Parameter(_), _) | (_, Type::Parameter(_)) => return None,
+      (Type::Parameter(_) | Type::Spread(_), _) | (_, Type::Parameter(_) | Type::Spread(_)) => return None,
+      (Type::Deferred(source), target) => {
+        let source = source.limit.clone()?;
+        return self.is_assignable(&source, target);
+      }
+      (source, Type::Deferred(target)) => {
+        let accepted = target.accepted.clone()?;
+        return all(accepted.iter().map(|target| self.is_assignable(source, target)));
+      }
       (Type::Opaque(source), target) => return self.is_assignable(source, target),
       (source, Type::Opaque(target)) => return self.is_assignable(source, target),
       _ => {}
@@ -152,7 +160,12 @@ impl<'a> Symbols<'a> {
     }
     if let Type::Branded(primitive, scope) = target {
       let parts = [&**primitive, &Type::Object(*scope)];
-      return self.with_target_part(|symbols| all(parts.map(|part| symbols.is_assignable(source, part))));
+      let result = self.with_target_part(|symbols| all(parts.map(|part| symbols.is_assignable(source, part))));
+      return match source {
+        // The primitive part alone fits an object with optional members, although the other part can have different ones.
+        Type::Branded(_, object) if result == Some(true) => self.has_same_members(*object, *scope),
+        _ => result,
+      };
     }
     if let Type::Branded(primitive, scope) = source {
       let result = self.is_assignable(primitive, target);
@@ -306,17 +319,10 @@ impl<'a> Symbols<'a> {
         self.has_each_signature(&signatures, &[*function])
       }
       (Type::Object(source), Type::Object(target)) => {
-        // Objects can share their parts, or contain themselves.
-        let key = self.relation_key(*source, *target);
-        if let Some(known) = self.inference.assignable.get(&key).copied() {
-          self.recall(&CacheKey::Assignable(key));
-          return known;
-        }
-        self.inference.assignable.insert(key, Some(true));
-        let (is_assignable, origin) = self.track(|symbols| symbols.is_assignable_object(*source, *target, false));
-        self.inference.assignable.insert(key, is_assignable);
-        self.unsettle(CacheKey::Assignable(key), origin);
-        is_assignable
+        let comparison = self.object_comparison(*source, *target);
+        self.compared(comparison, |symbols| {
+          symbols.is_assignable_object(*source, *target, false)
+        })
       }
       (
         Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Method(..) | Type::Object(_),
@@ -421,12 +427,9 @@ impl<'a> Symbols<'a> {
   }
 
   /// The key for the result of a comparison, which can be another one for a part of an intersection.
-  pub(super) fn relation_key(&self, source: usize, target: usize) -> (usize, usize) {
-    if self.inference.is_target_part {
-      (source, usize::MAX - target)
-    } else {
-      (source, target)
-    }
+  pub(super) fn object_comparison(&self, source: usize, target: usize) -> Comparison {
+    let is_part = self.inference.is_target_part;
+    Comparison::Objects(source, if is_part { usize::MAX - target } else { target })
   }
 
   /// Whether a program can call a value, also with `new`.
@@ -436,6 +439,21 @@ impl<'a> Symbols<'a> {
     }
     let kinds = [SignatureKind::Call, SignatureKind::Construct];
     any(kinds.map(|kind| Some(!self.signatures_of(ty, kind)?.is_empty())))
+  }
+
+  /// Whether the members of an object that another one also has are assignable to the ones there.
+  fn has_same_members(&mut self, source: usize, target: usize) -> Option<bool> {
+    let mut results = vec![];
+    for name in self.all_keys(target)?.names {
+      results.push(match self.find_property(source, &name) {
+        Property::Known(ty) => self
+          .property(target, &name)
+          .and_then(|expected| self.is_assignable(&ty, &expected)),
+        Property::Missing => Some(true),
+        Property::Unknown => None,
+      });
+    }
+    all(results)
   }
 
   /// Compares a value that is no object with an object type by the members that all values of its kind have.

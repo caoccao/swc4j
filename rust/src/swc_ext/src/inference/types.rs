@@ -270,6 +270,16 @@ impl UniqueSymbol {
   }
 }
 
+/// A type that depends on what `this` is in the constructor of a class, which a derived class can call. TypeScript leaves a
+/// condition about it open, and also each type that takes a part of the result.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Deferred {
+  /// The types of which each has to accept a value for this one, if they are known.
+  pub accepted: Option<Vec<Type>>,
+  /// What the type is at least, if that is known.
+  pub limit: Option<Type>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Type {
   Any,
@@ -278,6 +288,8 @@ pub(crate) enum Type {
   BigInt,
   /// A primitive type with the members of an object, e.g. `string & { a: 1 }` or `void & {}`. It names nothing.
   Branded(Rc<Type>, usize),
+  /// It names nothing, and only a value of its limit is known.
+  Deferred(Rc<Deferred>),
   /// All members of an enum.
   Enum(usize),
   /// An index of a signature.
@@ -303,6 +315,8 @@ pub(crate) enum Type {
   Other,
   /// The type parameter of a function whose body is read.
   Parameter(Id),
+  /// The elements that a type parameter stands for, e.g. of `[...T]`. It is only the type of a rest element.
+  Spread(Id),
   String,
   Symbol,
   /// The strings that a template literal type describes, e.g. `a${string}`: the texts and the types between them.
@@ -321,6 +335,7 @@ impl Type {
     match self {
       Self::Literal(_, Origin::Member { owner, .. }) => Self::Enum(*owner),
       Self::Literal(value, _) => value.base().unwrap_or_else(|| self.clone()),
+      Self::Deferred(deferred) => deferred.limit.as_ref().map_or_else(|| self.clone(), Self::base),
       Self::Opaque(ty) => ty.base(),
       Self::Template(_) => Self::String,
       Self::Union(types) => Self::union(types.iter().map(|ty| Some(ty.base()))).unwrap_or(Self::Any),
@@ -329,12 +344,34 @@ impl Type {
     }
   }
 
-  /// The type whose values an opaque one has.
+  /// The type whose values an opaque or a deferred one has.
   pub fn plain(&self) -> &Type {
     match self {
+      Self::Deferred(deferred) if let Some(limit) = &deferred.limit => limit.plain(),
       Self::Opaque(ty) => ty.plain(),
       ty => ty,
     }
+  }
+
+  pub fn deferred(limit: Option<Type>, accepted: Option<Vec<Type>>) -> Self {
+    Self::Deferred(Deferred { accepted, limit }.into())
+  }
+
+  /// Whether TypeScript leaves a condition about the type open.
+  pub fn is_deferred(&self) -> bool {
+    self.members().iter().any(|ty| match ty {
+      Self::Deferred(_) => true,
+      Self::Opaque(ty) => ty.is_deferred(),
+      _ => false,
+    })
+  }
+
+  /// The type with the limits of its deferred members.
+  pub fn limit(&self) -> Option<Type> {
+    Self::union(self.members().iter().map(|ty| match ty {
+      Self::Deferred(deferred) => deferred.limit.clone(),
+      ty => Some(ty.clone()),
+    }))
   }
 
   pub fn boolean() -> Self {

@@ -657,6 +657,7 @@ fn run_passes(
     properties,
     possible_aliases,
     possible_names,
+    script_values,
   } = if needs_names || source.media_type.is_typed() {
     crate::symbols::resolve_names(module, scope, needs_names)
   } else {
@@ -671,7 +672,8 @@ fn run_passes(
     });
   }
   let type_uses = if (options.var_decl_imports || has_assignments) && !options.verbatim_module_syntax {
-    var_decl_imports::imports_to_remove(&module.body, &types, options.var_decl_imports)
+    let keeps_unused = options.var_decl_imports || scope.global;
+    var_decl_imports::imports_to_remove(&module.body, &types, &script_values, keeps_unused)
   } else {
     Default::default()
   };
@@ -734,7 +736,15 @@ fn run_passes(
   // Internal aliases in a script have already passed value-use analysis. Lower them before
   // stripping an ambient namespace can discard its live library bindings.
   let mut references = if kind == ModuleKind::Cjs || script_aliases {
-    cjs::lower_assignments(module, unresolved, &object, &owns, &constants, &source.text)
+    cjs::lower_assignments(
+      module,
+      unresolved,
+      &object,
+      &owns,
+      &constants,
+      scope.global,
+      &source.text,
+    )
   } else {
     Default::default()
   };

@@ -28,6 +28,8 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::calls::{InferPlace, InferredNames};
+use super::candidates::{Candidate, Candidates};
 use super::declarations::{
   AliasOrigin, Base, CacheKey, Field, Instance, Kind, MappedKeys, NumberKey, Property, Shape, Signature, TypeName,
 };
@@ -36,7 +38,7 @@ use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::signatures::SignatureKind;
 use super::templates::{StringCase, is_part_of};
-use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, property_text};
+use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, property_text};
 use crate::symbols::{Key, Symbols};
 use crate::type_only::entity_root;
 
@@ -166,9 +168,22 @@ impl<'a> Symbols<'a> {
       TsType::TsIndexedAccessType(access) => {
         let object = self.type_of(block, &access.obj_type)?;
         let index = self.type_of(block, &access.index_type)?;
+        if object.is_deferred() || index.is_deferred() {
+          let limits = object.limit().zip(index.limit());
+          let ty = limits.and_then(|(object, index)| self.accessed_type(&object, &index));
+          // Only the object tells which value the member takes.
+          let accepted = ty.clone().filter(|_| !index.is_deferred()).map(|ty| vec![ty]);
+          return Some(Type::deferred(ty, accepted));
+        }
         self.accessed_type(&object, &index)
       }
-      TsType::TsInferType(infer) => self.type_argument(block, &infer.type_param.name.to_id())?,
+      TsType::TsInferType(infer) => {
+        let id = infer.type_param.name.to_id();
+        if let Some(constraint) = &infer.type_param.constraint {
+          self.inference.constraints.insert(id.clone(), constraint);
+        }
+        self.type_argument(block, &id)?
+      }
       TsType::TsKeywordType(keyword) => keyword_type(keyword.kind),
       TsType::TsLitType(TsLitType {
         lit: TsLit::Tpl(template),
@@ -393,7 +408,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The argument of a type parameter in a scope or around it. The inner option is an unknown type.
-  fn type_argument(&self, mut block: usize, id: &Id) -> Option<Option<Type>> {
+  pub(super) fn type_argument(&self, mut block: usize, id: &Id) -> Option<Option<Type>> {
     if self.inference.type_arguments.is_empty() {
       return None;
     }
@@ -494,7 +509,8 @@ impl<'a> Symbols<'a> {
         {
           return Some(Type::Object(scope));
         }
-        self.instantiate(id.clone(), args, |symbols, args| {
+        let arguments = args.clone();
+        let ty = self.instantiate(id.clone(), args, |symbols, args| {
           let mut shape = Shape {
             is_interface: true,
             ..Shape::object()
@@ -509,9 +525,13 @@ impl<'a> Symbols<'a> {
             symbols.inference.add_members(&mut shape, scope, &interface.body.body);
           }
           Some(symbols.shape(shape))
-        })
+        });
+        let (block, interface) = *self.inference.interfaces.get(&scope)?.first()?;
+        let params = interface.type_params.as_deref();
+        self.add_generic_object(&ty, id.clone(), block, params, arguments);
+        ty
       }
-      TypeName::Parameter => Some(Type::Parameter(id.clone())),
+      TypeName::Parameter(..) => Some(Type::Parameter(id.clone())),
     }
   }
 
@@ -520,6 +540,22 @@ impl<'a> Symbols<'a> {
   fn with_origin(&mut self, ty: Type, block: usize, decl: &'a TsTypeAliasDecl, alias: Option<Instance>) -> Type {
     let declared = &*decl.type_ann;
     let is_mapped = without_parens(declared).is_ts_mapped_type();
+    let makes_other = matches!(
+      without_parens(declared),
+      TsType::TsArrayType(_) | TsType::TsFnOrConstructorType(_) | TsType::TsTupleType(_)
+    );
+    if makes_other && let Some((name, args)) = &alias {
+      let origin = AliasOrigin {
+        args: args.clone(),
+        inner: None,
+        is_copy: false,
+        is_homomorphic: false,
+        is_plain: is_plain(declared),
+        name: name.clone(),
+      };
+      self.inference.other_origins.insert(ty.clone(), origin.into());
+      return ty;
+    }
     let known = match &ty {
       Type::Object(scope) => self.inference.shapes.get(scope).and_then(|shape| shape.origin.clone()),
       Type::Union(types) => {
@@ -651,7 +687,8 @@ impl<'a> Symbols<'a> {
       return Some(Type::Object(instance));
     };
     let id = params.params.first()?.name.to_id();
-    self.instantiate(id, args, |symbols, args| {
+    let arguments = args.clone();
+    let ty = self.instantiate(id.clone(), args, |symbols, args| {
       let mut shape = symbols.inference.shapes.get(&instance)?.clone();
       let mut scopes = HashMap::new();
       let mut scope = |block| {
@@ -667,7 +704,36 @@ impl<'a> Symbols<'a> {
         *block = scope(*block);
       }
       Some(symbols.shape(shape))
-    })
+    });
+    let block = self.inference.classes.get(&class)?.0;
+    self.add_generic_object(&ty, id, block, Some(params), arguments);
+    ty
+  }
+
+  /// Remember the arguments of a generic interface or class, also the ones that the program leaves out.
+  fn add_generic_object(
+    &mut self,
+    ty: &Option<Type>,
+    id: Id,
+    block: usize,
+    params: Option<&'a TsTypeParamDecl>,
+    mut args: Vec<Option<Type>>,
+  ) {
+    let (Some(Type::Object(scope)), Some(params)) = (ty, params) else {
+      return;
+    };
+    if self.inference.generic_objects.contains_key(scope) {
+      return;
+    }
+    if args.len() < params.params.len() {
+      let arguments = self.apply(block, params, &args);
+      let rest = params.params[args.len()..].iter();
+      let rest: Vec<_> = rest
+        .map(|param| self.type_argument(arguments, &param.name.to_id()).flatten())
+        .collect();
+      args.extend(rest);
+    }
+    self.inference.generic_objects.insert(*scope, (id, args));
   }
 
   /// The type of an interface or a class after `extends`.
@@ -869,23 +935,38 @@ impl<'a> Symbols<'a> {
   }
 
   fn conditional_branch(&mut self, block: usize, conditional: &'a TsConditionalType, ty: &Type) -> Option<Type> {
-    let mut found = HashMap::new();
-    let mut names = super::calls::InferredNames::default();
-    conditional.extends_type.visit_with(&mut names);
+    let mut names = InferredNames::default();
+    names.visit_ts_type(&conditional.extends_type);
     let mut scope = block;
-    if !names.0.is_empty() {
-      self.infer(block, &conditional.extends_type, Some(ty), &names.0, true, &mut found);
-      scope = self.type_scope(block);
-      for name in names.0 {
-        let ty = match found.remove(&name) {
-          Some(candidates) => Type::union(candidates.into_iter().map(|candidate| candidate.ty)),
-          None => Some(Type::Unknown),
-        };
-        self.bind_type(scope, name, ty);
-      }
+    let mut is_deferred = ty.is_deferred();
+    let has_names = !names.names.is_empty();
+    if has_names {
+      let has_receiver;
+      (scope, has_receiver) = self.inferred_scope(block, conditional, ty, names);
+      is_deferred |= has_receiver?;
     }
     let expected = self.type_of(scope, &conditional.extends_type)?;
     let (truthy, falsy) = (&conditional.true_type, &conditional.false_type);
+    is_deferred |= expected.is_deferred() || self.has_deferred_elements(scope, conditional);
+    if is_deferred {
+      let mut branches = [self.type_of(scope, truthy), self.type_of(block, falsy)];
+      if branches[0].as_ref().is_some_and(|branch| branch.is_same(ty)) {
+        // The checked type also belongs to the other one there.
+        branches[0] = self.intersection([Some(ty.clone()), Some(expected.clone())]);
+      }
+      // A branch with `any` tells nothing.
+      let known = branches.iter().filter(|ty| !matches!(ty, Some(Type::Any)));
+      let limit = Type::union(known.cloned());
+      // A value for the type only has to belong to the branch that the limits select. With `infer`, no value does.
+      let [truthy, falsy] = branches;
+      let accepted = match self.is_assignable(ty, &expected) {
+        _ if has_names => Some(Type::never()),
+        Some(true) => truthy,
+        Some(false) => falsy,
+        None => None,
+      };
+      return Some(Type::deferred(limit, accepted.map(|ty| vec![ty])));
+    }
     if scope == block {
       let (check, extends, is_optional) = checked_types(conditional);
       let (checked, mut expected) = (self.type_of(block, check)?, self.type_of(block, extends)?);
@@ -911,6 +992,172 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// TypeScript also looks at the elements of two tuples with the same length.
+  fn has_deferred_elements(&mut self, block: usize, conditional: &'a TsConditionalType) -> bool {
+    let (TsType::TsTupleType(first), TsType::TsTupleType(second)) = (
+      without_parens(&conditional.check_type),
+      without_parens(&conditional.extends_type),
+    ) else {
+      return false;
+    };
+    let mut elements = first.elem_types.iter().chain(&second.elem_types);
+    first.elem_types.len() == second.elem_types.len()
+      && elements.clone().all(|element| TupleElement::new(element).is_plain())
+      && elements.any(|element| self.type_of(block, &element.ty).is_some_and(|ty| ty.is_deferred()))
+  }
+
+  /// A scope in which the names after `infer` have the types that match, and whether one of them depends on `this` in a
+  /// constructor, if that is known.
+  fn inferred_scope(
+    &mut self,
+    block: usize,
+    conditional: &'a TsConditionalType,
+    ty: &Type,
+    names: InferredNames,
+  ) -> (usize, Option<bool>) {
+    let InferredNames { names, places } = names;
+    let parameters = self.type_scope(block);
+    for name in &names {
+      self.bind_type(parameters, name.clone(), Some(Type::Parameter(name.clone())));
+    }
+    let mut found = Candidates::new(names.clone(), false);
+    self.infer(parameters, &conditional.extends_type, Some(ty), true, &mut found);
+    let scope = self.type_scope(block);
+    let mut has_receiver = Some(false);
+    for (name, (places, is_constrained)) in names.into_iter().zip(places) {
+      let candidates = found.take(&name);
+      let is_missing = candidates.is_empty();
+      let (arguments, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| candidate.is_argument);
+      let types = |candidates: Vec<Candidate>| candidates.into_iter().map(|candidate| candidate.ty);
+      let mut ty = if is_missing {
+        None
+      } else if others.is_empty() {
+        self.intersection(types(arguments))
+      } else {
+        Type::union(types(others))
+      };
+      let limit = if is_constrained {
+        // Nothing has read the part of the type with this name if the constraint is not known.
+        let constraint = self.inference.constraints.get(&name).copied();
+        Some(constraint.and_then(|constraint| self.type_of(scope, constraint)))
+      } else {
+        let limits = places.into_iter().filter_map(|place| match place {
+          InferPlace::Argument => self.argument_limit(block, &conditional.extends_type, &name),
+          InferPlace::List => Some(Some(self.shape(Shape::array(Some(Type::Unknown))))),
+          InferPlace::Other => None,
+          InferPlace::Text => Some(Some(Type::String)),
+        });
+        let mut limits: Vec<_> = limits.collect();
+        match limits.len() {
+          0 | 1 => limits.pop(),
+          _ => Some(self.intersection(limits)),
+        }
+      };
+      if is_missing {
+        ty = limit.unwrap_or(Some(Type::Unknown));
+      } else if let Some(limit) = limit {
+        ty = match (&ty, &limit) {
+          (Some(found), Some(expected)) => match self.is_assignable(found, expected) {
+            Some(true) => ty,
+            Some(false) => limit,
+            None => None,
+          },
+          _ => None,
+        };
+      }
+      if let Some(ty) = &ty {
+        has_receiver = super::relations::any([has_receiver, self.has_receiver(ty)]);
+      }
+      self.bind_type(scope, name, ty);
+    }
+    (scope, has_receiver)
+  }
+
+  /// The constraint of the type parameter that a name after `infer` is the argument for. The outer result is none if it has
+  /// none, and the inner one if it is not known.
+  fn argument_limit(&mut self, block: usize, ty: &'a TsType, name: &Id) -> Option<Option<Type>> {
+    /// The generic types with the name as an argument, and its index.
+    struct Uses<'n>(&'n Id, Vec<(TsEntityName, usize)>);
+
+    impl Visit for Uses<'_> {
+      fn visit_ts_type_ref(&mut self, reference: &TsTypeRef) {
+        let args = reference.type_params.iter().flat_map(|args| &args.params);
+        for (index, arg) in args.enumerate() {
+          if matches!(&**arg, TsType::TsInferType(infer) if infer.type_param.name.to_id() == *self.0) {
+            self.1.push((reference.type_name.clone(), index));
+          }
+        }
+        reference.visit_children_with(self);
+      }
+    }
+
+    let mut uses = Uses(name, vec![]);
+    ty.visit_with(&mut uses);
+    let limits = uses
+      .1
+      .iter()
+      .map(|(name, index)| self.parameter_limit(block, name, *index));
+    let mut limits: Vec<_> = limits.collect::<Vec<_>>().into_iter().flatten().collect();
+    match limits.len() {
+      0 | 1 => limits.pop(),
+      _ => Some(None),
+    }
+  }
+
+  /// The constraint of a type parameter of a generic type. See `argument_limit`.
+  fn parameter_limit(&mut self, block: usize, name: &TsEntityName, index: usize) -> Option<Option<Type>> {
+    let id = match name {
+      TsEntityName::Ident(id) => {
+        if self.is_unresolved(id) && self.is_global_type(block, &id.sym) {
+          return self.library_limit(&id.sym, index);
+        }
+        id.to_id()
+      }
+      TsEntityName::TsQualifiedName(name) => {
+        let (_, member) = self.qualified_member(block, name);
+        match member.and_then(|key| self.inference.exported_types.get(&key)) {
+          Some(id) => id.clone(),
+          None => return Some(None),
+        }
+      }
+    };
+    let (block, params) = match self.inference.type_names.get(&id) {
+      Some(TypeName::Alias(block, alias)) => (*block, alias.type_params.as_deref()),
+      Some(TypeName::Interface(scope)) => {
+        let declarations = self.inference.interfaces.get(scope);
+        match declarations.and_then(|declarations| declarations.first()) {
+          Some((block, interface)) => (*block, interface.type_params.as_deref()),
+          None => return Some(None),
+        }
+      }
+      _ => match self.inference.bindings.get(&id) {
+        Some(super::declarations::Binding::Object(scope)) => {
+          let params = self.inference.class_params.get(scope).copied();
+          (self.inference.classes.get(scope).map_or(0, |(block, _)| *block), params)
+        }
+        _ => return Some(None),
+      },
+    };
+    let Some(param) = params.and_then(|params| params.params.get(index)) else {
+      return Some(None);
+    };
+    let constraint = param.constraint.as_deref()?;
+    Some(self.type_of(block, constraint))
+  }
+
+  /// The same for a generic type of TypeScript itself.
+  fn library_limit(&mut self, name: &str, index: usize) -> Option<Option<Type>> {
+    match (name, index) {
+      ("Record", 0) | ("Omit", 1) => Some(self.utility_type("PropertyKey", &[])),
+      ("Record", _) | ("Awaited" | "Exclude" | "Extract" | "NonNullable" | "Omit" | "Partial", _) => None,
+      ("Pick", 0) | ("Readonly" | "Required", _) => None,
+      _ => {
+        let has_constraint = super::library_declarations::has_constraint(name, index);
+        (has_constraint != Some(false)).then_some(None)
+      }
+    }
+  }
+
   /// `{ [K in Keys as Name]: Value }`. A type with the keys of a type parameter applies to each member of a union.
   fn mapped_type(&mut self, block: usize, mapped: &'a TsMappedType) -> Option<Type> {
     self.inference.spend()?;
@@ -921,6 +1168,9 @@ impl<'a> Symbols<'a> {
       return self.mapped_object(block, mapped, Original::None, keys);
     };
     let mut ty = self.type_of(block, object)?;
+    if ty.is_deferred() {
+      return Some(Type::deferred(Some(Type::NonPrimitive), None));
+    }
     if self.collection_type(&ty).is_some() {
       ty = Type::Object(self.object_of(&ty)?);
     }
@@ -1014,7 +1264,10 @@ impl<'a> Symbols<'a> {
         let names = names
           .iter()
           .filter(|name| !keys.has_both(name))
-          .map(|name| keys.ty(name));
+          .map(|name| match property_text(name) {
+            Some(text) if self.has_several_declarations(scope, name) => Some(Type::string(text)),
+            _ => keys.ty(name),
+          });
         let indexes = keys
           .indexes
           .iter()
@@ -1029,6 +1282,21 @@ impl<'a> Symbols<'a> {
       _ if is_primitive => self.mapped_members(block, mapped),
       _ => None,
     }
+  }
+
+  /// Whether several parts of an intersection declare a property. TypeScript then forgets that its name is a number.
+  fn has_several_declarations(&mut self, scope: usize, name: &Atom) -> bool {
+    if !is_numeric(name) || !self.is_intersection(scope) {
+      return false;
+    }
+    let mut declarations = HashSet::new();
+    for part in self.parts(scope) {
+      let scopes = self.lineage(part);
+      let shapes = &self.inference.shapes;
+      let is_declared = |scope: &usize| shapes.get(scope).is_some_and(|shape| shape.names.contains_key(name));
+      declarations.extend(scopes.into_iter().find(is_declared));
+    }
+    declarations.len() > 1
   }
 
   /// The mapped type for the members that the library declares, e.g. for the methods of a string. Their names only do not
@@ -1301,8 +1569,11 @@ impl<'a> Symbols<'a> {
   }
 
   /// `keyof T`.
-  fn keys_type(&mut self, ty: &Type) -> Option<Type> {
+  pub(super) fn keys_type(&mut self, ty: &Type) -> Option<Type> {
     let any_key = || Type::union([Some(Type::String), Some(Type::Number), Some(Type::Symbol)]);
+    if ty.is_deferred() {
+      return Some(Type::deferred(any_key(), None));
+    }
     if self.collection_type(ty).is_some() {
       let scope = self.object_of(ty)?;
       return self.keys_type(&Type::Object(scope));
@@ -1414,7 +1685,7 @@ impl<'a> Symbols<'a> {
     let methods = methods.filter(|name| !shape.is_readonly || !super::library::is_mutating(name));
     let elements = shape.names.keys().cloned();
     let names = methods.chain(["length"]).map(Atom::from).chain(elements);
-    let symbols = ["iterator", "unscopables"].map(|name| Type::Unique(UniqueSymbol::WellKnown(name.into())));
+    let symbols = super::lists::SYMBOLS.map(|name| Type::Unique(UniqueSymbol::WellKnown(name.into())));
     let keys = names.map(|name| match super::library::is_recent(&name) {
       true => Type::Literal(Literal::String(name), Origin::Recent),
       false => Type::string(name),
@@ -1427,6 +1698,24 @@ impl<'a> Symbols<'a> {
   fn utility_type(&mut self, name: &str, args: &[Option<Type>]) -> Option<Type> {
     self.inference.spend()?;
     let first = args.first().cloned().flatten();
+    if let Some(ty) = first.as_ref().filter(|ty| ty.is_deferred())
+      && !matches!(
+        name,
+        "Array" | "Map" | "ReadonlyArray" | "ReadonlyMap" | "ReadonlySet" | "Record" | "Set"
+      )
+      && !super::library_declarations::is_declared(name)
+    {
+      // `Exclude` can also keep the type itself.
+      let limit = ty.limit();
+      let mut args = args.to_vec();
+      args[0].clone_from(&limit);
+      let ty = if name == "Exclude" {
+        limit
+      } else {
+        self.utility_type(name, &args)
+      };
+      return Some(Type::deferred(ty, None));
+    }
     match name {
       "Array" | "ReadonlyArray" => Some(self.shape(Shape {
         is_readonly: name == "ReadonlyArray",
@@ -1436,6 +1725,9 @@ impl<'a> Symbols<'a> {
       "Capitalize" | "Lowercase" | "Uncapitalize" | "Uppercase" => {
         let case = StringCase::new(name)?;
         let types = self.expand(&first?);
+        if types.iter().any(|ty| matches!(ty, Type::Parameter(_))) {
+          return None;
+        }
         Type::union(types.iter().map(|ty| Some(case.apply(ty.plain()))))
       }
       "ConstructorParameters" => self.parameters_type(first, SignatureKind::Construct),
@@ -1725,6 +2017,11 @@ impl<'a> Symbols<'a> {
   /// A value of an intersection has all of its types.
   pub(super) fn intersection(&mut self, types: impl IntoIterator<Item = Option<Type>>) -> Option<Type> {
     let types = types.into_iter().collect::<Option<Vec<_>>>()?;
+    if types.iter().any(Type::is_deferred) {
+      let limits: Vec<_> = types.iter().map(Type::limit).collect();
+      let limit = self.intersection(limits);
+      return Some(Type::deferred(limit, None));
+    }
     let alternatives = self.alternatives(&types)?;
     let is_checked = |ty: &Type| matches!(ty, Type::Opaque(ty) if ty.is_unit());
     let is_opaque = types.iter().any(is_checked);
@@ -1915,7 +2212,15 @@ impl<'a> Symbols<'a> {
         _ => None,
       })
       .collect();
-    if self.has_conflict(&objects)? {
+    // A primitive value has the members of its interface, e.g. the ones of `String`.
+    let mut compared = objects.clone();
+    if objects.iter().any(|scope| !self.is_empty_object(*scope)) {
+      let mut primitives = parts.iter().filter(|ty| is_primitive(ty) && !ty.is_nullish());
+      if let Some(ty) = primitives.next() {
+        compared.push(self.object_of(ty)?);
+      }
+    }
+    if self.has_conflict(&compared)? {
       return Some(Type::never());
     }
     if let Some(ty) = parts.iter().find(|ty| is_primitive(ty)) {
@@ -1994,7 +2299,10 @@ impl<'a> Symbols<'a> {
     }
     // An array also has the names of its methods.
     let has_list = groups.iter().flatten().chain(&largest).any(|shape| shape.is_list());
-    let is_built_in = |name: &Atom| has_list && (name == "length" || super::library::is_method(Kind::Array, name));
+    let symbols = super::lists::SYMBOLS.map(|name| UniqueSymbol::WellKnown(name.into()).name());
+    let is_built_in = |name: &Atom| {
+      has_list && (name == "length" || super::library::is_method(Kind::Array, name) || symbols.contains(name))
+    };
     names.retain(|name, count| {
       *count > 1 || largest.iter().any(|shape| shape.names.contains_key(*name)) || is_built_in(name)
     });
@@ -2018,7 +2326,8 @@ impl<'a> Symbols<'a> {
         return Some(true);
       }
       let mut types = vec![];
-      let mut is_known = true;
+      // Only newer libraries have some of the methods.
+      let mut is_known = !(is_built_in(&name) && super::library::is_recent(&name));
       for object in objects {
         match self.explicit_property(*object, &name) {
           Property::Known(ty) => types.push(ty),

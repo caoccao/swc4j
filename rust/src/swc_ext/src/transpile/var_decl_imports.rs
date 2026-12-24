@@ -310,16 +310,24 @@ fn intrinsic_syntax_error() -> Expr {
   .wrap_with_paren()
 }
 
-/// Remove type references and, outside the REPL, unused assignments before
-/// selecting the module kind. Only a live alias keeps its target alive.
-pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl: bool) -> HashSet<Id> {
+/// Remove type references and unused assignments before selecting the module
+/// kind. Only a live alias keeps its target alive. The REPL and a script keep
+/// an unused alias, because other code can read it. `values` has the aliases
+/// that surely have a value, which can also be used as types.
+pub(crate) fn imports_to_remove(
+  body: &[ModuleItem],
+  types: &HashSet<Atom>,
+  values: &HashSet<Atom>,
+  keeps_unused: bool,
+) -> HashSet<Id> {
   let mut all_uses = Uses::default();
+  let known = values;
   let mut values = ValueUses::default();
   for item in body {
     match item {
       ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => continue,
       ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) => {
-        if !repl {
+        if !keeps_unused {
           all_uses.ids.insert(import.id.to_id());
         }
         if let TsModuleRef::TsEntityName(name) = &import.module_ref {
@@ -329,7 +337,7 @@ pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl
             values.aliases.insert(import.id.to_id(), root);
           }
         }
-        if import.is_export && !import.is_type_only {
+        if import.is_export && !import.is_type_only || known.contains(&import.id.sym) {
           values.ids.insert(import.id.to_id());
         }
       }
@@ -339,7 +347,7 @@ pub(crate) fn imports_to_remove(body: &[ModuleItem], types: &HashSet<Atom>, repl
       }
     }
   }
-  // An unused alias kept as a REPL binding needs its initializer, whereas
+  // An unused alias that stays needs its initializer, whereas
   // a type-only chain must not pull in the module at its root.
   let mut live: Vec<_> = values
     .aliases

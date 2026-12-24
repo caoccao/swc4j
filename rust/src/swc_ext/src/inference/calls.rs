@@ -17,28 +17,16 @@
 
 //! Infers the results of calls, including generic and overloaded functions.
 
-use std::collections::HashMap;
-
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::annotations::{TupleElement, checked_types, is_constraint};
-use super::declarations::{Parameter, Property, Shape, Signature};
+use super::annotations::{checked_types, is_constraint};
+use super::candidates::{Candidate, Candidates};
+use super::declarations::{Parameter, Shape, Signature};
 use super::expressions::Context;
 use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
-
-/// A type that an argument gives a type parameter.
-pub(super) struct Candidate {
-  pub ty: Option<Type>,
-  /// Whether it is the result of a function, which gets a wider type.
-  is_result: bool,
-  /// Whether the parameter has exactly this type, not a part of it.
-  is_whole: bool,
-}
-
-pub(super) type Candidates = HashMap<Id, Vec<Candidate>>;
 
 /// A call whose arguments decide about the type parameters of a function.
 struct CallSite<'a> {
@@ -50,15 +38,86 @@ struct CallSite<'a> {
   result: Option<Type>,
 }
 
+/// Where a conditional type has `infer`. Without a match, this limits the type.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum InferPlace {
+  /// An argument of a generic type, which can have a constraint.
+  Argument,
+  /// The elements after `...`.
+  List,
+  Other,
+  /// Between the texts of a template literal type.
+  Text,
+}
+
 /// The names after `infer` in a conditional type.
 #[derive(Default)]
-pub(crate) struct InferredNames(pub Vec<Id>);
+pub(crate) struct InferredNames {
+  pub names: Vec<Id>,
+  /// The places of each name, and whether it has a constraint of its own.
+  pub(super) places: Vec<(Vec<InferPlace>, bool)>,
+}
+
+impl InferredNames {
+  fn add(&mut self, ty: &TsType, place: InferPlace) {
+    let TsType::TsInferType(infer) = ty else {
+      return ty.visit_with(self);
+    };
+    let id = infer.type_param.name.to_id();
+    let is_constrained = infer.type_param.constraint.is_some();
+    match self.names.iter().position(|name| *name == id) {
+      // Several uses of a name share its constraint.
+      Some(index) => {
+        let (places, has_constraint) = &mut self.places[index];
+        *has_constraint |= is_constrained;
+        if !places.contains(&place) {
+          places.push(place);
+        }
+      }
+      None => {
+        self.names.push(id);
+        self.places.push((vec![place], is_constrained));
+      }
+    }
+  }
+}
 
 impl Visit for InferredNames {
+  fn visit_rest_pat(&mut self, rest: &RestPat) {
+    if let Some(annotation) = &rest.type_ann {
+      self.add(&annotation.type_ann, InferPlace::List);
+    }
+  }
+
   fn visit_ts_conditional_type(&mut self, _: &TsConditionalType) {}
 
-  fn visit_ts_infer_type(&mut self, infer: &TsInferType) {
-    self.0.push(infer.type_param.name.to_id());
+  fn visit_ts_rest_type(&mut self, rest: &TsRestType) {
+    self.add(&rest.type_ann, InferPlace::List);
+  }
+
+  fn visit_ts_tpl_lit_type(&mut self, template: &TsTplLitType) {
+    template.types.iter().for_each(|ty| self.add(ty, InferPlace::Text));
+  }
+
+  fn visit_ts_tuple_element(&mut self, element: &TsTupleElement) {
+    let place = if matches!(element.label, Some(Pat::Rest(_))) {
+      InferPlace::List
+    } else {
+      InferPlace::Other
+    };
+    self.add(&element.ty, place);
+  }
+
+  fn visit_ts_type(&mut self, ty: &TsType) {
+    if ty.is_ts_infer_type() {
+      self.add(ty, InferPlace::Other);
+    } else {
+      ty.visit_children_with(self);
+    }
+  }
+
+  fn visit_ts_type_param_instantiation(&mut self, args: &TsTypeParamInstantiation) {
+    args.params.iter().for_each(|ty| self.add(ty, InferPlace::Argument));
   }
 }
 
@@ -216,14 +275,7 @@ impl<'a> Symbols<'a> {
 
   /// The first overload that accepts the arguments.
   fn call_overload(&mut self, block: usize, candidates: &[usize], call: &'a CallExpr) -> Option<Type> {
-    // TypeScript tries the ones with literal types first.
-    let has_literal = |function: &usize| {
-      let mut params = self.inference.functions[*function].params.iter();
-      params.any(|param| param.annotation.is_some_and(TsType::is_ts_lit_type))
-    };
-    let mut candidates = candidates.to_vec();
-    candidates.sort_by_key(|function| !has_literal(function));
-    'candidates: for function in &candidates {
+    'candidates: for function in &self.sorted_overloads(candidates) {
       let Signature {
         block: scope,
         params,
@@ -258,6 +310,49 @@ impl<'a> Symbols<'a> {
       return self.return_type(*function);
     }
     None
+  }
+
+  /// The first overload that accepts the arguments, one of which can have any type.
+  pub(super) fn applicable_overload(
+    &mut self,
+    block: usize,
+    candidates: &[usize],
+    args: &'a [ExprOrSpread],
+    open: usize,
+  ) -> Option<usize> {
+    'candidates: for function in self.sorted_overloads(candidates) {
+      let signature = self.inference.functions[function].clone();
+      if signature.type_params.is_some() {
+        return None;
+      }
+      let params = self.arguments(&signature)?;
+      if args.len() < params.required() || args.len() > params.count() && params.rest.is_none() {
+        continue;
+      }
+      for (index, arg) in args.iter().enumerate().filter(|(index, _)| *index != open) {
+        let expected = params.at(index)??;
+        let value = self.initializer(block, &arg.expr, Some(Some(expected.clone())))?;
+        if value.is_any() && !matches!(expected, Type::Any | Type::Unknown) {
+          return None;
+        }
+        if !self.is_assignable(&value, &expected)? {
+          continue 'candidates;
+        }
+      }
+      return Some(function);
+    }
+    None
+  }
+
+  /// TypeScript tries the overloads with literal types first.
+  fn sorted_overloads(&self, candidates: &[usize]) -> Vec<usize> {
+    let has_literal = |function: &usize| {
+      let mut params = self.inference.functions[*function].params.iter();
+      params.any(|param| param.annotation.is_some_and(TsType::is_ts_lit_type))
+    };
+    let mut candidates = candidates.to_vec();
+    candidates.sort_by_key(|function| !has_literal(function));
+    candidates
   }
 
   fn call_signature(&mut self, block: usize, function: usize, call: &'a CallExpr, context: &Context) -> Option<Type> {
@@ -342,7 +437,7 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|id| !site.is_instance && signature.annotation.is_none_or(|ty| self.is_whole(parameters, ty, id)))
       .collect();
-    let mut found = Candidates::new();
+    let mut found = Candidates::new(names.clone(), true);
     // An argument for `const T` is read like one with `as const`.
     let constraints: Vec<_> = type_params
       .params
@@ -398,20 +493,20 @@ impl<'a> Symbols<'a> {
             })
             .collect();
           let ty = self.shape(Shape::tuple(types));
-          self.infer(scope, annotation, Some(&ty), &names, true, &mut found);
+          self.infer(parameters, annotation, Some(&ty), true, &mut found);
           continue;
         }
         let element = match annotation {
           TsType::TsArrayType(array) if rest.iter().all(|arg| arg.spread.is_none()) => &*array.elem_type,
           _ => {
-            self.infer(scope, annotation, None, &names, false, &mut found);
+            self.infer(parameters, annotation, None, false, &mut found);
             continue;
           }
         };
         for arg in rest {
           let expected = self.type_of(expected_scope, element);
           let ty = self.initializer(block, &arg.expr, Some(expected));
-          self.infer(scope, element, ty.as_ref(), &names, false, &mut found);
+          self.infer(parameters, element, ty.as_ref(), false, &mut found);
         }
         continue;
       }
@@ -425,7 +520,7 @@ impl<'a> Symbols<'a> {
         // The type of the parameter is a union with `undefined`.
         ty = ty.map(|ty| ty.without(Type::is_undefined).unchecked());
       }
-      self.infer(scope, annotation, ty.as_ref(), &names, true, &mut found);
+      self.infer(parameters, annotation, ty.as_ref(), true, &mut found);
     }
     let mut args = vec![];
     let params = type_params.params.iter().zip(names).zip(whole);
@@ -438,7 +533,8 @@ impl<'a> Symbols<'a> {
         Some(None) => true,
         None => false,
       };
-      let Some(candidates) = found.remove(&name) else {
+      let candidates = self.preferred(found.take(&name));
+      if candidates.is_empty() {
         if param.default.is_some() {
           // The default can use the arguments before it.
           let scope = self.apply(scope, type_params, &args);
@@ -447,7 +543,7 @@ impl<'a> Symbols<'a> {
           args.push(constraint.unwrap_or(Some(Type::Unknown)));
         }
         continue;
-      };
+      }
       let widens = !is_primitive && candidates.iter().all(|candidate| candidate.is_whole) && !is_whole_result;
       let has_several = candidates.len() > 1;
       let ty = Type::union(candidates.into_iter().map(|candidate| {
@@ -464,6 +560,31 @@ impl<'a> Symbols<'a> {
       args.push(ty.filter(|ty| !has_several || super::library::has_one_base(ty)));
     }
     args
+  }
+
+  /// The candidates that decide. The ones from the parameters of functions only count without a better one. All arguments
+  /// then have to be possible, so several of them need a common type.
+  fn preferred(&mut self, candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let (arguments, mut others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| candidate.is_argument);
+    let is_open = |candidate: &Candidate| {
+      let ty = candidate.ty.as_ref();
+      ty.is_some_and(|ty| ty.is_any() || ty.is_never())
+    };
+    if arguments.is_empty() || !others.is_empty() && !others.iter().all(is_open) {
+      return others;
+    }
+    let ty = arguments.iter().map(|candidate| candidate.ty.clone()).reduce(|a, b| {
+      let (a, b) = (a?, b?);
+      match self.is_assignable(&b, &a)? {
+        true => Some(b),
+        false => Some(a),
+      }
+    });
+    others = arguments.into_iter().take(1).collect();
+    if let (Some(candidate), Some(ty)) = (others.first_mut(), ty) {
+      candidate.ty = ty;
+    }
+    others
   }
 
   /// Whether a result can be the type parameter itself, also through an alias such as `type Identity<T> = T`. It then
@@ -534,174 +655,6 @@ impl<'a> Symbols<'a> {
         types.iter().any(|ty| self.is_whole(block, ty, id))
       }
       _ => false,
-    }
-  }
-
-  /// Match the type of an argument with the annotation of its parameter.
-  pub(super) fn infer(
-    &mut self,
-    scope: usize,
-    annotation: &'a TsType,
-    ty: Option<&Type>,
-    names: &[Id],
-    is_whole: bool,
-    found: &mut Candidates,
-  ) {
-    let used = used_names(annotation, names);
-    if used.is_empty() {
-      return;
-    }
-    let mut parts: Vec<(&'a TsType, Option<Type>)> = vec![];
-    let mut is_missing = false;
-    // The last signature of an object counts for a function type.
-    let function = match (annotation, ty) {
-      (TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(_)), Some(ty @ Type::Object(_))) => {
-        let signatures = self.signatures_of(ty, SignatureKind::Call);
-        signatures.and_then(|signatures| signatures.last().map(|function| Type::Function(*function)))
-      }
-      _ => None,
-    };
-    match (annotation, function.as_ref().or(ty)) {
-      (TsType::TsInferType(infer), ty) => {
-        let id = infer.type_param.name.to_id();
-        let candidate = Candidate {
-          ty: ty.cloned(),
-          is_result: false,
-          is_whole,
-        };
-        return found.entry(id).or_default().push(candidate);
-      }
-      (
-        TsType::TsTypeRef(TsTypeRef {
-          type_name: TsEntityName::Ident(id),
-          type_params: None,
-          ..
-        }),
-        ty,
-      ) if names.contains(&id.to_id()) => {
-        let candidate = Candidate {
-          ty: ty.cloned(),
-          is_result: false,
-          is_whole,
-        };
-        return found.entry(id.to_id()).or_default().push(candidate);
-      }
-      (TsType::TsParenthesizedType(inner), ty) => {
-        return self.infer(scope, &inner.type_ann, ty, names, is_whole, found);
-      }
-      (TsType::TsTypeOperator(operator), ty) if operator.op == TsTypeOperatorOp::ReadOnly => {
-        return self.infer(scope, &operator.type_ann, ty, names, is_whole, found);
-      }
-      (TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)), Some(ty)) => {
-        let is_nullish = |ty: &TsType| {
-          matches!(ty, TsType::TsKeywordType(keyword)
-            if matches!(keyword.kind, TsKeywordTypeKind::TsNullKeyword | TsKeywordTypeKind::TsUndefinedKeyword))
-        };
-        let rest: Vec<_> = union.types.iter().filter(|ty| !is_nullish(ty)).collect();
-        if let [rest] = rest.as_slice() {
-          return self.infer(
-            scope,
-            rest,
-            Some(&ty.without_nullish().unchecked()),
-            names,
-            is_whole,
-            found,
-          );
-        }
-        // The type parameter gets the members that the other types do not have.
-        let (generic, others): (Vec<_>, Vec<_>) = union.types.iter().partition(|ty| uses_any(ty, names));
-        if let [generic] = generic.as_slice() {
-          let others: Vec<_> = others.into_iter().map(|ty| self.type_of(scope, ty)).collect();
-          let is_other = |ty: &Type| others.iter().flatten().any(|other| other.has(ty));
-          let rest = ty.without(is_other);
-          if others.iter().all(Option::is_some) {
-            if !rest.is_never() {
-              self.infer(scope, generic, Some(&rest.unchecked()), names, is_whole, found);
-            }
-            return;
-          }
-        }
-      }
-      (TsType::TsArrayType(array), Some(ty)) => parts.push((&array.elem_type, self.element(ty))),
-      (
-        TsType::TsTypeRef(TsTypeRef {
-          type_name: TsEntityName::Ident(id),
-          type_params: Some(args),
-          ..
-        }),
-        Some(ty),
-      ) if matches!(
-        id.sym.as_str(),
-        "Array" | "Iterable" | "ReadonlyArray" | "ReadonlySet" | "Set"
-      ) =>
-      {
-        if let [element] = args.params.as_slice() {
-          parts.push((element, self.element(ty)));
-        }
-      }
-      (TsType::TsTupleType(tuple), Some(ty))
-        if tuple
-          .elem_types
-          .iter()
-          .all(|element| !TupleElement::new(element).is_rest) =>
-      {
-        for (index, element) in tuple.elem_types.iter().enumerate() {
-          let element = TupleElement::new(element);
-          let mut ty = self.member(ty, &index.to_string().into());
-          if element.is_optional {
-            ty = ty.map(|ty| ty.without(Type::is_undefined));
-          }
-          parts.push((element.ty, ty));
-        }
-      }
-      (TsType::TsTypeLit(literal), Some(ty)) => {
-        for member in &literal.members {
-          if let TsTypeElement::TsPropertySignature(prop) = member
-            && let Some(annotation) = &prop.type_ann
-            && let Expr::Ident(id) = &*prop.key
-            && !prop.computed
-          {
-            // Nothing follows from a property that the argument does not have.
-            let property = match ty.plain() {
-              Type::Object(scope) => self.find_property(*scope, &id.sym),
-              ty => self.member(ty, &id.sym).map_or(Property::Unknown, Property::Known),
-            };
-            match property {
-              Property::Known(ty) => parts.push((&annotation.type_ann, Some(ty))),
-              Property::Missing => is_missing = true,
-              Property::Unknown => parts.push((&annotation.type_ann, None)),
-            }
-          }
-        }
-      }
-      (TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(function)), Some(Type::Function(value)))
-        if self.inference.functions[*value].type_params.is_none() =>
-      {
-        let result = &*function.type_ann.type_ann;
-        let ty = self.returned_literal(*value);
-        let mut results = Candidates::new();
-        self.infer(scope, result, ty.as_ref(), names, false, &mut results);
-        for (id, mut candidates) in results {
-          candidates.iter_mut().for_each(|candidate| candidate.is_result = true);
-          found.entry(id).or_default().extend(candidates);
-        }
-        return;
-      }
-      _ => {}
-    }
-    for (part, ty) in &parts {
-      self.infer(scope, part, ty.as_ref(), names, false, found);
-    }
-    // The parts that this does not follow make the parameters unknown.
-    if parts.is_empty() && !is_missing {
-      for id in used {
-        let candidate = Candidate {
-          ty: None,
-          is_result: false,
-          is_whole,
-        };
-        found.entry(id).or_default().push(candidate);
-      }
     }
   }
 }

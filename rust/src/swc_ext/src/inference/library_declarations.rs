@@ -172,6 +172,15 @@ pub(super) fn recent_members(name: &str) -> &'static [&'static str] {
   SOURCES.get(name).map_or(&[], |source| &source.recent)
 }
 
+/// Whether a type parameter of a declaration has a constraint, if the table has the declaration.
+pub(super) fn has_constraint(name: &str, index: usize) -> Option<bool> {
+  let params = match declaration(name)? {
+    Declaration::Alias(alias) => &alias.type_params,
+    Declaration::Interface(interface) => &interface.type_params,
+  };
+  Some(params.as_ref()?.params.get(index)?.constraint.is_some())
+}
+
 /// Whether the library declares a type with this name in the table.
 pub(super) fn is_declared(name: &str) -> bool {
   SOURCES.contains_key(name) && !NAMESPACES.contains(&name)

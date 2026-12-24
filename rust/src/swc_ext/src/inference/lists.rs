@@ -26,6 +26,9 @@ use crate::symbols::Symbols;
 /// The elements of a tuple that another one can contain. Longer ones have an unknown type.
 const MAX_ELEMENTS: usize = 1000;
 
+/// The members of arrays and tuples whose names are symbols.
+pub(super) const SYMBOLS: [&str; 2] = ["iterator", "unscopables"];
+
 /// How often an element of a tuple exists.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ElementKind {
@@ -177,7 +180,11 @@ impl<'a> Symbols<'a> {
     {
       return self.list_elements(*scope);
     }
-    Some(vec![Element::new(ElementKind::Rest, self.element(ty))])
+    let element = match ty {
+      Type::Parameter(name) => Some(Type::Spread(name.clone())),
+      ty => self.element(ty),
+    };
+    Some(vec![Element::new(ElementKind::Rest, element)])
   }
 
   /// The elements of an array, which is one rest element, or of a tuple.
@@ -316,8 +323,7 @@ impl<'a> Symbols<'a> {
     match shape.kind {
       Kind::Array | Kind::Tuple if is_symbol_name(name) => {
         let symbol = UniqueSymbol::from_name(name)?;
-        let names = ["iterator", "unscopables"];
-        let is_known = matches!(&symbol, UniqueSymbol::WellKnown(name) if names.contains(&name.as_str()));
+        let is_known = matches!(&symbol, UniqueSymbol::WellKnown(name) if SYMBOLS.contains(&name.as_str()));
         is_known.then(|| Some(Type::Method(scope, name.clone())))
       }
       Kind::Array if is_index => shape.element.clone(),

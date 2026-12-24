@@ -21,11 +21,13 @@
 mod annotations;
 mod builder;
 mod calls;
+mod candidates;
 mod contexts;
 mod declarations;
 mod expressions;
 mod flow;
 mod indexes;
+mod iterations;
 mod library;
 mod library_declarations;
 mod library_table;
@@ -44,10 +46,10 @@ pub(crate) use declarations::{
   Base, Binding, Field, FunctionBody, Inference, NumberKey, Parameter, Shape, TypeName, Value, Variable, VariableKind,
   parameter_name, pattern_annotation, variable_names,
 };
-pub(crate) use flow::Graph;
+pub(crate) use flow::{Graph, address};
 pub(crate) use library_declarations::{has_member as library_has_member, is_namespace as is_library_namespace};
 pub(crate) use library_types::{is_library_alias, library_has_value, library_type, library_type_only, library_value};
-pub(crate) use members::{find_members, last_assignments};
+pub(crate) use members::{find_members, read_program};
 pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;
 pub(crate) use types::{Type, string_name};

@@ -281,10 +281,13 @@ enum Effect {
 }
 
 impl<'a> Symbols<'a> {
-  /// Read something, and find out whether the result depends on an unfinished loop.
+  /// Read something, and find out whether the result depends on an unfinished loop or comparison.
   pub(super) fn track<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> (T, usize) {
     let outer = self.flow_types.origin.take();
+    let assumed = std::mem::replace(&mut self.inference.assumed, FINAL);
     let value = read(self);
+    self.inference.last_assumed = self.inference.assumed;
+    self.inference.assumed = assumed.min(self.inference.last_assumed);
     let origin = std::mem::replace(&mut self.flow_types.origin, outer).unwrap_or(FINAL);
     self.flow_types.depend(origin);
     (value, origin)
@@ -1489,6 +1492,19 @@ impl<'a> Symbols<'a> {
     }
     let mut members = vec![];
     for member in self.expand(&ty) {
+      if let Type::Parameter(name) = &member
+        && self.inference.has_constraints
+      {
+        // `T & "x"` only has the values of the constraint that belong to both types.
+        let constraint = self.constraint_of(name)?;
+        let narrowed = self.nested(|symbols| symbols.narrow_to(Some(constraint), expected.clone(), holds))?;
+        if holds {
+          members.extend(narrowed.members().iter().cloned());
+        } else if !narrowed.is_never() {
+          members.push(member);
+        }
+        continue;
+      }
       if self.is_assignable(&member, &expected)? {
         if holds {
           members.push(member);

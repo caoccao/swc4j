@@ -2213,6 +2213,45 @@ fn test_precompile_surrogates_and_entity_spaces() {
   }
 }
 
+/// An alias of a script is a property of the global object, which other scripts can use, unless it is only a type.
+#[test]
+fn test_script_aliases() {
+  for (code, expected) in [
+    ("namespace N {export const k=1} import V=N.k;", "var V = N.k;"),
+    ("namespace N {export const k=1} import V=N.k; V;", "var V = N.k;"),
+    (
+      "namespace N {export const k=1} import V=N.k; let x: typeof V;",
+      "var V = N.k;",
+    ),
+    ("import V=globalThis;", "var V = globalThis;"),
+    ("import V=Intl.Collator;", "var V = Intl.Collator;"),
+    (
+      "declare namespace Intl {interface Collator {}} import V=Intl.Collator;",
+      "var V = Intl.Collator;",
+    ),
+    ("declare namespace N {const k: number} import V=N.k;", "var V = N.k;"),
+    ("import G=globalThis; import V=G.Date;", "var V = G.Date;"),
+    ("namespace N {export type T=1} import V=N.T; let x: V;", ""),
+    ("namespace N {export const enum E {A=1}} import V=N.E; V.A;", ""),
+    ("import V=Intl.CollatorOptions;", ""),
+    ("namespace N {export const k=1} import V=N.k; export {};", ""),
+    (
+      "namespace N {export const k=1} import V=N.k; V; export {};",
+      "const V = N.k;",
+    ),
+  ] {
+    for module_kind in [None, Some(ModuleKind::Cjs)] {
+      let options = TranspileOptions {
+        module_kind,
+        ..Default::default()
+      };
+      let js = transpile("a.ts", MediaType::TypeScript, code, options);
+      assert_eq!(js.contains(" V = "), !expected.is_empty(), "{code}\n{js}");
+      assert!(js.contains(expected), "{code}\n{js}");
+    }
+  }
+}
+
 #[test]
 fn test_script_and_local_constant_enums() {
   for prefix in ["", "namespace Other {export type T=string} "] {
@@ -2740,17 +2779,20 @@ fn test_early_namespace_imports() {
     ),
   ] {
     for module_kind in [ModuleKind::Esm, ModuleKind::Cjs] {
-      let js = transpile(
-        "a.ts",
-        MediaType::TypeScript,
-        &format!("{prefix} {code}"),
-        TranspileOptions {
-          module_kind: Some(module_kind),
-          ..Default::default()
-        },
-      );
-      let kind = if early { "var" } else { "const" };
-      assert!(js.contains(&format!("{kind} k = K.")), "{code}\n{js}");
+      // The alias of a script is always a property of the global object.
+      for (export, early) in [(" export {};", early), ("", early || !code.contains("export import"))] {
+        let js = transpile(
+          "a.ts",
+          MediaType::TypeScript,
+          &format!("{prefix} {code}{export}"),
+          TranspileOptions {
+            module_kind: Some(module_kind),
+            ..Default::default()
+          },
+        );
+        let kind = if early { "var" } else { "const" };
+        assert!(js.contains(&format!("{kind} k = K.")), "{code}\n{js}");
+      }
     }
   }
   // A namespace has the same rules. The statement keeps its place.
@@ -2837,6 +2879,132 @@ fn test_forward_namespace_imports() {
         assert_eq!(target == "fs.readFile", code.contains("require("), "{code}");
       }
     }
+  }
+}
+
+/// The types of the keys and the objects decide the member of a constant enum, also where a value has another one.
+#[test]
+fn test_constant_enums_decided_by_types() {
+  let namespace = "namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} declare function f(...x: any[]): any;";
+  for (code, count_e, count_f) in [
+    (r#"let k:"E"|"F"="E"; f(N[k].A); k="F"; f(N[k].A);"#, 1, 1),
+    (r#"let k="E" as "E"|"F"; k="F"; f(N[k].A);"#, 0, 1),
+    (r#"var k:"E"|"F"="E"; f(N[k].A);"#, 1, 0),
+    (r#"function g(k:"E"|"F"){return k==="E"?f(N[k].A):f(N[k].A)}"#, 1, 1),
+    (
+      r#"function g(k:"E"|"F"){if(k==="E")return f(N[k].A);return f(N[k].A)}"#,
+      1,
+      1,
+    ),
+    (r#"function g(){let k:"E"|"F"="E"; return f(N[k].A)}"#, 1, 0),
+    (
+      r#"function g(k:"E"|"F"){switch(k){case "E":return f(N[k].A);default:return f(N[k].A)}}"#,
+      1,
+      1,
+    ),
+    (r#"function g(k:string){if(k==="E")f(N[k].A)}"#, 1, 0),
+    (r#"function g(k?:"E"){if(!k)return;f(N[k].A)}"#, 1, 0),
+    (
+      r#"function g(k:string):asserts k is "E"{} function h(k:"E"|"F"){g(k);f(N[k].A)}"#,
+      1,
+      0,
+    ),
+    (
+      r#"function g(k:"E",b=true){if(b)throw 1;return k} f(N[g("E")].A);"#,
+      1,
+      0,
+    ),
+    (
+      r#"function g<T extends string>(k:T){return k} f(N[g("E")].A,N[g("F")].A);"#,
+      1,
+      1,
+    ),
+    (r#"const g=(k:"E")=>k; f(N[g("E")].A);"#, 1, 0),
+    (r#"const a="F" as const; function g(){return a} f(N[g()].A);"#, 0, 1),
+    (
+      r#"const x={key:"E"} as const; function g(){return x.key} f(N[g()].A);"#,
+      1,
+      0,
+    ),
+    (r#"const x=["E"] as const; const g=()=>x[0]; f(N[g()].A);"#, 1, 0),
+    (r#"function g<T extends "E">(k:T){return f(N[k].A)}"#, 1, 0),
+    ("function g<T extends keyof {F:1}>(k:T){return f(N[k].A)}", 0, 1),
+    (
+      r#"type K=keyof typeof N; function g<T extends Extract<K,"E">>(k:T,l:Exclude<K,"E"|"t">){return f(N[k].A,N[l].A)}"#,
+      1,
+      1,
+    ),
+    (r#"const k="F" as "E"; f(N[k].A); f(N[k!].A);"#, 2, 0),
+    (r#"const k:"E"="F" as any; f(N[k].A);"#, 1, 0),
+    (r#"const k="F"; f(N[k as "E"].A); f(N[<"E">k].A); f(N[k].A);"#, 2, 1),
+    (r#"f(N[("F" as "E")].A); f(N["F"!].A);"#, 1, 1),
+    (r#"const n=N; f(n.E.A); f(n["F"]["A"]); const {E:e}=N; "#, 1, 1),
+    ("function g(n:typeof N,e:typeof N.F){f(n.E.A);f(e.A)}", 1, 1),
+    ("const v=(N as unknown as {E:typeof N.F}); f(v.E.A);", 0, 1),
+    (
+      "f((N as typeof N).E.A); f((N!).F.A); f((N satisfies unknown).E.A);",
+      2,
+      1,
+    ),
+    (
+      r#"class C {n=N; constructor(private k:"E",public j=f(N[k].A)){f(N[this.k].A);f(this.n.F.A)}}"#,
+      2,
+      1,
+    ),
+    (
+      r#"["E" as const].forEach(k=>f(N[k].A)); for(const k of ["F"] as const) f(N[k].A);"#,
+      1,
+      1,
+    ),
+    (
+      r#"const g:(k:"E")=>number=k=>f(N[k].A); const o:{h(k:"F"):number}={h(k){return f(N[k].A)}};"#,
+      1,
+      1,
+    ),
+    (r#"f(N?.[(["E"] as const)[0]]?.["A"]);"#, 1, 0),
+    (r#"const k="E"; f({[N[k].A]:N[k].A},`${N[k].A}`,!N[k].A);"#, 4, 0),
+    (
+      r#"function o(k:"E"){class L {m(){return ()=>f(N[k].A)}} return L}"#,
+      1,
+      0,
+    ),
+    (
+      r#"type R=Promise<"E"> extends Promise<infer V>?V:never; declare const r:R; f(N[r].A);"#,
+      1,
+      0,
+    ),
+    (
+      r#"type R=((x:"F")=>1) extends ((...x:infer V)=>1)?V:never; declare const r:R; f(N[r[0]].A);"#,
+      0,
+      1,
+    ),
+  ] {
+    for decorators in [
+      DecoratorsTranspileOption::Ecma,
+      DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: true },
+    ] {
+      let code = format!("{namespace} {code} export {{}};");
+      let options = TranspileOptions {
+        decorators,
+        ..Default::default()
+      };
+      let js = transpile("a.ts", MediaType::TypeScript, &code, options);
+      assert_eq!(js.matches("42").count(), count_e, "{code}\n{js}");
+      assert_eq!(js.matches('7').count(), count_f, "{code}\n{js}");
+      assert!(!js.contains(".A"), "{code}\n{js}");
+    }
+  }
+  // The type of a name outside of the namespace does not matter if the member of the enum is known without it.
+  for code in [
+    "namespace N{export const enum E{A=42}} globalThis.globalThis.N.E.A",
+    "namespace N{export const enum E{A=42}} globalThis.globalThis.N?.[\"E\"]?.A",
+    "declare namespace Intl{const enum E{A=42}} globalThis.globalThis.Intl.E.A",
+    "namespace Reflect{export const enum E{A=42}} globalThis.globalThis.Reflect.E.A",
+    "declare global {namespace N{const enum E{A=42}}} import G=globalThis; f(G.globalThis.N.E.A); export {};",
+    "declare global {namespace N{const enum E{A=42}}} f(globalThis.globalThis.globalThis.N[\"E\"].A); export {};",
+  ] {
+    let js = transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default());
+    assert!(js.contains("42") && !js.contains(".E"), "{code}\n{js}");
   }
 }
 
@@ -5070,13 +5238,16 @@ fn test_alias_with_large_types() {
     let js = run(&format!("{graph} {loops}"));
     assert_eq!(live, js.contains("module.exports = V;"));
   }
-  // Each unknown spread replaces all earlier properties.
+  // Each spread of an open type can replace all earlier properties. TypeScript knows nothing about an object with a spread
+  // of `any`.
   let fields = repeat(count, &|i| format!("k{i}: 'z',"));
-  let js = run(&format!(
-    "function F() {{}} declare const o: any; const K = {{{fields} {} x: 'x'}} as const; F[K.x] = 1;",
-    "...o,".repeat(count)
-  ));
-  assert!(js.contains("module.exports = V;"));
+  for (ty, live) in [("{[k: string]: any}", true), ("any", false)] {
+    let js = run(&format!(
+      "function F() {{}} declare const o: {ty}; const K = {{{fields} {} x: 'x'}} as const; F[K.x] = 1;",
+      "...o,".repeat(count)
+    ));
+    assert_eq!(live, js.contains("module.exports = V;"), "{ty}");
+  }
   // Each loop reads the same array.
   let js = run(&format!(
     "function F() {{}} const K = [{}] as const; {}",
@@ -7149,6 +7320,75 @@ fn test_legacy_decorator_metadata_of_global_types() {
     assert!(
       js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
       "{code}\n{js}"
+    );
+  }
+}
+
+#[test]
+fn test_legacy_decorator_metadata_of_inferred_and_open_types() {
+  let receiver = "class D {v=1; constructor(y=this,z=this.v) {}} type Y=ConstructorParameters<typeof D>[0];";
+  let next = "declare function h(): Generator<string,number,boolean>;";
+  for (declarations, ty, expected) in [
+    // TypeScript keeps conditions on `this` open, and they have no constructor.
+    (receiver, "Y extends D|undefined ? string : number", "Object"),
+    (receiver, "D extends Y ? string : number", "Object"),
+    (receiver, "Y extends string ? string : number", "Object"),
+    (receiver, "NonNullable<Y> extends D ? string : number", "Object"),
+    (
+      receiver,
+      "ConstructorParameters<typeof D>[1] extends number|undefined ? string : number",
+      "Object",
+    ),
+    (
+      "",
+      "((x:number)=>string) extends ((x:infer V)=>any) ? V : never",
+      "Number",
+    ),
+    (
+      "",
+      "((x:number,y:string)=>boolean) extends ((...args:infer V)=>any) ? V : never",
+      "Array",
+    ),
+    (
+      "",
+      "((x?:number)=>string) extends ((x:infer V)=>any) ? V : never",
+      "Object",
+    ),
+    (
+      "",
+      "Map<number,string> extends Map<infer V,string> ? V : never",
+      "Number",
+    ),
+    (
+      "",
+      "AsyncGenerator<number,string,boolean> extends AsyncGenerator<number,string,infer V> ? V : never",
+      "Boolean",
+    ),
+    (
+      "interface Box<T> {v:T}",
+      "Box<string> extends Box<infer V> ? V : never",
+      "String",
+    ),
+    ("", "[string,number] extends [infer V,...any] ? V : never", "String"),
+    ("", "['x',1] extends ['x',...infer V] ? V : never", "Array"),
+    ("", "'hello' extends `he${infer V}` ? V : never", "String"),
+    (
+      "function* g() {let x:number; x=yield 1}",
+      "Parameters<ReturnType<typeof g>['next']> extends []|[number] ? string : number",
+      "String",
+    ),
+    (
+      next,
+      "ReturnType<typeof h>['next'] extends (...x:infer V)=>any ? V : never",
+      "Object",
+    ),
+    // An assignment changes the type of a variable in code without a function, too.
+    ("let a:string|number=1; type A=typeof a;", "A", "Number"),
+  ] {
+    let js = legacy_metadata(&format!("{declarations} type T={ty}; class C {{@d p!:T}}"));
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{declarations} {ty}\n{js}"
     );
   }
 }

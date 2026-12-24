@@ -24,25 +24,21 @@
 //! e.g. `F[k] = 1`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use swc_atoms::Atom;
 use swc_common::Span;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::contexts::{Call, Destination};
 use super::declarations::{Field, FunctionBody, Shape, Value};
 use super::flow::{
-  Assigned, Event, FunctionFlow, Node, Part, Paths, Pattern, Place, Switch, Targets, Test, UNREACHABLE, address,
-  reference_expr,
+  Assigned, Event, FunctionFlow, NestedFunction, Node, Part, Paths, Pattern, Place, Switch, Targets, Test, UNREACHABLE,
+  Yield, address, reference_expr,
 };
+use super::types::Type;
 use crate::symbols::{ClassKey, MemberName, Symbols, computed_name};
-
-impl<'a> Symbols<'a> {
-  /// Metadata and decorator keys need the same assigned properties as computed exports.
-  pub(crate) fn collect_properties(&mut self, body: &'a [ModuleItem]) {
-    Builder::new(self, 0).program(body);
-  }
-}
 
 /// A declaration in the order of the program. Types are read in this order, so that references to earlier ones do not nest.
 pub(crate) enum Declaration<'a> {
@@ -84,13 +80,19 @@ pub(crate) struct Builder<'s, 'a> {
   current: Node,
   /// Whether an assignment declares a property here.
   declares: bool,
+  /// Where the value of the next expression goes.
+  destination: Option<Rc<Destination<'a>>>,
   lexical: Option<Span>,
   /// Whether an expression had an assignment or a call that can change a type.
   has_effects: bool,
   exception_target: Option<usize>,
   function: FunctionFlow<'a>,
+  /// The function whose body is read, if it is a generator.
+  generator: Option<FunctionBody<'a>>,
   labels: Vec<Label>,
   return_target: Option<usize>,
+  /// The declared type of the values that the function returns.
+  return_type: Option<&'a TsType>,
   targets: Vec<Target>,
 }
 
@@ -103,12 +105,15 @@ impl<'s, 'a> Builder<'s, 'a> {
       container: 0,
       current: UNREACHABLE,
       declares: false,
+      destination: None,
       lexical: None,
       has_effects: false,
       exception_target: None,
       function: Default::default(),
+      generator: None,
       labels: vec![],
       return_target: None,
+      return_type: None,
       targets: vec![],
     }
   }
@@ -126,13 +131,62 @@ impl<'s, 'a> Builder<'s, 'a> {
     let parent = outer.map_or(0, |outer| self.symbols.flow.steps[outer].container);
     self.current = self.symbols.flow.add_container(self.block, outer, parent);
     self.container = self.symbols.flow.containers.len() - 1;
+    self.generator = function.is_generator().then_some(function);
     self.function_body(function);
     self.function.end = self.current;
     let flow = std::mem::take(&mut self.function);
     self.symbols.flow.functions.insert(function.address(), flow);
   }
 
+  /// Remember a function for `Operands`.
+  fn nested_function(&mut self, body: FunctionBody<'a>, class: Option<&'a Class>, receiver: Option<Type>) {
+    let block = self.block;
+    if let Some(operands) = &mut self.symbols.flow.operands {
+      operands.functions.push(NestedFunction {
+        block,
+        body,
+        params: class.and_then(|class| class.type_params.as_deref()),
+        receiver,
+      });
+    }
+  }
+
+  /// A function that belongs to an expression. Its parameters can get their types from the place of the expression.
+  fn function_expression(&mut self, body: FunctionBody<'a>, destination: Option<Rc<Destination<'a>>>) {
+    let has_types = |pat: &&Pat| super::pattern_annotation(pat).is_some();
+    if let Some(destination) = destination
+      && !body.params().iter().all(has_types)
+    {
+      let place = (self.block, destination);
+      self.symbols.flow.function_places.insert(body.address(), place);
+    }
+    self.nested_function(body, None, None);
+  }
+
+  /// Remember the object and the computed key of a member for `Operands`.
+  fn operands_of(&mut self, member: &'a MemberExpr) {
+    let block = self.block;
+    if let Some(operands) = &mut self.symbols.flow.operands {
+      let key = member.prop.as_computed().map(|key| &key.expr);
+      for expr in [Some(&member.obj), key].into_iter().flatten() {
+        operands.expressions.insert(address(&**expr), (block, expr));
+      }
+    }
+  }
+
   fn function_body(&mut self, function: FunctionBody<'a>) {
+    self.return_type = function
+      .return_type()
+      .filter(|_| !function.is_async() && !function.is_generator());
+    if let FunctionBody::Constructor(constructor) = function {
+      for param in &constructor.params {
+        if let ParamOrTsParamProp::TsParamProp(param) = param
+          && let TsParamPropParam::Assign(assign) = &param.param
+        {
+          self.expression(&assign.right);
+        }
+      }
+    }
     for pat in function.params() {
       self.declare(pat);
       let (before, first) = (self.current, self.symbols.flow.steps.len());
@@ -150,11 +204,16 @@ impl<'s, 'a> Builder<'s, 'a> {
     match function {
       FunctionBody::Arrow(arrow) => match &*arrow.body {
         ArrowFunctionBody::Expr(expr) => {
-          self.expression(expr);
+          self.returned_expression(expr);
           self.function.returns.push(expr);
         }
         ArrowFunctionBody::FunctionBody(body) => self.statements(&body.stmts),
       },
+      FunctionBody::Constructor(constructor) => {
+        if let Some(body) = &constructor.body {
+          self.statements(&body.stmts);
+        }
+      }
       FunctionBody::Function(function) => {
         if let Some(body) = &function.body {
           self.statements(&body.stmts);
@@ -163,16 +222,23 @@ impl<'s, 'a> Builder<'s, 'a> {
     }
   }
 
+  fn returned_expression(&mut self, expr: &'a Expr) {
+    let destination = self.return_type.map(|ty| Destination::Annotation(ty).into());
+    self.expression_for(expr, destination);
+  }
+
   /// A function that is called at once runs with the code around it. Its assignments declare nothing.
   fn called_function(&mut self, function: FunctionBody<'a>, args: &'a [ExprOrSpread]) {
     self.symbols.function_locals(self.block, function, Some(args));
     let parent = std::mem::take(&mut self.function);
+    let return_type = self.return_type;
     let is_arrow_expr = matches!(function, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
     let end = self.immediate(|this| {
       this.function_body(function);
       this.current
     });
     let mut flow = std::mem::replace(&mut self.function, parent);
+    self.return_type = return_type;
     flow.end = if is_arrow_expr { UNREACHABLE } else { end };
     self.symbols.flow.functions.insert(function.address(), flow);
   }
@@ -416,10 +482,11 @@ impl<'s, 'a> Builder<'s, 'a> {
 
   /// Follow a condition to the code that runs if it is true or if it is false.
   fn condition(&mut self, condition: &'a Expr, truthy: usize, falsy: usize, is_presence: bool) {
+    let destination = self.destination.take();
     let expr = condition.unwrap_parens();
     match expr {
       Expr::Assign(assign) if is_logical_assignment(assign.op) => self.logical_assignment(assign, truthy, falsy),
-      Expr::Bin(bin) if bin.op.may_short_circuit() => self.logical(expr, truthy, falsy),
+      Expr::Bin(bin) if bin.op.may_short_circuit() => self.logical(expr, truthy, falsy, destination),
       Expr::OptChain(_) => {
         self.expression(expr);
         let mut roots = vec![];
@@ -462,7 +529,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         op: UnaryOp::Bang, arg, ..
       }) if is_logical(arg) => self.condition(arg, falsy, truthy, false),
       _ => {
-        self.expression(expr);
+        self.expression_for(expr, destination);
         let (holds, fails) = [true, false]
           .map(|holds| self.test(self.current, Test::Expr(expr), holds, is_presence))
           .into();
@@ -473,8 +540,9 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   /// Follow a chain such as `a && b || c`, which nests on the left.
-  fn logical(&mut self, expr: &'a Expr, truthy: usize, falsy: usize) {
+  fn logical(&mut self, expr: &'a Expr, truthy: usize, falsy: usize, destination: Option<Rc<Destination<'a>>>) {
     let (first, operands) = left_operands(expr, true);
+    let mut destinations = Self::operand_destinations(expr, destination);
     let mut targets = (truthy, falsy);
     let mut rest = vec![];
     let mut is_presence = false;
@@ -488,11 +556,36 @@ impl<'s, 'a> Builder<'s, 'a> {
         (targets.0, next)
       };
     }
+    self.destination = destinations.pop().flatten();
     self.condition(first, targets.0, targets.1, is_presence);
     for (next, operand, targets, _) in rest.into_iter().rev() {
       self.current = self.finish(next);
+      self.destination = destinations.pop().flatten();
       self.condition(operand, targets.0, targets.1, false);
     }
+  }
+
+  /// Where the operands of a chain such as `a && b || c` go, from the last one to the first one. The place of `a || b` is
+  /// also the one of `a`, and without it, `b` gets the type of `a`.
+  fn operand_destinations(
+    mut expr: &'a Expr,
+    mut destination: Option<Rc<Destination<'a>>>,
+  ) -> Vec<Option<Rc<Destination<'a>>>> {
+    let mut destinations = vec![];
+    while let Expr::Bin(bin) = expr
+      && bin.op.may_short_circuit()
+    {
+      destinations.push(match (&destination, bin.op) {
+        (None, BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) => Some(Destination::Operand(&bin.left).into()),
+        _ => destination.clone(),
+      });
+      if bin.op == BinaryOp::LogicalAnd {
+        destination = None;
+      }
+      expr = &bin.left;
+    }
+    destinations.push(destination);
+    destinations
   }
 
   /// `a ||= b` only evaluates and assigns `b` if `a` is falsy, and so on.
@@ -514,7 +607,8 @@ impl<'s, 'a> Builder<'s, 'a> {
       self.add(next, fails);
     }
     self.current = self.finish(next);
-    self.expression(&assign.right);
+    let destination = Some(Destination::Assigned(&assign.left).into());
+    self.expression_for(&assign.right, destination);
     self.assign_target(target, Assigned::Value(&assign.right));
     let (holds, fails) = [true, false]
       .map(|holds| self.test(self.current, Test::Assign(assign), holds, false))
@@ -601,13 +695,51 @@ impl<'s, 'a> Builder<'s, 'a> {
     }
   }
 
-  /// Visit the initializers of a class, which run with the class declaration.
-  fn class(&mut self, class: &'a Class, is_expr: bool) {
+  fn decorators(&mut self, decorators: &'a [Decorator]) {
+    decorators.iter().for_each(|decorator| self.expression(&decorator.expr));
+  }
+
+  /// Visit the initializers of a class, which run with the class declaration. `scope` is the one of its static members, if
+  /// it is known.
+  fn class(&mut self, class: &'a Class, scope: Option<usize>, is_expr: bool) {
+    self.decorators(&class.decorators);
     if let Some(base) = &class.super_class {
       self.expression(base);
     }
+    let instance = scope.and_then(|scope| self.symbols.inference.instances.get(&scope).copied());
+    let receiver = |is_static: bool| (if is_static { scope } else { instance }).map(Type::Object);
     let declares = std::mem::replace(&mut self.declares, false);
     for member in &class.body {
+      match member {
+        ClassMember::AutoAccessor(accessor) => self.decorators(&accessor.decorators),
+        ClassMember::ClassProp(prop) => self.decorators(&prop.decorators),
+        ClassMember::Constructor(constructor) => {
+          for param in &constructor.params {
+            match param {
+              ParamOrTsParamProp::Param(param) => self.decorators(&param.decorators),
+              ParamOrTsParamProp::TsParamProp(param) => self.decorators(&param.decorators),
+            }
+          }
+          self.nested_function(FunctionBody::Constructor(constructor), Some(class), receiver(false));
+        }
+        ClassMember::Method(method) => self.method(&method.function, class, receiver(method.is_static)),
+        ClassMember::PrivateMethod(method) => self.method(&method.function, class, receiver(method.is_static)),
+        ClassMember::PrivateProp(prop) => self.decorators(&prop.decorators),
+        _ => {}
+      }
+      let is_static = match member {
+        ClassMember::AutoAccessor(accessor) => accessor.is_static,
+        ClassMember::ClassProp(prop) => prop.is_static,
+        ClassMember::PrivateProp(prop) => prop.is_static,
+        ClassMember::StaticBlock(_) => true,
+        _ => false,
+      };
+      let block = self.block;
+      if self.symbols.flow.operands.is_some()
+        && let Some(receiver) = receiver(is_static)
+      {
+        self.block = self.symbols.receiver_scope(block, Some(receiver));
+      }
       match member {
         ClassMember::AutoAccessor(accessor) => {
           let key = match &accessor.key {
@@ -635,8 +767,18 @@ impl<'s, 'a> Builder<'s, 'a> {
         }
         _ => {}
       }
+      self.block = block;
     }
     self.declares = declares;
+  }
+
+  fn method(&mut self, function: &'a Function, class: &'a Class, receiver: Option<Type>) {
+    self.decorators(&function.decorators);
+    function
+      .params
+      .iter()
+      .for_each(|param| self.decorators(&param.decorators));
+    self.nested_function(FunctionBody::Function(function), Some(class), receiver);
   }
 
   /// A field with a value has paths of its own, also for its name.
@@ -660,7 +802,7 @@ impl<'s, 'a> Builder<'s, 'a> {
   fn declaration(&mut self, decl: &'a Decl) {
     match decl {
       Decl::Class(class) => self.class_declaration(&class.ident, &class.class),
-      Decl::Fn(_) => {}
+      Decl::Fn(function) => self.nested_function(FunctionBody::Function(&function.function), None, None),
       Decl::TsEnum(enumeration) => {
         let initializers = enumeration.members.iter().filter_map(|member| member.init.as_deref());
         initializers.for_each(|init| self.expression(init));
@@ -681,8 +823,9 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   fn class_declaration(&mut self, id: &'a Ident, class: &'a Class) {
-    self.class(class, false);
-    if let Some(scope) = self.symbols.declared_object(id) {
+    let scope = self.symbols.declared_object(id);
+    self.class(class, scope, false);
+    if let Some(scope) = scope {
       let keys = self.symbols.class_keys(scope).into_iter();
       self.declarations.extend(keys.map(|key| Declaration::Key(scope, key)));
       self.declarations.push(Declaration::Class(scope));
@@ -715,13 +858,12 @@ impl<'s, 'a> Builder<'s, 'a> {
     self.declare(&decl.name);
     self.pattern(&decl.name);
     if let Some(init) = &decl.init {
-      if let Expr::Yield(value) = init.unwrap_parens()
-        && !value.delegate
-        && let Some(annotation) = super::declarations::pattern_annotation(&decl.name)
-      {
-        self.function.yield_inputs.push(annotation);
-      }
-      self.expression(init);
+      let destination = match super::declarations::pattern_annotation(&decl.name) {
+        Some(annotation) => Some(Destination::Annotation(annotation).into()),
+        None if decl.name.is_ident() => None,
+        None => Some(Destination::Pattern(&decl.name).into()),
+      };
+      self.expression_for(init, destination);
     }
     self.declared(&decl.name, decl.init.is_some());
   }
@@ -781,64 +923,95 @@ impl<'s, 'a> Builder<'s, 'a> {
     let Some(value) = value else { return };
     self.branches(|this, label| {
       this.add(label, this.current);
-      this.expression(value);
+      let destination = Some(Destination::Unknown.into());
+      this.expression_for(value, destination);
       this.add(label, this.current);
     });
   }
 
+  fn expression_for(&mut self, expr: &'a Expr, destination: Option<Rc<Destination<'a>>>) {
+    self.destination = destination;
+    self.expression(expr);
+  }
+
   // Expressions nest deeply, so the larger parts have functions of their own to keep the stack small.
   fn expression(&mut self, expr: &'a Expr) {
+    let destination = self.destination.take();
     match expr {
-      Expr::Array(array) => {
-        let elements = array.elems.iter().flatten();
-        elements.for_each(|element| self.expression(&element.expr));
+      Expr::Array(array) => self.array(array, destination),
+      Expr::Arrow(arrow) => {
+        self.record(arrow);
+        self.function_expression(FunctionBody::Arrow(arrow), destination);
       }
-      Expr::Arrow(arrow) => self.record(arrow),
       Expr::Assign(assign) => self.assign_expression(assign),
-      Expr::Await(e) => self.expression(&e.arg),
-      Expr::Bin(_) => self.binary(expr),
+      Expr::Await(e) => {
+        let destination = destination.map(|place| Destination::Awaited(place).into());
+        self.expression_for(&e.arg, destination);
+      }
+      Expr::Bin(_) => self.binary(expr, destination),
       Expr::Call(call) => self.call(call),
-      Expr::Class(class) => self.class(&class.class, true),
-      Expr::Cond(cond) => self.conditional(cond),
-      Expr::Fn(function) => self.record(&*function.function),
+      Expr::Class(class) => self.class(&class.class, None, true),
+      Expr::Cond(cond) => self.conditional(cond, destination),
+      Expr::Fn(function) => {
+        self.record(&*function.function);
+        self
+          .symbols
+          .flow
+          .function_expressions
+          .insert(address(&*function.function));
+        self.function_expression(FunctionBody::Function(&function.function), destination);
+      }
       Expr::Ident(id) => self.record(id),
+      Expr::JSXElement(element) => self.jsx_element(element),
+      Expr::JSXFragment(fragment) => self.jsx_children(&fragment.children),
       Expr::Member(_) => self.member_chain(expr),
       Expr::New(new) => {
         self.expression(&new.callee);
         self.annotations(new.type_args.as_deref());
-        self.arguments(new.args.as_deref().unwrap_or_default());
+        self.arguments(Some(&new.callee), new.args.as_deref().unwrap_or_default(), true);
       }
-      Expr::Object(object) => self.object(object),
+      Expr::Object(object) => self.object(object, destination),
       Expr::OptChain(chain) => self.optional_chain(chain),
-      Expr::Paren(e) => self.expression(&e.expr),
+      Expr::Paren(e) => self.expression_for(&e.expr, destination),
       Expr::Seq(seq) => {
-        for expr in &seq.exprs {
-          self.expression(expr);
+        for (index, expr) in seq.exprs.iter().enumerate() {
+          let is_result = index + 1 == seq.exprs.len();
+          self.expression_for(expr, destination.clone().filter(|_| is_result));
           self.effects(expr);
         }
       }
+      Expr::SuperProp(SuperPropExpr {
+        prop: SuperProp::Computed(key),
+        ..
+      }) => self.expression(&key.expr),
       Expr::TaggedTpl(template) => {
         self.expression(&template.tag);
-        template.tpl.exprs.iter().for_each(|expr| self.expression(expr));
+        for expr in &template.tpl.exprs {
+          let destination = Some(Destination::Unknown.into());
+          self.expression_for(expr, destination);
+        }
       }
       Expr::Tpl(template) => template.exprs.iter().for_each(|expr| self.expression(expr)),
       Expr::TsAs(e) => {
-        self.expression(&e.expr);
+        let destination = Some(Destination::Annotation(&e.type_ann).into());
+        self.expression_for(&e.expr, destination);
         self.annotation(Some(&*e.type_ann));
       }
-      Expr::TsConstAssertion(e) => self.expression(&e.expr),
+      Expr::TsConstAssertion(e) => self.expression_for(&e.expr, destination),
       Expr::TsInstantiation(e) => {
         self.expression(&e.expr);
         self.annotations(Some(&e.type_args));
       }
-      Expr::TsNonNull(e) => self.expression(&e.expr),
+      Expr::TsNonNull(e) => self.expression_for(&e.expr, destination),
       Expr::TsSatisfies(e) => {
-        self.expression(&e.expr);
+        let destination = Some(Destination::Annotation(&e.type_ann).into());
+        self.expression_for(&e.expr, destination);
         self.annotation(Some(&*e.type_ann));
       }
       Expr::TsTypeAssertion(e) => {
         self.annotation(Some(&*e.type_ann));
-        self.expression(&e.expr);
+        let destination = Some(Destination::Annotation(&e.type_ann).into());
+        self.expression_for(&e.expr, destination);
       }
       Expr::Unary(unary) => {
         self.expression(&unary.arg);
@@ -851,7 +1024,10 @@ impl<'s, 'a> Builder<'s, 'a> {
         self.assignment(Place::Expr(&update.arg), Assigned::Compound);
       }
       Expr::Yield(e) => {
-        self.function.yields.push(e);
+        if let Some(generator) = self.generator {
+          self.symbols.flow.generators.insert(address(e), generator);
+        }
+        self.function.yields.push(Yield { expr: e, destination });
         if let Some(arg) = &e.arg {
           self.expression(arg);
         }
@@ -860,8 +1036,64 @@ impl<'s, 'a> Builder<'s, 'a> {
     }
   }
 
-  fn arguments(&mut self, args: &'a [ExprOrSpread]) {
-    args.iter().for_each(|arg| self.expression(&arg.expr));
+  fn jsx_element(&mut self, element: &'a JSXElement) {
+    for attr in &element.opening.attrs {
+      match attr {
+        JSXAttrOrSpread::JSXAttr(attr) => match &attr.value {
+          Some(JSXAttrValue::JSXElement(element)) => self.jsx_element(element),
+          Some(JSXAttrValue::JSXExprContainer(container)) => self.jsx_expression(&container.expr),
+          Some(JSXAttrValue::JSXFragment(fragment)) => self.jsx_children(&fragment.children),
+          Some(JSXAttrValue::Str(_)) | None => {}
+        },
+        JSXAttrOrSpread::SpreadElement(spread) => self.expression(&spread.expr),
+      }
+    }
+    self.jsx_children(&element.children);
+  }
+
+  fn jsx_children(&mut self, children: &'a [JSXElementChild]) {
+    for child in children {
+      match child {
+        JSXElementChild::JSXElement(element) => self.jsx_element(element),
+        JSXElementChild::JSXExprContainer(container) => self.jsx_expression(&container.expr),
+        JSXElementChild::JSXFragment(fragment) => self.jsx_children(&fragment.children),
+        JSXElementChild::JSXSpreadChild(child) => self.expression(&child.expr),
+        JSXElementChild::JSXText(_) => {}
+      }
+    }
+  }
+
+  fn jsx_expression(&mut self, expr: &'a JSXExpr) {
+    if let JSXExpr::Expr(expr) = expr {
+      self.expression_for(expr, Some(Destination::Unknown.into()));
+    }
+  }
+
+  /// The arguments of a function, unless it is `import()`.
+  fn arguments(&mut self, callee: Option<&'a Expr>, args: &'a [ExprOrSpread], is_new: bool) {
+    for (index, arg) in args.iter().enumerate() {
+      let destination = match callee {
+        _ if arg.spread.is_some() => None,
+        Some(callee) => Some(Destination::Argument(Call { args, callee, is_new }, index).into()),
+        None => Some(Destination::Unknown.into()),
+      };
+      self.expression_for(&arg.expr, destination);
+    }
+  }
+
+  #[inline(never)]
+  fn array(&mut self, array: &'a ArrayLit, destination: Option<Rc<Destination<'a>>>) {
+    let has_spread = array.elems.iter().flatten().any(|element| element.spread.is_some());
+    for (index, element) in array.elems.iter().enumerate() {
+      let Some(element) = element else { continue };
+      let destination = match &destination {
+        None => None,
+        Some(_) if element.spread.is_some() => None,
+        Some(_) if has_spread => Some(Destination::Unknown.into()),
+        Some(place) => Some(Destination::Element(place.clone(), index).into()),
+      };
+      self.expression_for(&element.expr, destination);
+    }
   }
 
   #[inline(never)]
@@ -878,7 +1110,12 @@ impl<'s, 'a> Builder<'s, 'a> {
         for prop in &object.props {
           match prop {
             ObjectPatProp::Assign(assign) => self.default_value(assign.value.as_deref()),
-            ObjectPatProp::KeyValue(pair) => self.element(&pair.value),
+            ObjectPatProp::KeyValue(pair) => {
+              if let PropName::Computed(key) = &pair.key {
+                self.expression(&key.expr);
+              }
+              self.element(&pair.value);
+            }
             ObjectPatProp::Rest(rest) => self.pattern(&rest.arg),
           }
         }
@@ -887,7 +1124,8 @@ impl<'s, 'a> Builder<'s, 'a> {
       AssignTarget::Simple(target) => self.target_expressions(target),
     }
     self.declarations.extend(property);
-    self.expression(&assign.right);
+    let destination = (assign.op == AssignOp::Assign).then(|| Destination::Assigned(&assign.left).into());
+    self.expression_for(&assign.right, destination);
     match (&assign.left, assign.op) {
       (AssignTarget::Pat(pat), _) => self.assign_pattern(Targets::Assign(pat), Assigned::Value(&assign.right)),
       (AssignTarget::Simple(target), AssignOp::Assign) => self.assign_target(target, Assigned::Value(&assign.right)),
@@ -938,10 +1176,10 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   #[inline(never)]
-  fn binary(&mut self, expr: &'a Expr) {
+  fn binary(&mut self, expr: &'a Expr, destination: Option<Rc<Destination<'a>>>) {
     let is_logical = matches!(expr, Expr::Bin(bin) if bin.op.may_short_circuit());
     if is_logical {
-      return self.branches(|this, label| this.logical(expr, label, label));
+      return self.branches(|this, label| this.logical(expr, label, label, destination));
     }
     let (first, operands) = left_operands(expr, false);
     self.expression(first);
@@ -964,7 +1202,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       },
       _ => None,
     };
-    self.arguments(&call.args);
+    self.arguments(call.callee.as_expr().map(|callee| &**callee), &call.args, false);
     if let Some(function) = function {
       self.called_function(function, &call.args);
     }
@@ -998,7 +1236,7 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   #[inline(never)]
-  fn conditional(&mut self, cond: &'a CondExpr) {
+  fn conditional(&mut self, cond: &'a CondExpr, destination: Option<Rc<Destination<'a>>>) {
     self.branches(|this, label| {
       let mut cond = cond;
       loop {
@@ -1006,13 +1244,13 @@ impl<'s, 'a> Builder<'s, 'a> {
         let falsy = this.label();
         this.condition(&cond.test, truthy, falsy, false);
         this.current = this.finish(truthy);
-        this.expression(&cond.cons);
+        this.expression_for(&cond.cons, destination.clone());
         this.add(label, this.current);
         this.current = this.finish(falsy);
         match &*cond.alt {
           Expr::Cond(alternate) => cond = alternate,
           alternate => {
-            this.expression(alternate);
+            this.expression_for(alternate, destination);
             this.add(label, this.current);
             break;
           }
@@ -1025,6 +1263,7 @@ impl<'s, 'a> Builder<'s, 'a> {
     let mut keys = vec![];
     while let Expr::Member(member) = expr {
       self.record(member);
+      self.operands_of(member);
       if let MemberProp::Computed(key) = &member.prop {
         keys.push(&key.expr);
       }
@@ -1039,13 +1278,14 @@ impl<'s, 'a> Builder<'s, 'a> {
   fn optional_chain(&mut self, chain: &'a OptChainExpr) {
     if let OptChainBase::Member(member) = &*chain.base {
       self.record(member);
+      self.operands_of(member);
     }
     self.branches(|this, label| {
       match &*chain.base {
         OptChainBase::Call(call) => {
           this.expression(&call.callee);
           this.add(label, this.current);
-          this.arguments(&call.args);
+          this.arguments(Some(&call.callee), &call.args, false);
         }
         OptChainBase::Member(member) => {
           this.expression(&member.obj);
@@ -1060,14 +1300,14 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   #[inline(never)]
-  fn object(&mut self, object: &'a ObjectLit) {
+  fn object(&mut self, object: &'a ObjectLit, destination: Option<Rc<Destination<'a>>>) {
     // Assignments inside of an object literal declare nothing.
     let declares = std::mem::replace(&mut self.declares, false);
     for prop in &object.props {
       let prop = match prop {
         PropOrSpread::Prop(prop) => &**prop,
         PropOrSpread::Spread(spread) => {
-          self.expression(&spread.expr);
+          self.expression_for(&spread.expr, destination.clone());
           continue;
         }
       };
@@ -1075,14 +1315,26 @@ impl<'s, 'a> Builder<'s, 'a> {
         Prop::Assign(_) => continue,
         Prop::Getter(getter) => {
           self.record(&*getter.function);
+          self.nested_function(FunctionBody::Function(&getter.function), None, None);
           &getter.key
         }
         Prop::KeyValue(pair) => &pair.key,
         Prop::Method(method) => {
           self.record(&*method.function);
+          self
+            .symbols
+            .flow
+            .function_expressions
+            .insert(address(&*method.function));
+          let place = destination.clone();
+          let place = place.map(|place| Destination::Property(place, &method.key).into());
+          self.function_expression(FunctionBody::Function(&method.function), place);
           &method.key
         }
-        Prop::Setter(setter) => &setter.key,
+        Prop::Setter(setter) => {
+          self.nested_function(FunctionBody::Function(&setter.function), None, None);
+          &setter.key
+        }
         Prop::Shorthand(id) => {
           self.record(id);
           continue;
@@ -1092,7 +1344,9 @@ impl<'s, 'a> Builder<'s, 'a> {
         self.expression(&key.expr);
       }
       if let Prop::KeyValue(pair) = prop {
-        self.expression(&pair.value);
+        let place = destination.clone();
+        let destination = place.map(|place| Destination::Property(place, &pair.key).into());
+        self.expression_for(&pair.value, destination);
       }
     }
     self.declares = declares;
@@ -1102,6 +1356,7 @@ impl<'s, 'a> Builder<'s, 'a> {
     let expr = match target {
       SimpleAssignTarget::Member(member) => {
         self.record(member);
+        self.operands_of(member);
         self.expression(&member.obj);
         if let MemberProp::Computed(key) = &member.prop {
           self.expression(&key.expr);
@@ -1122,14 +1377,14 @@ impl<'s, 'a> Builder<'s, 'a> {
     for item in items {
       match item {
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => self.declaration(&export.decl),
-        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
-          if let DefaultDecl::Class(class) = &export.decl {
-            match &class.ident {
-              Some(id) => self.class_declaration(id, &class.class),
-              None => self.class(&class.class, false),
-            }
-          }
-        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => match &export.decl {
+          DefaultDecl::Class(class) => match &class.ident {
+            Some(id) => self.class_declaration(id, &class.class),
+            None => self.class(&class.class, None, false),
+          },
+          DefaultDecl::Fn(function) => self.nested_function(FunctionBody::Function(&function.function), None, None),
+          DefaultDecl::TsInterfaceDecl(_) => {}
+        },
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => self.expression(&export.expr),
         ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => self.expression(&export.expr),
         ModuleItem::ModuleDecl(_) => {}
@@ -1246,7 +1501,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       Stmt::For(stmt) => self.for_statement(stmt, labels),
       Stmt::ForIn(stmt) => self.for_each(&stmt.left, &stmt.right, Assigned::Key, &stmt.body, labels),
       Stmt::ForOf(stmt) => {
-        let value = Assigned::Element(&stmt.right);
+        let value = Assigned::Element(&stmt.right, stmt.is_await);
         self.for_each(&stmt.left, &stmt.right, value, &stmt.body, labels);
       }
       Stmt::If(stmt) => self.if_statement(stmt),
@@ -1268,7 +1523,7 @@ impl<'s, 'a> Builder<'s, 'a> {
       Stmt::Return(stmt) => {
         match &stmt.arg {
           Some(arg) => {
-            self.expression(arg);
+            self.returned_expression(arg);
             self.function.returns.push(arg);
           }
           None => self.function.returns_nothing = true,
