@@ -128,6 +128,11 @@ impl<'a> Symbols<'a> {
     let object = match name {
       TsEntityName::Ident(id) => {
         if self.augments_library(id) && !self.inference.bindings.contains_key(&id.to_id()) {
+          // A direct annotation prefers the library's constructor. Interfaces without one
+          // can acquire call signatures from any of their declarations or bases.
+          if super::library_types::library_value(&id.sym) == Some(false) {
+            return NameKind::Type { variable: None };
+          }
           return NameKind::Global;
         }
         let key = id.to_id();
@@ -154,6 +159,11 @@ impl<'a> Symbols<'a> {
       }
       TsEntityName::TsQualifiedName(qualified) => {
         if self.is_global_namespace(block, &qualified.left) {
+          if let Some(scope) = self.inference.global_scope
+            && let Some(kind) = self.exported_kind(&(scope, qualified.right.sym.clone()))
+          {
+            return kind;
+          }
           return NameKind::Global;
         }
         let namespace = self.request(|symbols| symbols.namespace_type(block, &qualified.left));
@@ -450,7 +460,15 @@ impl<'a> Symbols<'a> {
       Type::Object(scope) => {
         let shape = self.inference.shapes.get(scope);
         if shape.is_some_and(Shape::is_list) {
-          RuntimeType::Array
+          if let Some(array) = self.augmented_list(*scope)
+            && !self
+              .signatures_of(&Type::Object(array), SignatureKind::Call)?
+              .is_empty()
+          {
+            RuntimeType::Function
+          } else {
+            RuntimeType::Array
+          }
         } else if shape.is_some_and(|shape| shape.kind == Kind::Intersection) {
           RuntimeType::Object
         } else {

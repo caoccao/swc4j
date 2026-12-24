@@ -150,6 +150,15 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Num(value)) => literal(Literal::number(value.value)),
       Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.as_str()?.into())),
       Expr::Lit(_) => Some(Type::Other),
+      Expr::OptChain(chain) if let OptChainBase::Call(call) = &*chain.base => {
+        let (receiver, method) = self.member_expression(block, &call.callee)?;
+        let bound = self.bound_type(block, &receiver, &method.without_nullish(), &call.args)?;
+        if chain.optional && method.members().iter().any(Type::is_nullish) {
+          Type::optional(Some(bound))
+        } else {
+          Some(bound)
+        }
+      }
       Expr::Member(_) | Expr::OptChain(_) => self.member_expression(block, expr).map(|(_, ty)| ty),
       Expr::New(new) => self.new_expression(block, new),
       Expr::Object(object) => self.object_literal(block, object, context),
@@ -312,6 +321,12 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let key = self.lookup(block, &id.sym, true);
+    if Some(key.0) == self.inference.global_scope
+      && super::library_declarations::is_namespace(&id.sym)
+      && self.object(&key).is_some()
+    {
+      return super::library_types::global(&id.sym);
+    }
     if let Some(scope) = self.object(&key) {
       return Some(Type::Object(scope));
     }

@@ -160,6 +160,13 @@ impl<'a> Symbols<'a> {
         Type::NonPrimitive | Type::Object(_) => target.clone(),
         _ => return result,
       };
+      if result == Some(false)
+        && !primitive.is_nullish()
+        && matches!(declared, Type::Object(_))
+        && self.has_nothing(*scope)?
+      {
+        return result;
+      }
       let target = &declared;
       if let Type::Object(target) = target
         && !self.inference.is_target_part
@@ -967,6 +974,15 @@ impl<'a> Symbols<'a> {
   pub(super) fn declared_property(&mut self, scope: usize, name: &Atom) -> Property {
     match self.explicit_property(scope, name) {
       Property::Missing if is_object_member(name) => Property::Known(self.object_member(name)),
+      Property::Missing if self.inference.augmentations.contains_key(&Atom::from("Object")) => {
+        let Some(object) = self
+          .library_interface("Object", &[])
+          .and_then(|library| self.library_object(&library))
+        else {
+          return Property::Unknown;
+        };
+        self.explicit_property(object, name)
+      }
       property => property,
     }
   }

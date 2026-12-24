@@ -277,6 +277,37 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testCommonJsAliasResolutionAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        for (var row : List.of(
+                List.of("declare global { class X {} }; namespace global { export type X = string }; import V = global.X; export = V", "{}"),
+                List.of("declare global { var X: number }; namespace global { export const y=1; export interface X {} }; import V = global.X; export = V", "{}"),
+                List.of("declare global { interface X {} }; export = X", "{}"),
+                List.of("declare global { namespace X { export type a=string } }; import V = X.a; export = V", "{}"),
+                List.of("declare global { namespace X { export type a=string } }; export import V = X.a", "{}"),
+                List.of("export = Record", "{}"),
+                List.of("import V = globalThis.Record; export = V", "{}"),
+                List.of("declare const enum E { A=42 }; export = E", "{}"),
+                List.of("declare const enum E { A=42 }; import V=E; export=V.A", "42"),
+                List.of("declare namespace N {const enum E { A=42 }}; import V=N.E; export=V.A", "42"),
+                List.of("namespace N {export const enum E {A=42}}; import V=N.E; export=V", "{}"),
+                List.of("const enum E {A=42}; export = E", "{}"),
+                List.of("import V = Intl.DateTimeFormatOptions; export = V", "{}"),
+                List.of("const Record = 42; export = Record", "42"),
+                List.of("declare const enum E { A=40, B, C }; import V=E; import W=V; export=W.C", "42"),
+                List.of("enum E { A=42 }; export = E.A", "42"))) {
+            String js = swc4j.transpile(row.get(0), options).getCode();
+            try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
+                String result = runtime.getExecutor("const exports = {}, module = { exports }; "
+                        + "Object.defineProperty(globalThis, 'Record', {get() {throw Error('type read')}}); "
+                        + js + "\nJSON.stringify(module.exports)").executeString();
+                assertThat(result).as(js).isEqualTo(row.get(1));
+            }
+        }
+    }
+
+    @Test
     public void testCommonJsParseModes() throws Swc4jCoreException {
         String code = "import \"./dep7.mjs\";";
         for (var mediaType : List.of(Swc4jMediaType.Cjs, Swc4jMediaType.Cts)) {
@@ -615,6 +646,8 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         + "Array.prototype[Symbol.iterator] = () => { throw Error('array'); }; "
                         + "for (const { x = class { @d a; [yield 1]() {} } } of (read = () => x, it)) return [x, attempt(read)]; } drain(g());",
                 "42,ReferenceError",
+                "let n=0; var ReferenceError=class Custom{constructor(){n++}}; function* g(){class C { @d x; [(yield 1,C.name)](){} }} [attempt(()=>drain(g())),n]",
+                "ReferenceError,0",
                 "function* g(ReferenceError) { class C { @d x; [(yield 1, C.name)]() {} } } attempt(() => drain(g(0)));",
                 "ReferenceError",
                 // The object of a loop finds the variables of the loop, which have no value yet.
@@ -950,6 +983,37 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 "null",
                 "let await = 1; for (let i=0; (class X { @(() => { X; void await; }) a; }, i++ < 1);) 42;",
                 "42"));
+    }
+
+    @Test
+    public void testLegacyDecoratorPrivateEnvironmentsAtRuntime() throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setDecorators(Swc4jDecoratorsTranspileOption.LegacyTypeScript(true));
+        assertDecoratorResults(options, SimpleMap.of(
+                "let r; const C = class X { static #p=42; @(() => {r=eval('X.#p')}) p }; r",
+                "42",
+                "let r; class D { static #p=0; static f(){ return class X { static #p=42; @(() => {r=eval('X.#p')}) p } } } D.f(); r",
+                "42",
+                "let r; function f(){ return class X { static #p=42; constructor(@(() => { r=eval('X.#p + this.v') }) a) {} } } f.call({v:1}); r",
+                "43",
+                "let r; const C = class X { @(() => { eval('var leaked = 1'); r=[typeof leaked, eval('(function(){ return this })() === undefined')] }) p }; r",
+                "undefined,true",
+                "let r; function f(){ return class X { static #p=1; @(() => { void X.#p }) p; "
+                        + "@(() => {r=[this.v,eval('this.v'),arguments===eval('arguments'),new.target===f]}) q } } f.call({v:42}); r",
+                "42,42,true,false",
+                "let r; function f(){ return class X { static #p=1; @(() => { r=[X.#p,new.target===f] }) p } } new f(); r",
+                "1,true",
+                "let r; function f(){ return class X { static #p=1; @(() => { class Local { #p=42 }; r=new.target===f }) p } } new f(); r",
+                "true",
+                "let r; class B { m(){return this.v} } class D extends B { v=42; f(){ return class X { static #p=1; "
+                        + "@(() => {void X.#p}) p; @(() => {r=super.m()}) q } } } new D().f(); r",
+                "42",
+                "let r; const C=class X { static #p=42; @(() => { class Local { read(){return X.#p} }; r=new Local().read() }) p }; r",
+                "42",
+                "var ReferenceError=0; declare class Missing {} class C { @d x!: Missing } 42",
+                "42",
+                "let n=0; var TypeError=class Custom{constructor(){n++}}; function* g(){ const C=class X {@((yield 1,X=1,()=>{})) p} } [attempt(()=>drain(g())),n]",
+                "TypeError,0"));
     }
 
     @Test

@@ -26,7 +26,7 @@
 //!
 //! `~` is in front of the names that later versions of the library add. They might exist.
 //!
-//! The options of `Intl` are no part of this, so the names of their types stay unknown.
+//! The table includes the value names of `Intl`. Its option types have no runtime representation.
 
 pub(super) const LIBRARY: &str = r#"
 type ArrayBufferLike = ArrayBuffer | SharedArrayBuffer
@@ -674,6 +674,10 @@ Math
   random(): number
   @toStringTag: string
 
+Intl
+  Collator DateTimeFormat DisplayNames ListFormat Locale NumberFormat PluralRules RelativeTimeFormat Segmenter: new (...args: any[]) => object
+  getCanonicalLocales(locales?: string | readonly string[]): string[]
+  supportedValuesOf(key: string): string[]
 Reflect
   apply<T, A extends readonly any[], R>(a: (this: T, ...a: A) => R, b: T, c: Readonly<A>): R
   apply(a: Function, b: any, c: ArrayLike<any>): any

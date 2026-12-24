@@ -277,6 +277,7 @@ impl Visit for UsedNames<'_> {
 /// A namespace shares exports with other declarations in the same scope. A private child belongs to just one block.
 #[derive(Default)]
 struct Exports {
+  global: Option<usize>,
   bodies: HashMap<Span, usize>,
   names: Vec<Names>,
 }
@@ -309,7 +310,14 @@ impl Exports {
       };
       let ambient = ambient || namespace.declare;
       let table = if exported { &mut *shared } else { &mut private };
-      let mut scope = *table.entry((parent, id.sym.clone())).or_insert_with(|| self.allocate());
+      let mut scope = if namespace.global {
+        *self.global.get_or_insert_with(|| {
+          self.names.push(Names::default());
+          self.names.len() - 1
+        })
+      } else {
+        *table.entry((parent, id.sym.clone())).or_insert_with(|| self.allocate())
+      };
       let mut body = body;
       loop {
         match body {

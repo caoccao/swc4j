@@ -700,21 +700,85 @@ impl<'a> Symbols<'a> {
         let entry = self.shape(Shape::tuple([Some(Type::Any), Some(Type::Any)]));
         let expected = self.shape(Shape::array(Some(entry)));
         let entries = self.initializer(block, expr, Some(Some(expected)))?;
+        if entries.is_nullish() {
+          return Some(self.map_type(Some(Type::Unknown), Some(Type::Unknown)));
+        }
         let entry = self.element(&entries)?;
+        if entry.is_never() {
+          return Some(self.map_type(Some(Type::Unknown), Some(Type::Unknown)));
+        }
         let [key, value] = ["0", "1"].map(|index| {
           let ty = self.member(&entry, &index.into())?.widen();
           has_one_base(&ty).then_some(ty)
         });
         Some(self.map_type(key, value))
       }
-      ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Any)))),
+      ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Unknown)))),
       ("Set", Some([element]), _) => Some(self.shape(Shape::set(element.clone()))),
       ("Set", None, [ExprOrSpread { spread: None, expr }]) => {
-        let element = self.element_type(block, expr);
+        let items = self.expression_type(block, expr)?;
+        let element = if items.is_nullish() {
+          Some(Type::Unknown)
+        } else {
+          self.element(&items)
+        };
         Some(self.shape(Shape::set(element)))
       }
-      _ => None,
+      _ => self.library_instance(block, name, args, types.as_deref()),
     }
+  }
+
+  /// Use the declarations for constructors without special inference rules.
+  fn library_instance(
+    &mut self,
+    block: usize,
+    name: &str,
+    args: &'a [ExprOrSpread],
+    types: Option<&[Option<Type>]>,
+  ) -> Option<Type> {
+    let signatures = self.signatures_of(&Type::Global(name.into()), SignatureKind::Construct)?;
+    for function in signatures {
+      let signature = self.inference.functions[function].clone();
+      let required = signature
+        .params
+        .iter()
+        .filter(|param| !param.is_optional && !param.is_rest)
+        .count();
+      if args.len() < required
+        || (args.len() > signature.params.len() && !signature.params.last().is_some_and(|param| param.is_rest))
+      {
+        continue;
+      }
+      let scope = if let Some(params) = signature.type_params {
+        let inferred;
+        let types = match types {
+          Some(types) => types,
+          None => {
+            inferred =
+              self.constructor_arguments(block, Some(args), signature.block, signature.params.clone(), params)?;
+            &inferred
+          }
+        };
+        self.apply(signature.block, params, types)
+      } else {
+        if types.is_some() {
+          continue;
+        }
+        signature.block
+      };
+      if signature.params.iter().zip(args).any(|(param, arg)| {
+        if param.is_rest || arg.spread.is_some() {
+          return false;
+        }
+        let expected = param.annotation.and_then(|annotation| self.type_of(scope, annotation));
+        let actual = self.expression_type(block, &arg.expr);
+        matches!((actual,expected),(Some(actual),Some(expected)) if self.is_assignable(&actual,&expected)==Some(false))
+      }) {
+        continue;
+      }
+      return self.type_of(scope, signature.annotation?);
+    }
+    None
   }
 
   /// The type of a member that each function or each constructor has.

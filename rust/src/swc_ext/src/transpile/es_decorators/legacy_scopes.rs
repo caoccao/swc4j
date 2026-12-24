@@ -18,8 +18,8 @@
 //! What the code of legacy decorators uses of the function around it.
 //!
 //! The decorators of a member can use the names that only exist in the class: its private names, and the name of a class
-//! expression, which is a constant. Direct eval needs a lexical binding in the surrounding function (see `LegacyCalls`).
-//! For a static block, thunks supply the surrounding `this` and `arguments`.
+//! expression, which is a constant. An arrow created in a computed key can capture the private environment and the
+//! lexical bindings of the surrounding function together. For a static block, thunks supply `this` and `arguments`.
 //!
 //! ```js
 //! const C = class X { @(() => f(this, X)) x; };

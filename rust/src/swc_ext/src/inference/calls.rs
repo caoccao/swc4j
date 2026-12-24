@@ -94,11 +94,10 @@ impl<'a> Symbols<'a> {
       return None;
     };
     let ty = if let Expr::Member(member) = callee.unwrap_parens()
-      && member.prop.is_ident_with("bind")
-      && call.args.iter().all(|arg| arg.spread.is_none())
+      && (member.prop.is_ident_with("bind") || member.prop.is_computed())
     {
       let (receiver, method) = self.member_expression(block, callee)?;
-      if let Some(bound) = self.bound_type(&receiver, &method, call.args.len().saturating_sub(1)) {
+      if let Some(bound) = self.bound_type(block, &receiver, &method, &call.args) {
         return Some(bound);
       }
       method
@@ -140,40 +139,69 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Binding the standard method preserves call and construct signatures, minus the arguments already supplied.
-  fn bound_type(&mut self, receiver: &Type, method: &Type, count: usize) -> Option<Type> {
+  /// Binding only the receiver preserves its type unless an explicit this parameter has to be removed.
+  /// Partial application infers the remaining parameters from the final overload.
+  pub(super) fn bound_type(
+    &mut self,
+    block: usize,
+    receiver: &Type,
+    method: &Type,
+    args: &'a [ExprOrSpread],
+  ) -> Option<Type> {
     let calls = self.signatures_of(receiver, SignatureKind::Call)?;
-    let constructs = self.signatures_of(receiver, SignatureKind::Construct)?;
-    let kind = if !calls.is_empty() {
-      SignatureKind::Call
-    } else if !constructs.is_empty() {
-      SignatureKind::Construct
+    let (kind, functions) = if calls.is_empty() {
+      (
+        SignatureKind::Construct,
+        self.signatures_of(receiver, SignatureKind::Construct)?,
+      )
     } else {
-      return None;
+      (SignatureKind::Call, calls)
     };
+    let function = *functions.last()?;
     if *method != self.function_member(&"bind".into(), kind)? {
       return None;
     }
-    let mut bind = |functions: Vec<usize>| {
-      functions
-        .into_iter()
-        .filter_map(|function| {
-          let mut signature = self.inference.functions[function].clone();
-          let fixed = signature.params.iter().take_while(|param| !param.is_rest).count();
-          if count > fixed && fixed == signature.params.len() {
-            return None;
-          }
-          signature.params.drain(..count.min(fixed));
-          signature.receiver = None;
-          Some(self.inference.add_signature(signature))
-        })
-        .collect()
-    };
-    let shape = Shape {
-      calls: bind(calls),
-      constructs: bind(constructs),
-      ..Shape::object()
-    };
+    let mut count = 0;
+    for arg in args {
+      if arg.spread.is_some() {
+        let Type::Object(scope) = self.expression_type(block, &arg.expr)? else {
+          return None;
+        };
+        let elements = self.list_elements(scope)?;
+        if elements
+          .iter()
+          .any(|element| element.kind != super::lists::ElementKind::Required)
+        {
+          return None;
+        }
+        count += elements.len();
+      } else {
+        count += 1;
+      }
+    }
+    let count = count.saturating_sub(1);
+    if count == 0 && self.inference.functions[function].receiver.is_none() {
+      return Some(receiver.clone());
+    }
+    let function = self.base_signature(function)?;
+    let mut signature = self.inference.functions[function].clone();
+    let fixed = signature.params.iter().take_while(|param| !param.is_rest).count();
+    signature.params.drain(..count.min(fixed));
+    if count > fixed {
+      let rest = signature.params.first_mut()?;
+      let ty = match rest.bound_rest.take() {
+        Some(ty) => ty,
+        None => self.type_of(signature.block, rest.annotation?)?,
+      };
+      rest.bound_rest = Some(self.rest(&ty, count - fixed)?);
+    }
+    signature.receiver = None;
+    let bound = self.inference.add_signature(signature);
+    let mut shape = Shape::object();
+    match kind {
+      SignatureKind::Call => shape.calls.push(bound),
+      SignatureKind::Construct => shape.constructs.push(bound),
+    }
     Some(self.shape(shape))
   }
 

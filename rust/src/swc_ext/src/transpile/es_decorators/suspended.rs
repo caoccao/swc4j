@@ -62,7 +62,7 @@ use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::class::{method, private_ident, wrap};
-use super::expressions::{Name, assign, names_value, sequence, static_block, this, without_name};
+use super::expressions::{Name, assign, declare, names_value, sequence, static_block, this, without_name};
 use super::scan::{anonymous_class, mentions};
 use super::statics::{PrivateStatics, evaluated_in_key};
 use super::transform::Classes;
@@ -314,40 +314,30 @@ fn member_key(member: &ClassMember) -> Option<&PropName> {
   }
 }
 
-/// `{ get C() { return value; }, set C(_value) { throw new TypeError("Assignment to constant variable."); } }`
+/// Use actual lexical failures. A script can replace even the global error constructors.
 pub(super) fn constant_object(name: &Ident, value: &Ident) -> Expr {
   let read = Expr::from(value.clone()).into_return_stmt().into();
-  let write = throw("TypeError", "Assignment to constant variable.");
-  accessors(&name.sym, read, write)
+  let constant = private_ident("_constant");
+  let write = vec![
+    declare(VarDeclKind::Const, [(constant.clone(), Some(0.into()))]),
+    assign(constant, 1.into()).into_stmt(),
+  ];
+  accessors(&name.sym, vec![read], write)
 }
 
 /// An object whose accessor fails like a class before its evaluation ends.
 fn uninitialized_object(name: &Ident, property: &Atom) -> Expr {
-  let message = format!("Cannot access '{}' before initialization", name.sym);
-  let [read, write] = [(); 2].map(|_| throw("ReferenceError", &message));
+  let [read, write] = [(); 2].map(|_| {
+    let binding = private_ident(&name.sym);
+    vec![declare(VarDeclKind::Let, [(binding.clone(), Some(binding.into()))])]
+  });
   accessors(property, read, write)
 }
 
-/// `throw new Error("message");`
-fn throw(name: &str, message: &str) -> Stmt {
-  let error = NewExpr {
-    span: DUMMY_SP,
-    callee: Box::new(Ident::new(name.into(), DUMMY_SP, super::helpers::UsedHelpers::context()).into()),
-    args: Some(vec![Expr::from(Str::from(message)).as_arg()]),
-    ..Default::default()
-  };
-  ThrowStmt {
-    span: DUMMY_SP,
-    arg: Box::new(error.into()),
-  }
-  .into()
-}
-
 /// `{ get name() { read }, set name(_value) { write } }`
-fn accessors(name: &Atom, read: Stmt, write: Stmt) -> Expr {
+fn accessors(name: &Atom, read: Vec<Stmt>, write: Vec<Stmt>) -> Expr {
   let key = PropName::Ident(name.clone().into());
-  let function = |params: Vec<Param>, stmt: Stmt| {
-    let stmts = vec![stmt];
+  let function = |params: Vec<Param>, stmts| {
     Box::new(Function {
       params,
       body: Some(FunctionBody { span: DUMMY_SP, stmts }),

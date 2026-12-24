@@ -266,6 +266,42 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// An empty key selects only index signatures shared by every union alternative. An intersection
+  /// instead combines all declarations of the same key, including those of a boxed primitive.
+  pub(super) fn never_index(&mut self, object: &Type) -> Option<Type> {
+    let mut common: Option<Indexes<'a>> = None;
+    for member in object.members() {
+      let (ty, extra) = match member.plain() {
+        Type::Any => return Some(Type::Any),
+        Type::Unknown | Type::Enum(_) => return Some(Type::never()),
+        ty if ty.is_nullish() => return Some(Type::never()),
+        Type::Branded(primitive, scope) => (&**primitive, Some(*scope)),
+        ty => (ty, None),
+      };
+      let scope = self.object_of(ty)?;
+      self.read_enum(scope);
+      let mut indexes = self.indexes(scope)?;
+      if let Some(scope) = extra {
+        indexes.intersect(&self.indexes(scope)?);
+      }
+      if let Some(previous) = common {
+        let mut shared = Indexes::default();
+        for (key, field) in previous.iter() {
+          if let Some((_, other)) = indexes.iter().find(|(other, _)| key.is_same(other)) {
+            shared.insert(&key, field.clone().or(other.clone()));
+          }
+        }
+        indexes = shared;
+      }
+      common = Some(indexes);
+    }
+    match self.applicable_type(&common.unwrap_or_default(), &Type::never()) {
+      Property::Known(ty) => Some(ty),
+      Property::Missing => Some(Type::never()),
+      Property::Unknown => None,
+    }
+  }
+
   /// The type that the index signatures of an object give a property with such a key.
   pub(super) fn index_type(&mut self, scope: usize, key: &Type) -> Property {
     match self.indexes(scope) {

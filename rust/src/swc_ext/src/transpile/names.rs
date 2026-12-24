@@ -86,7 +86,6 @@ impl Visit for HostNames {
           | "globalThis"
           | "Promise"
           | "Proxy"
-          | "ReferenceError"
           | "Reflect"
           | "SyntaxError"
           | "Symbol"
@@ -638,7 +637,7 @@ impl VisitMut for HelperGlobals<'_> {
         *expr = *Expr::undefined(DUMMY_SP);
         return;
       }
-      "Map" | "Symbol" | "ReferenceError" | "Error" | "TypeError" | "BigInt" | "Proxy" => {
+      "Map" | "Symbol" | "Error" | "TypeError" | "BigInt" | "Proxy" => {
         if self.conflicts.insert(id.sym.clone()) {
           swc_common::errors::HANDLER.with(|handler| {
             handler

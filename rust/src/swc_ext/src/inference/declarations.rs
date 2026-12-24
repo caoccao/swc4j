@@ -158,6 +158,9 @@ impl<'a> FunctionBody<'a> {
 
 #[derive(Clone)]
 pub(crate) struct Parameter<'a> {
+  pub initializer: Option<&'a Expr>,
+  /// The remainder of a tuple after partial application.
+  pub bound_rest: Option<Type>,
   pub name: Option<Atom>,
   pub annotation: Option<&'a TsType>,
   pub is_optional: bool,
@@ -174,6 +177,8 @@ impl<'a> Parameter<'a> {
     Self {
       name: name.map(|id| id.sym.clone()),
       annotation: pattern_annotation(pat),
+      initializer: pat.as_assign().map(|assign| &*assign.right),
+      bound_rest: None,
       is_optional,
       is_rest: pat.is_rest(),
     }
@@ -192,6 +197,11 @@ impl<'a> Parameter<'a> {
     Self {
       name: id.map(|id| id.sym.clone()),
       annotation: annotation.map(|annotation| &*annotation.type_ann),
+      initializer: param
+        .as_ts_param_prop()
+        .and_then(|param| param.param.as_assign())
+        .map(|assign| &*assign.right),
+      bound_rest: None,
       is_optional,
       is_rest: false,
     }
@@ -207,6 +217,8 @@ impl<'a> Parameter<'a> {
     Self {
       name: id.map(|id| id.sym.clone()),
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
+      initializer: None,
+      bound_rest: None,
       is_optional: id.is_some_and(|id| id.optional),
       is_rest: param.is_rest(),
     }
@@ -218,6 +230,8 @@ pub(crate) struct Signature<'a> {
   pub block: usize,
   /// A generic constructor returns an instance with the type arguments of the call.
   pub class: Option<usize>,
+  /// An implicit constructor forwards to this base signature once its own type arguments are known.
+  pub inherited: Option<usize>,
   pub annotation: Option<&'a TsType>,
   pub body: Option<FunctionBody<'a>>,
   /// Whether only a class that extends the object can call it.
@@ -549,6 +563,10 @@ impl<'a> Shape<'a> {
     match self.names.get_mut(&name) {
       // The setter of an accessor does not hide the type of its getter.
       Some(_) if field.is_setter() => {}
+      Some(known @ (Field::Assigned(..) | Field::Union(_))) if matches!(field, Field::Assigned(..)) => {
+        let first = std::mem::replace(known, Field::Known(None));
+        *known = first.or(field);
+      }
       Some(Field::Overloads(fields)) if field.is_method() => fields.push(field),
       Some(known) if known.is_method() && field.is_method() => {
         let first = std::mem::replace(known, Field::Known(None));
@@ -639,6 +657,8 @@ pub(crate) struct AliasOrigin {
 pub(crate) struct Inference<'a> {
   /// Interfaces added to this file's view of the standard library.
   pub augmentations: HashMap<Atom, Vec<(usize, &'a TsInterfaceDecl)>>,
+  /// Only global functions and var declarations are properties of the global object.
+  pub global_properties: HashSet<Atom>,
   pub global_scope: Option<usize>,
   pub classes: HashMap<usize, (usize, &'a Class)>,
   pub bindings: HashMap<Id, Binding<'a>>,
@@ -1727,6 +1747,9 @@ impl<'a> Symbols<'a> {
         }
         return ty.map_or(Property::Unknown, Property::Known);
       }
+      if let Some(array) = self.augmented_list(scope) {
+        scopes.push(array);
+      }
       is_callable |= self.inference.is_callable(scope);
       let Some(shape) = self.inference.shapes.get(&scope) else {
         is_closed = false;
@@ -2015,7 +2038,13 @@ impl<'a> Symbols<'a> {
       }
       Field::Parameter(block, param) => {
         let id = parameter_name(param)?;
-        optional(self.type_of(block, &id.type_ann.as_ref()?.type_ann), id.optional)
+        let ty = match &id.type_ann {
+          Some(annotation) => self.type_of(block, &annotation.type_ann),
+          None => self
+            .expression_type(block, &param.param.as_assign()?.right)
+            .map(Type::widen),
+        };
+        optional(ty, id.optional)
       }
       Field::Property(scope, name, is_optional) => {
         let ty = self.property(scope, &name);
@@ -2199,6 +2228,19 @@ impl<'a> Symbols<'a> {
       }
     }
     members
+  }
+
+  /// Use the same values for constant substitution and type inference, including implicit increments.
+  pub(crate) fn enum_literal(&mut self, scope: usize, name: &Atom) -> Option<Expr> {
+    self.read_enum(scope);
+    let Field::Known(Some(Type::Literal(value, _))) = self.inference.shapes.get(&scope)?.names.get(name)? else {
+      return None;
+    };
+    match value {
+      Literal::Number(value) if value.0.is_finite() => Some(value.0.into()),
+      Literal::String(text) => Some(Str::from(text.clone()).into()),
+      _ => None,
+    }
   }
 
   pub(super) fn read_enum(&mut self, scope: usize) {

@@ -2932,6 +2932,242 @@ fn test_aliases_of_decorated_classes() {
   }
 }
 
+#[test]
+fn test_aliases_of_constant_enums_and_globals() {
+  let options = TranspileOptions {
+    module_kind: Some(ModuleKind::Cjs),
+    ..Default::default()
+  };
+  for code in [
+    "declare const enum E { A=42 }; import V=E; import W=V.A; export=W",
+    "declare const enum E { A=42 }; namespace M{export import V=E}; export=M.V.A",
+    "namespace N {export const enum E {A=42}}; import V=N.E; export=V['A']",
+  ] {
+    let js = transpile_with(code, &options);
+    assert!(
+      !js.contains("E") && js.contains("42") && js.contains("module.exports"),
+      "{code}\n{js}"
+    );
+  }
+  let js = transpile_with("declare const enum E { A=42 }; import V=E; export=V.B", &options);
+  assert!(
+    js.contains("Cannot resolve const enum member") && js.contains("file:///a.ts:1:"),
+    "{js}"
+  );
+  let js = transpile_with("declare global { interface Date {tag:1} }; export=Date", &options);
+  assert!(js.contains("module.exports = Date;"), "{js}");
+}
+
+#[test]
+fn test_alias_keys_of_merged_declarations_and_signatures() {
+  for (decl, source, target, expected) in [
+    (
+      "namespace global { export const tag=1 }; declare global { var hello: number };",
+      "'tag'",
+      "keyof typeof globalThis",
+      false,
+    ),
+    (
+      "declare global { var hello: number }; namespace global { export interface Date {tag:1} };",
+      "'tag'",
+      "keyof Date",
+      false,
+    ),
+    (
+      "declare global { const p: number };",
+      "'p'",
+      "keyof typeof globalThis",
+      false,
+    ),
+    (
+      "declare global { class p {} };",
+      "'p'",
+      "keyof typeof globalThis",
+      false,
+    ),
+    (
+      "declare global { enum prop { A } };",
+      "'prop'",
+      "keyof typeof globalThis",
+      false,
+    ),
+    ("", "'Intl'", "keyof typeof globalThis", true),
+    (
+      "declare global { namespace Reflect { const p: 1 } };",
+      "'p'",
+      "keyof typeof Reflect",
+      true,
+    ),
+    (
+      "declare global { interface Array<T> { extra: 1 } };",
+      "'extra'",
+      "keyof (number[])",
+      true,
+    ),
+    (
+      "declare global { interface ReadonlyArray<T> { extra: 1 } };",
+      "(readonly number[])",
+      "{extra:1}",
+      true,
+    ),
+    (
+      "declare global { interface Object { extra: 1 } };",
+      "({a:1})",
+      "{extra:1}",
+      true,
+    ),
+    (
+      "declare global { interface Object { extra: 1 } };",
+      "(number)",
+      "{extra:1}",
+      true,
+    ),
+    (
+      "namespace A { export const tag = 1 }; namespace N { export import tag = A.tag };",
+      "'tag'",
+      "keyof typeof N",
+      true,
+    ),
+    (
+      "enum A {a=1}; namespace A{export import y=A.a};",
+      "'y'",
+      "keyof typeof A",
+      true,
+    ),
+    ("function f() {}; if (true) f.tag = 1;", "'tag'", "keyof typeof f", true),
+    ("function f() {}; f.a = f.b = 1;", "'b'", "keyof typeof f", true),
+    (
+      "function f() {}; const key = 'tag'; f[key] = 1;",
+      "'tag'",
+      "keyof typeof f",
+      true,
+    ),
+    (
+      "function f(){}; const a=Symbol(); f[a]=1;",
+      "typeof a",
+      "keyof typeof f",
+      true,
+    ),
+    ("function f(){}; f[1]=42;", "'1'", "keyof typeof f", false),
+    ("function f(){}; f[1]=42;", "1", "keyof typeof f", true),
+    (
+      "function A() {}; A.tag = 1; A.tag = 'two';",
+      "typeof A",
+      "{tag:string}",
+      false,
+    ),
+    (
+      "function g() {}; g.tag = 'two'; g.tag = 1;",
+      "typeof g",
+      "{tag: number}",
+      false,
+    ),
+    ("class A {private static tag=1};", "typeof A", "{tag:unknown}", false),
+    (
+      "class A {private static tag=1} class B {private static tag=1};",
+      "typeof A",
+      "typeof B",
+      false,
+    ),
+    (
+      "class B {protected static tag=1} class A extends B {};",
+      "typeof A",
+      "typeof B",
+      true,
+    ),
+    (
+      "class D {constructor(x=1){}};",
+      "typeof D",
+      "new(x: string)=>any",
+      false,
+    ),
+    (
+      "class D {constructor(public x=1){}};",
+      "typeof D",
+      "new(x: string)=>any",
+      false,
+    ),
+    (
+      "class A<T=string>{value!:T};",
+      "InstanceType<typeof A>",
+      "{value:string}",
+      false,
+    ),
+    (
+      "class A<T extends number = 1>{value!:T};",
+      "InstanceType<typeof A>",
+      "{value:1}",
+      false,
+    ),
+    ("", "(()=>void)", "(...a:[]|[number])=>void", true),
+    ("", "((...a:[number]|[number,string])=>void)", "()=>void", true),
+    ("", "(Date | string[])[never]", "never", true),
+    ("", "(number[] | { [k: string]: string })[never]", "never", true),
+    (
+      "function g(...a:[number,string]){};const f=g.bind(null,1);",
+      "Parameters<typeof f>",
+      "[string]",
+      true,
+    ),
+    (
+      "function g(...args: [number, string]) {}; const f = g.bind(null, 1, 's');",
+      "typeof f",
+      "() => void",
+      true,
+    ),
+    (
+      "function g(...args: [number, ...string[]]) {}; const f = g.bind(null, 1);",
+      "typeof f",
+      "(x:number) => void",
+      false,
+    ),
+    (
+      "function g(x: string): 1; function g(x: number): 2; function g(x: unknown) { return typeof x === 'string' ? 1 : 2 }; const f = g.bind(null, 1);",
+      "typeof f",
+      "() => 1",
+      false,
+    ),
+    ("const f = Array.from.bind(null, [1]);", "typeof f", "() => void", false),
+    (
+      "function g() {}; g.tag = 1; const f = g.bind(null);",
+      "'tag'",
+      "keyof typeof f",
+      true,
+    ),
+    (
+      "class A {static tag = 1}; const f=A.bind(null);",
+      "'tag'",
+      "keyof typeof f",
+      true,
+    ),
+    ("const g = new Set();", "typeof g", "Set<number>", false),
+    ("const g = new Map([]);", "typeof g", "Map<number,number>", false),
+    ("class A<T=string>{value!:T};", "A", "{value:string}", true),
+    (
+      "class A {protected static tag=1}; class B {protected static tag=1};",
+      "typeof A",
+      "typeof B",
+      false,
+    ),
+    ("function f(){}; f.a=1; f.a='s';", "typeof f", "{a:string|number}", true),
+    ("", "(number[]|string[])[never]", "never", false),
+    ("const g=new Set<number>();", "typeof g", "Set<number>", true),
+    ("const g=new Map();", "typeof g", "Map<number,number>", true),
+    (
+      "function g(...a:[number,string?]){}; const f=g.bind(null,1);",
+      "Parameters<typeof f>",
+      "[string?]",
+      true,
+    ),
+  ] {
+    assert_eq!(
+      expected,
+      is_assignable(decl, source, target),
+      "{decl} {source} extends {target}"
+    );
+  }
+}
+
 /// Whether `A extends B` holds, for which there must be a definite answer.
 fn is_assignable(declarations: &str, source: &str, target: &str) -> bool {
   let js = export(

@@ -642,6 +642,7 @@ fn run_passes(
     )
   });
   let crate::symbols::ResolvedNames {
+    constants,
     types,
     merged_types,
     properties,
@@ -652,6 +653,9 @@ fn run_passes(
   } else {
     Default::default()
   };
+  if has_assignments {
+    cjs::inline_constants(module, &constants, source)?;
+  }
   if !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
       aliases: Default::default(),
@@ -720,7 +724,7 @@ fn run_passes(
     }
   }
   let mut references = if kind == ModuleKind::Cjs {
-    cjs::lower_assignments(module, unresolved, &object, &owns, &source.text)
+    cjs::lower_assignments(module, unresolved, &object, &owns, &constants, &source.text)
   } else {
     Default::default()
   };

@@ -159,8 +159,16 @@ function _readName(read, globalName) {
   try {
     return read();
   } catch (error) {
-    if (!(error instanceof ReferenceError) || (globalThis !== void 0 && globalName in globalThis)) {
+    if (globalThis !== void 0 && globalName in globalThis) {
       throw error;
+    }
+    // A script can replace the global ReferenceError binding. Use an intrinsic lexical error instead.
+    try {
+      let missing = missing;
+    } catch (reference) {
+      if (!(error instanceof reference.constructor)) {
+        throw error;
+      }
     }
   }
 }

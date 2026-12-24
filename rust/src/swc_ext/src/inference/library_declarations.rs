@@ -50,7 +50,7 @@ struct Source {
 static SOURCES: LazyLock<HashMap<&'static str, Source>> = LazyLock::new(sources);
 
 /// The names that only stand for values.
-const NAMESPACES: &[&str] = &["Reflect", "globalThis"];
+const NAMESPACES: &[&str] = &["Intl", "Reflect", "globalThis"];
 
 fn sources() -> HashMap<&'static str, Source> {
   let mut sources = HashMap::new();
@@ -193,7 +193,7 @@ pub(super) fn is_namespace(name: &str) -> bool {
 /// The name of the type that a global value has, e.g. `DateConstructor` for `Date`.
 pub(super) fn type_of_value(name: &str) -> Option<Atom> {
   match name {
-    "Atomics" | "JSON" | "Math" | "Reflect" | "globalThis" => Some(name.into()),
+    "Atomics" | "JSON" | "Math" | "Intl" | "Reflect" | "globalThis" => Some(name.into()),
     name => {
       let constructor = format!("{name}Constructor");
       let is_value = !matches!(name, "AsyncGeneratorFunction" | "GeneratorFunction") && is_declared(&constructor);

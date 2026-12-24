@@ -32,7 +32,7 @@ pub(super) struct Around {
   pub stmts: Vec<Stmt>,
 }
 
-fn use_strict() -> Stmt {
+pub(super) fn use_strict() -> Stmt {
   let directive = Str {
     span: DUMMY_SP,
     value: "use strict".into(),

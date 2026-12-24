@@ -110,6 +110,80 @@ pub(crate) fn is_library_alias(name: &str) -> bool {
   )
 }
 
+/// A global interface declaration merges with the library value of the same name.
+pub(crate) fn library_has_value(name: &str) -> bool {
+  type_of_value(name).is_some() || is_global_name(name)
+}
+
+/// Names that the ES2022 library declares only in the type space.
+pub(crate) fn library_type_only(namespace: &str, name: &str) -> bool {
+  match namespace {
+    "globalThis" => (is_declared(name) || is_library_alias(name)) && type_of_value(name).is_none(),
+    "Intl" => matches!(
+      name,
+      "CollatorConstructor"
+        | "CollatorOptions"
+        | "DateTimeFormatConstructor"
+        | "DateTimeFormatOptions"
+        | "DateTimeFormatPart"
+        | "DateTimeFormatPartTypes"
+        | "DateTimeFormatPartTypesRegistry"
+        | "DateTimeRangeFormatPart"
+        | "DisplayNamesFallback"
+        | "DisplayNamesLanguageDisplay"
+        | "DisplayNamesOptions"
+        | "DisplayNamesType"
+        | "LDMLPluralRule"
+        | "ListFormatLocaleMatcher"
+        | "ListFormatOptions"
+        | "ListFormatStyle"
+        | "ListFormatType"
+        | "LocaleCollationCaseFirst"
+        | "LocaleHourCycleKey"
+        | "LocaleOptions"
+        | "LocalesArgument"
+        | "NumberFormatConstructor"
+        | "NumberFormatOptions"
+        | "NumberFormatOptionsCurrencyDisplay"
+        | "NumberFormatOptionsCurrencyDisplayRegistry"
+        | "NumberFormatOptionsSignDisplay"
+        | "NumberFormatOptionsSignDisplayRegistry"
+        | "NumberFormatOptionsStyle"
+        | "NumberFormatOptionsStyleRegistry"
+        | "NumberFormatOptionsUseGrouping"
+        | "NumberFormatOptionsUseGroupingRegistry"
+        | "NumberFormatPart"
+        | "NumberFormatPartTypeRegistry"
+        | "NumberFormatPartTypes"
+        | "PluralRuleType"
+        | "PluralRulesConstructor"
+        | "PluralRulesOptions"
+        | "RelativeTimeFormatLocaleMatcher"
+        | "RelativeTimeFormatNumeric"
+        | "RelativeTimeFormatOptions"
+        | "RelativeTimeFormatPart"
+        | "RelativeTimeFormatStyle"
+        | "RelativeTimeFormatUnit"
+        | "RelativeTimeFormatUnitSingular"
+        | "ResolvedCollatorOptions"
+        | "ResolvedDateTimeFormatOptions"
+        | "ResolvedDisplayNamesOptions"
+        | "ResolvedListFormatOptions"
+        | "ResolvedNumberFormatOptions"
+        | "ResolvedNumberFormatOptionsUseGrouping"
+        | "ResolvedPluralRulesOptions"
+        | "ResolvedRelativeTimeFormatOptions"
+        | "ResolvedSegmenterOptions"
+        | "SegmentData"
+        | "SegmentIterator"
+        | "SegmenterOptions"
+        | "Segments"
+        | "UnicodeBCP47LocaleIdentifier"
+    ),
+    _ => false,
+  }
+}
+
 /// Whether the declaration of a type has a signature of a kind.
 fn has_signature(name: &str, kind: SignatureKind) -> bool {
   match declaration(name) {
@@ -156,7 +230,7 @@ pub(super) fn global(name: &str) -> Option<Type> {
     "undefined" => Some(Type::Literal(Literal::Undefined, Origin::Fresh)),
     // The type of this function belongs to the library for browsers.
     "structuredClone" => Some(Type::Global(name.into())),
-    name => (type_of_value(name).is_some() || is_global_name(name)).then(|| Type::Global(name.into())),
+    name => library_has_value(name).then(|| Type::Global(name.into())),
   }
 }
 
@@ -168,7 +242,7 @@ impl<'a> Symbols<'a> {
         .inference
         .augmentations
         .get(&id.sym)
-        .is_some_and(|items| items.iter().any(|(_, item)| item.id.ctxt == id.ctxt))
+        .is_some_and(|items| self.is_unresolved(id) || items.iter().any(|(_, item)| item.id.ctxt == id.ctxt))
   }
 
   /// The scope around the declarations of the library.
@@ -287,6 +361,14 @@ impl<'a> Symbols<'a> {
       ..Shape::object()
     };
     self.inference.add_members(&mut shape, block, &interface.body.body);
+    if is_namespace(&library.name)
+      && library.name != "globalThis"
+      && let Some(global) = self.inference.global_scope
+      && let Some(namespace) = self.object(&(global, library.name.clone()))
+      && let Some(extra) = self.inference.shapes.get(&namespace)
+    {
+      shape.names.extend(extra.names.clone());
+    }
     if library.name == "globalThis" {
       for name in global_values() {
         shape.names.insert(name.into(), Field::Known(global(name)));
@@ -334,6 +416,19 @@ impl<'a> Symbols<'a> {
       }
       None => Some(Type::Library(library)),
     }
+  }
+
+  /// Lists use a compact shape. Consult the merged interface when a program extends it.
+  pub(super) fn augmented_list(&mut self, scope: usize) -> Option<usize> {
+    let shape = self.inference.shapes.get(&scope)?;
+    if !shape.is_list() {
+      return None;
+    }
+    let name = if shape.is_readonly { "ReadonlyArray" } else { "Array" };
+    self.inference.augmentations.get(&Atom::from(name))?;
+    let element = self.element(&Type::Object(scope));
+    let library = self.library_interface(name, &[element])?;
+    self.library_object(&library)
   }
 
   /// The type of the library that describes a map or a set.

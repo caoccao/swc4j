@@ -253,6 +253,48 @@ impl Visit for Mentions {
   }
 }
 
+/// A nested class introduces private bindings for its body, but not for its heritage expression.
+/// Direct eval can refer to any private name still in scope, even if it occurs only in a string.
+pub(super) struct PrivateReferences {
+  visible: HashSet<Atom>,
+  found: bool,
+}
+
+impl PrivateReferences {
+  pub fn uses(expr: &Expr, names: &HashSet<Atom>) -> bool {
+    let mut refs = Self {
+      visible: names.clone(),
+      found: false,
+    };
+    expr.visit_with(&mut refs);
+    refs.found
+  }
+}
+
+impl Visit for PrivateReferences {
+  noop_visit_type!();
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    self.found |= is_direct_eval(call) && !self.visible.is_empty();
+    call.visit_children_with(self);
+  }
+
+  fn visit_class(&mut self, class: &Class) {
+    class.decorators.visit_with(self);
+    class.super_class.visit_with(self);
+    let shadowed: Vec<_> = declared_private_names(class)
+      .into_iter()
+      .filter(|name| self.visible.remove(name))
+      .collect();
+    class.body.visit_with(self);
+    self.visible.extend(shadowed);
+  }
+
+  fn visit_private_name(&mut self, name: &PrivateName) {
+    self.found |= self.visible.contains(&name.name);
+  }
+}
+
 /// The private names that some code uses or declares.
 #[derive(Default)]
 pub(super) struct PrivateNames(pub HashSet<Atom>);

@@ -113,7 +113,16 @@ impl<'a> Symbols<'a> {
         let base = self.base(scope, 0)?;
         let inherited =
           self.declaration(|symbols| symbols.signatures_of(&Type::Object(base), SignatureKind::Construct))?;
-        signatures.extend(inherited.into_iter().map(|id| self.inference.functions[id].clone()));
+        for id in inherited {
+          let mut signature = self.inference.functions[id].clone();
+          signature.inherited = Some(id);
+          signature.block = block;
+          if class.type_params.is_none() {
+            signature.block = self.constructor_scope(scope, block, id)?;
+            signature.inherited = None;
+          }
+          signatures.push(signature);
+        }
       }
     } else {
       for constructor in constructors {
@@ -145,6 +154,31 @@ impl<'a> Symbols<'a> {
       .collect();
     self.inference.shapes.get_mut(&scope)?.constructs.clone_from(&functions);
     Some(functions)
+  }
+
+  /// Resolve each extends clause in the derived scope and bind its arguments in the base scope.
+  fn constructor_scope(&mut self, mut class: usize, mut block: usize, mut base: usize) -> Option<usize> {
+    loop {
+      let signature = &self.inference.functions[base];
+      let (parent, params, inherited, owner) = (
+        signature.block,
+        signature.type_params,
+        signature.inherited,
+        signature.class,
+      );
+      let Some(params) = params else { return Some(parent) };
+      let (_, decl) = *self.inference.classes.get(&class)?;
+      let args = decl
+        .super_type_params
+        .iter()
+        .flat_map(|args| &args.params)
+        .map(|arg| self.type_of(block, arg))
+        .collect::<Vec<_>>();
+      block = self.apply(parent, params, &args);
+      let Some(next) = inherited else { return Some(block) };
+      class = owner?;
+      base = next;
+    }
   }
 
   /// The signatures that a value of a type has, if all of them are known.
@@ -239,6 +273,32 @@ impl<'a> Symbols<'a> {
       {
         return Some(true);
       }
+      // Erasure would also erase a constraint on a direct constructor parameter. No instantiation
+      // of that parameter can accept an argument outside its constraint.
+      let from = self.inference.functions[*signature].clone();
+      let to = self.inference.functions[*expected].clone();
+      if from.class.is_some()
+        && to.type_params.is_none()
+        && let Some(params) = from.type_params
+      {
+        for (param, required) in from.params.iter().zip(&to.params) {
+          if !param.is_rest
+            && !required.is_rest
+            && let Some(TsType::TsTypeRef(reference)) = param.annotation
+            && let Some(name) = reference.type_name.as_ident()
+            && let Some(constraint) = params
+              .params
+              .iter()
+              .find(|ty| ty.name.to_id() == name.to_id())
+              .and_then(|ty| ty.constraint.as_deref())
+            && let Some(limit) = self.type_of(from.block, constraint)
+            && let Some(argument) = self.parameter_type(&to, required)
+            && self.is_assignable(&argument, &limit) == Some(false)
+          {
+            return Some(false);
+          }
+        }
+      }
       // If not even `any` fits, nothing does.
       let functions = [signature, expected].map(|function| self.erased_signature(*function));
       let result = self.is_assignable_signature(functions[0]?, functions[1]?, None);
@@ -264,7 +324,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// A signature with the constraints of its type parameters instead of them, which `infer` compares with.
-  fn base_signature(&mut self, function: usize) -> Option<usize> {
+  pub(super) fn base_signature(&mut self, function: usize) -> Option<usize> {
     self.applied_signature(function, |symbols, scope, param| match &param.constraint {
       Some(constraint) => symbols.type_of(scope, constraint),
       None => Some(Type::Unknown),
@@ -310,6 +370,10 @@ impl<'a> Symbols<'a> {
       }
       self.bind_type(scope, param.name.to_id(), ty);
     }
+    let scope = match (signature.class, signature.inherited) {
+      (Some(class), Some(base)) => self.constructor_scope(class, scope, base)?,
+      _ => scope,
+    };
     let result = signature.class.map(|class| self.instance(class, args));
     Some(self.inference.add_signature(Signature {
       block: scope,
@@ -353,7 +417,7 @@ impl<'a> Symbols<'a> {
   /// A rest parameter with several possible tuples is a choice of argument lists, not an array of their elements.
   fn rest_union(&mut self, signature: &Signature<'a>) -> Option<Type> {
     let param = signature.params.last().filter(|param| param.is_rest)?;
-    let ty = self.type_of(signature.block, param.annotation?)?;
+    let ty = self.parameter_type(signature, param)?;
     matches!(&ty, Type::Union(types) if !types.is_empty()).then_some(ty)
   }
 
@@ -417,7 +481,7 @@ impl<'a> Symbols<'a> {
     {
       results.push(self.is_assignable_parameter(source, target, !is_strict));
     }
-    let count = if compare_lists {
+    let count = if compare_lists && arguments.count() > 0 && expected.count() > 0 {
       if !(expected.list.is_empty()
         && expected
           .rest
@@ -648,6 +712,18 @@ impl<'a> Symbols<'a> {
     })
   }
 
+  fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
+    if let Some(ty) = &param.bound_rest {
+      return Some(ty.clone());
+    }
+    match param.annotation {
+      Some(annotation) => self.type_of(signature.block, annotation),
+      None if let Some(value) = param.initializer => self.expression_type(signature.block, value).map(Type::widen),
+      None if signature.body.is_some() => None,
+      None => Some(Type::Any),
+    }
+  }
+
   fn parameter_list(&mut self, function: usize) -> Option<Type> {
     let signature = self.inference.functions[function].clone();
     if signature.type_params.is_some() {
@@ -655,11 +731,7 @@ impl<'a> Symbols<'a> {
     }
     let mut parts = vec![];
     for param in &signature.params {
-      let ty = match param.annotation {
-        Some(annotation) => self.type_of(signature.block, annotation),
-        None if signature.body.is_some() => None,
-        None => Some(Type::Any),
-      };
+      let ty = self.parameter_type(&signature, param);
       parts.push(if param.is_rest {
         Part::Spread(ty?)
       } else if param.is_optional {
@@ -678,12 +750,7 @@ impl<'a> Symbols<'a> {
       rest: None,
     };
     for param in &signature.params {
-      let ty = match param.annotation {
-        Some(annotation) => self.type_of(signature.block, annotation),
-        // The code around a function can give its parameters a type.
-        None if signature.body.is_some() => None,
-        None => Some(Type::Any),
-      };
+      let ty = self.parameter_type(signature, param);
       if !param.is_rest {
         let ty = if param.is_optional { Type::optional(ty) } else { ty };
         arguments.list.push(Argument {

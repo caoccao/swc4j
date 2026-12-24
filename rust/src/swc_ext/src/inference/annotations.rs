@@ -738,6 +738,12 @@ impl<'a> Symbols<'a> {
       TsEntityName::TsQualifiedName(qualified) => qualified,
     };
     if self.is_global_namespace(block, &qualified.left) {
+      if let Some(scope) = self.inference.global_scope {
+        let key = (scope, qualified.right.sym.clone());
+        if self.inference.exported_types.contains_key(&key) || self.object(&key).is_some() {
+          return self.exported_type(&key, args);
+        }
+      }
       return self.utility_with_origin(&qualified.right.sym, args);
     }
     let Type::Object(scope) = self.declaration(|symbols| symbols.namespace_type(block, &qualified.left))? else {
@@ -1116,24 +1122,7 @@ impl<'a> Symbols<'a> {
   pub(super) fn accessed_type(&mut self, object: &Type, index: &Type) -> Option<Type> {
     // An empty union can still select an index signature, e.g. the reverse mapping of a numeric enum.
     if index.is_never() {
-      let mut types = vec![];
-      for ty in object.members() {
-        types.push(match ty.plain() {
-          Type::Any => Some(Type::Any),
-          Type::Unknown | Type::Enum(_) => Some(Type::never()),
-          ty if ty.is_nullish() => Some(Type::never()),
-          ty => {
-            let scope = self.object_of(ty)?;
-            self.read_enum(scope);
-            match self.index_type(scope, index) {
-              Property::Known(ty) => Some(ty),
-              Property::Missing => Some(Type::never()),
-              Property::Unknown => None,
-            }
-          }
-        });
-      }
-      return Type::union(types);
+      return self.never_index(object);
     }
     let mut types = vec![];
     for index in self.expand(index) {
@@ -1358,11 +1347,15 @@ impl<'a> Symbols<'a> {
 
   /// `keyof` an array or a tuple, which also has the names of its methods.
   fn list_keys(&mut self, scope: usize) -> Option<Type> {
+    let extra = match self.augmented_list(scope) {
+      Some(array) => self.all_keys(array)?.names,
+      None => vec![],
+    };
     let shape = self.inference.shapes.get(&scope).filter(|shape| !shape.is_open)?;
     let methods = super::library::LIST_METHODS.iter().copied();
     let methods = methods.filter(|name| !shape.is_readonly || !super::library::is_mutating(name));
     let elements = shape.names.keys().cloned();
-    let names = methods.chain(["length"]).map(Atom::from).chain(elements);
+    let names = methods.chain(["length"]).map(Atom::from).chain(elements).chain(extra);
     let symbols = ["iterator", "unscopables"].map(|name| Type::Unique(UniqueSymbol::WellKnown(name.into())));
     let keys = names.map(|name| match super::library::is_recent(&name) {
       true => Type::Literal(Literal::String(name), Origin::Recent),
@@ -1404,10 +1397,7 @@ impl<'a> Symbols<'a> {
         }
         Type::union(types)
       }
-      "InstanceType" => match first? {
-        Type::Object(scope) if self.inference.instances.contains_key(&scope) => self.instance(scope, vec![]),
-        ty => self.result_type(&ty, SignatureKind::Construct),
-      },
+      "InstanceType" => self.result_type(&first?, SignatureKind::Construct),
       // This is `T & {}`, which leaves `void`.
       "NonNullable" => {
         let mut types = vec![];

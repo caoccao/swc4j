@@ -5930,7 +5930,7 @@ fn test_jsx_factories_in_lowered_code() {
     ("await h", &legacy, "const v = <C/>; namespace N {f($); f(<D/>)}"),
     // The decorators of the class run outside of it.
     ("obj.#p", &legacy, "@d($) class A {#p}"),
-    ("obj.#p", &legacy, "class A {#p; constructor(@d($) a) {}}"),
+    ("obj.#p", &legacy, "class A {#q; constructor(@d($) a) {}}"),
   ] {
     let js = run(factory, decorators, ModuleKind::Esm, &code.replace('$', "<C/>"));
     let position = format!("a.tsx:1:{}", code.find('$').unwrap() + 1);
@@ -5952,6 +5952,14 @@ fn test_jsx_factories_in_lowered_code() {
       assert!(!js.starts_with("error") && !js.contains("render"), "{js}");
     }
   }
+  // A constructor parameter can capture its class's private environment in a computed key.
+  let js = run(
+    "obj.#p",
+    &legacy,
+    ModuleKind::Esm,
+    "class A {#p; constructor(@d(<C/>) a) {}}",
+  );
+  assert!(js.contains("()=>d(obj.#p(C, null))"), "{js}");
   // The computed keys stay in the class, whose private names they can use.
   for code in ["class A {#p; [f(<C/>)] = 1}", "class A {#p; @d [f(<C/>)] = 1}"] {
     let js = run("obj.#p", &DecoratorsTranspileOption::Ecma, ModuleKind::Esm, code);
@@ -6911,11 +6919,112 @@ fn test_legacy_decorator_metadata_of_named_objects() {
   }
 }
 
+#[test]
+fn test_legacy_decorator_metadata_of_merged_and_inferred_types() {
+  for (code, expected) in [
+    (
+      "interface Array<T> { ():string }; type T = Array<string>; class C { @d p!: T }",
+      "Function",
+    ),
+    ("type T = (Date | string[])[never]; class C { @d p!: T }", "void 0"),
+    (
+      "var prop = 1; type T = 'prop' extends keyof typeof globalThis ? string : number; class C { @d p!: T }",
+      "String",
+    ),
+    (
+      "function prop(){}; type T = typeof globalThis.prop extends ()=>void ? string : number; class C { @d p!: T }",
+      "String",
+    ),
+    (
+      "declare global { type Foo = string }; export {}; class C { @d p!: Foo }",
+      "String",
+    ),
+    (
+      "export {}; declare global { interface Foo { ():string } }; class C { @d p!: Foo }",
+      "Function",
+    ),
+    ("type A = string; class C { @d p!: globalThis.A }", "String"),
+    (
+      "interface Foo {(): void}; type T = globalThis.Foo; class C { @d p!: T }",
+      "Function",
+    ),
+    ("enum Foo {a}; class C { @d p!: globalThis.Foo }", "Number"),
+    (
+      "interface ArrayLike<T> { ():string }; class C { @d p!: ArrayLike<string> }",
+      "Function",
+    ),
+    (
+      "interface PropertyDescriptor { ():string }; class C { @d p!: PropertyDescriptor }",
+      "Function",
+    ),
+    (
+      "class A<T> {constructor(x:T){}} class D extends A<number> {}; type T = ConstructorParameters<typeof D> extends [number] ? string : number; class C { @d p!: T }",
+      "String",
+    ),
+    (
+      "class A<T> {constructor(x:T){}} class D extends A<number> {}; type T = typeof D extends new (x:string)=>any ? string : number; class C { @d p!: T }",
+      "Number",
+    ),
+    (
+      "class D<T extends string> {constructor(x:T){}}; type T = typeof D extends new (x:number)=>any ? string : number; class C { @d p!: T }",
+      "Number",
+    ),
+    (
+      "class D {constructor(public x=1){}}; type T = InstanceType<typeof D> extends {x:number} ? string : number; class C { @d p!: T }",
+      "String",
+    ),
+    (
+      "type T = (number & {}) extends {length:number} ? string : number; class C { @d p!: T }",
+      "Number",
+    ),
+    (
+      "type T = (string & {}) extends Record<string,unknown> ? string : number; class C { @d p!: T }",
+      "Number",
+    ),
+    ("type T = (string & {})[never]; class C { @d p!: T }", "String"),
+    ("type T = (string & {x:1})[never]; class C { @d p!: T }", "String"),
+    (
+      "let prop = 1; type T = 'prop' extends keyof typeof globalThis ? string : number; class C { @d p!: T }",
+      "Number",
+    ),
+    (
+      "export {}; declare global { type Foo = string }; type Foo = number; class C { @d p!: Foo }",
+      "Number",
+    ),
+    ("interface Date { ():string }; class C { @d p!: Date }", "Date"),
+    (
+      "interface Array<T> { ():string }; class C { @d p!: Array<string> }",
+      "Array",
+    ),
+    (
+      "class A<T> {constructor(x:T){}} class D<U extends string> extends A<U> {} type T = ConstructorParameters<typeof D> extends [string] ? string : number; class C { @d p!: T }",
+      "String",
+    ),
+  ] {
+    let js = legacy_metadata(code);
+    let expected = format!(r#"_ts_metadata("design:type", {expected})"#);
+    assert!(js.contains(&expected), "{code} {expected}\n{js}");
+  }
+}
+
 /// A variable can displace an alias only when it has a construct signature.
 #[test]
 fn test_legacy_decorator_metadata_of_optional_and_bound_values() {
   for value in [
     "new Map().clear",
+    "new Map(null).get",
+    "new Map(undefined).has",
+    "new Set(null).values().next().value",
+    "new WeakMap().get",
+    "new WeakSet().add",
+    "new WeakRef({}).deref",
+    "new ArrayBuffer(8).slice",
+    "new Number(0).toFixed",
+    "new Uint8Array(0).slice",
+    "new RegExp('abc').test",
+    "Date.now['bind'](null)",
+    "Date.now.bind?.(null)",
+    "Date.now.bind(...[null] as const)",
     "new Set().add",
     "Map.prototype",
     "Set.prototype",
@@ -7034,7 +7143,7 @@ fn test_legacy_decorators_with_names_of_class_expressions() {
     (
       "async () => class X { @d(await a, () => { X = 1; }, () => X) b; };",
       &[
-        "_constant = { get X () { return _class; }, set X (_value){ throw new TypeError(\"Assignment to constant variable.\"); } }",
+        "_constant = { get X () { return _class; }, set X (_value){ const _constant = 0; _constant = 1; } }",
         "d(await a, ()=>{ ({ set _ (_value){ _constant.X = _value; } })._ = 1; }, ()=>_constant.X)",
       ],
     ),
@@ -7069,6 +7178,8 @@ fn test_legacy_decorators_with_names_of_class_expressions() {
 /// The generated throws and missing-name checks preserve application bindings.
 #[test]
 fn test_legacy_decorators_with_shadowed_error_constructors() {
+  let js = legacy_metadata("function* f(){ return class X { static #p=1; @d(yield 1, X.#p) q } }");
+  assert!(js.contains("private environment cannot suspend"), "{js}");
   let js = legacy_metadata("function f(ReferenceError) {class C { @d p!: Foo }} declare class Foo {}");
   assert!(js.contains("function f(ReferenceError)"), "{js}");
   let js = legacy_metadata(
@@ -7078,22 +7189,18 @@ fn test_legacy_decorators_with_shadowed_error_constructors() {
     js.contains("function globalThis()") && !js.contains("globalThis1"),
     "{js}"
   );
-  for (input, name) in [
-    (
-      "function* f(TypeError, globalThis) { const C = class X { @d(yield 1, () => X = 1) p; }; }",
-      "TypeError",
-    ),
-    (
-      "function ReferenceError() {} function globalThis() {} declare class Foo {} class A { @d p!: Foo }",
-      "ReferenceError",
-    ),
-  ] {
-    let js = legacy_metadata(input);
-    assert!(
-      js.contains(&format!("both '{name}' and 'globalThis' are shadowed")),
-      "{js}"
-    );
-  }
+  let js = legacy_metadata("function* f(TypeError, globalThis) { const C = class X { @d(yield 1, () => X = 1) p; }; }");
+  assert!(
+    js.contains("const _constant = 0;") && !js.contains("new TypeError"),
+    "{js}"
+  );
+  let js = legacy_metadata(
+    "function ReferenceError() {} function globalThis() {} declare class Foo {} class A { @d p!: Foo }",
+  );
+  assert!(
+    js.contains("let missing = missing;") && !js.contains("instanceof ReferenceError"),
+    "{js}"
+  );
 }
 
 /// A loop stays the same if the classes in its head need no variables of their own, so a script keeps its last value.
@@ -9069,7 +9176,7 @@ fn test_ecma_decorators_keep_classes_in_place() {
       "async () => { class A { @d x; [await f(() => A)]() {} } }",
       &[
         "  let A = (class {\n",
-        "_Scope = {\n      get _A () {\n        throw new ReferenceError(\"Cannot access 'A' before initialization\");\n",
+        "_Scope = {\n      get _A () {\n        let A = A;\n",
         "await f(()=>_Scope._A)",
       ],
     ),

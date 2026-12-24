@@ -17,16 +17,16 @@
 
 //! Places the calls of legacy decorators, which `legacy_decorators` made. See there.
 
-use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
+use swc_common::{DUMMY_SP, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, IdentRenamer};
 use swc_ecma_visit::VisitMutWith;
 
-use super::class::{ClassValue, private_ident};
-use super::expressions::{assign, call, declare, sequence, static_block, this, without_name};
+use super::class::{ClassValue, method, private_ident};
+use super::expressions::{assign, call, computed, declare, literal_key, sequence, static_block, this, without_name};
 use super::legacy_scopes::{OuterNames, can_move, function, member_decorators, param_decorators, use_name};
-use super::scan::{OuterCode, PrivateNames, declared_private_names, mentions};
+use super::scan::{OuterCode, PrivateReferences, declared_private_names, mentions};
 use super::suspended::constant_object;
 use super::transform::Classes;
 
@@ -57,6 +57,7 @@ impl LegacyCalls {
       let variable = private_ident("_decorator");
       let value = std::mem::replace(decorator, call(variable.clone(), []));
       let stmts = vec![
+        super::function::use_strict(),
         declare(VarDeclKind::Const, [(name.clone(), Some(class.clone().into()))]),
         value.into_return_stmt().into(),
       ];
@@ -173,16 +174,81 @@ impl Classes {
       members,
       outer: OuterNames::default(),
     };
-    // Only the code in the class can use its private names.
     let names = declared_private_names(class);
-    if calls
-      .members
-      .iter()
-      .any(|call| !PrivateNames::of(call).is_disjoint(&names))
-    {
-      calls.move_members(class);
+    if !names.is_empty() {
+      // Keep the fast path for decorators that can all run in one static block.
+      if calls.members.iter().all(can_move) && calls.members.iter().any(|call| PrivateReferences::uses(call, &names)) {
+        calls.move_members(class);
+      }
+      let mut captures = vec![];
+      let members = calls.members.iter_mut().flat_map(member_decorators);
+      let params = calls.class.iter_mut().flat_map(param_decorators);
+      for decorator in members.chain(params) {
+        if !PrivateReferences::uses(decorator, &names) {
+          continue;
+        }
+        let code = OuterCode::of(decorator);
+        if code.awaits || code.yields {
+          swc_common::errors::HANDLER.with(|handler| {
+            handler
+              .struct_span_err(
+                decorator.span(),
+                "A legacy decorator that needs the class's private environment cannot suspend",
+              )
+              .emit();
+          });
+          continue;
+        }
+        let variable = private_ident("_decorator");
+        let value = std::mem::replace(decorator, call(variable.clone(), []));
+        captures.push(assign(variable.clone(), function(value)));
+        calls.keys.push(variable);
+      }
+      if !captures.is_empty() {
+        self.capture_decorators(class, captures);
+      }
     }
     Some(calls)
+  }
+
+  /// A computed key has both the private environment and the surrounding function's lexical bindings.
+  /// Only create the arrows here. Their calls stay in the original decorator lists, after static initialization.
+  fn capture_decorators(&mut self, class: &mut Class, captures: Vec<Expr>) {
+    for member in &mut class.body {
+      let key = match member {
+        ClassMember::ClassProp(prop) => &mut prop.key,
+        ClassMember::Method(method) => &mut method.key,
+        ClassMember::AutoAccessor(AutoAccessor {
+          key: Key::Public(key), ..
+        }) => key,
+        _ => continue,
+      };
+      let value = match key {
+        PropName::Computed(key) => *key.expr.take(),
+        ref key => match literal_key(key) {
+          Some(value) => value.into(),
+          None => continue,
+        },
+      };
+      *key = computed(DUMMY_SP, sequence(captures, value));
+      return;
+    }
+    // A decorated constructor parameter can be the only public part of the class.
+    let host = self.key_variable("_host".into());
+    let key = computed(DUMMY_SP, sequence(captures, host.clone().into()));
+    let delete = UnaryExpr {
+      span: DUMMY_SP,
+      op: UnaryOp::Delete,
+      arg: Box::new(this().computed_member(host).into()),
+    };
+    class.body.insert(0, static_block(vec![delete.into_stmt()]));
+    class.body.push(ClassMember::Method(method(
+      key,
+      MethodKind::Method,
+      true,
+      vec![],
+      vec![],
+    )));
   }
 
   /// Decorates a declared class in the statements after it.

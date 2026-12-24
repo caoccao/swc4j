@@ -23,7 +23,7 @@ use swc_common::{DUMMY_SP, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::{ExprFactory, find_pat_ids};
-use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::namespaces::define_property;
 use super::output_syntax::{check_import, check_module_source, check_named_export};
@@ -41,6 +41,66 @@ pub(crate) struct EmptiedDeclarations {
   pub keep_imports: bool,
   /// Whether to keep re-exports with only types, as `verbatimModuleSyntax` does.
   pub keep_exports: bool,
+}
+
+/// Substitute constant enum members before removing the aliases that qualify them.
+pub(crate) fn inline_constants(
+  module: &mut Module,
+  constants: &crate::symbols::EnumConstants,
+  source: &ParsedSourceInner,
+) -> Result<(), ParseDiagnosticsError> {
+  struct Constants<'a>(&'a crate::symbols::EnumConstants);
+  impl VisitMut for Constants<'_> {
+    noop_visit_mut_type!();
+
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+      if let Expr::Member(member) = expr
+        && let Some(value) = self.0.literals.get(&member.span)
+      {
+        *expr = value.clone();
+      } else {
+        expr.visit_mut_children_with(self);
+      }
+    }
+
+    fn visit_mut_ts_module_block(&mut self, body: &mut TsModuleBlock) {
+      body.body.retain_mut(|item| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(alias)) => {
+          if let Some(value) = self.0.literals.get(&alias.id.span) {
+            let decl = Decl::Var(Box::new(
+              value.clone().into_var_decl(VarDeclKind::Const, alias.id.clone().into()),
+            ));
+            *item = if alias.is_export {
+              ModuleDecl::ExportDecl(ExportDecl { span: alias.span, decl }).into()
+            } else {
+              Stmt::Decl(decl).into()
+            };
+            true
+          } else {
+            !self.0.erased.contains(&alias.id.span)
+          }
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+          decl: Decl::TsEnum(decl),
+          ..
+        })) => !self.0.erased.contains(&decl.id.span),
+        _ => true,
+      });
+      body.visit_mut_children_with(self);
+    }
+  }
+  if let Some(span) = constants.unresolved {
+    return Err(ParseDiagnosticsError(vec![ParseDiagnostic::new(
+      DiagnosticKind::Invalid("Cannot resolve const enum member".into()),
+      span_to_range(span),
+      &source.specifier,
+      &source.text,
+    )]));
+  }
+  if !constants.literals.is_empty() || !constants.erased.is_empty() {
+    module.visit_mut_with(&mut Constants(constants));
+  }
+  Ok(())
 }
 
 /// Erase aliases whose targets have no runtime representation, including
@@ -99,6 +159,7 @@ pub(crate) fn lower_assignments(
   unresolved: SyntaxContext,
   object: &Expr,
   owns: &HashMap<Atom, Ident>,
+  constants: &crate::symbols::EnumConstants,
   text: &str,
 ) -> HashSet<&'static str> {
   let mut references = HashSet::new();
@@ -114,7 +175,8 @@ pub(crate) fn lower_assignments(
           references.insert("exports");
         }
         let own = owns.get(&import.id.sym);
-        push_import_equals(*import, &mut module.body, unresolved, object, own);
+        let literal = constants.literals.get(&import.id.span);
+        push_import_equals(*import, &mut module.body, unresolved, object, own, literal);
       }
       ModuleItem::ModuleDecl(ModuleDecl::TsExportAssignment(export)) => {
         export_assignment = Some(export);
@@ -509,9 +571,11 @@ fn push_import_equals(
   unresolved: SyntaxContext,
   object: &Expr,
   own: Option<&Ident>,
+  literal: Option<&Expr>,
 ) {
   let id = import.id;
   let init = match import.module_ref {
+    TsModuleRef::TsEntityName(_) if let Some(value) = literal => value.clone(),
     TsModuleRef::TsEntityName(name) => entity_name_to_expr(name),
     TsModuleRef::TsExternalModuleRef(module_ref) => require_call(module_ref.expr, module_ref.span, unresolved),
   };
