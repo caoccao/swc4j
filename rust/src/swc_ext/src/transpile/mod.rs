@@ -18,6 +18,7 @@
 mod block_functions;
 mod cjs;
 mod early_aliases;
+mod enum_constants;
 mod es_decorators;
 mod jsx;
 mod jsx_precompile;

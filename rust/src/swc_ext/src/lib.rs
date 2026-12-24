@@ -34,6 +34,7 @@ mod joined_awaits;
 mod local_declarations;
 mod media_type;
 mod parse;
+mod possible_enums;
 mod single_visits;
 mod skipped_lines;
 pub mod swc;

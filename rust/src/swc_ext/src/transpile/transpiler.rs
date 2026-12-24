@@ -663,7 +663,7 @@ fn run_passes(
   } else {
     Default::default()
   };
-  cjs::inline_constants(module, &constants, source)?;
+  super::enum_constants::inline_constants(module, &constants, &mut host_names.names, source)?;
   let script_aliases = has_assignments && scope.global;
   if script_aliases || !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {

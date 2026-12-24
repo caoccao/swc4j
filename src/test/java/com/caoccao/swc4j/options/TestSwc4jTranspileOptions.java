@@ -50,6 +50,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestSwc4jTranspileOptions extends BaseTestSuite {
+    private void assertCommonJsResults(List<List<String>> rows) throws Exception {
+        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
+        for (var row : rows) {
+            String js = swc4j.transpile(row.get(0), options).getCode();
+            try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
+                runtime.getGlobalObject().set("Record", 42);
+                String result = runtime.getExecutor("const exports = {}, module = { exports }; " + js
+                        + "\nJSON.stringify(module.exports)").executeString();
+                assertThat(result).as(js).isEqualTo(row.get(1));
+                if (row.size() == 3) {
+                    assertThat(runtime.getExecutor("module.exports === exports").executeBoolean()).as(js)
+                            .isEqualTo(Boolean.parseBoolean(row.get(2)));
+                }
+            }
+        }
+    }
+
     private void assertDecoratorResults(Swc4jTranspileOptions options, Map<String, String> codes) throws Exception {
         options.setSourceMap(Swc4jSourceMapOption.None);
         String prefix = "const log = [], l = (text, value = text) => { log.push(String(text)); return value; }; const d = () => {}; "
@@ -316,9 +334,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
 
     @Test
     public void testCommonJsConstantEnumsAtRuntime() throws Exception {
-        var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
-                .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
-        for (var row : List.of(
+        assertCommonJsResults(List.of(
                 List.of("const enum E{A='use strict'} function f(x=42){E.A;return x} export=f()", "42"),
                 List.of("const enum E{A='foo'} function f(...x:number[]){E.A;'use strict';return x[0]} export=f(42)", "42"),
                 List.of("const enum E{A='use strict'} function f({x}:{x:number}){E.A;return x} export=f({x:42})", "42"),
@@ -369,19 +385,88 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("declare global {namespace N {const enum E{A=42}}} import V=globalThis.N.E; export=[globalThis.N.E.A,V.A]", "[42,42]"),
                 List.of("const globalThis={N:{E:{A:7}}}; declare global {namespace N {const enum E{A=42}}} export=globalThis.N.E.A", "7"),
                 List.of("declare global {var Record:number} import V=globalThis.Record; export=V", "42"),
-                List.of("declare global {var Record:number} export import V=globalThis.Record", "{\"V\":42}"))) {
-            String js = swc4j.transpile(row.get(0), options).getCode();
-            try (V8Runtime runtime = V8Host.getV8Instance().createV8Runtime()) {
-                runtime.getGlobalObject().set("Record", 42);
-                String result = runtime.getExecutor("const exports = {}, module = { exports }; " + js
-                        + "\nJSON.stringify(module.exports)").executeString();
-                assertThat(result).as(js).isEqualTo(row.get(1));
-                if (row.size() == 3) {
-                    assertThat(runtime.getExecutor("module.exports === exports").executeBoolean()).as(js)
-                            .isEqualTo(Boolean.parseBoolean(row.get(2)));
-                }
-            }
-        }
+                List.of("declare global {var Record:number} export import V=globalThis.Record", "{\"V\":42}"),
+                List.of("namespace N {export const enum E {A = 42}} const z = Object.fromEntries([['E', {A: 7}]]); const v = z.E.A; export = typeof N", "\"undefined\""),
+                List.of("namespace N {export const v = 1;} Object.freeze(N); namespace N {export const enum E {A = 42}} const z = Object.fromEntries([['E', {A: 7}]]); export = z.E.A", "7"),
+                List.of("namespace N {export const enum F {X = 41} export const enum E {A = F.X + 1} export const v = 1;} const z = Object.fromEntries([['E', {A: 7}]]); export = z.E.A", "7"),
+                List.of("namespace N {export const enum F {X = 41} export const enum E {A = F.X + 1} export const v = 1;} const o = Object.fromEntries([['n', N]]); export = o.n.E.A", "42"),
+                List.of("namespace N {export const enum E {X = 41} export const enum E {A = X + 1} export const v = 1;} const o = Object.fromEntries([['n', N]]); export = o.n.E.A", "42"),
+                List.of("namespace N {export const enum E {X = 41} export const enum E {A = E.X + 1} export const v = 1;} const o = Object.fromEntries([['n', N]]); export = o.n.E.A", "42"),
+                List.of("namespace N {export const enum E {A = 42} export import Alias = E; export const v = 1;} const o = Object.fromEntries([['n', N]]); export = o.n.Alias.A", "42"),
+                List.of("namespace N {export const enum E {A = 42} export const v = 1;} namespace M {export import Alias = N.E; export const v = 2;} const o = Object.fromEntries([['n', M]]); export = o.n.Alias.A", "42"),
+                List.of("namespace N {export declare const enum E {A = 42} export const v = 1;} const o = Object.fromEntries([['n', N]]); export = o.n.E.A", "42"),
+                List.of("namespace N {export const v = 1;} namespace N {export declare const enum E {A = 42}} const o = Object.fromEntries([['n', N]]); export = o.n.E.A", "42")));
+    }
+
+    @Test
+    public void testCommonJsConstantEnumsOfCallsAtRuntime() throws Exception {
+        String prefix = "namespace N {export const enum E {A = 42} export const enum G {A = 7}} ";
+        assertCommonJsResults(Stream.of(
+                "export = N[Object.fromEntries([['k', 'E' as const]]).k].A",
+                "export = N[Object.fromEntries<'E'>([['k', 'E']]).k].A",
+                "function g<T>(v: unknown): v is T {return v === 'E';} function f(k: 'E' | 'G') {if (!g<'E'>(k)) {throw 1;} return N[k].A;} export = f('E')",
+                "function is<T = 'G'>(x: unknown): x is T {return x === 'E';} const a: ('E' | 'G')[] = ['E']; export = N[a.find((x) => is<'E'>(x))!].A",
+                "function g<T>(v: unknown, key: T): asserts v is T {if (v !== key) {throw 1;}} function f(k: 'E' | 'G') {g(k, 'E' as const); return N[k].A;} export = f('E')",
+                "function g<T>(v: unknown): asserts v is T {if (v !== 'E') {throw 1;}} function f(k: 'E' | 'G') {g<'E'>(k); return N[k].A;} export = f('E')",
+                "function g(): 'G'; function g<T>(): T; function g() {return 'E';} export = N[g<'E'>()].A",
+                "function g<T extends string>(): 'G'; function g<T extends number>(): 'E'; function g() {return 'E';} export = N[g<1>()].A",
+                "class C {x = 2 as const; g(this: {x: 1;}): 'G'; g(this: {x: 2;}): 'E'; g() {return 'E';}} export = N[new C().g()].A",
+                "function g(this: Date): 'G'; function g(this: void): 'E'; function g() {return 'E';} export = N[g()].A",
+                "function g<T>(this: {k: T;}): T {return this.k;} const o = {k: 'E' as const, g}; export = N[o.g()].A",
+                "class X {k = 'E' as const; g<T = 'G'>(this: {k: T;}) {return this.k;}} export = N[new X().g()].A",
+                "function g(a: {a: 1;}): 'G'; function g(a: {a: 1; b: 2;}): 'E'; function g(a: any) {return 'E';} export = N[g({a: 1, b: 2})].A",
+                "function g(a: {x: 1;}): 'G'; function g(a: {x: 1; y?: 2;}): 'E'; function g(a: any) {return 'E';} export = N[g({x: 1, y: 2} as const)].A",
+                "function g<T>(v: T): T {return v;} const b = true as boolean; const h = b ? g : <U>(u: U) => u; export = N[h<'E'>('E')].A",
+                "function g<T>(v: T): T {return v;} const b = true as boolean; const h = b ? g : <U>(u: U) => u; export = N[h('E')].A",
+                "function g(v: string): 'E'; function g(v: number): 'G'; function g(v: any) {return 'E';} const a = ['k'] as const; export = N[g(...a)].A",
+                "function g(v: 1): 'E'; function g(v: 2): 'G'; function g(v: number) {return 'E';} export = N[g(1 as any)].A",
+                "function g(a: string): 'G'; function g(a: any): 'E'; function g(a: any) {return 'E';} export = N[g('a' as any)].A",
+                "function g(x: (v: string) => 'a'): 'G'; function g(x: (v: string) => string): 'E'; function g(x: any) {return 'E';} export = N[g((v) => v)].A",
+                "function g(x: number): 'E' {return 'E';} export = N[g.call(null, 1)].A",
+                "function die(): never | never {throw 1;} function f(k: 'E' | 'G') {if (k === 'G') {die();} return N[k].A;} export = f('E')",
+                "function die(): never {throw 1;} function f(k: 'E' | 'G') {if (k === 'G') {die?.();} return N[k].A;} export = f('E')",
+                "class C {die(): never {throw 1;}} const c: C = new C(); function f(k: 'E' | 'G') {if (k === 'G') {c?.die();} return N[k].A;} export = f('E')",
+                "class X {readonly k: 'E' | 'G' = 'E'; f() {const ok = this.k === 'E'; if (ok) {return N[this.k].A;} return 0;}} export = new X().f()",
+                "class X {readonly k: 'E' | 'G' = 'E'; f() {const ok = this.k !== 'G'; if (ok) {return N[this.k].A;} return 0;}} export = new X().f()",
+                "class Base {#k = 'G' as const;} class X extends Base {#k = 'E' as const; f() {return N[this.#k].A;}} export = new X().f()",
+                "class Base {#key() {return 'G' as const;}} class Reader extends Base {#key() {return 'E' as const;} f() {return N[this.#key()].A;}} export = new Reader().f()",
+                "const a: ('E' | 'G')[] = ['E']; if (!a.every((x) => x === 'E')) {throw 0;} export = N[a[0]].A",
+                "const a: ('E' | 'G')[] = ['E']; if (!a.every((x): x is 'E' => x === 'E')) {throw 0;} export = N[a[0]].A",
+                "const a = ['E'] as const; export = N[a.entries().next().value![1]].A",
+                "const a: 'E'[] = ['E']; export = N[a.values().next().value!].A",
+                "const s = {k: 'E' as const}; export = N[Object.entries<'E'>(s)[0][1]].A",
+                "const s = {k: 'E' as const}; export = N[Object.getOwnPropertyDescriptors(s).k.value!].A",
+                "function g(x: number): 'E' {return 'E';} export = N[Reflect.apply(g, null, [1])].A",
+                "function id<T>(v: Readonly<T>) {return v;} export = N[id({k: 'E'} as const).k].A",
+                "function id<T extends {k: 'E' | 'G';}>(v: Partial<T>): T['k'] {return v.k!;} export = N[id({k: 'E'})].A",
+                "function id<T>(v: T & string) {return v;} export = N[id('E')].A",
+                "function id<T>(v: T & string): T {return v;} export = N[id('E' as const)].A",
+                "class C {k = 'E' as const; self() {return this;}} export = N[new C().self().k].A",
+                "class C {k = 'E' as const; wrap() {return {self: this};}} export = N[new C().wrap().self.k].A")
+                .map(code -> List.of(prefix + code, "42")).toList());
+    }
+
+    @Test
+    public void testCommonJsConstantEnumsOfUnknownObjectsAtRuntime() throws Exception {
+        assertCommonJsResults(List.of(
+                List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown,k?:Unknown){return [o.E.A,o.E?.A,o?.E.A,(o?.E).A,o['E']['A'],o[k].A,o?.[k].A]} export=[f(N,'E'),f({E:{A:1}},'E'),Object.keys(N)]", "[[42,42,42,42,42,42,42],[1,1,1,1,1,1,1],[\"v\"]]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown,k:()=>string){return [o?.E.A,o?.n.E.A.toFixed(),o?.[k()].A]} export=f(null,()=>{throw Error('unexpected')})", "[null,null,null]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown){return [o?.n.E.A.toFixed(1),o.n?.E.A,o?.m().E.A,o?.m?.().E.A,o.g?.().E.A]} export=f({n:N,m(){return this.n}})", "[\"42.0\",42,42,42,null]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown){try{return o?.n.E.A.toFixed()}catch(e){return (e as Error).name}} export=[f({}),f({n:{}}),f({n:{E:{}}})]", "[\"TypeError\",\"TypeError\",\"TypeError\"]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} let i=0; function get():Unknown{i++;return N} const a=get().E.A,b=(i++,get())[(i++,'E' as Unknown)].A; export=[a,b,i]", "[42,42,4]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} Object.freeze(N); function f(o:Unknown){return o.E.A} export=[f(N),f({E:{A:1}}),Object.getOwnPropertyNames(N)]", "[42,1,[\"v\"]]"),
+                List.of("namespace N {export const v=1} Object.freeze(N); namespace N {export const enum E{X=41} export const enum E{A=X+1} export import V=E; export declare const enum D{A=3}} function f(o:Unknown,k?:Unknown){return [o.E.A,o.V.A,o.D.A]} export=f(N)", "[42,42,3]"),
+                List.of("namespace P {namespace Q {export const enum E{A=42} export const q=1} namespace R.S {export const enum E{A=7} export const s=1} export const get=(k:unknown):Unknown=>k?Q:R.S} function f(o:Unknown,k?:Unknown){return o.E.A} export=[f(P.get(1)),f(P.get(0)),Object.keys(P.get(1))]", "[42,7,[\"q\"]]"),
+                List.of("namespace N.M {export const enum E{A=42} export const v=1} function f(o:Unknown,k?:Unknown){return o.E.A} export=[f(N.M),f({E:{A:1}})]", "[42,1]"),
+                List.of("const r=f({E:{A:1}}); function f(o:Unknown){return o.E.A} namespace N.M {export const enum E{A=42} export const v=1} export=[r,f(N.M)]", "[1,42]"),
+                List.of("declare namespace X {const enum E{A=42} const x:number} function f(o:Unknown,k?:Unknown){return o.E.A} export=f({E:{A:1}})", "1"),
+                List.of("declare namespace JSON {const enum E{A=42} const x:number} function f(o:Unknown,k?:Unknown){return o.E.A} export=[f(JSON),f({E:{A:1}})]", "[42,1]"),
+                List.of("namespace N {export const enum E{A=42,f=1} export const v=1} function f(o:Unknown){return [o.E.f(),o.E.f?.(),o.E.f`x`,(o.E.f)()]} export=f({E:{k:7,f(){return this.k}}})", "[7,7,7,7]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown){o.E.A=5;o.E.A++;[o.E.B]=[o.E.A];delete o.E.A;return o} export=f({E:{A:1}})", "{\"E\":{\"B\":6}}"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} const _constant=1,_object=2; function f(o:Unknown){return [o?.E.A.toFixed(),_constant,_object]} export=f(N)", "[\"42\",1,2]"),
+                List.of("namespace N {export const enum E{A='use strict'} export const v=1} function f(o:Unknown){o.E.A;return typeof o.E.A} export=f(N)", "\"string\""),
+                List.of("namespace N {export const enum E{A=42} export const v=1} class C{n:Unknown=N; f(){return this.n.E.A} static g(v=new C().n.E.A){return v}} function* g(o:Unknown){yield o.E.A} export=[new C().f(),C.g(),...g(N)]", "[42,42,42]"),
+                List.of("namespace N {export const enum E{A=42} export const v=1} const first=<V>(a:V,b:unknown)=>a; export=[[1].reduce(first,N).E.A,Object.keys(N)]", "[42,[\"v\"]]")));
     }
 
     @Test
@@ -1206,6 +1291,16 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                         + "types.length===2 && types[0]===Number && types[1]===Object", "true"),
                 Map.entry(hook + "class U {name; constructor(){this.name='a'}} type T=U['name']; class C {@d p!:T} "
                         + "types.length===1 && types[0]===String", "true"),
+                Map.entry(hook + "function g<T>(v:unknown):v is T{return v==='E'} function f(k:'E'|'G'){if(!g<'E'>(k))throw 0;return k} type T=ReturnType<typeof f> extends 'E'?string:number; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===String", "true"),
+                Map.entry(hook + "function g<T>(v:unknown):asserts v is T{} function f(k:'E'|'G'){g<'E'>(k);return k} type T=ReturnType<typeof f>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===String", "true"),
+                Map.entry(hook + "function g<T='G'>():T{return 'E' as T} const selected=g<1>; type T=ReturnType<typeof selected>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===Number", "true"),
+                Map.entry(hook + "class C1 {} type Same<T>={[K in keyof T]:T[K]}; type A={[k:`a${string}`]:number}; type B={[k:string]:number}; type T=C1&Same<A> extends C1&Same<B>?string:number; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===Number", "true"),
+                Map.entry(hook + "function g<T>(p:T){return Promise.resolve(p)} const r=g(1); type T=Awaited<typeof r>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===Number", "true"),
                 Map.entry(hook + "class C {@d p!:Intl.LDMLPluralRule; @d q!:Intl.RelativeTimeFormatUnit} "
                         + "types.length===2 && types.every(v=>v===String)", "true")));
     }

@@ -1352,20 +1352,22 @@ impl<'s, 'a> Builder<'s, 'a> {
 
   /// A call as a statement can end the path, or assert something about its arguments.
   fn effects(&mut self, expr: &'a Expr) {
-    let Expr::Call(call) = expr else { return };
-    let Callee::Expr(callee) = &call.callee else { return };
+    let Some(call) = Call::of(expr) else { return };
+    let callee = call.callee;
     if self.current == UNREACHABLE {
       return;
     }
     let function = self.symbols.declared_function(self.block, callee);
-    let is_known = match function.map(|function| self.symbols.inference.annotation(function)) {
-      Some(Some(TsType::TsTypePredicate(predicate))) if predicate.asserts => true,
-      Some(Some(TsType::TsKeywordType(keyword))) if keyword.kind == TsKeywordTypeKind::TsNeverKeyword => {
-        return self.end_path();
-      }
-      // The name of another type can stand for `never`.
-      Some(Some(TsType::TsTypeRef(_))) => false,
-      Some(_) => return,
+    let signature = function.map(|function| &self.symbols.inference.functions[function]);
+    let is_known = match signature.map(|signature| (signature.annotation, signature.type_params)) {
+      // The call has to give types to the type parameters first.
+      Some((Some(TsType::TsTypePredicate(predicate)), type_params)) if predicate.asserts => type_params.is_none(),
+      Some((Some(annotation), _)) => match can_be_never(annotation) {
+        Some(true) => return self.end_path(),
+        Some(false) => return,
+        None => false,
+      },
+      Some((None, _)) => return,
       None if self.symbols.has_explicit_root(self.block, callee) => false,
       None => return,
     };
@@ -1378,9 +1380,9 @@ impl<'s, 'a> Builder<'s, 'a> {
     }
     let mut found = vec![];
     call.args.iter().for_each(|arg| self.tested(&arg.expr, &mut found));
-    if let Expr::Member(member) = callee.unwrap_parens() {
+    if let Some(object) = super::conditions::receiver(callee) {
       // The method can also assert something about its object.
-      self.tested(&member.obj, &mut found);
+      self.tested(object, &mut found);
     }
     self.constants(&found);
     for id in self.symbols.flow.tested_variables(found) {
@@ -1414,13 +1416,28 @@ impl<'s, 'a> Builder<'s, 'a> {
 
   fn member_chain(&mut self, mut expr: &'a Expr) {
     let mut keys = vec![];
+    let mut members = vec![];
     while let Expr::Member(member) = expr {
       self.record(member);
       self.operands_of(member);
+      members.push(address(member));
+      if let MemberProp::PrivateName(name) = &member.prop
+        && let Some(receiver) = &self.receiver
+      {
+        // The class around it decides which member the name stands for.
+        let key = address(name);
+        self.symbols.flow.receivers.insert(key, receiver.clone());
+      }
       if let MemberProp::Computed(key) = &member.prop {
         keys.push(&key.expr);
       }
       expr = &member.obj;
+    }
+    if expr.unwrap_parens().is_this()
+      && let Some(receiver) = &self.receiver
+    {
+      let receivers = members.into_iter().map(|member| (member, receiver.clone()));
+      self.symbols.flow.receivers.extend(receivers);
     }
     self.expression(expr);
     keys.into_iter().rev().for_each(|key| self.expression(key));
@@ -2095,4 +2112,18 @@ impl Visit for TypeQueries {
 /// Whether an expression is `[]`.
 pub(super) fn is_empty_array(expr: &Expr) -> bool {
   matches!(expr, Expr::Array(array) if array.elems.is_empty())
+}
+
+/// Whether a type is surely `never`, or surely not. Only the types behind names tell more.
+fn can_be_never(ty: &TsType) -> Option<bool> {
+  match super::annotations::without_parens(ty) {
+    TsType::TsKeywordType(keyword) => Some(keyword.kind == TsKeywordTypeKind::TsNeverKeyword),
+    TsType::TsConditionalType(_)
+    | TsType::TsIndexedAccessType(_)
+    | TsType::TsTypeOperator(_)
+    | TsType::TsTypeQuery(_)
+    | TsType::TsTypeRef(_)
+    | TsType::TsUnionOrIntersectionType(_) => None,
+    _ => Some(false),
+  }
 }

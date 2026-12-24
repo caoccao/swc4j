@@ -31,8 +31,52 @@ impl<'a> Symbols<'a> {
   /// The type of an object literal after its declaration. The alternatives of a union know the properties of each other, so
   /// `{ a: 1 }` or `{ b: 2 }` becomes `{ a: number; b?: undefined }` or `{ b: number; a?: undefined }`.
   pub(super) fn normalized(&mut self, ty: Type) -> Type {
+    let is_empty = |symbols: &Self, ty: &Type| {
+      symbols
+        .literal_scope(ty)
+        .is_some_and(|scope| symbols.is_empty_object(scope))
+    };
+    let has_empty = ty.members().iter().any(|ty| is_empty(self, ty));
     self.normalize(&ty, None);
+    if has_empty && ty.members().len() > 1 {
+      // Only now, `{}` stands for any other type, unless it knows a property of another alternative.
+      let members = ty.members().to_vec();
+      return self.union_of_results(members.into_iter().map(Some)).unwrap_or(ty);
+    }
     ty
+  }
+
+  /// The same type with copies of its literals, so that a change of them leaves the original values alone.
+  pub(super) fn with_own_literals(&mut self, ty: Type) -> Type {
+    if !ty.members().iter().any(|ty| self.literal_scope(ty).is_some()) {
+      return ty;
+    }
+    let members = ty.members().iter().map(|ty| {
+      let Some(scope) = self.literal_scope(ty) else {
+        return ty.clone();
+      };
+      let copy = self.nested(|symbols| symbols.copied_literal(scope));
+      copy.unwrap_or_else(|| ty.clone())
+    });
+    Type::from_members(members.collect())
+  }
+
+  fn copied_literal(&mut self, scope: usize) -> Option<Type> {
+    self.inference.spend()?;
+    let mut shape = self.inference.shapes.get(&scope)?.clone();
+    let fields = shape.names.values_mut().filter_map(|field| match field {
+      Field::Known(Some(ty)) => Some(ty),
+      _ => None,
+    });
+    let parts = fields.chain(shape.element.iter_mut().flatten());
+    let tail = shape.tail.iter_mut();
+    let tail = tail
+      .flat_map(|tail| tail.ends.iter_mut().chain([&mut tail.rest]))
+      .flatten();
+    for ty in parts.chain(tail) {
+      *ty = self.with_own_literals(ty.clone());
+    }
+    Some(self.shape(shape))
   }
 
   /// The scope of an object literal or an array literal.
@@ -160,6 +204,7 @@ impl<'a> Symbols<'a> {
       return Some(ty);
     }
     let mut members = members.to_vec();
+    self.mark_compared(&members, false);
     let mut index = members.len();
     while index > 0 {
       index -= 1;
@@ -173,6 +218,61 @@ impl<'a> Symbols<'a> {
       }
     }
     Some(Type::from_members(members))
+  }
+
+  /// Remember the functions in these types that TypeScript compares with each other, e.g. for `[() => 1, () => 2]`. In the
+  /// arguments of a call, an earlier function also tells what a later one is for, e.g. for `f(() => 1, () => 2)`.
+  pub(super) fn mark_compared(&mut self, types: &[Type], is_call: bool) {
+    for (index, source) in types.iter().enumerate() {
+      for target in &types[index + 1..] {
+        self.mark_compared_members(source, target, is_call);
+      }
+    }
+  }
+
+  fn mark_compared_members(&mut self, first: &Type, second: &Type, is_call: bool) {
+    for first in first.members() {
+      for second in second.members() {
+        self.nested(|symbols| symbols.mark_compared_pair(first, second, is_call));
+      }
+    }
+  }
+
+  fn mark_compared_pair(&mut self, first: &Type, second: &Type, is_call: bool) -> Option<()> {
+    if let (Type::Function(first), Type::Function(second)) = (first, second) {
+      self.mark_compared_function(*first, None);
+      let result = if is_call { self.return_type(*first) } else { None };
+      self.mark_compared_function(*second, result);
+      return Some(());
+    }
+    let (first, second) = (self.literal_scope(first)?, self.literal_scope(second)?);
+    let (first, second) = (self.inference.shapes.get(&first)?, self.inference.shapes.get(&second)?);
+    let mut pairs = vec![];
+    if first.is_list() && second.is_list() {
+      pairs.push((first.element.clone()??, second.element.clone()??));
+    }
+    for (name, field) in &first.names {
+      if let (Field::Known(Some(first)), Some(Field::Known(Some(second)))) = (field, second.names.get(name)) {
+        pairs.push((first.clone(), second.clone()));
+      }
+    }
+    for (first, second) in pairs {
+      self.mark_compared_members(&first, &second, is_call);
+    }
+    Some(())
+  }
+
+  fn mark_compared_function(&mut self, function: usize, result: Option<Type>) {
+    let signature = &self.inference.functions[function];
+    if signature.annotation.is_none()
+      && let Some(body) = signature.body
+    {
+      self
+        .inference
+        .compared_functions
+        .entry(body.address())
+        .or_insert(result);
+    }
   }
 
   /// Whether a type adds nothing to a union with another one.

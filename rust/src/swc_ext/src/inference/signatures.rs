@@ -25,6 +25,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Relation, Shape, Signature};
 use super::lists::{Element, ElementKind, Part};
+use super::overloads::{Argument as CallArgument, CallSite, accepts_type_arguments};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
 use crate::symbols::Symbols;
@@ -307,6 +308,14 @@ impl<'a> Symbols<'a> {
       _ => return Some(vec![]),
     };
     self.read_enum(scope);
+    if let Some(shape) = self.inference.shapes.get(&scope)
+      && shape.is_instantiated
+    {
+      return Some(match kind {
+        SignatureKind::Call => shape.calls.clone(),
+        SignatureKind::Construct => shape.constructs.clone(),
+      });
+    }
     let mut signatures = vec![];
     for scope in self.lineage(scope) {
       let functions = self.inference.signatures(scope);
@@ -361,7 +370,16 @@ impl<'a> Symbols<'a> {
       // the constraints.
       let known = match params[1] {
         Some(params) => [signature, expected].map(|function| self.shared_signature(*function, params)),
-        None => [self.base_signature(*signature), Some(*expected)],
+        None => {
+          let result = self.return_type(*expected);
+          let known = self.signature_in_context(*signature, *expected, result);
+          if let Some(known) = known
+            && let Some(result) = self.is_assignable_signature(known, *expected, None)
+          {
+            return Some(result);
+          }
+          [self.base_signature(*signature), Some(*expected)]
+        }
       };
       if let [Some(signature), Some(expected)] = known
         && self.is_assignable_signature(signature, expected, None) == Some(true)
@@ -438,8 +456,36 @@ impl<'a> Symbols<'a> {
     })
   }
 
+  /// A signature with the type arguments that follow from the parameters and the result of another one.
+  pub(super) fn signature_in_context(
+    &mut self,
+    function: usize,
+    context: usize,
+    result: Option<Type>,
+  ) -> Option<usize> {
+    let signature = self.inference.functions[function].clone();
+    let Some(type_params) = signature.type_params else {
+      return Some(function);
+    };
+    let known = self.inference.functions[context].clone();
+    let params = self.arguments(&known)?;
+    let args = params
+      .list
+      .into_iter()
+      .map(|argument| CallArgument::Element(argument.ty));
+    let rest = params
+      .rest
+      .map(|ty| CallArgument::List(Some(self.shape(Shape::array(ty)))));
+    let site = CallSite::with_types(known.block, args.chain(rest).collect(), result);
+    let args = self.infer_arguments(&site, &signature, type_params);
+    self.applied_signature(function, |_, _, param| {
+      let index = type_params.params.iter().position(|other| std::ptr::eq(other, param))?;
+      args.get(index).cloned().flatten()
+    })
+  }
+
   /// A signature with the type parameters of another one.
-  fn shared_signature(&mut self, function: usize, params: &'a TsTypeParamDecl) -> Option<usize> {
+  pub(super) fn shared_signature(&mut self, function: usize, params: &'a TsTypeParamDecl) -> Option<usize> {
     let own = self.inference.functions[function].type_params?;
     if own.params.len() != params.params.len() || own.params.iter().any(|param| param.constraint.is_some()) {
       return None;
@@ -463,10 +509,6 @@ impl<'a> Symbols<'a> {
     let Some(params) = signature.type_params else {
       return Some(function);
     };
-    if signature.annotation.is_none() && signature.body.is_some() {
-      // The types in the body belong to the type parameters.
-      return None;
-    }
     self.inference.spend()?;
     let scope = self.type_scope(signature.block);
     let mut args = vec![];
@@ -481,7 +523,15 @@ impl<'a> Symbols<'a> {
       (Some(class), Some(base)) => self.constructor_scope(class, scope, base)?,
       _ => scope,
     };
-    let result = signature.class.map(|class| self.instance(class, args));
+    let result = match signature.class {
+      Some(class) => Some(self.instance(class, args)),
+      None if signature.annotation.is_none() && signature.body.is_some() => {
+        // The types in the body belong to the type parameters.
+        let ty = self.own_return_type(function);
+        Some(ty.and_then(|ty| self.with_arguments(&ty, scope)))
+      }
+      None => None,
+    };
     let constructor = signature.class.is_some();
     let function = self.inference.add_signature(Signature {
       block: scope,
@@ -493,6 +543,51 @@ impl<'a> Symbols<'a> {
       self.constructor_defaults(function);
     }
     Some(function)
+  }
+
+  /// The type of `f<"a">`, which only has the signatures for these type arguments, but all other members of the value.
+  pub(super) fn instantiated_value(&mut self, ty: &Type, args: &[Option<Type>]) -> Option<Type> {
+    if ty.is_any() {
+      return Some(Type::Any);
+    }
+    if let Type::Union(types) = ty.plain() {
+      let types: Vec<_> = types.iter().map(|ty| self.instantiated_value(ty, args)).collect();
+      return Type::union(types);
+    }
+    let mut functions = [vec![], vec![]];
+    for (kind, functions) in [SignatureKind::Call, SignatureKind::Construct]
+      .into_iter()
+      .zip(&mut functions)
+    {
+      for function in self.signatures_of(ty, kind)? {
+        let signature = self.inference.functions[function].clone();
+        if signature.type_params.is_none() || !accepts_type_arguments(&signature, Some(args)) {
+          continue;
+        }
+        functions.push(self.applied_signature(function, |symbols, scope, param| {
+          let params = &signature.type_params?.params;
+          let index = params
+            .iter()
+            .position(|other| other.name.to_id() == param.name.to_id())?;
+          match args.get(index) {
+            Some(ty) => ty.clone(),
+            None => symbols.type_of(scope, param.default.as_deref()?),
+          }
+        })?);
+      }
+    }
+    let [calls, constructs] = functions;
+    if let (Type::Function(_), [function]) = (ty.plain(), calls.as_slice()) {
+      return Some(Type::Function(*function));
+    }
+    let scope = self.object_of(ty)?;
+    Some(self.shape(Shape {
+      bases: vec![(0, Base::Object(scope))],
+      calls,
+      constructs,
+      is_instantiated: true,
+      ..Shape::object()
+    }))
   }
 
   /// The type `ReturnType<F>` or `InstanceType<F>`, which belongs to the last one of several signatures.
@@ -527,7 +622,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// A rest parameter with several possible tuples is a choice of argument lists, not an array of their elements.
-  fn rest_union(&mut self, signature: &Signature<'a>) -> Option<Type> {
+  pub(super) fn rest_union(&mut self, signature: &Signature<'a>) -> Option<Type> {
     let param = signature.params.last().filter(|param| param.is_rest)?;
     let ty = self.parameter_type(signature, param)?;
     matches!(&ty, Type::Union(types) if !types.is_empty()).then_some(ty)
@@ -908,7 +1003,7 @@ impl<'a> Symbols<'a> {
           .filter(|param| param.annotation.is_some() || param.initializer.is_some())
           .map(|param| self.parameter_type(&signature, param))
           .collect();
-        let result = self.return_type(*function);
+        let result = self.own_return_type(*function);
         if result.is_none() && signature.annotation.is_none() {
           let body = signature.body?;
           return if body_mentions_receiver(body) {
@@ -966,7 +1061,15 @@ impl<'a> Symbols<'a> {
           self.expression_type(signature.block, value).map(Type::widen)
         }
       }
-      None if signature.body.is_some() => None,
+      None if let Some(body) = signature.body => {
+        // The place of the function can tell the type.
+        let index = signature.params.iter().position(|other| std::ptr::eq(other, param))?;
+        if param.is_rest {
+          self.contextual_rest(body.address(), index)
+        } else {
+          self.contextual_parameter(body.address(), index)
+        }
+      }
       None => Some(Type::Any),
     }
   }

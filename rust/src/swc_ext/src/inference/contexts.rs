@@ -26,6 +26,7 @@ use swc_ecma_ast::*;
 use super::declarations::{Field, FunctionBody, Kind, Names, Property, Shape};
 use super::indexes::Indexes;
 use super::lists::Tail;
+use super::overloads::{CallSite, Skipped};
 use super::signatures::SignatureKind;
 use super::types::Type;
 use crate::symbols::Symbols;
@@ -37,6 +38,31 @@ pub(crate) struct Call<'a> {
   pub callee: &'a Expr,
   pub is_new: bool,
   pub type_args: Option<&'a TsTypeParamInstantiation>,
+}
+
+impl<'a> Call<'a> {
+  /// The parts of a call of a function, also after `?.`.
+  pub fn of(expr: &'a Expr) -> Option<Self> {
+    let (args, callee, type_args) = match expr {
+      Expr::Call(CallExpr {
+        args,
+        callee: Callee::Expr(callee),
+        type_args,
+        ..
+      }) => (args, callee, type_args),
+      Expr::OptChain(chain) => match &*chain.base {
+        OptChainBase::Call(call) => (&call.args, &call.callee, &call.type_args),
+        OptChainBase::Member(_) => return None,
+      },
+      _ => return None,
+    };
+    Some(Self {
+      args,
+      callee,
+      is_new: false,
+      type_args: type_args.as_deref(),
+    })
+  }
 }
 
 /// Where a value goes. The type of this place tells what a generator expects as the result of `yield`.
@@ -299,6 +325,11 @@ impl<'a> Symbols<'a> {
         ty => ResultContext::Type(ty),
       };
     }
+    if let Some(result) = self.inference.compared_functions.get(&body.address()) {
+      return result
+        .clone()
+        .map_or(ResultContext::None, |ty| ResultContext::Type(Some(ty)));
+    }
     let Some((block, place)) = self.flow.function_places.get(&body.address()).cloned() else {
       return ResultContext::None;
     };
@@ -397,31 +428,41 @@ impl<'a> Symbols<'a> {
     (!has_parameter(&ty)).then_some(ty)
   }
 
-  /// The type of the parameter for an argument.
-  fn argument_type(&mut self, block: usize, call: Call<'a>, index: usize, arguments: TypeArguments) -> Option<Type> {
-    let Call {
-      args,
-      callee,
-      is_new,
-      type_args,
-    } = call;
-    if args.iter().any(|arg| arg.spread.is_some()) {
+  /// The type of a rest parameter without a type of its own: the list of the parameters from an index on.
+  pub(super) fn contextual_rest(&mut self, function: usize, index: usize) -> Option<Type> {
+    let (block, place) = self.flow.function_places.get(&function)?.clone();
+    let signature = self.contextual_signature(block, &place)?;
+    if signature.type_params.is_some() {
       return None;
     }
-    let ty = self.expression_type(block, callee)?;
+    self.inference.spend()?;
+    let signature = self.inference.add_signature(signature);
+    let list = self.parameter_list(signature)?;
+    let ty = self.rest(&list, index)?;
+    (self.parameters_of(&ty).is_empty()).then_some(ty)
+  }
+
+  /// The type of the parameter for an argument.
+  fn argument_type(&mut self, block: usize, call: Call<'a>, index: usize, arguments: TypeArguments) -> Option<Type> {
+    let ty = self.expression_type(block, call.callee)?;
     let ty = self.non_nullish(&ty)?;
     if ty.is_any() {
       return Some(Type::Any);
     }
-    let kind = if is_new {
+    let kind = if call.is_new {
       SignatureKind::Construct
     } else {
       SignatureKind::Call
     };
     let functions = self.signatures_of(&ty, kind)?;
+    let index = self.argument_position(block, call.args, index)?;
+    let site = CallSite {
+      skipped: Skipped::From(index),
+      ..self.call_site(block, call)
+    };
     let function = match functions.as_slice() {
       [function] => *function,
-      functions => self.applicable_overload(block, functions, args, index)?,
+      functions => self.selected_signature(&site, functions)?.function,
     };
     let mut signature = self.inference.functions[function].clone();
     if let Some(params) = signature.type_params.take() {
@@ -433,14 +474,11 @@ impl<'a> Symbols<'a> {
           let names: Vec<_> = params.params.iter().map(|param| param.name.to_id()).collect();
           param.annotation.is_none_or(|ty| super::calls::uses_any(ty, &names))
         });
-      signature.block = if let Some(types) = type_args {
-        let types: Vec<_> = types.params.iter().map(|ty| self.type_of(block, ty)).collect();
-        self.apply(signature.block, params, &types)
-      } else if arguments == TypeArguments::Own || !is_used {
+      signature.block = if call.type_args.is_none() && (arguments == TypeArguments::Own || !is_used) {
         // The parameter does not depend on the arguments.
         self.parameter_scope(signature.block, params)
       } else {
-        self.scope_before(block, args, &signature, params, index)?
+        self.selected_signature(&site, &[function])?.scope
       };
     }
     self.arguments(&signature)?.at(index)?

@@ -25,15 +25,27 @@ use swc_ecma_ast::*;
 
 use super::declarations::{Field, Kind, Shape, Signature};
 use super::facts::Facts;
+use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 
+/// A type whose parts are only known with the type arguments of a call.
+#[derive(Clone)]
+pub(crate) enum WaitingType<'a> {
+  /// An annotation in a generic function, e.g. `Readonly<T>`, `T & string` or `T["a"]`, and its scope.
+  Annotation(usize, &'a TsType),
+  /// The value of a promise, or another value itself. The type is a type parameter.
+  Awaited(Type),
+}
+
 /// The types with other ones for the type parameters. A type that contains itself has none here.
 struct Arguments {
   known: HashMap<Type, Option<Type>>,
   names: Vec<Id>,
+  /// The object of a call, which `this` stands for in the type of a method.
+  receiver: Option<Type>,
   types: HashMap<Id, Option<Type>>,
 }
 
@@ -44,34 +56,116 @@ impl<'a> Symbols<'a> {
     let mut arguments = Arguments {
       known: HashMap::new(),
       names: types.keys().cloned().collect(),
+      receiver: None,
       types,
+    };
+    self.substituted(ty, &mut arguments)
+  }
+
+  /// The type of a member or of the result of a method for an object of this type.
+  pub(super) fn with_receiver(&mut self, ty: &Type, receiver: &Type) -> Option<Type> {
+    let mut arguments = Arguments {
+      known: HashMap::new(),
+      names: vec![],
+      receiver: Some(receiver.clone()),
+      types: HashMap::new(),
     };
     self.substituted(ty, &mut arguments)
   }
 
   /// The type of a place without the type parameters of the call around it, which have no arguments yet.
   pub(super) fn with_constraints(&mut self, ty: &Type) -> Option<Type> {
+    self.without_parameters(ty, Self::constraint_or_unknown)
+  }
+
+  /// The type of a place with the type arguments that the calls around it already have. It asks for nothing instead of the
+  /// other ones.
+  pub(super) fn without_open_parameters(&mut self, ty: &Type) -> Option<Type> {
+    self.without_parameters(ty, |symbols, name| {
+      let mut open = symbols.inference.open_params.iter().rev();
+      match open.find(|(open, _)| open == name) {
+        Some((_, known)) => known.clone().unwrap_or(Some(Type::never())),
+        None => symbols.constraint_or_unknown(name),
+      }
+    })
+  }
+
+  fn without_parameters(
+    &mut self,
+    ty: &Type,
+    mut argument: impl FnMut(&mut Self, &Id) -> Option<Type>,
+  ) -> Option<Type> {
     let names = self.parameters_of(ty);
     if names.is_empty() {
       return Some(ty.clone());
     }
-    let types = names
-      .iter()
-      .map(|name| (name.clone(), self.constraint_or_unknown(name)))
-      .collect();
+    let types = names.iter().map(|name| (name.clone(), argument(self, name))).collect();
     let mut arguments = Arguments {
       known: HashMap::new(),
       names,
+      receiver: None,
       types,
     };
     self.substituted(ty, &mut arguments)
   }
 
+  /// The type that a program writes in the code of a function, where type parameters can stand for themselves.
+  pub(super) fn annotated_type(&mut self, block: usize, annotation: &'a TsType) -> Option<Type> {
+    let ty = self.type_of(block, annotation);
+    if ty.is_some() || self.parameters_in(block, annotation).is_empty() {
+      return ty;
+    }
+    let key = (block, address(annotation));
+    let waiting = &mut self.inference.waiting;
+    let index = *self.inference.waiting_annotations.entry(key).or_insert_with(|| {
+      waiting.push(WaitingType::Annotation(block, annotation));
+      waiting.len() - 1
+    });
+    Some(Type::Waiting(index))
+  }
+
+  /// The type `Awaited<T>`.
+  pub(super) fn waiting_awaited(&mut self, ty: &Type) -> Type {
+    let waiting = &mut self.inference.waiting;
+    let index = *self.inference.waiting_values.entry(ty.clone()).or_insert_with(|| {
+      waiting.push(WaitingType::Awaited(ty.clone()));
+      waiting.len() - 1
+    });
+    Type::Waiting(index)
+  }
+
+  /// Read a type again with the arguments that are known now.
+  fn substituted_waiting(&mut self, index: usize, arguments: &mut Arguments) -> Option<Type> {
+    match self.inference.waiting[index].clone() {
+      WaitingType::Annotation(block, annotation) => {
+        let scope = self.type_scope(block);
+        for name in self.parameters_in(block, annotation) {
+          // The arguments can leave another type parameter around the call.
+          let ty = match arguments.types.get(&name) {
+            Some(ty) => Some(ty.clone()?),
+            None => Some(Type::Parameter(name.clone())),
+          };
+          self.bind_type(scope, name, ty);
+        }
+        self.annotated_type(scope, annotation)
+      }
+      WaitingType::Awaited(ty) => {
+        let ty = self.substituted(&ty, arguments)?;
+        self.awaited_type(&ty)
+      }
+    }
+  }
+
   fn substituted(&mut self, ty: &Type, arguments: &mut Arguments) -> Option<Type> {
-    if !self.has_parameters(ty, &arguments.names) {
+    let is_used = match arguments.receiver {
+      Some(_) => self.mentions_receiver_type(ty)?,
+      None => self.has_parameters(ty, &arguments.names),
+    };
+    if !is_used {
       return Some(ty.clone());
     }
     match ty {
+      Type::This(_) => return arguments.receiver.clone(),
       Type::Limited(name, Literal::Null) => {
         let ty = arguments.types.get(name).cloned().flatten()?;
         return self.adjusted(&ty, Facts::NOT_NULL);
@@ -121,6 +215,7 @@ impl<'a> Symbols<'a> {
         let types: Vec<_> = types.iter().map(|ty| self.substituted(ty, arguments)).collect();
         Type::union(types)
       }
+      Type::Waiting(index) => self.substituted_waiting(*index, arguments),
       _ => None,
     }
   }
@@ -140,7 +235,7 @@ impl<'a> Symbols<'a> {
       param.inferred = Some(self.substituted(&ty, arguments)?);
       (param.annotation, param.initializer) = (None, None);
     }
-    let result = self.return_type(function)?;
+    let result = self.own_return_type(function)?;
     let result = self.substituted(&result, arguments);
     Some(self.inference.add_signature(Signature {
       annotation: None,

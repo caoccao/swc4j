@@ -504,7 +504,7 @@ impl<'a> Symbols<'a> {
         let constraint = self.constraint_or_unknown(id)?;
         return self.is_derived(&constraint, &target.clone());
       }
-      Type::Other | Type::Deferred(_) => return None,
+      Type::Other | Type::Deferred(_) | Type::Waiting(_) => return None,
       Type::Branded(primitive, scope) => {
         let parts = [(**primitive).clone(), Type::Object(*scope)];
         let target = target.clone();
@@ -612,7 +612,7 @@ impl<'a> Symbols<'a> {
     };
     if name.is_none() && expected.is_none() {
       // Nothing extends such a type.
-      return (!matches!(target, Type::Deferred(_) | Type::Other)).then_some(false);
+      return (!matches!(target, Type::Deferred(_) | Type::Other | Type::Waiting(_))).then_some(false);
     }
     let mut is_known = true;
     for scope in self.lineage(scope) {
@@ -640,6 +640,9 @@ impl<'a> Symbols<'a> {
     let Some(ty) = ty else {
       return holds.then_some(expected);
     };
+    if ty.members().iter().any(|ty| matches!(ty, Type::Conflict(_))) {
+      return self.narrow_conflicts(ty, expected, holds, is_derived);
+    }
     if ty.is_never() {
       return Some(ty);
     }
@@ -714,7 +717,51 @@ impl<'a> Symbols<'a> {
       return Some(expected);
     }
     // A value can still have both types.
-    self.intersection([Some(ty), Some(expected)])
+    let mut types = vec![];
+    for member in &members {
+      for candidate in self.expand(&expected) {
+        let both = self.intersection([Some(member.clone()), Some(candidate.clone())])?;
+        if !both.is_never() {
+          types.push(Some(both));
+        } else if [member, &candidate].iter().all(|ty| is_object(ty)) {
+          types.push(Some(Type::Conflict([member.clone(), candidate].into())));
+        }
+      }
+    }
+    let ty = Type::union(types)?;
+    let is_empty = ty.members().iter().all(|ty| matches!(ty, Type::Conflict(_)));
+    Some(if is_empty { Type::never() } else { ty })
+  }
+
+  /// TypeScript finds types that exclude each other in all types of a guard, so nothing else is left if no other type belongs
+  /// to it. `instanceof` only looks at the classes.
+  fn narrow_conflicts(&mut self, ty: Type, expected: Type, holds: bool, is_derived: bool) -> Option<Type> {
+    let (conflicts, others): (Vec<_>, Vec<_>) = ty
+      .members()
+      .iter()
+      .cloned()
+      .partition(|ty| matches!(ty, Type::Conflict(_)));
+    let others = Type::from_members(others);
+    if !holds {
+      return self.narrow_to(Some(others), expected, holds, is_derived);
+    }
+    let mut is_related = !is_derived;
+    for conflict in conflicts {
+      let Type::Conflict(types) = conflict else { continue };
+      for ty in types.iter() {
+        is_related = is_related || self.is_derived(ty, &expected)?;
+      }
+    }
+    if !is_related {
+      return self.narrow_to(Some(others), expected, holds, is_derived);
+    }
+    let mut types = vec![];
+    for candidate in self.expand(&expected) {
+      for member in others.members() {
+        types.extend(self.closer_type(member, &candidate, is_derived)?.map(Some));
+      }
+    }
+    Type::union(types)
   }
 
   /// The same for a type with type parameters whose constraints count. `T & "x"` only has the values of the constraint that
@@ -797,7 +844,7 @@ impl<'a> Symbols<'a> {
 
   fn presence(&mut self, ty: &Type, name: &Atom) -> Option<Presence> {
     let scope = match ty.plain() {
-      Type::Other | Type::Deferred(_) | Type::Parameter(_) => return None,
+      Type::Other | Type::Deferred(_) | Type::Parameter(_) | Type::Waiting(_) => return None,
       Type::NonPrimitive => return Some(Presence::Missing),
       ty if ty.is_nullish() => return Some(Presence::Missing),
       Type::Branded(_, scope) => *scope,
@@ -927,4 +974,12 @@ fn is_primitive(ty: &Type) -> bool {
     )
   };
   is_primitive(ty) || *ty == Type::NonPrimitive || ty.is_same(&Type::boolean())
+}
+
+/// Whether a type can exclude another one by a property.
+fn is_object(ty: &Type) -> bool {
+  matches!(
+    ty.plain(),
+    Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Object(_)
+  )
 }

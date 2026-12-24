@@ -291,6 +291,9 @@ pub(crate) enum Type {
   Branded(Rc<Type>, usize),
   /// It names nothing, and only a value of its limit is known.
   Deferred(Rc<Deferred>),
+  /// Two types that exclude each other by a property, after the guard for the second one. No value has both, but TypeScript
+  /// keeps them for the next guard. This only exists while the code is being followed.
+  Conflict(Rc<[Type; 2]>),
   /// All members of an enum.
   Enum(usize),
   /// An array to which the code still adds elements of these types. It only exists while the code is being followed.
@@ -332,6 +335,8 @@ pub(crate) enum Type {
   /// The type `unique symbol`, which has one value.
   Unique(UniqueSymbol),
   Unknown,
+  /// A type that a type parameter decides about, e.g. `Readonly<T>`. See `WaitingType`.
+  Waiting(usize),
 }
 
 impl Type {
@@ -502,6 +507,16 @@ impl Type {
     match self {
       Self::Union(types) => types,
       ty => std::slice::from_ref(ty),
+    }
+  }
+
+  /// The type without the parts that exclude each other.
+  pub fn without_conflicts(self) -> Self {
+    let is_conflict = |ty: &Type| matches!(ty, Self::Conflict(_));
+    if self.members().iter().any(is_conflict) {
+      self.without(is_conflict)
+    } else {
+      self
     }
   }
 

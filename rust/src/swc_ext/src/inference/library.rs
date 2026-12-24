@@ -22,12 +22,12 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::calls::CallSite;
 use super::contexts::Call;
 use super::declarations::{Base, Field, KeyKind, Kind, MappedKeys, Property, Shape};
 use super::expressions::Context;
 use super::library_types::global;
 use super::lists::Tail;
+use super::overloads::CallSite;
 use super::signatures::SignatureKind;
 use super::types::{Literal, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
@@ -141,7 +141,8 @@ impl<'a> Symbols<'a> {
     if name == "Array"
       || name.starts_with("Intl.") && super::library_declarations::is_declared(&format!("{name}Constructor"))
     {
-      return self.new_global(block, name, args, call.type_args, context);
+      let call = Call { is_new: true, ..call };
+      return self.new_global(block, name, call, context);
     }
     if args.iter().any(|arg| arg.spread.is_some()) {
       return None;
@@ -448,7 +449,7 @@ impl<'a> Symbols<'a> {
       "entries" => {
         let element = self.element(&ty);
         let entry = self.shape(Shape::tuple([Some(Type::Number), element]));
-        Some(self.shape(Shape::iterable(Some(entry))))
+        self.library_type(&"ArrayIterator".into(), &[Some(entry)])
       }
       "every" | "includes" | "some" => Some(Type::boolean()),
       "filter" | "find" | "findLast" => {
@@ -475,7 +476,7 @@ impl<'a> Symbols<'a> {
       },
       "forEach" => Some(Type::fixed(Literal::Void)),
       "join" | "toLocaleString" | "toString" => Some(Type::String),
-      "keys" => Some(self.shape(Shape::iterable(Some(Type::Number)))),
+      "keys" => self.library_type(&"ArrayIterator".into(), &[Some(Type::Number)]),
       "flatMap" | "map" => {
         let element = match type_arg {
           Some(ty) => ty,
@@ -505,7 +506,7 @@ impl<'a> Symbols<'a> {
       },
       "values" => {
         let element = self.element(&ty);
-        Some(self.shape(Shape::iterable(element)))
+        self.library_type(&"ArrayIterator".into(), &[element])
       }
       _ => None,
     }
@@ -550,7 +551,7 @@ impl<'a> Symbols<'a> {
       return None;
     };
     if self.inference.functions[function].type_params.is_some() {
-      return None;
+      return self.context_result(function, block, args);
     }
     self.give_arguments(function, args);
     self.return_type(function)
@@ -695,16 +696,10 @@ impl<'a> Symbols<'a> {
     Some(ty)
   }
 
-  pub(super) fn new_global(
-    &mut self,
-    block: usize,
-    name: &str,
-    args: &'a [ExprOrSpread],
-    type_args: Option<&'a TsTypeParamInstantiation>,
-    context: &Context,
-  ) -> Option<Type> {
+  pub(super) fn new_global(&mut self, block: usize, name: &str, call: Call<'a>, context: &Context) -> Option<Type> {
+    let Call { args, type_args, .. } = call;
     let types = type_args.map(|args| args.params.iter().map(|ty| self.type_of(block, ty)).collect::<Vec<_>>());
-    match (name, types.as_deref(), args) {
+    let known = match (name, types.as_deref(), args) {
       ("Array", Some([element]), _) => Some(self.shape(Shape::array(element.clone()))),
       ("Array", None, args) => {
         let mut types = vec![];
@@ -798,19 +793,45 @@ impl<'a> Symbols<'a> {
           Some(self.shape(Shape::set(element)))
         }
       }
-      _ => self.library_instance(block, name, args, types.as_deref(), context),
+      _ => None,
+    };
+    if known.is_some() {
+      return known;
     }
+    // The declarations tell the type of an object without special rules.
+    let functions = self.signatures_of(&Type::Global(name.into()), SignatureKind::Construct)?;
+    let site = CallSite {
+      result: context.expected.clone().flatten(),
+      ..self.call_site(block, call)
+    };
+    self.call_result(&site, &functions)
   }
 
   /// The type arguments that the place of a value asks for, if it is one for a type of the library with one of these names.
   fn expected_arguments_of(&mut self, context: &Context, names: &[&str]) -> Option<Vec<Option<Type>>> {
-    let expected = self.with_constraints(context.expected.as_ref()?.as_ref()?)?;
-    expected.members().iter().find_map(|ty| {
-      let library = match ty.plain() {
-        Type::Library(library) => library.clone(),
-        ty => self.collection_type(ty)?,
-      };
-      names.contains(&library.name.as_str()).then(|| library.args.clone())
+    let arguments = |symbols: &mut Self, expected: Option<Type>| {
+      expected?.members().iter().find_map(|ty| {
+        let library = match ty.plain() {
+          Type::Library(library) => library.clone(),
+          ty => symbols.collection_type(ty)?,
+        };
+        names.contains(&library.name.as_str()).then(|| library.args.clone())
+      })
+    };
+    let expected = context.expected.as_ref()?.as_ref()?;
+    let known = self.without_open_parameters(expected);
+    let known = arguments(self, known);
+    let limits = self.with_constraints(expected);
+    let limits = arguments(self, limits)?;
+    Some(match known {
+      // The calls around it can already have some type arguments.
+      Some(known) if known.len() == limits.len() => {
+        let args = known.into_iter().zip(limits);
+        args
+          .map(|(known, limit)| if known == Some(Type::never()) { limit } else { known })
+          .collect()
+      }
+      _ => limits,
     })
   }
 
@@ -827,64 +848,6 @@ impl<'a> Symbols<'a> {
     candidates
       .into_iter()
       .find(|candidate| self.is_assignable(&ty, candidate) == Some(true))
-  }
-
-  /// Use the declarations for constructors without special inference rules.
-  fn library_instance(
-    &mut self,
-    block: usize,
-    name: &str,
-    args: &'a [ExprOrSpread],
-    types: Option<&[Option<Type>]>,
-    context: &Context,
-  ) -> Option<Type> {
-    let signatures = self.signatures_of(&Type::Global(name.into()), SignatureKind::Construct)?;
-    for function in signatures {
-      let signature = self.inference.functions[function].clone();
-      let required = signature
-        .params
-        .iter()
-        .filter(|param| !param.is_optional && !param.is_rest)
-        .count();
-      if args.len() < required
-        || (args.len() > signature.params.len() && !signature.params.last().is_some_and(|param| param.is_rest))
-      {
-        continue;
-      }
-      let scope = if let Some(type_params) = signature.type_params {
-        let inferred;
-        let types = match types {
-          Some(types) => types,
-          None => {
-            let site = CallSite {
-              result: context.expected.clone().flatten(),
-              ..CallSite::new(block, args)
-            };
-            let params = signature.params.clone();
-            inferred = self.constructor_arguments(&site, signature.block, params, signature.annotation, type_params)?;
-            &inferred
-          }
-        };
-        self.apply(signature.block, type_params, types)
-      } else {
-        if types.is_some() {
-          continue;
-        }
-        signature.block
-      };
-      if signature.params.iter().zip(args).any(|(param, arg)| {
-        if param.is_rest || arg.spread.is_some() {
-          return false;
-        }
-        let expected = param.annotation.and_then(|annotation| self.type_of(scope, annotation));
-        let actual = self.expression_type(block, &arg.expr);
-        matches!((actual,expected),(Some(actual),Some(expected)) if self.is_assignable(&actual,&expected)==Some(false))
-      }) {
-        continue;
-      }
-      return self.type_of(scope, signature.annotation?);
-    }
-    None
   }
 
   /// The type of a member that each function or each constructor has.

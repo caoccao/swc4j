@@ -37,6 +37,7 @@ use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::signatures::SignatureKind;
+use super::substitution::WaitingType;
 use super::templates::{StringCase, is_part_of};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, property_text};
 use crate::symbols::{Key, Symbols};
@@ -214,7 +215,10 @@ impl<'a> Symbols<'a> {
       TsType::TsOptionalType(optional) => Type::optional(self.type_of(block, &optional.type_ann)),
       TsType::TsParenthesizedType(ty) => self.type_of(block, &ty.type_ann),
       TsType::TsTupleType(tuple) => self.tuple_type(block, tuple),
-      TsType::TsThisType(_) => self.type_argument(block, &("this".into(), Default::default()))?,
+      TsType::TsThisType(_) => match self.type_argument(block, &("this".into(), Default::default())) {
+        Some(ty) => ty,
+        None => self.this_annotation(ty),
+      },
       TsType::TsTypeLit(literal) => {
         self.inference.spend()?;
         let mut shape = Shape::object();
@@ -239,9 +243,18 @@ impl<'a> Symbols<'a> {
       }),
       TsType::TsTypeQuery(TsTypeQuery {
         expr_name: TsTypeQueryExpr::TsEntityName(name),
-        type_args: None,
+        type_args,
         ..
-      }) => self.entity(block, name).map(Type::fix),
+      }) => {
+        let ty = self.entity(block, name).map(Type::fix);
+        match type_args {
+          Some(args) => {
+            let args: Vec<_> = args.params.iter().map(|ty| self.type_of(block, ty)).collect();
+            self.instantiated_value(&ty?, &args)
+          }
+          None => ty,
+        }
+      }
       TsType::TsTypeRef(reference) => {
         let params = reference.type_params.iter().flat_map(|args| &args.params);
         let args: Vec<_> = params.map(|ty| self.type_of(block, ty)).collect();
@@ -1922,6 +1935,8 @@ impl<'a> Symbols<'a> {
           let result = library.args.first()?.as_ref()?;
           self.nested(|symbols| symbols.awaited_type(result))
         }
+        // After a guard, a type parameter can be `T & {}`.
+        Type::Branded(plain, _) if plain.as_parameter().is_some() => Some(self.waiting_awaited(ty)),
         Type::Branded(..) | Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Object(_) => {
           let scope = match ty {
             Type::Branded(_, scope) => *scope,
@@ -1942,7 +1957,9 @@ impl<'a> Symbols<'a> {
             Property::Unknown => None,
           }
         }
-        Type::Opaque(_) | Type::Other | Type::Parameter(_) => None,
+        Type::Parameter(_) | Type::Limited(..) => Some(self.waiting_awaited(ty)),
+        Type::Waiting(index) if let WaitingType::Awaited(_) = &self.inference.waiting[*index] => Some(ty.clone()),
+        Type::Opaque(_) | Type::Other | Type::Waiting(_) => None,
         ty => Some(ty.clone()),
       });
     }
@@ -1958,6 +1975,8 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|ty| match ty {
         ty if ty.as_parameter().is_some() => Some(ty.clone()),
+        // The value of `await v` with a type parameter for `v` has the type of `v` again.
+        Type::Waiting(index) if let WaitingType::Awaited(ty) = &self.inference.waiting[*index] => Some(ty.clone()),
         Type::Library(library) if matches!(library.name.as_str(), "Promise" | "PromiseLike") => {
           let result = library.args.first()?.as_ref()?;
           self.nested(|symbols| symbols.awaited_result(result))
@@ -2507,7 +2526,7 @@ pub(super) fn without_parens(mut ty: &TsType) -> &TsType {
 }
 
 /// The type `T` of `keyof T`.
-fn key_operand(ty: &TsType) -> Option<&TsType> {
+pub(super) fn key_operand(ty: &TsType) -> Option<&TsType> {
   match without_parens(ty) {
     TsType::TsTypeOperator(TsTypeOperator {
       op: TsTypeOperatorOp::KeyOf,
@@ -2519,7 +2538,7 @@ fn key_operand(ty: &TsType) -> Option<&TsType> {
 }
 
 /// The name of a type without arguments, which can be the one of a type parameter.
-fn type_name(ty: &TsType) -> Option<Id> {
+pub(super) fn type_name(ty: &TsType) -> Option<Id> {
   match without_parens(ty) {
     TsType::TsTypeRef(TsTypeRef {
       type_name: TsEntityName::Ident(id),

@@ -1,0 +1,220 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+//! Finds the object `T` for a value whose place is a mapped type such as `Readonly<T>` or `{ [K in keyof T]: Box<T[K]> }`.
+//! TypeScript reads the mapped type backwards for each property of the value.
+
+use swc_ecma_ast::*;
+
+use super::annotations::{key_operand, type_name};
+use super::calls::stand_in;
+use super::candidates::Candidates;
+use super::declarations::{Field, Shape};
+use super::indexes::Indexes;
+use super::lists::{Element, ElementKind, Part};
+use super::types::{Literal, Type};
+use crate::symbols::Symbols;
+
+/// A mapped type for the keys of a type parameter.
+pub(super) struct Mapping<'a> {
+  /// Whether all properties of the mapped type can be missing.
+  adds_optional: bool,
+  adds_readonly: bool,
+  /// The object with the keys.
+  pub parameter: Id,
+  /// The type of the values and its scope, unless they are the ones of the object. The name stands for the type of one value.
+  template: Option<(usize, &'a TsType, Id)>,
+}
+
+impl<'a> Symbols<'a> {
+  /// The mapped type that an annotation stands for, if it has the keys of one of these type parameters.
+  pub(super) fn mapping_of(&mut self, scope: usize, annotation: &'a TsType, names: &[Id]) -> Option<Mapping<'a>> {
+    self.nested(|symbols| symbols.nested_mapping(scope, annotation, names))
+  }
+
+  fn nested_mapping(&mut self, scope: usize, annotation: &'a TsType, names: &[Id]) -> Option<Mapping<'a>> {
+    match annotation {
+      TsType::TsMappedType(mapped) => {
+        let object = key_operand(mapped.type_param.constraint.as_deref()?)?;
+        let parameter = self.parameter_named(scope, object, names)?;
+        if mapped.name_type.is_some() {
+          return None;
+        }
+        let key = mapped.type_param.name.to_id();
+        // With this object for `T`, the type `T[K]` stands for itself.
+        let values = self.shape(Shape {
+          indexes: Indexes::of_strings(Field::Known(Some(Type::Parameter(key.clone())))),
+          ..Shape::object()
+        });
+        let block = self.type_scope(scope);
+        self.bind_type(block, type_name(object)?, Some(values));
+        self.bind_type(block, key.clone(), Some(Type::String));
+        let is_added =
+          |modifier: Option<TruePlusMinus>| matches!(modifier, Some(TruePlusMinus::True | TruePlusMinus::Plus));
+        Some(Mapping {
+          adds_optional: is_added(mapped.optional),
+          adds_readonly: is_added(mapped.readonly),
+          parameter,
+          template: Some((block, mapped.type_ann.as_deref()?, key)),
+        })
+      }
+      TsType::TsParenthesizedType(ty) => self.mapping_of(scope, &ty.type_ann, names),
+      TsType::TsTypeRef(reference) => {
+        let args = &reference.type_params.as_ref()?.params;
+        if let Some((parent, alias)) = self.type_alias(scope, &reference.type_name) {
+          self.inference.spend()?;
+          let args: Vec<_> = args.iter().map(|ty| self.type_of(scope, ty)).collect();
+          let scope = self.apply(parent, alias.type_params.as_deref()?, &args);
+          return self.mapping_of(scope, &alias.type_ann, names);
+        }
+        let (TsEntityName::Ident(name), [object]) = (&reference.type_name, args.as_slice()) else {
+          return None;
+        };
+        let is_known = matches!(name.sym.as_str(), "Partial" | "Readonly" | "Required");
+        let is_global =
+          Self::is_library_name(name) || self.is_unresolved(name) && self.is_global_type(scope, &name.sym);
+        if !is_known || !is_global {
+          return None;
+        }
+        Some(Mapping {
+          adds_optional: name.sym == "Partial",
+          adds_readonly: name.sym == "Readonly",
+          parameter: self.parameter_named(scope, object, names)?,
+          template: None,
+        })
+      }
+      _ => None,
+    }
+  }
+
+  fn parameter_named(&mut self, scope: usize, ty: &'a TsType, names: &[Id]) -> Option<Id> {
+    match self.type_of(scope, ty)? {
+      Type::Parameter(name) if names.contains(&name) => Some(name),
+      _ => None,
+    }
+  }
+
+  /// The type of the place for a value of a mapped type. `expected` is the type with the constraint of the type parameter.
+  pub(super) fn mapped_context(&mut self, mapping: &Mapping<'a>, expected: Option<Type>) -> Option<Type> {
+    // An array for such a type is a tuple, as for `readonly [...T]`. With `as const`, it can still change if the type
+    // parameter stands for lists that can.
+    let constraint = self.constraint_or_unknown(&mapping.parameter);
+    let is_mutable = constraint.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+    let is_readonly = mapping.adds_readonly || !is_mutable;
+    let list = self.tuple(
+      vec![Part::Spread(Type::Parameter(mapping.parameter.clone()))],
+      is_readonly,
+    );
+    let mut types = vec![list];
+    for ty in expected?.members() {
+      let Type::Object(scope) = ty.plain() else {
+        types.push(Some(ty.clone()));
+        continue;
+      };
+      let shape = self.inference.shapes.get(scope)?;
+      if shape.is_list() {
+        continue;
+      }
+      if mapping.template.is_some() || shape.is_open {
+        types.push(Some(ty.clone()));
+        continue;
+      }
+      // The property `a` has the type `T["a"]`, which keeps a literal if its constraint is primitive.
+      let mut context = Shape::object();
+      for name in self.keys(*scope)?.names {
+        let ty = self.property(*scope, &name).and_then(|ty| stand_in(&ty));
+        context.names.insert(name, Field::Known(ty));
+      }
+      types.push(Some(self.shape(context)));
+    }
+    Type::union(types)
+  }
+
+  /// The object from which a mapped type makes a value. The outer option is none if that is not known, and the inner one if
+  /// the value tells nothing.
+  pub(super) fn unmapped(&mut self, ty: &Type, mapping: &Mapping<'a>) -> Option<Option<Type>> {
+    let scope = match ty.plain() {
+      Type::Any | Type::Function(_) | Type::NonPrimitive | Type::Unknown => return Some(None),
+      ty if ty.is_nullish() => return Some(None),
+      Type::Object(scope) => *scope,
+      _ => return None,
+    };
+    let shape = self.inference.shapes.get(&scope)?;
+    if shape.is_list() {
+      let is_readonly = shape.is_readonly;
+      let mut parts = vec![];
+      for element in self.list_elements(scope)? {
+        let kind = match element.kind {
+          ElementKind::Optional if mapping.adds_optional => ElementKind::Required,
+          kind => kind,
+        };
+        let ty = self.unmapped_value(&element.ty?, mapping)?;
+        parts.push(Part::Element(Element::new(kind, Some(ty))));
+      }
+      return self.tuple(parts, is_readonly).map(Some);
+    }
+    let keys = self.keys(scope)?;
+    let mut shape = Shape::object();
+    for name in &keys.names {
+      let ty = self.property(scope, name)?;
+      let ty = self.unmapped_value(&ty, mapping)?;
+      shape.insert_key(&keys.ty(name)?, Field::Known(Some(ty)))?;
+      if self.is_optional(scope, name) && !mapping.adds_optional {
+        shape.optionals.insert(name.clone());
+      }
+      if !mapping.adds_readonly && self.is_readonly_member(&Type::Object(scope), name)? {
+        shape.readonly.insert(name.clone());
+      }
+    }
+    for (key, field) in keys.indexes.iter() {
+      if key != Type::String {
+        continue;
+      }
+      let field = field.clone();
+      let ty = self.declaration(|symbols| symbols.field(field))?;
+      let ty = self.unmapped_value(&ty, mapping)?;
+      shape.indexes = Indexes::of_strings(Field::Known(Some(ty)));
+    }
+    if shape.names.is_empty() && shape.indexes.is_empty() {
+      return Some(None);
+    }
+    Some(Some(self.shape(shape)))
+  }
+
+  /// The type of a value in the object behind a mapped type.
+  fn unmapped_value(&mut self, ty: &Type, mapping: &Mapping<'a>) -> Option<Type> {
+    let ty = if mapping.adds_optional {
+      let void = Type::fixed(Literal::Void);
+      ty.without(|ty| ty.is_undefined() && !ty.is_same(&void))
+    } else {
+      ty.clone()
+    };
+    let Some((scope, template, name)) = &mapping.template else {
+      return Some(ty);
+    };
+    let target = self.type_of(*scope, template)?;
+    if matches!(&target, Type::Parameter(id) if id == name) {
+      return Some(ty);
+    }
+    let mut found = Candidates::new(vec![name.clone()], true);
+    self.infer(*scope, template, Some(&ty), false, &mut found);
+    let candidates = found.take(name);
+    if candidates.is_empty() {
+      return Some(Type::Unknown);
+    }
+    Type::union(candidates.into_iter().map(|candidate| candidate.ty))
+  }
+}

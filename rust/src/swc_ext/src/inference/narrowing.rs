@@ -369,6 +369,7 @@ impl<'a> Symbols<'a> {
       declared => declared.clone(),
     };
     let query = Query {
+      address,
       index: self.flow_types.index(reference),
       reference: reference.clone(),
       declared,
@@ -376,7 +377,8 @@ impl<'a> Symbols<'a> {
       container,
     };
     let flow = self.type_at(&query, node);
-    self.without_auto(if flow.is_unreachable { query.declared } else { flow.ty })
+    let ty = if flow.is_unreachable { query.declared } else { flow.ty };
+    self.without_auto(ty.map(Type::without_conflicts))
   }
 
   /// The type of a variable that something reads. An array gets the elements that the code has added so far.
@@ -456,6 +458,7 @@ impl<'a> Symbols<'a> {
     let container = self.flow.steps[node].container;
     self.resolve_calls(container);
     let query = Query {
+      address: 0,
       index: self.flow_types.index(reference),
       reference: reference.clone(),
       declared,

@@ -35,6 +35,8 @@ use crate::symbols::{MemberName, Symbols, computed_name, member_name};
 
 /// What to find out about a place.
 pub(super) struct Query {
+  /// The address of the expression that reads the place.
+  pub address: usize,
   pub reference: Reference,
   /// The index of the reference.
   pub index: usize,
@@ -308,18 +310,23 @@ impl<'a> Symbols<'a> {
   }
 
   /// Whether a condition in a constant can still tell something about a place, because nothing can change its members.
-  pub(super) fn is_constant_place(&mut self, reference: &Reference) -> Option<bool> {
-    let (id, path) = reference;
+  pub(super) fn is_constant_place(&mut self, query: &Query) -> Option<bool> {
+    let (id, path) = &query.reference;
     if !self.is_constant(id) {
       return Some(false);
     }
     if path.is_empty() {
       return Some(true);
     }
-    if *id == this_id() || *id == super_id() || is_pattern_id(id) {
+    if *id == super_id() || is_pattern_id(id) {
       return None;
     }
-    let mut ty = self.declared(id)?.without_nullish();
+    let mut ty = if *id == this_id() {
+      let receiver = self.flow.receivers.get(&query.address)?.clone();
+      self.receiver_type(&receiver)?
+    } else {
+      self.declared(id)?.without_nullish()
+    };
     for name in path {
       let mut is_readonly = !ty.is_never();
       for member in self.expand(&ty) {
@@ -328,12 +335,17 @@ impl<'a> Symbols<'a> {
       if !is_readonly {
         return Some(false);
       }
-      ty = self.member(&ty, name)?.without_nullish();
+      let member = if name.starts_with("\0.") {
+        self.private_member(&ty, name, None)
+      } else {
+        self.member(&ty, name)
+      };
+      ty = member?.without_nullish();
     }
     Some(true)
   }
 
-  fn is_readonly_member(&mut self, ty: &Type, name: &Atom) -> Option<bool> {
+  pub(super) fn is_readonly_member(&mut self, ty: &Type, name: &Atom) -> Option<bool> {
     if name.starts_with("\0=") {
       return Some(false);
     }

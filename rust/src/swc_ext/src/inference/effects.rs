@@ -21,6 +21,7 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
+use super::contexts::Call;
 use super::declarations::{Binding, Signature, Value, VariableKind, pattern_annotation};
 use super::flow::{Event, address};
 use super::references::private_name;
@@ -47,6 +48,13 @@ impl<'a> Symbols<'a> {
           };
         }
         Expr::Member(member) if !member.prop.is_computed() => {
+          is_member = true;
+          expr = member.obj.unwrap_parens();
+        }
+        Expr::OptChain(chain) if let OptChainBase::Member(member) = &*chain.base => {
+          if member.prop.is_computed() {
+            return false;
+          }
           is_member = true;
           expr = member.obj.unwrap_parens();
         }
@@ -94,10 +102,8 @@ impl<'a> Symbols<'a> {
   }
 
   /// The function of a call if it never returns or if it asserts something.
-  fn effect(&mut self, block: usize, call: &'a CallExpr) -> Option<usize> {
-    let Callee::Expr(callee) = &call.callee else {
-      return None;
-    };
+  fn effect(&mut self, block: usize, call: Call<'a>) -> Option<usize> {
+    let callee = call.callee;
     let functions = match self.declared_function(block, callee) {
       Some(function) => vec![function],
       None => {
@@ -105,6 +111,7 @@ impl<'a> Symbols<'a> {
         self.signatures_of(&ty, SignatureKind::Call)?
       }
     };
+    let site = self.call_site(block, call);
     let function = match functions.as_slice() {
       [function] => *function,
       functions => {
@@ -115,19 +122,19 @@ impl<'a> Symbols<'a> {
         if !has_effect {
           return None;
         }
-        self.applicable_overload(block, functions, &call.args, usize::MAX)?
+        self.selected_signature(&site, functions)?.function
       }
     };
     if !self.has_effect(function) {
       return None;
     }
     let signature = self.inference.functions[function].clone();
-    let Some(params) = signature.type_params else {
+    if signature.type_params.is_none() {
       return Some(function);
-    };
-    let scope = self.call_scope(block, &call.args, &signature, params)?;
+    }
+    let selection = self.selected_signature(&site, &[function])?;
     Some(self.inference.add_signature(Signature {
-      block: scope,
+      block: selection.scope,
       type_params: None,
       ..signature
     }))
@@ -145,28 +152,27 @@ impl<'a> Symbols<'a> {
 
   /// The type of a function or an object if each of its names has a written type.
   fn written_type_of(&mut self, block: usize, expr: &'a Expr) -> Option<Type> {
-    match expr.unwrap_parens() {
+    let expr = match expr.unwrap_parens() {
+      Expr::OptChain(chain) => match &*chain.base {
+        OptChainBase::Member(member) => return self.written_type_of_member(block, member),
+        OptChainBase::Call(_) => return None,
+      },
+      expr => expr,
+    };
+    match expr {
       Expr::Ident(id) => {
         let Some(id) = self.binding(block, id) else {
           return self.expression_type(block, expr);
         };
         self.written_binding(&id)
       }
-      Expr::Member(member) => {
-        let name = match &member.prop {
-          MemberProp::Computed(_) => return None,
-          MemberProp::Ident(name) => name.sym.clone(),
-          MemberProp::PrivateName(name) => private_name(name),
-        };
-        let object = self.written_type_of(block, &member.obj)?;
-        self.written_member(&object, &name)
-      }
+      Expr::Member(member) => self.written_type_of_member(block, member),
       Expr::SuperProp(member) => {
         let SuperProp::Ident(name) = &member.prop else {
           return None;
         };
         let base = self.base_of(member)?;
-        self.written_member(&base, &name.sym)
+        self.written_member(&base, &name.sym, None)
       }
       Expr::This(this) => {
         if let Some(ty) = self.inference.initializer_receivers.get(&block) {
@@ -177,6 +183,20 @@ impl<'a> Symbols<'a> {
       }
       _ => None,
     }
+  }
+
+  fn written_type_of_member(&mut self, block: usize, member: &'a MemberExpr) -> Option<Type> {
+    let name = match &member.prop {
+      MemberProp::Computed(_) => return None,
+      MemberProp::Ident(name) => name.sym.clone(),
+      MemberProp::PrivateName(name) => private_name(name),
+    };
+    let class = match &member.prop {
+      MemberProp::PrivateName(name) => self.private_class(name),
+      _ => None,
+    };
+    let object = self.written_type_of(block, &member.obj)?;
+    self.written_member(&object, &name, class)
   }
 
   fn written_binding(&mut self, id: &Id) -> Option<Type> {
@@ -209,7 +229,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of a member that a class, an interface or a namespace declares with a type.
-  fn written_member(&mut self, object: &Type, name: &Atom) -> Option<Type> {
+  fn written_member(&mut self, object: &Type, name: &Atom, class: Option<usize>) -> Option<Type> {
     if let Type::Object(scope) = object {
       let key = (*scope, name.clone());
       if let Some(id) = self.inference.exported.get(&key).cloned() {
@@ -221,7 +241,7 @@ impl<'a> Symbols<'a> {
       return if is_inferred {
         None
       } else {
-        self.private_member(object, name)
+        self.private_member(object, name, class)
       };
     }
     if self.is_inferred_member(object, name)? {

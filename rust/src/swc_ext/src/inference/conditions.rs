@@ -21,6 +21,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
+use super::contexts::Call;
 use super::declarations::{Property, Value, VariableKind, pattern_annotation};
 use super::facts::Facts;
 use super::flow::Reference;
@@ -69,13 +70,35 @@ impl<'a> Symbols<'a> {
     holds: bool,
     depth: usize,
   ) -> Option<Type> {
+    // Only another guard still finds the types that exclude each other.
+    let ty = match expr {
+      Expr::Bin(bin)
+        if matches!(
+          bin.op,
+          BinaryOp::InstanceOf | BinaryOp::LogicalAnd | BinaryOp::LogicalOr
+        ) =>
+      {
+        ty
+      }
+      Expr::Call(_)
+      | Expr::Ident(_)
+      | Expr::Paren(_)
+      | Expr::Seq(_)
+      | Expr::TsNonNull(_)
+      | Expr::TsSatisfies(_)
+      | Expr::Unary(_) => ty,
+      _ => ty.map(Type::without_conflicts),
+    };
     match expr {
       Expr::Assign(assign) if assign.op == AssignOp::Assign || is_logical_assignment(assign.op) => {
         let ty = self.narrow(query, ty, block, &assign.right, holds, depth);
         self.narrow_target(query, ty, block, &assign.left, holds, false)
       }
       Expr::Bin(bin) => self.narrow_binary(query, ty, block, bin, holds, depth),
-      Expr::Call(call) => self.narrow_call(query, ty, block, call, holds),
+      Expr::Call(_) => match Call::of(expr) {
+        Some(call) => self.narrow_guard(query, ty, block, call, holds),
+        None => ty,
+      },
       Expr::Ident(id) => {
         if !self.matches(query, block, expr)
           && depth < MAX_ALIASES
@@ -90,18 +113,22 @@ impl<'a> Symbols<'a> {
           if narrowed == ty {
             return self.narrow_truthiness(query, ty, block, expr, holds);
           }
-          return match self.is_constant_place(&query.reference)? {
+          return match self.is_constant_place(query)? {
             true => narrowed,
             // Something can change the variable or the member in the meantime.
             false => ty,
           };
         }
-        self.narrow_truthiness(query, ty, block, expr, holds)
+        self.narrow_truthiness(query, ty.map(Type::without_conflicts), block, expr, holds)
       }
       Expr::Member(_) | Expr::SuperProp(_) | Expr::This(_) => self.narrow_truthiness(query, ty, block, expr, holds),
       Expr::OptChain(chain) => match &*chain.base {
-        OptChainBase::Call(call) if holds => {
-          let ty = self.narrow_optional_call(query, ty, block, call, holds);
+        // A guard after `?.` only tells something if it is true.
+        OptChainBase::Call(_) if holds => {
+          let ty = match Call::of(expr) {
+            Some(call) => self.narrow_guard(query, ty, block, call, holds),
+            None => ty,
+          };
           self.narrow_truthiness(query, ty, block, expr, holds)
         }
         _ => self.narrow_truthiness(query, ty, block, expr, holds),
@@ -472,43 +499,16 @@ impl<'a> Symbols<'a> {
     is_constructor && self.matches(query, block, &member.obj)
   }
 
-  /// A guard after `?.` only tells something if it is true.
-  fn narrow_optional_call(
-    &mut self,
-    query: &Query,
-    ty: Option<Type>,
-    block: usize,
-    call: &'a OptCall,
-    holds: bool,
-  ) -> Option<Type> {
-    self.narrow_guard(query, ty, block, &call.callee, &call.args, holds)
-  }
-
-  fn narrow_call(
-    &mut self,
-    query: &Query,
-    ty: Option<Type>,
-    block: usize,
-    call: &'a CallExpr,
-    holds: bool,
-  ) -> Option<Type> {
-    match &call.callee {
-      Callee::Expr(callee) => self.narrow_guard(query, ty, block, callee, &call.args, holds),
-      _ => ty,
-    }
-  }
-
   fn narrow_guard(
     &mut self,
     query: &Query,
     ty: Option<Type>,
     block: usize,
-    callee: &'a Expr,
-    args: &'a [ExprOrSpread],
+    call: Call<'a>,
     holds: bool,
   ) -> Option<Type> {
-    let object = receiver(callee);
-    let tested = args.iter().map(|arg| &*arg.expr).chain(object);
+    let object = receiver(call.callee);
+    let tested = call.args.iter().map(|arg| &*arg.expr).chain(object);
     let mut is_tested = false;
     for expr in tested {
       is_tested |= self.is_guarded(query, block, expr);
@@ -516,7 +516,7 @@ impl<'a> Symbols<'a> {
     if !is_tested {
       return ty;
     }
-    match self.guard(block, callee, args)? {
+    match self.guard(block, call)? {
       Some(guard) => self.narrow_by_guard(query, ty, block, &guard, holds),
       None => ty,
     }
@@ -564,12 +564,14 @@ impl<'a> Symbols<'a> {
   }
 
   /// What a call tests if it is true. The outer option is none if that is not known.
-  fn guard(&mut self, block: usize, callee: &'a Expr, args: &'a [ExprOrSpread]) -> Option<Option<Guard<'a>>> {
+  fn guard(&mut self, block: usize, call: Call<'a>) -> Option<Option<Guard<'a>>> {
+    let Call { args, callee, .. } = call;
     let ty = self.expression_type(block, callee)?.without_nullish();
     if ty.is_any() || matches!(ty, Type::Other) {
       return Some(None);
     }
     let functions = self.signatures_of(&ty, SignatureKind::Call)?;
+    let site = self.call_site(block, call);
     let function = match functions.as_slice() {
       [] => return Some(None),
       [function] => *function,
@@ -581,7 +583,7 @@ impl<'a> Symbols<'a> {
         if !functions.iter().any(is_guard) {
           return Some(None);
         }
-        self.applicable_overload(block, functions, args, usize::MAX)?
+        self.selected_signature(&site, functions)?.function
       }
     };
     let signature = self.inference.functions[function].clone();
@@ -598,8 +600,7 @@ impl<'a> Symbols<'a> {
         },
       };
       let scope = match signature.type_params {
-        // Only the arguments tell the type parameters.
-        Some(params) => self.call_scope(block, args, &signature, params)?,
+        Some(_) => self.selected_signature(&site, &[function])?.scope,
         None => predicate.block,
       };
       let ty = self.type_of(scope, predicate.ty?)?;
@@ -627,6 +628,7 @@ impl<'a> Symbols<'a> {
       return Some(None);
     }
     let query = Query {
+      address: 0,
       index: self.flow_types.index(&reference),
       reference,
       initial: declared.clone(),
@@ -646,17 +648,17 @@ impl<'a> Symbols<'a> {
     &mut self,
     query: &Query,
     block: usize,
-    call: &'a CallExpr,
+    call: Call<'a>,
     function: usize,
     flow: FlowType,
   ) -> FlowType {
     let signature = self.inference.functions[function].clone();
-    let (Some(predicate), Callee::Expr(callee)) = (self.declared_predicate(&signature), &call.callee) else {
+    let Some(predicate) = self.declared_predicate(&signature) else {
       return flow;
     };
     let tested = match predicate.param {
       Some(index) => call.args.get(index).map(|arg| &*arg.expr),
-      None => receiver(callee),
+      None => receiver(call.callee),
     };
     let Some(tested) = tested.filter(|_| predicate.is_assertion) else {
       return flow;
@@ -715,7 +717,7 @@ fn facts_of(holds: bool, is_presence: bool) -> Facts {
 }
 
 /// The object of a method that a call uses.
-fn receiver(callee: &Expr) -> Option<&Expr> {
+pub(super) fn receiver(callee: &Expr) -> Option<&Expr> {
   match callee.unwrap_parens() {
     Expr::Member(member) => Some(member.obj.unwrap_parens()),
     Expr::OptChain(chain) => match &*chain.base {

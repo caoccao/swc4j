@@ -33,20 +33,26 @@ use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::signatures::SignatureKind;
+use super::substitution::WaitingType;
 use super::templates::{Template, parts};
 use super::types::{Literal, MAX_TYPES, Type, is_numeric, name_type};
 use crate::symbols::Symbols;
 
 /// How specific a match is. The lowest number counts.
-type Priority = u8;
+type Priority = u16;
 /// A type parameter that is a member of a union or an intersection.
 const NAKED: Priority = 1;
 /// The elements in front of an optional one.
 const SPECULATIVE: Priority = 2;
+/// The object that a mapped type such as `Readonly<T>` copies.
+const MAPPED: Priority = 8;
 /// The keys of a mapped type.
-const KEYS: Priority = 4;
+const KEYS: Priority = 32;
+/// The object with a key, for `keyof T`.
+const KEY_OF: Priority = 256;
 
 /// A type that a match gives a type parameter.
+#[derive(Clone)]
 pub(super) struct Candidate {
   /// Whether it comes from a parameter of a function, so that the type parameter can only be a part of it.
   pub is_argument: bool,
@@ -62,7 +68,7 @@ pub(super) struct Candidate {
 pub(super) struct Candidates {
   found: HashMap<Id, Vec<Candidate>>,
   /// Whether the arguments of a call are the source. The types of their parameters can depend on the result.
-  is_call: bool,
+  pub is_call: bool,
   is_argument: bool,
   /// Whether a method is around the type, whose parameters TypeScript compares in both directions.
   is_method: bool,
@@ -76,6 +82,8 @@ pub(super) struct Candidates {
   last: Priority,
   names: Vec<Id>,
   priority: Priority,
+  /// Whether the result of a call can be a function.
+  pub returns_function: bool,
   /// The type parameters that the type of the current parameter of a call can be itself. Its arguments get wider types then.
   pub top: Option<Vec<Id>>,
   /// The scope of the annotation.
@@ -96,6 +104,7 @@ impl Candidates {
       last: Priority::MAX,
       names,
       priority: 0,
+      returns_function: true,
       scope: 0,
       top: None,
       visited: HashSet::new(),
@@ -120,9 +129,24 @@ impl Candidates {
     self.add(name, ty, false);
   }
 
+  /// Remove the candidates that say nothing.
+  pub fn remove_never(&mut self) {
+    for candidates in self.found.values_mut() {
+      candidates.retain(|candidate| !candidate.ty.as_ref().is_some_and(Type::is_never));
+    }
+  }
+
   /// All candidates of a type parameter.
   pub fn candidates(&self, name: &Id) -> &[Candidate] {
     self.found.get(name).map_or(&[], Vec::as_slice)
+  }
+
+  /// The best candidates of a type parameter so far.
+  pub fn best(&self, name: &Id) -> Vec<Candidate> {
+    let candidates = self.candidates(name);
+    let best = candidates.iter().map(|candidate| candidate.priority).min();
+    let best = candidates.iter().filter(|candidate| Some(candidate.priority) == best);
+    best.cloned().collect()
   }
 
   /// The best candidates of a type parameter.
@@ -150,7 +174,7 @@ pub(crate) struct ParameterNames {
 }
 
 /// All names in a type or a member.
-struct Names(BTreeSet<Id>);
+pub(super) struct Names(BTreeSet<Id>);
 
 impl Visit for Names {
   fn visit_ident(&mut self, id: &Ident) {
@@ -281,8 +305,56 @@ impl<'a> Symbols<'a> {
         found.priority = priority;
         self.match_annotation(scope, value, types.1.as_ref(), false, found);
       }
+      (TsType::TsTypeOperator(operator), Some(ty)) if operator.op == TsTypeOperatorOp::KeyOf => {
+        // Only literals and `string` tell something about the object.
+        let is_literal = !ty.is_never() && (*ty == Type::boolean() || ty.members().iter().all(Type::is_unit));
+        let keys = if is_literal {
+          std::slice::from_ref(ty)
+        } else {
+          ty.members()
+        };
+        for keys in keys
+          .iter()
+          .filter(|keys| is_literal || keys.is_unit() || keys.plain() == &Type::String)
+        {
+          let object = self.object_with_keys(keys);
+          let priority = found.priority;
+          found.priority |= KEY_OF;
+          found.is_argument = !found.is_argument;
+          self.match_annotation(scope, &operator.type_ann, Some(&object), false, found);
+          found.is_argument = !found.is_argument;
+          found.priority = priority;
+        }
+      }
+      (annotation, Some(ty)) if let Some(mapping) = self.mapping_of(scope, annotation, &found.names) => {
+        let priority = found.priority;
+        found.priority |= MAPPED;
+        for ty in ty.members() {
+          match self.unmapped(ty, &mapping) {
+            Some(Some(ty)) => found.add(&mapping.parameter, Some(ty), false),
+            Some(None) => {}
+            None => found.add(&mapping.parameter, None, false),
+          }
+        }
+        found.priority = priority;
+      }
       _ => names.iter().for_each(|name| found.add(name, None, is_whole)),
     }
+  }
+
+  /// The object that TypeScript sees in keys such as `"a" | "b"`.
+  fn object_with_keys(&mut self, keys: &Type) -> Type {
+    let mut shape = Shape::object();
+    for key in keys.members() {
+      if let Type::Literal(Literal::String(name), _) = key {
+        shape.names.insert(name.clone(), Field::Known(Some(Type::Any)));
+      }
+    }
+    if keys.has(&Type::String) {
+      let empty = self.shape(Shape::object());
+      shape.indexes = Indexes::of_strings(Field::Known(Some(empty)));
+    }
+    self.shape(shape)
   }
 
   /// A type has nothing about the names in its unknown parts.
@@ -462,7 +534,7 @@ impl<'a> Symbols<'a> {
     names
   }
 
-  fn parameters_in<T: VisitWith<Names>>(&mut self, scope: usize, node: &T) -> Vec<Id> {
+  pub(super) fn parameters_in<T: VisitWith<Names>>(&mut self, scope: usize, node: &T) -> Vec<Id> {
     let mut names = Names(BTreeSet::new());
     node.visit_with(&mut names);
     let types: Vec<_> = names
@@ -500,6 +572,12 @@ impl<'a> Symbols<'a> {
       Type::Mapping(mapping) => return self.parameters_of(&mapping.1),
       Type::Opaque(ty) => return self.parameters_of(ty),
       Type::Limited(name, _) | Type::Parameter(name) | Type::Spread(name) => return vec![name.clone()],
+      Type::Waiting(index) => {
+        return match self.inference.waiting[*index].clone() {
+          WaitingType::Annotation(block, annotation) => self.parameters_in(block, annotation),
+          WaitingType::Awaited(ty) => self.parameters_of(&ty),
+        };
+      }
       Type::Template(template) => return self.parameters_of_all(&template.1),
       Type::Function(_) | Type::Library(_) | Type::Object(_) | Type::Union(_) => {}
       _ => return vec![],
@@ -675,6 +753,28 @@ impl<'a> Symbols<'a> {
     if let Some(library) = self.collection_type(source) {
       return self.match_known_types(&Type::Library(library), target, is_whole, found);
     }
+    // `Awaited<T>` is a conditional type whose result can be `T`.
+    if let Type::Waiting(index) = target
+      && let WaitingType::Awaited(ty) = self.inference.waiting[*index].clone()
+    {
+      self.match_types(Some(source), &ty, false, found);
+      return Some(());
+    }
+    // Each part of an intersection such as `T & {}` gets the whole type.
+    if let Type::Branded(plain, scope) = target
+      && !matches!(source, Type::Any)
+    {
+      let priority = found.priority;
+      if plain.as_parameter().is_some() {
+        found.priority |= NAKED;
+      }
+      self.match_types(Some(source), plain, false, found);
+      found.priority = priority;
+      if !self.is_empty_object(*scope) {
+        self.match_types(Some(source), &Type::Object(*scope), false, found);
+      }
+      return Some(());
+    }
     if matches!(source, Type::Union(_)) || *source == Type::boolean() {
       for ty in source.members() {
         self.match_types(Some(ty), target, false, found);
@@ -689,7 +789,13 @@ impl<'a> Symbols<'a> {
         // TypeScript finds nothing in `any`.
         return Some(());
       }
-      Type::Auto | Type::AutoArray | Type::Other | Type::Parameter(_) | Type::Spread(_) | Type::This(_) => return None,
+      Type::Auto
+      | Type::AutoArray
+      | Type::Other
+      | Type::Parameter(_)
+      | Type::Spread(_)
+      | Type::This(_)
+      | Type::Waiting(_) => return None,
       _ => {}
     }
     self.inference.spend()?;
@@ -712,14 +818,6 @@ impl<'a> Symbols<'a> {
           }
         }
         self.match_signatures(source, &[*function], SignatureKind::Call, found)
-      }
-      // Each part of an intersection such as `T & {}` gets the whole type.
-      Type::Branded(plain, scope) => {
-        self.match_types(Some(source), plain, false, found);
-        if !self.is_empty_object(*scope) {
-          self.match_types(Some(source), &Type::Object(*scope), false, found);
-        }
-        Some(())
       }
       Type::Library(library) => self.match_library(source, &library.name.clone(), &library.args.clone(), found),
       Type::Object(scope) => {
@@ -908,7 +1006,11 @@ impl<'a> Symbols<'a> {
     }
     let is_object = |ty: &Type| matches!(ty.plain(), Type::Function(_) | Type::Library(_) | Type::Object(_));
     if !is_object(first) || !is_object(second) {
-      return (is_object(first) != is_object(second) || first.base() != second.base()).then_some(false);
+      let is_primitive = |ty: &Type| matches!(ty, Type::BigInt | Type::Literal(..) | Type::Number | Type::String);
+      let is_different = is_object(first) != is_object(second)
+        || first.base() != second.base()
+        || is_primitive(first) && is_primitive(second);
+      return is_different.then_some(false);
     }
     let libraries = [first, second].map(|ty| match self.collection_type(ty) {
       Some(library) => Some(library),
@@ -953,7 +1055,7 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  fn has_identical_signature(&mut self, first: usize, second: usize) -> Option<bool> {
+  pub(super) fn has_identical_signature(&mut self, first: usize, second: usize) -> Option<bool> {
     let signatures = [first, second].map(|function| self.inference.functions[function].clone());
     if signatures.iter().any(|signature| signature.type_params.is_some()) {
       return (first == second).then_some(true);
@@ -1275,8 +1377,8 @@ impl<'a> Symbols<'a> {
         continue;
       };
       for name in names {
-        let ty = self.private_member(&Type::Object(source), &name);
-        if let Some(target) = self.private_member(&Type::Object(scope), &name) {
+        let ty = self.private_member(&Type::Object(source), &name, class);
+        if let Some(target) = self.private_member(&Type::Object(scope), &name, class) {
           self.match_types(ty.as_ref(), &target, false, found);
         }
       }
@@ -1481,10 +1583,22 @@ impl<'a> Symbols<'a> {
 
   fn match_signature(&mut self, source: usize, target: usize, found: &mut Candidates) -> Option<()> {
     let is_generic = self.inference.functions[source].type_params.is_some();
-    if is_generic && found.is_call {
-      return None;
-    }
-    let source = self.base_signature(source)?;
+    let source = if is_generic && found.is_call {
+      // The parameters of the place tell the type arguments of a generic function. TypeScript can also give the type parameters
+      // to a function that the call returns.
+      let known = self.inference.functions[target].clone();
+      let annotations: Vec<_> = known.params.iter().filter_map(|param| param.annotation).collect();
+      let mut uses_names = false;
+      for annotation in annotations {
+        uses_names |= !self.names_in(known.block, annotation, found).is_empty();
+      }
+      if found.returns_function || uses_names || known.params.iter().any(|param| param.annotation.is_none()) {
+        return None;
+      }
+      self.signature_in_context(source, target, None)?
+    } else {
+      self.base_signature(source)?
+    };
     let (from, to) = (
       self.inference.functions[source].clone(),
       self.inference.functions[target].clone(),
@@ -1513,7 +1627,16 @@ impl<'a> Symbols<'a> {
         self.match_types(ty.as_ref(), &target, false, found);
       }
       // TypeScript can also infer a test from the body of a function.
-      return (from.annotation.is_some() || from.body.is_none()).then_some(());
+      if from.annotation.is_none()
+        && from.body.is_some()
+        && let Some(index) = expected.param
+        && let (tested, Some(ty)) = self.tested_parameter(source, index)?
+        && tested == index
+      {
+        let target = self.type_of(expected.block, annotation)?;
+        self.match_types(Some(&ty), &target, false, found);
+      }
+      return Some(());
     }
     let ty = self.return_type(source);
     match to.annotation {

@@ -37,6 +37,7 @@ use crate::inference::{
   variable_names,
 };
 use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
+use crate::possible_enums::{PossibleConstants, PossibleEnums};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
 /// A name and the scope that declares it. Scope zero is the program.
@@ -339,6 +340,7 @@ impl<'a> Symbols<'a> {
     self.inference.classes.insert(scope, (block, class));
     self.statics.insert((scope, "prototype".into()));
     let instance = self.new_scope();
+    self.add_this_types(crate::inference::this_types_of_class(class), instance);
     if let Some(params) = &class.type_params {
       self.inference.class_params.insert(scope, params);
       if let Some(param) = params.params.first() {
@@ -743,6 +745,7 @@ impl<'a> Symbols<'a> {
       .push((block, interface));
     let mut shape = self.inference.shapes.remove(&scope).unwrap_or_default();
     shape.is_interface = true;
+    self.add_this_types(crate::inference::this_types_of_interface(interface), scope);
     let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
     shape.bases.extend(bases);
     self.inference.add_members(&mut shape, block, &interface.body.body);
@@ -919,6 +922,25 @@ impl<'a> Symbols<'a> {
   /// The object of a declared name, such as a nested namespace.
   pub fn object(&self, key: &Key) -> Option<usize> {
     self.namespaces.get(key).copied()
+  }
+
+  /// The constant enums that the namespaces of the program export, also as aliases, by their keys.
+  pub fn constant_enums_of_namespaces(&self, cache: &mut HashMap<Key, Target>) -> Vec<(Key, usize)> {
+    let mut enums = vec![];
+    for (key, scope) in &self.namespaces {
+      if self.namespace_scopes.contains(&key.0) && self.const_enums.contains(scope) {
+        enums.push((key.clone(), *scope));
+      }
+    }
+    for key in self.aliases.keys() {
+      if self.namespace_scopes.contains(&key.0)
+        && let Target::Namespace(scope) = self.resolve(key.clone(), cache)
+        && self.const_enums.contains(&scope)
+      {
+        enums.push((key.clone(), scope));
+      }
+    }
+    enums
   }
 
   /// The function whose property an assignment such as `F.x = 1` declares. TypeScript looks for it in the same namespace, or in the program.
@@ -1458,7 +1480,7 @@ pub(crate) fn for_each_child<'a>(stmt: &'a Stmt, visit: &mut impl FnMut(&'a Stmt
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
   Library(Atom),
   Namespace(usize),
   /// A type with the name of a member that may exist.
@@ -1688,6 +1710,8 @@ impl Visit for ValueUses<'_, '_> {
 pub(crate) struct EnumConstants {
   pub erased: HashSet<Span>,
   pub literals: HashMap<Span, Expr>,
+  /// The members of objects without a known type that can be a constant.
+  pub possible: PossibleConstants,
   pub unresolved: Option<Span>,
 }
 
@@ -1757,17 +1781,9 @@ enum Receiver {
   Other,
 }
 
-/// A constant enum in a namespace.
-struct ConstantEnum {
-  members: HashSet<Atom>,
-  name: Atom,
-  span: Span,
-}
-
 /// The constant enums of a file.
 #[derive(Default)]
 struct ConstantEnums {
-  declarations: Vec<ConstantEnum>,
   ids: HashSet<Id>,
   /// The names of all of their members.
   members: HashSet<Atom>,
@@ -1780,11 +1796,6 @@ impl Visit for ConstantEnums {
     if decl.is_const {
       self.ids.insert(decl.id.to_id());
       self.members.extend(decl.members.iter().map(enum_member_name));
-      self.declarations.push(ConstantEnum {
-        members: decl.members.iter().map(enum_member_name).collect(),
-        name: decl.id.sym.clone(),
-        span: decl.id.span,
-      });
     }
   }
 }
@@ -1867,11 +1878,15 @@ impl Visit for TypedUses<'_, '_> {
   }
 }
 
-/// All names in an expression.
+/// All names in an expression, but not the ones in its functions, which are read together with the expression.
 fn find_ids(expr: &Expr) -> Vec<Id> {
   struct Ids(Vec<Id>);
   impl Visit for Ids {
     noop_visit_type!();
+
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+
+    fn visit_function(&mut self, _: &Function) {}
 
     fn visit_ident(&mut self, id: &Ident) {
       self.0.push(id.to_id());
@@ -1898,8 +1913,7 @@ struct EnumUses<'s, 'a> {
   constants: EnumConstants,
   enums: &'s ConstantEnums,
   block: usize,
-  /// The enums that the running program can read, because the type of an object is not known.
-  kept: HashSet<Span>,
+  possible: PossibleEnums,
 }
 
 impl<'a> EnumUses<'_, 'a> {
@@ -1950,33 +1964,23 @@ impl<'a> EnumUses<'_, 'a> {
     }
   }
 
-  /// Keep the enums that an access of an object without a known type can name, so that the running program finds the member.
-  fn keep(&mut self, member: &MemberExpr) {
+  /// Look for the constants that a member can be if the type of its object is not known.
+  fn find_possible(&mut self, member: &MemberExpr) {
     let Some(name) = written_name(&member.prop) else {
       return;
     };
-    let mut object = member.obj.unwrap_parens();
-    while let Expr::TsNonNull(TsNonNullExpr { expr, .. }) | Expr::TsSatisfies(TsSatisfiesExpr { expr, .. }) = object {
-      object = expr.unwrap_parens();
-    }
-    let owner = match object {
-      Expr::Member(member) => written_name(&member.prop),
-      Expr::OptChain(chain) => match &*chain.base {
-        OptChainBase::Member(member) => written_name(&member.prop),
-        OptChainBase::Call(_) => return,
-      },
-      Expr::SuperProp(SuperPropExpr {
-        prop: SuperProp::Ident(name),
-        ..
-      }) => Some(name.sym.clone()),
-      Expr::SuperProp(_) => None,
-      _ => return,
+    let Some(owner) = crate::possible_enums::accessed_member(&member.obj) else {
+      return;
     };
-    // Without the name of the enum, each one with this member is possible.
-    let is_possible =
-      |known: &&ConstantEnum| known.members.contains(&name) && owner.as_ref().is_none_or(|owner| *owner == known.name);
-    let enums = self.enums.declarations.iter().filter(is_possible);
-    self.kept.extend(enums.map(|known| known.span));
+    // A namespace has no private names.
+    if owner.prop.is_private_name() {
+      return;
+    }
+    let owner = written_name(&owner.prop);
+    let lookup = self.possible.lookup(self.symbols, self.cache, owner, name);
+    if let Some(lookup) = lookup {
+      self.constants.possible.uses.insert(member.span, lookup);
+    }
   }
 
   /// Follow the names from a namespace or an alias. The result is none if they lead to a value, of which only the type tells
@@ -2020,7 +2024,7 @@ impl Visit for EnumUses<'_, '_> {
         self.constants.record(member.span, value);
       }
       Owner::Other => {}
-      Owner::Unknown => self.keep(member),
+      Owner::Unknown => self.find_possible(member),
     }
   }
 
@@ -2205,11 +2209,11 @@ pub(crate) fn resolve_names(module: &Module, scope: ProgramScope, required: bool
       enums: &enums,
       constants,
       block: 0,
-      kept: HashSet::new(),
+      possible: PossibleEnums::new(body),
     };
     body.visit_with(&mut uses);
     constants = uses.constants;
-    constants.erased.retain(|span| !uses.kept.contains(span));
+    constants.possible.lookups = uses.possible.into_lookups();
   }
   // A bare assignment may export a type. In a dotted expression the receiver can instead be a global value of the same name.
   let mut type_exports = HashSet::new();

@@ -31,7 +31,7 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::contexts::Destination;
+use super::contexts::{Call, Destination};
 use super::declarations::FunctionBody;
 use super::receivers::Receiver;
 use super::types::Type;
@@ -155,7 +155,7 @@ pub(crate) enum Event<'a> {
   /// Paths join, e.g. after `if`.
   Branch(Paths),
   /// A call that can assert something, and the function if it does.
-  Call(&'a CallExpr, Option<usize>),
+  Call(Call<'a>, Option<usize>),
   /// The test is true or false, or, before `??` and `?.`, not nullish or nullish.
   Condition {
     test: Test<'a>,

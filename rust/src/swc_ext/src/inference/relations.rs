@@ -119,7 +119,7 @@ impl<'a> Symbols<'a> {
       (_, target) if !relation.is_subtype() && self.has_all_values(target) => return Some(true),
       (Type::Unknown, _) => return Some(false),
       (source, target) if source.as_parameter().or(target.as_parameter()).is_some() => return None,
-      (Type::Spread(_), _) | (_, Type::Spread(_)) => return None,
+      (Type::Spread(_) | Type::Waiting(_), _) | (_, Type::Spread(_) | Type::Waiting(_)) => return None,
       (Type::Deferred(source), target) => {
         let source = source.limit.clone()?;
         return self.is_assignable(&source, target);
@@ -158,7 +158,7 @@ impl<'a> Symbols<'a> {
           self.inference.shapes.get(scope).and_then(|shape| shape.origin.clone()),
           Some(origin.clone()),
         ];
-        match self.compare_aliases(origins) {
+        match self.compare_aliases(origins, false) {
           Arguments::Matching => return Some(true),
           Arguments::Members => {}
           Arguments::Unclear => result = None,
@@ -169,6 +169,9 @@ impl<'a> Symbols<'a> {
         Type::Object(scope) if result != Some(true) => any([result, self.has_alternatives(*scope, &members)]),
         _ => result,
       };
+    }
+    if self.is_literal_without_members(target) {
+      return Some(matches!(source, Type::Object(scope) if self.is_empty_object(*scope)));
     }
     // A concrete instance cannot stand in for every subtype of the receiver.
     if matches!(target, Type::This(_)) {
@@ -465,6 +468,16 @@ impl<'a> Symbols<'a> {
     (is_wider(source, target) || is_wider(target, source)).then_some(true)
   }
 
+  /// Whether an object is the literal `{}`. In TypeScript, only empty objects are subtypes of it.
+  fn is_literal_without_members(&self, ty: &Type) -> bool {
+    let Type::Object(scope) = ty else { return false };
+    let is_literal = |scope| {
+      let shape = self.inference.shapes.get(scope);
+      shape.is_some_and(|shape| shape.is_literal)
+    };
+    self.inference.relation.is_subtype() && self.is_empty_object(*scope) && is_literal(scope)
+  }
+
   /// `{}` as a type or an object literal, but not an interface or a class, which has a name.
   pub(super) fn is_anonymous_empty_object(&self, scope: usize) -> bool {
     self.is_empty_object(scope)
@@ -618,7 +631,7 @@ impl<'a> Symbols<'a> {
     {
       return Some(true);
     }
-    match self.compare_arguments(source, target) {
+    match self.compare_arguments(source, target, is_part) {
       Arguments::Matching => Some(true),
       Arguments::Members => self.has_type_of_object(source, target, &BTreeSet::new(), is_part),
       Arguments::Unclear => {
@@ -665,17 +678,19 @@ impl<'a> Symbols<'a> {
 
   /// Compares the arguments of two types that belong to the same generic alias. TypeScript does this before it looks at the
   /// members, so it accepts `Record<number, 1>` for `Record<2, 1>`.
-  fn compare_arguments(&mut self, source: usize, target: usize) -> Arguments {
-    self.compare_aliases([source, target].map(|scope| self.inference.shapes.get(&scope)?.origin.clone()))
+  /// `is_part` tells that the source is a part of an intersection, and so are its arguments.
+  fn compare_arguments(&mut self, source: usize, target: usize, is_part: bool) -> Arguments {
+    let origins = [source, target].map(|scope| self.inference.shapes.get(&scope)?.origin.clone());
+    self.compare_aliases(origins, is_part)
   }
 
-  fn compare_aliases(&mut self, mut origins: [Option<Rc<AliasOrigin>>; 2]) -> Arguments {
+  fn compare_aliases(&mut self, mut origins: [Option<Rc<AliasOrigin>>; 2], is_part: bool) -> Arguments {
     let mut first = None;
     while let [Some(source), Some(target)] = &origins
       && source.name == target.name
       && source.args.len() == target.args.len()
     {
-      let result = self.compare_origins(source, target);
+      let result = self.compare_origins(source, target, is_part);
       if matches!(result, Arguments::Matching) {
         return result;
       }
@@ -686,7 +701,7 @@ impl<'a> Symbols<'a> {
     first.unwrap_or(Arguments::Members)
   }
 
-  fn compare_origins(&mut self, from: &AliasOrigin, to: &AliasOrigin) -> Arguments {
+  fn compare_origins(&mut self, from: &AliasOrigin, to: &AliasOrigin, is_part: bool) -> Arguments {
     let (name, source, target) = (&from.name, &from.args, &to.args);
     let is_quirky = source.iter().chain(target).flatten().any(|ty| {
       let mut shapes = ty.members().iter().filter_map(|ty| match ty {
@@ -701,7 +716,11 @@ impl<'a> Symbols<'a> {
         results.push([None; 2]);
         continue;
       };
-      results.push([self.is_assignable(source, target), self.is_assignable(target, source)]);
+      let mut compare = |source: &Type, target: &Type| match (source, target) {
+        (Type::Object(source), Type::Object(target)) if is_part => self.is_assignable_object(*source, *target, true),
+        _ => self.is_assignable(source, target),
+      };
+      results.push([compare(source, target), compare(target, source)]);
     }
     let is_global = name.1 == Default::default();
     let result = match (name.0.as_str(), results.as_slice()) {
@@ -739,7 +758,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// Whether a type has properties, but all of them can be missing. TypeScript wants a common one then.
-  fn is_weak(&mut self, scope: usize) -> Option<bool> {
+  pub(super) fn is_weak(&mut self, scope: usize) -> Option<bool> {
     for kind in [SignatureKind::Call, SignatureKind::Construct] {
       if !self.signatures_of(&Type::Object(scope), kind)?.is_empty() {
         return Some(false);
@@ -953,7 +972,23 @@ impl<'a> Symbols<'a> {
       results.push(result);
     }
     results.push(self.has_indexes(&Type::Object(source), &keys.indexes, is_part));
+    if self.inference.shapes.get(&target)?.is_literal {
+      results.push(self.has_other_properties(source, target).map(|has_others| !has_others));
+    }
     all(results)
+  }
+
+  /// Whether an object has a value that the type of an object literal does not tell.
+  fn has_other_properties(&mut self, source: usize, target: usize) -> Option<bool> {
+    let names = self.all_keys(source)?.names;
+    let mut results = vec![];
+    for name in names {
+      if matches!(self.explicit_property(target, &name), Property::Missing) {
+        let ty = self.property(source, &name);
+        results.push(ty.map(|ty| !ty.is_same(&Type::fixed(Literal::Undefined))));
+      }
+    }
+    any(results)
   }
 
   /// Whether an object also has the optional properties of a target that one of its parts satisfies. A required one can only

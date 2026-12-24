@@ -511,6 +511,8 @@ pub(crate) struct Shape<'a> {
   pub has_receiver: bool,
   /// Whether it is the type of the objects of a class.
   pub is_instance: bool,
+  /// Whether it is a function or a class with type arguments, e.g. `f<"a">`. The signatures of its base do not count.
+  pub is_instantiated: bool,
   /// Whether it is the type of an object literal that no variable, function or call has made wider yet.
   pub is_literal: bool,
   /// It can have members that are not known.
@@ -548,6 +550,8 @@ pub(crate) struct Shape<'a> {
   pub readonly: BTreeSet<Atom>,
   /// The accessors without a getter. Their value is undefined.
   pub setters: BTreeSet<Atom>,
+  /// The members of an object literal that come from `...`.
+  pub spread: BTreeSet<Atom>,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Tail>,
 }
@@ -845,6 +849,9 @@ pub(crate) struct AliasOrigin {
   pub name: Id,
 }
 
+/// The block and the address of an argument, and the type of its place.
+type ArgumentKey = (usize, usize, Option<Option<Type>>);
+
 #[derive(Default)]
 pub(crate) struct Inference<'a> {
   /// The fields without a type and a value, which get their types from the code that assigns them.
@@ -861,6 +868,8 @@ pub(crate) struct Inference<'a> {
   pub global_scope: Option<usize>,
   /// The scopes and the constraints of the type parameters of called functions.
   pub(super) call_constraints: HashMap<Id, (usize, Option<&'a TsType>)>,
+  /// The type parameters of the calls whose type arguments are being inferred, with the type that the arguments so far tell.
+  pub(super) open_params: Vec<(Id, Option<Option<Type>>)>,
   /// The classes by their first type parameters.
   pub class_of_parameter: HashMap<Id, usize>,
   /// The scopes of the classes by their addresses.
@@ -967,11 +976,16 @@ pub(crate) struct Inference<'a> {
   /// The generic aliases that made unions, by the addresses of their members. The unions stay here, so that no other one
   /// can have the same address.
   pub(super) union_origins: HashMap<usize, (Rc<[Type]>, Rc<AliasOrigin>)>,
-  /// The types of arguments for the overloads that are being compared, by their scopes, their addresses and the types that
-  /// the overloads ask for.
-  pub(super) overload_arguments: HashMap<(usize, usize, Type), Option<Type>>,
-  /// How many arguments of overloads are being read, one in another one.
-  pub(super) overload_depth: usize,
+  /// The types of the arguments of the calls that are being read, by their scopes, their addresses and the types that the
+  /// signatures ask for.
+  pub(super) argument_values: HashMap<ArgumentKey, Option<Type>>,
+  /// How many arguments are being read, one in another one.
+  pub(super) argument_depth: usize,
+  /// The calls in the arguments of another call. TypeScript only reads them once, for the first signature that it tries.
+  pub(super) nested_calls: HashMap<(usize, usize), Option<Type>>,
+  /// The bodies of the functions whose results TypeScript needed to compare them with other ones, and what the first of these
+  /// functions returns. Their places do not tell anything else about the results.
+  pub(super) compared_functions: HashMap<usize, Option<Type>>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
   pub(super) parameters: super::candidates::ParameterNames,
   /// The variables of the parameters by the addresses of their functions.
@@ -981,7 +995,13 @@ pub(crate) struct Inference<'a> {
   /// The types of the parts of a destructured value.
   parts: HashMap<usize, HashMap<usize, Option<Type>>>,
   signatures: HashMap<usize, Vec<usize>>,
+  /// The scopes of the objects that the type `this` stands for, by its addresses.
+  pub(super) this_types: HashMap<usize, usize>,
   pub(super) types: HashMap<Id, Option<Type>>,
+  /// The types that depend on type parameters.
+  pub(super) waiting: Vec<super::substitution::WaitingType<'a>>,
+  pub(super) waiting_annotations: HashMap<(usize, usize), usize>,
+  pub(super) waiting_values: HashMap<Type, usize>,
   /// The outermost unfinished loop that the last declaration depends on.
   origin: usize,
   /// The results that depend on an unfinished loop.
@@ -1604,9 +1624,12 @@ impl<'a> Symbols<'a> {
         };
         if let Some((function, index)) = place
           && pattern_annotation(variable.pat).is_none()
-          && !variable.pat.is_rest()
         {
-          source.annotated = Some(self.contextual_parameter(function, index));
+          source.annotated = Some(if variable.pat.is_rest() {
+            self.contextual_rest(function, index)
+          } else {
+            self.contextual_parameter(function, index)
+          });
         }
         if let Pat::Rest(rest) = variable.pat {
           if let Some(annotation) = &rest.type_ann {
@@ -1639,7 +1662,7 @@ impl<'a> Symbols<'a> {
   fn bind_pattern(&mut self, block: usize, pat: &'a Pat, source: Source, constant: bool) {
     let source = match pattern_annotation(pat) {
       Some(annotation) => Source {
-        annotated: Some(self.type_of(block, annotation)),
+        annotated: Some(self.annotated_type(block, annotation)),
         ..source
       },
       None => source,
@@ -1975,12 +1998,22 @@ impl<'a> Symbols<'a> {
           _ => None,
         }
       }
-      Type::Object(scope) | Type::This(scope) => self.property(*scope, name),
+      Type::Object(scope) => {
+        let member = self.property(*scope, name)?;
+        self.received(member, ty)
+      }
+      Type::This(scope) => self.property(*scope, name),
       Type::Parameter(id) if self.inference.has_constraints => {
         let constraint = self.constraint_of(id)?;
         self.nested(|symbols| symbols.member(&constraint, name))
       }
-      Type::Deferred(_) | Type::Limited(..) | Type::Parameter(_) | Type::Spread(_) | Type::Unknown => None,
+      Type::Conflict(_)
+      | Type::Deferred(_)
+      | Type::Limited(..)
+      | Type::Parameter(_)
+      | Type::Spread(_)
+      | Type::Unknown
+      | Type::Waiting(_) => None,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
         Type::union(types)
@@ -2692,6 +2725,7 @@ impl<'a> Symbols<'a> {
         shape.optionals.remove(&name);
       }
       let ty = if is_constant { ty } else { ty.map(Type::widen) };
+      shape.spread.insert(name.clone());
       shape.names.insert(name, Field::Known(ty));
     }
   }
@@ -3075,8 +3109,14 @@ impl<'a> Symbols<'a> {
     self.inference.unsettle(key, Unread::None);
   }
 
-  /// The result of a function without type parameters.
+  /// The result of a function without type parameters. Its type is not known if it depends on the object of the call.
   pub(super) fn return_type(&mut self, function: usize) -> Option<Type> {
+    let ty = self.own_return_type(function);
+    self.without_receiver(ty)
+  }
+
+  /// The same, in which `this` can still stand for the object of the call.
+  pub(super) fn own_return_type(&mut self, function: usize) -> Option<Type> {
     let signature = &mut self.inference.functions[function];
     if let Some(result) = signature.result.clone() {
       self.recall(&CacheKey::Function(function));
@@ -3086,7 +3126,7 @@ impl<'a> Symbols<'a> {
     signature.result = Some(None);
     let (block, annotation, body) = (signature.block, signature.annotation, signature.body);
     let result = self.declaration(|symbols| match (annotation, body) {
-      (Some(annotation), _) => symbols.type_of(block, annotation),
+      (Some(annotation), _) => symbols.annotated_type(block, annotation),
       (None, Some(body)) => symbols.returned_type(block, body),
       (None, None) => Some(Type::Any),
     });
@@ -3198,14 +3238,13 @@ impl<'a> Symbols<'a> {
     if body.is_async() {
       result = result.and_then(|ty| self.awaited_result(&ty));
     }
-    let result = if body.is_generator() {
+    if body.is_generator() {
       self.generator_type(block, body, result)
     } else if body.is_async() {
       self.library_type(&"Promise".into(), &[result])
     } else {
       result
-    };
-    self.without_receiver(result)
+    }
   }
 
   /// The type that follows from the `return` statements of a function.

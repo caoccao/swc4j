@@ -30,12 +30,13 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::calls::CallSite;
 use super::contexts::Call;
 use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, Shape};
 use super::facts::{Facts, TYPE_NAMES};
 use super::flow::{address, reference_expr};
 use super::lists::{Element, ElementKind, Part};
+use super::narrowing::FINAL;
+use super::overloads::CallSite;
 use super::references::private_name;
 use super::signatures::SignatureKind;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
@@ -53,6 +54,8 @@ pub(super) struct Context {
   pub expected: Option<Option<Type>>,
   /// `Object.freeze()` keeps the literal types of the properties.
   pub is_frozen: bool,
+  /// The value is the list of `f(...["x", 1])`, whose elements are arguments.
+  pub is_spread: bool,
 }
 
 impl<'a> Symbols<'a> {
@@ -122,6 +125,29 @@ impl<'a> Symbols<'a> {
       };
       Some(Type::Literal(value, origin))
     };
+    if self.inference.argument_depth > 0
+      && (matches!(expr, Expr::Call(_) | Expr::New(_)) || matches!(expr, Expr::OptChain(chain) if chain.base.is_call()))
+    {
+      let key = (block, address(expr));
+      if let Some(known) = self.inference.nested_calls.get(&key) {
+        return known.clone();
+      }
+      let (value, origin) = self.track(|symbols| symbols.value(block, expr, context, literal));
+      if origin == FINAL {
+        self.inference.nested_calls.insert(key, value.clone());
+      }
+      return value;
+    }
+    self.value(block, expr, context, literal)
+  }
+
+  fn value(
+    &mut self,
+    block: usize,
+    expr: &'a Expr,
+    context: &Context,
+    literal: impl Fn(Literal) -> Option<Type>,
+  ) -> Option<Type> {
     match expr {
       Expr::Array(array) => self.array(block, array, context),
       Expr::This(this) => self.this_type(block, this),
@@ -205,7 +231,7 @@ impl<'a> Symbols<'a> {
         self.template(&template.quasis, types)
       }
       Expr::TsAs(TsAsExpr { type_ann, .. }) | Expr::TsTypeAssertion(TsTypeAssertion { type_ann, .. }) => {
-        self.type_of(block, type_ann)
+        self.annotated_type(block, type_ann)
       }
       Expr::TsConstAssertion(e) => {
         let context = Context {
@@ -215,7 +241,11 @@ impl<'a> Symbols<'a> {
         };
         self.expression(block, &e.expr, &context).map(Type::fix)
       }
-      Expr::TsInstantiation(e) => self.expression(block, &e.expr, context),
+      Expr::TsInstantiation(e) => {
+        let ty = self.expression(block, &e.expr, context)?;
+        let args: Vec<_> = e.type_args.params.iter().map(|ty| self.type_of(block, ty)).collect();
+        self.instantiated_value(&ty, &args)
+      }
       Expr::TsNonNull(e) => {
         let ty = self.expression(block, &e.expr, context)?;
         let value = self.non_nullish(&ty)?;
@@ -328,7 +358,7 @@ impl<'a> Symbols<'a> {
 
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
     let expected = context.expected.as_ref().and_then(Option::as_ref);
-    let is_tuple = context.is_constant || expected.is_some_and(|ty| self.is_tuple_like(ty));
+    let is_tuple = context.is_constant || context.is_spread || expected.is_some_and(|ty| self.is_tuple_like(ty));
     if array.elems.is_empty() && !is_tuple {
       return Some(self.shape(Shape {
         is_literal: true,
@@ -376,7 +406,13 @@ impl<'a> Symbols<'a> {
       // A place for a list that can change also takes one with `as const`.
       let expected = expected.and_then(|ty| self.possible_types(ty));
       let is_mutable = expected.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
-      return self.tuple(parts, context.is_constant && !is_mutable);
+      let ty = self.tuple(parts, context.is_constant && !is_mutable)?;
+      if let Type::Object(scope) = &ty
+        && let Some(shape) = self.inference.shapes.get_mut(scope)
+      {
+        shape.is_literal = true;
+      }
+      return Some(ty);
     }
     let element = self.union_of_results(elements);
     Some(self.shape(Shape {
@@ -519,12 +555,13 @@ impl<'a> Symbols<'a> {
           _ => self.named_member(owner, &name.sym)?,
         },
         MemberProp::PrivateName(name) => {
+          let class = self.private_class(name);
           let name = private_name(name);
           match expr {
             Expr::This(this) if member.obj.unwrap_parens().is_this() && self.is_assigned_field(this, &name) => {
               Type::Auto
             }
-            _ => self.private_member(owner, &name)?,
+            _ => self.private_member(owner, &name, class)?,
           }
         }
       };
@@ -566,7 +603,10 @@ impl<'a> Symbols<'a> {
         self.accessed_type(&object, &key)
       }
       MemberProp::Ident(name) => self.named_member(&object, &name.sym),
-      MemberProp::PrivateName(name) => self.private_member(&object, &private_name(name)),
+      MemberProp::PrivateName(name) => {
+        let class = self.private_class(name);
+        self.private_member(&object, &private_name(name), class)
+      }
     }
   }
 
@@ -641,6 +681,7 @@ impl<'a> Symbols<'a> {
     Context {
       expected,
       is_frozen: false,
+      is_spread: false,
       ..context.clone()
     }
   }
@@ -657,6 +698,7 @@ impl<'a> Symbols<'a> {
     Context {
       expected,
       is_frozen: false,
+      is_spread: false,
       ..context.clone()
     }
   }
@@ -678,15 +720,21 @@ impl<'a> Symbols<'a> {
   }
 
   fn new_expression(&mut self, block: usize, new: &'a NewExpr, context: &Context) -> Option<Type> {
+    let call = Call {
+      args: new.args.as_deref().unwrap_or_default(),
+      callee: &new.callee,
+      is_new: true,
+      type_args: new.type_args.as_deref(),
+    };
     match self.expression_type(block, &new.callee)? {
-      Type::Global(name) => {
-        let args = new.args.as_deref().unwrap_or_default();
-        self.new_global(block, &name, args, new.type_args.as_deref(), context)
-      }
-      Type::Library(library) if new.type_args.is_none() => {
-        let signatures = self.signatures_of(&Type::Library(library), SignatureKind::Construct)?;
-        let [function] = signatures.as_slice() else { return None };
-        self.return_type(*function)
+      Type::Global(name) => self.new_global(block, &name, call, context),
+      ty @ Type::Library(_) => {
+        let functions = self.signatures_of(&ty, SignatureKind::Construct)?;
+        let site = CallSite {
+          result: context.expected.clone().flatten(),
+          ..self.call_site(block, call)
+        };
+        self.call_result(&site, &functions)
       }
       Type::Object(scope) => {
         if new.type_args.is_none()
@@ -695,8 +743,9 @@ impl<'a> Symbols<'a> {
         {
           let site = CallSite {
             is_instance: true,
-            result_args: self.expected_instance(scope, context),
-            ..CallSite::new(block, new.args.as_deref().unwrap_or_default())
+            result_args: self.expected_instance(scope, context, Self::with_constraints),
+            open_args: self.expected_instance(scope, context, Self::without_open_parameters),
+            ..self.call_site(block, call)
           };
           let args = self.constructor_arguments(&site, parent, params, None, type_params)?;
           return self.instance(scope, args);
@@ -704,10 +753,13 @@ impl<'a> Symbols<'a> {
         if self.inference.instances.contains_key(&scope) {
           return self.class_instance(block, scope, new.type_args.as_deref());
         }
-        let signatures = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
-        if let Some([function]) = signatures.as_deref() {
-          let is_generic = self.inference.functions[*function].type_params.is_some();
-          return if is_generic { None } else { self.return_type(*function) };
+        let functions = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
+        if let Some(functions) = functions.filter(|functions| !functions.is_empty()) {
+          let site = CallSite {
+            result: context.expected.clone().flatten(),
+            ..self.call_site(block, call)
+          };
+          return self.call_result(&site, &functions);
         }
         self.class_instance(block, scope, new.type_args.as_deref())
       }
@@ -716,9 +768,14 @@ impl<'a> Symbols<'a> {
   }
 
   /// The arguments of a generic class that the place of an object asks for.
-  fn expected_instance(&mut self, class: usize, context: &Context) -> Option<Vec<Option<Type>>> {
+  fn expected_instance(
+    &mut self,
+    class: usize,
+    context: &Context,
+    without_parameters: impl Fn(&mut Self, &Type) -> Option<Type>,
+  ) -> Option<Vec<Option<Type>>> {
     let expected = context.expected.as_ref()?.as_ref()?;
-    let expected = self.with_constraints(expected)?;
+    let expected = without_parameters(self, expected)?;
     expected.members().iter().find_map(|ty| {
       let Type::Object(scope) = ty.plain() else { return None };
       let (id, args) = self.inference.generic_objects.get(scope)?;
@@ -779,6 +836,7 @@ impl<'a> Symbols<'a> {
         }
         Prop::Shorthand(id) => id.sym.clone(),
       };
+      shape.spread.remove(&name);
       if context.is_constant {
         shape.readonly.insert(name.clone());
       }

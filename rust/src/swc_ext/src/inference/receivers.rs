@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use super::contexts::Destination;
 use super::declarations::{CacheKey, Field, FunctionBody, Unread};
@@ -51,7 +52,66 @@ pub(crate) enum Receiver<'a> {
   Object(Rc<LiteralReceiver<'a>>),
 }
 
+/// Finds the type `this` in the types of a class or an interface, but not in the classes in it.
+#[derive(Default)]
+struct ThisTypes(Vec<usize>);
+
+impl Visit for ThisTypes {
+  fn visit_class(&mut self, _: &Class) {}
+
+  fn visit_ts_interface_decl(&mut self, _: &TsInterfaceDecl) {}
+
+  fn visit_ts_type(&mut self, ty: &TsType) {
+    if ty.is_ts_this_type() {
+      self.0.push(address(ty));
+    } else {
+      ty.visit_children_with(self);
+    }
+  }
+}
+
+/// The addresses of the types `this` in a class.
+pub(crate) fn this_types_of_class(class: &Class) -> Vec<usize> {
+  let mut types = ThisTypes::default();
+  class.visit_children_with(&mut types);
+  types.0
+}
+
+/// The same for an interface.
+pub(crate) fn this_types_of_interface(interface: &TsInterfaceDecl) -> Vec<usize> {
+  let mut types = ThisTypes::default();
+  interface.visit_children_with(&mut types);
+  types.0
+}
+
 impl<'a> Symbols<'a> {
+  /// Remember which objects the type `this` stands for in the declaration of a class or an interface.
+  pub(crate) fn add_this_types(&mut self, types: Vec<usize>, instance: usize) {
+    self
+      .inference
+      .this_types
+      .extend(types.into_iter().map(|ty| (ty, instance)));
+  }
+
+  /// The type `this` in an annotation.
+  pub(super) fn this_annotation(&mut self, ty: &'a TsType) -> Option<Type> {
+    let scope = *self.inference.this_types.get(&address(ty))?;
+    self.inference.has_receivers = true;
+    Some(Type::This(scope))
+  }
+
+  /// The type of a member of an object, in which `this` stands for the object. The type of a method can still have `this`
+  /// until a call.
+  pub(super) fn received(&mut self, ty: Type, object: &Type) -> Option<Type> {
+    if !self.inference.has_receivers || matches!(ty, Type::Function(_)) || ty == *object {
+      return Some(ty);
+    }
+    match self.mentions_receiver_type(&ty) {
+      Some(true) => self.with_receiver(&ty, object),
+      _ => Some(ty),
+    }
+  }
+
   /// The type of `this` at a position.
   pub(super) fn this_type(&mut self, block: usize, this: &'a ThisExpr) -> Option<Type> {
     let ty = match self.inference.initializer_receivers.get(&block) {
@@ -143,14 +203,14 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// The type of a member such as `#a`. Only the code of its class can use it, so the nearest declaration tells its type,
-  /// unless several classes of the same object have one.
-  pub(super) fn private_member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
+  /// The type of a member such as `#a`. Only the code of its class can use it. Without this class, nothing tells which one
+  /// it is if several classes of the same object have one.
+  pub(super) fn private_member(&mut self, ty: &Type, name: &Atom, class: Option<usize>) -> Option<Type> {
     let scope = match ty.plain() {
       Type::Any => return Some(Type::Any),
       Type::Object(scope) | Type::This(scope) => *scope,
       Type::Union(types) => {
-        let types: Vec<_> = types.iter().map(|ty| self.private_member(ty, name)).collect();
+        let types: Vec<_> = types.iter().map(|ty| self.private_member(ty, name, class)).collect();
         return Type::union(types);
       }
       _ => return None,
@@ -160,8 +220,24 @@ impl<'a> Symbols<'a> {
       let shape = self.inference.shapes.get(scope);
       shape.is_some_and(|shape| shape.privates.contains_key(name))
     });
+    if scopes.len() > 1 {
+      let class = class?;
+      let instance = self.inference.instances.get(&class).copied();
+      scopes.retain(|scope| {
+        let declared = self.inference.shapes.get(scope).and_then(|shape| shape.class);
+        declared.is_some() && (declared == Some(class) || declared == instance)
+      });
+    }
     let [scope] = scopes.as_slice() else { return None };
     self.private_property(*scope, name)
+  }
+
+  /// The class around the use of a private name, if it declares the name.
+  pub(super) fn private_class(&self, name: &PrivateName) -> Option<usize> {
+    let Receiver::Class { class, .. } = self.flow.receivers.get(&address(name))? else {
+      return None;
+    };
+    self.inference.class_scopes.get(class).copied()
   }
 
   fn private_property(&mut self, scope: usize, name: &Atom) -> Option<Type> {
