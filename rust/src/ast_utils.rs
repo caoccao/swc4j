@@ -49,6 +49,8 @@ impl ToJavaWithMap<ByteToIndexMap> for BigInt {
     'local: 'a,
   {
     let java_span_ex = map.get_span_ex_by_span(&self.span).to_java(env)?;
+    // SWC only has a negative BigInt for a literal type such as `-1n`. The raw
+    // text keeps the minus sign, and zero has no sign, also for `-0n`.
     let java_sign = self.value.sign().to_java(env)?;
     let optional_raw = Some(self.raw.as_ref().map(ToString::to_string).unwrap_or_else(|| format!("{}n", self.value)));
     let return_value =
@@ -79,27 +81,33 @@ impl<'local> FromJava<'local> for BigInt {
       None
     };
     delete_local_ref!(env, java_optional_raw);
-    let data = match optional_raw.as_deref() {
+    let value = match optional_raw.as_deref() {
       Some(raw) => parse_big_int_raw(raw)?,
-      None => BigUint::default(),
+      None => BigIntValue::default(),
     };
-    // The Java sign may still describe the previous magnitude after a plugin
-    // edit. SWC represents a negative expression with a unary operator.
-    anyhow::ensure!(
-      sign != Sign::Minus || data == BigUint::default(),
-      "Use a unary minus expression for a negative BigInt"
-    );
-    let value = Box::new(BigIntValue::from(data));
+    // The minus sign can be in the raw text or in the Java sign. Only a literal
+    // type can have one. By design, this is not checked. A plugin that sets it in
+    // an expression is responsible for the output, which can be a syntax error.
+    let (value, optional_raw) = match optional_raw {
+      Some(raw) if sign == Sign::Minus && value.sign() == Sign::Plus => (-value, Some(format!("-{raw}"))),
+      raw => (value, raw),
+    };
+    let value = Box::new(value);
     // A missing spelling uses the numeric value in both emission modes.
     let raw = optional_raw.map(Into::into);
     Ok(Box::new(BigInt { span, value, raw }))
   }
 }
 
-/// Validate a plugin's BigInt spelling and read its unsigned magnitude.
-pub fn parse_big_int_raw(raw: &str) -> Result<BigUint> {
+/// Validate a plugin's BigInt spelling and read its value. A literal type such as `-1n` can start with a minus sign.
+/// Unlike `BigIntUtils.parseValue()` in Java, the result has the sign, because SWC stores a negative number.
+pub fn parse_big_int_raw(raw: &str) -> Result<BigIntValue> {
   let invalid = || anyhow::anyhow!("Invalid BigInt {raw}");
   let digits = raw.strip_suffix('n').ok_or_else(invalid)?;
+  let (digits, sign) = match digits.strip_prefix('-') {
+    Some(digits) => (digits, Sign::Minus),
+    None => (digits, Sign::Plus),
+  };
   let (digits, radix) = match digits.get(..2) {
     Some("0x" | "0X") => (&digits[2..], 16),
     Some("0o" | "0O") => (&digits[2..], 8),
@@ -110,7 +118,8 @@ pub fn parse_big_int_raw(raw: &str) -> Result<BigUint> {
   if !digits.split('_').all(|part| !part.is_empty() && part.chars().all(|c| c.is_digit(radix))) {
     return Err(invalid());
   }
-  BigUint::parse_bytes(digits.replace('_', "").as_bytes(), radix).ok_or_else(invalid)
+  let value = BigUint::parse_bytes(digits.replace('_', "").as_bytes(), radix).ok_or_else(invalid)?;
+  Ok(BigIntValue::from_biguint(sign, value))
 }
 
 impl ToJavaWithMap<ByteToIndexMap> for BindingIdent {

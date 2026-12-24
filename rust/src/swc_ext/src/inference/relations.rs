@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use swc_atoms::Atom;
 
-use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Shape, Visibility};
+use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Relation, Shape, Visibility};
 use super::library::{has_own_member, is_object_member};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
@@ -76,6 +76,16 @@ impl<'a> Symbols<'a> {
     self.nested(|symbols| symbols.nested_assignable(source, target))
   }
 
+  /// Compares two types in another way.
+  pub(super) fn is_related(&mut self, relation: Relation, source: &Type, target: &Type) -> Option<bool> {
+    let parent = std::mem::replace(&mut self.inference.relation, relation);
+    let is_part = std::mem::replace(&mut self.inference.is_target_part, false);
+    let result = self.is_assignable(source, target);
+    self.inference.is_target_part = is_part;
+    self.inference.relation = parent;
+    result
+  }
+
   /// Whether a type is `{} | null | undefined`, which TypeScript treats like `unknown`.
   fn has_all_values(&self, ty: &Type) -> bool {
     let is_empty = |ty: &Type| matches!(ty, Type::Object(scope) if self.is_empty_object(*scope));
@@ -100,12 +110,16 @@ impl<'a> Symbols<'a> {
       let is_unclear = |ty: &Type| self.inference.unclear.contains(ty);
       return (!source.members().iter().any(is_unclear)).then_some(true);
     }
+    let relation = self.inference.relation;
     match (source, target) {
-      (Type::Any | Type::Auto, target) if target.is_never() => return Some(false),
-      (_, Type::Any | Type::Auto | Type::Unknown) | (Type::Any | Type::Auto, _) => return Some(true),
-      (_, target) if self.has_all_values(target) => return Some(true),
+      (Type::Any | Type::Auto | Type::AutoArray, target) if target.is_never() => return Some(false),
+      (Type::Any | Type::Auto | Type::AutoArray, Type::Unknown) => return Some(relation != Relation::StrictSubtype),
+      (_, Type::Any | Type::Auto | Type::AutoArray | Type::Unknown) => return Some(true),
+      (Type::Any | Type::Auto | Type::AutoArray, _) => return Some(!relation.is_subtype()),
+      (_, target) if !relation.is_subtype() && self.has_all_values(target) => return Some(true),
       (Type::Unknown, _) => return Some(false),
-      (Type::Parameter(_) | Type::Spread(_), _) | (_, Type::Parameter(_) | Type::Spread(_)) => return None,
+      (source, target) if source.as_parameter().or(target.as_parameter()).is_some() => return None,
+      (Type::Spread(_), _) | (_, Type::Spread(_)) => return None,
       (Type::Deferred(source), target) => {
         let source = source.limit.clone()?;
         return self.is_assignable(&source, target);
@@ -123,7 +137,12 @@ impl<'a> Symbols<'a> {
       if members.contains(source) {
         return None;
       }
-      return all(members.iter().map(|ty| self.is_assignable(ty, target)));
+      let results = members.iter().map(|ty| self.is_assignable(ty, target));
+      return if relation == Relation::Comparable && !members.is_empty() {
+        any(results)
+      } else {
+        all(results)
+      };
     }
     if let Type::Union(_) | Type::Enum(_) = target {
       let members = self.expand(target);
@@ -271,10 +290,16 @@ impl<'a> Symbols<'a> {
         _ => true,
       });
     }
+    if relation == Relation::Comparable
+      && let Some(result) = self.is_comparable_primitive(source, target)
+    {
+      return Some(result);
+    }
     match (source, target) {
       (Type::Literal(a, x), Type::Literal(b, y)) => {
         let is_void = *a == Literal::Undefined && *b == Literal::Void;
         Some(match (x.owner(), y.owner()) {
+          (None, Some(_)) if relation.is_subtype() => false,
           // The number of such a member is not known, so any number can be it.
           (None, Some(_)) if matches!(b, Literal::Computed(_)) => a.is_number(),
           _ if a != b => is_void,
@@ -296,7 +321,9 @@ impl<'a> Symbols<'a> {
       (Type::Literal(..), Type::Template(_)) => Some(false),
       (Type::Template(source), Type::Template(target)) => is_part_of(source, target),
       // Any number is assignable to the member of an enum.
-      (Type::Number, Type::Literal(value, origin)) if value.is_number() => Some(origin.owner().is_some()),
+      (Type::Number, Type::Literal(value, origin)) if value.is_number() => {
+        Some(origin.owner().is_some() && !relation.is_subtype())
+      }
       (Type::Unique(_), Type::Symbol) => Some(true),
       (Type::Literal(value, _), Type::Object(_)) if value.is_nullish() => Some(false),
       (
@@ -323,6 +350,11 @@ impl<'a> Symbols<'a> {
         self.compared(comparison, |symbols| {
           symbols.is_assignable_object(*source, *target, false)
         })
+      }
+      (Type::Object(scope), Type::NonPrimitive)
+        if relation == Relation::StrictSubtype && self.is_anonymous_empty_object(*scope) =>
+      {
+        Some(false)
       }
       (
         Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Method(..) | Type::Object(_),
@@ -418,6 +450,31 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Whether two primitive types can have the same value. TypeScript compares these in both directions.
+  fn is_comparable_primitive(&self, source: &Type, target: &Type) -> Option<bool> {
+    let is_wider = |wide: &Type, narrow: &Type| match (wide, narrow) {
+      (Type::String, narrow) => narrow.base() == Type::String,
+      (Type::Number, Type::Literal(value, _)) => value.is_number(),
+      (Type::BigInt, Type::Literal(value, _)) => matches!(value, Literal::BigInt(_)),
+      (Type::Symbol, Type::Unique(_)) => true,
+      (Type::Template(template), Type::Literal(Literal::String(text), _)) => {
+        is_part_of(&(vec![text.clone()], vec![]), template) != Some(false)
+      }
+      _ => false,
+    };
+    (is_wider(source, target) || is_wider(target, source)).then_some(true)
+  }
+
+  /// `{}` as a type or an object literal, but not an interface or a class, which has a name.
+  pub(super) fn is_anonymous_empty_object(&self, scope: usize) -> bool {
+    self.is_empty_object(scope)
+      && self
+        .inference
+        .shapes
+        .get(&scope)
+        .is_some_and(|shape| !shape.is_interface && !shape.is_instance)
+  }
+
   /// Compares a value with the parts of an intersection.
   fn with_target_part<T>(&mut self, compare: impl FnOnce(&mut Self) -> T) -> T {
     let parent = std::mem::replace(&mut self.inference.is_target_part, true);
@@ -443,6 +500,10 @@ impl<'a> Symbols<'a> {
 
   /// Whether the members of an object that another one also has are assignable to the ones there.
   fn has_same_members(&mut self, source: usize, target: usize) -> Option<bool> {
+    if !self.lists_of(target).is_empty() {
+      // The elements are the ones that something else has compared.
+      return Some(true);
+    }
     let mut results = vec![];
     for name in self.all_keys(target)?.names {
       results.push(match self.find_property(source, &name) {
@@ -458,7 +519,8 @@ impl<'a> Symbols<'a> {
 
   /// Compares a value that is no object with an object type by the members that all values of its kind have.
   fn has_members(&mut self, source: &Type, target: usize) -> Option<bool> {
-    if *source != Type::NonPrimitive && !self.inference.is_target_part && self.is_weak(target)? {
+    let is_compared = self.inference.relation != Relation::Comparable || source.is_unit();
+    if *source != Type::NonPrimitive && is_compared && !self.inference.is_target_part && self.is_weak(target)? {
       // The value needs one of the names.
       let mut names = vec![];
       for part in self.parts(target) {
@@ -493,7 +555,8 @@ impl<'a> Symbols<'a> {
     if !keys.lists.is_empty() || keys.has_private_names {
       return Some(false);
     }
-    if *source == Type::NonPrimitive && self.inference.shapes.get(&target)?.is_partial {
+    let is_subtype = self.inference.relation.is_subtype();
+    if *source == Type::NonPrimitive && !is_subtype && self.inference.shapes.get(&target)?.is_partial {
       return Some(true);
     }
     let mut results = vec![];
@@ -504,7 +567,7 @@ impl<'a> Symbols<'a> {
       .chain(keys.hidden.iter().map(|name| (name, true)))
     {
       results.push(match self.apparent_member(source, name) {
-        Property::Missing => Some(self.is_optional(target, name)),
+        Property::Missing => Some(!is_subtype && self.is_optional(target, name)),
         _ if is_hidden => Some(false),
         Property::Known(ty) => {
           let expected = self.property(target, name);
@@ -538,10 +601,21 @@ impl<'a> Symbols<'a> {
         return Some(true);
       }
     }
+    if let (Some((name, from)), Some((other, to))) = (
+      self.inference.generic_objects.get(&source).cloned(),
+      self.inference.generic_objects.get(&target).cloned(),
+    ) && name == other
+      && self.has_same_arguments(&from, &to)
+    {
+      return Some(true);
+    }
     if self.lacks_common_property(source, target)? {
       return Some(false);
     }
-    if self.inference.shapes.get(&target)?.is_partial && self.has_nothing(source)? {
+    if !self.inference.relation.is_subtype()
+      && self.inference.shapes.get(&target)?.is_partial
+      && self.has_nothing(source)?
+    {
       return Some(true);
     }
     match self.compare_arguments(source, target) {
@@ -552,6 +626,18 @@ impl<'a> Symbols<'a> {
         result.filter(|is_assignable| *is_assignable)
       }
     }
+  }
+
+  /// Whether two objects of the same generic interface or class have the same arguments. Then nothing else can differ.
+  fn has_same_arguments(&mut self, from: &[Option<Type>], to: &[Option<Type>]) -> bool {
+    from.len() == to.len()
+      && from.iter().zip(to).all(|pair| match pair {
+        (Some(source), Some(target)) => {
+          source.is_same(target)
+            || self.is_assignable(source, target) == Some(true) && self.is_assignable(target, source) == Some(true)
+        }
+        _ => false,
+      })
   }
 
   /// An interface or a class without members of its own is the same as its only base.
@@ -677,7 +763,8 @@ impl<'a> Symbols<'a> {
   fn lacks_common_property(&mut self, source: usize, target: usize) -> Option<bool> {
     let is_object = matches!(self.inference.library_objects.get(&source), Some(library) if library.name == "Object");
     let is_list = self.inference.shapes.get(&target)?.is_list();
-    if is_object || is_list || self.inference.is_target_part || !self.is_weak(target)? {
+    let is_comparable = self.inference.relation == Relation::Comparable;
+    if is_object || is_list || is_comparable || self.inference.is_target_part || !self.is_weak(target)? {
       return Some(false);
     }
     let mut names = vec![];
@@ -888,9 +975,11 @@ impl<'a> Symbols<'a> {
     if super::library::is_recent(name) && !self.lists_of(source).is_empty() {
       return None;
     }
+    let relation = self.inference.relation;
     match self.declared_property(source, name) {
+      Property::Missing if relation.is_subtype() => Some(!is_required && self.is_complete(source)),
       Property::Missing => Some(!is_required),
-      _ if is_required && self.is_optional(source, name) => Some(false),
+      _ if is_required && relation != Relation::Comparable && self.is_optional(source, name) => Some(false),
       property => match (self.is_visible(source, target, name)?, property) {
         (true, Property::Known(ty)) => {
           let expected = self.property(target, name)?;
@@ -900,6 +989,12 @@ impl<'a> Symbols<'a> {
         (false, _) => Some(false),
       },
     }
+  }
+
+  /// Whether an object surely has no other properties than the ones in its type.
+  fn is_complete(&self, scope: usize) -> bool {
+    let shape = self.inference.shapes.get(&scope);
+    shape.is_some_and(|shape| shape.is_literal || shape.kind == Kind::Tuple)
   }
 
   /// Whether the type of an object has no members at all.

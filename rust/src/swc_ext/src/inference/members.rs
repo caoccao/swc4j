@@ -39,10 +39,10 @@ pub(crate) fn read_program<'a>(
   functions: Option<&HashSet<usize>>,
 ) -> Vec<Declaration<'a>> {
   symbols.flow.operands = functions.is_some().then(Default::default);
+  symbols.inference.last_assignments = last_assignments(body);
   let mut builder = Builder::new(symbols, 0);
   builder.program(body);
   let declarations = builder.declarations;
-  symbols.inference.last_assignments = last_assignments(body);
   symbols.flow_types.set_work(symbols.flow.steps.len());
   if let Some(functions) = functions {
     symbols.read_nested_functions(functions);

@@ -22,9 +22,12 @@ mod annotations;
 mod builder;
 mod calls;
 mod candidates;
+mod conditions;
 mod contexts;
 mod declarations;
+mod effects;
 mod expressions;
+mod facts;
 mod flow;
 mod indexes;
 mod iterations;
@@ -36,14 +39,18 @@ mod lists;
 mod members;
 mod metadata;
 mod narrowing;
+mod receivers;
+mod references;
 mod relations;
 mod signatures;
+mod substitution;
 mod templates;
 mod types;
+mod widening;
 
 pub(crate) use calls::InferredNames;
 pub(crate) use declarations::{
-  Base, Binding, Field, FunctionBody, Inference, NumberKey, Parameter, Shape, TypeName, Value, Variable, VariableKind,
+  Base, Binding, Field, FunctionBody, Inference, KeyKind, Parameter, Shape, TypeName, Value, Variable, VariableKind,
   parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::{Graph, address};
@@ -52,4 +59,5 @@ pub(crate) use library_types::{is_library_alias, library_has_value, library_type
 pub(crate) use members::{find_members, read_program};
 pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;
+pub(crate) use references::{pattern_ids, private_name};
 pub(crate) use types::{Type, string_name};

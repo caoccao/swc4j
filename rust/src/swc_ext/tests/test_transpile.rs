@@ -3008,6 +3008,72 @@ fn test_constant_enums_decided_by_types() {
   }
 }
 
+/// The object of a constant enum can have the type of the namespace in many ways. If nothing tells its type, the enum stays,
+/// so that the running program finds the member.
+#[test]
+fn test_constant_enums_behind_objects() {
+  let run = |code: &str| {
+    let namespace = "namespace N { export const enum E { A = 42 } export const enum F { A = 7 } export const t = 0 }";
+    let code = format!("{namespace} {code} export {{}};");
+    transpile("a.ts", MediaType::TypeScript, &code, Default::default())
+  };
+  for code in [
+    "class C { #n = N; f() { return this.#n.E.A } }",
+    "class C { static #n = N; static f() { return C.#n.E.A } }",
+    "class C { #n = N; f(o: C) { return o.#n.E.A } }",
+    "class C { get #n() { return N } f() { return this.#n.E.A } }",
+    "class C { accessor n = N; f() { return this.n.E.A } }",
+    "class B { get n() { return N } } class C extends B { f() { return super.n.E.A } }",
+    "class B { static n() { return N } } class C extends B { static f() { return super.n().E.A } }",
+    "const load = () => N; const v = load?.().E.A;",
+    "const o: { load?(): typeof N } = {}; const v = o.load?.()?.E.A;",
+    "const o = { n: N, f() { return this.n.E.A } };",
+    "const o = { n: N, get v() { return this.n.E.A } };",
+    "const o = { n: N, f: function () { return this.n.E.A } };",
+    "class C { n; constructor() { this.n = N } f() { return this.n.E.A } }",
+    "class C { static n; static { this.n = N } static f() { return C.n.E.A } }",
+    "function wrap<T>(v: T) { return { v } } const v = wrap(N).v.E.A;",
+    "const l = []; l.push(N); const v = l[0].E.A;",
+    r#"class C { k: "E" | "F" = "E"; f() { return this.k === "E" ? N[this.k].A : 0 } }"#,
+    r#"class C { private k?: "E"; f() { this.k ??= "E"; return N[this.k].A } }"#,
+    r#"type U = { t: 1, k: "E" } | { t: 2, k: "F" }; function f({ t, k }: U) { return t === 1 ? N[k].A : 0 }"#,
+    r#"function f(k: "E" | "F"[]) { return Array.isArray(k) ? 0 : N[k].A }"#,
+    r#"const o = { key: () => "E" } satisfies { key(): "E" | "F" }; const v = N[o.key()].A;"#,
+  ] {
+    let js = run(code);
+    assert!(
+      js.contains("42") && !js.contains(".A") && !js.contains("\"A\""),
+      "{code}\n{js}"
+    );
+  }
+  let kept = "E[E[\"A\"] = 42] = \"A\"";
+  for (code, is_kept) in [
+    ("const o = Object.fromEntries([[\"n\", N]]); const v = o.n.E.A;", true),
+    (
+      "class C { n = N; static make<T>(this: new () => T) { return new this() } } const v = C.make().n.E.A;",
+      true,
+    ),
+    (
+      "function f<T extends { n: typeof N }>(v: Partial<T>) { return Object.assign({}, v).n!.E.A }",
+      true,
+    ),
+    // TypeScript also reads a member of `any` at runtime.
+    ("const o: any = {}; const v = o.n.E.A;", false),
+    // Another file does not have the type of this namespace.
+    ("import { o } from \"m\"; const v = o.n.E.A;", false),
+    ("import * as o from \"m\"; const v = o.E.A;", false),
+    // The object has a member with the same name.
+    ("const o = { E: { A: 1 } }; const v = o.E.A;", false),
+    ("const o = Object.fromEntries([]); const v = o.n.G.A;", false),
+  ] {
+    let js = run(code);
+    assert!(js.contains(".A") && !js.starts_with("error"), "{code}\n{js}");
+    assert_eq!(is_kept, js.contains(kept), "{code}\n{js}");
+    // The other enum still disappears.
+    assert!(!js.contains("= 7"), "{code}\n{js}");
+  }
+}
+
 #[test]
 fn test_ambient_namespace_members() {
   let run = |member: &str, usage: &str| {
@@ -7384,6 +7450,135 @@ fn test_legacy_decorator_metadata_of_inferred_and_open_types() {
     ),
     // An assignment changes the type of a variable in code without a function, too.
     ("let a:string|number=1; type A=typeof a;", "A", "Number"),
+  ] {
+    let js = legacy_metadata(&format!("{declarations} type T={ty}; class C {{@d p!:T}}"));
+    assert!(
+      js.contains(&format!(r#"_ts_metadata("design:type", {expected})"#)),
+      "{declarations} {ty}\n{js}"
+    );
+  }
+}
+
+/// The metadata has the types that conditions and calls leave.
+#[test]
+fn test_legacy_decorator_metadata_of_narrowed_and_called_types() {
+  for (declarations, ty, expected) in [
+    (
+      r#"function first<K extends string>(p: K | K[]): K { return p as K } const r = first(["a"]);"#,
+      r#"typeof r extends "a" ? string : Date"#,
+      "String",
+    ),
+    (
+      r#"function tuple<T extends any[]>(p: [...T]): T { return p } const r = tuple(["a", 1]);"#,
+      r#"(typeof r)["length"] extends 2 ? (typeof r)[1] : Date"#,
+      "Number",
+    ),
+    (
+      r#"function id<K extends string>(k: K) { return `${k}Id` as const } const r = id("user");"#,
+      r#"{ userId: Date }[typeof r extends "userId" ? "userId" : never]"#,
+      "Object",
+    ),
+    (
+      r#"class R<T> { constructor(private v: T) {} } class U extends R<string> {}"#,
+      "U extends R<infer I> ? I : Date",
+      "String",
+    ),
+    (
+      "",
+      r#""-Infinity" extends `${infer N extends number}` ? N : string"#,
+      "String",
+    ),
+    (
+      r#"interface O { name: string } function f(a: string | O) { return typeof a !== "object" ? a : a.name }"#,
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "function f(a: string | string[]) { return Array.isArray(a) ? a : [a] }",
+      "ReturnType<typeof f>",
+      "Array",
+    ),
+    (
+      "type R = { ok: true, v: string } | { ok: false, v: Error }; function f({ ok, v }: R) { if (ok) return v; throw v }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      r#"type S = { t: "a", v: string } | { t: "b", v: Date }; function f(s?: S) { return s?.t === "a" ? s.v : "" }"#,
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "function is(v: unknown): v is string { return true } function f(v: any) { return is(v) ? v : v }",
+      "ReturnType<typeof f>",
+      "Object",
+    ),
+    (
+      "interface D { b: 1 } interface N { name: string } function is(v: object): v is N { return true } function f(v: D) { if (is(v)) return v; throw v }",
+      r#"ReturnType<typeof f>["name"]"#,
+      "String",
+    ),
+    (
+      "type R = { error: null, v: string } | { error: Error, v: null }; function f(r: R) { return r.error === null ? r.v : \"\" }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "type R = { size: string, v: 1 } | { size?: number, v: string }; function f(r: R) { if (r.size == null) return r.v; throw r }",
+      "ReturnType<typeof f>",
+      "Object",
+    ),
+    (
+      "interface H { exit(code: number): never } declare const h: H; function f(v: string | null) { if (v === null) h.exit(1); return v }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "const m: Record<string, string | undefined> = {}; function f(i: string) { if (m[i] === undefined) throw i; return m[i] }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "const run = <T>(f: () => T) => f(); const r = run(() => Math.random() > 2 ? \"a\" : \"b\");",
+      "typeof r",
+      "String",
+    ),
+    (
+      "async function load<T>(v: T) { return v } const r = load(\"a\");",
+      "Awaited<typeof r>",
+      "String",
+    ),
+    (
+      "function box<T>(v: T) { return { v } } const r = box(1);",
+      r#"(typeof r)["v"]"#,
+      "Number",
+    ),
+    ("let n = 5n; const r = n *= 2n;", "typeof r", "BigInt"),
+    (
+      "function f() { const l = []; l.push(\"\"); return l[0] }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "class K { private v: string | null = null; get() { if (this.v === null) this.v = \"\"; return this.v } }",
+      r#"ReturnType<K["get"]>"#,
+      "String",
+    ),
+    (
+      "function f(v: Date | number) { return typeof v === \"number\" ? v : v.getTime() }",
+      "ReturnType<typeof f>",
+      "Number",
+    ),
+    (
+      "function f(e: unknown) { return e instanceof Error ? e.message : String(e) }",
+      "ReturnType<typeof f>",
+      "String",
+    ),
+    (
+      "class U { name; constructor() { this.name = \"a\" } }",
+      r#"U["name"]"#,
+      "String",
+    ),
   ] {
     let js = legacy_metadata(&format!("{declarations} type T={ty}; class C {{@d p!:T}}"));
     assert!(

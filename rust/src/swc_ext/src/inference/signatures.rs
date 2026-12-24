@@ -23,7 +23,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Shape, Signature};
+use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Relation, Shape, Signature};
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -424,6 +424,12 @@ impl<'a> Symbols<'a> {
     self.applied_signature(function, |_, _, _| Some(Type::Any))
   }
 
+  /// The result of a signature with `any` for its type parameters.
+  pub(super) fn erased_result(&mut self, function: usize) -> Option<Type> {
+    let function = self.erased_signature(function)?;
+    self.return_type(function)
+  }
+
   /// A signature with the constraints of its type parameters instead of them, which `infer` compares with.
   pub(super) fn base_signature(&mut self, function: usize) -> Option<usize> {
     self.applied_signature(function, |symbols, scope, param| match &param.constraint {
@@ -593,7 +599,13 @@ impl<'a> Symbols<'a> {
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
     let compare_lists = self.rest_union(&from).is_some() || self.rest_union(&to).is_some();
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
-    if expected.rest.is_none() && arguments.required() > expected.count() {
+    let required = if self.inference.relation == Relation::StrictSubtype {
+      // Of two functions, the one with fewer parameters is the subtype.
+      arguments.count()
+    } else {
+      arguments.required()
+    };
+    if expected.rest.is_none() && required > expected.count() {
       return Some(false);
     }
     // The parameters of a method can also have more special types.
@@ -877,6 +889,11 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The same for `this` in the methods of a class.
+  pub(super) fn mentions_receiver_type(&mut self, ty: &Type) -> Option<bool> {
+    self.nested(|symbols| symbols.has_nested_receiver(ty, &mut HashSet::new()))
+  }
+
   fn has_nested_receiver(&mut self, ty: &Type, visited: &mut HashSet<Type>) -> Option<bool> {
     let types: Vec<Option<Type>> = match ty {
       Type::Branded(_, scope) => vec![Some(Type::Object(*scope))],
@@ -936,7 +953,7 @@ impl<'a> Symbols<'a> {
     any(results.collect::<Vec<_>>())
   }
 
-  fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
+  pub(super) fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
     if let Some(ty) = &param.inferred {
       return Some(ty.clone());
     }

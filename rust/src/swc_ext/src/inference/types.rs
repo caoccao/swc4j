@@ -92,6 +92,10 @@ impl Literal {
     }
   }
 
+  pub fn is_boolean(&self) -> bool {
+    matches!(self, Self::Boolean(_))
+  }
+
   pub fn is_nullish(&self) -> bool {
     matches!(self, Self::Null | Self::Undefined | Self::Void)
   }
@@ -104,16 +108,11 @@ impl Literal {
     matches!(self, Self::String(_) | Self::Surrogate(_))
   }
 
-  /// Whether two literal types can have the same value.
-  pub fn is_comparable(&self, other: &Literal) -> bool {
-    self == other || self.is_undefined() && other.is_undefined()
-  }
-
   fn is_undefined(&self) -> bool {
     matches!(self, Self::Undefined | Self::Void)
   }
 
-  fn is_truthy(&self) -> Option<bool> {
+  pub fn is_truthy(&self) -> Option<bool> {
     Some(match self {
       Self::BigInt(value) => value != "0",
       Self::Boolean(value) => *value,
@@ -285,6 +284,8 @@ pub(crate) enum Type {
   Any,
   /// A variable without a type. Its type follows from the assignments.
   Auto,
+  /// A variable that starts with `[]`. Its type follows from the assignments and the elements that the code adds.
+  AutoArray,
   BigInt,
   /// A primitive type with the members of an object, e.g. `string & { a: 1 }` or `void & {}`. It names nothing.
   Branded(Rc<Type>, usize),
@@ -292,12 +293,16 @@ pub(crate) enum Type {
   Deferred(Rc<Deferred>),
   /// All members of an enum.
   Enum(usize),
+  /// An array to which the code still adds elements of these types. It only exists while the code is being followed.
+  Evolving(Rc<Type>),
   /// An index of a signature.
   Function(usize),
   /// A global object or function, e.g. `Object.keys`.
   Global(Atom),
   /// An object of the library, e.g. `Date`.
   Library(Rc<LibraryType>),
+  /// A type parameter without `null` or without `undefined`, after a test that only excludes one of them.
+  Limited(Id, Literal),
   Literal(Literal, Origin),
   /// All strings of a type with the same case, e.g. `Uppercase<string>`. It only exists between the texts of a template.
   Mapping(Rc<(StringCase, Type)>),
@@ -391,6 +396,15 @@ impl Type {
     Self::Literal(value, Origin::Fixed)
   }
 
+  /// The type parameter that a type is, also without `null` and `undefined`, or with the members of an object.
+  pub fn as_parameter(&self) -> Option<&Id> {
+    match self {
+      Self::Branded(ty, _) | Self::Opaque(ty) => ty.as_parameter(),
+      Self::Limited(id, _) | Self::Parameter(id) => Some(id),
+      _ => None,
+    }
+  }
+
   /// A union whose members are different, such as a part of another union.
   pub fn from_members(mut members: Vec<Type>) -> Type {
     if members.len() == 1 {
@@ -418,23 +432,6 @@ impl Type {
       Self::Branded(primitive, _) => primitive.is_undefined(),
       Self::Literal(value, _) => value.is_undefined(),
       _ => false,
-    }
-  }
-
-  /// Whether all values are truthy or all are falsy.
-  fn is_truthy(&self) -> Option<bool> {
-    match self.plain() {
-      Self::Branded(primitive, _) => primitive.is_truthy(),
-      Self::Function(_)
-      | Self::Global(_)
-      | Self::Library(_)
-      | Self::Method(..)
-      | Self::NonPrimitive
-      | Self::Object(_)
-      | Self::Symbol
-      | Self::Unique(_) => Some(true),
-      Self::Literal(value, _) => value.is_truthy(),
-      _ => None,
     }
   }
 
@@ -498,7 +495,7 @@ impl Type {
 
   /// `any`, which makes everything around it `any`.
   pub fn is_any(&self) -> bool {
-    matches!(self, Self::Any | Self::Auto)
+    matches!(self, Self::Any | Self::Auto | Self::AutoArray)
   }
 
   pub fn members(&self) -> &[Type] {
@@ -642,19 +639,15 @@ impl Type {
     }
   }
 
-  /// The members of the type that can be truthy or falsy.
-  pub fn with_truthiness(&self, truthy: bool) -> Type {
-    self.without(|ty| ty.is_truthy() == Some(!truthy))
-  }
-
-  /// The type of the falsy values, e.g. of `a` as the result of `a && b`.
+  /// The type of the values that are surely falsy, e.g. of `a` as the result of `a && b`.
   pub fn falsy_values(&self) -> Type {
-    let members = self.with_truthiness(false).without(|ty| matches!(ty, Self::Opaque(_)));
-    let members = members.members().iter().map(|ty| match ty {
-      Self::BigInt => Self::fixed(Literal::BigInt("0".into())),
-      Self::Number => Self::fixed(Literal::number(0.0)),
-      Self::String => Self::string(""),
-      ty => ty.clone(),
+    let members = self.members().iter().filter_map(|ty| match ty {
+      Self::BigInt => Some(Self::fixed(Literal::BigInt("0".into()))),
+      Self::Literal(value, _) => (value.is_truthy() == Some(false)).then(|| ty.clone()),
+      Self::Number => Some(Self::fixed(Literal::number(0.0))),
+      Self::String => Some(Self::string("")),
+      Self::Unknown => Some(Self::Unknown),
+      _ => None,
     });
     Self::from_members(members.collect())
   }

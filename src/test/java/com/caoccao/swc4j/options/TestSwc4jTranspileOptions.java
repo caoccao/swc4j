@@ -354,6 +354,17 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("namespace N {export const enum E{A=42} export const F={get A(){throw Error('unexpected')}}} const key='F' as 'E'; export=[N[key].A,N[key!].A]", "[42,42]"),
                 List.of("declare global {namespace N {const enum E{A=42}}} import G=globalThis; export=[globalThis.globalThis.N.E.A,G.globalThis.N['E'].A]", "[42,42]"),
                 List.of("const enum Unused {A} const a=[0]; export=a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[0]]]]]]]]]]]]]]]]", "0"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} class C{#n=N; f(){return this.#n.E.A} static g(o:C){return o.#n.F.A}} export=[new C().f(),C.g(new C())]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} class B{get n(){return N} static m(){return N}} class C extends B{f(){return super.n.E.A} static g(){return super.m().F.A}} export=[new C().f(),C.g()]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const load=()=>N; const o:{load?():typeof N}={}; export=[load?.().E.A,o.load?.()?.E.A]", "[42,42]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const o={n:N,f(){return this.n.E.A},get v(){return this.n.F.A}}; export=[o.f(),o.v]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} class C{n; static m; constructor(){this.n=N} static{this.m=N} f(){return this.n.E.A} static g(){return C.m.F.A}} export=[new C().f(),C.g()]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const l=[]; l.push(N); export=l[0].E.A", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} function f(k:'E'|'F'[]){return Array.isArray(k)?0:N[k].A} export=[f('E'),f(['F'])]", "[42,0]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} type U={t:1,k:'E'}|{t:2,k:'F'}; function f({t,k}:U){return t===1?N[k].A:N[k].A} export=[f({t:1,k:'E'}),f({t:2,k:'F'})]", "[42,7]"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const o=Object.fromEntries([['n',N]]); export=o.n.E.A", "42"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} class C{n=N; static make<T>(this:new()=>T){return new this()}} export=C.make().n.F.A", "7"),
+                List.of("namespace N {export const enum E {A=42} export const enum F {A=7} export const t=0} const o:any={n:{E:{A:1}}}; export=o.n.E.A", "1"),
                 List.of("declare const enum E{A=42} namespace N {export import V=E} const x=N.V.A", "{}"),
                 List.of("declare global {namespace N {const enum E{A=42}}} import V=globalThis.N.E; export=[globalThis.N.E.A,V.A]", "[42,42]"),
                 List.of("const globalThis={N:{E:{A:7}}}; declare global {namespace N {const enum E{A=42}}} export=globalThis.N.E.A", "7"),
@@ -1183,6 +1194,18 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 Map.entry("let r; function f(){ const C=class X {constructor(@(()=>{r=[this.n,arguments[0],(function(){return this})()===undefined]}) x){}} } f.call({n:1},42); r", "1,42,true"),
                 Map.entry(hook + "globalThis.X=class Unrelated {}; class X {} class C {@d p!:globalThis.X; @d q!:X} "
                         + "types.length===2 && types[0]===Function && types[1]===X", "true"),
+                Map.entry(hook + "function f(a:string|string[]){return Array.isArray(a)?a:[a]} type T=ReturnType<typeof f>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===Array", "true"),
+                Map.entry(hook + "function f(e:unknown){return e instanceof Error?e.message:String(e)} type T=ReturnType<typeof f>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===String", "true"),
+                Map.entry(hook + "type S={t:'a',v:string}|{t:'b',v:Date}; function f(s?:S){return s?.t==='a'?s.v:''} type T=ReturnType<typeof f>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===String", "true"),
+                Map.entry(hook + "function is(v:unknown):v is string{return true} function f(v:any){return is(v)?v:v} type T=ReturnType<typeof f>; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===Object", "true"),
+                Map.entry(hook + "async function load<T>(v:T){return v} const r=load(1); type A=Awaited<typeof r>; type P=typeof r; class C {@d p!:A; @d q!:P} "
+                        + "types.length===2 && types[0]===Number && types[1]===Object", "true"),
+                Map.entry(hook + "class U {name; constructor(){this.name='a'}} type T=U['name']; class C {@d p!:T} "
+                        + "types.length===1 && types[0]===String", "true"),
                 Map.entry(hook + "class C {@d p!:Intl.LDMLPluralRule; @d q!:Intl.RelativeTimeFormatUnit} "
                         + "types.length===2 && types.every(v=>v===String)", "true")));
     }

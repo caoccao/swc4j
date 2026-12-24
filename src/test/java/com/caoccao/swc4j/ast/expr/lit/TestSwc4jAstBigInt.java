@@ -31,6 +31,7 @@ import com.caoccao.swc4j.options.Swc4jTransformOptions;
 import com.caoccao.swc4j.options.Swc4jTranspileOptions;
 import com.caoccao.swc4j.outputs.Swc4jParseOutput;
 import com.caoccao.swc4j.plugins.ISwc4jPluginHost;
+import com.caoccao.swc4j.utils.BigIntUtils;
 import com.caoccao.swc4j.utils.SimpleList;
 import com.caoccao.swc4j.utils.SimpleMap;
 import org.junit.jupiter.api.Test;
@@ -88,6 +89,60 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
     }
 
     @Test
+    public void testNegativeLiteralType() throws Swc4jCoreException {
+        // SWC stores the minus sign of a literal type in the literal itself. The value does not have it, and zero has no sign.
+        for (String raw : List.of("-1n", "-0n", "-0x1Fn", "-1_0n", "-0b11n", "-1234567890123456789012345678901234567890n")) {
+            String code = "let a: " + raw + " | 1n;";
+            for (boolean captureTokens : new boolean[]{false, true}) {
+                var program = swc4j.parse(code, tsScriptParseOptions.setCaptureTokens(captureTokens)).getProgram();
+                Swc4jAstBigInt bigInt = program.find(Swc4jAstBigInt.class).get(0);
+                assertThat(bigInt.getRaw()).contains(raw);
+                assertThat(bigInt.getValue()).isEqualTo(BigIntUtils.parseValue(raw));
+                assertThat(bigInt.getValue().signum()).isEqualTo("-0n".equals(raw) ? 0 : 1);
+                assertThat(bigInt.getSign())
+                        .isEqualTo("-0n".equals(raw) ? Swc4jAstBigIntSign.NoSign : Swc4jAstBigIntSign.Minus);
+                assertThat(bigInt.toString()).isEqualTo(raw);
+            }
+            // The output is the same without a plugin and with one that changes nothing.
+            for (boolean minify : new boolean[]{true, false}) {
+                var options = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript)
+                        .setMinify(minify).setSourceMap(Swc4jSourceMapOption.None);
+                String expected = swc4j.transform(code, options).getCode();
+                assertThat(minify || expected.contains(raw)).as(expected).isTrue();
+                assertThat(swc4j.transform(code, options.setPluginHost(program -> true)).getCode()).isEqualTo(expected);
+            }
+            var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
+                    .setSourceMap(Swc4jSourceMapOption.None).setPluginHost(program -> true);
+            assertThat(swc4j.transpile(code, options).getCode()).isEqualToIgnoringWhitespace("let a;");
+        }
+        // A plugin can change the type.
+        var options = new Swc4jTransformOptions().setMediaType(Swc4jMediaType.TypeScript)
+                .setMinify(false).setSourceMap(Swc4jSourceMapOption.None);
+        options.setPluginHost(program -> {
+            var nodes = program.find(Swc4jAstBigInt.class);
+            nodes.get(0).setRaw("2n");
+            nodes.get(1).setRaw("-0x3n");
+            nodes.get(2).setSign(Swc4jAstBigIntSign.Minus);
+            return true;
+        });
+        assertThat(swc4j.transform("let a: -1n | 1n | 0x4n;", options).getCode())
+                .isEqualToIgnoringWhitespace("let a: 2n | -0x3n | -0x4n;");
+        // The minus sign can be in the raw text or in the sign.
+        for (Swc4jAstBigIntSign sign : Swc4jAstBigIntSign.values()) {
+            for (String raw : List.of("2n", "-2n", "0n", "-0n")) {
+                options.setPluginHost(program -> {
+                    var node = program.find(Swc4jAstBigInt.class).get(0);
+                    node.getParent().replaceNode(node, Swc4jAstBigInt.create(sign, raw));
+                    return true;
+                });
+                String expected = sign == Swc4jAstBigIntSign.Minus && "2n".equals(raw) ? "-2n" : raw;
+                assertThat(swc4j.transform("let a: 1n;", options).getCode()).as(sign + " " + raw)
+                        .isEqualToIgnoringWhitespace("let a: " + expected + ";");
+            }
+        }
+    }
+
+    @Test
     public void testPluginEdits() throws Swc4jCoreException {
         for (boolean minify : new boolean[]{true, false}) {
             var options = new Swc4jTransformOptions().setMinify(minify).setMediaType(Swc4jMediaType.JavaScript).setSourceMap(Swc4jSourceMapOption.None);
@@ -112,9 +167,7 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
                 program.find(Swc4jAstBigInt.class).get(0).setValue(BigInteger.ONE.negate());
                 return true;
             });
-            assertThatThrownBy(() -> swc4j.transform("42n;", options))
-                    .isInstanceOf(Swc4jCoreException.class)
-                    .hasMessageContaining("Invalid BigInt");
+            assertThat(swc4j.transform("42n;", options).getCode()).isEqualToIgnoringWhitespace("-1n;");
         }
     }
 
@@ -139,23 +192,10 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
     }
 
     @Test
-    public void testRejectNegativeLiteral() throws Swc4jCoreException {
+    public void testPluginUnaryMinus() throws Swc4jCoreException {
         String code = "const a = [3n - 2n, - -2n, 2n ** 3n];";
         for (boolean minify : new boolean[]{true, false}) {
             var options = new Swc4jTransformOptions().setMinify(minify).setSourceMap(Swc4jSourceMapOption.None);
-            for (boolean replace : new boolean[]{true, false}) {
-                options.setPluginHost(program -> {
-                    var node = program.find(Swc4jAstBigInt.class).get(1);
-                    if (replace) {
-                        node.getParent().replaceNode(node, Swc4jAstBigInt.create(Swc4jAstBigIntSign.Minus, "2n"));
-                    } else {
-                        node.setSign(Swc4jAstBigIntSign.Minus);
-                    }
-                    return true;
-                });
-                assertThatThrownBy(() -> swc4j.transform(code, options))
-                        .isInstanceOf(Swc4jCoreException.class).hasMessageContaining("unary minus");
-            }
             options.setPluginHost(program -> true);
             String output = swc4j.transform(code, options).getCode();
             assertThat(output).isEqualToIgnoringWhitespace(code);
@@ -169,15 +209,21 @@ public class TestSwc4jAstBigInt extends BaseTestSuiteSwc4jAst {
         bigInt.setRaw("0XF_Fn");
         assertThat(bigInt.getRaw()).contains("0XF_Fn");
         assertThat(bigInt.getValue()).isEqualTo(BigInteger.valueOf(255));
-        assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.Minus);
-        for (String invalid : List.of("", "123", "123N", "123n ", "n", "-1n", "1__2n", "0xGn")) {
+        assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.Plus);
+        for (String invalid : List.of("", "123", "123N", "123n ", "n", "--1n", "1__2n", "0xGn")) {
             assertThatThrownBy(() -> bigInt.setRaw(invalid)).isInstanceOf(NumberFormatException.class);
             assertThat(bigInt.getRaw()).contains("0XF_Fn");
             assertThat(bigInt.getValue()).isEqualTo(BigInteger.valueOf(255));
+            assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.Plus);
         }
+        bigInt.setRaw("-1n");
+        assertThat(bigInt.getRaw()).contains("-1n");
+        assertThat(bigInt.getValue()).isEqualTo(BigInteger.ONE);
+        assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.Minus);
         bigInt.setRaw(null);
         assertThat(bigInt.getRaw()).isEmpty();
         assertThat(bigInt.getValue()).isEqualTo(BigInteger.ZERO);
+        assertThat(bigInt.getSign()).isEqualTo(Swc4jAstBigIntSign.NoSign);
     }
 
     @Test

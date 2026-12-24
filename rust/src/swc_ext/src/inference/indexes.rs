@@ -19,7 +19,7 @@
 
 use swc_ecma_ast::*;
 
-use super::declarations::{Field, Kind, Property, Shape};
+use super::declarations::{Field, Kind, Property, Relation, Shape};
 use super::relations::{all, any};
 use super::types::{Literal, Type, is_numeric};
 use crate::symbols::Symbols;
@@ -355,7 +355,8 @@ impl<'a> Symbols<'a> {
       Property::Missing => {}
       Property::Unknown => return None,
     }
-    if is_part {
+    let is_literal = self.inference.shapes.get(&source).is_some_and(|shape| shape.is_literal);
+    if is_part || self.inference.relation == Relation::StrictSubtype && !is_literal {
       return Some(false);
     }
     // Other code can add members to an interface, and a class can have more of them.

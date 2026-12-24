@@ -21,6 +21,7 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
+use super::contexts::ResultContext;
 use super::declarations::{FunctionBody, Property};
 use super::flow::address;
 use super::signatures::SignatureKind;
@@ -291,9 +292,13 @@ impl<'a> Symbols<'a> {
     let is_async = body.is_async();
     let yields = self.flow.functions.get(&body.address())?.yields.clone();
     let (mut elements, mut arguments) = (vec![], vec![]);
+    let expected = match self.contextual_yield(block, body) {
+      ResultContext::Type(ty) => Some(ty),
+      ResultContext::None | ResultContext::Own => None,
+    };
     for value in yields {
       let ty = match value.expr.arg.as_deref() {
-        Some(arg) => self.expression_type(block, arg),
+        Some(arg) => self.initializer(block, arg, expected.clone().filter(|_| !value.expr.delegate)),
         None => Some(Type::fixed(Literal::Undefined)),
       };
       if value.expr.delegate {
@@ -315,7 +320,14 @@ impl<'a> Symbols<'a> {
     }
     // Only a single literal gets a wider type.
     let widen = |ty: Type| if ty.is_unit() { ty.widen() } else { ty.fix() };
-    let yielded = Type::union_of_results(elements).map(widen);
+    let yielded = self.union_of_results(elements);
+    let yielded = match expected {
+      Some(None) => yielded.filter(|ty| !ty.is_unit() || ty.clone().fix() == *ty),
+      expected => yielded.map(|ty| {
+        let ty = self.returned_literal_type(ty, expected.flatten().as_ref());
+        self.normalized(ty)
+      }),
+    };
     let next = if arguments.is_empty() {
       Some(Type::Unknown)
     } else {

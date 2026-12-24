@@ -6402,3 +6402,1026 @@ fn test_alias_keys_with_numbers_in_templates() {
     }
   }
 }
+
+/// The place of a value and the constraint of a type parameter tell which literal types stay.
+#[test]
+fn test_alias_keys_of_contextual_arguments() {
+  for (declarations, ty, expected) in [
+    // A type parameter keeps the literal types that its constraint names, wherever it is in the type of the parameter.
+    (
+      r#"declare function first<K extends string>(p: K | K[]): K; const r = first(["a", "b"])"#,
+      "typeof r",
+      r#""a" | "b""#,
+    ),
+    (
+      r#"declare function first<K extends string>(p: { name: K | readonly K[] }): K; const r = first({ name: ["a"] })"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"declare function one<T extends string | number>(p: T[]): T; const r = one(["a", 1])"#,
+      "typeof r",
+      r#""a" | 1"#,
+    ),
+    (
+      r#"declare function one<T extends PropertyKey>(p: { v: T }): T; const r = one({ v: "a" })"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      "declare function one<T extends string | boolean>(p: T): { v: T }; const r = one(true)",
+      "typeof r",
+      "{ v: true }",
+    ),
+    (
+      r#"declare function one<T extends string>(p: T): T; let s = ""; const r = one(`a${s}`)"#,
+      "typeof r",
+      "`a${string}`",
+    ),
+    (
+      r#"declare function one<T extends string>(p: T[]): T; const r = one([...["a"]])"#,
+      "typeof r",
+      "string",
+    ),
+    (
+      r#"declare function pick<T, K extends keyof T>(o: T, k: K): T[K]; const r = pick({ a: 1, b: "" }, "b")"#,
+      "typeof r",
+      "string",
+    ),
+    (
+      r#"declare function pick<T, K extends keyof T>(o: T, ...k: K[]): Pick<T, K>; const r = pick({ a: 1, b: "" }, "b")"#,
+      "typeof r",
+      "{ b: string }",
+    ),
+    (
+      "declare function record<K extends string, V>(o: Record<K, V>): [K, V]; const r = record({ a: 1, b: 2 })",
+      "typeof r",
+      r#"["a" | "b", number]"#,
+    ),
+    (
+      r#"declare function f<T>(p: T & {}): { v: T }; const r = f("a")"#,
+      "typeof r",
+      r#"{ v: "a" }"#,
+    ),
+    // A spread type parameter asks for a tuple.
+    (
+      r#"declare function tuple<T extends any[]>(p: [...T]): T; const r = tuple(["a", 1])"#,
+      "typeof r",
+      "[string, number]",
+    ),
+    (
+      r#"declare function tuple<T extends string[]>(p: [...T]): T; const r = tuple(["a", "b"])"#,
+      "typeof r",
+      r#"["a", "b"]"#,
+    ),
+    (
+      r#"declare function tuple<T extends readonly unknown[]>(p: readonly [...T]): T; const r = tuple([[1], "a"])"#,
+      "typeof r",
+      "[number[], string]",
+    ),
+    // A result that does not belong to the constraint becomes the constraint.
+    (
+      "declare function one<T extends object>(p: T | T[]): T; declare const s: any; const r = one(null!)",
+      "[typeof r]",
+      "[never]",
+    ),
+    (
+      r#"declare function one<T extends "a">(p: T | null): T; const r = one(null)"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      "declare function one<T extends { v: string }>(p: T | null): T; const r = one(null)",
+      "typeof r",
+      "{ v: string }",
+    ),
+    // Several literal results of a function stay, and a single one depends on the place of the function.
+    (
+      r#"declare const b: boolean; declare function run<T>(f: () => T): T; const r = run(() => b ? "a" : "b")"#,
+      "typeof r",
+      r#""a" | "b""#,
+    ),
+    (
+      r#"declare const b: boolean; declare function run<T>(f: () => T): T; const r = run(() => { if (b) return "a"; return 1 })"#,
+      "typeof r",
+      r#""a" | 1"#,
+    ),
+    (
+      r#"declare function run<T>(f: () => T): T; const r = run(() => "a")"#,
+      "typeof r",
+      "string",
+    ),
+    (
+      r#"declare function run<T extends string>(f: () => T[]): T; const r = run(() => ["a"])"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"declare function run<T extends string>(f: () => { v: T }): T; const r = run(() => ({ v: "a" }))"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"declare function run<T extends string>(f: () => Promise<T>): T; const r = run(async () => "a")"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"declare const b: boolean; function f() { return b ? "a" : "b" } let r = f()"#,
+      "typeof r",
+      "string",
+    ),
+    (
+      r#"const o = { key: () => "a" } satisfies { key(): "a" | "b" }"#,
+      "ReturnType<typeof o.key>",
+      r#""a""#,
+    ),
+    (
+      r#"const o = { load: async () => "a" } satisfies { load(): Promise<"a" | "b"> }"#,
+      "typeof o.load",
+      r#"() => Promise<"a">"#,
+    ),
+    (
+      r#"const f = (() => ["a", 1]) satisfies () => [string, number]"#,
+      "ReturnType<typeof f>",
+      "[string, number]",
+    ),
+    (
+      r#"const f = (() => () => "a") satisfies () => () => "a" | "b""#,
+      "ReturnType<ReturnType<typeof f>>",
+      r#""a""#,
+    ),
+    (
+      r#"const f = (function* () { yield "a" }) satisfies () => Generator<"a" | "b">"#,
+      "typeof f extends () => Generator<infer Y> ? Y : 0",
+      r#""a""#,
+    ),
+    // A function that decides about a type parameter itself keeps a literal, too.
+    (
+      r#"declare function memo<T>(f: T): T; const r = memo(() => "a")"#,
+      "typeof r",
+      r#"() => "a""#,
+    ),
+    (
+      r#"declare function define<T>(o: T): T; const r = define({ name() { return "a" }, f: () => 1 })"#,
+      "typeof r",
+      r#"{ name(): "a", f: () => 1 }"#,
+    ),
+    (
+      r#"declare function memo<T extends (...a: any) => string>(f: T): T; const r = memo(() => "a")"#,
+      "typeof r",
+      "() => string",
+    ),
+    (
+      r#"declare function state<T>(v: T | (() => T)): T; const r = state(() => "a")"#,
+      "typeof r",
+      "string",
+    ),
+    // The place of the result takes part in the inference.
+    (
+      r#"const o = { v: new Set(["a"]) } satisfies { v: Set<"a" | "b"> }"#,
+      "typeof o.v",
+      r#"Set<"a">"#,
+    ),
+    (
+      r#"const o = { v: new Map([["k", "a"]]) } satisfies { v: Map<string, "a" | "b"> }"#,
+      "typeof o.v",
+      r#"Map<string, "a">"#,
+    ),
+    (
+      r#"const o = { v: Promise.resolve("a") } satisfies { v: Promise<"a" | "b"> }"#,
+      "typeof o.v",
+      r#"Promise<"a">"#,
+    ),
+    (
+      r#"declare function box<T>(v: T): { v: T }; const o = { b: box("a") } satisfies { b: { v: "a" | "b" } }"#,
+      "typeof o.b",
+      r#"{ v: "a" }"#,
+    ),
+    (
+      r#"class Box<T> { constructor(public v: T) {} } const o = { b: new Box("a") } satisfies { b: Box<"a" | "b"> }"#,
+      "typeof o.b.v",
+      r#""a""#,
+    ),
+    (
+      r#"declare const p: "a"[] | null; const r = p || ["a"]"#,
+      "typeof r",
+      r#""a"[]"#,
+    ),
+    // Overloads can be generic, too.
+    (
+      r#"declare function o(a: 1): "x"; declare function o<T extends string>(a: T): T; const r = o("a")"#,
+      "typeof r",
+      r#""a""#,
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Each call of a generic function without a written result has a type of its own.
+#[test]
+fn test_alias_keys_of_inferred_results() {
+  for (declarations, ty, expected) in [
+    // Without a written result, each call puts its arguments into the type of the body.
+    (
+      r#"function f<K extends string>(k: K) { return `on${k}` as const } const r = f("Click")"#,
+      "typeof r",
+      r#""onClick""#,
+    ),
+    (
+      r#"const f = <A extends string, B extends string>(a: A, b: B) => `${a}/${b}` as const; const r = f("a", "b")"#,
+      "typeof r",
+      r#""a/b""#,
+    ),
+    (
+      r#"function f<K extends string>(k: K) { return `${k}Id` as `${K}Id` } const r = f("user")"#,
+      "typeof r",
+      r#""userId""#,
+    ),
+    (
+      "function f<T>(v: T) { return { v } } const r = f(1)",
+      "typeof r",
+      "{ v: number }",
+    ),
+    (
+      r#"function f<K extends string>(key: K) { return { key } } const r = f<"E">("E")"#,
+      "typeof r",
+      r#"{ key: "E" }"#,
+    ),
+    (
+      r#"function f<T>(v: T) { return [v, { v }] as const } const r = f("a" as "a")"#,
+      "typeof r",
+      r#"readonly ["a", { readonly v: "a" }]"#,
+    ),
+    (
+      "function f<T>(v: T) { return () => v } const r = f(1 as 1)",
+      "typeof r",
+      "() => 1",
+    ),
+    (
+      r#"function f<T extends unknown[]>(...v: T) { return v } const r = f(1, "a")"#,
+      "typeof r",
+      "[number, string]",
+    ),
+    (
+      r#"function f<T extends unknown[]>(v: T) { return [0, ...v] as [0, ...T] } const r = f(["a"] as ["a"])"#,
+      "typeof r",
+      r#"[0, "a"]"#,
+    ),
+    (
+      r#"async function f<T>(v: T) { return v } const r = f("a")"#,
+      "typeof r",
+      "Promise<string>",
+    ),
+    (
+      "function f<T>(v: T) { return new Set([v]) } const r = f(1)",
+      "typeof r",
+      "Set<number>",
+    ),
+    (
+      r#"class Box<T> { constructor(public v: T) {} } function f<T>(v: T) { return new Box(v) } const r = f("a" as "a")"#,
+      "typeof r",
+      r#"Box<"a">"#,
+    ),
+    (
+      r#"type Pair<A, B> = { l: A, r: B }; function f<T>(v: T) { return { l: v, r: 1 } as Pair<T, 1> } const r = f("a" as "a")"#,
+      "typeof r",
+      r#"Pair<"a", 1>"#,
+    ),
+    (
+      r#"interface Pair<A, B> { l: A, r: B } function f<T>(v: T) { return { l: v, r: 1 } as Pair<T, 1> } const r = f("a" as "a")"#,
+      "typeof r",
+      r#"Pair<"a", 1>"#,
+    ),
+    // `T & {}` has all values of the argument except null and undefined.
+    (
+      r#"function f<T>(v: T) { return v! } const r = f("a" as "a" | null | undefined)"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"function f<T>(v: T) { return v as NonNullable<T> } const r = f("a" as "a" | undefined)"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"function f<T>(v: T) { if (v) return v; throw 1 } const r = f("a" as "a" | null)"#,
+      "typeof r",
+      r#""a""#,
+    ),
+    (
+      r#"function f<T>(v: T) { if (v === undefined) throw 1; return v } const r = f("a" as "a" | null | undefined)"#,
+      "typeof r",
+      r#""a" | null"#,
+    ),
+    (
+      r#"function f<T>(v: T, d: T) { return v ?? d } const r = f("a" as "a" | null, null)"#,
+      "typeof r",
+      r#""a" | null"#,
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// `infer` finds types in the members that not all code can use, and only in the text of real numbers.
+#[test]
+fn test_alias_keys_with_hidden_members() {
+  for (declarations, ty, expected) in [
+    // `infer` also looks at private and protected members, and at names such as `#a` of the same class.
+    (
+      r#"class R<T> { constructor(private v: T) {} } class U extends R<"a"> {} type V<X> = X extends R<infer I> ? I : 0"#,
+      "V<U>",
+      r#""a""#,
+    ),
+    (
+      "class R<T> { protected v?: T; size = 1 } class U extends R<{ id: 1 }> {} declare function f<T>(r: R<T>): T; const r = f(new U())",
+      "typeof r",
+      "{ id: 1 }",
+    ),
+    (
+      r#"class R<T> { #v!: T } class U extends R<"a"> {} type V<X> = X extends R<infer I> ? I : 0"#,
+      "V<U>",
+      r#""a""#,
+    ),
+    // `Infinity` is no number in a template.
+    (
+      r#"type N<S> = S extends `${infer N extends number}` ? N : "none""#,
+      r#"[N<"Infinity">, N<"-Infinity">, N<"NaN">, N<"1e999">, N<"-1.5">]"#,
+      r#"["none", "none", "none", "none", -1.5]"#,
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Conditions leave the same types as in TypeScript.
+#[test]
+fn test_alias_keys_with_tested_types() {
+  for (declarations, ty, expected) in [
+    // `typeof` decides about each member of a union.
+    (
+      r#"function f(v: "a" | { p: 1 }) { return typeof v === "object" ? 0 as const : v }"#,
+      "ReturnType<typeof f>",
+      r#"0 | "a""#,
+    ),
+    (
+      r#"function f(v: "a" | string[]) { switch (typeof v) { case "object": return 0 as const; default: return v } }"#,
+      "ReturnType<typeof f>",
+      r#"0 | "a""#,
+    ),
+    (
+      r#"function f(v: object | string | null) { if (typeof v !== "object") return v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      "string",
+    ),
+    (
+      r#"function f(v: object) { if (typeof v === "function") return v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      "Function",
+    ),
+    (
+      r#"function f(v: {}) { if (typeof v === "function") return v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      "Function",
+    ),
+    (
+      r#"function f(v: any) { if (typeof v === "object") return v; throw 1 }"#,
+      "0 extends 1 & ReturnType<typeof f> ? 1 : 0",
+      "1",
+    ),
+    (
+      r#"function f(v: Date | number) { return typeof v === "number" ? v : v.getTime() }"#,
+      "ReturnType<typeof f>",
+      "number",
+    ),
+    (
+      r#"function f(v: "a" | Date) { return typeof v === "string" ? v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    // The guards of the library count like the ones of the program.
+    (
+      "function f(v: string | string[]) { return Array.isArray(v) ? v : [v] }",
+      "ReturnType<typeof f>",
+      "string[]",
+    ),
+    (
+      "function f(v: string | readonly string[]) { return Array.isArray(v) ? v : 0 as const }",
+      "0 extends 1 & Exclude<ReturnType<typeof f>, 0>[0] ? 1 : 0",
+      "1",
+    ),
+    (r#"const r = ["a", ["b"]].filter(Array.isArray)"#, "typeof r", "any[][]"),
+    // A guard keeps `any` if it fails, and both types if they are unrelated.
+    (
+      "declare function is(v: unknown): v is string; function f(v: any) { if (is(v)) throw 1; return v }",
+      "0 extends 1 & ReturnType<typeof f> ? 1 : 0",
+      "1",
+    ),
+    (
+      r#"interface D { b: 1 } interface C { m: "a" } declare function is(v: object): v is C; function f(v: D) { if (is(v)) return v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      "D & C",
+    ),
+    (
+      r#"declare function is(v: unknown): v is "a"; function f(v: 1 | "b") { if (is(v)) return v; return 0 as const }"#,
+      "ReturnType<typeof f>",
+      "0",
+    ),
+    (
+      r#"class N { is(): this is L { return true } } class L extends N { k = "a" as const } function f(n: N) { if (n.is()) return n.k; return 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"interface B { v?: "a"; has(): this is { v: "a" } } function f(b: B) { return b.has() ? b.v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    // Objects of the library are no primitive values.
+    (
+      r#"type R = { error: null, data: "a" } | { error: Error, data: null }; function f(r: R) { if (r.error) throw 1; return r.data }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"function f(v: "a" | Date) { return v === "a" ? v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      "declare const o: { a: 1 }; function f(v: { a: 1 } | { a: 2 } | Date) { if (v === o) return v; throw 1 }",
+      "ReturnType<typeof f>",
+      "{ a: 1 }",
+    ),
+    // `==` only converts numbers, strings and booleans.
+    (
+      r#"function f(v: "a" | string[] | (() => void)) { return v == "a" ? v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    // Only a property with a literal type tells the members of a union apart.
+    (
+      r#"type R = { size: string, v: "a" } | { size?: number, v: "b" }; function f(r: R) { if (r.size === undefined) return r.v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      r#""a" | "b""#,
+    ),
+    (
+      r#"type R = { size: "s", v: "a" } | { size?: undefined, v: "b" }; function f(r: R) { if (r.size === undefined) return r.v; throw 1 }"#,
+      "ReturnType<typeof f>",
+      r#""b""#,
+    ),
+    // The constructor, the class and the names of an object also tell its type.
+    (
+      r#"class A { k = "a" as const } class B { k = "b" as const } function f(v: A | B) { return v instanceof A ? v.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"class A { k = "a" as const } class B extends A { b = 1 } function f(v: A | string) { if (v instanceof B) return v.b; return v }"#,
+      "ReturnType<typeof f>",
+      "number | A | string",
+    ),
+    (
+      "function f(v: unknown) { return v instanceof Error ? v.message : String(v) }",
+      "ReturnType<typeof f>",
+      "string",
+    ),
+    (
+      r#"class A { static [Symbol.hasInstance](v: unknown): v is { x: "a" } { return true } } function f(v: { x: "a" } | { y: 1 }) { return v instanceof A ? v.x : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"class A { k = "a" as const } class B { k = "b" as const; b = 1 } function f(v: A | B) { return v.constructor === A ? v.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"function f(v: "a" | Date) { return v.constructor === String ? v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"function f(v: { a: 1 }) { return "b" in v ? v.b : 0 as const }"#,
+      "unknown extends ReturnType<typeof f> ? 1 : 0",
+      "1",
+    ),
+    (
+      r#"const s = Symbol(); type A = { k: "a" }; type B = { k: "b", [s]: 1 }; function f(v: A | B) { return s in v ? v.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""b" | 0"#,
+    ),
+    (
+      r#"class C { #a = 1; k = "a" as const; static f(v: C | "b") { return typeof v === "object" && #a in v ? v.k : 0 as const } }"#,
+      "ReturnType<typeof C.f>",
+      r#""a" | 0"#,
+    ),
+    // `unknown` stands for `{}`, null and undefined.
+    (
+      "function f(v: unknown) { if (v) return v; throw 1 }",
+      "ReturnType<typeof f>",
+      "{}",
+    ),
+    (
+      r#"function f(v: unknown) { return v ?? "a" }"#,
+      "ReturnType<typeof f>",
+      "{}",
+    ),
+    (
+      "function f(v: unknown) { if (v !== null) return v; throw 1 }",
+      "ReturnType<typeof f>",
+      "{} | undefined",
+    ),
+    // A template is truthy, and `{}` can be falsy.
+    (
+      "function f(v: `a${string}` | null) { if (!v) return v; throw 1 }",
+      "ReturnType<typeof f>",
+      "null",
+    ),
+    (
+      "function f(v: {}) { if (!v) return v; throw 1 }",
+      "ReturnType<typeof f>",
+      "{}",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+  // Everything can be compared to null, so this tells nothing about a type that is not known. Nothing is left here.
+  let js = export(
+    r#"declare function is(v: unknown): v is { k: "p" }; function f(a: Map<1, 2> | Set<"x">) { if (is(a) && a == null) return a; throw 1 }
+      declare const k: [ReturnType<typeof f>] extends [never] ? "z" : "x"; class F { static [k]() {} }"#,
+    "x",
+  );
+  assert!(js.contains("_own") || !js.contains("module.exports"), "{js}");
+}
+
+/// The code in a handler can run after each assignment of the block, and the code after `finally` only after some paths.
+#[test]
+fn test_alias_keys_in_nested_try_statements() {
+  for (body, expected) in [
+    // A later assignment can fail after the one in the inner block.
+    (
+      r#"let x: "E" | "F" = "E"; try { try { x = "F" } catch {} m = 1 } catch { return x } throw 1"#,
+      r#""E" | "F""#,
+    ),
+    (
+      r#"let x: "E" | "F" = "E"; try { try { m() } catch { x = "F" } m = 1 } catch { return x } throw 1"#,
+      r#""E" | "F""#,
+    ),
+    (
+      r#"let x: "E" | "F" = "E"; try { try { try { x = "F" } catch {} } finally {} m = 1 } catch { return x } throw 1"#,
+      r#""E" | "F""#,
+    ),
+    // Nothing can fail after the inner statement.
+    (
+      r#"let x: "E" | "F" = "E"; try { try { x = "F" } catch {} } catch { return x } throw 1"#,
+      r#""E""#,
+    ),
+    // The next round of the loop can fail.
+    (
+      r#"let x: "E" | "F" | "G" = "E"; try { for (const a of [1, 2]) { m = 1; try { x = "F" } catch { x = "G" } } } catch { return x } throw 1"#,
+      r#""E" | "F" | "G""#,
+    ),
+    (
+      r#"let x: "E" | "F" | "G" = "E"; try { m = 1 } catch { try { x = "F" } catch { x = "G" } m = 2; throw 1 } finally { if (m) return x } throw 1"#,
+      r#""E" | "F" | "G""#,
+    ),
+    (
+      r#"const l = []; try { try { l.push("") } catch {} m = 1 } catch { return l } throw 1"#,
+      r#"string[]"#,
+    ),
+    // The result after `finally` does not depend on the one in the handler.
+    (
+      r#"let x: "D" | "E" | "F" | "G" = "D"; try { try { x = "E" } finally { while (m()) { if (m) x = "F" } } } catch { return 1 as const } return x"#,
+      r#"1 | "E" | "F""#,
+    ),
+  ] {
+    let declarations = format!("declare let m: any; function f() {{ {body} }}");
+    assert_type(&declarations, "ReturnType<typeof f>", expected);
+  }
+  // The handler and the code after the statement both ask for the type after the loop. The answer of TypeScript depends on
+  // the order of the two questions, and this one is right for each path.
+  let code = r#"declare let m: any; function f() { let x: "D" | "E" | "F" = "D";
+    try { try { x = "E" } finally { while (m()) { if (m) x = "F" } } } catch { return [x, 1] as const } return [2, x] as const }"#;
+  assert!(is_assignable(code, r#"["D", 1]"#, "ReturnType<typeof f>"));
+  assert!(!is_assignable(code, r#"[2, "D"]"#, "ReturnType<typeof f>"));
+}
+
+/// Conditions, assignments and calls that assert something also tell about destructured variables, `this`, members with a
+/// variable key, and members with a private name.
+#[test]
+fn test_alias_keys_with_tested_places() {
+  for (declarations, ty, expected) in [
+    // The variables of a pattern belong together.
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f({ t, k }: U) { return t === "e" ? k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""E" | 0"#,
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f(u: U) { const { t, k } = u; switch (t) { case "e": return k; default: return 0 as const } }"#,
+      "ReturnType<typeof f>",
+      r#""E" | 0"#,
+    ),
+    (
+      r#"type A = ["a", 1] | ["b", string]; function f(...[n, v]: A) { return n === "a" ? v : 0 as const }"#,
+      "ReturnType<typeof f>",
+      "1 | 0",
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f({ v: { t, k: q } }: { v: U }) { if (t !== "e") throw 1; return q }"#,
+      "ReturnType<typeof f>",
+      r#""E""#,
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f({ t, k }: U) { t = "e" as "e" | "f"; return t === "e" ? k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""E" | "F" | 0"#,
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k?: "F" }; function f({ t, k = "F" }: U) { return t === "e" ? k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""E" | "F" | 0"#,
+    ),
+    (
+      r#"declare function on<R>(f: (...a: ["a", 1] | ["b", string]) => R): R; const r = on((n, v) => n === "a" ? v : 0 as const)"#,
+      "typeof r",
+      "1 | 0",
+    ),
+    (
+      r#"declare function ok(v: unknown): asserts v is "e"; type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f({ t, k }: U) { ok(t); return k }"#,
+      "ReturnType<typeof f>",
+      r#""E""#,
+    ),
+    // A discriminant after `?.` also tells the member of the union.
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f(u?: U) { return u?.t === "e" ? u.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""E" | 0"#,
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f(u: U | null) { if (u?.t !== "e") return 0 as const; return u.k }"#,
+      "ReturnType<typeof f>",
+      r#""E" | 0"#,
+    ),
+    (
+      r#"type U = { t: "e", k: "E" } | { t: "f", k: "F" }; function f(u?: U) { switch (u?.t) { case "e": return u.k; default: return 0 as const } }"#,
+      "ReturnType<typeof f>",
+      r#""E" | 0"#,
+    ),
+    // Nothing is left after the last member.
+    (
+      r#"type U = { t: "e", v: 1 } | { t: "f", v: 2 }; function f(u: U) { if (u.t === "e") return u.v; if (u.t === "f") return u.v; return u }"#,
+      "ReturnType<typeof f>",
+      "1 | 2",
+    ),
+    (
+      r#"type U = { t: "e", v: 1 } | { t: "f", v: 2 }; declare const l: U[]; const r = l.filter(u => u.t === "e")"#,
+      "typeof r",
+      r#"{ t: "e", v: 1 }[]"#,
+    ),
+    // Methods can end a path or assert something, also of `this`.
+    (
+      r#"interface H { exit(): never } function f(h: H, v: "a" | null) { if (!v) h.exit(); return v }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"interface H { exit(): never } declare const o: { h: H }; function f(v: "a" | null) { if (!v) o.h.exit(); return v }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"class A { ok(v: unknown): asserts v { if (!v) throw v } } function f(a: A, v: "a" | null) { a.ok(v); return v }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"class P { fail(): never { throw 0 } f(v: "a" | null) { if (v === null) this.fail(); return v } }"#,
+      r#"ReturnType<P["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class P { fail(): never { throw 0 } } class Q extends P { f(v: "a" | null) { if (v === null) super.fail(); return v } }"#,
+      r#"ReturnType<Q["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class P { #fail(): never { throw 0 } f(v: "a" | null) { if (v === null) this.#fail(); return v } }"#,
+      r#"ReturnType<P["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class B { v?: "a"; ok(): asserts this is { v: "a" } {} } function f(b: B) { b.ok(); return b.v }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"class P { fail = (): never => { throw 0 }; f(v: "a" | null) { if (v === null) this.fail(); return v } }"#,
+      r#"ReturnType<P["f"]>"#,
+      r#""a" | null"#,
+    ),
+    (
+      r#"type Fail = never; declare function fail(): Fail; function f(v: "a" | null) { if (!v) fail(); return v }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"interface H { exit(): never } function f(h: H, v: "a" | null) { let r: "a" | "b" = "b"; if (!v) { h.exit(); r = "a" } return r }"#,
+      "ReturnType<typeof f>",
+      r#""b""#,
+    ),
+    // The value of a variable that does not change is a key like a name.
+    (
+      r#"function f(m: Record<string, "a" | undefined>, i: string) { return m[i] ? m[i] : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"function f(m: Record<string, "a" | undefined>, i: string) { if (!m[i]) m[i] = "a"; return m[i] }"#,
+      "ReturnType<typeof f>",
+      r#""a""#,
+    ),
+    (
+      r#"function f(l: readonly ("a" | null)[], i: number) { return l[i] !== null ? l[i] : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"function f(m: Record<string, "a" | undefined>, i: string) { if (m[i]) { i = ""; return m[i] } throw 1 }"#,
+      "ReturnType<typeof f>",
+      r#""a" | undefined"#,
+    ),
+    // `this` and its members are places, too, also with private names.
+    (
+      r#"class C { k: "a" | "b" = "a"; f() { return this.k === "a" ? this.k : 0 as const } }"#,
+      r#"ReturnType<C["f"]>"#,
+      r#""a" | 0"#,
+    ),
+    (
+      r#"class C { #k?: "a"; f() { this.#k ??= "a"; return this.#k } }"#,
+      r#"ReturnType<C["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class C { k: "a" | null = null; f() { if (this.k === null) this.k = "a"; return this.k } }"#,
+      r#"ReturnType<C["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class C { k: "a" | null = null; f() { return [1].map(() => this.k)[0] } }"#,
+      r#"ReturnType<C["f"]>"#,
+      r#""a" | null"#,
+    ),
+    (
+      r#"class C { static k: "a" | null = null; static f() { return this.k ? this.k : 0 as const } }"#,
+      "ReturnType<typeof C.f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"const o = { k: "a" as "a" | "b", f() { return this.k === "a" ? this.k : 0 as const } }"#,
+      "ReturnType<typeof o.f>",
+      r#""a" | 0"#,
+    ),
+    // TypeScript trusts `!` if the code only has null there.
+    ("let v: string | null = null; const r = v!", "typeof r", "string"),
+    // A constant can stand for a condition about a member that nothing changes.
+    (
+      r#"type U = { readonly k: "a" | null }; function f(u: U) { const has = u.k !== null; return has ? u.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | 0"#,
+    ),
+    (
+      r#"type U = { k: "a" | null }; function f(u: U) { const has = u.k !== null; return has ? u.k : 0 as const }"#,
+      "ReturnType<typeof f>",
+      r#""a" | null | 0"#,
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Operators with a result that TypeScript knows.
+#[test]
+fn test_alias_keys_of_operators() {
+  for (declarations, ty, expected) in [
+    ("const r = !1", "typeof r", "false"),
+    ("const r = !0", "typeof r", "true"),
+    (r#"const r = !!"a""#, "typeof r", "true"),
+    ("const r = !{}", "typeof r", "boolean"),
+    ("const r = !{ a: 1 }", "typeof r", "false"),
+    ("declare const n: number; const r = !n", "typeof r", "boolean"),
+    (
+      "const o = { on: !0, off: !1 } as const",
+      "typeof o",
+      "{ readonly on: true, readonly off: false }",
+    ),
+    (
+      "const r = typeof 1",
+      "typeof r",
+      r#""string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function""#,
+    ),
+    ("let r = typeof 1", "string extends typeof r ? 1 : 0", "0"),
+    ("const r = -1n", "typeof r", "-1n"),
+    ("const r = -0n", "typeof r", "0n"),
+    ("const r = -(1n + 1n)", "typeof r", "bigint"),
+    ("let n = 5n; const r = n -= 1n", "typeof r", "bigint"),
+    ("let n = 5; const r = n **= 2", "typeof r", "number"),
+    ("let n = 5n; const r = n++", "typeof r", "bigint"),
+    (
+      "function box<T>(v: T) { return { v } } const r = 2n * box(3n).v",
+      "typeof r",
+      "bigint",
+    ),
+    (r#"let s = "a"; const r = s += 1"#, "typeof r", "string"),
+    (
+      "declare const v: any; const r = v + 1",
+      "0 extends 1 & typeof r ? 1 : 0",
+      "1",
+    ),
+    (r#"declare const v: any; const r = 1 + v + "a""#, "typeof r", "string"),
+    ("declare const v: any; const r = v - 1", "typeof r", "number"),
+    ("declare const v: {}; const r = v && 1", "typeof r", "1"),
+    (
+      "declare const v: `a${string}` | 0; const r = v || 1",
+      "typeof r",
+      "`a${string}` | 1",
+    ),
+    // An assigned boolean can still become wider.
+    (
+      "function f(v: boolean | string) { v = true; return v }",
+      "ReturnType<typeof f>",
+      "boolean",
+    ),
+    (
+      "let v: boolean | undefined; v = true; let r = v",
+      "ReturnType<() => typeof r>",
+      "boolean",
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Object literals, arrays that grow, and fields get their types from all the code that belongs to them.
+#[test]
+fn test_alias_keys_of_literals_and_fields() {
+  for (declarations, ty, expected) in [
+    // The alternatives of an object literal know the properties of each other.
+    (
+      "declare const b: boolean; const r = b ? { a: 1 } : { b: 2 }",
+      "typeof r",
+      "{ a: number, b?: undefined } | { b: number, a?: undefined }",
+    ),
+    (
+      "declare const b: boolean; function f() { if (b) return { a: 1 }; return { b: { c: 1 } } }",
+      "ReturnType<typeof f>",
+      "{ a: number, b?: undefined } | { b: { c: number }, a?: undefined }",
+    ),
+    (
+      "declare const b: boolean; const r = [{ a: 1 }, { b: 2 }]",
+      "typeof r",
+      "({ a: number, b?: undefined } | { b: number, a?: undefined })[]",
+    ),
+    (
+      "declare const b: boolean; const x = { a: 1 }; const r = b ? x : { b: 2 }",
+      "typeof r",
+      "{ a: number } | { b: number }",
+    ),
+    (
+      "declare const b: boolean; const r = b ? { x: { a: 1 } } : { x: { b: 2 } }",
+      "typeof r",
+      "{ x: { a: number, b?: undefined } } | { x: { b: number, a?: undefined } }",
+    ),
+    // A type that belongs to another one adds nothing to a union of results.
+    (
+      "declare const b: boolean, x: { a: 1, b: 2 }, y: { a: number }; const r = b ? x : y",
+      "typeof r",
+      "{ a: number }",
+    ),
+    // The member of an enum is the type of its key.
+    (
+      r#"enum E { A = "a", B = "b" } const o = { [E.A]: 1, [E.B]: 2 }"#,
+      "keyof typeof o",
+      "E",
+    ),
+    (
+      "enum E { A = 1 } interface I { [E.A]: 1 }",
+      r#"[keyof I, 1 extends keyof I ? 1 : 0, "1" extends keyof I ? 1 : 0]"#,
+      "[E.A, 1, 0]",
+    ),
+    (
+      r#"enum E { A = "a" } class C { [E.A] = 1 } const c = { ...new C(), b: 1 }"#,
+      "keyof typeof c",
+      r#"E.A | "b""#,
+    ),
+    // The code after `[]` tells the elements.
+    (
+      r#"function f() { const l = []; for (const c of "ab") l.push(c); return l }"#,
+      "ReturnType<typeof f>",
+      "string[]",
+    ),
+    (
+      "function f() { const l = []; l[0] = 1; return l }",
+      "ReturnType<typeof f>",
+      "number[]",
+    ),
+    (
+      r#"function f() { const l = []; l.push(1, "a"); l.unshift({ a: 1 }); return l[0] }"#,
+      "ReturnType<typeof f>",
+      "string | number | { a: number }",
+    ),
+    (
+      r#"declare const b: boolean; function f() { let l; l = []; if (b) l.push(1); else l.push("a"); return l }"#,
+      "ReturnType<typeof f>",
+      "(string | number)[]",
+    ),
+    (
+      "function f() { const l = []; for (const n of [1, 2]) l.push({ n }); return l.map(v => v.n) }",
+      "ReturnType<typeof f>",
+      "number[]",
+    ),
+    (
+      r#"function f() { const l = []; l.push(1); const n = l.length; const m = l; l.push("a"); return m }"#,
+      "ReturnType<typeof f>",
+      "number[]",
+    ),
+    // An optional field can be missing, also with a value.
+    (r#"class C { name? = "a" }"#, r#"C["name"]"#, "string | undefined"),
+    (
+      "class C { static readonly level? = 1 }",
+      r#"(typeof C)["level"]"#,
+      "1 | undefined",
+    ),
+    (
+      r#"class C { #name? = "a"; f() { return this.#name } }"#,
+      r#"ReturnType<C["f"]>"#,
+      "string | undefined",
+    ),
+    // The constructor or a static block tells the type of a field without one.
+    (
+      r#"class C { k; constructor() { this.k = "a" } }"#,
+      r#"C["k"]"#,
+      "string",
+    ),
+    (
+      r#"class C { k; constructor() { this.k = "a" as const } }"#,
+      r#"C["k"]"#,
+      r#""a""#,
+    ),
+    (
+      "declare const b: boolean; class C { k; constructor() { if (b) this.k = 1 } }",
+      r#"C["k"]"#,
+      "number | undefined",
+    ),
+    (
+      r#"declare const b: boolean; class C { k; constructor() { if (b) { this.k = 1; return } this.k = "a" } }"#,
+      r#"C["k"]"#,
+      "string | number",
+    ),
+    (
+      "class C { n; constructor() { this.n = 1 } f() { return this.n } }",
+      r#"ReturnType<C["f"]>"#,
+      "number",
+    ),
+    (
+      "class C { #k; constructor() { this.#k = 1 } f() { return this.#k } }",
+      r#"ReturnType<C["f"]>"#,
+      "number",
+    ),
+    (
+      "class C { static k; static { this.k = 1 } }",
+      r#"(typeof C)["k"]"#,
+      "number",
+    ),
+    (
+      "class C { a; b; constructor() { this.a = [1]; this.b = this.a[0] } }",
+      r#"C["b"]"#,
+      "number",
+    ),
+    // `super` has the members of the base class.
+    (
+      r#"class B { get n() { return "a" as const } } class C extends B { f() { return super.n } }"#,
+      r#"ReturnType<C["f"]>"#,
+      r#""a""#,
+    ),
+    (
+      r#"class B { static f() { return "a" as const } } class C extends B { static g() { return super.f() } }"#,
+      "ReturnType<typeof C.g>",
+      r#""a""#,
+    ),
+  ] {
+    assert_type(declarations, ty, expected);
+  }
+}
+
+/// Each overload can ask for another type of an argument, but the work does not multiply with each nested call.
+#[test]
+fn test_alias_keys_of_nested_overloads() {
+  let overloads =
+    r#"declare function o(a: 1): 1; declare function o(a: number): number; declare function o(a: "a"): "a";"#;
+  let call = format!("{}{}{}", "o(".repeat(20), r#""a""#, ")".repeat(20));
+  assert_type(&format!("{overloads} const r = {call}"), "typeof r", r#""a""#);
+}

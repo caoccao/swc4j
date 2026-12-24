@@ -32,11 +32,13 @@ use swc_ecma_utils::find_pat_ids;
 use swc_ecma_utils::number::JsNumber;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::builder::Declaration;
+use super::builder::{Declaration, is_empty_array};
+use super::contexts::ResultContext;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
 use super::indexes::Indexes;
 use super::lists::Tail;
 use super::narrowing::FINAL;
+use super::references::{PatternPart, pattern_id};
 use super::signatures::{Callback, SignatureKind};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
@@ -288,6 +290,8 @@ pub(crate) enum Field<'a> {
   Class(usize, &'a ClassMember),
   /// Any element of a list.
   Element(usize),
+  /// The result of the getter with this index.
+  Getter(usize),
   /// The property has all of these types.
   Intersection(Vec<Field<'a>>),
   Known(Option<Type>),
@@ -349,6 +353,35 @@ impl<'a> Field<'a> {
     }
   }
 
+  /// Whether the declaration has no type, so that calls of the member cannot end a path.
+  fn is_inferred(&self) -> bool {
+    match self {
+      Self::Assigned(..) => true,
+      Self::Class(_, ClassMember::AutoAccessor(_)) => true,
+      Self::Class(_, ClassMember::ClassProp(prop)) => prop.type_ann.is_none(),
+      Self::Class(_, ClassMember::Method(method)) => method.kind != MethodKind::Method,
+      Self::Class(_, ClassMember::PrivateMethod(method)) => method.kind != MethodKind::Method,
+      Self::Class(_, ClassMember::PrivateProp(prop)) => prop.type_ann.is_none(),
+      Self::Parameter(_, param) => parameter_name(param).is_none_or(|id| id.type_ann.is_none()),
+      Self::Signature(_, member) => member.is_ts_getter_signature() || member.is_ts_setter_signature(),
+      _ => false,
+    }
+  }
+
+  /// Whether a program can only assign the member when it creates the object.
+  fn is_readonly(&self) -> bool {
+    match self {
+      Self::Class(_, ClassMember::ClassProp(prop)) => prop.readonly,
+      Self::Class(_, ClassMember::Method(method)) => method.kind == MethodKind::Getter,
+      Self::Class(_, ClassMember::PrivateMethod(method)) => method.kind == MethodKind::Getter,
+      Self::Class(_, ClassMember::PrivateProp(prop)) => prop.readonly,
+      Self::Parameter(_, param) => param.readonly,
+      Self::Signature(_, TsTypeElement::TsGetterSignature(_)) => true,
+      Self::Signature(_, TsTypeElement::TsPropertySignature(prop)) => prop.readonly,
+      _ => false,
+    }
+  }
+
   /// Whether an object can be without the member.
   fn is_optional(&self) -> bool {
     match self {
@@ -372,6 +405,7 @@ impl<'a> Field<'a> {
   fn is_setter(&self) -> bool {
     match self {
       Self::Class(_, ClassMember::Method(method)) => method.kind == MethodKind::Setter,
+      Self::Class(_, ClassMember::PrivateMethod(method)) => method.kind == MethodKind::Setter,
       Self::Signature(_, member) => member.is_ts_setter_signature(),
       _ => false,
     }
@@ -436,11 +470,16 @@ pub(crate) enum MappedKeys {
   Known(Type),
 }
 
-/// The name of a property that a number declares.
+/// The key of a property that is no plain string.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum NumberKey {
+pub(crate) enum KeyKind {
   /// A mapped type has the number and the string.
   Both,
+  /// The member of the enum with this scope.
+  Member {
+    is_number: bool,
+    owner: usize,
+  },
   Number,
   /// The number becomes a string if a spread or a rest element changes whether the property is `readonly`.
   Unclear,
@@ -462,12 +501,18 @@ pub(crate) struct Shape<'a> {
   pub element: Option<Option<Type>>,
   /// The types of the members with other names.
   pub indexes: Indexes<'a>,
+  /// The members whose types follow from their values, and the accessors.
+  pub inferred: BTreeSet<Atom>,
   /// Whether the class has members such as `#a`. Only an object of this class has its type.
   pub has_private_names: bool,
+  /// Whether it is an object literal with `...`.
+  pub has_spread: bool,
   /// Whether it is a copy of `this` in a constructor.
   pub has_receiver: bool,
   /// Whether it is the type of the objects of a class.
   pub is_instance: bool,
+  /// Whether it is the type of an object literal that no variable, function or call has made wider yet.
+  pub is_literal: bool,
   /// It can have members that are not known.
   pub is_open: bool,
   pub kind: Kind,
@@ -485,8 +530,8 @@ pub(crate) struct Shape<'a> {
   pub names: BTreeMap<Atom, Field<'a>>,
   /// The members of a class that not all code can use.
   pub hidden: BTreeMap<Atom, Visibility>,
-  /// The names that a number declares. `keyof` has the number then, which is another type than the string.
-  pub numbers: BTreeMap<Atom, NumberKey>,
+  /// The names that a number or the member of an enum declares. `keyof` has this type then, not the string.
+  pub key_kinds: BTreeMap<Atom, KeyKind>,
   /// The properties that can be missing.
   pub optionals: BTreeSet<Atom>,
   /// The names of the members as the program declares them, unless something else made some of them.
@@ -497,6 +542,10 @@ pub(crate) struct Shape<'a> {
   pub origin: Option<Rc<AliasOrigin>>,
   /// The methods and the accessors of a class, which its objects do not have themselves.
   pub inherited: BTreeSet<Atom>,
+  /// The members such as `#a`, by names that no other member has.
+  pub privates: BTreeMap<Atom, Field<'a>>,
+  /// The properties that a program cannot change.
+  pub readonly: BTreeSet<Atom>,
   /// The accessors without a getter. Their value is undefined.
   pub setters: BTreeSet<Atom>,
   /// The elements of a tuple after the ones with a known position.
@@ -556,9 +605,7 @@ impl<'a> Shape<'a> {
     let (name, number) = match key {
       // The object only has this property with another version of the library.
       key if key.is_recent() => return Some(None),
-      Type::Literal(value, _) if let Some(name) = value.name() => {
-        (name, value.is_number().then_some(NumberKey::Number))
-      }
+      Type::Literal(value, _) if let Some(name) = value.name() => (name, value.is_number().then_some(KeyKind::Number)),
       Type::Literal(value, _) if value.is_number() => {
         self.indexes.insert(&Type::Number, field);
         return Some(None);
@@ -573,8 +620,8 @@ impl<'a> Shape<'a> {
       _ => return None,
     };
     let is_known = self.names.contains_key(&name);
-    if is_known && self.numbers.contains_key(&name) != number.is_some() {
-      self.declare_key(&name, Some(NumberKey::Both));
+    if is_known && self.key_kinds.contains_key(&name) != number.is_some() {
+      self.declare_key(&name, Some(KeyKind::Both));
     } else if !is_known {
       self.declare_key(&name, number);
       self.order.push(name.clone());
@@ -583,8 +630,31 @@ impl<'a> Shape<'a> {
     Some(Some(name))
   }
 
+  /// Add a member such as `#a`. The setter of an accessor does not hide its getter.
+  pub fn declare_private(&mut self, name: Atom, field: Field<'a>) {
+    if field.is_inferred() {
+      self.inferred.insert(name.clone());
+    }
+    if field.is_setter() {
+      self.readonly.remove(&name);
+    } else if field.is_readonly() && !self.setters.contains(&name) {
+      self.readonly.insert(name.clone());
+    }
+    if !field.is_setter() || !self.privates.contains_key(&name) {
+      self.privates.insert(name, field);
+    }
+  }
+
   /// Add a member with everything that its declaration says about it.
   pub fn declare(&mut self, name: Atom, field: Field<'a>) {
+    if field.is_inferred() {
+      self.inferred.insert(name.clone());
+    }
+    if field.is_setter() {
+      self.readonly.remove(&name);
+    } else if field.is_readonly() && !self.setters.contains(&name) {
+      self.readonly.insert(name.clone());
+    }
     if field.is_optional() {
       self.optionals.insert(name.clone());
     }
@@ -627,11 +697,11 @@ impl<'a> Shape<'a> {
     self.optionals.contains(name) || (self.kind == Kind::Tuple && self.optional > 0 && is_open_element())
   }
 
-  /// The last declaration of a name tells whether it is a number.
-  pub fn declare_key(&mut self, name: &Atom, number: Option<NumberKey>) {
-    match number {
-      Some(number) => self.numbers.insert(name.clone(), number),
-      None => self.numbers.remove(name),
+  /// The last declaration of a name tells what kind of key it has.
+  pub fn declare_key(&mut self, name: &Atom, kind: Option<KeyKind>) {
+    match kind {
+      Some(kind) => self.key_kinds.insert(name.clone(), kind),
+      None => self.key_kinds.remove(name),
     };
   }
 
@@ -642,8 +712,26 @@ impl<'a> Shape<'a> {
   }
 }
 
-fn is_number_literal(ty: &Type) -> bool {
-  matches!(ty.plain(), Type::Literal(value, _) if value.is_number())
+impl KeyKind {
+  /// The kind of the same key after a spread or in a rest element.
+  fn copied(self) -> Self {
+    match self {
+      Self::Member { .. } => self,
+      _ => Self::Unclear,
+    }
+  }
+}
+
+/// The kind of a computed key with this type.
+fn key_kind(ty: &Type) -> Option<KeyKind> {
+  match ty.plain() {
+    Type::Literal(value, origin) if let Some(owner) = origin.owner() => Some(KeyKind::Member {
+      is_number: value.is_number(),
+      owner,
+    }),
+    Type::Literal(value, _) if value.is_number() => Some(KeyKind::Number),
+    _ => None,
+  }
 }
 
 /// What a result belongs to.
@@ -651,7 +739,7 @@ fn is_number_literal(ty: &Type) -> bool {
 pub(super) enum CacheKey {
   Alias(Id),
   Annotation((usize, usize)),
-  Assignable(Comparison),
+  Assignable(Comparison, Relation),
   Assigned(Node),
   Base(usize, usize),
   Declared(Id),
@@ -661,6 +749,10 @@ pub(super) enum CacheKey {
   Function(usize),
   Instance(Instance),
   Pattern(usize),
+  /// The member of a class with a name such as `#a`.
+  Private(usize, Atom),
+  /// `this` in the methods of an object literal.
+  Receiver(usize),
 }
 
 /// Two types that the program compares.
@@ -671,8 +763,28 @@ pub(super) enum Comparison {
   Objects(usize, usize),
 }
 
+/// How TypeScript compares two types.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(super) enum Relation {
+  /// Whether a variable of the second type accepts a value of the first one.
+  #[default]
+  Assignable,
+  /// Whether the types can have the same value, so that a program can compare them.
+  Comparable,
+  /// Like `Subtype`. The order of two types that contain each other is also defined, e.g. of `object` and `{}`.
+  StrictSubtype,
+  /// Whether all values of the first type belong to the second one. This does not trust `any` and missing properties.
+  Subtype,
+}
+
+impl Relation {
+  pub fn is_subtype(self) -> bool {
+    matches!(self, Self::StrictSubtype | Self::Subtype)
+  }
+}
+
 /// What to put back when a result is forgotten.
-enum Unread<'a> {
+pub(super) enum Unread<'a> {
   Base(usize, Base<'a>),
   Field(Field<'a>),
   None,
@@ -684,8 +796,8 @@ struct CopiedMembers<'a> {
   indexes: Indexes<'a>,
   /// Whether it can have more members.
   is_open: bool,
-  /// The names that a number declares.
-  numbers: BTreeSet<Atom>,
+  /// The names whose keys are no plain strings.
+  key_kinds: BTreeMap<Atom, KeyKind>,
   optionals: BTreeSet<Atom>,
 }
 
@@ -735,6 +847,9 @@ pub(crate) struct AliasOrigin {
 
 #[derive(Default)]
 pub(crate) struct Inference<'a> {
+  /// The fields without a type and a value, which get their types from the code that assigns them.
+  /// The scopes of their classes tell where.
+  pub assigned_fields: HashMap<(usize, Atom), usize>,
   /// Interfaces added to this file's view of the standard library.
   pub augmentations: HashMap<Atom, Vec<(usize, &'a TsInterfaceDecl)>>,
   /// Bindings of constructor defaults, by lexical scope. A deferred callback can still read them.
@@ -744,6 +859,12 @@ pub(crate) struct Inference<'a> {
   /// Global functions, instantiated namespaces and var declarations are properties of the global object.
   pub global_properties: HashSet<Atom>,
   pub global_scope: Option<usize>,
+  /// The scopes and the constraints of the type parameters of called functions.
+  pub(super) call_constraints: HashMap<Id, (usize, Option<&'a TsType>)>,
+  /// The classes by their first type parameters.
+  pub class_of_parameter: HashMap<Id, usize>,
+  /// The scopes of the classes by their addresses.
+  pub class_scopes: HashMap<usize, usize>,
   pub classes: HashMap<usize, (usize, &'a Class)>,
   pub bindings: HashMap<Id, Binding<'a>>,
   /// The type parameters of the classes.
@@ -751,6 +872,8 @@ pub(crate) struct Inference<'a> {
   /// The scopes and the parameters of the constructors of the classes with type parameters, unless they are overloaded.
   pub constructors: HashMap<usize, Option<(usize, Vec<Parameter<'a>>)>>,
   pub exported: HashMap<Key, Id>,
+  /// The variables that other files or namespaces can use, by their indexes.
+  pub exported_variables: HashSet<usize>,
   pub exported_types: HashMap<Key, Id>,
   pub instances: HashMap<usize, usize>,
   pub interfaces: HashMap<usize, Vec<(usize, &'a TsInterfaceDecl)>>,
@@ -771,7 +894,7 @@ pub(crate) struct Inference<'a> {
   pub(super) annotations: HashMap<(usize, usize), Option<Type>>,
   pub(super) applied: HashMap<Instance, Option<Type>>,
   /// Whether a type is assignable to another one.
-  assignable: HashMap<Comparison, Option<bool>>,
+  assignable: HashMap<(Comparison, Relation), Option<bool>>,
   /// The outermost unfinished comparison that the current result depends on.
   pub(super) assumed: usize,
   /// The same for the last result.
@@ -779,7 +902,7 @@ pub(crate) struct Inference<'a> {
   /// The results that depend on an unfinished comparison.
   assumptions: HashMap<CacheKey, usize>,
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
-  comparisons: HashMap<Comparison, usize>,
+  comparisons: HashMap<(Comparison, Relation), usize>,
   assigned: HashMap<Node, Option<Type>>,
   /// The checked types of the conditional types around some scopes.
   pub(super) checked: HashMap<usize, Type>,
@@ -787,6 +910,8 @@ pub(crate) struct Inference<'a> {
   pub(super) constraints: HashMap<Id, &'a TsType>,
   /// The declarations of arrays and tuples that TypeScript never treats as the same type. See `is_same_list`.
   pub(super) own_lists: Option<HashSet<usize>>,
+  /// How the current types are compared.
+  pub(super) relation: Relation,
   /// The constructors of the types in the metadata of decorators.
   pub(super) runtime_types: HashMap<(usize, usize), super::metadata::RuntimeType>,
   /// The type parameters such as `const T`, and whether an array for one of them can change.
@@ -802,9 +927,13 @@ pub(crate) struct Inference<'a> {
   /// The enum whose initializers are being read.
   enumeration: Option<usize>,
   folded: HashMap<Id, Option<Literal>>,
+  /// Whether something has read `this` in a class. Its type is another one for the objects of derived classes.
+  pub(super) has_receivers: bool,
   /// Whether a type parameter has the members of its constraint. This is wrong for the result of a function, whose type
   /// arguments can have other members.
   pub(super) has_constraints: bool,
+  /// The arrays with the elements that the code adds.
+  final_arrays: HashMap<Type, Type>,
   function_indices: HashMap<usize, usize>,
   /// The generic aliases that made functions, arrays and tuples. Only the inference of type parameters asks for them.
   pub(super) other_origins: HashMap<Type, Rc<AliasOrigin>>,
@@ -832,16 +961,27 @@ pub(crate) struct Inference<'a> {
   pub(super) library_objects: HashMap<usize, Rc<super::library_types::LibraryType>>,
   /// The interfaces of the library by their names and arguments.
   pub(super) library_types: HashMap<(Atom, Vec<Option<Type>>), Rc<super::library_types::LibraryType>>,
+  /// The types of `this` in the methods of object literals.
+  pub(super) literal_receivers: HashMap<usize, Option<Type>>,
   nesting: usize,
   /// The generic aliases that made unions, by the addresses of their members. The unions stay here, so that no other one
   /// can have the same address.
   pub(super) union_origins: HashMap<usize, (Rc<[Type]>, Rc<AliasOrigin>)>,
+  /// The types of arguments for the overloads that are being compared, by their scopes, their addresses and the types that
+  /// the overloads ask for.
+  pub(super) overload_arguments: HashMap<(usize, usize, Type), Option<Type>>,
+  /// How many arguments of overloads are being read, one in another one.
+  pub(super) overload_depth: usize,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
   pub(super) parameters: super::candidates::ParameterNames,
+  /// The variables of the parameters by the addresses of their functions.
+  pub parameter_variables: HashMap<usize, Vec<usize>>,
+  /// The variables that take a part of a value with several parts.
+  pub(super) pattern_parts: HashMap<Id, Option<PatternPart>>,
   /// The types of the parts of a destructured value.
   parts: HashMap<usize, HashMap<usize, Option<Type>>>,
   signatures: HashMap<usize, Vec<usize>>,
-  types: HashMap<Id, Option<Type>>,
+  pub(super) types: HashMap<Id, Option<Type>>,
   /// The outermost unfinished loop that the last declaration depends on.
   origin: usize,
   /// The results that depend on an unfinished loop.
@@ -903,7 +1043,7 @@ impl<'a> Inference<'a> {
       match name {
         MemberName::Known(name) => {
           if matches!(&**key, Expr::Lit(Lit::Num(_))) {
-            shape.numbers.insert(name.clone(), NumberKey::Number);
+            shape.key_kinds.insert(name.clone(), KeyKind::Number);
           }
           shape.declare(name, field);
         }
@@ -960,7 +1100,7 @@ impl<'a> Inference<'a> {
       match (key, source) {
         (CacheKey::Alias(id), _) => drop(self.alias_types.remove(&id)),
         (CacheKey::Annotation(key), _) => drop(self.annotations.remove(&key)),
-        (CacheKey::Assignable(key), _) => drop(self.assignable.remove(&key)),
+        (CacheKey::Assignable(comparison, relation), _) => drop(self.assignable.remove(&(comparison, relation))),
         (CacheKey::Assigned(node), _) => drop(self.assigned.remove(&node)),
         (CacheKey::Base(scope, index), Unread::Base(block, base)) => {
           if let Some(shape) = self.shapes.get_mut(&scope) {
@@ -981,7 +1121,13 @@ impl<'a> Inference<'a> {
         (CacheKey::Function(function), _) => self.functions[function].result = None,
         (CacheKey::Instance(key), _) => drop(self.applied.remove(&key)),
         (CacheKey::Pattern(index), _) => drop(self.parts.remove(&index)),
-        (CacheKey::Base(..) | CacheKey::Field(..), _) => {}
+        (CacheKey::Private(scope, name), Unread::Field(field)) => {
+          if let Some(shape) = self.shapes.get_mut(&scope) {
+            shape.privates.insert(name, field);
+          }
+        }
+        (CacheKey::Receiver(literal), _) => drop(self.literal_receivers.remove(&literal)),
+        (CacheKey::Base(..) | CacheKey::Field(..) | CacheKey::Private(..), _) => {}
       }
     }
   }
@@ -1025,6 +1171,11 @@ impl<'a> Inference<'a> {
       }
     }
     self.confirm(start);
+  }
+
+  /// Whether a limit has interrupted the current declaration.
+  pub(super) fn has_limits(&self) -> bool {
+    self.is_exhausted || self.is_too_deep
   }
 
   pub(super) fn set_too_deep(&mut self) {
@@ -1103,7 +1254,7 @@ impl<'a> Inference<'a> {
   }
 
   /// Store the fact that the last declaration might have another result later.
-  fn unsettle(&mut self, key: CacheKey, source: Unread<'a>) {
+  pub(super) fn unsettle(&mut self, key: CacheKey, source: Unread<'a>) {
     if self.origin != FINAL {
       self.provisional.insert(key.clone(), self.origin);
     }
@@ -1152,8 +1303,10 @@ impl<'a> Symbols<'a> {
   /// Reads a type that has nothing to do with the current comparison.
   pub(super) fn with_whole_targets<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
     let parent = std::mem::replace(&mut self.inference.is_target_part, false);
+    let relation = std::mem::take(&mut self.inference.relation);
     let value = read(self);
     self.inference.is_target_part = parent;
+    self.inference.relation = relation;
     value
   }
 
@@ -1163,11 +1316,12 @@ impl<'a> Symbols<'a> {
     comparison: Comparison,
     compare: impl FnOnce(&mut Self) -> Option<bool>,
   ) -> Option<bool> {
+    let key = CacheKey::Assignable(comparison, self.inference.relation);
+    let comparison = (comparison, self.inference.relation);
     if let Some(position) = self.inference.comparisons.get(&comparison) {
       self.inference.assumed = self.inference.assumed.min(*position);
       return Some(true);
     }
-    let key = CacheKey::Assignable(comparison);
     if let Some(known) = self.inference.assignable.get(&comparison).copied() {
       self.recall(&key);
       return known;
@@ -1490,6 +1644,15 @@ impl<'a> Symbols<'a> {
       },
       None => source,
     };
+    let pattern = match pat {
+      Pat::Array(array) => Some(address(array)),
+      Pat::Object(object) => Some(address(object)),
+      _ => None,
+    };
+    if let Some(pattern) = pattern {
+      let ty = source.annotated.clone().or(source.value.clone()).flatten();
+      self.inference.types.insert(pattern_id(pattern), ty);
+    }
     match pat {
       Pat::Array(array) => {
         for (index, pat) in array.elems.iter().enumerate() {
@@ -1547,6 +1710,7 @@ impl<'a> Symbols<'a> {
     let declared = match (&source.annotated, &source.value) {
       (Some(annotated), _) => annotated.clone(),
       (None, Some(Some(ty))) if !constant && ty.is_nullish() => Some(Type::Auto),
+      (None, Some(_)) if self.is_growing(id) => Some(Type::AutoArray),
       // Another name of a symbol does not have its type.
       (None, Some(Some(Type::Unique(symbol)))) if !self.is_own_symbol(id, symbol) => Some(Type::Symbol),
       (None, Some(ty)) if constant => ty.clone(),
@@ -1554,9 +1718,37 @@ impl<'a> Symbols<'a> {
       (None, None) if constant => Some(Type::Other),
       (None, None) => Some(Type::Auto),
     };
+    let declared = declared.map(|ty| self.normalized(ty));
     let value = source.value.unwrap_or_else(|| Some(Type::fixed(Literal::Undefined)));
     self.inference.initial.insert(id.to_id(), value);
     self.inference.types.insert(id.to_id(), declared);
+  }
+
+  /// Whether a variable starts with `[]`, so that the code after it tells what the array has.
+  fn is_growing(&self, id: &Ident) -> bool {
+    let Some(index) = self.variable_index(&id.to_id()) else {
+      return false;
+    };
+    let variable = &self.inference.variables[index];
+    variable.pat.is_ident()
+      && matches!(variable.value, Value::Expr(init) if is_empty_array(init))
+      && !self.inference.exported_variables.contains(&index)
+  }
+
+  /// The array that has the elements which the code has added. TypeScript reports an implicit `any` without one.
+  pub(super) fn final_array(&mut self, element: &Type) -> Option<Type> {
+    if let Some(known) = self.inference.final_arrays.get(element) {
+      return Some(known.clone());
+    }
+    let types: Vec<_> = element.members().iter().cloned().map(Some).collect();
+    let ty = if types.is_empty() {
+      Type::Any
+    } else {
+      self.union_of_results(types)?
+    };
+    let array = self.shape(Shape::array(Some(ty)));
+    self.inference.final_arrays.insert(element.clone(), array.clone());
+    Some(array)
   }
 
   /// The type of a constant with a new symbol, e.g. `const s = Symbol()`. No other declaration has it.
@@ -1609,7 +1801,7 @@ impl<'a> Symbols<'a> {
     Source {
       annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined))),
       value: Some(match source.value {
-        Some(Some(ty)) => Type::union_of_results([Some(ty.without(Type::is_undefined)), default]),
+        Some(Some(ty)) => self.union_of_results([Some(ty.without(Type::is_undefined)), default]),
         Some(None) => None,
         None => default,
       }),
@@ -1619,7 +1811,12 @@ impl<'a> Symbols<'a> {
   /// The value that an assignment writes.
   pub(super) fn assigned_type(&mut self, node: Node, value: Assigned<'a>, expected: Option<Type>) -> Option<Type> {
     let block = self.flow.steps[node].block;
-    let read = |symbols: &mut Self| symbols.declaration(|symbols| symbols.value_type(block, value, expected));
+    self.value_of_step(node, |symbols| symbols.value_type(block, value, expected))
+  }
+
+  /// The type of a value that a step of the program writes. It is the same one each time that something follows the step.
+  pub(super) fn value_of_step(&mut self, node: Node, read: impl FnOnce(&mut Self) -> Option<Type>) -> Option<Type> {
+    let read = |symbols: &mut Self| symbols.declaration(read);
     let read = match self.selected_value(node, read) {
       Ok(ty) => return ty,
       Err(read) => read,
@@ -1628,7 +1825,7 @@ impl<'a> Symbols<'a> {
       self.recall(&CacheKey::Assigned(node));
       return ty;
     }
-    // The value can depend on this assignment in a loop, which then limits it.
+    // The value can depend on this step in a loop, which then limits it.
     let ty = read(self);
     self.inference.assigned.insert(node, ty.clone());
     self.inference.unsettle(CacheKey::Assigned(node), Unread::None);
@@ -1685,6 +1882,7 @@ impl<'a> Symbols<'a> {
   }
 
   fn array_parts(&mut self, place: Place, parts: &mut Parts, array: &'a ArrayPat, ty: Option<Type>) {
+    parts.insert(address(array), ty.clone());
     for (position, pat) in array.elems.iter().enumerate() {
       match pat {
         Some(Pat::Rest(rest)) => {
@@ -1701,6 +1899,7 @@ impl<'a> Symbols<'a> {
   }
 
   fn object_parts(&mut self, place: Place, parts: &mut Parts, object: &'a ObjectPat, ty: Option<Type>) {
+    parts.insert(address(object), ty.clone());
     let mut names = ExcludedNames::default();
     for prop in &object.props {
       match prop {
@@ -1747,7 +1946,7 @@ impl<'a> Symbols<'a> {
 
   fn or_default(&mut self, block: usize, ty: Option<Type>, default: &'a Expr, expected: Option<Type>) -> Option<Type> {
     let default = self.initializer(block, default, Some(expected));
-    Type::union_of_results([Some(ty?.without(Type::is_undefined)), default])
+    self.union_of_results([Some(ty?.without(Type::is_undefined)), default])
   }
 
   pub(super) fn shape(&mut self, shape: Shape<'a>) -> Type {
@@ -1759,7 +1958,7 @@ impl<'a> Symbols<'a> {
   /// The type of a member, which can come from a base class or an interface.
   pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
     match ty.plain() {
-      Type::Any | Type::Auto => Some(Type::Any),
+      Type::Any | Type::Auto | Type::AutoArray | Type::Evolving(_) => Some(Type::Any),
       // The characters of a string have an index signature of their own.
       Type::Branded(primitive, _) if is_numeric(name) && primitive.base() == Type::String => None,
       Type::Branded(primitive, scope) => match self.find_property(*scope, name) {
@@ -1781,7 +1980,7 @@ impl<'a> Symbols<'a> {
         let constraint = self.constraint_of(id)?;
         self.nested(|symbols| symbols.member(&constraint, name))
       }
-      Type::Deferred(_) | Type::Parameter(_) | Type::Spread(_) | Type::Unknown => None,
+      Type::Deferred(_) | Type::Limited(..) | Type::Parameter(_) | Type::Spread(_) | Type::Unknown => None,
       Type::Union(types) => {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
         Type::union(types)
@@ -1829,7 +2028,7 @@ impl<'a> Symbols<'a> {
         }
         // A cycle has no type.
         let field = std::mem::replace(field, Field::Known(None));
-        let ty = self.declaration(|symbols| symbols.field(field.clone()));
+        let ty = self.declaration(|symbols| symbols.field_of(scope, name, field.clone()));
         if let Some(shape) = self.inference.shapes.get_mut(&scope) {
           shape.names.insert(name.clone(), Field::Known(ty.clone()));
         }
@@ -2121,8 +2320,8 @@ impl<'a> Symbols<'a> {
       match names {
         Some((Names::None, Some(Type::Unique(symbol)))) => shape.declare(symbol.name(), field),
         Some((Names::Known(name), ty)) => {
-          if ty.is_some_and(|ty| is_number_literal(&ty)) {
-            shape.numbers.insert(name.clone(), NumberKey::Number);
+          if let Some(kind) = ty.as_ref().and_then(key_kind) {
+            shape.key_kinds.insert(name.clone(), kind);
           }
           shape.declare(name, field);
         }
@@ -2132,67 +2331,25 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The type of a member of an object, which can also follow from the code that assigns it.
+  pub(super) fn field_of(&mut self, scope: usize, name: &Atom, field: Field<'a>) -> Option<Type> {
+    match self.inference.assigned_fields.get(&(scope, name.clone())) {
+      Some(class) => {
+        let ty = self.assigned_field(*class, name, *class == scope);
+        if field.is_optional() { Type::optional(ty) } else { ty }
+      }
+      None => self.field(field),
+    }
+  }
+
   pub(super) fn field(&mut self, field: Field<'a>) -> Option<Type> {
     let optional = |ty: Option<Type>, optional: bool| if optional { Type::optional(ty) } else { ty };
     match field {
       Field::Assigned(block, expr) => self.expression_type(block, expr).map(Type::widen),
       Field::Binding(id) => self.declared(&id),
-      Field::Class(block, member) => {
-        let (annotation, value, readonly) = match member {
-          ClassMember::AutoAccessor(accessor) => (&accessor.type_ann, accessor.value.as_deref(), false),
-          ClassMember::ClassProp(prop) => {
-            if let Some(annotation) = &prop.type_ann {
-              let mut ty = self.type_of(block, &annotation.type_ann);
-              if annotation.type_ann.is_ts_conditional_type() {
-                // TypeScript applies the type of `this` to such a member, which reads the type again.
-                ty = ty.map(Type::unchecked);
-              }
-              return optional(ty, prop.is_optional);
-            }
-            (&prop.type_ann, prop.value.as_deref(), prop.readonly)
-          }
-          ClassMember::Method(method) => {
-            let body = FunctionBody::Function(&method.function);
-            // The arguments of a generic class only count in its annotations.
-            let function = if self.inference.type_arguments.contains_key(&block) {
-              self.inference.add_signature(Signature {
-                block,
-                annotation: body.return_type(),
-                body: body.has_body().then_some(body),
-                params: body.params().into_iter().map(Parameter::new).collect(),
-                receiver: body.receiver(),
-                type_params: body.type_params(),
-                ..Default::default()
-              })
-            } else {
-              self.inference.add_function(block, body)
-            };
-            self.inference.functions[function].is_method = true;
-            return match method.kind {
-              MethodKind::Getter => self.return_type(function),
-              MethodKind::Method => optional(Some(Type::Function(function)), method.is_optional),
-              MethodKind::Setter => self.setter_type(block, method.function.params.first().map(|param| &param.pat)),
-            };
-          }
-          _ => return None,
-        };
-        if let Some(annotation) = annotation {
-          return self.type_of(block, &annotation.type_ann);
-        }
-        let ty = self.expression_type(block, value?)?;
-        match (&ty, member) {
-          (_, ClassMember::ClassProp(prop))
-            if readonly
-              && prop.is_static
-              && let Some(symbol) = self.new_symbol(block, value?) =>
-          {
-            Some(Type::Unique(symbol))
-          }
-          (Type::Unique(_), _) => Some(Type::Symbol),
-          _ => Some(if readonly { ty } else { ty.widen() }),
-        }
-      }
+      Field::Class(block, member) => self.class_field(block, member),
       Field::Element(scope) => self.element(&Type::Object(scope)),
+      Field::Getter(function) => self.return_type(function),
       Field::Intersection(fields) => {
         let types: Vec<_> = fields.into_iter().map(|field| self.field(field)).collect();
         self.intersection(types)
@@ -2274,6 +2431,99 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The type of a member of a class.
+  fn class_field(&mut self, block: usize, member: &'a ClassMember) -> Option<Type> {
+    let (annotation, value, readonly, is_static, is_optional) = match member {
+      ClassMember::AutoAccessor(accessor) => (
+        &accessor.type_ann,
+        accessor.value.as_deref(),
+        false,
+        accessor.is_static,
+        false,
+      ),
+      ClassMember::ClassProp(prop) => (
+        &prop.type_ann,
+        prop.value.as_deref(),
+        prop.readonly,
+        prop.is_static,
+        prop.is_optional,
+      ),
+      ClassMember::Method(method) => {
+        return self.class_method(block, &method.function, method.kind, method.is_optional);
+      }
+      ClassMember::PrivateMethod(method) => {
+        return self.class_method(block, &method.function, method.kind, method.is_optional);
+      }
+      ClassMember::PrivateProp(prop) => (
+        &prop.type_ann,
+        prop.value.as_deref(),
+        prop.readonly,
+        prop.is_static,
+        prop.is_optional,
+      ),
+      _ => return None,
+    };
+    let ty = if let Some(annotation) = annotation {
+      let ty = self.type_of(block, &annotation.type_ann);
+      if member.is_class_prop() && annotation.type_ann.is_ts_conditional_type() {
+        // TypeScript applies the type of `this` to such a member, which reads the type again.
+        ty.map(Type::unchecked)
+      } else {
+        ty
+      }
+    } else {
+      let value = value?;
+      let ty = self.expression_type(block, value)?;
+      Some(match &ty {
+        _ if readonly
+          && is_static
+          && let Some(symbol) = self.new_symbol(block, value) =>
+        {
+          Type::Unique(symbol)
+        }
+        Type::Unique(_) => Type::Symbol,
+        _ => {
+          let ty = if readonly { ty } else { ty.widen() };
+          self.normalized(ty)
+        }
+      })
+    };
+    if is_optional { Type::optional(ty) } else { ty }
+  }
+
+  fn class_method(
+    &mut self,
+    block: usize,
+    function: &'a Function,
+    kind: MethodKind,
+    is_optional: bool,
+  ) -> Option<Type> {
+    let body = FunctionBody::Function(function);
+    // The arguments of a generic class only count in its annotations.
+    let index = if self.inference.type_arguments.contains_key(&block) {
+      self.inference.add_signature(Signature {
+        block,
+        annotation: body.return_type(),
+        body: body.has_body().then_some(body),
+        params: body.params().into_iter().map(Parameter::new).collect(),
+        receiver: body.receiver(),
+        type_params: body.type_params(),
+        ..Default::default()
+      })
+    } else {
+      self.inference.add_function(block, body)
+    };
+    self.inference.functions[index].is_method = true;
+    match kind {
+      MethodKind::Getter => self.return_type(index),
+      MethodKind::Method => {
+        let ty = Some(Type::Function(index));
+        if is_optional { Type::optional(ty) } else { ty }
+      }
+      MethodKind::Setter => self.setter_type(block, function.params.first().map(|param| &param.pat)),
+    }
+  }
+
   /// A property with only a setter has the type of its parameter.
   fn setter_type(&mut self, block: usize, param: Option<&'a Pat>) -> Option<Type> {
     self.type_of(block, pattern_annotation(param?)?)
@@ -2298,7 +2548,11 @@ impl<'a> Symbols<'a> {
         fields: fields.collect(),
         indexes: shape.indexes.clone(),
         is_open: shape.is_open,
-        numbers: shape.numbers.keys().cloned().collect(),
+        key_kinds: shape
+          .key_kinds
+          .iter()
+          .map(|(name, kind)| (name.clone(), kind.copied()))
+          .collect(),
         optionals: shape.optionals.clone(),
       });
     }
@@ -2313,7 +2567,7 @@ impl<'a> Symbols<'a> {
       fields: vec![],
       indexes: keys.indexes.clone(),
       is_open: false,
-      numbers: BTreeSet::new(),
+      key_kinds: BTreeMap::new(),
       optionals: BTreeSet::new(),
     };
     for name in &keys.names {
@@ -2333,8 +2587,8 @@ impl<'a> Symbols<'a> {
             if shape.setters.contains(name) {
               field = undefined();
             }
-            if shape.numbers.contains_key(name) {
-              members.numbers.insert(name.clone());
+            if let Some(kind) = shape.key_kinds.get(name) {
+              members.key_kinds.insert(name.clone(), kind.copied());
             }
             break;
           }
@@ -2383,8 +2637,8 @@ impl<'a> Symbols<'a> {
       if excluded.names.contains(&name) {
         continue;
       }
-      if source.numbers.contains(&name) {
-        rest.numbers.insert(name.clone(), NumberKey::Unclear);
+      if let Some(kind) = source.key_kinds.get(&name) {
+        rest.key_kinds.insert(name.clone(), *kind);
       }
       if source.optionals.contains(&name) {
         rest.optionals.insert(name.clone());
@@ -2410,7 +2664,7 @@ impl<'a> Symbols<'a> {
     };
     let CopiedMembers {
       fields,
-      numbers,
+      key_kinds,
       optionals,
       ..
     } = source;
@@ -2418,7 +2672,7 @@ impl<'a> Symbols<'a> {
       shape.invalidate();
     }
     for (name, field) in fields {
-      shape.declare_key(&name, numbers.contains(&name).then_some(NumberKey::Unclear));
+      shape.declare_key(&name, key_kinds.get(&name).copied());
       let ty = match field {
         Field::Known(ty) => ty,
         field => self.declaration(|symbols| symbols.field(field)),
@@ -2457,7 +2711,7 @@ impl<'a> Symbols<'a> {
   /// The type of each value that `for...of` reads.
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
-      Type::Any | Type::Auto => return Some(Type::Any),
+      Type::Any | Type::Auto | Type::AutoArray => return Some(Type::Any),
       Type::Library(_) => return self.iteration(ty, false)?.yielded,
       Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Object(scope) => *scope,
@@ -2756,9 +3010,13 @@ impl<'a> Symbols<'a> {
     let has_constraints = std::mem::replace(&mut self.inference.has_constraints, true);
     let ty = self.expression_type(block, expr);
     let types = ty.map(|ty| {
-      let types = ty.members().iter().map(|ty| match ty {
-        Type::Parameter(id) => self.constraint_of(id),
-        ty => Some(ty.clone()),
+      let types = ty.members().iter().map(|ty| match (ty, ty.as_parameter()) {
+        (Type::Parameter(_), Some(id)) => self.constraint_of(id),
+        (_, Some(id)) => {
+          let constraint = self.constraint_of(id)?;
+          self.non_nullish(&constraint)
+        }
+        (ty, None) => Some(ty.clone()),
       });
       types.collect::<Vec<_>>()
     });
@@ -2766,15 +3024,15 @@ impl<'a> Symbols<'a> {
     Type::union(types?)
   }
 
-  /// The object that is the only value of an expression, apart from null and undefined.
-  pub(crate) fn object_name(&mut self, block: usize, expr: &'a Expr) -> Option<usize> {
-    match self
-      .request(|symbols| symbols.constrained_type(block, expr))?
-      .without_nullish()
-    {
-      Type::Object(scope) => Some(scope),
-      _ => None,
-    }
+  /// The type of an object, apart from null and undefined.
+  pub(crate) fn type_of_object(&mut self, block: usize, expr: &'a Expr) -> Option<Type> {
+    let ty = self.request(|symbols| symbols.constrained_type(block, expr))?;
+    Some(ty.without_nullish())
+  }
+
+  /// Whether a name comes from another file, which cannot have the types of this one.
+  pub(crate) fn is_imported(&self, block: usize, id: &Ident) -> bool {
+    self.binding(block, id).is_none() && !self.is_unresolved(id)
   }
 
   /// The only name that a computed key can have, also the one of a symbol.
@@ -2791,16 +3049,14 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Whether a number names a property.
-  pub(super) fn is_number_key(&mut self, block: usize, key: &'a PropName) -> bool {
+  /// The kind of the key of a property in an object literal, if it is no plain string.
+  pub(super) fn kind_of_key(&mut self, block: usize, key: &'a PropName) -> Option<KeyKind> {
     match key {
       PropName::Computed(key) => match &*key.expr {
-        Expr::Lit(value) => value.is_num(),
-        expr => self
-          .expression_type(block, expr)
-          .is_some_and(|ty| is_number_literal(&ty)),
+        Expr::Lit(value) => value.is_num().then_some(KeyKind::Number),
+        expr => key_kind(&self.expression_type(block, expr)?),
       },
-      key => key.is_num(),
+      key => key.is_num().then_some(KeyKind::Number),
     }
   }
 
@@ -2935,41 +3191,21 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// The types that a function returns, before they get wider.
-  pub(super) fn returned_literal(&mut self, function: usize) -> Option<Type> {
-    let signature = &self.inference.functions[function];
-    if signature.annotation.is_some()
-      || signature.body.is_none()
-      || signature
-        .body
-        .is_some_and(|body| body.is_async() || body.is_generator())
-    {
-      return self.return_type(function);
-    }
-    let (block, body) = (signature.block, signature.body?);
-    self.read_function(block, body);
-    let returns = self.flow.functions.get(&body.address())?.returns.clone();
-    let types: Vec<_> = returns
-      .into_iter()
-      .map(|value| self.expression_type(block, value))
-      .collect();
-    Type::union(types)
-  }
-
   /// An async function or a generator keeps its wrapper even when an inner type is unknown.
   fn returned_type(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
     self.read_function(block, body);
     let mut result = self.returned_value(block, body);
     if body.is_async() {
-      result = result.and_then(|ty| self.awaited_type(&ty));
+      result = result.and_then(|ty| self.awaited_result(&ty));
     }
-    if body.is_generator() {
+    let result = if body.is_generator() {
       self.generator_type(block, body, result)
     } else if body.is_async() {
       self.library_type(&"Promise".into(), &[result])
     } else {
       result
-    }
+    };
+    self.without_receiver(result)
   }
 
   /// The type that follows from the `return` statements of a function.
@@ -2990,15 +3226,29 @@ impl<'a> Symbols<'a> {
         Type::never()
       });
     }
-    let mut types: Vec<_> = returns
-      .into_iter()
-      .map(|value| self.expression_type(block, value))
-      .collect();
+    // The place of the function also tells what its result should be.
+    let context = self.contextual_result(block, body);
+    let expected = match &context {
+      ResultContext::None | ResultContext::Own => None,
+      ResultContext::Type(ty) => Some(ty.clone()),
+    };
+    let mut types = vec![];
+    for value in returns {
+      types.push(self.initializer(block, value, expected.clone()));
+    }
     if returns_nothing {
       types.push(Some(Type::fixed(Literal::Undefined)));
     }
-    let ty = Type::union(types)?;
-    Some(if ty.is_unit() { ty.widen() } else { ty.fix() })
+    let ty = self.union_of_results(types)?;
+    let ty = match context {
+      ResultContext::None => self.returned_literal_type(ty, None),
+      ResultContext::Own if ty.is_unit() => ty.fix(),
+      ResultContext::Own => ty,
+      // A single literal can become wider or not.
+      ResultContext::Type(None) if ty.is_unit() && ty.clone().fix() != ty => return None,
+      ResultContext::Type(expected) => self.returned_literal_type(ty, expected.as_ref()),
+    };
+    Some(self.normalized(ty))
   }
 }
 
@@ -3019,8 +3269,18 @@ struct PatternVariables(Vec<(Id, usize)>);
 impl Visit for PatternVariables {
   noop_visit_type!();
 
+  fn visit_array_pat(&mut self, array: &ArrayPat) {
+    self.0.push((pattern_id(address(array)), address(array)));
+    array.visit_children_with(self);
+  }
+
   fn visit_binding_ident(&mut self, id: &BindingIdent) {
     self.0.push((id.to_id(), address(&id.id)));
+  }
+
+  fn visit_object_pat(&mut self, object: &ObjectPat) {
+    self.0.push((pattern_id(address(object)), address(object)));
+    object.visit_children_with(self);
   }
 
   fn visit_expr(&mut self, _: &Expr) {}
@@ -3114,6 +3374,6 @@ fn concatenate(parts: impl IntoIterator<Item = Wtf8Atom>) -> Option<Literal> {
 }
 
 /// The names of a variable declaration in the order of the code.
-pub(crate) fn variable_names(pat: &Pat) -> std::rc::Rc<[Id]> {
-  find_pat_ids::<_, Id>(pat).into()
+pub(crate) fn variable_names(pat: &Pat) -> Vec<Id> {
+  find_pat_ids(pat)
 }

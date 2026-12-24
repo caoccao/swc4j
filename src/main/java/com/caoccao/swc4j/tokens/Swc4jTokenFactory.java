@@ -69,7 +69,7 @@ public final class Swc4jTokenFactory {
         return new Swc4jTokenTextValue<>(
                 Swc4jTokenType.BigInt,
                 text,
-                BigIntUtils.parseRaw(text),
+                BigIntUtils.parseValue(text),
                 span,
                 lineBreakAhead);
     }

@@ -30,9 +30,13 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
-use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, NumberKey, Shape};
-use super::flow::address;
+use super::calls::CallSite;
+use super::contexts::Call;
+use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, Shape};
+use super::facts::{Facts, TYPE_NAMES};
+use super::flow::{address, reference_expr};
 use super::lists::{Element, ElementKind, Part};
+use super::references::private_name;
 use super::signatures::SignatureKind;
 use super::types::{Literal, MAX_TYPES, Origin, Type};
 use crate::symbols::Symbols;
@@ -120,7 +124,7 @@ impl<'a> Symbols<'a> {
     };
     match expr {
       Expr::Array(array) => self.array(block, array, context),
-      Expr::This(_) => self.inference.initializer_receivers.get(&block).cloned(),
+      Expr::This(this) => self.this_type(block, this),
       Expr::Arrow(arrow) => Some(self.function_type(block, FunctionBody::Arrow(arrow))),
       Expr::Assign(assign) => self.assignment_type(block, assign, context),
       Expr::Await(e) => {
@@ -128,7 +132,18 @@ impl<'a> Symbols<'a> {
         self.awaited_type(&ty)
       }
       Expr::Bin(bin) => self.binary(block, bin, context),
-      Expr::Call(call) => self.call(block, call, context),
+      Expr::Call(call) => {
+        let Callee::Expr(callee) = &call.callee else {
+          return None;
+        };
+        let call = Call {
+          args: &call.args,
+          callee,
+          is_new: false,
+          type_args: call.type_args.as_deref(),
+        };
+        self.call(block, call, context)
+      }
       Expr::Class(class) => {
         let scope = self.new_scope();
         self.class(block, scope, &class.class);
@@ -143,7 +158,7 @@ impl<'a> Symbols<'a> {
             Expr::Cond(alternate) => cond = alternate,
             alternate => {
               types.push(self.expression(block, alternate, context));
-              return Type::union_of_results(types);
+              return self.union_of_results(types);
             }
           }
         }
@@ -158,19 +173,14 @@ impl<'a> Symbols<'a> {
       Expr::Lit(Lit::Str(value)) => literal(Literal::String(value.value.as_str()?.into())),
       Expr::Lit(_) => Some(Type::Other),
       Expr::OptChain(chain) if let OptChainBase::Call(call) = &*chain.base => {
-        let (receiver, method) = self.member_expression(block, &call.callee)?;
-        let bound = self.bound_type(block, &receiver, &method.without_nullish(), &call.args)?;
-        if chain.optional && method.members().iter().any(Type::is_nullish) {
-          Type::optional(Some(bound))
-        } else {
-          Some(bound)
-        }
+        self.optional_call(block, chain.optional, call, context)
       }
       Expr::Member(_) | Expr::OptChain(_) => self.member_expression(block, expr).map(|(_, ty)| ty),
-      Expr::New(new) => self.new_expression(block, new),
+      Expr::New(new) => self.new_expression(block, new, context),
       Expr::Object(object) => self.object_literal(block, object, context),
       Expr::Paren(e) => self.expression(block, &e.expr, context),
       Expr::Seq(seq) => self.expression(block, seq.exprs.last()?, context),
+      Expr::SuperProp(member) => self.super_member(block, member),
       Expr::TaggedTpl(template) => match self.expression_type(block, &template.tag)? {
         Type::Global(name) if name == "String.raw" => Some(Type::String),
         Type::Function(function) if self.inference.functions[function].type_params.is_none() => {
@@ -183,9 +193,8 @@ impl<'a> Symbols<'a> {
           return literal(value);
         }
         // A place for literal types keeps the ones in the template.
-        let is_string = |ty: &Type| matches!(ty, Type::Literal(Literal::String(_), _) | Type::Template(_));
         let expected = context.expected.as_ref().and_then(Option::as_ref);
-        if !context.is_constant && !expected.is_some_and(|ty| ty.members().iter().any(is_string)) {
+        if !context.is_constant && !expected.is_some_and(|ty| self.keeps_templates(ty)) {
           return Some(Type::String);
         }
         let types: Vec<_> = template
@@ -207,7 +216,18 @@ impl<'a> Symbols<'a> {
         self.expression(block, &e.expr, &context).map(Type::fix)
       }
       Expr::TsInstantiation(e) => self.expression(block, &e.expr, context),
-      Expr::TsNonNull(e) => Some(self.expression(block, &e.expr, context)?.without_nullish()),
+      Expr::TsNonNull(e) => {
+        let ty = self.expression(block, &e.expr, context)?;
+        let value = self.non_nullish(&ty)?;
+        if value.is_never()
+          && !ty.is_never()
+          && let Some(declared) = self.written_place_type(block, &e.expr)
+        {
+          // The code only has `null` or `undefined` there, but the program claims that it has something else.
+          return self.non_nullish(&declared);
+        }
+        Some(value)
+      }
       Expr::TsSatisfies(e) => {
         // The code around it only sees the resulting type.
         let context = Context {
@@ -220,15 +240,35 @@ impl<'a> Symbols<'a> {
         (!is_unclear).then_some(ty)
       }
       Expr::Unary(unary) => match (unary.op, unary.arg.unwrap_parens()) {
+        (UnaryOp::Minus, Expr::Lit(Lit::BigInt(value))) => {
+          let value = &*value.value;
+          let is_zero = value.to_string() == "0";
+          literal(Literal::BigInt(if is_zero {
+            "0".into()
+          } else {
+            format!("-{value}").into()
+          }))
+        }
         (UnaryOp::Minus, Expr::Lit(Lit::Num(value))) => literal(Literal::number(-value.value)),
         (UnaryOp::Plus, Expr::Lit(Lit::Num(value))) => literal(Literal::number(value.value)),
         (UnaryOp::Void, _) => literal(Literal::Undefined),
-        (UnaryOp::Minus | UnaryOp::Tilde, arg) => Some(self.arithmetic_type(block, arg)),
+        (UnaryOp::Minus | UnaryOp::Tilde, arg) => self.arithmetic_type(block, &[arg]),
         (UnaryOp::Plus, _) => Some(Type::Number),
-        (UnaryOp::TypeOf, _) => Some(Type::String),
-        (UnaryOp::Bang | UnaryOp::Delete, _) => Some(Type::boolean()),
+        // The names that the operator returns are no fresh literals, so a variable keeps them.
+        (UnaryOp::TypeOf, _) => Some(Type::Union(TYPE_NAMES.map(Type::string).into())),
+        (UnaryOp::Bang, arg) => {
+          let ty = self.expression_type(block, arg)?;
+          let can_be = [Facts::TRUTHY, Facts::FALSY].map(|facts| self.can_be(&ty, facts));
+          match can_be {
+            [Some(true), Some(false)] => literal(Literal::Boolean(false)),
+            [Some(false), Some(true)] => literal(Literal::Boolean(true)),
+            [None, _] | [_, None] => None,
+            _ => Some(Type::boolean()),
+          }
+        }
+        (UnaryOp::Delete, _) => Some(Type::boolean()),
       },
-      Expr::Update(update) => Some(self.arithmetic_type(block, &update.arg)),
+      Expr::Update(update) => self.arithmetic_type(block, &[&update.arg]),
       Expr::Yield(value) => self.yield_type(block, value),
       _ => None,
     }
@@ -261,22 +301,23 @@ impl<'a> Symbols<'a> {
       return self.expression(block, &assign.right, &context);
     }
     if !is_logical_assignment(assign.op) {
+      let target = assign
+        .left
+        .as_simple()
+        .map(|target| self.target_type_before(block, target));
+      let left = target.flatten();
       return if assign.op == AssignOp::AddAssign {
-        Some(Type::Other)
+        let right = self.expression_type(block, &assign.right);
+        self.sum_of([left, right])
       } else {
-        Some(Type::Number)
+        let right = self.expression_type(block, &assign.right);
+        self.calculated_type([left, right])
       };
     }
     let AssignTarget::Simple(target) = &assign.left else {
       return None;
     };
-    let left = match target {
-      SimpleAssignTarget::Ident(id) => {
-        let id = self.binding(block, id)?;
-        self.declared(&id)
-      }
-      _ => None,
-    };
+    let left = self.target_type_before(block, target);
     let op = match assign.op {
       AssignOp::AndAssign => BinaryOp::LogicalAnd,
       AssignOp::OrAssign => BinaryOp::LogicalOr,
@@ -288,6 +329,12 @@ impl<'a> Symbols<'a> {
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
     let expected = context.expected.as_ref().and_then(Option::as_ref);
     let is_tuple = context.is_constant || expected.is_some_and(|ty| self.is_tuple_like(ty));
+    if array.elems.is_empty() && !is_tuple {
+      return Some(self.shape(Shape {
+        is_literal: true,
+        ..Shape::array(Some(Type::never()))
+      }));
+    }
     let mut parts = vec![];
     let mut elements = vec![];
     // The number of the elements before the first spread one, whose positions are known.
@@ -296,7 +343,12 @@ impl<'a> Symbols<'a> {
       let ty = match element {
         Some(element) if element.spread.is_some() => {
           index = None;
-          let source = self.expression(block, &element.expr, context);
+          // The place of the array says nothing about a spread value.
+          let own = Context {
+            is_constant: context.is_constant,
+            ..Default::default()
+          };
+          let source = self.expression(block, &element.expr, &own);
           if is_tuple {
             parts.push(match source {
               Some(source) => Part::Spread(source),
@@ -308,8 +360,7 @@ impl<'a> Symbols<'a> {
           continue;
         }
         Some(element) => {
-          let name = index.unwrap_or_default().to_string().into();
-          let member = self.member_context(context, &name);
+          let member = self.element_context(context, index);
           self.mutable(block, &element.expr, &member)
         }
         None => Some(Type::fixed(Literal::Undefined)),
@@ -323,10 +374,15 @@ impl<'a> Symbols<'a> {
     }
     if is_tuple {
       // A place for a list that can change also takes one with `as const`.
+      let expected = expected.and_then(|ty| self.possible_types(ty));
       let is_mutable = expected.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
       return self.tuple(parts, context.is_constant && !is_mutable);
     }
-    Some(self.shape(Shape::array(Type::union_of_results(elements))))
+    let element = self.union_of_results(elements);
+    Some(self.shape(Shape {
+      is_literal: true,
+      ..Shape::array(element)
+    }))
   }
 
   /// The type of a name at its position.
@@ -350,6 +406,7 @@ impl<'a> Symbols<'a> {
     }
     if let Some(binding) = self.binding(block, id) {
       let declared = self.declared(&binding);
+      let declared = self.related_type(&binding, id).unwrap_or(declared);
       let reference = (binding, vec![]);
       return self.narrowed(&reference, declared, address(id), Some(id));
     }
@@ -398,17 +455,23 @@ impl<'a> Symbols<'a> {
   /// Return the receiver and its member together so a method call never has to infer the receiver twice.
   pub(super) fn member_expression(&mut self, block: usize, mut expr: &'a Expr) -> Option<(Type, Type)> {
     let mut path = vec![];
+    let is_chain = expr.unwrap_parens().is_opt_chain();
     let mut is_optional = false;
     loop {
       let member = match expr {
         Expr::Member(member) => member,
-        Expr::OptChain(chain) => {
-          is_optional |= chain.optional;
-          match &*chain.base {
-            OptChainBase::Member(member) => member,
-            OptChainBase::Call(_) => return None,
+        Expr::OptChain(chain) => match &*chain.base {
+          OptChainBase::Member(member) => {
+            is_optional |= chain.optional;
+            member
           }
-        }
+          OptChainBase::Call(_) if path.is_empty() => return None,
+          OptChainBase::Call(_) => {
+            // The rest of the chain does not run if the call does not.
+            is_optional |= is_chain;
+            break;
+          }
+        },
         Expr::Paren(e) => {
           expr = &e.expr;
           continue;
@@ -419,10 +482,7 @@ impl<'a> Symbols<'a> {
       expr = &member.obj;
     }
     let mut ty = self.expression_type(block, expr)?;
-    let mut reference = match expr {
-      Expr::Ident(id) => self.binding(block, id).map(|id| (id, vec![])),
-      _ => None,
-    };
+    let mut reference = self.reference(block, expr);
     let mut receiver = None;
     let mut is_missing = false;
     for member in path.into_iter().rev() {
@@ -431,17 +491,16 @@ impl<'a> Symbols<'a> {
         ty = ty.without_nullish();
       }
       let owner: &Type = receiver.insert(ty);
-      let name = match &member.prop {
+      let is_enum = matches!(owner, Type::Object(scope) if self.inference.is_enum(*scope));
+      ty = match &member.prop {
         MemberProp::Computed(key) => {
           let key = self.expression_type(block, &key.expr)?;
           match self.expand(&key).as_slice() {
-            [Type::Literal(value, _)] => value.name()?,
-            [key @ (Type::Number | Type::String | Type::Symbol | Type::Unique(_))] => {
-              ty = self.accessed_type(owner, key)?;
-              reference = None;
-              continue;
-            }
+            [Type::Literal(value, _)] => self.member(owner, &value.name()?)?,
             [Type::Other | Type::Any] => return Some((receiver?, Type::Any)),
+            [key @ (Type::Number | Type::String | Type::Symbol | Type::Template(_) | Type::Unique(_))] => {
+              self.accessed_type(owner, key)?
+            }
             keys => {
               // Several names, e.g. the possible lengths of a tuple.
               let mut types = vec![];
@@ -449,25 +508,36 @@ impl<'a> Symbols<'a> {
                 let Type::Literal(value, _) = key else { return None };
                 types.push(self.member(owner, &value.name()?));
               }
-              ty = Type::union(types)?;
-              reference = None;
-              continue;
+              Type::union(types)?
             }
           }
         }
-        MemberProp::Ident(name) => name.sym.clone(),
-        MemberProp::PrivateName(_) => return None,
-      };
-      ty = match &member.prop {
-        MemberProp::Ident(_) => self.named_member(owner, &name)?,
-        _ => self.member(owner, &name)?,
-      };
-      if let Some(reference) = &mut reference {
-        reference.1.push(name);
-        // No condition changes the member of an enum.
-        if !matches!(owner, Type::Object(scope) if self.inference.is_enum(*scope)) {
-          ty = self.narrowed(reference, Some(ty), address(member), None)?;
+        MemberProp::Ident(name) => match expr {
+          Expr::This(this) if member.obj.unwrap_parens().is_this() && self.is_assigned_field(this, &name.sym) => {
+            Type::Auto
+          }
+          _ => self.named_member(owner, &name.sym)?,
+        },
+        MemberProp::PrivateName(name) => {
+          let name = private_name(name);
+          match expr {
+            Expr::This(this) if member.obj.unwrap_parens().is_this() && self.is_assigned_field(this, &name) => {
+              Type::Auto
+            }
+            _ => self.private_member(owner, &name)?,
+          }
         }
+      };
+      let name = reference.is_some().then(|| self.accessed_name(block, member)).flatten();
+      reference = reference.zip(name).map(|((id, mut path), name)| {
+        path.push(name);
+        (id, path)
+      });
+      // No condition changes the member of an enum.
+      if let Some(reference) = &reference
+        && !is_enum
+      {
+        ty = self.narrowed(reference, Some(ty), address(member), None)?;
       }
     }
     if is_missing {
@@ -476,11 +546,111 @@ impl<'a> Symbols<'a> {
     Some((receiver?, ty))
   }
 
+  /// The type of a variable or a member without the conditions and the assignments before it.
+  fn written_place_type(&mut self, block: usize, expr: &'a Expr) -> Option<Type> {
+    match reference_expr(expr) {
+      Expr::Ident(id) => {
+        let id = self.binding(block, id)?;
+        self.declared(&id).filter(|ty| !ty.is_any())
+      }
+      Expr::Member(member) => self.written_member_type(block, member),
+      _ => None,
+    }
+  }
+
+  pub(super) fn written_member_type(&mut self, block: usize, member: &'a MemberExpr) -> Option<Type> {
+    let object = self.expression_type(block, &member.obj)?;
+    match &member.prop {
+      MemberProp::Computed(key) => {
+        let key = self.expression_type(block, &key.expr)?;
+        self.accessed_type(&object, &key)
+      }
+      MemberProp::Ident(name) => self.named_member(&object, &name.sym),
+      MemberProp::PrivateName(name) => self.private_member(&object, &private_name(name)),
+    }
+  }
+
+  /// The type of a variable or a member that an assignment is about to change.
+  fn target_type_before(&mut self, block: usize, target: &'a SimpleAssignTarget) -> Option<Type> {
+    match target {
+      SimpleAssignTarget::Ident(id) => {
+        let id = self.binding(block, id)?;
+        self.declared(&id)
+      }
+      SimpleAssignTarget::Member(member) => {
+        let ty = self.written_member_type(block, member)?;
+        match self.member_reference(block, member) {
+          Some(reference) => self.narrowed(&reference, Some(ty), address(member), None),
+          None => Some(ty),
+        }
+      }
+      SimpleAssignTarget::Paren(e) => self.expression_type(block, &e.expr),
+      SimpleAssignTarget::SuperProp(member) => self.super_member(block, member),
+      SimpleAssignTarget::TsNonNull(e) => {
+        let ty = self.expression_type(block, &e.expr)?;
+        self.non_nullish(&ty)
+      }
+      _ => None,
+    }
+  }
+
+  /// `a?.()` or a call in the rest of an optional chain.
+  fn optional_call(&mut self, block: usize, is_optional: bool, call: &'a OptCall, context: &Context) -> Option<Type> {
+    let ty = match call.callee.unwrap_parens() {
+      callee @ (Expr::Member(_) | Expr::OptChain(OptChainExpr { .. })) if !is_call(callee) => {
+        let (receiver, method) = self.member_expression(block, callee)?;
+        let method = self.non_nullish(&method)?;
+        if let Some(bound) = self.bound_type(block, &receiver, &method, &call.args) {
+          let is_missing = is_optional
+            && self
+              .expression_type(block, callee)?
+              .members()
+              .iter()
+              .any(Type::is_nullish);
+          return if is_missing {
+            Type::optional(Some(bound))
+          } else {
+            Some(bound)
+          };
+        }
+        self.expression_type(block, callee)?
+      }
+      callee => self.expression_type(block, callee)?,
+    };
+    // An early end of the chain in front of the call has the value `undefined`, too.
+    let is_missing = ty.members().iter().any(Type::is_nullish);
+    let callee = self.non_nullish(&ty)?;
+    let parts = Call {
+      args: &call.args,
+      callee: &call.callee,
+      is_new: false,
+      type_args: call.type_args.as_deref(),
+    };
+    let result = self.call_type(block, &callee, parts, context);
+    if is_missing { Type::optional(result) } else { result }
+  }
+
   fn member_context(&mut self, context: &Context, name: &Atom) -> Context {
     let expected = match &context.expected {
       Some(Some(ty)) => {
         let ty = ty.clone();
-        Some(self.member(&ty, name))
+        Some(self.expected_member(&ty, name))
+      }
+      expected => expected.clone(),
+    };
+    Context {
+      expected,
+      is_frozen: false,
+      ..context.clone()
+    }
+  }
+
+  /// The place for an element of an array literal. The position is not known after `...`.
+  fn element_context(&mut self, context: &Context, index: Option<usize>) -> Context {
+    let expected = match &context.expected {
+      Some(Some(ty)) => {
+        let ty = ty.clone();
+        Some(self.expected_element(&ty, index))
       }
       expected => expected.clone(),
     };
@@ -502,16 +672,16 @@ impl<'a> Symbols<'a> {
     }
     match &context.expected {
       Some(None) if matches!(ty, Type::Literal(_, Origin::Fresh)) => None,
-      Some(Some(expected)) if is_literal_of(&ty, expected) => Some(ty.fix()),
+      Some(Some(expected)) if self.is_literal_of(&ty, expected) => Some(ty.fix()),
       _ => Some(ty.widen()),
     }
   }
 
-  fn new_expression(&mut self, block: usize, new: &'a NewExpr) -> Option<Type> {
+  fn new_expression(&mut self, block: usize, new: &'a NewExpr, context: &Context) -> Option<Type> {
     match self.expression_type(block, &new.callee)? {
       Type::Global(name) => {
         let args = new.args.as_deref().unwrap_or_default();
-        self.new_global(block, &name, args, new.type_args.as_deref())
+        self.new_global(block, &name, args, new.type_args.as_deref(), context)
       }
       Type::Library(library) if new.type_args.is_none() => {
         let signatures = self.signatures_of(&Type::Library(library), SignatureKind::Construct)?;
@@ -523,7 +693,12 @@ impl<'a> Symbols<'a> {
           && let Some(Some((parent, params))) = self.inference.constructors.get(&scope).cloned()
           && let Some(type_params) = self.inference.class_params.get(&scope).copied()
         {
-          let args = self.constructor_arguments(block, new.args.as_deref(), parent, params, type_params)?;
+          let site = CallSite {
+            is_instance: true,
+            result_args: self.expected_instance(scope, context),
+            ..CallSite::new(block, new.args.as_deref().unwrap_or_default())
+          };
+          let args = self.constructor_arguments(&site, parent, params, None, type_params)?;
           return self.instance(scope, args);
         }
         if self.inference.instances.contains_key(&scope) {
@@ -540,9 +715,23 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The arguments of a generic class that the place of an object asks for.
+  fn expected_instance(&mut self, class: usize, context: &Context) -> Option<Vec<Option<Type>>> {
+    let expected = context.expected.as_ref()?.as_ref()?;
+    let expected = self.with_constraints(expected)?;
+    expected.members().iter().find_map(|ty| {
+      let Type::Object(scope) = ty.plain() else { return None };
+      let (id, args) = self.inference.generic_objects.get(scope)?;
+      (self.inference.class_of_parameter.get(id) == Some(&class)).then(|| args.clone())
+    })
+  }
+
   /// Read the properties in order, because a later one replaces an earlier one.
-  fn object_literal(&mut self, block: usize, object: &'a ObjectLit, context: &Context) -> Option<Type> {
-    let mut shape = Shape::object();
+  pub(super) fn object_literal(&mut self, block: usize, object: &'a ObjectLit, context: &Context) -> Option<Type> {
+    let mut shape = Shape {
+      is_literal: true,
+      ..Shape::object()
+    };
     for prop in &object.props {
       let prop = match prop {
         PropOrSpread::Prop(prop) => &**prop,
@@ -552,6 +741,7 @@ impl<'a> Symbols<'a> {
             return Some(Type::Any);
           }
           self.spread(source, &mut shape, context.is_constant);
+          shape.has_spread = true;
           continue;
         }
       };
@@ -567,8 +757,8 @@ impl<'a> Symbols<'a> {
           }
           match self.object_key(block, key) {
             Names::Known(name) => {
-              let is_number = self.is_number_key(block, key);
-              shape.declare_key(&name, is_number.then_some(NumberKey::Number));
+              let kind = self.kind_of_key(block, key);
+              shape.declare_key(&name, kind);
               name
             }
             Names::None => match key {
@@ -589,6 +779,9 @@ impl<'a> Symbols<'a> {
         }
         Prop::Shorthand(id) => id.sym.clone(),
       };
+      if context.is_constant {
+        shape.readonly.insert(name.clone());
+      }
       let member = self.member_context(context, &name);
       let ty = match prop {
         Prop::Assign(_) => None,
@@ -596,7 +789,10 @@ impl<'a> Symbols<'a> {
           let function = self
             .inference
             .add_function(block, FunctionBody::Function(&getter.function));
-          self.return_type(function)
+          // Its result can depend on `this`, and so on the other properties.
+          shape.setters.remove(&name);
+          shape.names.insert(name, Field::Getter(function));
+          continue;
         }
         Prop::KeyValue(pair) if context.is_frozen => {
           let member = Context {
@@ -617,7 +813,7 @@ impl<'a> Symbols<'a> {
             _ if member.is_constant || context.is_frozen => ty.map(Type::fix),
             _ if member.is_destructured => ty,
             Some(None) => None,
-            Some(Some(expected)) if ty.as_ref().is_some_and(|ty| is_literal_of(ty, expected)) => ty.map(Type::fix),
+            Some(Some(expected)) if ty.as_ref().is_some_and(|ty| self.is_literal_of(ty, expected)) => ty.map(Type::fix),
             _ => ty.map(Type::widen),
           }
         }
@@ -645,10 +841,10 @@ impl<'a> Symbols<'a> {
           | BinaryOp::Mul
           | BinaryOp::RShift
           | BinaryOp::Sub
-          | BinaryOp::ZeroFillRShift => self.arithmetic_type(block, &bin.right),
-          _ => Type::boolean(),
+          | BinaryOp::ZeroFillRShift => self.arithmetic_type(block, &[&bin.right, &bin.left]),
+          _ => Some(Type::boolean()),
         };
-        return self.logical_operands(block, Some(ty), operands, context);
+        return self.logical_operands(block, ty, operands, context);
       }
       operands.push((bin.op, &*bin.right));
       match bin.left.unwrap_parens() {
@@ -656,7 +852,16 @@ impl<'a> Symbols<'a> {
         left => break left,
       }
     };
-    let ty = self.expression(block, first, context);
+    let ty = if operands.last().is_some_and(|(op, _)| *op == BinaryOp::LogicalAnd) {
+      // `a && b` only has the place for `b`.
+      let own = Context {
+        is_constant: context.is_constant,
+        ..Default::default()
+      };
+      self.expression(block, first, &own)
+    } else {
+      self.expression(block, first, context)
+    };
     self.logical_operands(block, ty, operands, context)
   }
 
@@ -669,73 +874,156 @@ impl<'a> Symbols<'a> {
     context: &Context,
   ) -> Option<Type> {
     for (op, operand) in operands.into_iter().rev() {
-      let mut left = ty?;
-      if left.is_any() || left == Type::Unknown {
+      let left = ty?;
+      if left.is_any() {
         ty = Some(left);
         continue;
       }
-      if op != BinaryOp::NullishCoalescing && left.members().iter().any(|ty| matches!(ty, Type::Enum(_))) {
-        // Each member of an enum has its own value.
-        left = Type::from_members(self.expand(&left));
-      }
       let is_nullish = |ty: &Type| ty.is_nullish() || *ty == Type::Other;
+      let tested = match op {
+        BinaryOp::LogicalAnd => Facts::TRUTHY,
+        BinaryOp::LogicalOr => Facts::FALSY,
+        _ => Facts::NULLISH,
+      };
+      let is_read = match self.can_be(&left, tested) {
+        Some(can_be) => can_be,
+        None if op == BinaryOp::NullishCoalescing => left.members().iter().any(is_nullish),
+        None => return None,
+      };
+      if !is_read {
+        ty = Some(left);
+        continue;
+      }
       let rest = match op {
-        BinaryOp::LogicalAnd if !left.with_truthiness(true).is_never() => left.falsy_values(),
-        BinaryOp::LogicalOr if !left.with_truthiness(false).is_never() => left.with_truthiness(true),
-        BinaryOp::NullishCoalescing if left.members().iter().any(is_nullish) => left.without_nullish(),
-        _ => {
-          ty = Some(left);
-          continue;
+        BinaryOp::LogicalAnd => Type::from_members(self.expand(&left)).falsy_values(),
+        BinaryOp::NullishCoalescing if left.members().contains(&Type::Other) => left.without_nullish(),
+        BinaryOp::LogicalOr => {
+          let truthy = self.with_facts(&left, Facts::TRUTHY)?;
+          self.non_nullish(&truthy)?
         }
+        _ => self.non_nullish(&left)?,
+      };
+      // Without another place, the second operand gets the type of the first one.
+      let own;
+      let context = if op != BinaryOp::LogicalAnd && context.expected.is_none() {
+        own = Context {
+          expected: Some(Some(left)),
+          ..context.clone()
+        };
+        &own
+      } else {
+        context
       };
       let right = self.expression(block, operand, context);
       ty = if op == BinaryOp::LogicalAnd {
         Type::union([Some(rest), right])
       } else {
-        Type::union_of_results([Some(rest), right])
+        self.union_of_results([Some(rest), right])
       };
     }
     ty
   }
 
-  /// The type of a calculation with an operand. All operands have the same one.
-  fn arithmetic_type(&mut self, block: usize, operand: &'a Expr) -> Type {
-    match self.expression_type(block, operand).map(|ty| ty.base()) {
-      Some(Type::BigInt) => Type::BigInt,
-      _ => Type::Number,
+  /// Whether some values of a type have a fact, e.g. whether one can be truthy.
+  fn can_be(&mut self, ty: &Type, facts: Facts) -> Option<bool> {
+    Some(!self.with_facts(ty, facts)?.is_never())
+  }
+
+  /// The type of a calculation with some of its operands. All operands have the same one.
+  fn arithmetic_type(&mut self, block: usize, operands: &[&'a Expr]) -> Option<Type> {
+    let types: Vec<_> = operands
+      .iter()
+      .map(|operand| self.expression_type(block, operand))
+      .collect();
+    self.calculated_type(types)
+  }
+
+  /// `bigint` if the operands have this type, or else `number`. Without a known operand, it can be both.
+  fn calculated_type(&mut self, operands: impl IntoIterator<Item = Option<Type>>) -> Option<Type> {
+    let mut is_known = false;
+    for ty in operands {
+      let Some(ty) = ty else { continue };
+      match ty.base() {
+        Type::BigInt => return Some(Type::BigInt),
+        Type::Other | Type::Parameter(_) => {}
+        // TypeScript takes `any` for a number, unless the other operand is a `bigint`.
+        ty if ty.is_any() => is_known = true,
+        _ => return Some(Type::Number),
+      }
     }
+    is_known.then_some(Type::Number)
   }
 
   /// The type of `a + b`, which is no literal.
-  fn sum(&mut self, block: usize, mut bin: &'a BinExpr) -> Type {
-    let mut kind = None;
-    let mut is_uniform = true;
+  fn sum(&mut self, block: usize, mut bin: &'a BinExpr) -> Option<Type> {
+    let mut operands = vec![];
     loop {
-      let left = bin.left.unwrap_parens();
-      for operand in [Some(&*bin.right), (!matches!(left, Expr::Bin(_))).then_some(left)] {
-        let Some(operand) = operand else { continue };
-        let ty = self.expression_type(block, operand);
-        match ty.map(|ty| ty.base()) {
-          Some(Type::String) => return Type::String,
-          Some(ty @ (Type::BigInt | Type::Number)) => is_uniform &= *kind.get_or_insert_with(|| ty.clone()) == ty,
-          _ => is_uniform = false,
+      operands.push(&*bin.right);
+      match bin.left.unwrap_parens() {
+        Expr::Bin(left) if left.op == BinaryOp::Add => bin = left,
+        left => {
+          operands.push(left);
+          break;
         }
       }
-      match left {
-        Expr::Bin(left) if left.op == BinaryOp::Add => bin = left,
-        _ => break,
+    }
+    let mut operands = operands.into_iter().rev();
+    let mut ty = operands.next().and_then(|operand| self.expression_type(block, operand));
+    for operand in operands {
+      let right = self.expression_type(block, operand);
+      ty = self.sum_of([ty, right]);
+    }
+    ty
+  }
+
+  /// The type of a sum with two operands. One string makes it a string.
+  fn sum_of(&mut self, operands: [Option<Type>; 2]) -> Option<Type> {
+    let types = operands.map(|ty| ty.map(|ty| ty.base()));
+    let has = |test: &dyn Fn(&Type) -> bool| {
+      types
+        .iter()
+        .flatten()
+        .any(|ty| !ty.is_never() && ty.members().iter().all(test))
+    };
+    if has(&|ty| matches!(ty, Type::String)) {
+      return Some(Type::String);
+    }
+    let [left, right] = &types;
+    let (Some(left), Some(right)) = (left, right) else {
+      return None;
+    };
+    if left.is_any() || right.is_any() {
+      return Some(Type::Any);
+    }
+    let is_kind = |ty: &Type, kind: &Type| {
+      ty.members()
+        .iter()
+        .all(|ty| ty == kind || matches!(ty, Type::Enum(_)) && *kind == Type::Number)
+    };
+    for kind in [Type::Number, Type::BigInt] {
+      if [left, right].iter().all(|ty| !ty.is_never() && is_kind(ty, &kind)) {
+        return Some(kind);
       }
     }
-    kind.filter(|_| is_uniform).unwrap_or(Type::Other)
+    Some(Type::Other)
   }
 
   /// A template literal type names each combination of the types in it.
   pub(super) fn template(&mut self, quasis: &[TplElement], types: Vec<Option<Type>>) -> Option<Type> {
+    let texts = quasis
+      .iter()
+      .map(|quasi| Some(quasi.cooked.as_ref()?.as_str()?.into()))
+      .collect::<Option<Vec<Atom>>>()?;
+    self.template_of(&texts, types)
+  }
+
+  /// The same with the texts and the types between them.
+  pub(super) fn template_of(&mut self, quasis: &[Atom], types: Vec<Option<Type>>) -> Option<Type> {
     /// The texts so far, and the types between them that have many values.
     type Parts = (Vec<Atom>, Vec<Type>);
     if types.iter().flatten().any(Type::is_deferred) {
       let limits = types.into_iter().map(|ty| ty?.limit()).collect();
-      let limit = self.template(quasis, limits).unwrap_or(Type::String);
+      let limit = self.template_of(quasis, limits).unwrap_or(Type::String);
       return Some(Type::deferred(Some(limit), None));
     }
     let mut alternatives: Vec<Parts> = vec![(vec![Default::default()], vec![])];
@@ -746,8 +1034,7 @@ impl<'a> Symbols<'a> {
       texts.iter().map(|text| text.len()).sum::<usize>() <= MAX_KEY_LENGTH
     };
     let mut types = types.into_iter();
-    for quasi in quasis {
-      let text: Atom = quasi.cooked.as_ref()?.as_str()?.into();
+    for text in quasis {
       if !alternatives.iter_mut().all(|parts| append(parts, text.clone())) {
         return None;
       }
@@ -797,15 +1084,9 @@ impl<'a> Symbols<'a> {
   }
 }
 
-/// Whether a context keeps the literal types of a value.
-fn is_literal_of(ty: &Type, expected: &Type) -> bool {
-  ty.members().iter().all(|ty| {
-    expected.members().iter().any(|expected| match (ty, expected.plain()) {
-      (Type::Literal(a, _), Type::Literal(b, _)) => std::mem::discriminant(a) == std::mem::discriminant(b),
-      (Type::Literal(_, origin), Type::Enum(owner)) => origin.owner() == Some(*owner),
-      _ => false,
-    })
-  })
+/// Whether an optional chain ends with a call.
+fn is_call(expr: &Expr) -> bool {
+  matches!(expr, Expr::OptChain(chain) if chain.base.is_call())
 }
 
 fn is_proto_name(key: &PropName) -> bool {

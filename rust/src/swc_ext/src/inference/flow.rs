@@ -33,6 +33,7 @@ use swc_ecma_ast::*;
 
 use super::contexts::Destination;
 use super::declarations::FunctionBody;
+use super::receivers::Receiver;
 use super::types::Type;
 
 /// An index in the graph.
@@ -101,12 +102,37 @@ pub(crate) enum Test<'a> {
   Target(&'a SimpleAssignTarget),
 }
 
+/// Code that adds elements to an array.
+#[derive(Clone, Copy)]
+pub(crate) enum Mutation<'a> {
+  Assign(&'a MemberExpr, &'a Expr),
+  Call(&'a Expr, &'a [ExprOrSpread]),
+}
+
 /// The paths that lead to a position.
 #[derive(Clone, Default)]
 pub(crate) struct Paths {
   pub nodes: Vec<Node>,
   /// The `try` blocks and handlers that can end after each of their assignments.
   pub thrown: Vec<usize>,
+}
+
+/// The assignments in a `try` block or a handler, but not the ones in the `try` statements there.
+#[derive(Default)]
+pub(crate) struct Thrown {
+  pub all: Vec<Node>,
+  pub by_id: HashMap<Id, Vec<Node>>,
+  /// The variables that a `try` statement there changes. Their types can be new at each of the assignments.
+  pub nested: HashSet<Id>,
+}
+
+impl Thrown {
+  pub fn nodes(&self, id: &Id) -> &[Node] {
+    if self.nested.contains(id) {
+      return &self.all;
+    }
+    self.by_id.get(id).map_or(&[], Vec::as_slice)
+  }
 }
 
 impl Paths {
@@ -128,14 +154,18 @@ pub(crate) enum Event<'a> {
   },
   /// Paths join, e.g. after `if`.
   Branch(Paths),
-  /// A call of a function with this index that asserts something about its arguments.
-  Call(&'a CallExpr, usize),
+  /// A call that can assert something, and the function if it does.
+  Call(&'a CallExpr, Option<usize>),
   /// The test is true or false, or, before `??` and `?.`, not nullish or nullish.
   Condition {
     test: Test<'a>,
     holds: bool,
     is_presence: bool,
   },
+  /// A call that never returns.
+  Ended,
+  /// `a.push(b)`, `a.unshift(b)` or `a[0] = b` for a variable that starts with `[]`.
+  Mutation(Mutation<'a>),
   /// The start of a loop. The first path enters it, the others repeat it.
   Loop(Vec<Node>),
   /// The code after `finally` continues only some of the paths into it.
@@ -144,6 +174,8 @@ pub(crate) enum Event<'a> {
     paths: Paths,
     /// The end of the `finally` block.
     end: Node,
+    /// The last step of the block. A loop can end before its body.
+    last: Node,
   },
   Start,
   /// One of these clauses matches, or none if the range is empty.
@@ -174,6 +206,8 @@ pub(crate) struct Step<'a> {
 pub(crate) struct Container {
   /// Where a function expression is created. It knows the variables that cannot change afterwards.
   pub outer: Option<Node>,
+  /// Whether it belongs to an arrow function, which has the receiver of the code around it.
+  pub is_arrow: bool,
   pub parent: usize,
 }
 
@@ -206,6 +240,8 @@ pub(crate) struct Operands<'a> {
 pub(crate) struct FunctionFlow<'a> {
   /// The position after the last statement.
   pub end: Node,
+  /// The position after a constructor, also after each `return`.
+  pub exit: Node,
   /// Whether a `return` has no value.
   pub returns_nothing: bool,
   pub returns: Vec<&'a Expr>,
@@ -223,9 +259,13 @@ type Mentions = HashMap<(usize, Id, Part), Vec<Node>>;
 
 pub(crate) struct Graph<'a> {
   pub steps: Vec<Step<'a>>,
+  /// The addresses of `this` in constructors and static blocks, but not in the functions there.
+  pub constructing: HashSet<usize>,
   pub containers: Vec<Container>,
   /// The container of the declaration of each variable.
   pub declared_in: HashMap<Id, usize>,
+  /// The calls that never return.
+  ended: Vec<Node>,
   pub functions: HashMap<usize, FunctionFlow<'a>>,
   /// The function expressions and the methods of object literals by their addresses. Only these can have the result `never`
   /// without an expression of this type.
@@ -239,9 +279,12 @@ pub(crate) struct Graph<'a> {
   /// The position of each name, member and function expression by its address.
   pub positions: HashMap<usize, Node>,
   pub patterns: Vec<Pattern<'a>>,
+  /// The calls in each container whose functions nothing has looked up yet, because this needs types.
+  pub pending: HashMap<usize, Vec<Node>>,
+  /// What `this` stands for, by the addresses of the functions, of `this`, of `super.a` and of names such as `#a`.
+  pub receivers: HashMap<usize, Receiver<'a>>,
   pub switches: Vec<Switch<'a>>,
-  /// The assignments in each `try` block or handler by their variables.
-  pub thrown: Vec<HashMap<Id, Vec<Node>>>,
+  pub thrown: Vec<Thrown>,
   assigned: Mentions,
   /// The variables that the value of each constant in a condition tests.
   constants: HashMap<Id, HashSet<Id>>,
@@ -268,8 +311,10 @@ impl Default for Graph<'_> {
     };
     Self {
       steps: vec![unreachable],
+      constructing: HashSet::new(),
       containers: vec![],
       declared_in: HashMap::new(),
+      ended: vec![],
       functions: HashMap::new(),
       function_expressions: HashSet::new(),
       function_places: HashMap::new(),
@@ -277,6 +322,8 @@ impl Default for Graph<'_> {
       generators: HashMap::new(),
       positions: HashMap::new(),
       patterns: vec![],
+      pending: HashMap::new(),
+      receivers: HashMap::new(),
       switches: vec![],
       thrown: vec![],
       assigned: HashMap::new(),
@@ -302,13 +349,17 @@ impl<'a> Graph<'a> {
   }
 
   pub fn add_container(&mut self, block: usize, outer: Option<Node>, parent: usize) -> Node {
-    self.containers.push(Container { outer, parent });
+    self.containers.push(Container {
+      outer,
+      is_arrow: false,
+      parent,
+    });
     self.add_step(Event::Start, block, self.containers.len() - 1, UNREACHABLE, UNREACHABLE)
   }
 
   pub fn add_step(&mut self, event: Event<'a>, block: usize, container: usize, before: Node, bound: Node) -> Node {
     let node = self.steps.len();
-    let is_linear = |event: &Event| matches!(event, Event::Assignment { .. } | Event::Call(..));
+    let is_linear = |event: &Event| matches!(event, Event::Assignment { .. } | Event::Call(..) | Event::Mutation(_));
     let previous = &mut self.steps[before];
     let (mut head, mut sequence) = (before, node);
     // Several paths can start after the same step, e.g. in a loop and after it. Only one of them continues the sequence.
@@ -327,6 +378,21 @@ impl<'a> Graph<'a> {
       sequence,
     });
     node
+  }
+
+  /// Mark a call that never returns.
+  pub fn end_path(&mut self, call: Node) {
+    self.steps[call].event = Event::Ended;
+    let position = self.ended.partition_point(|node| *node < call);
+    self.ended.insert(position, call);
+  }
+
+  /// The step before the assignments and calls that lead to a step, or the last call there that never returns.
+  pub fn head(&self, node: Node) -> Node {
+    let step = &self.steps[node];
+    let mut ended = nodes_in(&self.ended, &(step.sequence..node)).iter().copied();
+    let ended = ended.rfind(|ended| self.steps[*ended].sequence == step.sequence);
+    ended.unwrap_or(step.head)
   }
 
   /// Record that a condition tests a variable.
@@ -469,19 +535,19 @@ impl<'a> Graph<'a> {
   pub fn previous(&mut self, node: Node, reference: &Reference) -> Option<Node> {
     let step = &self.steps[node];
     let range = match step.event {
-      Event::Assignment { .. } | Event::Call(..) => {
+      Event::Assignment { .. } | Event::Call(..) | Event::Mutation(_) => {
         let is_before = |other: Node| self.steps[other].sequence == step.sequence;
         let assigned = self.last_assigned(step.container, reference, step.sequence..node + 1, is_before);
         return match assigned {
           Some(assignment) if assignment == node => None,
-          Some(assignment) => Some(assignment),
-          None => Some(step.head),
+          Some(assignment) => Some(assignment.max(self.head(node))),
+          None => Some(self.head(node)),
         };
       }
       Event::Branch(_) | Event::Reduced { .. } => step.bound..node,
       Event::Condition { .. } | Event::Switch { .. } => node..node + 1,
       Event::Loop(_) => node + 1..step.bound,
-      Event::Start | Event::Unreachable => return None,
+      Event::Ended | Event::Start | Event::Unreachable => return None,
     };
     let (container, before) = (step.container, step.before);
     let is_affected = self

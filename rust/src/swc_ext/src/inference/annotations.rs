@@ -31,7 +31,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 use super::calls::{InferPlace, InferredNames};
 use super::candidates::{Candidate, Candidates};
 use super::declarations::{
-  AliasOrigin, Base, CacheKey, Field, Instance, Kind, MappedKeys, NumberKey, Property, Shape, Signature, TypeName,
+  AliasOrigin, Base, CacheKey, Field, Instance, KeyKind, Kind, MappedKeys, Property, Shape, Signature, TypeName,
 };
 use super::flow::address;
 use super::indexes::Indexes;
@@ -56,8 +56,8 @@ pub(super) struct Keys<'a> {
   /// The arrays and tuples that it inherits from. Their members are not in the names.
   pub lists: Vec<usize>,
   pub names: Vec<Atom>,
-  /// The names that a number declares.
-  numbers: BTreeMap<Atom, NumberKey>,
+  /// The names whose keys are no plain strings.
+  kinds: BTreeMap<Atom, KeyKind>,
   /// The names as the program declares them, if that is known.
   order: Option<Vec<Atom>>,
 }
@@ -69,17 +69,34 @@ impl Keys<'_> {
       return Some(Type::Unique(symbol));
     }
     let number = || name.parse().ok().map(|value| Type::fixed(Literal::number(value)));
-    match self.numbers.get(name) {
-      Some(NumberKey::Both) => Type::union([number(), property_text(name).map(Type::string)]),
-      Some(NumberKey::Number) => number(),
-      Some(NumberKey::Unclear) => None,
+    match self.kinds.get(name) {
+      Some(KeyKind::Both) => Type::union([number(), property_text(name).map(Type::string)]),
+      Some(KeyKind::Member { owner, is_number }) => {
+        let value = if *is_number {
+          number()
+        } else {
+          property_text(name).map(Type::string)
+        };
+        match value? {
+          Type::Literal(value, _) => Some(Type::Literal(
+            value,
+            Origin::Member {
+              owner: *owner,
+              fresh: false,
+            },
+          )),
+          _ => None,
+        }
+      }
+      Some(KeyKind::Number) => number(),
+      Some(KeyKind::Unclear) => None,
       None => property_text(name).map(Type::string),
     }
   }
 
   /// Whether a mapped type has the number and the string of a name.
   pub fn has_both(&self, name: &Atom) -> bool {
-    self.numbers.get(name) == Some(&NumberKey::Both)
+    self.kinds.get(name) == Some(&KeyKind::Both)
   }
 
   /// The names that a type such as `Partial<T>` has, too. TypeScript loses the ones that are a number and a string.
@@ -470,7 +487,7 @@ impl<'a> Symbols<'a> {
     ty
   }
 
-  fn named_type(&mut self, id: &Id, args: Vec<Option<Type>>) -> Option<Type> {
+  pub(super) fn named_type(&mut self, id: &Id, args: Vec<Option<Type>>) -> Option<Type> {
     match self.inference.type_names.get(id)? {
       TypeName::Alias(block, alias) => {
         let (block, alias) = (*block, *alias);
@@ -695,7 +712,8 @@ impl<'a> Symbols<'a> {
         let scope = scopes.entry(block);
         *scope.or_insert_with(|| symbols.apply(block, params, args))
       };
-      shape.names.values_mut().for_each(|field| field.move_to(&mut scope));
+      let fields = shape.names.values_mut().chain(shape.privates.values_mut());
+      fields.for_each(|field| field.move_to(&mut scope));
       for (block, _, field) in &mut shape.computed {
         *block = scope(*block);
         field.move_to(&mut scope);
@@ -1546,8 +1564,8 @@ impl<'a> Symbols<'a> {
           keys.hidden.push(name.clone());
           continue;
         }
-        if let Some(number) = shape.numbers.get(name) {
-          keys.numbers.insert(name.clone(), *number);
+        if let Some(kind) = shape.key_kinds.get(name) {
+          keys.kinds.insert(name.clone(), *kind);
         }
         keys.names.push(name.clone());
       }
@@ -1695,7 +1713,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The generic types of TypeScript itself.
-  fn utility_type(&mut self, name: &str, args: &[Option<Type>]) -> Option<Type> {
+  pub(super) fn utility_type(&mut self, name: &str, args: &[Option<Type>]) -> Option<Type> {
     self.inference.spend()?;
     let first = args.first().cloned().flatten();
     if let Some(ty) = first.as_ref().filter(|ty| ty.is_deferred())
@@ -1757,6 +1775,7 @@ impl<'a> Symbols<'a> {
             Type::Literal(Literal::Null | Literal::Undefined, _) => continue,
             Type::Literal(Literal::Void, _) => self.intersection([Some(ty.clone()), Some(object)]),
             Type::Unknown => Some(object),
+            Type::Parameter(_) => self.non_nullish(ty),
             Type::Branded(primitive, scope) if self.is_empty_object(*scope) && !primitive.is_nullish() => {
               Some((**primitive).clone())
             }
@@ -1860,7 +1879,7 @@ impl<'a> Symbols<'a> {
           indexes,
           is_partial: name == "Partial",
           mapped: Some(MappedKeys::Of(scope)),
-          numbers: keys.numbers,
+          key_kinds: keys.kinds,
           names: names.collect(),
           order: keys.order.unwrap_or_default(),
           ..Shape::object()
@@ -1932,6 +1951,23 @@ impl<'a> Symbols<'a> {
 
   /// The type of the value that a method `then` gives to its first argument. A part of its type that is no function adds
   /// nothing.
+  /// The type of the promise that an async function returns. TypeScript leaves a type parameter there as it is.
+  pub(super) fn awaited_result(&mut self, ty: &Type) -> Option<Type> {
+    let types: Vec<_> = ty
+      .members()
+      .iter()
+      .map(|ty| match ty {
+        ty if ty.as_parameter().is_some() => Some(ty.clone()),
+        Type::Library(library) if matches!(library.name.as_str(), "Promise" | "PromiseLike") => {
+          let result = library.args.first()?.as_ref()?;
+          self.nested(|symbols| symbols.awaited_result(result))
+        }
+        ty => self.awaited_type(ty),
+      })
+      .collect();
+    Type::union(types)
+  }
+
   fn result_of_then(&mut self, function: usize) -> Option<Type> {
     let Some(callbacks) = self.first_argument(function)? else {
       return Some(Type::never());
@@ -2127,7 +2163,13 @@ impl<'a> Symbols<'a> {
     let is_primitive = |ty: &Type| {
       matches!(
         ty,
-        Type::BigInt | Type::Literal(..) | Type::Number | Type::String | Type::Symbol | Type::Unique(_)
+        Type::BigInt
+          | Type::Literal(..)
+          | Type::Number
+          | Type::String
+          | Type::Symbol
+          | Type::Template(_)
+          | Type::Unique(_)
       )
     };
     let has_number = parts.contains(&Type::Number);
@@ -2189,19 +2231,26 @@ impl<'a> Symbols<'a> {
       // TypeScript keeps both types, so that the result is any member of an enum.
       return None;
     }
-    if parts.iter().any(|ty| {
-      matches!(
-        ty,
-        Type::Branded(..) | Type::Enum(_) | Type::Other | Type::Parameter(_) | Type::Template(_)
-      )
-    }) {
+    if let Some(position) = parts.iter().position(|ty| matches!(ty, Type::Parameter(_)))
+      && parts.iter().filter(|ty| is_removable(ty)).count() + 1 == parts.len()
+    {
+      // `T & {}` is each argument for the type parameter without `null` and `undefined`.
+      let parameter = parts.remove(position);
+      return Some(Type::Branded(parameter.into(), self.empty_object()));
+    }
+    if parts
+      .iter()
+      .any(|ty| matches!(ty, Type::Branded(..) | Type::Enum(_) | Type::Other | Type::Parameter(_)))
+    {
       return None;
     }
     // A function is an object with a signature, and the library declares the members of its types.
-    let has_primitive = parts.iter().any(is_primitive);
     for ty in &mut parts {
-      let is_declared = matches!(ty, Type::Global(_) | Type::Library(_)) || self.collection_type(ty).is_some();
-      if is_declared || !has_primitive && matches!(ty, Type::Function(_) | Type::Method(..)) {
+      let is_declared = matches!(
+        ty,
+        Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Method(..)
+      );
+      if is_declared || self.collection_type(ty).is_some() {
         *ty = Type::Object(self.object_of(ty)?);
       }
     }
@@ -2617,7 +2666,7 @@ pub(super) fn is_constraint(expected: &Type) -> bool {
   !matches!(expected, Type::Any | Type::Unknown)
 }
 
-fn is_intersection(ty: &TsType) -> bool {
+pub(super) fn is_intersection(ty: &TsType) -> bool {
   matches!(without_parens(ty), TsType::TsUnionOrIntersectionType(ty) if ty.is_ts_intersection_type())
 }
 

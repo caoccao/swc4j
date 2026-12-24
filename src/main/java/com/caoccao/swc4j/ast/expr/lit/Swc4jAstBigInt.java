@@ -34,6 +34,13 @@ import java.util.Optional;
 
 /**
  * The type swc4j ast big int.
+ * <p>
+ * Only a TypeScript literal type such as {@code type T = -1n} has a negative BigInt. Its raw text is {@code -1n}, its sign is
+ * {@link Swc4jAstBigIntSign#Minus}, and its value is {@code 1} without the sign. In an expression, {@code -1n} is a unary minus
+ * with the BigInt {@code 1n}.
+ * <p>
+ * The API is simple by design. Only {@link #setRaw(String)} updates the other fields together. Callers are responsible for a
+ * sign that fits the value and the place of the BigInt, and neither this class nor the native code checks that.
  */
 @Jni2RustClass(filePath = Jni2RustFilePath.AstUtils, customFromJava = true, customToJava = true)
 public class Swc4jAstBigInt
@@ -82,7 +89,9 @@ public class Swc4jAstBigInt
     }
 
     /**
-     * Create swc4j ast big int.
+     * Create swc4j ast big int with the sign {@link Swc4jAstBigIntSign#Plus}.
+     * <p>
+     * By design, this does not read the sign from the raw text. Use {@link #create(Swc4jAstBigIntSign, String)} for another sign.
      *
      * @param raw the raw
      * @return the swc4j ast big int
@@ -188,20 +197,25 @@ public class Swc4jAstBigInt
     }
 
     /**
-     * Sets the raw BigInt literal and its numeric value.
+     * Sets the raw BigInt literal, its numeric value and its sign.
+     * <p>
+     * A leading minus sign goes to the sign and not to the value.
      *
      * @param raw a BigInt literal ending in lowercase {@code n}, or null for zero without a raw spelling
      * @return this BigInt
      * @throws NumberFormatException if the supplied text is empty or malformed
      */
     public Swc4jAstBigInt setRaw(String raw) {
-        this.value = BigIntUtils.parseRaw(raw);
+        this.value = BigIntUtils.parseValue(raw);
+        this.sign = BigIntUtils.parseSign(raw);
         this.raw = Optional.ofNullable(raw);
         return this;
     }
 
     /**
      * Sets sign.
+     * <p>
+     * By design, this does not change the raw text and the value.
      *
      * @param sign the sign
      * @return the sign
@@ -212,7 +226,9 @@ public class Swc4jAstBigInt
     }
 
     /**
-     * Sets value.
+     * Sets value and the raw text for it.
+     * <p>
+     * By design, this keeps the sign. Callers set it with {@link #setSign(Swc4jAstBigIntSign)} if it changes.
      *
      * @param value the value
      * @return the value

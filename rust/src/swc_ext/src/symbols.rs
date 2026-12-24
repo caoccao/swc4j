@@ -32,8 +32,9 @@ use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
-  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, NumberKey, Parameter, Shape, Type, TypeName, Value,
-  Variable, VariableKind, address, parameter_name, pattern_annotation, string_name, variable_names,
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Parameter, Shape, Type, TypeName, Value,
+  Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids, private_name, string_name,
+  variable_names,
 };
 use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
@@ -334,11 +335,15 @@ impl<'a> Symbols<'a> {
 
   /// A class and a merged namespace share the same runtime object.
   pub fn class(&mut self, block: usize, scope: usize, class: &'a Class) {
+    self.inference.class_scopes.insert(address(class), scope);
     self.inference.classes.insert(scope, (block, class));
     self.statics.insert((scope, "prototype".into()));
     let instance = self.new_scope();
     if let Some(params) = &class.type_params {
       self.inference.class_params.insert(scope, params);
+      if let Some(param) = params.params.first() {
+        self.inference.class_of_parameter.insert(param.name.to_id(), scope);
+      }
       let mut constructors = class.body.iter().filter_map(|member| match member {
         ClassMember::Constructor(constructor) => Some(constructor),
         _ => None,
@@ -365,8 +370,10 @@ impl<'a> Symbols<'a> {
       let (key, is_static) = match member {
         ClassMember::AutoAccessor(accessor) => match &accessor.key {
           swc_ecma_ast::Key::Public(key) => (key, accessor.is_static),
-          swc_ecma_ast::Key::Private(_) => {
+          swc_ecma_ast::Key::Private(name) => {
             has_private_names |= !accessor.is_static;
+            let shape = &mut shapes[usize::from(!accessor.is_static)];
+            shape.declare_private(private_name(name), Field::Class(block, member));
             continue;
           }
         },
@@ -389,10 +396,19 @@ impl<'a> Symbols<'a> {
         }
         ClassMember::PrivateMethod(method) => {
           has_private_names |= !method.is_static;
+          let shape = &mut shapes[usize::from(!method.is_static)];
+          shape.declare_private(private_name(&method.key), Field::Class(block, member));
           continue;
         }
         ClassMember::PrivateProp(prop) => {
           has_private_names |= !prop.is_static;
+          let name = private_name(&prop.key);
+          if prop.type_ann.is_none() && prop.value.is_none() {
+            let owner = if prop.is_static { scope } else { instance };
+            self.inference.assigned_fields.insert((owner, name.clone()), scope);
+          }
+          let shape = &mut shapes[usize::from(!prop.is_static)];
+          shape.declare_private(name, Field::Class(block, member));
           continue;
         }
         _ => continue,
@@ -404,7 +420,16 @@ impl<'a> Symbols<'a> {
             self.statics.insert((scope, name.clone()));
           }
           if is_number_name(key) {
-            shape.numbers.insert(name.clone(), NumberKey::Number);
+            shape.key_kinds.insert(name.clone(), KeyKind::Number);
+          }
+          if let ClassMember::ClassProp(prop) = member
+            && prop.type_ann.is_none()
+            && prop.value.is_none()
+            && !prop.declare
+            && !prop.is_abstract
+          {
+            let owner = if is_static { scope } else { instance };
+            self.inference.assigned_fields.insert((owner, name.clone()), scope);
           }
           shape.declare(name, Field::Class(block, member));
         }
@@ -648,6 +673,11 @@ impl<'a> Symbols<'a> {
             {
               self.function(block, scope, id, function, false);
             } else {
+              if matches!(item, ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_))) || ambient || var.declare {
+                // The type of such a variable does not depend on the code after it.
+                let index = self.inference.variables.len();
+                self.inference.exported_variables.insert(index);
+              }
               self.declarator(block, Some(scope), decl, variable_kind(var.kind, is_exported));
             }
           }
@@ -1293,7 +1323,15 @@ impl<'a> Symbols<'a> {
       value,
       kind,
     });
-    let names = variable_names(pat);
+    if let Value::Parameter {
+      place: Some((function, _)),
+      ..
+    } = value
+    {
+      let variables = &mut self.inference.parameter_variables;
+      variables.entry(function).or_default().push(index);
+    }
+    let mut names = variable_names(pat);
     for id in names.iter() {
       let binding = Binding::Variable(index);
       self.inference.bindings.entry(id.clone()).or_insert(binding);
@@ -1303,7 +1341,9 @@ impl<'a> Symbols<'a> {
         self.values.insert(key);
       }
     }
-    self.inference.variable_names.push(names);
+    // The patterns have types, too, see `PatternPart`.
+    names.extend(pattern_ids(pat));
+    self.inference.variable_names.push(names.into());
   }
 
   fn declarator(&mut self, block: usize, scope: Option<usize>, decl: &'a VarDeclarator, kind: VariableKind) {
@@ -1687,6 +1727,10 @@ fn member_path(mut expr: &Expr) -> Option<(&Ident, Vec<(&MemberProp, Span)>)> {
       }
       _ => return None,
     };
+    if member.prop.is_private_name() {
+      // Only the type of the object tells something about such a member.
+      return None;
+    }
     path.push((&member.prop, member.span));
     expr = &member.obj;
   }
@@ -1713,9 +1757,17 @@ enum Receiver {
   Other,
 }
 
+/// A constant enum in a namespace.
+struct ConstantEnum {
+  members: HashSet<Atom>,
+  name: Atom,
+  span: Span,
+}
+
 /// The constant enums of a file.
 #[derive(Default)]
 struct ConstantEnums {
+  declarations: Vec<ConstantEnum>,
   ids: HashSet<Id>,
   /// The names of all of their members.
   members: HashSet<Atom>,
@@ -1728,6 +1780,11 @@ impl Visit for ConstantEnums {
     if decl.is_const {
       self.ids.insert(decl.id.to_id());
       self.members.extend(decl.members.iter().map(enum_member_name));
+      self.declarations.push(ConstantEnum {
+        members: decl.members.iter().map(enum_member_name).collect(),
+        name: decl.id.sym.clone(),
+        span: decl.id.span,
+      });
     }
   }
 }
@@ -1825,6 +1882,15 @@ fn find_ids(expr: &Expr) -> Vec<Id> {
   ids.0
 }
 
+/// The object that a member of a constant enum could belong to.
+enum Owner {
+  Enum(usize),
+  /// Something else, or `any`, which TypeScript reads at runtime, too.
+  Other,
+  /// The type of the object is not known.
+  Unknown,
+}
+
 /// Resolve member expressions while the original bindings and the namespace graph are still available.
 struct EnumUses<'s, 'a> {
   symbols: &'s mut Symbols<'a>,
@@ -1832,6 +1898,8 @@ struct EnumUses<'s, 'a> {
   constants: EnumConstants,
   enums: &'s ConstantEnums,
   block: usize,
+  /// The enums that the running program can read, because the type of an object is not known.
+  kept: HashSet<Span>,
 }
 
 impl<'a> EnumUses<'_, 'a> {
@@ -1851,27 +1919,64 @@ impl<'a> EnumUses<'_, 'a> {
   }
 
   /// The enum that the object of a member stands for.
-  fn owner(&mut self, member: &MemberExpr) -> Option<usize> {
+  fn owner(&mut self, member: &MemberExpr) -> Owner {
     if let Some((id, path)) = member_path(&member.obj) {
       match self.symbols.receiver_of(self.block, id, path.is_empty()) {
-        Receiver::Enum(scope) => return Some(scope),
+        Receiver::Enum(scope) => return Owner::Enum(scope),
         Receiver::Key(key) => {
           if let Some(target) = self.follow(key, path) {
             return match target {
-              Target::Namespace(scope) => self.symbols.const_enums.contains(&scope).then_some(scope),
-              _ => None,
+              Target::Namespace(scope) if self.symbols.const_enums.contains(&scope) => Owner::Enum(scope),
+              // The key is not known.
+              Target::Value => Owner::Unknown,
+              _ => Owner::Other,
             };
           }
         }
+        Receiver::Other if self.symbols.is_imported(self.block, id) => return Owner::Other,
         Receiver::Other => {}
       }
     }
     if !written_name(&member.prop).is_some_and(|name| self.enums.members.contains(&name)) {
-      return None;
+      return Owner::Other;
     }
-    let (block, object) = self.operand(&member.obj)?;
-    let scope = self.symbols.object_name(block, object)?;
-    self.symbols.const_enums.contains(&scope).then_some(scope)
+    let Some((block, object)) = self.operand(&member.obj) else {
+      return Owner::Other;
+    };
+    match self.symbols.type_of_object(block, object) {
+      Some(Type::Object(scope)) if self.symbols.const_enums.contains(&scope) => Owner::Enum(scope),
+      Some(_) => Owner::Other,
+      None => Owner::Unknown,
+    }
+  }
+
+  /// Keep the enums that an access of an object without a known type can name, so that the running program finds the member.
+  fn keep(&mut self, member: &MemberExpr) {
+    let Some(name) = written_name(&member.prop) else {
+      return;
+    };
+    let mut object = member.obj.unwrap_parens();
+    while let Expr::TsNonNull(TsNonNullExpr { expr, .. }) | Expr::TsSatisfies(TsSatisfiesExpr { expr, .. }) = object {
+      object = expr.unwrap_parens();
+    }
+    let owner = match object {
+      Expr::Member(member) => written_name(&member.prop),
+      Expr::OptChain(chain) => match &*chain.base {
+        OptChainBase::Member(member) => written_name(&member.prop),
+        OptChainBase::Call(_) => return,
+      },
+      Expr::SuperProp(SuperPropExpr {
+        prop: SuperProp::Ident(name),
+        ..
+      }) => Some(name.sym.clone()),
+      Expr::SuperProp(_) => None,
+      _ => return,
+    };
+    // Without the name of the enum, each one with this member is possible.
+    let is_possible =
+      |known: &&ConstantEnum| known.members.contains(&name) && owner.as_ref().is_none_or(|owner| *owner == known.name);
+    let enums = self.enums.declarations.iter().filter(is_possible);
+    self.kept.extend(enums.map(|known| known.span));
   }
 
   /// Follow the names from a namespace or an alias. The result is none if they lead to a value, of which only the type tells
@@ -1908,10 +2013,14 @@ impl Visit for EnumUses<'_, '_> {
   noop_visit_type!();
   fn visit_member_expr(&mut self, member: &MemberExpr) {
     member.visit_children_with(self);
-    if let Some(scope) = self.owner(member) {
-      let name = self.member_name(&member.prop);
-      let value = name.and_then(|name| self.symbols.enum_literal(scope, &name));
-      self.constants.record(member.span, value);
+    match self.owner(member) {
+      Owner::Enum(scope) => {
+        let name = self.member_name(&member.prop);
+        let value = name.and_then(|name| self.symbols.enum_literal(scope, &name));
+        self.constants.record(member.span, value);
+      }
+      Owner::Other => {}
+      Owner::Unknown => self.keep(member),
     }
   }
 
@@ -2096,9 +2205,11 @@ pub(crate) fn resolve_names(module: &Module, scope: ProgramScope, required: bool
       enums: &enums,
       constants,
       block: 0,
+      kept: HashSet::new(),
     };
     body.visit_with(&mut uses);
     constants = uses.constants;
+    constants.erased.retain(|span| !uses.kept.contains(span));
   }
   // A bare assignment may export a type. In a dotted expression the receiver can instead be a global value of the same name.
   let mut type_exports = HashSet::new();

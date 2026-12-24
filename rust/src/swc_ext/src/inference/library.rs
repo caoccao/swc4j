@@ -22,7 +22,9 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::declarations::{Base, Field, Kind, MappedKeys, NumberKey, Property, Shape};
+use super::calls::CallSite;
+use super::contexts::Call;
+use super::declarations::{Base, Field, KeyKind, Kind, MappedKeys, Property, Shape};
 use super::expressions::Context;
 use super::library_types::global;
 use super::lists::Tail;
@@ -134,33 +136,44 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  pub(super) fn call_global(
-    &mut self,
-    block: usize,
-    name: &str,
-    call: &'a CallExpr,
-    context: &Context,
-  ) -> Option<Type> {
-    let args = call.args.as_slice();
+  pub(super) fn call_global(&mut self, block: usize, name: &str, call: Call<'a>, context: &Context) -> Option<Type> {
+    let args = call.args;
     if name == "Array"
       || name.starts_with("Intl.") && super::library_declarations::is_declared(&format!("{name}Constructor"))
     {
-      return self.new_global(block, name, args, call.type_args.as_deref());
+      return self.new_global(block, name, args, call.type_args, context);
     }
     if args.iter().any(|arg| arg.spread.is_some()) {
       return None;
     }
     if name == "Promise.resolve" {
-      let value = match (call.type_args.as_deref(), args) {
+      let value = match (call.type_args, args) {
         (Some(types), _) => self.type_of(block, types.params.first()?),
         (None, []) => Some(Type::fixed(Literal::Void)),
-        (None, [arg]) => self.expression_type(block, &arg.expr).map(Type::widen),
+        (None, [arg]) => match self
+          .expected_arguments_of(context, &["Promise", "PromiseLike"])
+          .as_deref()
+        {
+          // The place for the promise can keep a literal type.
+          Some([Some(expected)]) => {
+            let expected = expected.clone();
+            let ty = self.initializer(block, &arg.expr, Some(Some(expected.clone())));
+            ty.map(|ty| {
+              if self.is_literal_of(&ty, &expected) {
+                ty.fix()
+              } else {
+                ty.widen()
+              }
+            })
+          }
+          _ => self.expression_type(block, &arg.expr).map(Type::widen),
+        },
         _ => return None,
       };
       let value = value.and_then(|ty| self.awaited_type(&ty));
       return self.library_type(&"Promise".into(), &[value]);
     }
-    if let Some(type_args) = &call.type_args {
+    if let Some(type_args) = call.type_args {
       return match (name, type_args.params.as_slice()) {
         ("Array.from" | "Array.of" | "Object.values", [element]) | ("Array.from", [_, element]) => {
           let element = self.type_of(block, element);
@@ -285,10 +298,11 @@ impl<'a> Symbols<'a> {
         continue;
       }
       if declared.is_none() && shape.names.contains_key(name) {
-        declared = Some(match shape.numbers.get(name) {
-          Some(NumberKey::Both) => true,
-          Some(NumberKey::Number) => is_number,
-          Some(NumberKey::Unclear) => return None,
+        declared = Some(match shape.key_kinds.get(name) {
+          Some(KeyKind::Both) => true,
+          Some(KeyKind::Number) => is_number,
+          Some(KeyKind::Member { is_number: true, .. }) => is_number,
+          Some(KeyKind::Member { .. } | KeyKind::Unclear) => return None,
           None => !is_number,
         });
       }
@@ -410,8 +424,8 @@ impl<'a> Symbols<'a> {
   }
 
   /// A call of a method of an array, a tuple, a map or a set.
-  pub(super) fn call_method(&mut self, block: usize, list: usize, name: &str, call: &'a CallExpr) -> Option<Type> {
-    let args = call.args.as_slice();
+  pub(super) fn call_method(&mut self, block: usize, list: usize, name: &str, call: Call<'a>) -> Option<Type> {
+    let args = call.args;
     if args.iter().any(|arg| arg.spread.is_some()) && !matches!(name, "add" | "concat" | "push" | "unshift") {
       return None;
     }
@@ -631,12 +645,20 @@ impl<'a> Symbols<'a> {
 
   /// The type of the elements for which a callback returns a truthy value.
   fn selected_type(&mut self, block: usize, callback: &'a Expr, element: Option<Type>) -> Option<Type> {
-    let function = match self.expression_type(block, callback)? {
-      Type::Function(function) => function,
-      // Such a function is no type guard, e.g. `Boolean`.
-      Type::Global(_) => return element,
+    let ty = self.expression_type(block, callback)?;
+    let function = match self.signatures_of(&ty, SignatureKind::Call)?.as_slice() {
+      [function] => *function,
       _ => return None,
     };
+    if self.inference.functions[function].type_params.is_some() {
+      // Such a function is no type guard, e.g. `Boolean`.
+      let annotation = self.inference.functions[function].annotation;
+      return if annotation.is_some_and(TsType::is_ts_type_predicate) {
+        None
+      } else {
+        element
+      };
+    }
     if self.inference.functions[function].params.is_empty() {
       return element;
     }
@@ -646,7 +668,11 @@ impl<'a> Symbols<'a> {
     self.give_arguments(function, &[param.clone(), Some(Type::Number), Some(list)]);
     let (_, selected) = self.tested_parameter(function, 0)?;
     match (selected, &element) {
-      (Some(selected), Some(_)) => self.narrow_to(param, selected, true),
+      // The type of the guard counts if an element can have it.
+      (Some(selected), Some(_)) => match self.is_assignable(&selected, &param?)? {
+        true => Some(selected),
+        false => element,
+      },
       // Values of an unknown type can only be equal to a single literal.
       (Some(selected), None) => Some(selected).filter(Type::is_unit),
       (None, _) => element,
@@ -675,6 +701,7 @@ impl<'a> Symbols<'a> {
     name: &str,
     args: &'a [ExprOrSpread],
     type_args: Option<&'a TsTypeParamInstantiation>,
+    context: &Context,
   ) -> Option<Type> {
     let types = type_args.map(|args| args.params.iter().map(|ty| self.type_of(block, ty)).collect::<Vec<_>>());
     match (name, types.as_deref(), args) {
@@ -709,7 +736,12 @@ impl<'a> Symbols<'a> {
       ("Map", Some([key, value]), _) => Some(self.map_type(key.clone(), value.clone())),
       ("Map" | "WeakMap", None, [ExprOrSpread { spread: None, expr }]) => {
         // Both constructors give array literals a context of key-value pairs.
-        let entry = self.shape(Shape::tuple([Some(Type::Any), Some(Type::Any)]));
+        let expected = self.expected_arguments_of(context, &["Map", "ReadonlyMap", "WeakMap"]);
+        let entry = match expected.as_deref() {
+          Some([key, value]) => [key.clone(), value.clone()].map(|ty| Some(ty.unwrap_or(Type::Any))),
+          _ => [Some(Type::Any), Some(Type::Any)],
+        };
+        let entry = self.shape(Shape::tuple(entry));
         let expected = self.shape(Shape::array(Some(entry)));
         let entries = self.initializer(block, expr, Some(Some(expected)))?;
         // The optional overload infers from the arrays in a nullable union. An empty iterable still selects the iterable overload.
@@ -741,7 +773,13 @@ impl<'a> Symbols<'a> {
       ("Set", None, []) => Some(self.shape(Shape::set(Some(Type::Unknown)))),
       ("Set", Some([element]), _) => Some(self.shape(Shape::set(element.clone()))),
       ("Set" | "WeakSet", None, [ExprOrSpread { spread: None, expr }]) => {
-        let items = self.expression_type(block, expr)?.without_nullish();
+        // The first argument of `Iterable` is also the type of the elements.
+        let expected = self.expected_arguments_of(context, &["Iterable", "ReadonlySet", "Set", "WeakSet"]);
+        let expected = match expected.as_ref().and_then(|args| args.first()) {
+          Some(Some(element)) => Some(Some(self.shape(Shape::array(Some(element.clone()))))),
+          _ => None,
+        };
+        let items = self.initializer(block, expr, expected)?.without_nullish();
         let element = if items.is_never() {
           Some(if name == "WeakSet" {
             Type::NonPrimitive
@@ -760,8 +798,20 @@ impl<'a> Symbols<'a> {
           Some(self.shape(Shape::set(element)))
         }
       }
-      _ => self.library_instance(block, name, args, types.as_deref()),
+      _ => self.library_instance(block, name, args, types.as_deref(), context),
     }
+  }
+
+  /// The type arguments that the place of a value asks for, if it is one for a type of the library with one of these names.
+  fn expected_arguments_of(&mut self, context: &Context, names: &[&str]) -> Option<Vec<Option<Type>>> {
+    let expected = self.with_constraints(context.expected.as_ref()?.as_ref()?)?;
+    expected.members().iter().find_map(|ty| {
+      let library = match ty.plain() {
+        Type::Library(library) => library.clone(),
+        ty => self.collection_type(ty)?,
+      };
+      names.contains(&library.name.as_str()).then(|| library.args.clone())
+    })
   }
 
   /// A tuple slot can already have the common type of all the candidates, including a union.
@@ -786,6 +836,7 @@ impl<'a> Symbols<'a> {
     name: &str,
     args: &'a [ExprOrSpread],
     types: Option<&[Option<Type>]>,
+    context: &Context,
   ) -> Option<Type> {
     let signatures = self.signatures_of(&Type::Global(name.into()), SignatureKind::Construct)?;
     for function in signatures {
@@ -800,17 +851,21 @@ impl<'a> Symbols<'a> {
       {
         continue;
       }
-      let scope = if let Some(params) = signature.type_params {
+      let scope = if let Some(type_params) = signature.type_params {
         let inferred;
         let types = match types {
           Some(types) => types,
           None => {
-            inferred =
-              self.constructor_arguments(block, Some(args), signature.block, signature.params.clone(), params)?;
+            let site = CallSite {
+              result: context.expected.clone().flatten(),
+              ..CallSite::new(block, args)
+            };
+            let params = signature.params.clone();
+            inferred = self.constructor_arguments(&site, signature.block, params, signature.annotation, type_params)?;
             &inferred
           }
         };
-        self.apply(signature.block, params, types)
+        self.apply(signature.block, type_params, types)
       } else {
         if types.is_some() {
           continue;
