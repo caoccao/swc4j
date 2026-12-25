@@ -3165,11 +3165,6 @@ fn test_constant_enums_of_unknown_objects() {
       "const Reflect = 1, globalThis = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
       "try {\n    Object.defineProperty(N, \"E\", {",
     ),
-    // The code of the class itself can already read the property.
-    (
-      "class N { static x = f(this) } namespace N { export const enum E { A = 1 } }",
-      "class N {\n  static{\n    Reflect.defineProperty(this, \"E\", {",
-    ),
     // Two names of an enum have the same object.
     (
       "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N); o.F.A;",
@@ -3200,6 +3195,102 @@ fn test_constant_enums_of_unknown_objects() {
     let is_hidden = js.contains("Reflect.defineProperty");
     assert!(js.contains("o.E.A;") && !is_hidden, "{code}\n{js}");
   }
+}
+
+/// A hidden property could change what the program sees: a name that every object has, a member of a base class, or a class
+/// whose own code runs before its namespace. A list has these enums, and only the reads that can find them look there.
+#[test]
+fn test_constant_enums_that_no_property_can_have() {
+  let run = |code: &str| {
+    let code = format!("declare const o: Missing, k: Missing, f: Missing; {code} export {{}};");
+    let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+    assert!(!js.starts_with("error"), "{js}");
+    js
+  };
+  let entry = |owner: &str, name: &str, values: &str| {
+    format!("_constants = {{\n  owner: {owner},\n  name: \"{name}\",\n  values: {values},\n  next: _constants\n}};")
+  };
+  let without_spaces = |js: &str| js.split_whitespace().collect::<Vec<_>>().join(" ");
+  let values = "{ __proto__: null, A: 42 }";
+  for (code, owner, name) in [
+    // Every function has the first names, and every object has the others.
+    ("function N() {} namespace N { ENUM(name) }", "N", "name"),
+    ("function N() {} namespace N { ENUM(length) }", "N", "length"),
+    ("class N {} namespace N { ENUM(call) }", "N", "call"),
+    ("namespace N { ENUM(toString) }", "N", "toString"),
+    ("namespace N { ENUM(constructor) }", "N", "constructor"),
+    // The base class has the member, or it is not known.
+    (
+      "class Base { static E = { A: 9 } } class N extends Base {} namespace N { ENUM(E) }",
+      "N",
+      "E",
+    ),
+    ("class N extends f {} namespace N { ENUM(E) }", "N", "E"),
+  ] {
+    let member = format!("export const enum {name} {{ A = 42 }} export const t = 0");
+    let code = code.replace(&format!("ENUM({name})"), &member);
+    let js = run(&format!(
+      "{code} f(N); o.{name}.A; o[k].A; o?.{name}.A; o.n.{name}['A'];"
+    ));
+    let text = without_spaces(&js);
+    let expected = without_spaces(&entry(owner, name, values));
+    assert!(text.contains(&expected), "{code}\n{js}");
+    assert!(!js.contains(&format!("(N, \"{name}\"")), "{code}\n{js}");
+    for expected in [
+      format!("\n_withConstants(o, \"{name}\", \"A\").{name}.A;\n"),
+      "\n_withConstants(o, void 0, \"A\")[k].A;\n".into(),
+      format!("\n_withConstants(o, \"{name}\", \"A\")?.{name}.A;\n"),
+      format!("\n_withConstants(o.n, \"{name}\", \"A\").{name}['A'];\n"),
+    ] {
+      assert!(js.contains(&expected), "{code} {expected}\n{js}");
+    }
+    // Reads with other names stay the same, and so does the file if nothing else reads the enum.
+    let js = run(&format!("{code} f(N); o.{name}.B; o.other.A;"));
+    assert!(js.contains(&format!("\no.{name}.B;\no.other.A;\n")), "{js}");
+    assert!(
+      !js.contains("_constants") && !js.contains("Reflect.defineProperty"),
+      "{js}"
+    );
+  }
+  // The code of the class uses the list, and its keys are the same as before. All other code can use the property.
+  let js = run("class N { static x = f(this) } namespace N { export const enum E { A = 42 } } o.E.A;");
+  let text = without_spaces(&js);
+  assert!(text.contains(&without_spaces(&entry("this", "E", "_enum"))), "{js}");
+  assert!(
+    text.contains(&format!("var _enum = {values}; class N {{ static{{ _constants =")),
+    "{js}"
+  );
+  assert!(
+    text.contains("} static x = f(this); } Reflect.defineProperty(N, \"E\", { __proto__: null, value: _enum,"),
+    "{js}"
+  );
+  assert!(js.contains("\n_withConstants(o, \"E\", \"A\").E.A;\n"), "{js}");
+  // The names of the program stay free.
+  let js = run(
+    "const _withConstants = 1, _constants = 2, _enum = 3; function N() {} namespace N { export const enum name { A = 42 } export const t = 0 } f(N); o.name.A;",
+  );
+  assert!(js.contains("_constants1 = {\n  owner: N,"), "{js}");
+  assert!(js.contains("\n_withConstants1(o, \"name\", \"A\").name.A;\n"), "{js}");
+}
+
+/// Each namespace uses the same values, so the output grows with the source and not with the pairs of enums and namespaces.
+#[test]
+fn test_constant_enums_with_shared_values() {
+  let run = |count: usize| {
+    let names: String = (0..count).map(|index| format!("A{index} = {index}, ")).collect();
+    let namespaces: String = (0..count)
+      .map(|index| format!("namespace N{index} {{ export import F = N.E; export const t = 0 }} f(N{index}); "))
+      .collect();
+    let reads: String = (0..count).map(|index| format!("o.F.A{index}; ")).collect();
+    let code = format!(
+      "declare const o: Missing, f: Missing; namespace N {{ export const enum E {{ {names} }} export const t = 0 }} {namespaces} {reads} export {{}};"
+    );
+    transpile("a.ts", MediaType::TypeScript, &code, Default::default())
+  };
+  let js = run(64);
+  assert_eq!(64, js.matches("value: _enum,").count(), "{js}");
+  assert_eq!(1, js.matches("A63: 63").count(), "{js}");
+  assert!(run(128).len() < js.len() * 5 / 2, "{}", js.len());
 }
 
 /// Each read only looks at the enums with its names, also if only the running program knows the name of the enum.
@@ -11690,6 +11781,281 @@ fn test_legacy_decorator_metadata_of_generic_aliases() {
   for (constraint, aliases) in rows {
     for (alias, expected) in *aliases {
       let types = "type Id<T> = T; type Cond<T> = T extends string ? 1 : 2;";
+      let js = legacy_metadata(&format!(
+        "{types} type A<T {constraint}> = {alias}; class C {{ @d a: A<any>; }}"
+      ));
+      let expected = format!("_ts_metadata(\"design:type\", {expected})");
+      assert!(js.contains(&expected), "{constraint} | {alias} | {expected}\n{js}");
+    }
+  }
+}
+
+/// What an alias has if its type parameter only has a constraint. The rules of TypeScript for its utilities, conditions and
+/// members decide, and not the type arguments.
+#[test]
+fn test_legacy_decorator_metadata_of_constrained_aliases() {
+  let rows: &[(&str, &[(&str, &str)])] = &[
+    (
+      "",
+      &[
+        (r#"Pick<{a:1,b:"x"},T&"a">["a"&T]"#, "Number"),
+        ("Exclude<NonNullable<T>,any>", "void 0"),
+        (r#"((x:T)=>void) extends ((x:never)=>void)?1:"x""#, "Number"),
+        ("Extract<[T],T>", "Object"),
+        ("NonNullable<T> extends any?string[]:never", "Object"),
+        ("Exclude<T[],T|number>", "Object"),
+        ("Exclude<T|null,T>", "void 0"),
+      ],
+    ),
+    (
+      "extends string",
+      &[
+        ("Exclude<T[],T>", "Object"),
+        ("ReturnType<T&(()=>string)>", "String"),
+        ("T extends number?string[]:never", "Object"),
+        (r#"NonNullable<T> extends T|number?1:"x""#, "Number"),
+        ("NonNullable<T> extends (infer U)[]?string[]:never", "Object"),
+        ("T&string extends never?T:never", "void 0"),
+        ("Extract<NonNullable<T>,object>", "void 0"),
+      ],
+    ),
+    (
+      "extends number",
+      &[
+        (r#"Extract<T["x"&keyof T],unknown>"#, "Object"),
+        ("[T] extends [string]?T:never", "void 0"),
+        ("NonNullable<T> extends number?T:string", "Number"),
+        ("Exclude<T,unknown>", "void 0"),
+        (r#"Exclude<T["x"&keyof T],object>"#, "Object"),
+        ("ReturnType<T&(()=>T)>", "Number"),
+        ("NonNullable<T> extends T?any:number", "void 0"),
+      ],
+    ),
+    (
+      "extends string[]",
+      &[
+        ("T extends any?never:T", "void 0"),
+        ("Exclude<[T],T|number>", "Object"),
+        ("T extends {x:infer U,y:infer U extends string}?U:never", "String"),
+        (r#"Extract<T|null,"a">"#, "String"),
+        ("T extends object?string[]:never", "Object"),
+        (r#"{a:T} extends {a:unknown}?1:"x""#, "Number"),
+        ("T&string extends unknown?string[]:never", "Object"),
+      ],
+    ),
+    (
+      "extends {x:number}",
+      &[
+        ("Extract<NonNullable<T>,number>", "Number"),
+        ("T extends (infer U)[]?string[]:never", "Object"),
+        (r#"T[] extends unknown[]?1:"x""#, "Number"),
+        ("Extract<Extract<T,string>,number>", "void 0"),
+        ("Extract<T&string,object>", "void 0"),
+        ("T&string extends {x:infer U}?string[]:never", "Object"),
+        ("NonNullable<T> extends T|number?string[]:never", "Object"),
+      ],
+    ),
+    (
+      "extends object",
+      &[
+        ("Extract<T|null,number>", "void 0"),
+        (r#"Extract<NonNullable<T>,"a">"#, "void 0"),
+        ("T&string extends T|number?string[]:never", "Object"),
+        ("NonNullable<T> extends null|undefined?string[]:never", "Object"),
+        (r#"NonNullable<T> extends null|undefined?1:"x""#, "String"),
+        ("NonNullable<T> extends never?T:never", "void 0"),
+        (r#"NonNullable<T> extends "a"?string[]:never"#, "Object"),
+      ],
+    ),
+    (
+      "extends unknown",
+      &[
+        ("T extends never?string[]:never", "Object"),
+        ("{[K in keyof T]:()=>T}[keyof T]", "Object"),
+        ("{[K in keyof T]:string[]}[keyof T]", "Object"),
+        (r#"Extract<T["x"&keyof T],"a">"#, "String"),
+        ("Extract<T&string,number>", "void 0"),
+        ("Exclude<T|null,T|number>", "void 0"),
+        (r#"T extends "a"?any:number"#, "void 0"),
+      ],
+    ),
+    (
+      r#"extends "a"|"b""#,
+      &[
+        (r#"NonNullable<T> extends T?1:"x""#, "Number"),
+        ("T&string extends number?1:any", "void 0"),
+        ("Exclude<NonNullable<T>,T|number>", "void 0"),
+        ("Extract<T|null,string>", "String"),
+        ("Exclude<Extract<T,string>,string>", "void 0"),
+        ("T extends string?string[]:never", "Object"),
+        (r#"T&string extends unknown?1:"x""#, "Number"),
+      ],
+    ),
+    (
+      r#"extends 1|"a""#,
+      &[
+        (r#"NonNullable<T> extends "a"?T:string"#, "String"),
+        ("NonNullable<T> extends object?string[]:never", "Object"),
+        (r#"NonNullable<T> extends object?1:"x""#, "String"),
+        ("NonNullable<T> extends number?any:number", "void 0"),
+        ("NonNullable<T> extends number?T:never", "Number"),
+        ("NonNullable<T> extends string?1:any", "void 0"),
+        ("NonNullable<T> extends string?never:T", "Number"),
+      ],
+    ),
+    (
+      "extends null|string",
+      &[
+        ("Exclude<T|null,any>", "void 0"),
+        ("T extends [infer V extends number]?V:never", "Number"),
+        ("T extends unknown?string[]:never", "Object"),
+        ("Exclude<NonNullable<T>,object>", "void 0"),
+        (r#"Extract<T["x"&keyof T],number>"#, "Number"),
+        ("Exclude<Extract<T,string>,unknown>", "void 0"),
+        ("T[number&keyof T]", "Object"),
+      ],
+    ),
+    (
+      "extends null|number",
+      &[
+        ("T extends object?T:never", "void 0"),
+        ("keyof T&string", "String"),
+        (r#"T["x"&keyof T]"#, "Object"),
+        ("NonNullable<T> extends number?string[]:never", "Object"),
+        (r#"Extract<T["x"&keyof T],any>"#, "Object"),
+        ("Exclude<T,T|number>", "void 0"),
+        ("Extract<string|number,T>", "Number"),
+      ],
+    ),
+    (
+      "extends boolean",
+      &[
+        ("Exclude<T|null,unknown>", "void 0"),
+        ("T extends string[]?T[number]:never", "String"),
+        ("T&string extends T?string[]:never", "Object"),
+        ("{[K in keyof T]-?:number}[keyof T]", "Number"),
+        ("Extract<NonNullable<T>,string>", "void 0"),
+        ("NonNullable<T> extends number?1:any", "void 0"),
+        ("NonNullable<T> extends (infer U)[]?T:string", "String"),
+      ],
+    ),
+    (
+      "extends ()=>string",
+      &[
+        ("T&(string|undefined)", "String"),
+        ("Two<string,T>", "String"),
+        ("T extends unknown?T[]:never", "Object"),
+        ("T extends null|undefined?string[]:never", "Object"),
+        (r#"Extract<T["x"&keyof T],T>"#, "Object"),
+        ("T extends infer U extends string?U:never", "String"),
+        ("T extends null|undefined?T:never", "void 0"),
+      ],
+    ),
+    (
+      "extends keyof {a:1}",
+      &[
+        ("NonNullable<T> extends null|undefined?1:any", "void 0"),
+        ("T&string extends never?1:any", "void 0"),
+        ("NonNullable<T> extends string?any:number", "void 0"),
+        ("T&string extends string?string[]:never", "Object"),
+        (r#"T&string extends null|undefined?1:"x""#, "String"),
+        ("unknown extends T?unknown:never", "String"),
+        ("Extract<T|null,T>", "String"),
+      ],
+    ),
+    (
+      "extends any",
+      &[
+        ("Exclude<Extract<T,string>,any>", "void 0"),
+        ("T extends T?string[]:never", "Object"),
+        (r#"T extends Set<infer U extends string>?U:"a""#, "String"),
+        (r#"Extract<T["x"&keyof T],T|number>"#, "Object"),
+        ("T extends T|number?string[]:never", "Object"),
+        ("Exclude<T&string,unknown>", "void 0"),
+        ("T extends string?1:any", "void 0"),
+      ],
+    ),
+    (
+      "extends string|number",
+      &[
+        ("ReturnType<(()=>string)&T>", "String"),
+        ("Exclude<T,any>", "void 0"),
+        (r#"T extends "a"?1:any"#, "void 0"),
+        ("Extract<T|null,object>", "void 0"),
+        (r#"Exclude<T["x"&keyof T],T|number>"#, "Object"),
+        ("Extract<T[],T|number>", "Object"),
+        ("NonNullable<T> extends {x:infer U}?string[]:never", "Object"),
+      ],
+    ),
+    (
+      "extends undefined",
+      &[
+        ("Mx<T>[keyof T]", "Object"),
+        ("Extract<any,T>", "void 0"),
+        ("Exclude<[T],T>", "Object"),
+        (r#"T extends string?(T extends "x"?1:"x"):never"#, "Object"),
+        ("Extract<1,T>", "void 0"),
+        ("1 extends T?1:never", "void 0"),
+        (r#"1 extends T?1:"x""#, "String"),
+      ],
+    ),
+    (
+      "extends [string,number]",
+      &[
+        (r#"If<T extends string?true:false,1,"x">"#, "String"),
+        ("Exclude<NonNullable<T>,T>", "void 0"),
+        ("T extends unknown?never:T", "void 0"),
+        ("T extends {x:infer U}?string[]:never", "Object"),
+        ("Exclude<T&string,any>", "void 0"),
+        ("T&string extends object?string[]:never", "Object"),
+        ("T&string extends null|undefined?string[]:never", "Object"),
+      ],
+    ),
+    (
+      "extends symbol|bigint",
+      &[
+        ("string|number extends T?string|number:never", "void 0"),
+        ("Extract<T[],T>", "Object"),
+        (r#"Extract<T["x"&keyof T],string>"#, "String"),
+        ("Extract<T,object>", "void 0"),
+        ("NonNullable<T> extends never?T:string", "String"),
+        ("NonNullable<T> extends (infer U)[]?1:any", "void 0"),
+        (r#"NonNullable<T> extends (infer U)[]?1:"x""#, "String"),
+      ],
+    ),
+    (
+      "extends Record<string,number>",
+      &[
+        ("T extends `a${infer U}`?U:never", "String"),
+        ("T extends {x:infer V extends string}?V:never", "String"),
+        ("Exclude<T&string,T|number>", "void 0"),
+        ("T extends {x:infer U}?1:any", "void 0"),
+        ("T extends unknown?[T]:never", "Object"),
+        ("Exclude<Extract<T,string>,T|number>", "void 0"),
+        (r#"T extends {x:infer U}?1:"x""#, "String"),
+      ],
+    ),
+    (
+      "extends {x?:string}",
+      &[
+        (r#"{a:T} extends {b:unknown}?1:"x""#, "String"),
+        (r#"Extract<T["x"&keyof T],object>"#, "void 0"),
+        ("ReturnType<T&(()=>1|2)>", "Number"),
+        ("Exclude<any,T>", "void 0"),
+        ("Exclude<T&string,string>", "void 0"),
+        ("NonNullable<T> extends never?string[]:never", "Object"),
+        ("T&string extends never?string[]:never", "Object"),
+      ],
+    ),
+  ];
+  for (constraint, aliases) in rows {
+    for (alias, expected) in *aliases {
+      let types = concat!(
+        "type Id<A> = A; type Cond<A> = A extends string ? 1 : 2; type Two<A, B> = A extends B ? A : never; ",
+        "type Un<A> = A extends (infer U)[] ? U : A; type Rec<A> = A extends [infer H, ...infer R] ? H | Rec<R> : never; ",
+        "type Mx<A> = { [K in keyof A]: A[K] extends string ? 1 : \"x\" }; type If<C, A, B> = C extends true ? A : B; ",
+        "type Df<A = string> = A; declare const N1: number;",
+      );
       let js = legacy_metadata(&format!(
         "{types} type A<T {constraint}> = {alias}; class C {{ @d a: A<any>; }}"
       ));

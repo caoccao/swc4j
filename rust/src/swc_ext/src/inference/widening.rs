@@ -23,7 +23,6 @@ use swc_atoms::Atom;
 
 use super::arguments::is_key_type;
 use super::declarations::{Field, Relation};
-use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 
@@ -243,7 +242,8 @@ impl<'a> Symbols<'a> {
         _ => None,
       });
       let functions: Vec<_> = functions.collect();
-      if functions.is_empty() {
+      if functions.is_empty() || functions == first {
+        // Two places can have the same candidate, which TypeScript only keeps once.
         continue;
       }
       compared.extend(functions.iter().copied());
@@ -299,48 +299,6 @@ impl<'a> Symbols<'a> {
         symbols.mark_compared(&types, is_call);
         Some(())
       });
-    }
-  }
-
-  /// A comparison with a function type needs the results of the functions in a type, unless every result is possible.
-  pub(super) fn compare_results(&mut self, ty: &Type, target: &Type) {
-    for ty in ty.members() {
-      if let Type::Function(function) = ty {
-        let Some(signatures) = self.signatures_of(&target.without_nullish(), SignatureKind::Call) else {
-          continue;
-        };
-        for signature in signatures {
-          let result = self.return_type(signature);
-          if !result.is_some_and(|result| result.is_any() || result.is_same(&Type::fixed(Literal::Void))) {
-            self.mark_compared_function(*function, None);
-          }
-        }
-        continue;
-      }
-      let shape = self
-        .literal_scope(ty)
-        .and_then(|scope| self.inference.shapes.get(&scope));
-      let Some(shape) = shape.filter(|shape| !shape.is_list()) else {
-        continue;
-      };
-      let members = shape.names.iter().filter_map(|(name, field)| match field {
-        Field::Known(Some(ty)) => Some((name.clone(), ty.clone())),
-        _ => None,
-      });
-      for (name, ty) in members.collect::<Vec<_>>() {
-        if ty
-          .members()
-          .iter()
-          .any(|ty| matches!(ty, Type::Function(_) | Type::Object(_)))
-          && let Type::Object(_) = target
-          && let Some(target) = self.member(target, &name)
-        {
-          self.nested(|symbols| {
-            symbols.compare_results(&ty, &target);
-            Some(())
-          });
-        }
-      }
     }
   }
 
@@ -417,7 +375,8 @@ impl<'a> Symbols<'a> {
   /// e.g. a string for `T extends string`.
   pub(super) fn is_literal_of(&mut self, ty: &Type, expected: &Type) -> bool {
     let members = ty.members().to_vec();
-    !members.is_empty() && members.iter().all(|ty| self.keeps_literal(ty, expected))
+    let expected = self.without_barrier(expected.clone());
+    !members.is_empty() && members.iter().all(|ty| self.keeps_literal(ty, &expected))
   }
 
   fn keeps_literal(&mut self, ty: &Type, expected: &Type) -> bool {
@@ -437,20 +396,12 @@ impl<'a> Symbols<'a> {
         {
           return !matches!(ty, Type::Literal(value, _) if !value.is_string() && !value.is_number());
         }
-        constraint.is_some_and(|constraint| {
-          let has_kind = constraint
-            .members()
-            .iter()
-            .any(|constraint| match (ty, constraint.plain()) {
-              (Type::Literal(value, _), Type::BigInt) => matches!(value, Literal::BigInt(_)),
-              (Type::Literal(value, _), Type::Number | Type::Enum(_)) => value.is_number(),
-              (Type::Literal(value, _), Type::String) => value.is_string(),
-              (Type::Template(_), Type::String) => true,
-              (Type::Unique(_), Type::Symbol) => true,
-              _ => false,
-            });
-          has_kind || self.keeps_literal(ty, &constraint)
-        })
+        constraint.is_some_and(|constraint| self.is_literal_of_constraint(ty, &constraint))
+      }
+      (_, expected @ Type::Waiting(_)) if self.is_member_access(expected) => {
+        // The member of a type parameter keeps the literals that the constraint names.
+        let constraint = self.with_constraints(expected);
+        constraint.is_some_and(|constraint| self.is_literal_of_constraint(ty, &constraint))
       }
       (Type::Literal(a, _), Type::Literal(b, _)) => {
         std::mem::discriminant(a) == std::mem::discriminant(b) || a.is_number() && b.is_number()
@@ -462,6 +413,22 @@ impl<'a> Symbols<'a> {
       (Type::Unique(_), Type::Unique(_)) => true,
       _ => false,
     })
+  }
+
+  /// Whether a type parameter with this constraint keeps the type of a literal.
+  fn is_literal_of_constraint(&mut self, ty: &Type, constraint: &Type) -> bool {
+    let has_kind = constraint
+      .members()
+      .iter()
+      .any(|constraint| match (ty, constraint.plain()) {
+        (Type::Literal(value, _), Type::BigInt) => matches!(value, Literal::BigInt(_)),
+        (Type::Literal(value, _), Type::Number | Type::Enum(_)) => value.is_number(),
+        (Type::Literal(value, _), Type::String) => value.is_string(),
+        (Type::Template(_), Type::String) => true,
+        (Type::Unique(_), Type::Symbol) => true,
+        _ => false,
+      });
+    has_kind || self.keeps_literal(ty, constraint)
   }
 
   /// The type of a value with a single literal type that a function returns to a place. Several ones stay, but a variable

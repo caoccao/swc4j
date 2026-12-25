@@ -22,6 +22,7 @@
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
+use super::calls::passes_function;
 use super::contexts::Call;
 use super::declarations::{Base, Field, KeyKind, Kind, MappedKeys, Property, Shape};
 use super::expressions::Context;
@@ -29,8 +30,31 @@ use super::library_types::global;
 use super::lists::Tail;
 use super::overloads::CallSite;
 use super::signatures::SignatureKind;
+use super::substitution::WaitingValue;
 use super::types::{Literal, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
+
+/// The depths of `flat()` for an argument of this type. The library knows the ones up to 20. The type `number` can be all of
+/// them after the first step, and there is no end for any other number.
+fn depths(ty: &Type) -> Option<Vec<i8>> {
+  let any_depth = || Some((0..=20).collect());
+  let known = ty.without(Type::is_undefined);
+  if known.is_never() {
+    return any_depth();
+  }
+  let mut depths = vec![];
+  for ty in known.members() {
+    match ty {
+      Type::Literal(Literal::Number(value), _) if value.0.fract() == 0.0 && (-1.0..=20.0).contains(&value.0) => {
+        depths.push(value.0 as i8);
+      }
+      Type::Literal(Literal::Number(_), _) => depths.push(i8::MAX),
+      Type::Number => return any_depth(),
+      _ => return None,
+    }
+  }
+  Some(depths)
+}
 
 impl<'a> Symbols<'a> {
   /// A member of a global object, e.g. `Object.keys`.
@@ -464,14 +488,7 @@ impl<'a> Symbols<'a> {
         }
       }
       "findIndex" | "findLastIndex" | "indexOf" | "lastIndexOf" | "push" | "unshift" => Some(Type::Number),
-      "flat" => match first {
-        None | Some(Expr::Lit(Lit::Num(Number { value: 1.0, .. }))) => {
-          let element = self.element(&ty)?;
-          let element = self.flat_type(&element).map(Type::unchecked);
-          Some(self.shape(Shape::array(element)))
-        }
-        _ => None,
-      },
+      "flat" => self.flat_call(block, &ty, call),
       "forEach" => Some(Type::fixed(Literal::Void)),
       "join" | "toLocaleString" | "toString" => Some(Type::String),
       "keys" => self.library_type(&"ArrayIterator".into(), &[Some(Type::Number)]),
@@ -562,24 +579,64 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  /// The elements of the arrays in a type, and the other values themselves.
-  fn flat_type(&mut self, ty: &Type) -> Option<Type> {
-    let types: Vec<_> = ty
-      .members()
+  /// The result of `flat()` for an array, or for one of several arrays.
+  pub(super) fn flat_call(&mut self, block: usize, ty: &Type, call: Call<'a>) -> Option<Type> {
+    if call.type_args.is_some() {
+      return None;
+    }
+    let depth = match call.args {
+      [] => Type::fixed(Literal::number(1.0)),
+      [ExprOrSpread { spread: None, expr }] => self.expression_type(block, expr)?,
+      _ => return None,
+    };
+    let element = self.flat_array(ty, &depth).map(Type::unchecked);
+    Some(self.shape(Shape::array(element)))
+  }
+
+  /// The type `FlatArray` of the library.
+  pub(super) fn flat_array(&mut self, ty: &Type, depth: &Type) -> Option<Type> {
+    self.flat_type(ty, &depths(depth)?)
+  }
+
+  /// The elements of the arrays in a type down to one of these depths, and the other values themselves. The type itself has the
+  /// depth -1.
+  pub(super) fn flat_type(&mut self, ty: &Type, depths: &[i8]) -> Option<Type> {
+    let deeper: Vec<_> = depths
       .iter()
-      .map(|ty| match ty.plain() {
-        Type::Object(scope) => {
-          let kind = self.inference.shapes.get(scope)?.kind;
-          match kind {
-            Kind::Array | Kind::Tuple => self.element(ty),
-            Kind::Object => Some(ty.clone()),
-            _ => None,
-          }
-        }
-        Type::Opaque(_) | Type::Other | Type::Parameter(_) | Type::Unknown => None,
-        _ => Some(ty.clone().unchecked()),
-      })
+      .filter(|depth| **depth >= 0)
+      .map(|depth| depth - 1)
       .collect();
+    if deeper.is_empty() {
+      return Some(ty.clone());
+    }
+    let mut types = vec![];
+    if deeper.len() < depths.len() {
+      types.push(Some(ty.clone()));
+    }
+    let list = self.shape(Shape {
+      is_readonly: true,
+      ..Shape::array(Some(Type::Unknown))
+    });
+    // The elements of all arrays belong together, so that the work does not grow with the depth.
+    let mut elements = vec![];
+    for member in ty.members() {
+      if member.is_any() {
+        return Some(Type::Any);
+      }
+      if !self.parameters_of(member).is_empty() && self.element(member).is_none() {
+        types.push(Some(
+          self.waiting_value(WaitingValue::Flat(member.clone(), depths.into())),
+        ));
+      } else if self.is_assignable(member, &list)? {
+        elements.push(self.element(member));
+      } else {
+        types.push(Some(member.clone().unchecked()));
+      }
+    }
+    if !elements.is_empty() {
+      let element = Type::union(elements)?;
+      types.push(self.nested(|symbols| symbols.flat_type(&element, &deeper)));
+    }
     Type::union(types)
   }
 
@@ -639,6 +696,8 @@ impl<'a> Symbols<'a> {
     let Call { args, type_args, .. } = call;
     let types = type_args.map(|args| args.params.iter().map(|ty| self.type_of(block, ty)).collect::<Vec<_>>());
     let known = match (name, types.as_deref(), args) {
+      // The signature decides about the results of functions.
+      ("Map" | "Set" | "WeakMap" | "WeakSet", None, [arg]) if passes_function(&arg.expr) => None,
       ("Array", Some([element]), _) => Some(self.shape(Shape::array(element.clone()))),
       ("Array", None, args) => {
         let mut types = vec![];
@@ -742,7 +801,7 @@ impl<'a> Symbols<'a> {
       result: context.expected.clone().flatten(),
       ..self.call_site(block, call)
     };
-    self.call_result(&site, &functions, &[])
+    self.call_result(&site, &functions)
   }
 
   /// The type arguments that the place of a value asks for, if it is one for a type of the library with one of these names.

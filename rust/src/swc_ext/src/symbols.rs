@@ -2007,8 +2007,8 @@ impl<'a> EnumUses<'_, 'a> {
           if let Some(target) = self.follow(key, path) {
             return match target {
               Target::Namespace(scope) if self.symbols.const_enums.contains(&scope) => Owner::Enum(scope),
-              // The key is not known.
-              Target::Value => Owner::Unknown,
+              // One of the keys can have several names, which can all lead to the same enum.
+              Target::Value => self.owner_by_type(member),
               _ => Owner::Other,
             };
           }
@@ -2017,6 +2017,10 @@ impl<'a> EnumUses<'_, 'a> {
         Receiver::Other => {}
       }
     }
+    self.owner_by_type(member)
+  }
+
+  fn owner_by_type(&mut self, member: &MemberExpr) -> Owner {
     if !written_name(&member.prop).is_some_and(|name| self.enums.members.contains(&name)) {
       return Owner::Other;
     }
@@ -2037,11 +2041,13 @@ impl<'a> EnumUses<'_, 'a> {
       // A namespace has no private names.
       && !owner.prop.is_private_name()
     {
-      match self.names_of(&owner.prop) {
-        Names::Known(enumeration) => self.unknown.add(Some(enumeration), name),
-        Names::None | Names::OneOf(_) => {}
-        Names::Unknown => self.unknown.add(None, name),
-      }
+      let enums = match self.names_of(&owner.prop) {
+        Names::Known(enumeration) => vec![enumeration],
+        Names::None => return,
+        Names::OneOf(names) => names,
+        Names::Unknown => vec![],
+      };
+      self.unknown.add(enums, owner, name);
     }
   }
 

@@ -179,11 +179,17 @@ impl<'a> Symbols<'a> {
   ) -> Vec<Option<Type>> {
     let scope = signature.block;
     let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
-    for param in &type_params.params {
-      let constraint = (scope, param.constraint.as_deref());
-      self.inference.call_constraints.insert(param.name.to_id(), constraint);
-    }
     let parameters = self.parameter_scope(scope, type_params);
+    for param in &type_params.params {
+      let constraint = param.constraint.as_deref();
+      // It can name the other type parameters, e.g. `U` in `T extends U[]`.
+      let is_dependent = constraint.is_some_and(|constraint| !used_names(constraint, &names).is_empty());
+      let block = if is_dependent { parameters } else { scope };
+      self
+        .inference
+        .call_constraints
+        .insert(param.name.to_id(), (block, constraint));
+    }
     let mut params = vec![];
     for (param, name) in type_params.params.iter().zip(&names) {
       let constraint = param.constraint.as_deref();
@@ -258,10 +264,9 @@ impl<'a> Symbols<'a> {
     });
     self.inference.open_params.extend(places);
     let mut found = Candidates::new(names.clone(), true);
-    let result = signature
-      .annotation
-      .and_then(|annotation| self.type_of(parameters, annotation));
-    found.returns_function = result.is_none_or(|ty| {
+    let written = self.written_results(signature, parameters);
+    found.returns_function = written.into_iter().any(|ty| {
+      let Some(ty) = ty else { return true };
       let signatures = |ty: &Type| match ty.plain() {
         Type::Function(_) | Type::Library(_) | Type::Object(_) | Type::Waiting(_) => {
           let signatures = [SignatureKind::Call, SignatureKind::Construct].map(|kind| self.signatures_of(ty, kind));
@@ -415,7 +420,6 @@ impl<'a> Symbols<'a> {
     {
       return Some(ty);
     }
-    self.compare_results(&ty, &constraint);
     if ty.is_any() || self.is_assignable(&ty, &constraint)? {
       return Some(ty);
     }
@@ -606,6 +610,7 @@ impl<'a> Symbols<'a> {
       }
       target => target,
     };
+    let target = target.map(|ty| self.without_barrier(ty));
     target.is_some_and(|target| self.has_generic_function(call, expr, &target))
   }
 
@@ -654,6 +659,7 @@ impl<'a> Symbols<'a> {
         self.infer_from_parts(call, expr, target.as_ref());
       }
     }
+    self.ask_places_of_call(call, place, false);
     call.found.top = Some(vec![]);
     let name = call.names[0].clone();
     let ty = self.rest_argument(
@@ -710,9 +716,7 @@ impl<'a> Symbols<'a> {
     if matches!(call.arg(index), Some(Argument::Expr(expr)) if !place.is_list && has_call(expr)) {
       self.update_open_parameters(call);
     }
-    if !place.is_list {
-      self.ask_places_of_call(call, place);
-    }
+    self.ask_places_of_call(call, place, true);
     call.found.top = Some(self.whole_names(call, place));
     if place.is_list {
       let args = call.site.args.clone();
@@ -734,8 +738,22 @@ impl<'a> Symbols<'a> {
       let ty = match arg {
         Argument::Element(ty) => ty,
         Argument::Expr(expr) => {
-          let ty = self.argument_value(block, expr, Some(Some(limit.clone())));
-          ty.map(|ty| if self.is_literal_of(&ty, &limit) { ty.fix() } else { ty })
+          // The place asks for both types.
+          let expected = if is_rest {
+            None
+          } else {
+            self.expected_argument(call, annotation, expr)
+          };
+          let expected = expected.and_then(|ty| self.limited_parameter_type(ty, &limit, false));
+          let expected = expected.unwrap_or_else(|| limit.clone());
+          let ty = self.argument_value(block, expr, Some(Some(expected.clone())));
+          ty.map(|ty| {
+            if self.is_literal_of(&ty, &expected) {
+              ty.fix()
+            } else {
+              ty
+            }
+          })
         }
         Argument::List(list) => list
           .and_then(|list| self.iteration(&list, false))
@@ -749,21 +767,7 @@ impl<'a> Symbols<'a> {
     let mut ty = match arg {
       Argument::Element(ty) => ty,
       Argument::Expr(expr) => {
-        // Some types need to know more than the name of a type parameter.
-        let expected = self.type_of(call.expected_scope, annotation);
-        let expected = expected.or_else(|| self.type_of(call.stand_ins, annotation));
-        let expected = expected.filter(|_| !uses_any(annotation, &call.unclear));
-        // The place of a call in an argument knows no elements of such a type.
-        let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
-        let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
-          Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
-          Some(_) => expected,
-          None => {
-            let scopes = [call.expected_scope, call.stand_ins];
-            let ty = self.open_annotation(call.own_scope, annotation, &call.names, &scopes, is_call);
-            ty.or(expected)
-          }
-        };
+        let expected = self.expected_argument(call, annotation, expr);
         let ty = self.argument_value(block, expr, Some(expected.clone()));
         if let (Some(value), Some(expected)) = (&ty, &expected)
           && !is_rest
@@ -809,8 +813,58 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Ask the place of a function in an argument what it says about the result.
-  fn ask_places_of_call(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
+  /// The type of the place for an argument while its call still looks for the type arguments.
+  fn expected_argument(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    annotation: &'a TsType,
+    expr: &'a Expr,
+  ) -> Option<Type> {
+    // Some types need to know more than the name of a type parameter.
+    let expected = self.type_of(call.expected_scope, annotation);
+    let expected = expected.or_else(|| self.type_of(call.stand_ins, annotation));
+    let expected = expected.filter(|_| !uses_any(annotation, &call.unclear));
+    // The place of a call in an argument knows no elements of such a type.
+    let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
+    let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
+      Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
+      Some(_) => expected,
+      None => {
+        let scopes = [call.expected_scope, call.stand_ins];
+        let ty = self.open_annotation(call.own_scope, annotation, &call.names, &scopes, is_call);
+        ty.or(expected)
+      }
+    };
+    expected.map(|ty| self.without_barrier(ty))
+  }
+
+  /// Ask the places of the functions in an argument, or in all arguments of a list, what they say about the results. The
+  /// first time, TypeScript skips the functions that need the types of their parameters.
+  fn ask_places_of_call(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>, is_complete: bool) {
+    if !place.is_list {
+      return self.ask_place_of_call(call, place, None, is_complete);
+    }
+    let count = call.site.args.len();
+    if !(place.index..count).any(|index| matches!(call.arg(index), Some(Argument::Expr(expr)) if has_result(expr))) {
+      return;
+    }
+    let Some(list) = self.type_of(call.own_scope, place.annotation) else {
+      return;
+    };
+    for index in place.index..count {
+      let target = self.expected_of_list(&list, index - place.index, count - place.index);
+      self.ask_place_of_call(call, &ArgumentPlace { index, ..*place }, Some(target), is_complete);
+    }
+  }
+
+  /// `element` is the type of the place if it is an element of a list.
+  fn ask_place_of_call(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    place: &ArgumentPlace<'a>,
+    element: Option<Option<Type>>,
+    is_complete: bool,
+  ) {
     let Some(Argument::Expr(expr)) = call.arg(place.index) else {
       return;
     };
@@ -827,21 +881,36 @@ impl<'a> Symbols<'a> {
         known.push((name.clone(), Some(ty)));
       }
     }
-    if !call.site.is_overload && known.is_empty() && !call.names.iter().any(is_known) {
+    let limit = &call.signature.params[place.param].limit;
+    let needs_place = call.site.is_overload || limit.is_some();
+    if !needs_place && known.is_empty() && !call.names.iter().any(is_known) {
       return;
     }
-    let mut target = self.type_of(call.own_scope, place.annotation);
+    let is_element = element.is_some();
+    let mut target = match element {
+      Some(target) => target,
+      None => self.type_of(call.own_scope, place.annotation),
+    };
+    target = target.map(|ty| self.without_barrier(ty));
     if target.is_none()
+      && !is_element
       && let Some(mapping) = self.mapping_of(call.own_scope, place.annotation, &call.names)
       && mapping.is_plain()
     {
       // The members of `Partial<T>` are the ones of `T`.
       target = Some(Type::Parameter(mapping.parameter));
     }
+    if let Some(limit) = limit {
+      // The place asks for both types.
+      target = match target {
+        Some(ty) if ty.as_parameter().is_none() => self.intersection([Some(ty), Some(limit.clone())]),
+        _ => Some(limit.clone()),
+      };
+    }
     // An earlier argument for the same type parameter can already be a function.
     let args = self.current_arguments(call, &[]);
     known.extend(call.names.iter().cloned().zip(args).filter(|(name, _)| is_known(name)));
-    if !call.site.is_overload {
+    if !needs_place {
       // Only the place of such an argument depends on the arguments before it.
       let is_open = |ty: &Type| {
         ty.as_parameter()
@@ -851,7 +920,7 @@ impl<'a> Symbols<'a> {
         return;
       }
     }
-    self.ask_places(call.site.block, expr, target.as_ref(), &known, true);
+    self.ask_places(call.site.block, expr, target.as_ref(), &known, is_complete);
   }
 
   /// The first time, a literal with functions still tells its other parts.
@@ -926,6 +995,8 @@ impl<'a> Symbols<'a> {
   /// function that something asks for, so that nothing after it counts.
   fn read_functions(&mut self, call: &mut CallInference<'_, 'a>, expr: &'a Expr, target: Option<&Type>) -> bool {
     let block = call.site.block;
+    let target = target.map(|ty| self.without_barrier(ty.clone()));
+    let target = target.as_ref();
     match expr {
       Expr::Array(array) => {
         for (index, element) in array.elems.iter().enumerate() {
@@ -1246,7 +1317,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The annotation of the elements of an array such as `T[]`, `readonly T[]` and `Array<T>`.
-  fn element_annotation(&mut self, scope: usize, annotation: &'a TsType) -> Option<&'a TsType> {
+  pub(super) fn element_annotation(&mut self, scope: usize, annotation: &'a TsType) -> Option<&'a TsType> {
     match annotation {
       TsType::TsArrayType(array) => Some(&array.elem_type),
       TsType::TsParenthesizedType(inner) => self.element_annotation(scope, &inner.type_ann),
@@ -1526,8 +1597,38 @@ impl<'a> Symbols<'a> {
     Some(candidate)
   }
 
+  /// The types that a function writes for its result, in which the type parameters stand for themselves.
+  fn written_results(&mut self, signature: &Signature<'a>, parameters: usize) -> Vec<Option<Type>> {
+    if signature.parts.is_empty() {
+      let annotation = signature.annotation;
+      return vec![annotation.and_then(|annotation| self.type_of(parameters, annotation))];
+    }
+    let parts = signature.parts.iter().map(|part| {
+      let part = self.inference.functions[*part].clone();
+      let scope = match part.type_params {
+        Some(params) => self.parameter_scope(part.block, params),
+        None => part.block,
+      };
+      self.type_of(scope, part.annotation?)
+    });
+    parts.collect()
+  }
+
   /// Whether the result of a function can be a type parameter itself.
   fn is_whole_result(&mut self, parameters: usize, signature: &Signature<'a>, name: &Id) -> bool {
+    if let (false, Some(params)) = (signature.parts.is_empty(), signature.type_params) {
+      // The result is the one of any of these functions, which have their own names for the type parameters.
+      let index = params.params.iter().position(|param| param.name.to_id() == *name);
+      return signature.parts.iter().any(|part| {
+        let part = self.inference.functions[*part].clone();
+        let Some(own) = part.type_params else { return false };
+        let Some(param) = index.and_then(|index| own.params.get(index)) else {
+          return false;
+        };
+        let scope = self.parameter_scope(part.block, own);
+        self.is_whole_result(scope, &part, &param.name.to_id())
+      });
+    }
     match (signature.annotation, signature.body) {
       (Some(annotation), _) => self.is_whole(parameters, annotation, name),
       (None, Some(body)) => {
@@ -1538,10 +1639,12 @@ impl<'a> Symbols<'a> {
           ty.members().iter().any(|ty| match ty {
             Type::Waiting(index) => match self.inference.waiting[*index].clone() {
               WaitingType::Annotation(block, annotation) => self.is_whole(block, annotation, name),
-              WaitingType::Value(WaitingValue::Accessed(..) | WaitingValue::Keys(_)) => false,
-              WaitingType::Value(WaitingValue::Awaited(ty) | WaitingValue::Intersection(ty, _)) => {
-                ty.as_parameter() == Some(name)
+              WaitingType::Value(WaitingValue::Accessed(..) | WaitingValue::Keys(_) | WaitingValue::Uninferred(_)) => {
+                false
               }
+              WaitingType::Value(
+                WaitingValue::Awaited(ty) | WaitingValue::Flat(ty, _) | WaitingValue::Intersection(ty, _),
+              ) => ty.as_parameter() == Some(name),
             },
             ty => ty.as_parameter() == Some(name),
           })
@@ -1612,7 +1715,7 @@ impl<'a> Symbols<'a> {
             self.is_whole(block, arg, id) && self.is_whole(scope, &alias.type_ann, &param.name.to_id())
           });
         }
-        matches!(name.sym.as_str(), "Awaited" | "Exclude" | "NoInfer" | "NonNullable")
+        matches!(name.sym.as_str(), "Awaited" | "Exclude" | "NonNullable")
           && self.is_unresolved(name)
           && self.is_global_type(block, &name.sym)
           && self.is_whole(block, &args[0], id)

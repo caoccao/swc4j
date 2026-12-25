@@ -138,7 +138,13 @@ impl<'a> Symbols<'a> {
       }
       return value;
     }
-    self.value(block, expr, context, literal)
+    let ty = self.value(block, expr, context, literal);
+    match expr {
+      Expr::Ident(_) | Expr::Member(_) | Expr::OptChain(_) | Expr::SuperProp(_) => {
+        ty.map(|ty| self.without_barrier(ty))
+      }
+      _ => ty,
+    }
   }
 
   fn value(
@@ -741,7 +747,7 @@ impl<'a> Symbols<'a> {
           result: context.expected.clone().flatten(),
           ..self.call_site(block, call)
         };
-        self.call_result(&site, &functions, &[])
+        self.call_result(&site, &functions)
       }
       Type::Object(scope) => {
         if new.type_args.is_none()
@@ -770,7 +776,7 @@ impl<'a> Symbols<'a> {
             open_args: self.expected_instance(scope, context, Self::without_open_parameters),
             ..self.call_site(block, call)
           };
-          return self.call_result(&site, &functions, &[]);
+          return self.call_result(&site, &functions);
         }
         if is_class {
           return self.class_instance(block, scope, new.type_args.as_deref());
@@ -782,7 +788,7 @@ impl<'a> Symbols<'a> {
             result: context.expected.clone().flatten(),
             ..self.call_site(block, call)
           };
-          return self.call_result(&site, &functions, &[]);
+          return self.call_result(&site, &functions);
         }
         self.class_instance(block, scope, new.type_args.as_deref())
       }

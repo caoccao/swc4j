@@ -33,6 +33,7 @@ mod inference;
 mod joined_awaits;
 mod local_declarations;
 mod media_type;
+mod namespace_uses;
 mod parse;
 mod possible_enums;
 mod single_visits;

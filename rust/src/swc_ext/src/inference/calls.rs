@@ -20,13 +20,13 @@
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::contexts::Call;
-use super::declarations::{Names, Parameter, Relation, Shape, Signature};
+use super::contexts::{Call, is_callback};
+use super::declarations::{Parameter, Shape, Signature};
 use super::expressions::Context;
 use super::library::returns_list;
-use super::overloads::{CallReceiver, CallSite, Selection, skip_assertions};
+use super::overloads::{CallReceiver, CallSite, Selection};
 use super::signatures::SignatureKind;
-use super::types::{MAX_TYPES, Type};
+use super::types::Type;
 use crate::symbols::Symbols;
 
 /// Where a conditional type has `infer`. Without a match, this limits the type.
@@ -136,12 +136,6 @@ pub(super) fn ordered_functions(types: &[Type]) -> Vec<Type> {
   ordered
 }
 
-/// Whether a member of a type is one of these type parameters.
-fn has_naked(ty: &Type, names: &[Id]) -> bool {
-  let is_name = |ty: &Type| ty.as_parameter().is_some_and(|name| names.contains(name));
-  ty.members().iter().any(is_name)
-}
-
 /// The type parameters with these names that a type uses.
 pub(super) fn used_names(ty: &TsType, names: &[Id]) -> Vec<Id> {
   let mut used = UsedNames { names, used: vec![] };
@@ -151,22 +145,6 @@ pub(super) fn used_names(ty: &TsType, names: &[Id]) -> Vec<Id> {
 
 pub(super) fn uses_any(ty: &TsType, names: &[Id]) -> bool {
   !names.is_empty() && !used_names(ty, names).is_empty()
-}
-
-/// The signatures of a value with one of several types. Each of them is a group with one function of each type.
-pub(super) enum UnionSignatures {
-  /// Each signature needs the arguments that all functions of its group accept.
-  Combined(Vec<Vec<usize>>),
-  /// Each signature has the parameters of the first function in its group, which the other ones also accept.
-  Matched(Vec<Vec<usize>>),
-}
-
-impl UnionSignatures {
-  pub fn groups(&self) -> &[Vec<usize>] {
-    match self {
-      Self::Combined(groups) | Self::Matched(groups) => groups,
-    }
-  }
 }
 
 impl<'a> Symbols<'a> {
@@ -190,6 +168,8 @@ impl<'a> Symbols<'a> {
   pub(super) fn call_type(&mut self, block: usize, ty: &Type, call: Call<'a>, context: &Context) -> Option<Type> {
     let known = match ty.plain() {
       Type::Any => return Some(Type::Any),
+      // The signature decides about the results of functions.
+      Type::Global(name) if passes_values(name, call.args) && self.is_declared_function(name) => None,
       Type::Global(name) => self.call_global(block, name, call, context),
       Type::Method(list, name) => self.call_method(block, *list, name, call),
       // The methods of primitive values.
@@ -215,6 +195,16 @@ impl<'a> Symbols<'a> {
           .collect();
         return Type::union(results);
       }
+      let is_flat = |ty: &Type| matches!(ty, Type::Method(_, name) if name == "flat");
+      if types.iter().all(is_flat) {
+        // This method belongs to the whole value.
+        let lists = types.iter().filter_map(|ty| match ty {
+          Type::Method(list, _) => Some(Some(Type::Object(*list))),
+          _ => None,
+        });
+        let lists = Type::union(lists)?;
+        return self.flat_call(block, &lists, call);
+      }
       let ordered = ordered_functions(types);
       let Some(signatures) = self.union_signatures(&ordered) else {
         // A method of arrays such as `indexOf` can have the same result for all of them.
@@ -230,15 +220,15 @@ impl<'a> Symbols<'a> {
         }
         return Some(first);
       };
-      if signatures.groups().is_empty() {
+      if signatures.is_empty() {
         let method = self.shared_array_method(block, call.callee)?;
         return self.call_type(block, &method, call, context);
       }
-      let result = self.call_union(&site, &signatures)?;
-      if *ordered != **types && signatures.groups().len() > 1 {
+      let result = self.call_result(&site, &signatures)?;
+      if *ordered != **types && signatures.len() > 1 {
         // Only a result that does not depend on the order is certain.
         let signatures = self.union_signatures(types)?;
-        let other = self.call_union(&site, &signatures)?;
+        let other = self.call_result(&site, &signatures)?;
         return self.is_identical(&result, &other)?.then_some(result);
       }
       return Some(result);
@@ -247,301 +237,22 @@ impl<'a> Symbols<'a> {
     if functions.is_empty() {
       return None;
     }
-    self.call_result(&site, &functions, &[])
+    self.call_result(&site, &functions)
   }
 
-  /// The result of a call of a value with one of several types.
-  fn call_union(&mut self, site: &CallSite<'a>, signatures: &UnionSignatures) -> Option<Type> {
-    let groups = match signatures {
-      UnionSignatures::Combined(groups) => self.sorted_groups(groups),
-      UnionSignatures::Matched(groups) => {
-        let functions: Vec<_> = groups.iter().map(|group| group[0]).collect();
-        return self.call_result(site, &functions, groups);
-      }
-    };
-    if let [functions] = groups.as_slice() {
-      return self.call_group(site, functions);
-    }
-    // All functions of a group have to accept the arguments.
-    for relation in [Relation::Subtype, Relation::Assignable] {
-      for functions in &groups {
-        let mut counts = vec![];
-        for function in functions {
-          let signature = self.inference.functions[*function].clone();
-          let has_rest = signature.params.last().is_some_and(|param| param.is_rest);
-          counts.push(if has_rest { usize::MAX } else { signature.params.len() });
-        }
-        let longest = counts.iter().copied().max()?;
-        let mut is_accepted = site.args.len() <= longest;
-        for (function, count) in functions.iter().zip(counts) {
-          // The function with the most parameters decides how many arguments there can be.
-          let args = &site.args[..site.args.len().min(count)];
-          let site = CallSite {
-            args: args.into(),
-            ..site.clone()
-          };
-          let mut skips = true;
-          is_accepted = is_accepted && self.overload(&site, *function, relation, &mut skips)?.is_some();
-        }
-        if is_accepted {
-          return self.call_group(site, functions);
-        }
-      }
-    }
-    None
-  }
-
-  /// The groups in the order in which TypeScript tries the overloads that they start with.
-  fn sorted_groups(&self, groups: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let functions: Vec<_> = groups.iter().map(|group| group[0]).collect();
-    let sorted = self.sorted_overloads(&functions).into_iter();
-    let sorted = sorted.filter_map(|function| groups.iter().find(|group| group[0] == function));
-    sorted.cloned().collect()
-  }
-
-  /// The signatures that TypeScript finds for a value with one of several types.
-  pub(super) fn union_signatures(&mut self, types: &[Type]) -> Option<UnionSignatures> {
-    let mut lists = vec![];
-    for ty in types {
-      let functions = self.signatures_of(ty, SignatureKind::Call)?;
-      if functions.len() > MAX_TYPES {
-        return None;
-      }
-      lists.push(functions);
-    }
-    if lists.iter().any(Vec::is_empty) {
-      return Some(UnionSignatures::Matched(vec![]));
-    }
-    let signatures = self.signatures_of_lists(&lists);
-    if signatures.is_none() && lists.iter().all(|list| list.len() == 1) {
-      // However they belong together, the result is the one of all functions.
-      return Some(UnionSignatures::Combined(vec![lists.concat()]));
-    }
-    signatures
-  }
-
-  fn signatures_of_lists(&mut self, lists: &[Vec<usize>]) -> Option<UnionSignatures> {
-    let mut groups: Vec<Vec<usize>> = vec![];
-    for (index, list) in lists.iter().enumerate() {
-      for function in list {
-        let mut is_known = false;
-        for group in &groups {
-          is_known = is_known || self.has_identical_parameters(group[0], *function)?;
-        }
-        if !is_known && let Some(group) = self.matching_signatures(lists, *function, index)? {
-          groups.push(group);
-        }
-      }
-    }
-    if !groups.is_empty() {
-      return Some(UnionSignatures::Matched(groups));
-    }
-    // Without a common signature, only one of the types can have several of them.
-    let mut overloaded = lists.iter().filter(|list| list.len() > 1);
-    let main = match (overloaded.next(), overloaded.next()) {
-      (_, Some(_)) => return Some(UnionSignatures::Matched(vec![])),
-      (main, None) => main.unwrap_or(&lists[0]),
-    };
-    let others = lists.iter().filter(|list| !std::ptr::eq(*list, main));
-    let others: Vec<_> = others.map(|list| list[0]).collect();
-    let mut combined: Vec<Vec<usize>> = vec![];
-    for function in main {
-      let group = [&[*function], others.as_slice()].concat();
-      let is_generic = |function: &usize| self.inference.functions[*function].type_params.is_some();
-      let generic: Vec<_> = group.iter().copied().filter(is_generic).collect();
-      for other in generic.iter().skip(1) {
-        if !self.has_identical_type_params(generic[0], *other)? {
-          return Some(UnionSignatures::Matched(vec![]));
-        }
-      }
-      combined.push(group);
-    }
-    Some(UnionSignatures::Combined(combined))
-  }
-
-  /// A signature and the ones that go with it in the other lists. The inner option is none if one of the lists has none.
-  fn matching_signatures(&mut self, lists: &[Vec<usize>], function: usize, index: usize) -> Option<Option<Vec<usize>>> {
-    if self.inference.functions[function].type_params.is_some() {
-      // A generic signature only goes with the same ones, and its result is the one of all of them.
-      if index > 0 {
-        return Some(None);
-      }
-      for others in &lists[1..] {
-        let mut is_matched = false;
-        for other in others {
-          is_matched = is_matched || self.has_identical_signature(function, *other)?;
-        }
-        if !is_matched {
-          return Some(None);
-        }
-      }
-      return Some(Some(vec![function]));
-    }
-    let mut group = vec![function];
-    for (position, others) in lists.iter().enumerate() {
-      if position != index {
-        match self.matching_signature(function, others)? {
-          Some(other) if group.contains(&other) => {}
-          Some(other) => group.push(other),
-          None => return Some(None),
-        }
-      }
-    }
-    Some(Some(group))
-  }
-
-  /// The signature that has the same parameters as another one, or else one that also accepts all of its arguments.
-  fn matching_signature(&mut self, function: usize, others: &[usize]) -> Option<Option<usize>> {
-    let is_generic = |symbols: &Self, other: usize| symbols.inference.functions[other].type_params.is_some();
-    let others: Vec<_> = others
-      .iter()
-      .copied()
-      .filter(|other| !is_generic(self, *other))
-      .collect();
-    for other in &others {
-      if self.has_identical_parameters(function, *other)? {
-        return Some(Some(*other));
-      }
-    }
-    let known = self.inference.functions[function].clone();
-    let params = self.arguments(&known)?;
-    for other in others {
-      let signature = self.inference.functions[other].clone();
-      let accepted = self.arguments(&signature)?;
-      let mut is_matched = accepted.required() <= params.required();
-      if is_matched && let (Some(own), Some(receiver)) = (self.receiver(&known), self.receiver(&signature)) {
-        is_matched = self.is_related(Relation::Subtype, &own?, &receiver?)?;
-      }
-      for index in 0..params.count() {
-        if !is_matched {
-          break;
-        }
-        is_matched = match (params.at(index), accepted.at(index)) {
-          (Some(ty), Some(accepted)) => self.is_related(Relation::Subtype, &ty?, &accepted?)?,
-          // TypeScript reads a missing parameter as `any`.
-          _ => true,
-        };
-      }
-      if is_matched {
-        return Some(Some(other));
-      }
-    }
-    Some(None)
-  }
-
-  /// The method of `(string | number)[]` that a program calls for a value of the type `string[] | number[]`. TypeScript only
-  /// looks at it if the methods of the arrays have no signature in common.
-  pub(super) fn shared_array_method(&mut self, block: usize, callee: &'a Expr) -> Option<Type> {
-    let member = match skip_assertions(callee) {
-      Expr::Member(member) => member,
-      Expr::OptChain(chain) => chain.base.as_member()?,
-      _ => return None,
-    };
-    let name = match &member.prop {
-      MemberProp::Ident(name) => name.sym.clone(),
-      MemberProp::Computed(key) => match self.names(block, &key.expr) {
-        Names::Known(name) => name,
-        _ => return None,
-      },
-      MemberProp::PrivateName(_) => return None,
-    };
-    let ty = self.expression_type(block, &member.obj)?.without_nullish();
-    let mut elements = vec![];
-    let mut is_readonly = false;
-    for ty in ty.members() {
-      let Type::Object(scope) = ty.plain() else { return None };
-      if !self.inference.shapes.get(scope)?.is_list() {
-        return None;
-      }
-      is_readonly |= !self.is_mutable_list(ty);
-      elements.push(self.element(ty));
-    }
-    let shape = Shape {
-      is_readonly,
-      ..Shape::array(Type::union(elements))
-    };
-    let list = self.shape(shape);
-    self.member(&list, &name)
-  }
-
-  /// The result of a call of one of several functions. An argument belongs to all of them, so that its parameter has an
-  /// intersection of their types. All generic functions have the same type parameters.
-  fn call_group(&mut self, site: &CallSite<'a>, functions: &[usize]) -> Option<Type> {
-    let is_generic = |symbols: &Self, function: &usize| symbols.inference.functions[*function].type_params.is_some();
-    let mut results = vec![];
-    let (generic, others): (Vec<_>, Vec<_>) = functions
-      .iter()
-      .copied()
-      .partition(|function| is_generic(self, function));
-    for function in &others {
-      let selection = self.selected_signature(site, &[*function])?;
-      results.push(self.selected_result(site, selection));
-    }
-    let Some((first, generic)) = generic.split_first() else {
-      return Type::union(results);
-    };
-    let mut signature = self.inference.functions[*first].clone();
-    let type_params = signature.type_params?;
-    let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
-    let mut limits = others.clone();
-    for function in generic {
-      limits.push(self.renamed_signature(*function, type_params)?);
-    }
-    let own = self.renamed_signature(*first, type_params)?;
-    let own = self.inference.functions[own].clone();
-    let own = self.arguments(&own)?;
-    for (position, other) in limits.iter().enumerate() {
-      let known = self.inference.functions[*other].clone();
-      let params = self.arguments(&known)?;
-      let is_generic = position >= others.len();
-      if is_generic && (own.count()..site.args.len()).any(|index| params.at(index).is_some()) {
-        // The arguments of another function also tell something about the type parameters.
-        return None;
-      }
-      for (index, param) in signature.params.iter_mut().enumerate() {
-        if !param.annotation.is_some_and(|annotation| uses_any(annotation, &names)) {
-          continue;
-        }
-        match params.at(index) {
-          None | Some(Some(Type::Unknown)) => {}
-          // Together with `any`, no type parameter is left.
-          Some(Some(ty)) if ty.is_any() => param.annotation = None,
-          Some(Some(ty)) if is_generic && matches!(own.at(index), Some(Some(own)) if self.is_identical(&own, &ty)?) => {
-          }
-          // Several places of a type parameter in an intersection do not count in the same way.
-          Some(Some(ty)) if is_generic && has_naked(&ty, &names) => return None,
-          Some(ty) => {
-            param.limit = Some(match param.limit.take() {
-              Some(limit) => self.intersection([Some(limit), ty])?,
-              None => ty?,
-            });
-          }
-        }
-      }
-    }
-    let args = match &site.type_args {
-      Some(args) => args.to_vec(),
-      None => self.infer_arguments(site, &signature, type_params),
-    };
-    for function in std::iter::once(first).chain(generic) {
-      let known = &self.inference.functions[*function];
-      let (block, type_params) = (known.block, known.type_params?);
-      let scope = self.apply(block, type_params, &args);
-      results.push(self.selected_result(
-        site,
-        Selection {
-          function: *function,
-          scope,
-        },
-      ));
-    }
-    Type::union(results)
+  /// Whether the library declares a function.
+  fn is_declared_function(&mut self, name: &str) -> bool {
+    let functions = self.signatures_of(&Type::Global(name.into()), SignatureKind::Call);
+    functions.is_some_and(|functions| !functions.is_empty())
   }
 
   /// The result of a signature with the type arguments and the object of a call.
   pub(super) fn selected_result(&mut self, site: &CallSite<'a>, selection: Selection) -> Option<Type> {
     let Selection { function, scope } = selection;
     let signature = &self.inference.functions[function];
+    if !signature.parts.is_empty() {
+      return self.result_of_parts(site, selection);
+    }
     let ty = match (signature.type_params, signature.annotation) {
       (None, _) => self.own_return_type(function),
       (Some(_), Some(annotation)) => self.type_of(scope, annotation),
@@ -655,5 +366,30 @@ impl<'a> Symbols<'a> {
       ..Default::default()
     };
     Some(self.infer_arguments(site, &signature, type_params))
+  }
+}
+
+/// Whether the values for a function of the library have functions.
+fn passes_values(name: &str, args: &[ExprOrSpread]) -> bool {
+  let mut args = args.iter().enumerate();
+  args.any(|(index, arg)| !is_callback(name, index) && passes_function(&arg.expr))
+}
+
+/// Whether a value has a function without a written result, as far as the code shows it.
+pub(super) fn passes_function(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Array(array) => array
+      .elems
+      .iter()
+      .flatten()
+      .any(|element| passes_function(&element.expr)),
+    Expr::Arrow(arrow) => arrow.return_type.is_none(),
+    Expr::Cond(cond) => passes_function(&cond.cons) || passes_function(&cond.alt),
+    Expr::Fn(function) => function.function.return_type.is_none(),
+    Expr::Object(object) => object.props.iter().any(|prop| match prop {
+      PropOrSpread::Prop(prop) => matches!(&**prop, Prop::KeyValue(pair) if passes_function(&pair.value)),
+      PropOrSpread::Spread(_) => false,
+    }),
+    _ => false,
   }
 }

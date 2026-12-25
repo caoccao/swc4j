@@ -207,6 +207,7 @@ impl<'a> Symbols<'a> {
           let ty = self.constrained_values(&parameter, &ty)?;
           self.facts(&ty)?
         }
+        WaitingValue::Uninferred(ty) => self.facts(&ty)?,
         _ => return None,
       },
       Type::String | Type::Mapping(_) => Facts::of_value(0).with_truthiness(None),
@@ -994,7 +995,7 @@ fn is_coercible(ty: &Type, value: &Type) -> bool {
 }
 
 /// Whether a type is a primitive one, or the type `object`.
-fn is_primitive(ty: &Type) -> bool {
+pub(super) fn is_primitive(ty: &Type) -> bool {
   let is_primitive = |ty: &Type| {
     matches!(
       ty,

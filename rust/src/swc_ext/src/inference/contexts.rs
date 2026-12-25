@@ -23,13 +23,14 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::calls::{UnionSignatures, ordered_functions};
+use super::calls::ordered_functions;
 use super::declarations::{Field, FunctionBody, Kind, Names, Parameter, Property, Shape, Signature};
 use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::Tail;
-use super::overloads::{CallSite, Skipped};
+use super::overloads::{Argument, CallSite, Skipped};
 use super::signatures::SignatureKind;
+use super::substitution::WaitingValue;
 use super::types::Type;
 use crate::symbols::Symbols;
 
@@ -105,6 +106,65 @@ struct FunctionPlace {
   /// Whether it belongs to the value of a type parameter, so that the function tells the type.
   is_own: bool,
   ty: Option<Type>,
+}
+
+/// Whether the argument of a global function is a callback that gets the values, like the ones of the methods of arrays.
+pub(super) fn is_callback(name: &str, index: usize) -> bool {
+  name == "Array.from" && index == 1
+}
+
+/// The names of the values in an object literal, as far as the code has them.
+fn literal_names(object: &ObjectLit) -> Vec<Atom> {
+  let names = object.props.iter().filter_map(|prop| match prop {
+    PropOrSpread::Prop(prop) => match &**prop {
+      Prop::KeyValue(KeyValueProp {
+        key: PropName::Ident(name),
+        ..
+      })
+      | Prop::Method(MethodProp {
+        key: PropName::Ident(name),
+        ..
+      }) => Some(name.sym.clone()),
+      _ => None,
+    },
+    PropOrSpread::Spread(_) => None,
+  });
+  names.collect()
+}
+
+/// The parameters of a function.
+fn params_of(function: &Expr) -> Option<Vec<&Pat>> {
+  match function.unwrap_parens() {
+    Expr::Arrow(arrow) => Some(arrow.params.iter().collect()),
+    Expr::Fn(function) => Some(function.function.params.iter().map(|param| &param.pat).collect()),
+    _ => None,
+  }
+}
+
+/// The number of the first parameters of a function that a call needs. TypeScript only looks at functions with at least as
+/// many parameters in the same place.
+fn required_parameters(params: &[&Pat]) -> usize {
+  let is_required = |pat: &&&Pat| match pat {
+    Pat::Assign(_) | Pat::Rest(_) => false,
+    Pat::Ident(id) => !id.optional,
+    _ => true,
+  };
+  params.iter().take_while(is_required).count()
+}
+
+/// Whether two values have functions in the same place.
+fn has_same_place(value: &Expr, other: &Expr) -> bool {
+  if let (Some(own), Some(others)) = (params_of(value), params_of(other)) {
+    return others.len() >= required_parameters(&own) || others.last().is_some_and(|pat| pat.is_rest());
+  }
+  match (value.unwrap_parens(), other.unwrap_parens()) {
+    (Expr::Array(_), Expr::Array(_)) => true,
+    (Expr::Object(value), Expr::Object(other)) => {
+      let names = literal_names(other);
+      literal_names(value).iter().any(|name| names.contains(name))
+    }
+    _ => false,
+  }
 }
 
 /// How a call gives types to the parameters of its arguments.
@@ -204,14 +264,17 @@ impl<'a> Symbols<'a> {
   }
 
   fn element_of_destination(&mut self, ty: &Type, index: usize) -> Option<Option<Type>> {
-    if let Type::Object(scope) = ty.plain() {
-      return match self.find_property(*scope, &index.to_string().into()) {
-        Property::Known(ty) => Some(Some(ty)),
-        Property::Missing => None,
-        Property::Unknown => Some(None),
-      };
+    // Not every type with elements is iterable, e.g. `ArrayLike<T>`.
+    let property = match self.object_of(ty) {
+      Some(scope) => self.find_property(scope, &index.to_string().into()),
+      None => Property::Missing,
+    };
+    match property {
+      Property::Known(ty) => Some(Some(ty)),
+      Property::Missing if matches!(ty.plain(), Type::Object(_)) => None,
+      Property::Missing => self.iteration(ty, false).map(|iteration| iteration.yielded),
+      Property::Unknown => Some(None),
     }
-    self.iteration(ty, false).map(|iteration| iteration.yielded)
   }
 
   fn property_of_destination(&mut self, ty: &Type, name: &Atom) -> Option<Option<Type>> {
@@ -228,7 +291,11 @@ impl<'a> Symbols<'a> {
   fn function_place(&mut self, block: usize, destination: &Destination<'a>) -> Option<FunctionPlace> {
     let place = |symbols: &mut Self, ty: Option<Type>, is_own: bool| {
       let members = ty.as_ref().map_or(&[][..], Type::members);
-      let is_parameter = |ty: &Type| ty.as_parameter().is_some() || matches!(ty, Type::Spread(_));
+      let is_parameter = |ty: &Type| match symbols.waited_value(ty) {
+        // No function is a promise, so that this is the function itself, too.
+        Some(WaitingValue::Awaited(ty)) => ty.as_parameter().is_some(),
+        _ => ty.as_parameter().is_some() || matches!(ty, Type::Spread(_)),
+      };
       let is_own = is_own || members.iter().any(is_parameter);
       let ty = ty.and_then(|ty| symbols.possible_types(&ty));
       FunctionPlace {
@@ -240,11 +307,11 @@ impl<'a> Symbols<'a> {
     let (outer, ty) = match destination {
       Destination::Argument(call, index) => {
         let callee = self.expression_type(block, call.callee).map(|ty| ty.without_nullish());
-        let ty = if matches!(callee, Some(Type::Global(_) | Type::Method(..))) {
-          // The library does not limit the results of its callbacks to literal types.
-          Some(Type::Unknown)
-        } else {
-          self.argument_type(block, *call, *index, TypeArguments::Own)
+        let ty = match callee {
+          // These methods do not limit the results of their callbacks to literal types.
+          Some(Type::Method(..)) => Some(Type::Unknown),
+          Some(Type::Global(name)) if is_callback(&name, *index) => Some(Type::Unknown),
+          _ => self.argument_type(block, *call, *index, TypeArguments::Own),
         };
         return Some(place(self, ty, false));
       }
@@ -264,6 +331,7 @@ impl<'a> Symbols<'a> {
         (outer.is_own, ty)
       }
       Destination::Returned(body) => match self.placed_result(block, *body) {
+        ResultContext::None if self.passes_result(*body) => (true, None),
         ResultContext::None => return None,
         ResultContext::Own => (true, None),
         ResultContext::Type(ty) => {
@@ -286,6 +354,21 @@ impl<'a> Symbols<'a> {
       Some(ty) => Some(place(self, ty, outer)),
       None if outer => Some(place(self, Some(Type::Unknown), true)),
       None => None,
+    }
+  }
+
+  /// Whether a function of the library returns the values of a callback, e.g. `map()`.
+  fn passes_result(&mut self, body: FunctionBody<'a>) -> bool {
+    let Some((block, place)) = self.flow.function_places.get(&body.address()).cloned() else {
+      return false;
+    };
+    let Destination::Argument(call, index) = &*place else {
+      return false;
+    };
+    match self.expression_type(block, call.callee).map(|ty| ty.without_nullish()) {
+      Some(Type::Global(name)) => is_callback(&name, *index),
+      Some(Type::Method(_, name)) => matches!(&*name, "flatMap" | "map"),
+      _ => false,
     }
   }
 
@@ -366,9 +449,11 @@ impl<'a> Symbols<'a> {
     if body.return_type().is_none()
       && let Some(result) = self.inference.compared_functions.get(&body.address())
     {
-      return result
-        .clone()
-        .map_or(ResultContext::None, |ty| ResultContext::Type(Some(ty)));
+      let is_unclear = self.inference.unclear_functions.contains(&body.address());
+      return match result.clone() {
+        None if !is_unclear => ResultContext::None,
+        ty => ResultContext::Type(ty),
+      };
     }
     self.placed_type(block, body)
   }
@@ -492,6 +577,11 @@ impl<'a> Symbols<'a> {
   /// Whether TypeScript still looks for the signature of the call that gets a function, also in the result of another one.
   /// Without a call around the function, there is nothing to wait for.
   pub(super) fn is_waiting_for_call(&self, function: usize) -> bool {
+    self.is_resolving_call_of(function).unwrap_or(true)
+  }
+
+  /// The same, but there is no result without a call around the function.
+  fn is_resolving_call_of(&self, function: usize) -> Option<bool> {
     let mut address_of_function = function;
     while let Some((_, place)) = self.flow.function_places.get(&address_of_function) {
       let mut place = &**place;
@@ -499,12 +589,21 @@ impl<'a> Symbols<'a> {
         place = outer;
       }
       match place {
-        Destination::Argument(call, _) => return self.inference.resolving.contains(&address(call.callee)),
+        Destination::Argument(call, _) => return Some(self.inference.resolving.contains(&address(call.callee))),
         Destination::Returned(body) => address_of_function = body.address(),
-        _ => return true,
+        _ => return None,
       }
     }
-    true
+    None
+  }
+
+  /// The first use of the result of a function decides about it. While TypeScript looks for the signature of the call that
+  /// gets the function, no place tells anything.
+  pub(super) fn use_result(&mut self, function: usize) {
+    let body = self.inference.functions[function].body.map(|body| body.address());
+    if body.is_some_and(|body| self.is_resolving_call_of(body) == Some(true)) {
+      self.mark_compared_function(function, None);
+    }
   }
 
   /// Read a part of each type that a place accepts, as far as it has the part.
@@ -567,6 +666,11 @@ impl<'a> Symbols<'a> {
     value: &'a Expr,
   ) -> Option<Option<Type>> {
     let (block, place) = self.flow.function_places.get(&function)?.clone();
+    if !has_call(&place) && !matches!(*place, Destination::Argument(..)) && self.function_place(block, &place).is_none()
+    {
+      // Nothing tells the type there, e.g. for the result of a function without a written type.
+      return None;
+    }
     let Some(ty) = self.function_context(block, &place, function) else {
       return Some(None);
     };
@@ -654,19 +758,13 @@ impl<'a> Symbols<'a> {
     if let Type::Union(types) = ty.plain()
       && kind == SignatureKind::Call
     {
-      let signatures = self.union_signatures(&ordered_functions(types))?;
-      return match &signatures {
-        UnionSignatures::Combined(groups) => self.combined_argument_type(block, call, index, arguments, groups),
-        UnionSignatures::Matched(groups) if groups.is_empty() => {
-          let method = self.shared_array_method(block, call.callee)?;
-          let functions = self.signatures_of(&method, kind)?;
-          self.argument_type_of(block, call, index, arguments, &functions)
-        }
-        UnionSignatures::Matched(groups) => {
-          let functions: Vec<_> = groups.iter().map(|group| group[0]).collect();
-          self.argument_type_of(block, call, index, arguments, &functions)
-        }
-      };
+      let functions = self.union_signatures(&ordered_functions(types))?;
+      if functions.is_empty() {
+        let method = self.shared_array_method(block, call.callee)?;
+        let functions = self.signatures_of(&method, kind)?;
+        return self.argument_type_of(block, call, index, arguments, &functions);
+      }
+      return self.argument_type_of(block, call, index, arguments, &functions);
     }
     let functions = self.signatures_of(&ty, kind)?;
     self.argument_type_of(block, call, index, arguments, &functions)
@@ -694,35 +792,20 @@ impl<'a> Symbols<'a> {
     self.intersection(types)
   }
 
-  /// All functions of a value with one of several types get the argument, so that it needs the types of all of them.
-  fn combined_argument_type(
+  /// The type of the parameter for an argument of one of these functions.
+  fn argument_type_of(
     &mut self,
     block: usize,
     call: Call<'a>,
     index: usize,
     arguments: TypeArguments,
-    groups: &[Vec<usize>],
+    functions: &[usize],
   ) -> Option<Type> {
-    let [functions] = groups else { return None };
-    let is_generic = |symbols: &Self, function: &usize| symbols.inference.functions[*function].type_params.is_some();
-    let first = functions.iter().copied().find(|function| is_generic(self, function));
-    let params = first.and_then(|first| self.inference.functions[first].type_params);
-    let mut types = vec![];
-    for function in functions {
-      let function = match params {
-        // The generic functions share the type parameters.
-        Some(params) if is_generic(self, function) && Some(*function) != first => {
-          self.renamed_signature(*function, params)?
-        }
-        _ => *function,
-      };
-      types.push(self.argument_type_of(block, call, index, arguments, &[function]));
-    }
-    self.common_place(types)
+    let ty = self.declared_argument_type(block, call, index, arguments, functions)?;
+    Some(self.without_barrier(ty))
   }
 
-  /// The type of the parameter for an argument of one of these functions.
-  fn argument_type_of(
+  fn declared_argument_type(
     &mut self,
     block: usize,
     call: Call<'a>,
@@ -773,18 +856,123 @@ impl<'a> Symbols<'a> {
       signature.block = self.parameter_block(&signature, scope);
     }
     if let Some(type_params) = type_params
-      && let Some(annotation) = signature.params.get(index).and_then(|param| param.annotation)
+      && let Some(param) = signature.params.get(index).filter(|param| param.limit.is_none())
+      && let Some(annotation) = param.annotation
       && let is_result = arguments == TypeArguments::Own
       && let Some(ty) = self.mapped_place(block_of_signature, signature.block, annotation, type_params, is_result)
     {
       return Some(ty);
     }
-    if let Some(lists) = self.rest_list(&signature)
+    // The rest parameter can also be a type parameter itself.
+    let rest = signature
+      .params
+      .last()
+      .filter(|param| param.is_rest && arguments == TypeArguments::Own);
+    let rest = rest.and_then(|param| self.parameter_type(&signature, param));
+    let whole = rest.clone().filter(|ty| matches!(ty, Type::Parameter(_)));
+    let lists = whole.clone().or_else(|| self.rest_list(&signature));
+    // `[...T]` has the elements of the type parameter, too.
+    let lists = lists.or_else(|| rest.filter(|ty| self.has_spread_element(ty)));
+    if let Some(lists) = lists
       && let Some(position) = (index + 1).checked_sub(signature.params.len())
     {
-      return self.expected_of_list(&lists, position, site.args.len() + 1 - signature.params.len());
+      let length = site.args.len() + 1 - signature.params.len();
+      let ty = match whole {
+        Some(Type::Parameter(name)) => Type::Spread(name),
+        _ => self.expected_of_list(&lists, position, length)?,
+      };
+      if arguments == TypeArguments::Own
+        && matches!(ty, Type::Spread(_))
+        && self.has_other_functions(&site, &lists, index, length)
+      {
+        return Some(Type::Unknown);
+      }
+      return Some(ty);
     }
     self.arguments(&signature)?.at(index)?
+  }
+
+  /// Whether a list has the elements of a type parameter.
+  fn has_spread_element(&mut self, ty: &Type) -> bool {
+    let Type::Object(scope) = ty.plain() else { return false };
+    let elements = self.list_elements(*scope).unwrap_or_default();
+    elements
+      .iter()
+      .any(|element| matches!(element.ty, Some(Type::Spread(_))))
+  }
+
+  /// Whether an argument for a type parameter shares its place with other functions. After the call, TypeScript only knows
+  /// that a list before the argument has any number of elements, so that the place has all of the following types. Functions
+  /// with different parameters then tell nothing.
+  fn has_other_functions(&mut self, site: &CallSite<'a>, lists: &Type, index: usize, length: usize) -> bool {
+    let start = site.args.len() - length;
+    let is_list = |arg: &Argument| matches!(arg, Argument::List(_));
+    let Some(first) = site.args[start..index].iter().position(is_list) else {
+      return false;
+    };
+    let Argument::Expr(expr) = site.args[index] else {
+      return false;
+    };
+    if let Argument::List(Some(list)) = &site.args[start + first]
+      && let Some(ty) = self.element(list)
+      && self.has_place_of(&ty, expr)
+    {
+      return true;
+    }
+    (start + first + 1..site.args.len())
+      .filter(|other| *other != index)
+      .any(|other| {
+        let ty = match self.expected_of_list(lists, other - start, length) {
+          // The type parameter also has this argument.
+          ty if lists.as_parameter().is_some() || matches!(ty, Some(Type::Spread(_))) => match &site.args[other] {
+            Argument::Expr(other) => return has_same_place(expr, other),
+            Argument::Element(ty) => ty.clone(),
+            Argument::List(_) => None,
+          },
+          ty => ty,
+        };
+        ty.is_some_and(|ty| self.has_place_of(&ty, expr))
+      })
+  }
+
+  /// Whether a type has a function where a value has one.
+  fn has_place_of(&mut self, ty: &Type, value: &Expr) -> bool {
+    let ty = ty.without_nullish();
+    if let Some(params) = params_of(value) {
+      let required = required_parameters(&params);
+      let signatures = self.signatures_of(&ty, SignatureKind::Call).unwrap_or_default();
+      return signatures.into_iter().any(|function| {
+        let signature = self.inference.functions[function].clone();
+        let arguments = self.arguments(&signature);
+        arguments.is_none_or(|arguments| arguments.rest.is_some() || arguments.count() >= required)
+      });
+    }
+    match value.unwrap_parens() {
+      Expr::Array(array) => {
+        let is_list = |ty: &Type| matches!(ty.plain(), Type::Object(scope) if self.inference.shapes.get(scope).is_some_and(Shape::is_list));
+        !array.elems.is_empty() && ty.members().iter().any(is_list)
+      }
+      Expr::Object(object) => {
+        // Only an object with one of these members is a place for the value.
+        let types: Vec<_> = ty.members().to_vec();
+        types.iter().any(|ty| {
+          let scope = match ty.plain() {
+            Type::Library(_) | Type::Object(_) => self.object_of(ty),
+            _ => None,
+          };
+          scope.is_some_and(|scope| {
+            let names = literal_names(object);
+            let has_member = |name| match self.find_property(scope, name) {
+              Property::Known(ty) => !ty.is_any(),
+              Property::Missing => false,
+              Property::Unknown => true,
+            };
+            names.iter().any(has_member)
+          })
+        })
+      }
+      _ => false,
+    }
   }
 
   /// The type of a property of a value for a place. The result is `unknown` if the place does not ask for one.
@@ -852,7 +1040,14 @@ impl<'a> Symbols<'a> {
         Type::Library(library) => self.library_object(library)?,
         _ => continue,
       };
-      types.extend(part(self, scope));
+      let mut found = part(self, scope);
+      if found == Some(None) && self.is_intersection(scope) {
+        // The type can have no name, e.g. `T & number`. A literal stays if one of the parts keeps it.
+        let parts = self.parts(scope);
+        let places: Vec<_> = parts.into_iter().filter_map(|scope| part(self, scope)).collect();
+        found = Some(Type::union(places));
+      }
+      types.extend(found);
     }
     if types.is_empty() {
       return Some(Type::Unknown);
@@ -888,6 +1083,10 @@ impl<'a> Symbols<'a> {
       .members()
       .iter()
       .map(|ty| match (ty.as_parameter(), ty) {
+        (Some(id), Type::Branded(_, scope)) if !self.is_empty_object(*scope) => {
+          let constraint = self.constraint_or_unknown(id)?;
+          self.intersection([Some(constraint), Some(Type::Object(*scope))])
+        }
         (Some(id), _) => self.constraint_or_unknown(id),
         (None, Type::Spread(id)) => self.spread_constraint(id),
         (None, ty) => Some(ty.clone()),

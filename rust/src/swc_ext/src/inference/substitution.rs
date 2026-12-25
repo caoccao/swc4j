@@ -46,10 +46,14 @@ pub(crate) enum WaitingValue {
   Accessed(Type, Type),
   /// The value of a promise, or another value itself. The type is a type parameter.
   Awaited(Type),
+  /// The elements of a type parameter after `flat()`, and how many arrays around them can be left out.
+  Flat(Type, Vec<i8>),
   /// A value of a type parameter that also has another type, e.g. after `typeof x === "string"`.
   Intersection(Type, Type),
   /// The type `keyof this`. An object of a derived class has more keys.
   Keys(Type),
+  /// The type `NoInfer<T>`. A call finds no type argument there, and everything else treats it like `T`.
+  Uninferred(Type),
 }
 
 /// The types with other ones for the type parameters. A type that contains itself has none here.
@@ -130,7 +134,29 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  fn without_parameters(
+  /// A type with the type arguments of a scope for its own type parameters. The names around it can belong to another scope.
+  pub(super) fn with_own_arguments(&mut self, ty: &Type, scope: usize) -> Option<Type> {
+    self.without_parameters(ty, |symbols, name| match symbols.type_argument(scope, name) {
+      Some(ty) => ty,
+      None => Some(Type::Parameter(name.clone())),
+    })
+  }
+
+  /// The type with the constraints of its type parameters instead of them.
+  pub(super) fn with_constraints(&mut self, ty: &Type) -> Option<Type> {
+    self.without_parameters(ty, Self::constraint_or_unknown)
+  }
+
+  /// Whether a type waits for a member such as `T["a"]`, or for the one of a value `x[k]`.
+  pub(super) fn is_member_access(&self, ty: &Type) -> bool {
+    let Type::Waiting(index) = ty else { return false };
+    matches!(
+      self.inference.waiting[*index],
+      WaitingType::Annotation(_, TsType::TsIndexedAccessType(_)) | WaitingType::Value(WaitingValue::Accessed(..))
+    )
+  }
+
+  pub(super) fn without_parameters(
     &mut self,
     ty: &Type,
     mut argument: impl FnMut(&mut Self, &Id) -> Option<Type>,
@@ -193,6 +219,27 @@ impl<'a> Symbols<'a> {
     Type::Waiting(index)
   }
 
+  /// The type `NoInfer<T>`, which only matters as long as it has type parameters.
+  pub(super) fn uninferred(&mut self, ty: Type) -> Type {
+    if self.parameters_of(&ty).is_empty() {
+      return ty;
+    }
+    self.waiting_value(WaitingValue::Uninferred(ty))
+  }
+
+  /// The type of a value whose place has the type `NoInfer<T>`. The place asks for the same as one with the type `T`.
+  pub(super) fn without_barrier(&self, ty: Type) -> Type {
+    let is_barrier = |ty: &Type| matches!(self.waited_value(ty), Some(WaitingValue::Uninferred(_)));
+    if !ty.members().iter().any(is_barrier) {
+      return ty;
+    }
+    let members = ty.members().iter().map(|ty| match self.waited_value(ty) {
+      Some(WaitingValue::Uninferred(ty)) => Some(ty),
+      _ => Some(ty.clone()),
+    });
+    Type::union(members).unwrap_or(ty)
+  }
+
   /// The value that a type waits for.
   pub(super) fn waited_value(&self, ty: &Type) -> Option<WaitingValue> {
     let Type::Waiting(index) = ty else { return None };
@@ -245,6 +292,10 @@ impl<'a> Symbols<'a> {
         let ty = self.substituted(&ty, arguments)?;
         self.awaited_type(&ty)
       }
+      WaitingType::Value(WaitingValue::Flat(ty, depths)) => {
+        let ty = self.substituted(&ty, arguments)?;
+        self.flat_type(&ty, &depths)
+      }
       WaitingType::Value(WaitingValue::Intersection(first, second)) => {
         let first = self.substituted(&first, arguments)?;
         self.shared_type(&first, &second)
@@ -252,6 +303,10 @@ impl<'a> Symbols<'a> {
       WaitingType::Value(WaitingValue::Keys(object)) => {
         let object = self.substituted(&object, arguments)?;
         self.keys_of(&object)
+      }
+      WaitingType::Value(WaitingValue::Uninferred(ty)) => {
+        let ty = self.substituted(&ty, arguments)?;
+        Some(self.uninferred(ty))
       }
     }
   }
@@ -333,8 +388,9 @@ impl<'a> Symbols<'a> {
       return self.substituted_scope(&signature, arguments);
     }
     let mut params = signature.params.clone();
-    for param in &mut params {
-      let ty = self.parameter_type(&signature, param)?;
+    // The place of a parameter in its own list tells its type.
+    for (own, param) in signature.params.iter().zip(&mut params) {
+      let ty = self.parameter_type(&signature, own)?;
       param.inferred = Some(self.substituted(&ty, arguments)?);
       (param.annotation, param.initializer) = (None, None);
     }
@@ -345,6 +401,7 @@ impl<'a> Symbols<'a> {
       body: None,
       params,
       result: Some(result),
+      source: signature.identity(),
       ..signature
     }))
   }

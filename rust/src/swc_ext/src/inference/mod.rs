@@ -31,6 +31,7 @@ mod excess;
 mod expressions;
 mod facts;
 mod flow;
+mod generic_metadata;
 mod indexes;
 mod iterations;
 mod library;
@@ -50,6 +51,8 @@ mod signatures;
 mod substitution;
 mod templates;
 mod types;
+mod unions;
+mod variances;
 mod widening;
 
 pub(crate) use calls::InferredNames;

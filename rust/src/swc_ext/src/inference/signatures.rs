@@ -337,6 +337,10 @@ impl<'a> Symbols<'a> {
         Some(library) => self.library_object(&library)?,
         None => self.augmented_list(*scope).unwrap_or(*scope),
       },
+      // A primitive type has no signatures, unlike the value of a type parameter.
+      Type::Branded(primitive, scope) if super::facts::is_primitive(primitive) => {
+        return self.signatures_of(&Type::Object(*scope), kind);
+      }
       // The signatures of these are not known.
       Type::Branded(..) | Type::Other | Type::Parameter(_) => return None,
       ty if ty.is_any() || *ty == Type::Unknown => return None,
@@ -822,6 +826,7 @@ impl<'a> Symbols<'a> {
     if from.type_params.is_some() || to.type_params.is_some() {
       return None;
     }
+    self.use_result(target);
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
     let compare_lists = self.rest_list(&from).is_some() || self.rest_list(&to).is_some();
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
@@ -890,6 +895,9 @@ impl<'a> Symbols<'a> {
       .as_ref()
       .is_some_and(|ty| ty.is_any() || ty.is_same(&Type::fixed(Literal::Void)))
     {
+      if results.iter().all(|result| *result == Some(true)) {
+        self.use_result(source);
+      }
       results.push(match self.predicate(&to) {
         Some(expected) => self.has_predicate(source, &expected),
         None => match (self.return_type(source), result) {
@@ -912,12 +920,16 @@ impl<'a> Symbols<'a> {
     is_bivariant: bool,
   ) -> Option<bool> {
     let (source, target) = (source?, target?);
-    let result = self.is_assignable(&target, &source);
-    if is_bivariant && result != Some(true) {
-      any([result, self.is_assignable(&source, &target)])
+    // The order matters for types that contain themselves, because TypeScript stops after some steps.
+    let backward = if is_bivariant {
+      self.is_assignable(&source, &target)
     } else {
-      result
+      Some(false)
+    };
+    if backward == Some(true) {
+      return backward;
     }
+    any([backward, self.is_assignable(&target, &source)])
   }
 
   /// The signatures of two parameters that are functions without a test. TypeScript compares other ones like all types.
@@ -956,7 +968,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// The signature of a type that has nothing else.
-  fn single_signature(&self, ty: &Type) -> Option<usize> {
+  pub(super) fn single_signature(&self, ty: &Type) -> Option<usize> {
     match ty.without_nullish().plain() {
       Type::Function(function) => Some(*function),
       Type::Object(scope) => {
@@ -1040,13 +1052,16 @@ impl<'a> Symbols<'a> {
     }
     let receiver = self.receiver(&signature);
     let has_any_receiver = receiver.is_none_or(|ty| ty.is_some_and(|ty| ty.is_any()));
-    let result = self.return_type(function);
+    // The result comes last, because reading it can decide about it.
     has_any_receiver
-      && result.is_some_and(|ty| ty.is_any() || ty == Type::Unknown)
+      && signature.params.last().is_some_and(|param| param.is_rest)
       && self.arguments(&signature).is_some_and(|arguments| {
         let rest = arguments.rest.flatten();
         arguments.list.is_empty() && rest.is_some_and(|ty| ty.is_any() || ty.is_never())
       })
+      && self
+        .return_type(function)
+        .is_some_and(|ty| ty.is_any() || ty == Type::Unknown)
   }
 
   /// The type `Parameters<F>` or `ConstructorParameters<F>`. It is a tuple, even if the function is not known.
@@ -1188,7 +1203,13 @@ impl<'a> Symbols<'a> {
       Type::Union(types) => types.iter().cloned().map(Some).collect(),
       Type::Waiting(_) => match self.waited_value(ty) {
         Some(WaitingValue::Accessed(object, key)) => vec![Some(object), Some(key)],
-        Some(WaitingValue::Awaited(ty) | WaitingValue::Intersection(ty, _) | WaitingValue::Keys(ty)) => vec![Some(ty)],
+        Some(
+          WaitingValue::Awaited(ty)
+          | WaitingValue::Flat(ty, _)
+          | WaitingValue::Intersection(ty, _)
+          | WaitingValue::Keys(ty)
+          | WaitingValue::Uninferred(ty),
+        ) => vec![Some(ty)],
         None => return Some(false),
       },
       _ => return Some(false),
@@ -1201,12 +1222,43 @@ impl<'a> Symbols<'a> {
   }
 
   pub(super) fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
-    let ty = self.declared_parameter_type(signature, param)?;
+    let mut ty = self.declared_parameter_type(signature, param)?;
+    if let Some(limit) = &param.limit {
+      let limit = self.with_own_arguments(limit, signature.block)?;
+      ty = self.limited_parameter_type(ty, &limit, param.is_rest)?;
+    }
     match &signature.object {
       Some(object) if self.inference.has_receivers && self.mentions_receiver_type(&ty)? => {
         self.with_receiver(&ty, object)
       }
       _ => Some(ty),
+    }
+  }
+
+  /// The type of a parameter that also has to accept another type. A list has it for each element.
+  pub(super) fn limited_parameter_type(&mut self, ty: Type, limit: &Type, is_rest: bool) -> Option<Type> {
+    let mut element = if is_rest { self.element(&ty)? } else { ty };
+    if !limit.members().iter().any(|ty| ty.is_nullish() || *ty == Type::Unknown) {
+      // `null` and `undefined` have nothing in common with another type.
+      element = element.without_nullish();
+    }
+    let element = if let Type::Parameter(_) = &element {
+      // The place of an argument can still ask which type parameter it belongs to.
+      match limit {
+        Type::Branded(..) | Type::Function(_) | Type::Library(_) | Type::NonPrimitive | Type::Object(_) => {
+          Some(Type::Branded(element.into(), self.object_of(limit)?))
+        }
+        limit => Some(limit.clone()),
+      }
+    } else if self.is_identical(&element, limit) == Some(true) {
+      Some(element)
+    } else {
+      self.intersection([Some(element), Some(limit.clone())])
+    };
+    if is_rest {
+      Some(self.shape(Shape::array(element)))
+    } else {
+      element
     }
   }
 

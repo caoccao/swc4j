@@ -61,7 +61,7 @@ pub(super) struct Keys<'a> {
   /// The names whose keys are no plain strings.
   kinds: BTreeMap<Atom, KeyKind>,
   /// The names as the program declares them, if that is known.
-  order: Option<Vec<Atom>>,
+  pub order: Option<Vec<Atom>>,
 }
 
 impl Keys<'_> {
@@ -226,7 +226,10 @@ impl<'a> Symbols<'a> {
       },
       TsType::TsTypeLit(literal) => {
         self.inference.spend()?;
-        let mut shape = Shape::object();
+        let mut shape = Shape {
+          written: Some(address(literal)),
+          ..Shape::object()
+        };
         self.inference.add_members(&mut shape, block, None, &literal.members);
         Some(self.shape(shape))
       }
@@ -988,7 +991,7 @@ impl<'a> Symbols<'a> {
     let has_names = !names.names.is_empty();
     if has_names {
       let has_receiver;
-      (scope, has_receiver) = self.inferred_scope(block, conditional, ty, names);
+      (scope, has_receiver) = self.inferred_scope(block, conditional, Some(ty), names);
       is_deferred |= has_receiver?;
     }
     let expected = self.type_of(scope, &conditional.extends_type)?;
@@ -1060,13 +1063,13 @@ impl<'a> Symbols<'a> {
       && elements.any(|element| self.type_of(block, &element.ty).is_some_and(|ty| ty.is_deferred()))
   }
 
-  /// A scope in which the names after `infer` have the types that match, and whether one of them depends on `this` in a
+  /// A scope in which the names after `infer` have the types that match, or else their limits, and whether one of them depends on `this` in a
   /// constructor, if that is known.
-  fn inferred_scope(
+  pub(super) fn inferred_scope(
     &mut self,
     block: usize,
     conditional: &'a TsConditionalType,
-    ty: &Type,
+    ty: Option<&Type>,
     names: InferredNames,
   ) -> (usize, Option<bool>) {
     let InferredNames { names, places } = names;
@@ -1075,7 +1078,9 @@ impl<'a> Symbols<'a> {
       self.bind_type(parameters, name.clone(), Some(Type::Parameter(name.clone())));
     }
     let mut found = Candidates::new(names.clone(), false);
-    self.infer(parameters, &conditional.extends_type, Some(ty), true, &mut found);
+    if ty.is_some() {
+      self.infer(parameters, &conditional.extends_type, ty, true, &mut found);
+    }
     let scope = self.type_scope(block);
     let mut has_receiver = Some(false);
     for (name, (places, is_constrained)) in names.into_iter().zip(places) {
@@ -1808,7 +1813,9 @@ impl<'a> Symbols<'a> {
         }
         Type::union(types)
       }
+      "FlatArray" => self.flat_array(&first?, &args.get(1).cloned().flatten()?),
       "InstanceType" => self.result_type(&first?, SignatureKind::Construct),
+      "NoInfer" => Some(self.uninferred(first?)),
       // This is `T & {}`, which leaves `void`.
       "NonNullable" => {
         let mut types = vec![];

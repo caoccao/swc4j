@@ -37,7 +37,7 @@ use super::relations::{all, any};
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::templates::{Template, parts};
-use super::types::{Literal, MAX_TYPES, Type, is_numeric, name_type};
+use super::types::{Literal, MAX_TYPES, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::Symbols;
 
 /// How specific a match is. The lowest number counts.
@@ -78,6 +78,8 @@ impl Candidate {
 
 /// The type parameters that something looks for, and what it has found.
 pub(super) struct Candidates {
+  /// Whether the current source and the current target contain themselves.
+  endless: (bool, bool),
   /// The type parameters whose types cannot change anymore.
   fixed: HashMap<Id, Option<Type>>,
   found: HashMap<Id, Vec<Candidate>>,
@@ -113,6 +115,7 @@ pub(super) struct Candidates {
 impl Candidates {
   pub fn new(names: Vec<Id>, is_call: bool) -> Self {
     Self {
+      endless: (false, false),
       fixed: HashMap::new(),
       found: HashMap::new(),
       instantiated: HashMap::new(),
@@ -460,11 +463,14 @@ impl<'a> Symbols<'a> {
       }
     });
     let is_naked = matches!(target, Some(Type::Parameter(_)));
-    // TypeScript does not look for the same parts of two intersections of objects.
-    let has_other = is_naked
-      || limits
-        .iter()
-        .any(|limit| !matches!(limit.plain(), Type::Object(_) | Type::Function(_)));
+    // TypeScript does not look for the same parts of an intersection of ordinary objects. A type such as `Partial<T>` or
+    // `T["a"]` is none of them.
+    let is_object = |ty: &Type| matches!(ty.plain(), Type::Function(_) | Type::Library(_) | Type::Object(_));
+    // With several alternatives, the other type belongs to each of them.
+    let has_object = target
+      .as_ref()
+      .is_some_and(|ty| ty.members().len() > 1 || is_object(ty));
+    let has_other = !has_object || !limits.iter().all(is_object);
     if has_other && ty.members().len() == 1 && limit.members().len() == 1 {
       for part in parts(self, ty) {
         let results: Vec<_> = limits.iter().map(|limit| self.is_identical(&part, limit)).collect();
@@ -496,6 +502,17 @@ impl<'a> Symbols<'a> {
     }
     self.infer(scope, annotation, ty.as_ref(), true, found);
     found.priority = priority;
+    // The other type can also have the type parameters.
+    for limit in limits {
+      if !self.names_of(&limit, found).is_empty() {
+        let is_parameter = limit.as_parameter().is_some();
+        if is_parameter {
+          found.priority |= NAKED;
+        }
+        self.match_types(ty.as_ref(), &limit, is_parameter, found);
+        found.priority = priority;
+      }
+    }
   }
 
   /// The object that TypeScript sees in keys such as `"a" | "b"`.
@@ -796,7 +813,11 @@ impl<'a> Symbols<'a> {
           WaitingType::Annotation(block, annotation) => self.parameters_in(block, annotation),
           WaitingType::Value(WaitingValue::Accessed(object, key)) => self.parameters_of_all(&[object, key]),
           WaitingType::Value(
-            WaitingValue::Awaited(ty) | WaitingValue::Intersection(ty, _) | WaitingValue::Keys(ty),
+            WaitingValue::Awaited(ty)
+            | WaitingValue::Flat(ty, _)
+            | WaitingValue::Intersection(ty, _)
+            | WaitingValue::Keys(ty)
+            | WaitingValue::Uninferred(ty),
           ) => self.parameters_of(&ty),
         };
       }
@@ -868,9 +889,14 @@ impl<'a> Symbols<'a> {
     let annotations = annotations.chain(annotation).chain(receiver.flatten());
     let names = annotations.flat_map(|annotation| self.parameters_in(block, annotation));
     let mut names: Vec<_> = names.collect();
-    // Without a written type, the type of the result can have some of them, too.
+    // Without a written type, the type of the result can have some of them, too. Outside of generic code, there are none, and
+    // reading the result would decide about it.
     let mut types: Vec<_> = params.iter().filter_map(|param| param.inferred.clone()).collect();
-    if annotation.is_none() && (body.is_some() || self.inference.functions[function].result.is_some()) {
+    let has_result = match body {
+      Some(_) => type_params.is_some() || self.is_generic_code(block),
+      None => self.inference.functions[function].result.is_some(),
+    };
+    if annotation.is_none() && has_result {
       types.extend(self.return_type(function));
     }
     names.extend(self.parameters_of_all(&types));
@@ -946,7 +972,7 @@ impl<'a> Symbols<'a> {
       return;
     }
     let names = self.names_of(target, found);
-    if names.is_empty() {
+    if names.is_empty() || matches!(self.waited_value(target), Some(WaitingValue::Uninferred(_))) {
       return;
     }
     let is_matched = source.and_then(|source| {
@@ -1084,15 +1110,20 @@ impl<'a> Symbols<'a> {
         if !found.visited.insert((object, *scope)) {
           return Some(());
         }
-        if self.is_deeply_nested(object, found.nested.iter().map(|(source, _)| *source), 2)
-          && self.is_deeply_nested(*scope, found.nested.iter().map(|(_, target)| *target), 2)
-        {
-          // Such types never end.
-          return Some(());
+        if self.has_same_declaration(object, *scope) {
+          return self.match_objects(source, object, *scope, found);
         }
+        let endless = found.endless;
         found.nested.push((object, *scope));
-        let result = self.match_objects(source, object, *scope, found);
+        found.endless.0 |= self.is_deeply_nested(found.nested.iter().map(|(source, _)| *source));
+        found.endless.1 |= self.is_deeply_nested(found.nested.iter().map(|(_, target)| *target));
+        let result = match found.endless {
+          // Such types might never end.
+          (true, true) => Some(()),
+          _ => self.match_objects(source, object, *scope, found),
+        };
         found.nested.pop();
+        found.endless = endless;
         result
       }
       _ => None,
@@ -1428,6 +1459,12 @@ impl<'a> Symbols<'a> {
         if self.is_optional(first, name) != self.is_optional(second, name) {
           return Some(false);
         }
+        let readonly = [first, second].map(|scope| self.is_readonly_member(&Type::Object(scope), name));
+        if let [Some(from), Some(to)] = readonly
+          && from != to
+        {
+          return Some(false);
+        }
         pairs.push((self.property(first, name), self.property(second, name)));
       }
       for (key, _) in keys.indexes.iter() {
@@ -1563,7 +1600,13 @@ impl<'a> Symbols<'a> {
     let is_async = name.starts_with("Async");
     match name {
       "AsyncIterable" | "Iterable" => {
-        let iteration = self.iterable(source, is_async)?;
+        let Some(iteration) = self.iterable(source, is_async) else {
+          // A value without an iterator tells nothing, e.g. an object for `Iterable<T> | ArrayLike<T>`.
+          let name = if is_async { "asyncIterator" } else { "iterator" };
+          let object = self.object_of(source)?;
+          let member = self.source_property(source, object, &UniqueSymbol::WellKnown(name.into()).name());
+          return matches!(member, Property::Missing).then_some(());
+        };
         let args = [iteration.yielded, iteration.returned, iteration.next];
         return self.match_arguments(&args, targets, found);
       }

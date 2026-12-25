@@ -255,13 +255,7 @@ impl<'a> Symbols<'a> {
 
   /// The result of a call with one of these signatures. If an argument is not known, all signatures that are possible can still
   /// have the same result.
-  /// A signature can stand for a group of functions that starts with it.
-  pub(super) fn call_result(
-    &mut self,
-    site: &CallSite<'a>,
-    functions: &[usize],
-    groups: &[Vec<usize>],
-  ) -> Option<Type> {
+  pub(super) fn call_result(&mut self, site: &CallSite<'a>, functions: &[usize]) -> Option<Type> {
     if let Some(selection) = self.selected_signature(site, functions) {
       if let Some(callee) = site.callee {
         self
@@ -269,7 +263,7 @@ impl<'a> Symbols<'a> {
           .selected_functions
           .insert(address(callee), selection.function);
       }
-      return self.group_result(site, selection, groups);
+      return self.selected_result(site, selection);
     }
     let mut result: Option<Type> = None;
     for function in functions {
@@ -288,7 +282,7 @@ impl<'a> Symbols<'a> {
       {
         continue;
       }
-      let ty = self.group_result(site, selection, groups)?;
+      let ty = self.selected_result(site, selection)?;
       result = Some(match result {
         Some(known) if self.has_same_result(&known, &ty) => known,
         Some(_) => return None,
@@ -296,21 +290,6 @@ impl<'a> Symbols<'a> {
       });
     }
     result
-  }
-
-  /// The result of a signature and of the other functions that it stands for.
-  fn group_result(&mut self, site: &CallSite<'a>, selection: Selection, groups: &[Vec<usize>]) -> Option<Type> {
-    let group = groups.iter().find(|group| group[0] == selection.function);
-    let Some([_, others @ ..]) = group.map(Vec::as_slice) else {
-      return self.selected_result(site, selection);
-    };
-    let mut results = vec![self.selected_result(site, selection)];
-    for function in others {
-      let scope = self.inference.functions[*function].block;
-      let function = *function;
-      results.push(self.selected_result(site, Selection { function, scope }));
-    }
-    Type::union(results)
   }
 
   /// Whether two signatures have the same result. Neither of them has to know the elements of a list.
@@ -339,11 +318,114 @@ impl<'a> Symbols<'a> {
           Some(args) => args.to_vec(),
           None => self.infer_arguments(site, &signature, type_params),
         };
-        self.apply(signature.block, type_params, &args)
+        let scope = self.apply(signature.block, type_params, &args);
+        if site.skipped == Skipped::None && site.type_args.is_none() {
+          self.settle_results(site, &signature, scope);
+        }
+        scope
       }
       None => signature.block,
     };
     Some(Selection { function, scope })
+  }
+
+  /// TypeScript also compares the arguments with a single signature. They belong to it in a valid program, but a function
+  /// gets its result there, while no place tells anything about it.
+  fn settle_results(&mut self, site: &CallSite<'a>, signature: &Signature<'a>, scope: usize) {
+    let has_results = |arg: &Argument| matches!(arg, Argument::Expr(expr) if has_result(expr));
+    if !site.args.iter().any(has_results) {
+      return;
+    }
+    let applied = Signature {
+      block: self.parameter_block(signature, scope),
+      type_params: None,
+      ..signature.clone()
+    };
+    let Some(params) = self.arguments(&applied) else { return };
+    let is_list = |arg: &Argument| matches!(arg, Argument::List(_));
+    let count = site.args.iter().position(is_list).unwrap_or(site.args.len());
+    // The same signature, in which the type parameters stand for themselves.
+    let own = signature.type_params.map(|params| Signature {
+      block: self.parameter_scope(signature.block, params),
+      ..applied.clone()
+    });
+    self.resolving(site, |symbols| {
+      for (index, arg) in site.args[..count].iter().enumerate() {
+        if let Argument::Expr(expr) = arg
+          && has_result(expr)
+          && let Some(Some(expected)) = params.at(index)
+          && let Some(value) = symbols.argument_value(site.block, expr, Some(Some(expected.clone())))
+        {
+          symbols.is_related(Relation::Assignable, &value, &expected);
+        }
+      }
+      if let Some(param) = applied
+        .params
+        .last()
+        .filter(|param| param.is_rest && count < site.args.len())
+        && let Some(own) = &own
+        && let Some(declared) = symbols.parameter_type(own, param)
+        && let Some(list) = symbols.parameter_type(&applied, param)
+      {
+        symbols.settle_results_after_list(site, [&declared, &list], applied.params.len() - 1, count);
+      }
+    });
+  }
+
+  /// After a spread list, the arguments count from the end. If one of them needs a comparison, the other ones also take part in
+  /// it, in an order that only TypeScript knows. The first list is the one with the type parameters.
+  fn settle_results_after_list(&mut self, site: &CallSite<'a>, lists: [&Type; 2], start: usize, count: usize) {
+    let length = site.args.len() - start;
+    let (mut own, mut compared) = (vec![], vec![]);
+    for index in count.max(start)..site.args.len() {
+      let Argument::Expr(expr) = site.args[index] else {
+        continue;
+      };
+      if !has_result(expr) {
+        continue;
+      }
+      let [declared, expected] = lists.map(|list| self.expected_of_list(list, index - start, length));
+      let Some(expected) = expected else { continue };
+      let Some(value) = self.argument_value(site.block, expr, Some(Some(expected.clone()))) else {
+        continue;
+      };
+      if matches!(declared, Some(Type::Parameter(_) | Type::Spread(_))) {
+        // The type argument has this value itself. Its place decides if it depends on that.
+        if !is_context_sensitive(expr) {
+          own.push(value);
+        }
+      } else {
+        self.is_related(Relation::Assignable, &value, &expected);
+        if !expected.is_any() && expected != Type::Unknown {
+          compared.push(value);
+        }
+      }
+    }
+    if let ([Type::Function(own)], [Type::Function(other)]) = (own.as_slice(), compared.as_slice())
+      && site.args.len() == count + 3
+    {
+      // Only these two are left. The second one is compared with the first one if it accepts the same arguments.
+      let (own, other) = (*own, *other);
+      let [first, second] = [own, other].map(|function| {
+        let signature = self.inference.functions[function].clone();
+        self.arguments(&signature)
+      });
+      let (Some(first), Some(second)) = (first, second) else {
+        return;
+      };
+      if first.rest.is_some() || second.required() <= first.count() {
+        self.mark_compared_function(own, None);
+      }
+      return;
+    }
+    for value in own.into_iter().filter(|_| !compared.is_empty()) {
+      if let Type::Function(function) = value
+        && let Some(body) = self.inference.functions[function].body
+      {
+        self.inference.leave_result(body.address());
+        self.mark_compared_function(function, None);
+      }
+    }
   }
 
   /// The selection of an overload if it accepts the arguments. The outer option is none if that is not known. TypeScript
@@ -598,6 +680,9 @@ impl<'a> Symbols<'a> {
           Argument::Expr(expr) if skips && is_context_sensitive(expr) => {
             // Its own type is not known yet, but whether it can be one of the list.
             let expected = self.expected_of_list(&lists, index, length)?;
+            if site.is_overload {
+              self.ask_places(site.block, expr, Some(&expected), &[], false);
+            }
             let mut accepted = vec![];
             for ty in expected.members() {
               if self.accepts_open(site.block, expr, ty, relation)? {
@@ -611,6 +696,9 @@ impl<'a> Symbols<'a> {
           }
           Argument::Expr(expr) => {
             let expected = self.expected_of_list(&lists, index, length);
+            if site.is_overload {
+              self.ask_places(site.block, expr, expected.as_ref(), &[], !skips);
+            }
             let ty = self.argument_value(site.block, expr, Some(expected.clone()));
             let ty = match (ty, expected) {
               (Some(ty), Some(expected)) if self.is_literal_of(&ty, &expected) => Some(ty.fix()),
@@ -763,6 +851,8 @@ impl<'a> Symbols<'a> {
       _ => None,
     };
     let expected = known.as_ref().or(expected);
+    let expected = expected.map(|ty| self.without_barrier(ty.clone()));
+    let expected = expected.as_ref();
     let body = match expr.unwrap_parens() {
       Expr::Array(array) => {
         for (index, element) in array.elems.iter().enumerate() {
@@ -801,6 +891,7 @@ impl<'a> Symbols<'a> {
       return;
     }
     let mut functions: Vec<usize> = vec![];
+    let mut results = vec![];
     for ty in expected.map_or(&[][..], Type::members) {
       let ty = match ty.as_parameter() {
         Some(id) => match args.iter().find(|(name, _)| name == id) {
@@ -814,16 +905,20 @@ impl<'a> Symbols<'a> {
         continue;
       }
       let Some(signatures) = self.signatures_of(&ty, SignatureKind::Call) else {
-        return;
+        return self.inference.leave_result(address);
       };
       match signatures.as_slice() {
         [] => {}
         [function] => functions.push(*function),
-        // TypeScript finds no signature in an overloaded type.
-        _ => {
-          functions.clear();
-          break;
-        }
+        // TypeScript makes one signature of all of them.
+        signatures => match self.combined_signature(signatures, body) {
+          Some(signature) => results.push(signature.result.flatten()),
+          None => {
+            functions.clear();
+            results.clear();
+            break;
+          }
+        },
       }
     }
     let is_own = |symbols: &Self, function: &usize| {
@@ -834,19 +929,23 @@ impl<'a> Symbols<'a> {
       // The type argument is this function, so that nothing needs the result.
       return;
     }
-    if functions.is_empty() {
+    if functions.is_empty() && results.is_empty() {
       self.inference.asked_functions.insert(address);
       return;
     }
-    let mut results = vec![];
     for function in functions {
       self.mark_compared_function(function, None);
-      let Some(ty) = self.return_type(function) else { return };
+      let Some(ty) = self.return_type(function) else {
+        return self.inference.leave_result(address);
+      };
       results.push(Some(ty));
     }
+    let Some(result) = Type::union(results) else {
+      return self.inference.leave_result(address);
+    };
     let is_asked = self.inference.asked_functions.contains(&address);
-    let result =
-      Type::union(results).filter(|ty| !is_asked && !ty.is_any() && *ty != Type::Unknown && !ty.is_undefined());
+    let is_open = is_asked || result.is_any() || result == Type::Unknown || result.is_undefined();
+    let result = (!is_open).then_some(result);
     self.inference.decide_result(address, result.clone());
     self.ask_returned_functions(block, body, result.as_ref(), args);
   }
@@ -992,6 +1091,15 @@ impl<'a> Symbols<'a> {
     result
   }
 
+  fn has_literal_parameter(&self, signature: &Signature) -> bool {
+    let mut params = signature.params.iter();
+    params.any(|param| param.annotation.is_some_and(is_literal_annotation))
+      || signature
+        .parts
+        .iter()
+        .any(|part| self.has_literal_parameter(&self.inference.functions[*part]))
+  }
+
   /// The order in which TypeScript tries the overloads. The ones of the last declaration of an interface come first, and
   /// before them the ones with a literal type for a parameter.
   pub(super) fn sorted_overloads(&self, functions: &[usize]) -> Vec<usize> {
@@ -1012,8 +1120,7 @@ impl<'a> Symbols<'a> {
         _ => start,
       };
       last = Some(declaration);
-      let mut params = signature.params.iter();
-      if params.any(|param| param.annotation.is_some_and(is_literal_annotation)) {
+      if self.has_literal_parameter(signature) {
         sorted.insert(literals, *function);
         literals += 1;
         start += 1;

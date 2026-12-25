@@ -24,7 +24,8 @@
 //! compares its arguments in either direction, and one with `in out` in both of them. `ThisType` has no type parameter
 //! here, because nothing uses it, so its argument has no effect.
 //!
-//! `~` is in front of the names that later versions of the library add. They might exist.
+//! `~` is in front of the names that later versions of the library add. They might exist. `+` is in front of an overload that
+//! another declaration of the same interface adds. TypeScript tries it before the other ones.
 //!
 //! Qualified declarations are scoped to their namespace. In particular, the constructors of Intl are not globals.
 
@@ -353,8 +354,8 @@ ArrayConstructor
   new <T>(...a: T[]): T[]
   from<T>(a: ArrayLike<T>): T[]
   from<T, U>(a: ArrayLike<T>, b: (a: T, b: number) => U, c?: any): U[]
-  from<T>(a: Iterable<T> | ArrayLike<T>): T[]
-  from<T, U>(a: Iterable<T> | ArrayLike<T>, b: (a: T, b: number) => U, c?: any): U[]
+  + from<T>(a: Iterable<T> | ArrayLike<T>): T[]
+  + from<T, U>(a: Iterable<T> | ArrayLike<T>, b: (a: T, b: number) => U, c?: any): U[]
   isArray(a: any): a is any[]
   of<T>(...a: T[]): T[]
   prototype: any[]
@@ -535,12 +536,12 @@ PromiseConstructor
   ~ try withResolvers
   new <T>(a: (a: (a: T | PromiseLike<T>) => void, b: (a?: any) => void) => void): Promise<T>
   all<T>(a: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>
-  all<T extends readonly unknown[] | []>(a: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>
+  + all<T extends readonly unknown[] | []>(a: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>
   allSettled<T extends readonly unknown[] | []>(a: T): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>
   allSettled<T>(a: Iterable<T | PromiseLike<T>>): Promise<PromiseSettledResult<Awaited<T>>[]>
   any<T extends readonly unknown[] | []>(a: T): Promise<Awaited<T[number]>>
   any race<T>(a: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>
-  race<T extends readonly unknown[] | []>(a: T): Promise<Awaited<T[number]>>
+  + race<T extends readonly unknown[] | []>(a: T): Promise<Awaited<T[number]>>
   prototype: Promise<any>
   reject<T = never>(a?: any): Promise<T>
   resolve(): Promise<void>

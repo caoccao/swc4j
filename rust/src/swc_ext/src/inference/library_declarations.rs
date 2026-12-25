@@ -42,6 +42,8 @@ struct Source {
   /// The type parameters and the bases of an interface, or everything after the name of an alias.
   head: &'static str,
   is_alias: bool,
+  /// The positions of the members that another declaration of the interface adds later.
+  later: Vec<usize>,
   members: Vec<&'static str>,
   /// The names of the members that later versions add.
   recent: Vec<&'static str>,
@@ -56,12 +58,20 @@ fn sources() -> HashMap<&'static str, Source> {
   let mut sources = HashMap::new();
   let mut lines = LIBRARY.lines().peekable();
   while let Some(line) = lines.next() {
-    let (mut members, mut recent) = (vec![], vec![]);
+    let mut members: Vec<&str> = vec![];
+    let (mut later, mut recent) = (vec![], vec![]);
     while let Some(member) = lines.next_if(|line| line.starts_with(' ')) {
-      match member.trim_start().strip_prefix("~ ") {
-        Some(names) => recent.extend(names.split_ascii_whitespace()),
-        None => members.push(member.trim_start()),
+      let member = member.trim_start();
+      if let Some(names) = member.strip_prefix("~ ") {
+        recent.extend(names.split_ascii_whitespace());
+        continue;
       }
+      let overload = member.strip_prefix("+ ");
+      let member = overload.unwrap_or(member);
+      if overload.is_some() {
+        later.push(members.iter().map(|member| count_names(member)).sum());
+      }
+      members.push(member);
     }
     let (is_alias, line) = match line.strip_prefix("type ") {
       Some(alias) => (true, alias),
@@ -78,6 +88,7 @@ fn sources() -> HashMap<&'static str, Source> {
         declaration: OnceLock::new(),
         head,
         is_alias,
+        later: later.clone(),
         members: members.clone(),
         recent: recent.clone(),
       };
@@ -85,6 +96,12 @@ fn sources() -> HashMap<&'static str, Source> {
     }
   }
   sources
+}
+
+/// The number of members in a line. A signature without a name is one, too.
+fn count_names(member: &str) -> usize {
+  let end = member.find(['(', '<', '?', ':', '[']).unwrap_or_default();
+  member[..end].split_ascii_whitespace().count().max(1)
 }
 
 impl Source {
@@ -126,6 +143,7 @@ impl Source {
     match module.body.into_iter().next()? {
       ModuleItem::Stmt(Stmt::Decl(Decl::TsInterface(mut interface))) => {
         interface.visit_mut_with(&mut SymbolNames);
+        interface.visit_mut_with(&mut TypeParameterNames::new(name));
         Some(Declaration::Interface(interface))
       }
       ModuleItem::Stmt(Stmt::Decl(Decl::TsTypeAlias(alias))) => Some(Declaration::Alias(alias)),
@@ -161,6 +179,76 @@ impl VisitMut for SymbolNames {
   }
 }
 
+/// Gives the type parameters of each signature names of their own. The overloads of a function are tried one after the other,
+/// and what is known about `T` in one of them must not reach the next one.
+struct TypeParameterNames<'a> {
+  count: usize,
+  /// The names around the current type and the new ones.
+  known: Vec<(Atom, Atom)>,
+  owner: &'a str,
+}
+
+impl<'a> TypeParameterNames<'a> {
+  fn new(owner: &'a str) -> Self {
+    Self {
+      count: 0,
+      known: vec![],
+      owner,
+    }
+  }
+
+  fn rename(&self, id: &mut Ident) {
+    if let Some((_, name)) = self.known.iter().rfind(|(name, _)| *name == id.sym) {
+      id.sym = name.clone();
+    }
+  }
+
+  fn signature(&mut self, params: Option<&TsTypeParamDecl>, visit: impl FnOnce(&mut Self)) {
+    let start = self.known.len();
+    if let Some(params) = params {
+      self.count += 1;
+      for param in &params.params {
+        let name = &param.name.sym;
+        let own = format!("{name} {}{}", self.owner, self.count);
+        self.known.push((name.clone(), own.into()));
+      }
+    }
+    visit(self);
+    self.known.truncate(start);
+  }
+}
+
+impl VisitMut for TypeParameterNames<'_> {
+  fn visit_mut_ts_call_signature_decl(&mut self, call: &mut TsCallSignatureDecl) {
+    self.signature(call.type_params.clone().as_deref(), |this| {
+      call.visit_mut_children_with(this)
+    });
+  }
+
+  fn visit_mut_ts_construct_signature_decl(&mut self, construct: &mut TsConstructSignatureDecl) {
+    self.signature(construct.type_params.clone().as_deref(), |this| {
+      construct.visit_mut_children_with(this);
+    });
+  }
+
+  fn visit_mut_ts_entity_name(&mut self, name: &mut TsEntityName) {
+    if let TsEntityName::Ident(id) = name {
+      self.rename(id);
+    }
+  }
+
+  fn visit_mut_ts_method_signature(&mut self, method: &mut TsMethodSignature) {
+    self.signature(method.type_params.clone().as_deref(), |this| {
+      method.visit_mut_children_with(this);
+    });
+  }
+
+  fn visit_mut_ts_type_param(&mut self, param: &mut TsTypeParam) {
+    self.rename(&mut param.name);
+    param.visit_mut_children_with(self);
+  }
+}
+
 /// The declaration of a type.
 pub(super) fn declaration(name: &str) -> Option<&'static Declaration> {
   let source = SOURCES.get(name)?;
@@ -170,6 +258,11 @@ pub(super) fn declaration(name: &str) -> Option<&'static Declaration> {
 /// The names of the members that only later versions of the library declare in an interface.
 pub(super) fn recent_members(name: &str) -> &'static [&'static str] {
   SOURCES.get(name).map_or(&[], |source| &source.recent)
+}
+
+/// The positions of the overloads that another declaration of an interface adds later. TypeScript tries them first.
+pub(super) fn later_overloads(name: &str) -> &'static [usize] {
+  SOURCES.get(name).map_or(&[], |source| &source.later)
 }
 
 /// Whether a type parameter of a declaration has a constraint, if the table has the declaration.
@@ -245,14 +338,7 @@ fn test_declarations() {
   for (name, source) in SOURCES.iter() {
     assert!(declaration(name).is_some(), "{}", source.text(name));
     if let Some(Declaration::Interface(interface)) = declaration(name) {
-      let count: usize = source
-        .members
-        .iter()
-        .map(|member| {
-          let end = member.find(['(', '<', '?', ':', '[']).unwrap_or_default();
-          member[..end].split_ascii_whitespace().count().max(1)
-        })
-        .sum();
+      let count: usize = source.members.iter().map(|member| count_names(member)).sum();
       assert_eq!(interface.body.body.len(), count, "{name}");
     }
   }

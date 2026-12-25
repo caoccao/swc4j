@@ -43,6 +43,7 @@ use super::references::{PatternPart, pattern_id};
 use super::signatures::{Callback, SignatureKind};
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, name_type};
+use super::variances::Variances;
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
 /// Longer text cannot be the name of a type, and repeated concatenation grows exponentially.
@@ -289,6 +290,19 @@ pub(crate) struct Signature<'a> {
   pub receiver: Option<Option<&'a TsType>>,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
+  /// The functions that make this signature, if the called value has one of several types. The result is the one of any of
+  /// them.
+  pub parts: Vec<usize>,
+  /// The address of the function that this one comes from, with other type arguments.
+  pub source: Option<usize>,
+}
+
+impl Signature<'_> {
+  /// The address of the function in the program, or else the one of its result.
+  pub fn identity(&self) -> Option<usize> {
+    let body = self.body.map(|body| body.address());
+    self.source.or(body).or(self.annotation.map(address))
+  }
 }
 
 /// A type parameter of a call whose arguments are being read.
@@ -626,6 +640,8 @@ pub(crate) struct Shape<'a> {
   pub spread: BTreeSet<Atom>,
   /// The elements of a tuple after the ones with a known position.
   pub tail: Option<Tail>,
+  /// The address of the type `{ .. }` in the program.
+  pub written: Option<usize>,
 }
 
 impl<'a> Shape<'a> {
@@ -960,6 +976,29 @@ pub(crate) struct AliasOrigin {
 /// The block and the address of an argument, and the type of its place.
 type ArgumentKey = (usize, usize, Option<Option<Type>>);
 
+/// What makes a type of a comparison, which can contain itself with other type arguments.
+#[derive(Clone, Eq, PartialEq)]
+enum ComparedDeclaration {
+  /// The address of a function or of its result, or the one of a type `{ .. }`.
+  Function(usize),
+  Library(Atom),
+  /// A generic declaration.
+  Object(Id),
+  /// Any other object.
+  Scope(usize),
+  /// The number of its elements, and whether it is readonly.
+  Tuple(usize, bool),
+}
+
+/// One side of a comparison of two types.
+struct ComparedType {
+  declaration: Option<ComparedDeclaration>,
+  /// Whether this or an outer type is the third one with the same declaration. An older type does not count, because the
+  /// arguments of a type are older than itself.
+  is_repeated: bool,
+  order: usize,
+}
+
 /// What several types have in common.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum CommonType {
@@ -1034,7 +1073,7 @@ pub(crate) struct Inference<'a> {
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
   comparisons: HashMap<(Comparison, Relation), usize>,
   /// The objects in these comparisons, in the same order.
-  compared_objects: Vec<Option<(usize, usize)>>,
+  comparison_types: Vec<[ComparedType; 2]>,
   /// The functions whose results are being read, from the outer ones to the inner ones. Until the end, they have no type.
   unfinished_functions: Vec<usize>,
   /// How often something asked for the result of one of them.
@@ -1132,6 +1171,8 @@ pub(crate) struct Inference<'a> {
   pub(super) skipped_function: Option<usize>,
   /// The bodies of the functions in the arguments of a call whose first overload does not expect a function there.
   pub(super) asked_functions: HashSet<usize>,
+  /// The bodies of the functions whose places ask for a result of a type that is not known.
+  pub(super) unclear_functions: HashSet<usize>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
   pub(super) parameters: super::candidates::ParameterNames,
   /// The variables of the parameters by the addresses of their functions.
@@ -1148,6 +1189,10 @@ pub(crate) struct Inference<'a> {
   pub(super) waiting: Vec<WaitingType<'a>>,
   pub(super) waiting_annotations: HashMap<(usize, usize), usize>,
   pub(super) waiting_values: HashMap<WaitingValue, usize>,
+  /// The directions in which the arguments of generic declarations are compared, by the names of the declarations.
+  pub(super) variances: HashMap<Id, Variances>,
+  /// The signatures of values with one of several types, by the functions that make them.
+  pub(super) combined_functions: HashMap<Vec<usize>, Option<usize>>,
   /// The outermost unfinished loop that the last declaration depends on.
   origin: usize,
   /// The results that depend on an unfinished loop.
@@ -1161,6 +1206,13 @@ impl<'a> Inference<'a> {
   pub(super) fn add_signature(&mut self, signature: Signature<'a>) -> usize {
     self.functions.push(signature);
     self.functions.len() - 1
+  }
+
+  /// A method belongs to another declaration of the same interface than the ones before it.
+  pub(super) fn add_later_overload(&mut self, method: &'a TsMethodSignature) {
+    if let Some(declaration) = self.method_declarations.get_mut(&address(method)) {
+      declaration.list = usize::MAX;
+    }
   }
 
   /// Add the members of an object type or an interface to a shape.
@@ -1262,6 +1314,14 @@ impl<'a> Inference<'a> {
       && self.functions[*function].result.take().is_some()
     {
       self.common_types.clear();
+    }
+  }
+
+  /// The place of a function says something about its result, but the type is not known. Without a later decision, the result
+  /// can be a literal or not.
+  pub(super) fn leave_result(&mut self, address: usize) {
+    if !self.asked_functions.contains(&address) {
+      self.unclear_functions.insert(address);
     }
   }
 
@@ -1524,7 +1584,9 @@ impl<'a> Symbols<'a> {
   pub(super) fn with_whole_targets<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
     let parent = std::mem::replace(&mut self.inference.is_target_part, false);
     let relation = std::mem::take(&mut self.inference.relation);
+    let compared = std::mem::take(&mut self.inference.comparison_types);
     let value = read(self);
+    self.inference.comparison_types = compared;
     self.inference.is_target_part = parent;
     self.inference.relation = relation;
     value
@@ -1540,30 +1602,89 @@ impl<'a> Symbols<'a> {
     origin.map(|origin| origin.name.clone())
   }
 
-  /// Whether some of the objects around an object have the same declaration, each with new type arguments.
-  pub(super) fn is_deeply_nested(&self, scope: usize, outer: impl Iterator<Item = usize>, limit: usize) -> bool {
-    let Some(name) = self.recursive_declaration(scope) else {
+  /// Whether the last of some objects, each inside of the one before it, has the same declaration as one of the others. An
+  /// object with older type arguments does not count.
+  pub(super) fn is_deeply_nested(&self, objects: impl DoubleEndedIterator<Item = usize> + Clone) -> bool {
+    let name = objects
+      .clone()
+      .next_back()
+      .and_then(|scope| self.compared_declaration(scope));
+    let Some(name) = name else {
       return false;
     };
     let mut last = 0;
     let mut count = 0;
-    for outer in outer.filter(|outer| self.recursive_declaration(*outer).as_ref() == Some(&name)) {
-      count += usize::from(outer > last);
-      last = outer;
+    for scope in objects.filter(|scope| self.compared_declaration(*scope).as_ref() == Some(&name)) {
+      count += usize::from(scope >= last);
+      last = scope;
     }
-    count >= limit
+    count >= 2
   }
 
-  /// The outermost comparison if both objects repeat their declarations. TypeScript stops at the third time.
-  fn repeated_comparison(&self, source: usize, target: usize) -> Option<usize> {
-    let outer = || self.inference.compared_objects.iter().flatten();
-    if self.inference.compared_objects.len() < 3
-      || !self.is_deeply_nested(source, outer().map(|(source, _)| *source), 3)
-      || !self.is_deeply_nested(target, outer().map(|(_, target)| *target), 3)
-    {
-      return None;
+  /// Whether two objects have the same generic declaration, so that their type arguments tell everything about them.
+  pub(super) fn has_same_declaration(&self, source: usize, target: usize) -> bool {
+    match self.compared_declaration(source) {
+      None | Some(ComparedDeclaration::Function(_) | ComparedDeclaration::Scope(_)) => false,
+      declaration => declaration == self.compared_declaration(target),
     }
-    self.inference.compared_objects.iter().position(Option::is_some)
+  }
+
+  fn compared_declaration(&self, scope: usize) -> Option<ComparedDeclaration> {
+    if let Some(name) = self.recursive_declaration(scope) {
+      return Some(ComparedDeclaration::Object(name));
+    }
+    if let Some(library) = self.inference.library_objects.get(&scope) {
+      return Some(ComparedDeclaration::Library(library.name.clone()));
+    }
+    let shape = self.inference.shapes.get(&scope)?;
+    match shape.kind {
+      Kind::Array => {
+        let name = if shape.is_readonly { "ReadonlyArray" } else { "Array" };
+        Some(ComparedDeclaration::Library(name.into()))
+      }
+      Kind::Tuple => Some(ComparedDeclaration::Tuple(shape.names.len(), shape.is_readonly)),
+      _ => Some(
+        shape
+          .written
+          .map_or(ComparedDeclaration::Scope(scope), ComparedDeclaration::Function),
+      ),
+    }
+  }
+
+  /// The declaration of a type in a comparison. Each function type of the program is one of its own.
+  fn compared_type(&self, comparison: Comparison, is_target: bool) -> ComparedType {
+    let (declaration, order) = match comparison {
+      // TypeScript compares a parameter that is a function together with the function around it.
+      Comparison::Functions(_, _, Some(_), _) => (None, 0),
+      Comparison::Functions(source, target, None, _) => {
+        let index = if is_target { target } else { source };
+        let signature = &self.inference.functions[index];
+        (signature.identity().map(ComparedDeclaration::Function), index + 1)
+      }
+      Comparison::Objects(source, target) => {
+        let scope = if is_target { target } else { source };
+        (self.compared_declaration(scope), scope)
+      }
+    };
+    let mut outer = self
+      .inference
+      .comparison_types
+      .iter()
+      .map(|types| &types[usize::from(is_target)]);
+    let is_repeated = outer.clone().next_back().is_some_and(|ty| ty.is_repeated)
+      || declaration.is_some() && {
+        let (mut count, mut last) = (0, 0);
+        for ty in outer.by_ref().filter(|ty| ty.declaration == declaration) {
+          count += usize::from(ty.order >= last);
+          last = ty.order;
+        }
+        count + usize::from(order >= last) >= 3
+      };
+    ComparedType {
+      declaration,
+      is_repeated,
+      order,
+    }
   }
 
   /// Compare two types once. They can share their parts, or contain themselves.
@@ -1582,26 +1703,22 @@ impl<'a> Symbols<'a> {
       self.recall(&key);
       return known;
     }
-    let objects = match comparison.0 {
-      Comparison::Functions(..) => None,
-      Comparison::Objects(source, target) => Some((source, target)),
-    };
-    if let Some((source, target)) = objects
-      && let Some(position) = self.repeated_comparison(source, target)
-    {
-      // Such types never end, e.g. with a method that returns an object of the same class for a larger type argument.
-      self.inference.assumed = self.inference.assumed.min(position);
+    let types = [false, true].map(|is_target| self.compared_type(comparison.0, is_target));
+    if types.iter().all(|ty| ty.is_repeated) {
+      // Such types might never end, e.g. with a method that returns an object of the same class for a larger type argument.
+      // TypeScript stops when it finds both declarations for the third time.
+      self.inference.assumed = 0;
       return Some(true);
     }
     let position = self.inference.comparisons.len();
     self.inference.comparisons.insert(comparison, position);
-    self.inference.compared_objects.push(objects);
+    self.inference.comparison_types.push(types);
     let start = self.inference.unsettled_count();
     let outer = self.inference.assumed;
     let unfinished = self.inference.unfinished_results;
     let (result, origin) = self.track(compare);
     self.inference.comparisons.remove(&comparison);
-    self.inference.compared_objects.pop();
+    self.inference.comparison_types.pop();
     if result.is_none() && self.inference.unfinished_results > unfinished {
       self.inference.undecided.push(comparison);
     }
@@ -2296,6 +2413,7 @@ impl<'a> Symbols<'a> {
           let ty = self.constrained_values(&parameter, &ty)?;
           self.member(&ty, name)
         }
+        WaitingValue::Uninferred(ty) => self.member(&ty, name),
         _ => None,
       },
       Type::Union(types) => {
@@ -2466,6 +2584,24 @@ impl<'a> Symbols<'a> {
       }
       _ => vec![scope],
     }
+  }
+
+  /// Whether a class or an interface extends another one.
+  pub(crate) fn has_base(&self, scope: usize) -> bool {
+    let shape = self.inference.shapes.get(&scope);
+    shape.is_some_and(|shape| !shape.bases.is_empty())
+  }
+
+  /// Whether a base class can have a static member with this name.
+  pub(crate) fn has_inherited_member(&mut self, scope: usize, name: &Atom) -> bool {
+    let count = self.inference.shapes.get(&scope).map_or(0, |shape| shape.bases.len());
+    (0..count).any(|index| {
+      let property = self.request(|symbols| {
+        let base = symbols.base(scope, index)?;
+        Some(symbols.find_property(base, name))
+      });
+      !matches!(property, Some(Property::Missing))
+    })
   }
 
   /// What is known about a member of an object.
@@ -2861,7 +2997,7 @@ impl<'a> Symbols<'a> {
       _ => return None,
     };
     let ty = if let Some(annotation) = annotation {
-      let ty = self.type_of(block, &annotation.type_ann);
+      let ty = self.annotated_type(block, &annotation.type_ann);
       if member.is_class_prop() && annotation.type_ann.is_ts_conditional_type() {
         // TypeScript applies the type of `this` to such a member, which reads the type again.
         ty.map(Type::unchecked)
@@ -3430,6 +3566,7 @@ impl<'a> Symbols<'a> {
           let constraint = self.constraint_of(id)?;
           self.non_nullish(&constraint)
         }
+        (ty, None) if self.is_member_access(ty) => self.with_constraints(ty),
         (ty, None) => Some(ty.clone()),
       });
       types.collect::<Vec<_>>()
@@ -3449,7 +3586,7 @@ impl<'a> Symbols<'a> {
     self.binding(block, id).is_none() && !self.is_unresolved(id)
   }
 
-  /// The only name that a computed key can have, also the one of a symbol. TypeScript finds no constant enum with any other key.
+  /// The names that a computed key can have, also the ones of symbols. TypeScript finds no constant enum with any other key.
   pub(crate) fn key_name(&mut self, block: usize, expr: &'a Expr) -> Names {
     let members = self.request(|symbols| {
       let ty = symbols.constrained_type(block, expr)?;
@@ -3457,10 +3594,19 @@ impl<'a> Symbols<'a> {
     });
     match members.as_deref() {
       None => Names::Unknown,
-      Some([ty]) if ty.is_recent() => Names::Unknown,
-      Some([Type::Literal(value, _)]) => value.name().map_or(Names::None, Names::Known),
-      Some([Type::Unique(symbol)]) => Names::Known(symbol.name()),
-      Some(_) => Names::None,
+      Some(types) if types.iter().any(Type::is_recent) => Names::Unknown,
+      Some(types) => {
+        let names = types.iter().map(|ty| match ty {
+          Type::Literal(value, _) => value.name(),
+          Type::Unique(symbol) => Some(symbol.name()),
+          _ => None,
+        });
+        match names.collect::<Option<Vec<_>>>() {
+          Some(mut names) if names.len() == 1 => Names::Known(names.remove(0)),
+          Some(names) if !names.is_empty() => Names::OneOf(names),
+          _ => Names::None,
+        }
+      }
     }
   }
 

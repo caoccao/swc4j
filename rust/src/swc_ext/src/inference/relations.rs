@@ -26,8 +26,10 @@ use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Relatio
 use super::library::{has_own_member, is_object_member};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
+use super::substitution::WaitingValue;
 use super::templates::{is_any_case, is_part_of};
 use super::types::{Literal, MAX_TYPES, Type, is_numeric};
+use super::variances::Relationship;
 use crate::symbols::Symbols;
 
 /// TypeScript gives up on a union if the values of an object have more combinations.
@@ -54,6 +56,8 @@ pub(super) fn any(results: impl IntoIterator<Item = Option<bool>>) -> Option<boo
 
 /// What the arguments of two types with the same generic alias tell about the types.
 enum Arguments {
+  /// They exclude each other, whatever the members are.
+  Excluded,
   /// They are enough, whatever the members are.
   Matching,
   /// The members decide.
@@ -131,6 +135,12 @@ impl<'a> Symbols<'a> {
         };
       }
       (source, target) if source.as_parameter().or(target.as_parameter()).is_some() => return None,
+      (Type::Waiting(_), target) if let Some(WaitingValue::Uninferred(source)) = self.waited_value(source) => {
+        return self.is_assignable(&source, target);
+      }
+      (source, Type::Waiting(_)) if let Some(WaitingValue::Uninferred(target)) = self.waited_value(target) => {
+        return self.is_assignable(source, &target);
+      }
       (Type::Spread(_) | Type::Waiting(_), _) | (_, Type::Spread(_) | Type::Waiting(_)) => return None,
       (Type::Deferred(source), target) => {
         let source = source.limit.clone()?;
@@ -172,7 +182,7 @@ impl<'a> Symbols<'a> {
         ];
         match self.compare_aliases(origins, false) {
           Arguments::Matching => return Some(true),
-          Arguments::Members => {}
+          Arguments::Excluded | Arguments::Members => {}
           Arguments::Unclear => result = None,
         }
       }
@@ -285,6 +295,19 @@ impl<'a> Symbols<'a> {
         }
       }
       return object.filter(|is_assignable| *is_assignable || primitive.is_nullish());
+    }
+    // TypeScript does not keep the alias of an array or a tuple.
+    let origins = [source, target].map(|ty| match ty {
+      Type::Function(_) => self.inference.other_origins.get(ty).cloned(),
+      _ => None,
+    });
+    if let [Some(from), Some(to)] = origins
+      && from.name == to.name
+    {
+      match self.compare_by_variance(&from.name, &from.args, &to.args, false) {
+        Relationship::Known(is_related) => return Some(is_related),
+        Relationship::Members | Relationship::Unknown => {}
+      }
     }
     if let Some(library) = self.collection_type(source) {
       return self.is_assignable(&Type::Library(library), target);
@@ -626,16 +649,22 @@ impl<'a> Symbols<'a> {
         return Some(true);
       }
     }
+    if self.lacks_common_property(source, target)? {
+      return Some(false);
+    }
+    // TypeScript compares the arguments of the same declaration first, and does not always look at the members.
+    let mut is_unclear = false;
     if let (Some((name, from)), Some((other, to))) = (
       self.inference.generic_objects.get(&source).cloned(),
       self.inference.generic_objects.get(&target).cloned(),
     ) && name == other
-      && self.has_same_arguments(&from, &to)
     {
-      return Some(true);
-    }
-    if self.lacks_common_property(source, target)? {
-      return Some(false);
+      match self.compare_by_variance(&name, &from, &to, is_part) {
+        Relationship::Known(is_related) => return Some(is_related),
+        Relationship::Members => {}
+        Relationship::Unknown if self.has_same_arguments(&from, &to) => return Some(true),
+        Relationship::Unknown => is_unclear = true,
+      }
     }
     if !self.inference.relation.is_subtype()
       && self.inference.shapes.get(&target)?.is_partial
@@ -644,12 +673,26 @@ impl<'a> Symbols<'a> {
       return Some(true);
     }
     match self.compare_arguments(source, target, is_part) {
+      Arguments::Excluded => Some(false),
       Arguments::Matching => Some(true),
-      Arguments::Members => self.has_type_of_object(source, target, &BTreeSet::new(), is_part),
+      Arguments::Members if !is_unclear => self.has_type_of_object(source, target, &BTreeSet::new(), is_part),
+      // The arguments could exclude each other.
+      Arguments::Members => {
+        let result = self.has_type_of_object(source, target, &BTreeSet::new(), is_part);
+        result.filter(|is_assignable| !is_assignable)
+      }
       Arguments::Unclear => {
         let result = self.has_type_of_object(source, target, &BTreeSet::new(), is_part);
-        result.filter(|is_assignable| *is_assignable)
+        result.filter(|is_assignable| *is_assignable && !is_unclear)
       }
+    }
+  }
+
+  /// Compares two type arguments. `is_part` tells that their types are parts of an intersection, and so are the arguments.
+  pub(super) fn is_assignable_argument(&mut self, source: &Type, target: &Type, is_part: bool) -> Option<bool> {
+    match (source, target) {
+      (Type::Object(source), Type::Object(target)) if is_part => self.is_assignable_object(*source, *target, true),
+      _ => self.is_assignable(source, target),
     }
   }
 
@@ -703,7 +746,7 @@ impl<'a> Symbols<'a> {
       && source.args.len() == target.args.len()
     {
       let result = self.compare_origins(source, target, is_part);
-      if matches!(result, Arguments::Matching) {
+      if matches!(result, Arguments::Excluded | Arguments::Matching) {
         return result;
       }
       first.get_or_insert(result);
@@ -715,6 +758,14 @@ impl<'a> Symbols<'a> {
 
   fn compare_origins(&mut self, from: &AliasOrigin, to: &AliasOrigin, is_part: bool) -> Arguments {
     let (name, source, target) = (&from.name, &from.args, &to.args);
+    if name.1 != Default::default() {
+      match self.compare_by_variance(name, source, target, is_part) {
+        Relationship::Known(true) => return Arguments::Matching,
+        Relationship::Known(false) => return Arguments::Excluded,
+        Relationship::Members => return Arguments::Members,
+        Relationship::Unknown => {}
+      }
+    }
     let is_quirky = source.iter().chain(target).flatten().any(|ty| {
       let mut shapes = ty.members().iter().filter_map(|ty| match ty {
         Type::Object(scope) => self.inference.shapes.get(scope),
@@ -728,10 +779,7 @@ impl<'a> Symbols<'a> {
         results.push([None; 2]);
         continue;
       };
-      let mut compare = |source: &Type, target: &Type| match (source, target) {
-        (Type::Object(source), Type::Object(target)) if is_part => self.is_assignable_object(*source, *target, true),
-        _ => self.is_assignable(source, target),
-      };
+      let mut compare = |source: &Type, target: &Type| self.is_assignable_argument(source, target, is_part);
       results.push([compare(source, target), compare(target, source)]);
     }
     let is_global = name.1 == Default::default();
@@ -973,7 +1021,8 @@ impl<'a> Symbols<'a> {
     for list in keys.lists {
       results.push(self.has_type_of_object(source, list, compared, is_part));
     }
-    for name in keys.names.iter().chain(&keys.hidden) {
+    // The order matters to a type that contains itself with other type arguments. A property before that one can decide.
+    for name in keys.order.as_ref().unwrap_or(&keys.names).iter().chain(&keys.hidden) {
       if compared.contains(name) {
         continue;
       }

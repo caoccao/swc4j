@@ -24,8 +24,8 @@ use swc_ecma_ast::*;
 
 use super::declarations::{Base, Field, Kind, Property, Shape};
 use super::library_declarations::{
-  Declaration, declaration, global_values, is_declared, is_global_name, is_namespace, recent_members, type_of_value,
-  value_of_type,
+  Declaration, declaration, global_values, is_declared, is_global_name, is_namespace, later_overloads, recent_members,
+  type_of_value, value_of_type,
 };
 use super::metadata::RuntimeType;
 use super::relations::{all, any};
@@ -336,6 +336,11 @@ impl<'a> Symbols<'a> {
     self
       .inference
       .add_members(&mut shape, block, Some(&interface.id), &interface.body.body);
+    for index in later_overloads(&library.name) {
+      if let Some(TsTypeElement::TsMethodSignature(method)) = interface.body.body.get(*index) {
+        self.inference.add_later_overload(method);
+      }
+    }
     if is_namespace(&library.name)
       && library.name != "globalThis"
       && let Some(global) = self.inference.global_scope
