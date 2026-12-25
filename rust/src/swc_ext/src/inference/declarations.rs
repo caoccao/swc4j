@@ -41,6 +41,7 @@ use super::lists::Tail;
 use super::narrowing::FINAL;
 use super::references::{PatternPart, pattern_id};
 use super::signatures::{Callback, SignatureKind};
+use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::{Key, MemberName, Symbols, computed_name, enum_member_name, member_name};
 
@@ -51,7 +52,7 @@ const MAX_DEPTH: usize = 20;
 /// An expression that nests deeper has an unknown type, so that the stack does not overflow.
 const MAX_NESTING: usize = 100;
 /// The number of generic types and computed objects that one declaration can use.
-const MAX_WORK: usize = 200;
+const MAX_WORK: usize = 1000;
 
 /// A declared name.
 pub(crate) enum Binding<'a> {
@@ -190,6 +191,20 @@ pub(crate) struct Parameter<'a> {
 }
 
 impl<'a> Parameter<'a> {
+  /// A parameter that no program writes.
+  pub fn with_type(ty: Type, is_optional: bool) -> Self {
+    Self {
+      initializer: None,
+      pattern: None,
+      inferred: Some(ty),
+      limit: None,
+      name: None,
+      annotation: None,
+      is_optional,
+      is_rest: false,
+    }
+  }
+
   pub fn new(pat: &'a Pat) -> Self {
     let (name, is_optional) = match pat {
       Pat::Assign(assign) => (assign.left.as_ident(), true),
@@ -635,6 +650,13 @@ impl<'a> Shape<'a> {
     }
   }
 
+  pub fn literal() -> Self {
+    Self {
+      is_literal: true,
+      ..Self::object()
+    }
+  }
+
   pub fn object() -> Self {
     Self {
       kind: Kind::Object,
@@ -766,10 +788,10 @@ impl<'a> Shape<'a> {
     };
   }
 
-  /// The declaration of a member, unless its type is known.
+  /// The declaration of a member, unless all parts of its type are known.
   pub fn field(&self, name: &Atom) -> Option<&Field<'a>> {
     match self.names.get(name)? {
-      Field::Known(None) => self.unread.get(name).or(self.names.get(name)),
+      Field::Known(_) => self.unread.get(name).or(self.names.get(name)),
       field => Some(field),
     }
   }
@@ -938,6 +960,15 @@ pub(crate) struct AliasOrigin {
 /// The block and the address of an argument, and the type of its place.
 type ArgumentKey = (usize, usize, Option<Option<Type>>);
 
+/// What several types have in common.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum CommonType {
+  /// The one that contains all others.
+  Supertype,
+  /// The union of the ones that do not belong to another one.
+  Union,
+}
+
 #[derive(Default)]
 pub(crate) struct Inference<'a> {
   /// The fields without a type and a value, which get their types from the code that assigns them.
@@ -996,8 +1027,14 @@ pub(crate) struct Inference<'a> {
   pub(super) last_assumed: usize,
   /// The results that depend on an unfinished comparison.
   assumptions: HashMap<CacheKey, usize>,
+  /// The scopes of functions and classes with type parameters.
+  generic_blocks: HashSet<usize>,
+  /// The last types of each kind, and what they have in common.
+  common_types: HashMap<CommonType, (Vec<Type>, Type)>,
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
   comparisons: HashMap<(Comparison, Relation), usize>,
+  /// The objects in these comparisons, in the same order.
+  compared_objects: Vec<Option<(usize, usize)>>,
   /// The functions whose results are being read, from the outer ones to the inner ones. Until the end, they have no type.
   unfinished_functions: Vec<usize>,
   /// How often something asked for the result of one of them.
@@ -1028,14 +1065,14 @@ pub(crate) struct Inference<'a> {
   /// The enum whose initializers are being read.
   enumeration: Option<usize>,
   folded: HashMap<Id, Option<Literal>>,
-  /// Whether something has read `this` in a class. Its type is another one for the objects of derived classes.
+  /// Whether the types so far can have the type of `this` in a class, which is another one for the objects of derived classes.
   pub(super) has_receivers: bool,
   /// Whether a type parameter has the members of its constraint. This is wrong for the result of a function, whose type
   /// arguments can have other members.
   pub(super) has_constraints: bool,
   /// The arrays with the elements that the code adds.
   final_arrays: HashMap<Type, Type>,
-  function_indices: HashMap<usize, usize>,
+  pub(super) function_indices: HashMap<usize, usize>,
   /// The address of the statements that are being read.
   pub declaring: usize,
   /// The methods of objects by the index of the method and the type of the object, and the same for overloaded methods.
@@ -1046,7 +1083,9 @@ pub(crate) struct Inference<'a> {
   /// The generic aliases that made functions, arrays and tuples. Only the inference of type parameters asks for them.
   pub(super) other_origins: HashMap<Type, Rc<AliasOrigin>>,
   /// The declarations and the arguments of generic interfaces and classes by the scopes of the objects.
-  pub(super) generic_objects: HashMap<usize, Instance>,
+  pub generic_objects: HashMap<usize, Instance>,
+  /// The members of a generic class as the program declares them, before any of them has a type.
+  pub generic_members: HashMap<usize, Shape<'a>>,
   pub(super) functions: Vec<Signature<'a>>,
   /// The first values of the variables.
   initial: HashMap<Id, Option<Type>>,
@@ -1085,6 +1124,12 @@ pub(crate) struct Inference<'a> {
   /// The bodies of the functions whose results TypeScript needed to compare them with other ones, and what the first of these
   /// functions returns. Their places do not tell anything else about the results.
   pub(super) compared_functions: HashMap<usize, Option<Type>>,
+  /// The overloads that calls use, by the addresses of the called functions.
+  pub(super) selected_functions: HashMap<usize, usize>,
+  /// The addresses of the functions in the calls whose signatures are not known yet.
+  pub(super) resolving: Vec<usize>,
+  /// The function that stands for the callbacks in the arguments of a call while TypeScript skips them.
+  pub(super) skipped_function: Option<usize>,
   /// The bodies of the functions in the arguments of a call whose first overload does not expect a function there.
   pub(super) asked_functions: HashSet<usize>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
@@ -1100,9 +1145,9 @@ pub(crate) struct Inference<'a> {
   pub(super) this_types: HashMap<usize, usize>,
   pub(super) types: HashMap<Id, Option<Type>>,
   /// The types that depend on type parameters.
-  pub(super) waiting: Vec<super::substitution::WaitingType<'a>>,
+  pub(super) waiting: Vec<WaitingType<'a>>,
   pub(super) waiting_annotations: HashMap<(usize, usize), usize>,
-  pub(super) waiting_values: HashMap<Type, usize>,
+  pub(super) waiting_values: HashMap<WaitingValue, usize>,
   /// The outermost unfinished loop that the last declaration depends on.
   origin: usize,
   /// The results that depend on an unfinished loop.
@@ -1208,6 +1253,18 @@ impl<'a> Inference<'a> {
     index
   }
 
+  /// Remember what the place of a function says about its result at the moment when TypeScript needs the result. Something else
+  /// can have read the function before.
+  pub(super) fn decide_result(&mut self, address: usize, result: Option<Type>) {
+    self.compared_functions.insert(address, result);
+    if let Some(function) = self.function_indices.get(&address)
+      && !self.unfinished_functions.contains(function)
+      && self.functions[*function].result.take().is_some()
+    {
+      self.common_types.clear();
+    }
+  }
+
   /// The return type that a function declares.
   pub(super) fn annotation(&self, function: usize) -> Option<&'a TsType> {
     self.functions[function].annotation
@@ -1227,6 +1284,28 @@ impl<'a> Inference<'a> {
   /// Whether a scope belongs to an enum.
   pub(super) fn is_enum(&self, scope: usize) -> bool {
     self.enums.contains_key(&scope)
+  }
+
+  /// Declare type parameters that stand for themselves in the code of a scope.
+  pub fn add_type_params(&mut self, block: usize, params: impl IntoIterator<Item = (Id, Option<&'a TsType>)>) {
+    for (id, constraint) in params {
+      self.generic_blocks.insert(block);
+      let name = TypeName::Parameter(block, constraint);
+      self.type_names.entry(id).or_insert(name);
+    }
+  }
+
+  /// Remember what some types have in common. It has to be certain.
+  pub(super) fn keep_type(&mut self, kind: CommonType, types: Vec<Type>, ty: &Type) {
+    if self.assumptions.is_empty() && self.provisional.is_empty() && !self.has_limits() {
+      self.common_types.insert(kind, (types, ty.clone()));
+    }
+  }
+
+  /// The last types of a kind, and what they have in common.
+  pub(super) fn known_type(&self, kind: CommonType) -> Option<&(Vec<Type>, Type)> {
+    let is_certain = self.assumptions.is_empty() && self.provisional.is_empty();
+    self.common_types.get(&kind).filter(|_| is_certain)
   }
 
   /// Forget the unsettled results since a position.
@@ -1451,6 +1530,42 @@ impl<'a> Symbols<'a> {
     value
   }
 
+  /// The generic declaration of an object, which can contain itself with other type arguments.
+  fn recursive_declaration(&self, scope: usize) -> Option<Id> {
+    if let Some((name, _)) = self.inference.generic_objects.get(&scope) {
+      return Some(name.clone());
+    }
+    let shape = self.inference.shapes.get(&scope);
+    let origin = shape.and_then(|shape| shape.origin.as_ref());
+    origin.map(|origin| origin.name.clone())
+  }
+
+  /// Whether some of the objects around an object have the same declaration, each with new type arguments.
+  pub(super) fn is_deeply_nested(&self, scope: usize, outer: impl Iterator<Item = usize>, limit: usize) -> bool {
+    let Some(name) = self.recursive_declaration(scope) else {
+      return false;
+    };
+    let mut last = 0;
+    let mut count = 0;
+    for outer in outer.filter(|outer| self.recursive_declaration(*outer).as_ref() == Some(&name)) {
+      count += usize::from(outer > last);
+      last = outer;
+    }
+    count >= limit
+  }
+
+  /// The outermost comparison if both objects repeat their declarations. TypeScript stops at the third time.
+  fn repeated_comparison(&self, source: usize, target: usize) -> Option<usize> {
+    let outer = || self.inference.compared_objects.iter().flatten();
+    if self.inference.compared_objects.len() < 3
+      || !self.is_deeply_nested(source, outer().map(|(source, _)| *source), 3)
+      || !self.is_deeply_nested(target, outer().map(|(_, target)| *target), 3)
+    {
+      return None;
+    }
+    self.inference.compared_objects.iter().position(Option::is_some)
+  }
+
   /// Compare two types once. They can share their parts, or contain themselves.
   pub(super) fn compared(
     &mut self,
@@ -1467,13 +1582,26 @@ impl<'a> Symbols<'a> {
       self.recall(&key);
       return known;
     }
+    let objects = match comparison.0 {
+      Comparison::Functions(..) => None,
+      Comparison::Objects(source, target) => Some((source, target)),
+    };
+    if let Some((source, target)) = objects
+      && let Some(position) = self.repeated_comparison(source, target)
+    {
+      // Such types never end, e.g. with a method that returns an object of the same class for a larger type argument.
+      self.inference.assumed = self.inference.assumed.min(position);
+      return Some(true);
+    }
     let position = self.inference.comparisons.len();
     self.inference.comparisons.insert(comparison, position);
+    self.inference.compared_objects.push(objects);
     let start = self.inference.unsettled_count();
     let outer = self.inference.assumed;
     let unfinished = self.inference.unfinished_results;
     let (result, origin) = self.track(compare);
     self.inference.comparisons.remove(&comparison);
+    self.inference.compared_objects.pop();
     if result.is_none() && self.inference.unfinished_results > unfinished {
       self.inference.undecided.push(comparison);
     }
@@ -1733,7 +1861,7 @@ impl<'a> Symbols<'a> {
         if let Pat::Assign(assign) = variable.pat {
           if pattern_annotation(variable.pat).is_none()
             && let Some((function, index)) = place
-            && let Some(ty) = self.contextual_default(function, index)
+            && let Some(ty) = self.contextual_default(function, index, block, &assign.right)
           {
             let source = Source {
               annotated: Some(ty),
@@ -2158,18 +2286,22 @@ impl<'a> Symbols<'a> {
         Type::Function(function) => Type::Function(self.function_of_object(function, ty.plain())),
         member => member,
       }),
-      Type::Parameter(id) if self.inference.has_constraints => {
+      Type::Parameter(id) => {
         let constraint = self.constraint_of(id)?;
-        self.nested(|symbols| symbols.member(&constraint, name))
+        self.nested(|symbols| symbols.member_of_constraint(&constraint, name, ty.plain()))
       }
-      Type::Conflict(_)
-      | Type::Deferred(_)
-      | Type::Limited(..)
-      | Type::Parameter(_)
-      | Type::Spread(_)
-      | Type::Unknown
-      | Type::Waiting(_) => None,
+      Type::Conflict(_) | Type::Deferred(_) | Type::Limited(..) | Type::Spread(_) | Type::Unknown => None,
+      ty @ Type::Waiting(_) => match self.waited_value(ty)? {
+        WaitingValue::Intersection(parameter, ty) => {
+          let ty = self.constrained_values(&parameter, &ty)?;
+          self.member(&ty, name)
+        }
+        _ => None,
+      },
       Type::Union(types) => {
+        if let Some(element) = self.element_after_tuples(ty.plain(), name) {
+          return element;
+        }
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, name)).collect();
         Type::union(types)
       }
@@ -2191,6 +2323,22 @@ impl<'a> Symbols<'a> {
       }
       Type::Enum(_) | Type::Mapping(_) | Type::NonPrimitive | Type::Opaque(_) | Type::Other => Some(Type::Other),
     }
+  }
+
+  /// A type parameter has the members of the type that it extends, in which `this` stands for the type parameter.
+  fn member_of_constraint(&mut self, constraint: &Type, name: &Atom, object: &Type) -> Option<Type> {
+    let types: Vec<_> = constraint
+      .members()
+      .iter()
+      .map(|ty| match ty {
+        Type::Object(scope) => {
+          let member = self.property(*scope, name)?;
+          self.received(member, object)
+        }
+        ty => self.member(ty, name),
+      })
+      .collect();
+    Type::union(types)
   }
 
   /// The type of `object.name`. An index signature does not hide a member of all objects there, unlike in `object["name"]`.
@@ -2217,9 +2365,10 @@ impl<'a> Symbols<'a> {
         // A cycle has no type.
         let field = std::mem::replace(field, Field::Known(None));
         let ty = self.declaration(|symbols| symbols.field_of(scope, name, field.clone()));
+        let is_open = ty.is_none() || self.has_open_type(&field);
         if let Some(shape) = self.inference.shapes.get_mut(&scope) {
           shape.names.insert(name.clone(), Field::Known(ty.clone()));
-          if ty.is_none() && matches!(field, Field::Mapped(..) | Field::Signature(..)) {
+          if is_open && matches!(field, Field::Mapped(..) | Field::Signature(..)) {
             shape.unread.insert(name.clone(), field.clone());
           }
         }
@@ -2249,6 +2398,20 @@ impl<'a> Symbols<'a> {
       return Some(Some(Type::Object(scope)));
     }
     self.is_declared(&key).then_some(None)
+  }
+
+  /// Whether some parts of the type of a property need the type arguments of a call.
+  fn has_open_type(&mut self, field: &Field<'a>) -> bool {
+    let Field::Signature(block, TsTypeElement::TsPropertySignature(prop)) = field else {
+      return false;
+    };
+    let Some(annotation) = &prop.type_ann else { return false };
+    let names = self.direct_parameters_in(*block, &annotation.type_ann);
+    let mut parts = vec![];
+    if !names.is_empty() {
+      self.unknown_parts(*block, &annotation.type_ann, &names, &mut parts);
+    }
+    !parts.is_empty()
   }
 
   /// The scope of a base class or an interface.
@@ -2524,6 +2687,20 @@ impl<'a> Symbols<'a> {
 
   /// The type of a member of an object, which can also follow from the code that assigns it.
   pub(super) fn field_of(&mut self, scope: usize, name: &Atom, field: Field<'a>) -> Option<Type> {
+    // With type arguments, the code is the one of the class itself.
+    if let Field::Class(block, _) = field
+      && let Some(class) = self.inference.shapes.get(&scope).and_then(|shape| shape.class)
+      && class != scope
+      && self.inference.assigned_fields.contains_key(&(class, name.clone()))
+    {
+      let shape = self.inference.shapes.get(&class)?;
+      let ty = if shape.privates.contains_key(name) {
+        self.private_property(class, name)
+      } else {
+        self.property(class, name)
+      };
+      return self.with_arguments(&ty?, block);
+    }
     match self.inference.assigned_fields.get(&(scope, name.clone())) {
       Some(class) => {
         let ty = self.assigned_field(*class, name, *class == scope);
@@ -2581,6 +2758,10 @@ impl<'a> Symbols<'a> {
         let id = parameter_name(param)?;
         let ty = match &id.type_ann {
           Some(annotation) => self.type_of(block, &annotation.type_ann),
+          None if let Some(parent) = self.generic_block(block) => {
+            let ty = self.field(Field::Parameter(parent, param))?;
+            return self.with_arguments(&ty, block);
+          }
           None => self
             .expression_type(block, &param.param.as_assign()?.right)
             .map(Type::widen),
@@ -2628,6 +2809,25 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Whether a type in this scope can have type parameters of the code around it, or type arguments.
+  pub(super) fn is_generic_code(&self, block: usize) -> bool {
+    let mut blocks = std::iter::successors(Some(block), |block| self.parent_block(*block));
+    blocks
+      .any(|block| self.inference.generic_blocks.contains(&block) || self.inference.type_arguments.contains_key(&block))
+  }
+
+  /// The scope of a generic class or function around a scope with type arguments for it.
+  pub(super) fn generic_block(&self, mut block: usize) -> Option<usize> {
+    let has_arguments = |block: usize| self.inference.type_arguments.contains_key(&block);
+    if !has_arguments(block) {
+      return None;
+    }
+    while has_arguments(block) {
+      block = self.parent_block(block)?;
+    }
+    Some(block)
+  }
+
   /// The type of a member of a class.
   fn class_field(&mut self, block: usize, member: &'a ClassMember) -> Option<Type> {
     let (annotation, value, readonly, is_static, is_optional) = match member {
@@ -2668,6 +2868,9 @@ impl<'a> Symbols<'a> {
       } else {
         ty
       }
+    } else if let Some(parent) = self.generic_block(block) {
+      let ty = self.class_field(parent, member)?;
+      return self.with_arguments(&ty, block);
     } else {
       let value = value?;
       let ty = self.expression_type(block, value)?;
@@ -2898,8 +3101,11 @@ impl<'a> Symbols<'a> {
   }
 
   /// The element at a position of a value that a pattern takes apart.
-  fn element_at(&mut self, ty: &Type, index: usize) -> Option<Type> {
+  pub(super) fn element_at(&mut self, ty: &Type, index: usize) -> Option<Type> {
     if let Type::Union(types) = ty {
+      if let Some(element) = self.element_after_tuples(ty, &index.to_string().into()) {
+        return element;
+      }
       let types: Vec<_> = types.iter().map(|ty| self.element_at(ty, index)).collect();
       return Type::union(types);
     }
@@ -3243,17 +3449,18 @@ impl<'a> Symbols<'a> {
     self.binding(block, id).is_none() && !self.is_unresolved(id)
   }
 
-  /// The only name that a computed key can have, also the one of a symbol.
-  pub(crate) fn key_name(&mut self, block: usize, expr: &'a Expr) -> Option<Atom> {
+  /// The only name that a computed key can have, also the one of a symbol. TypeScript finds no constant enum with any other key.
+  pub(crate) fn key_name(&mut self, block: usize, expr: &'a Expr) -> Names {
     let members = self.request(|symbols| {
       let ty = symbols.constrained_type(block, expr)?;
       Some(symbols.expand(&ty))
-    })?;
-    match members.as_slice() {
-      [ty] if ty.is_recent() => None,
-      [Type::Literal(value, _)] => value.name(),
-      [Type::Unique(symbol)] => Some(symbol.name()),
-      _ => None,
+    });
+    match members.as_deref() {
+      None => Names::Unknown,
+      Some([ty]) if ty.is_recent() => Names::Unknown,
+      Some([Type::Literal(value, _)]) => value.name().map_or(Names::None, Names::Known),
+      Some([Type::Unique(symbol)]) => Names::Known(symbol.name()),
+      Some(_) => Names::None,
     }
   }
 
@@ -3307,6 +3514,12 @@ impl<'a> Symbols<'a> {
     self.inference.unfinished_functions.push(function);
     let result = self.declaration(|symbols| match (annotation, body) {
       (Some(annotation), _) => symbols.annotated_type(block, annotation),
+      (None, Some(body)) if let Some(parent) = symbols.generic_block(block) => {
+        // The code of a generic class is only read once.
+        let function = symbols.inference.add_function(parent, body);
+        let ty = symbols.own_return_type(function)?;
+        symbols.with_arguments(&ty, block)
+      }
       (None, Some(body)) => symbols.returned_type(block, body),
       (None, None) => Some(Type::Any),
     });

@@ -32,9 +32,9 @@ use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
-  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Parameter, Shape, SignatureOrigin, Type,
-  TypeName, Value, Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids, private_name,
-  string_name, variable_names,
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Names, Parameter, Shape, SignatureOrigin,
+  Type, TypeName, Value, Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids,
+  private_name, string_name, variable_names,
 };
 use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::possible_enums::{HiddenEnums, UnknownReads};
@@ -343,6 +343,7 @@ impl<'a> Symbols<'a> {
     self.add_this_types(crate::inference::this_types_of_class(class), instance);
     if let Some(params) = &class.type_params {
       self.inference.class_params.insert(scope, params);
+      self.type_parameters(block, params);
       if let Some(param) = params.params.first() {
         self.inference.class_of_parameter.insert(param.name.to_id(), scope);
       }
@@ -464,8 +465,21 @@ impl<'a> Symbols<'a> {
     members.class = Some(instance);
     members.has_private_names = has_private_names;
     self.inference.shapes.insert(scope, statics);
+    if class.type_params.is_some() {
+      self.inference.generic_members.insert(instance, members.clone());
+    }
     self.inference.shapes.insert(instance, members);
     self.inference.instances.insert(scope, instance);
+    if let Some(params) = &class.type_params
+      && let Some(first) = params.params.first()
+    {
+      let args = params
+        .params
+        .iter()
+        .map(|param| Some(Type::Parameter(param.name.to_id())));
+      let object = (first.name.to_id(), args.collect());
+      self.inference.generic_objects.insert(instance, object);
+    }
   }
 
   fn collect(&mut self, body: &'a [ModuleItem], block: usize, exports: usize, ambient: bool, global: bool) {
@@ -1023,14 +1037,17 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// In the code of a generic function or class, its type parameters stand for themselves.
+  pub(crate) fn type_parameters(&mut self, block: usize, params: &'a TsTypeParamDecl) {
+    let params = params.params.iter();
+    let params = params.map(|param| (param.name.to_id(), param.constraint.as_deref()));
+    self.inference.add_type_params(block, params);
+  }
+
   /// Declare the parameters and the variables of a function whose body is read.
   pub fn function_locals(&mut self, block: usize, function: FunctionBody<'a>, args: Option<&'a [ExprOrSpread]>) {
-    for param in function.type_params().iter().flat_map(|params| &params.params) {
-      self
-        .inference
-        .type_names
-        .entry(param.name.to_id())
-        .or_insert(TypeName::Parameter(block, param.constraint.as_deref()));
+    if let Some(params) = function.type_params() {
+      self.type_parameters(block, params);
     }
     for (index, pat) in function.params().into_iter().enumerate() {
       let arg = args.and_then(|args| args.get(index));
@@ -1965,11 +1982,20 @@ impl<'a> EnumUses<'_, 'a> {
 
   /// Like TypeScript, only look at the type of a key. An assertion can name another member than the value.
   fn member_name(&mut self, prop: &MemberProp) -> Option<Atom> {
-    if let (None, MemberProp::Computed(key)) = (written_name(prop), prop) {
-      let (block, key) = self.operand(&key.expr)?;
-      return self.symbols.key_name(block, key);
+    match self.names_of(prop) {
+      Names::Known(name) => Some(name),
+      _ => None,
     }
-    written_name(prop)
+  }
+
+  fn names_of(&mut self, prop: &MemberProp) -> Names {
+    if let (None, MemberProp::Computed(key)) = (written_name(prop), prop) {
+      return match self.operand(&key.expr) {
+        Some((block, key)) => self.symbols.key_name(block, key),
+        None => Names::Unknown,
+      };
+    }
+    written_name(prop).map_or(Names::Unknown, Names::Known)
   }
 
   /// The enum that the object of a member stands for.
@@ -2011,7 +2037,11 @@ impl<'a> EnumUses<'_, 'a> {
       // A namespace has no private names.
       && !owner.prop.is_private_name()
     {
-      self.unknown.add(written_name(&owner.prop), name);
+      match self.names_of(&owner.prop) {
+        Names::Known(enumeration) => self.unknown.add(Some(enumeration), name),
+        Names::None | Names::OneOf(_) => {}
+        Names::Unknown => self.unknown.add(None, name),
+      }
     }
   }
 

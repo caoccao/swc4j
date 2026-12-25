@@ -20,9 +20,10 @@
 use swc_ecma_ast::*;
 
 use super::annotations::{key_operand, type_name};
-use super::arguments::stand_in;
+use super::arguments::{has_key_type, stand_in};
 use super::candidates::{Candidates, is_nullish};
 use super::declarations::{Field, Shape};
+use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::types::{Literal, Type};
@@ -33,12 +34,21 @@ pub(super) struct Mapping<'a> {
   /// Whether all properties of the mapped type can be missing.
   adds_optional: bool,
   adds_readonly: bool,
+  /// The type parameter for the keys, e.g. `K` in `Pick<T, K>`.
+  pub keys: Option<&'a TsType>,
   /// The object with the keys.
   pub parameter: Id,
   /// The type of the values and its scope, unless they are the ones of the object. The name stands for the type of one value.
   template: Option<(usize, &'a TsType, Id)>,
   /// The name of the object in the template.
   object: Option<Id>,
+}
+
+impl Mapping<'_> {
+  /// Whether its members have the types of the object.
+  pub fn is_plain(&self) -> bool {
+    self.template.is_none()
+  }
 }
 
 impl<'a> Symbols<'a> {
@@ -69,6 +79,7 @@ impl<'a> Symbols<'a> {
         Some(Mapping {
           adds_optional: is_added(mapped.optional),
           adds_readonly: is_added(mapped.readonly),
+          keys: None,
           object: type_name(object),
           parameter,
           template: Some((block, mapped.type_ann.as_deref()?, key)),
@@ -91,25 +102,65 @@ impl<'a> Symbols<'a> {
           let scope = self.apply(parent, alias.type_params.as_deref()?, &args);
           return self.mapping_of(scope, &alias.type_ann, names);
         }
-        let (TsEntityName::Ident(name), [object]) = (&reference.type_name, args.as_slice()) else {
+        let TsEntityName::Ident(name) = &reference.type_name else {
           return None;
         };
-        let is_known = matches!(name.sym.as_str(), "Partial" | "Readonly" | "Required");
+        let (object, is_known) = match args.as_slice() {
+          [object] => (object, matches!(name.sym.as_str(), "Partial" | "Readonly" | "Required")),
+          // With all keys, the result has the same members.
+          [object, keys] => (
+            object,
+            name.sym == "Pick" && self.has_all_keys(scope, object, keys, names),
+          ),
+          _ => return None,
+        };
         let is_global =
           Self::is_library_name(name) || self.is_unresolved(name) && self.is_global_type(scope, &name.sym);
         if !is_known || !is_global {
           return None;
         }
-        Some(Mapping {
+        let mut mapping = Mapping {
           adds_optional: name.sym == "Partial",
           adds_readonly: name.sym == "Readonly",
+          keys: args
+            .get(1)
+            .map(|keys| &**keys)
+            .filter(|keys| self.parameter_named(scope, keys, names).is_some()),
           object: None,
-          parameter: self.parameter_named(scope, object, names)?,
+          parameter: Default::default(),
           template: None,
-        })
+        };
+        mapping.parameter = match self.parameter_named(scope, object, names) {
+          Some(parameter) => parameter,
+          None => {
+            // The keys of `Readonly<T>` are the ones of `T`.
+            let inner = self.mapping_of(scope, object, names)?;
+            mapping.adds_optional |= inner.adds_optional;
+            mapping.adds_readonly |= inner.adds_readonly;
+            mapping.object = inner.object;
+            mapping.template = inner.template;
+            inner.parameter
+          }
+        };
+        Some(mapping)
       }
       _ => None,
     }
+  }
+
+  /// Whether a type stands for the keys of a type parameter: `keyof T`, or another type parameter that extends it.
+  fn has_all_keys(&mut self, scope: usize, object: &'a TsType, keys: &'a TsType, names: &[Id]) -> bool {
+    let Some(name) = self.parameter_named(scope, object, names) else {
+      return false;
+    };
+    let keys = match self.parameter_named(scope, keys, names) {
+      Some(keys) => match self.declared_constraint(&keys) {
+        Some((_, Some(constraint))) => constraint,
+        _ => return false,
+      },
+      None => keys,
+    };
+    key_operand(keys).is_some_and(|object| self.parameter_named(scope, object, names) == Some(name))
   }
 
   fn parameter_named(&mut self, scope: usize, ty: &'a TsType, names: &[Id]) -> Option<Id> {
@@ -171,11 +222,48 @@ impl<'a> Symbols<'a> {
     Type::union([Some(object), Some(list)])
   }
 
+  /// The type of a place some parts of which need the type arguments of a call, e.g. `Partial<T>[]` or `(keyof T)[]`. In the
+  /// block, the type parameters stand for themselves, and in the other scopes for what is known about them. Another call does
+  /// not know anything about these parts.
+  pub(super) fn open_annotation(
+    &mut self,
+    block: usize,
+    annotation: &'a TsType,
+    names: &[Id],
+    scopes: &[usize],
+    is_call: bool,
+  ) -> Option<Type> {
+    let mut parts = vec![];
+    self.unknown_parts(block, annotation, names, &mut parts);
+    if parts.is_empty() {
+      return None;
+    }
+    let scope = self.type_scope(*scopes.first()?);
+    for part in parts {
+      let ty = if is_call {
+        Some(Type::Unknown)
+      } else if has_key_type(part) {
+        // A key keeps its literal type.
+        Some(Type::string(""))
+      } else {
+        let expected = scopes.iter().find_map(|scope| self.type_of(*scope, part));
+        match self.mapping_of(block, part, names) {
+          Some(mapping) => self.mapped_context(&mapping, expected),
+          None => expected,
+        }
+      };
+      self.inference.annotations.insert((scope, address(part)), ty);
+    }
+    self.type_of(scope, annotation)
+  }
+
   /// The type of the place for a value of a mapped type. `expected` is the type with the constraint of the type parameter.
   pub(super) fn mapped_context(&mut self, mapping: &Mapping<'a>, expected: Option<Type>) -> Option<Type> {
     // An array for such a type is a tuple, as for `readonly [...T]`. With `as const`, it can still change if the type
     // parameter stands for lists that can.
     let constraint = self.constraint_or_unknown(&mapping.parameter);
+    let is_unlimited = constraint == Some(Type::Unknown);
+    let expected = expected.or(is_unlimited.then_some(Type::Unknown));
     let is_mutable = constraint.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
     let is_readonly = mapping.adds_readonly || !is_mutable;
     let list = self.tuple(

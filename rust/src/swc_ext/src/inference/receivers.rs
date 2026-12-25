@@ -95,6 +95,7 @@ pub(crate) fn this_types_of_interface(interface: &TsInterfaceDecl) -> Vec<usize>
 impl<'a> Symbols<'a> {
   /// Remember which objects the type `this` stands for in the declaration of a class or an interface.
   pub(crate) fn add_this_types(&mut self, types: Vec<usize>, instance: usize) {
+    self.inference.has_receivers |= !types.is_empty();
     self
       .inference
       .this_types
@@ -104,7 +105,6 @@ impl<'a> Symbols<'a> {
   /// The type `this` in an annotation.
   pub(super) fn this_annotation(&mut self, ty: &'a TsType) -> Option<Type> {
     let scope = *self.inference.this_types.get(&address(ty))?;
-    self.inference.has_receivers = true;
     Some(Type::This(scope))
   }
 
@@ -116,6 +116,11 @@ impl<'a> Symbols<'a> {
     match &ty {
       Type::Function(function) => return Some(Type::Function(self.function_of_object(*function, object))),
       Type::Object(scope) if let Some(ty) = self.overloads_of_object(*scope, object) => return Some(ty),
+      Type::Union(types) if types.iter().any(|ty| self.is_method_with_receiver(ty)) => {
+        // An optional method also remembers its object.
+        let types: Vec<_> = types.iter().map(|ty| self.received(ty.clone(), object)).collect();
+        return Type::union(types);
+      }
       _ => {}
     }
     if !self.inference.has_receivers {
@@ -124,6 +129,22 @@ impl<'a> Symbols<'a> {
     match self.mentions_receiver_type(&ty) {
       Some(true) => self.with_receiver(&ty, object),
       _ => Some(ty),
+    }
+  }
+
+  /// Whether the type of a function has `this`, and no object for it yet.
+  fn is_method_with_receiver(&self, ty: &Type) -> bool {
+    let is_open = |function: &usize| {
+      let signature = &self.inference.functions[*function];
+      signature.object.is_none() && has_this_type(signature)
+    };
+    match ty {
+      Type::Function(function) => is_open(function),
+      Type::Object(scope) => {
+        let shape = self.inference.shapes.get(scope);
+        shape.is_some_and(|shape| shape.calls.len() > 1 && shape.names.is_empty() && shape.calls.iter().any(is_open))
+      }
+      _ => false,
     }
   }
 
@@ -206,7 +227,6 @@ impl<'a> Symbols<'a> {
           return Some(Type::Object(scope));
         }
         // An object of a derived class can also be the receiver.
-        self.inference.has_receivers = true;
         self.inference.instances.get(&scope).copied().map(Type::This)
       }
       Receiver::Object(receiver) => {
@@ -312,7 +332,7 @@ impl<'a> Symbols<'a> {
     self.inference.class_scopes.get(class).copied()
   }
 
-  fn private_property(&mut self, scope: usize, name: &Atom) -> Option<Type> {
+  pub(super) fn private_property(&mut self, scope: usize, name: &Atom) -> Option<Type> {
     let field = self.inference.shapes.get_mut(&scope)?.privates.get_mut(name)?;
     let key = CacheKey::Private(scope, name.clone());
     if let Field::Known(ty) = field {

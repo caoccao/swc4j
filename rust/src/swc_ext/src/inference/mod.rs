@@ -54,15 +54,17 @@ mod widening;
 
 pub(crate) use calls::InferredNames;
 pub(crate) use declarations::{
-  Base, Binding, Field, FunctionBody, Inference, KeyKind, Parameter, Shape, SignatureOrigin, TypeName, Value, Variable,
-  VariableKind, parameter_name, pattern_annotation, variable_names,
+  Base, Binding, Field, FunctionBody, Inference, KeyKind, Names, Parameter, Shape, SignatureOrigin, TypeName, Value,
+  Variable, VariableKind, parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::{Graph, address};
+pub(crate) use library::is_object_member;
 pub(crate) use library_declarations::{has_member as library_has_member, is_namespace as is_library_namespace};
 pub(crate) use library_types::{is_library_alias, library_has_value, library_type, library_type_only, library_value};
 pub(crate) use members::{find_members, read_program};
 pub(crate) use metadata::{NameKind, RuntimeType};
 pub(crate) use narrowing::FlowTypes;
+pub(crate) use overloads::skip_assertions;
 pub(crate) use receivers::{this_types_of_class, this_types_of_interface};
 pub(crate) use references::{pattern_ids, private_name};
 pub(crate) use types::{Type, string_name};

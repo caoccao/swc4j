@@ -24,7 +24,7 @@ use super::types::{Literal, MAX_TYPES, Type, UniqueSymbol, is_numeric, is_symbol
 use crate::symbols::Symbols;
 
 /// The elements of a tuple that another one can contain. Longer ones have an unknown type.
-const MAX_ELEMENTS: usize = 1000;
+pub(super) const MAX_ELEMENTS: usize = 1000;
 
 /// The members of arrays and tuples whose names are symbols.
 pub(super) const SYMBOLS: [&str; 2] = ["iterator", "unscopables"];
@@ -282,8 +282,52 @@ impl<'a> Symbols<'a> {
     Type::union(members)
   }
 
+  /// The type of all elements of a union for a position that none of its tuples has. TypeScript reads the number index
+  /// signature of the whole union then, unless all members are tuples.
+  pub(super) fn element_after_tuples(&mut self, ty: &Type, name: &Atom) -> Option<Option<Type>> {
+    if !is_numeric(name) {
+      return None;
+    }
+    let (mut has_tuple, mut has_others) = (false, false);
+    for member in ty.members() {
+      let kind = match member.plain() {
+        Type::Library(_) | Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => Kind::Array,
+        Type::Object(scope) => {
+          let shape = self.inference.shapes.get(scope)?;
+          if shape.kind == Kind::Tuple && shape.names.contains_key(name) {
+            return None;
+          }
+          shape.kind
+        }
+        _ => return None,
+      };
+      match kind {
+        Kind::Array => has_others = true,
+        Kind::Tuple => has_tuple = true,
+        _ => return None,
+      }
+    }
+    (has_tuple && has_others).then(|| self.element(ty))
+  }
+
   /// The elements of an array after the first ones, which a pattern puts into a new array.
   pub(super) fn rest(&mut self, ty: &Type, start: usize) -> Option<Type> {
+    if let Type::Union(types) = ty.plain() {
+      let kinds = types.iter().map(|ty| match ty.plain() {
+        Type::Object(scope) => self.inference.shapes.get(scope).map(|shape| shape.kind),
+        _ => None,
+      });
+      let kinds: Vec<_> = kinds.collect::<Option<_>>()?;
+      if kinds.iter().all(|kind| *kind == Kind::Tuple) {
+        let types: Vec<_> = types.iter().map(|ty| self.rest(ty, start)).collect();
+        return Type::union(types);
+      }
+      let are_lists = kinds.iter().all(|kind| matches!(kind, Kind::Array | Kind::Tuple));
+      return are_lists.then(|| {
+        let element = self.element(ty);
+        self.shape(Shape::array(element))
+      });
+    }
     let Type::Object(scope) = ty.plain() else {
       return None;
     };

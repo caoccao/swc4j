@@ -3086,7 +3086,7 @@ fn test_constant_enums_of_unknown_objects() {
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
   let hidden = |name: &str, member: &str| {
     format!(
-      "Reflect.defineProperty(N, \"{name}\", {{\n    value: {{\n      {member}\n    }},\n    configurable: true,\n    writable: true\n  }});\n"
+      "Reflect.defineProperty(N, \"{name}\", {{\n    __proto__: null,\n    value: {{\n      {member}\n    }},\n    configurable: true,\n    writable: true\n  }});\n"
     )
   };
   for (code, output) in [
@@ -3128,7 +3128,7 @@ fn test_constant_enums_of_unknown_objects() {
       "(function(N) {\n  Reflect.defineProperty(N, \"E\", {",
     ),
     (
-      "class N {} namespace N { export const enum E { A = 1 } }",
+      "class N {} namespace N { export const enum E { A = 1 } } f(N);",
       "class N {\n}\nReflect.defineProperty(N, \"E\", {",
     ),
     (
@@ -3160,9 +3160,20 @@ fn test_constant_enums_of_unknown_objects() {
       "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
       "globalThis.Reflect.defineProperty(N, \"E\", {",
     ),
+    // Unlike `Reflect.defineProperty`, this function throws an error for a frozen object.
     (
       "const Reflect = 1, globalThis = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
-      "Object.defineProperty(N, \"E\", {",
+      "try {\n    Object.defineProperty(N, \"E\", {",
+    ),
+    // The code of the class itself can already read the property.
+    (
+      "class N { static x = f(this) } namespace N { export const enum E { A = 1 } }",
+      "class N {\n  static{\n    Reflect.defineProperty(this, \"E\", {",
+    ),
+    // Two names of an enum have the same object.
+    (
+      "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N); o.F.A;",
+      "Reflect.defineProperty(N, \"F\", {\n    __proto__: null,\n    value: N.E,",
     ),
     (
       "namespace N { export const enum E { A = 1, __proto__ = 2, 'a-b' = 3 } export const t = 0 } f(N); o.E.__proto__; o.E['a-b'];",
@@ -3176,6 +3187,7 @@ fn test_constant_enums_of_unknown_objects() {
   // No other expression can have these namespaces, or they do not exist at runtime.
   for code in [
     "namespace N { export const enum E { A = 1 } }",
+    "class N {} namespace N { export const enum E { A = 1 } }",
     "namespace N { export const enum E { A = 1 } export const t = 0 } N.t; f(N.t);",
     "namespace N { export const enum E { A = 1 } export const t = 0 } Object.keys(N); Reflect.ownKeys(N); 'E' in N; typeof N;",
     "namespace N { export const enum E { A = 1 } export const t = 0 } Object.freeze(N); if (o === N) f(1);",
@@ -3208,7 +3220,101 @@ fn test_constant_enums_of_many_unknown_objects() {
     let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
     assert_eq!(properties, js.matches("Reflect.defineProperty(N").count());
     assert_eq!(properties, js.matches("value: {").count());
-    assert!(js.len() < count * 150, "{}", js.len());
+    assert!(js.len() < count * 160, "{}", js.len());
+  }
+  // The aliases of an enum share its members.
+  let size = |count: usize| {
+    let members: String = (0..count).map(|index| format!("A{index} = {index}, ")).collect();
+    let aliases: String = (0..count)
+      .map(|index| format!("export import F{index} = E; "))
+      .collect();
+    let uses: String = (0..count).map(|index| format!("o.F{index}.A{index}; ")).collect();
+    let code = format!(
+      "namespace N {{ export const enum E {{ {members} }} {aliases} export const t = 0 }} f(N); declare const o: Missing; {uses} export {{}};"
+    );
+    transpile("a.ts", MediaType::TypeScript, &code, Default::default()).len()
+  };
+  assert!(size(128) < size(64) * 5 / 2);
+}
+
+/// Only a namespace that other code can get has the hidden properties. Many expressions pass one on without naming it.
+#[test]
+fn test_constant_enums_of_passed_namespaces() {
+  let count = |code: &str| {
+    let code = format!("declare const o: Missing, k: Missing; {code} o.E.A; export {{}};");
+    let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+    assert!(!js.starts_with("error"), "{js}");
+    js.matches("Reflect.defineProperty").count()
+  };
+  let members = "export const enum E { A = 1 }";
+  for (code, expected) in [
+    // A function with the name of a method of `Reflect`, `Object` or `JSON` gets the object.
+    (
+      "const Reflect = { has: f }; namespace N { MEMBERS export const t = 0 } Reflect.has(N, 't');",
+      1,
+    ),
+    (
+      "function g(Object: any) { Object.keys(N) } namespace N { MEMBERS export const t = 0 }",
+      1,
+    ),
+    ("namespace N { MEMBERS export const t = 0 } Reflect.has(N, 't');", 0),
+    // Code of the program runs for these conversions.
+    (
+      "namespace N { MEMBERS export function toJSON() { return f(this) } } JSON.stringify(N);",
+      1,
+    ),
+    ("namespace N { MEMBERS export const t = 0 } JSON.stringify(N, f);", 1),
+    ("namespace N { MEMBERS export const t = 0 } JSON.stringify(N);", 0),
+    (
+      "namespace N { MEMBERS export function valueOf() { return f(this) } } +N;",
+      1,
+    ),
+    (
+      "namespace N { MEMBERS export function toString() { return f(this) } } `${N}`;",
+      1,
+    ),
+    (
+      "namespace N { MEMBERS export function toString() { return f(this) } } o[N];",
+      1,
+    ),
+    // The wrappers of TypeScript leave the object of the method.
+    (
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } N.g!();",
+      1,
+    ),
+    (
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } (N.g as any)();",
+      1,
+    ),
+    (
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } (<any>N.g)?.();",
+      1,
+    ),
+    ("namespace N { MEMBERS export const t = 0 } void N; !N;", 0),
+    // An object of a class has the class as its constructor.
+    ("class N {} namespace N { MEMBERS } new N();", 1),
+    ("class N {} namespace N { MEMBERS } class M extends N {}", 1),
+    ("class N {} namespace N { MEMBERS } typeof N;", 0),
+  ] {
+    assert_eq!(expected, count(&code.replace("MEMBERS", members)), "{code}");
+  }
+  // These names already mean something for each function, or for each object.
+  for (declaration, name, is_hidden) in [
+    ("class N {}", "name", false),
+    ("class N {}", "length", false),
+    ("function N() {}", "bind", false),
+    ("function N() {}", "caller", false),
+    ("class N {}", "toString", false),
+    ("class N {}", "names", true),
+    ("", "name", true),
+    ("", "bind", true),
+    ("", "valueOf", false),
+    ("", "hasOwnProperty", false),
+  ] {
+    let code = format!(
+      "{declaration} namespace N {{ export const enum {name} {{ A = 1 }} export const t = 0 }} f(N); o.{name}.A; o[k].A;"
+    );
+    assert_eq!(usize::from(is_hidden), count(&code), "{code}");
   }
 }
 
@@ -11345,6 +11451,250 @@ fn test_repeated_export_names() {
     for var_decl_imports in [false, true] {
       let js = run(code, var_decl_imports);
       assert!(!js.starts_with("error"), "{code}\n{js}");
+    }
+  }
+}
+
+/// The metadata of a generic alias follows from its declaration. A condition about a type parameter stays open, and its
+/// constraint only sometimes selects a branch.
+#[test]
+fn test_legacy_decorator_metadata_of_generic_aliases() {
+  let rows: &[(&str, &[(&str, &str)])] = &[
+    (
+      "",
+      &[
+        ("T", "Object"),
+        ("T&string", "String"),
+        (r#"T[] extends number[]?"x":"y""#, "String"),
+        (r#"T extends unknown?1:"a""#, "Object"),
+        (r#"T extends T?1:"a""#, "Object"),
+        ("T extends string?T:never", "String"),
+        ("T extends string?T:string", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        (r#"T extends string?"p":(T extends number?"q":"r")"#, "String"),
+        ("`${T&string}`", "String"),
+        ("Uppercase<T&string>", "String"),
+        ("(T extends string?1:2)&{}", "Number"),
+        ("((x:T)=>void) extends ((x:string)=>void)?1:2", "Number"),
+      ],
+    ),
+    (
+      "extends string",
+      &[
+        ("{a:T}", "Object"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends string?T:never", "String"),
+        ("Exclude<T,1>", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}", "Object"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Awaited<T>", "String"),
+        ("Cond<T>", "Number"),
+        ("Uppercase<T&string>", "String"),
+        (r#"boolean extends T?"a":"b""#, "String"),
+      ],
+    ),
+    (
+      "extends number",
+      &[
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("keyof T", "Object"),
+        ("Exclude<T,1>", "Number"),
+        ("Extract<T,string>", "void 0"),
+        ("Partial<T>", "Object"),
+        ("{[K in keyof T]:1}", "Object"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Awaited<T>", "Number"),
+        ("T|null", "Object"),
+        ("Uppercase<T&string>", "void 0"),
+      ],
+    ),
+    (
+      "extends string[]",
+      &[
+        ("T&string", "String"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends {a:infer U}?U:string", "String"),
+        ("T extends string?T:never", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Promise<T>", "Object"),
+        ("`${T&string}`", "String"),
+        ("Uppercase<T&string>", "String"),
+        (r#"T extends never?1:"a""#, "String"),
+      ],
+    ),
+    (
+      "extends {a:string}",
+      &[
+        ("()=>T", "Function"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends string?T:never", "String"),
+        ("keyof T", "Object"),
+        ("Exclude<T,1>", "Object"),
+        ("Extract<T,string>", "String"),
+        ("`${T&string}`", "String"),
+        ("Cond<T>", "Number"),
+        ("Uppercase<T&string>", "String"),
+        (r#"boolean extends T?"a":"b""#, "String"),
+      ],
+    ),
+    (
+      "extends object",
+      &[
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("string extends T?1:2", "Number"),
+        ("T extends (infer U)[]?U:string", "Object"),
+        ("T extends {a:infer U}?U:string", "Object"),
+        ("keyof T", "Object"),
+        ("Extract<T,string>", "void 0"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        (r#"T extends string?"p":(T extends number?"q":"r")"#, "String"),
+        ("Uppercase<T&string>", "void 0"),
+        ("(T extends string?1:2)|3", "Number"),
+      ],
+    ),
+    (
+      "extends unknown",
+      &[
+        ("T[]", "Array"),
+        (r#"T extends string?1:"a""#, "Object"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends (infer U)[]?U:string", "Object"),
+        ("T extends {a:infer U}?U:string", "Object"),
+        ("T extends string?T:never", "String"),
+        ("keyof T", "Object"),
+        ("Exclude<T,1>", "Object"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Cond<T>", "Number"),
+        ("Uppercase<T&string>", "String"),
+        (r#"boolean extends T?"a":"b""#, "String"),
+      ],
+    ),
+    (
+      r#"extends "a"|"b""#,
+      &[
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("string extends T?1:2", "Number"),
+        ("Exclude<T,1>", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}", "Object"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        (r#"T extends string?(T extends "a"?1:2):3"#, "Number"),
+        ("Awaited<T>", "String"),
+        ("Uppercase<T&string>", "String"),
+        ("(T extends string?1:2)|3", "Number"),
+      ],
+    ),
+    (
+      r#"extends 1|"a""#,
+      &[
+        ("T[]", "Array"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends {a:infer U}?U:string", "String"),
+        ("keyof T", "Object"),
+        ("Exclude<T,1>", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Awaited<T>", "Object"),
+        ("Uppercase<T&string>", "String"),
+        (r#"T extends never?1:"a""#, "String"),
+      ],
+    ),
+    (
+      "extends null|string",
+      &[
+        ("T&{z:1}", "Object"),
+        (r#"T extends string?1:"a""#, "Object"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("keyof T", "Object"),
+        ("Exclude<T,1>", "Object"),
+        ("Extract<T,string>", "String"),
+        ("NonNullable<T>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Cond<string>", "Number"),
+        ("Uppercase<T&string>", "String"),
+      ],
+    ),
+    (
+      "extends ()=>void",
+      &[
+        ("T", "Object"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        (r#"T extends unknown?1:"a""#, "Number"),
+        ("T extends string?T:never", "String"),
+        ("keyof T", "Object"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        (r#"T extends string?"p":(T extends number?"q":"r")"#, "String"),
+        ("`${T&string}`", "String"),
+        ("Uppercase<T&string>", "String"),
+        ("(T extends string?1:2)&{}", "Number"),
+      ],
+    ),
+    (
+      "extends keyof {a:1}",
+      &[
+        ("[T]", "Array"),
+        ("T extends number?string:never", "String"),
+        ("[T] extends [number]?string:never", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        ("T extends any?T:never", "String"),
+        ("Exclude<T,1>", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}", "Object"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("Awaited<T>", "String"),
+        ("Id<T>", "String"),
+        ("Uppercase<T&string>", "String"),
+        ("T extends boolean?true:false", "Boolean"),
+      ],
+    ),
+    (
+      "extends any",
+      &[
+        ("T&{z:1}", "Object"),
+        ("T&string", "String"),
+        ("{a:T} extends {a:number}?string:1", "Object"),
+        (r#"T[] extends number[]?"x":"y""#, "String"),
+        ("T extends string?T:never", "String"),
+        ("T extends string?T:string", "String"),
+        ("Extract<T,string>", "String"),
+        ("{[K in keyof T]:1}", "Object"),
+        ("{[K in keyof T]:1}[keyof T]", "Number"),
+        ("T|undefined", "Object"),
+        ("Uppercase<T&string>", "String"),
+      ],
+    ),
+  ];
+  for (constraint, aliases) in rows {
+    for (alias, expected) in *aliases {
+      let types = "type Id<T> = T; type Cond<T> = T extends string ? 1 : 2;";
+      let js = legacy_metadata(&format!(
+        "{types} type A<T {constraint}> = {alias}; class C {{ @d a: A<any>; }}"
+      ));
+      let expected = format!("_ts_metadata(\"design:type\", {expected})");
+      assert!(js.contains(&expected), "{constraint} | {alias} | {expected}\n{js}");
     }
   }
 }

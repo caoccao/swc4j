@@ -23,11 +23,19 @@ use swc_atoms::Atom;
 
 use super::arguments::is_key_type;
 use super::declarations::{Field, Relation};
+use super::signatures::SignatureKind;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 
 /// More alternatives than these stay as they are, because each one is compared with all others.
 const MAX_ALTERNATIVES: usize = 25;
+
+/// Whether a type can be a function or an object with one.
+fn has_function(ty: &Type) -> bool {
+  ty.members()
+    .iter()
+    .any(|ty| matches!(ty, Type::Function(_) | Type::Object(_)))
+}
 
 impl<'a> Symbols<'a> {
   /// The type of an object literal after its declaration. The alternatives of a union know the properties of each other, so
@@ -228,6 +236,7 @@ impl<'a> Symbols<'a> {
     let mut first: Vec<usize> = vec![];
     let mut result = None;
     let mut is_marked = false;
+    let mut compared = vec![];
     for ty in types {
       let functions = ty.members().iter().filter_map(|ty| match ty {
         Type::Function(function) => Some(*function),
@@ -237,6 +246,7 @@ impl<'a> Symbols<'a> {
       if functions.is_empty() {
         continue;
       }
+      compared.extend(functions.iter().copied());
       if first.is_empty() {
         first = functions;
         continue;
@@ -250,6 +260,17 @@ impl<'a> Symbols<'a> {
       }
       for function in functions {
         self.mark_compared_function(function, result.clone());
+      }
+    }
+    if is_marked {
+      // The functions that they return are also compared.
+      let results = compared.into_iter().map(|function| self.return_type(function));
+      let results: Vec<_> = results.flatten().collect();
+      if results.iter().filter(|ty| has_function(ty)).count() > 1 {
+        self.nested(|symbols| {
+          symbols.mark_compared(&results, is_call);
+          Some(())
+        });
       }
     }
     // The members of literals with the same name belong together, and so do the elements of arrays.
@@ -281,18 +302,61 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// A comparison with a function type needs the results of the functions in a type, unless every result is possible.
+  pub(super) fn compare_results(&mut self, ty: &Type, target: &Type) {
+    for ty in ty.members() {
+      if let Type::Function(function) = ty {
+        let Some(signatures) = self.signatures_of(&target.without_nullish(), SignatureKind::Call) else {
+          continue;
+        };
+        for signature in signatures {
+          let result = self.return_type(signature);
+          if !result.is_some_and(|result| result.is_any() || result.is_same(&Type::fixed(Literal::Void))) {
+            self.mark_compared_function(*function, None);
+          }
+        }
+        continue;
+      }
+      let shape = self
+        .literal_scope(ty)
+        .and_then(|scope| self.inference.shapes.get(&scope));
+      let Some(shape) = shape.filter(|shape| !shape.is_list()) else {
+        continue;
+      };
+      let members = shape.names.iter().filter_map(|(name, field)| match field {
+        Field::Known(Some(ty)) => Some((name.clone(), ty.clone())),
+        _ => None,
+      });
+      for (name, ty) in members.collect::<Vec<_>>() {
+        if ty
+          .members()
+          .iter()
+          .any(|ty| matches!(ty, Type::Function(_) | Type::Object(_)))
+          && let Type::Object(_) = target
+          && let Some(target) = self.member(target, &name)
+        {
+          self.nested(|symbols| {
+            symbols.compare_results(&ty, &target);
+            Some(())
+          });
+        }
+      }
+    }
+  }
+
   pub(super) fn mark_compared_function(&mut self, function: usize, result: Option<Type>) {
     let signature = &self.inference.functions[function];
     if signature.annotation.is_none()
       && let Some(body) = signature.body
+      && self.is_waiting_for_call(body.address())
     {
       let is_asked = self.inference.asked_functions.contains(&body.address());
       let result = result.filter(|_| !is_asked);
-      self
-        .inference
-        .compared_functions
-        .entry(body.address())
-        .or_insert(result);
+      let (block, address) = (signature.block, body.address());
+      if !self.inference.compared_functions.contains_key(&address) {
+        self.inference.decide_result(address, result.clone());
+        self.ask_returned_functions(block, body, result.as_ref(), &[]);
+      }
     }
   }
 

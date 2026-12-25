@@ -21,11 +21,12 @@
 use std::collections::HashSet;
 
 use swc_atoms::Atom;
-use swc_ecma_ast::Id;
+use swc_ecma_ast::{Id, TsType};
 
 use super::declarations::{Base, Field, Kind, Property, Relation, Shape, TypeName};
 use super::relations::{all, any};
 use super::signatures::SignatureKind;
+use super::substitution::WaitingValue;
 use super::types::{Literal, Type, UniqueSymbol, name_type};
 use crate::symbols::Symbols;
 
@@ -201,6 +202,13 @@ impl<'a> Symbols<'a> {
           facts
         }
       },
+      ty @ Type::Waiting(_) => match self.waited_value(ty)? {
+        WaitingValue::Intersection(parameter, ty) => {
+          let ty = self.constrained_values(&parameter, &ty)?;
+          self.facts(&ty)?
+        }
+        _ => return None,
+      },
       Type::String | Type::Mapping(_) => Facts::of_value(0).with_truthiness(None),
       Type::Symbol | Type::Unique(_) => Facts::of_value(SYMBOL) | Facts::TRUTHY,
       // TypeScript does not look at the texts of a template.
@@ -209,20 +217,25 @@ impl<'a> Symbols<'a> {
     })
   }
 
+  /// The scope and the constraint that a type parameter declares.
+  pub(super) fn declared_constraint(&self, id: &Id) -> Option<(usize, Option<&'a TsType>)> {
+    match (
+      self.inference.call_constraints.get(id),
+      self.inference.type_names.get(id),
+    ) {
+      // A call knows the scope of the constraint.
+      (Some(known), _) => Some(*known),
+      (None, Some(TypeName::Parameter(block, constraint))) => Some((*block, *constraint)),
+      _ => None,
+    }
+  }
+
   /// The constraint of a type parameter, also through other ones, or `unknown` without one.
   pub(super) fn constraint_or_unknown(&mut self, id: &Id) -> Option<Type> {
     let mut id = id.clone();
     let mut visited = HashSet::new();
     while visited.insert(id.clone()) {
-      let (block, constraint) = match (
-        self.inference.call_constraints.get(&id),
-        self.inference.type_names.get(&id),
-      ) {
-        // A call knows the scope of the constraint.
-        (Some(known), _) => *known,
-        (None, Some(TypeName::Parameter(block, constraint))) => (*block, *constraint),
-        _ => return None,
-      };
+      let (block, constraint) = self.declared_constraint(&id)?;
       let Some(constraint) = constraint else {
         return Some(Type::Unknown);
       };
@@ -466,10 +479,12 @@ impl<'a> Symbols<'a> {
         }
         continue;
       }
-      if self.is_related(Relation::Subtype, implied, &member)? {
+      // No other type belongs to a type parameter.
+      let is_parameter = member.as_parameter().is_some();
+      if !is_parameter && self.is_related(Relation::Subtype, implied, &member)? {
         types.push(Some(implied.clone()));
       } else if self.facts(&member)?.has(facts) {
-        types.push(self.intersection([Some(member), Some(implied.clone())]));
+        types.push(self.shared_type(&member, implied));
       }
     }
     Type::union(types)
@@ -696,7 +711,7 @@ impl<'a> Symbols<'a> {
               self.is_related(Relation::Subtype, &candidate, &constraint)?
             };
             if is_possible {
-              related.push(self.intersection([Some(member.clone()), Some(candidate.clone())])?);
+              related.push(self.shared_type(member, &candidate)?);
             }
           }
         }
@@ -707,20 +722,28 @@ impl<'a> Symbols<'a> {
     if !narrowed.is_never() {
       return Some(narrowed);
     }
-    if self.is_related(Relation::Subtype, &expected, &ty)? {
+    let parameter = ty.as_parameter().cloned();
+    if parameter.is_none() && self.is_related(Relation::Subtype, &expected, &ty)? {
       return Some(expected);
     }
-    if self.is_related(Relation::Assignable, &ty, &expected)? {
+    let is_accepted = match &parameter {
+      Some(id) => match self.constraint_or_unknown(id)? {
+        Type::Unknown => false,
+        constraint => self.is_related(Relation::Assignable, &constraint, &expected)?,
+      },
+      None => self.is_related(Relation::Assignable, &ty, &expected)?,
+    };
+    if is_accepted {
       return Some(ty);
     }
-    if self.is_related(Relation::Assignable, &expected, &ty)? {
+    if parameter.is_none() && self.is_related(Relation::Assignable, &expected, &ty)? {
       return Some(expected);
     }
     // A value can still have both types.
     let mut types = vec![];
     for member in &members {
       for candidate in self.expand(&expected) {
-        let both = self.intersection([Some(member.clone()), Some(candidate.clone())])?;
+        let both = self.shared_type(member, &candidate)?;
         if !both.is_never() {
           types.push(Some(both));
         } else if [member, &candidate].iter().all(|ty| is_object(ty)) {
@@ -785,6 +808,18 @@ impl<'a> Symbols<'a> {
 
   /// The closer one of two types if one of them contains the other. The outer option is none if that is not known.
   fn closer_type(&mut self, member: &Type, candidate: &Type, is_derived: bool) -> Option<Option<Type>> {
+    if let Some(id) = member.as_parameter() {
+      // Only the constraint tells something, and no other type belongs to a type parameter.
+      let constraint = self.constraint_or_unknown(id)?;
+      let is_closer = if constraint == Type::Unknown {
+        candidate == &Type::Unknown
+      } else if is_derived {
+        self.is_derived(&constraint, candidate)?
+      } else {
+        self.is_related(Relation::Subtype, &constraint, candidate)?
+      };
+      return Some(is_closer.then(|| member.clone()));
+    }
     if is_derived {
       return Some(if self.is_derived(member, candidate)? {
         Some(member.clone())

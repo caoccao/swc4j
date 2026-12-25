@@ -27,13 +27,14 @@ use swc_common::Span;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
+use crate::inference::skip_assertions;
 use crate::symbols::{Symbols, Target, written_name};
 use crate::type_only::is_instantiated_namespace_body;
 
 /// The values of a constant enum that a namespace keeps at runtime.
 pub(crate) struct HiddenEnum {
-  /// The name of the enum, or of its alias in the namespace.
-  pub name: Atom,
+  /// The names of the enum and of its aliases in the namespace.
+  pub names: Vec<Atom>,
   pub members: Vec<(Atom, Expr)>,
 }
 
@@ -50,6 +51,7 @@ pub(crate) struct UnknownReads {
 }
 
 impl UnknownReads {
+  /// Remember the read of a member. The name of the enum is none if only the running program knows it.
   pub fn add(&mut self, enumeration: Option<Atom>, member: Atom) {
     match enumeration {
       Some(name) => self.named.entry(name).or_default().insert(member),
@@ -83,19 +85,23 @@ impl UnknownReads {
       is_everywhere: false,
       is_ignored: false,
       passed: HashSet::new(),
+      receiver: None,
       symbols,
     };
     uses.read(body);
-    let passed = uses.into_passed(&owners);
+    let passed = uses.into_passed();
+    // An alias has the same object as its enum, so that many of them do not repeat the members.
+    let mut names: BTreeMap<(usize, usize), Vec<Atom>> = BTreeMap::new();
     for ((namespace, name), scope) in enums {
-      let Some(owner) = owners.get(&namespace) else {
-        continue;
-      };
-      if passed.as_ref().is_some_and(|passed| !passed.contains(&namespace)) {
-        continue;
+      let is_passed = passed.as_ref().is_none_or(|passed| passed.contains(&namespace));
+      let owner = owners.get(&namespace).filter(|_| is_passed);
+      if owner.is_some_and(|owner| !owner.has_inherited(&name)) {
+        names.entry((namespace, scope)).or_default().push(name);
       }
-      let named = self.named.get(&name);
-      let is_read = |member: &Atom| self.unnamed.contains(member) || named.is_some_and(|names| names.contains(member));
+    }
+    for ((namespace, scope), names) in names {
+      let named: Vec<_> = names.iter().filter_map(|name| self.named.get(name)).collect();
+      let is_read = |member: &Atom| self.unnamed.contains(member) || named.iter().any(|names| names.contains(member));
       let mut members = vec![];
       for member in symbols.enum_member_names(scope) {
         if is_read(&member)
@@ -105,7 +111,8 @@ impl UnknownReads {
         }
       }
       if !members.is_empty() {
-        hidden.entry(owner.name).or_default().push(HiddenEnum { name, members });
+        let enums = hidden.entry(owners[&namespace].name).or_default();
+        enums.push(HiddenEnum { names, members });
       }
     }
     hidden
@@ -115,12 +122,28 @@ impl UnknownReads {
 /// The declaration that creates a namespace.
 #[derive(Clone, Copy)]
 struct Owner {
-  /// Whether it is a class or a function, whose instances and calls can lead to it.
-  has_instances: bool,
+  /// Whether it is a class or a function.
+  is_callable: bool,
   /// Functions exist before all other statements.
   is_function: bool,
   /// The position of its name.
   name: Span,
+}
+
+impl Owner {
+  /// Whether the object has a member with this name from JavaScript, e.g. `call` for a function. A program can read it from any
+  /// object, so an enum with this name does not hide it.
+  fn has_inherited(&self, name: &str) -> bool {
+    let is_object_member = matches!(
+      name,
+      "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__" | "__proto__"
+    ) || crate::inference::is_object_member(name);
+    let is_function_member = matches!(
+      name,
+      "apply" | "arguments" | "bind" | "call" | "caller" | "length" | "name" | "prototype"
+    );
+    is_object_member || self.is_callable && is_function_member
+  }
 }
 
 /// The declarations that create the objects of the namespaces, by their scopes. Several declarations can share an object.
@@ -160,12 +183,12 @@ fn owners(symbols: &Symbols, body: &[ModuleItem]) -> BTreeMap<usize, Owner> {
     }
   }
   declared.sort_by_key(|(id, ..)| id.span.lo);
-  for (id, has_instances, is_function) in declared {
+  for (id, is_callable, is_function) in declared {
     let Some(scope) = symbols.declared_object(id) else {
       continue;
     };
     let owner = Owner {
-      has_instances,
+      is_callable,
       is_function,
       name: id.span,
     };
@@ -186,6 +209,7 @@ pub(crate) fn declaration(item: &ModuleItem) -> Option<&Decl> {
 }
 
 /// Finds the namespaces that the program uses as values, e.g. `f(N)` but not `N.x`. All other expressions cannot have them.
+/// Every object of a class leads to the class, but only `new N()` creates one.
 struct NamespaceUses<'s, 'a> {
   block: usize,
   cache: &'s mut HashMap<(usize, Atom), Target>,
@@ -198,6 +222,8 @@ struct NamespaceUses<'s, 'a> {
   /// Whether the next expression does not lead anywhere.
   is_ignored: bool,
   passed: HashSet<usize>,
+  /// The class whose static fields and blocks have it as `this`.
+  receiver: Option<usize>,
   symbols: &'s Symbols<'a>,
 }
 
@@ -209,17 +235,11 @@ impl NamespaceUses<'_, '_> {
   }
 
   /// The namespaces that other expressions can have, with the ones in them. There is no result if these are all.
-  fn into_passed(self, owners: &BTreeMap<usize, Owner>) -> Option<HashSet<usize>> {
+  fn into_passed(self) -> Option<HashSet<usize>> {
     if self.is_everywhere {
       return None;
     }
     let mut left: Vec<_> = self.passed.into_iter().collect();
-    left.extend(
-      owners
-        .iter()
-        .filter(|(_, owner)| owner.has_instances)
-        .map(|(scope, _)| *scope),
-    );
     if self.has_receivers {
       left.extend(self.called);
     }
@@ -235,6 +255,9 @@ impl NamespaceUses<'_, '_> {
 
   /// The namespace that an expression such as `A.B` stands for.
   fn namespace(&mut self, expr: &Expr) -> Option<usize> {
+    if expr.is_this() {
+      return self.receiver;
+    }
     self.symbols.namespace_of(self.block, expr, self.cache)
   }
 
@@ -245,48 +268,132 @@ impl NamespaceUses<'_, '_> {
 
   /// A function of a namespace gets it as `this`.
   fn call(&mut self, callee: &Expr) {
-    let member = match callee.unwrap_parens() {
-      Expr::Member(member) => member,
-      Expr::OptChain(OptChainExpr { base, .. }) if base.is_member() => match &**base {
-        OptChainBase::Member(member) => member,
+    let object = match skip_assertions(callee) {
+      Expr::Member(member) => &member.obj,
+      Expr::OptChain(chain) => match &*chain.base {
+        OptChainBase::Member(member) => &member.obj,
         OptChainBase::Call(_) => return,
       },
       _ => return,
     };
-    if let Some(scope) = self.namespace(&member.obj) {
-      self.called.insert(scope);
+    self.convert(object);
+  }
+
+  /// An operator such as `+N` can call a function of the namespace, e.g. `valueOf`.
+  fn convert(&mut self, object: &Expr) {
+    let scope = self.namespace(skip_assertions(object));
+    self.called.extend(scope);
+  }
+
+  /// Visit an expression that only gives its value to an operator.
+  fn ignore(&mut self, expr: &Expr) {
+    self.is_ignored = true;
+    expr.visit_with(self);
+    self.is_ignored = false;
+  }
+
+  /// The name of a function such as `Object.keys` of JavaScript itself, and not of a variable of the program.
+  fn global_function<'e>(&self, callee: &'e Expr) -> Option<(&'e str, &'e str)> {
+    let Expr::Member(member) = callee.unwrap_parens() else {
+      return None;
+    };
+    match (&*member.obj, &member.prop) {
+      (Expr::Ident(object), MemberProp::Ident(name)) if self.symbols.is_unresolved(object) => {
+        Some((&*object.sym, &*name.sym))
+      }
+      _ => None,
+    }
+  }
+
+  /// Whether a call only tells something about its first argument, e.g. `Object.keys(N)`.
+  fn is_reflection(&self, call: &CallExpr, callee: &Expr) -> bool {
+    match self.global_function(callee) {
+      Some(("JSON", "stringify")) => call.args.len() == 1,
+      Some((
+        "Object",
+        "getOwnPropertyNames" | "getOwnPropertySymbols" | "hasOwn" | "isExtensible" | "isFrozen" | "isSealed" | "keys",
+      )) => true,
+      Some(("Reflect", "has" | "isExtensible" | "ownKeys")) => true,
+      _ => false,
+    }
+  }
+
+  /// Visit a static field or a static block, whose code has the class as `this`.
+  fn static_code<T: VisitWith<Self>>(&mut self, class: Option<usize>, code: &T) {
+    let outer = std::mem::replace(&mut self.receiver, class);
+    code.visit_children_with(self);
+    self.receiver = outer;
+  }
+
+  fn class(&mut self, id: Option<&Ident>, class: &Class) {
+    let scope = id.and_then(|id| self.symbols.declared_object(id));
+    let has_decorators = !class.decorators.is_empty()
+      || class.body.iter().any(|member| match member {
+        ClassMember::AutoAccessor(accessor) => !accessor.decorators.is_empty(),
+        ClassMember::ClassProp(prop) => !prop.decorators.is_empty(),
+        ClassMember::Constructor(constructor) => constructor.params.iter().any(|param| match param {
+          ParamOrTsParamProp::Param(param) => !param.decorators.is_empty(),
+          ParamOrTsParamProp::TsParamProp(param) => !param.decorators.is_empty(),
+        }),
+        ClassMember::Method(method) => has_decorators(&method.function),
+        ClassMember::PrivateMethod(method) => has_decorators(&method.function),
+        ClassMember::PrivateProp(prop) => !prop.decorators.is_empty(),
+        _ => false,
+      });
+    if has_decorators {
+      // A decorator gets the class or its prototype.
+      self.passed.extend(scope);
+    }
+    class.decorators.visit_with(self);
+    class.super_class.visit_with(self);
+    for member in &class.body {
+      match member {
+        ClassMember::AutoAccessor(accessor) if accessor.is_static => self.static_code(scope, accessor),
+        ClassMember::ClassProp(prop) if prop.is_static => self.static_code(scope, prop),
+        ClassMember::PrivateProp(prop) if prop.is_static => self.static_code(scope, prop),
+        ClassMember::StaticBlock(block) => self.static_code(scope, block),
+        member => {
+          let outer = self.receiver.take();
+          member.visit_with(self);
+          self.receiver = outer;
+        }
+      }
     }
   }
 }
 
-/// Whether a call only tells something about its first argument, e.g. `Object.keys(N)`.
-fn is_reflection(callee: &Expr) -> bool {
-  let Expr::Member(member) = callee else { return false };
-  let (Expr::Ident(object), MemberProp::Ident(name)) = (&*member.obj, &member.prop) else {
-    return false;
-  };
-  match &*object.sym {
-    "JSON" => name.sym == "stringify",
-    "Object" => matches!(
-      &*name.sym,
-      "getOwnPropertyNames" | "getOwnPropertySymbols" | "hasOwn" | "isExtensible" | "isFrozen" | "isSealed" | "keys"
-    ),
-    "Reflect" => matches!(&*name.sym, "has" | "isExtensible" | "ownKeys"),
-    _ => false,
-  }
+fn has_decorators(function: &Function) -> bool {
+  !function.decorators.is_empty() || function.params.iter().any(|param| !param.decorators.is_empty())
 }
 
 impl Visit for NamespaceUses<'_, '_> {
   noop_visit_type!();
 
   fn visit_bin_expr(&mut self, expr: &BinExpr) {
-    let is_test = matches!(
-      expr.op,
-      BinaryOp::EqEq | BinaryOp::EqEqEq | BinaryOp::In | BinaryOp::InstanceOf | BinaryOp::NotEq | BinaryOp::NotEqEq
-    );
-    for operand in [&expr.left, &expr.right] {
-      self.is_ignored = is_test;
-      operand.visit_with(self);
+    let (left, right) = (&*expr.left, &*expr.right);
+    match expr.op {
+      BinaryOp::EqEqEq | BinaryOp::NotEqEq => {
+        self.ignore(left);
+        self.ignore(right);
+      }
+      BinaryOp::EqEq | BinaryOp::NotEq => {
+        self.convert(left);
+        self.convert(right);
+        self.ignore(left);
+        self.ignore(right);
+      }
+      BinaryOp::In => {
+        self.convert(left);
+        self.ignore(left);
+        self.ignore(right);
+      }
+      BinaryOp::InstanceOf => {
+        // The class on the right can have a function `Symbol.hasInstance`, which gets the value on the left.
+        left.visit_with(self);
+        self.convert(right);
+        self.ignore(right);
+      }
+      _ => expr.visit_children_with(self),
     }
   }
 
@@ -296,17 +403,33 @@ impl Visit for NamespaceUses<'_, '_> {
     };
     self.is_everywhere |= matches!(callee.unwrap_parens(), Expr::Ident(id) if id.sym == "eval");
     self.call(callee);
-    callee.visit_with(self);
-    let is_reflection = is_reflection(callee);
+    // The call of a function says nothing about the function itself.
+    self.ignore(callee);
+    let is_reflection = self.is_reflection(call, callee);
     for (index, arg) in call.args.iter().enumerate() {
-      self.is_ignored = is_reflection && index == 0 && arg.spread.is_none();
-      arg.expr.visit_with(self);
+      if is_reflection && index == 0 && arg.spread.is_none() {
+        // `JSON.stringify(N)` calls `N.toJSON()`.
+        self.convert(&arg.expr);
+        self.ignore(&arg.expr);
+      } else {
+        arg.expr.visit_with(self);
+      }
     }
+  }
+
+  fn visit_class_decl(&mut self, class: &ClassDecl) {
+    self.class(Some(&class.ident), &class.class);
+  }
+
+  fn visit_class_expr(&mut self, class: &ClassExpr) {
+    self.class(None, &class.class);
   }
 
   fn visit_export_decl(&mut self, export: &ExportDecl) {
     // Another module can use the name.
     let id = match &export.decl {
+      Decl::Class(class) => Some(&class.ident),
+      Decl::Fn(function) => Some(&function.ident),
       Decl::TsEnum(enumeration) => Some(&enumeration.id),
       Decl::TsModule(module) => module.id.as_ident(),
       _ => None,
@@ -314,6 +437,16 @@ impl Visit for NamespaceUses<'_, '_> {
     if let Some(id) = id.filter(|_| self.block == 0) {
       self.pass_name(id);
     }
+    export.visit_children_with(self);
+  }
+
+  fn visit_export_default_decl(&mut self, export: &ExportDefaultDecl) {
+    let id = match &export.decl {
+      DefaultDecl::Class(class) => class.ident.as_ref(),
+      DefaultDecl::Fn(function) => function.ident.as_ref(),
+      DefaultDecl::TsInterfaceDecl(_) => None,
+    };
+    id.into_iter().for_each(|id| self.pass_name(id));
     export.visit_children_with(self);
   }
 
@@ -331,7 +464,8 @@ impl Visit for NamespaceUses<'_, '_> {
       }
       return;
     }
-    self.is_ignored = is_ignored && matches!(expr, Expr::Paren(_));
+    // Only the operand of an assertion is the value itself.
+    self.is_ignored = is_ignored && !std::ptr::eq(skip_assertions(expr), expr);
     expr.visit_children_with(self);
     self.is_ignored = false;
   }
@@ -343,13 +477,10 @@ impl Visit for NamespaceUses<'_, '_> {
       args,
       ..
     }) = &*stmt.expr
-      && let Expr::Member(MemberExpr {
-        obj,
-        prop: MemberProp::Ident(name),
-        ..
-      }) = &**callee
-      && obj.is_ident_ref_to("Object")
-      && matches!(&*name.sym, "freeze" | "preventExtensions" | "seal")
+      && matches!(
+        self.global_function(callee),
+        Some(("Object", "freeze" | "preventExtensions" | "seal"))
+      )
       && let [ExprOrSpread { spread: None, expr }] = args.as_slice()
       && self.namespace(expr).is_some()
     {
@@ -359,7 +490,7 @@ impl Visit for NamespaceUses<'_, '_> {
   }
 
   fn visit_member_expr(&mut self, member: &MemberExpr) {
-    let Some(scope) = self.namespace(&member.obj) else {
+    let Some(scope) = self.namespace(skip_assertions(&member.obj)) else {
       return member.visit_children_with(self);
     };
     // Without its name, the member can be a nested namespace.
@@ -369,9 +500,17 @@ impl Visit for NamespaceUses<'_, '_> {
     member.prop.visit_with(self);
   }
 
+  fn visit_function(&mut self, function: &Function) {
+    // It has a `this` of its own.
+    let outer = self.receiver.take();
+    function.visit_children_with(self);
+    self.receiver = outer;
+  }
+
   fn visit_opt_call(&mut self, call: &OptCall) {
     self.call(&call.callee);
-    call.visit_children_with(self);
+    self.ignore(&call.callee);
+    call.args.visit_with(self);
   }
 
   fn visit_prop(&mut self, prop: &Prop) {
@@ -383,7 +522,8 @@ impl Visit for NamespaceUses<'_, '_> {
 
   fn visit_tagged_tpl(&mut self, template: &TaggedTpl) {
     self.call(&template.tag);
-    template.visit_children_with(self);
+    self.ignore(&template.tag);
+    template.tpl.visit_with(self);
   }
 
   fn visit_this_expr(&mut self, _: &ThisExpr) {
@@ -416,8 +556,9 @@ impl Visit for NamespaceUses<'_, '_> {
   }
 
   fn visit_unary_expr(&mut self, expr: &UnaryExpr) {
-    self.is_ignored = true;
-    expr.arg.visit_with(self);
-    self.is_ignored = false;
+    if matches!(expr.op, UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Tilde) {
+      self.convert(&expr.arg);
+    }
+    self.ignore(&expr.arg);
   }
 }

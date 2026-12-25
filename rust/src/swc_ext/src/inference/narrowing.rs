@@ -428,6 +428,25 @@ impl<'a> Symbols<'a> {
     flow.with(element.map(|element| Type::Evolving(element.into())))
   }
 
+  /// The type of a variable or a member in a place without type parameters. A type parameter that extends a union has the type
+  /// of this union there.
+  fn constrained_reference(&mut self, expr: &Expr, ty: Type) -> Option<Type> {
+    if !matches!(expr.unwrap_parens(), Expr::Ident(_) | Expr::Member(_)) {
+      return Some(ty);
+    }
+    let mut members = vec![];
+    let mut is_union = false;
+    for member in ty.members() {
+      let constraint = match member {
+        Type::Parameter(id) => self.constraint_or_unknown(id)?,
+        member => member.clone(),
+      };
+      is_union |= matches!(member, Type::Parameter(_)) && (constraint.members().len() > 1 || constraint.is_nullish());
+      members.push(Some(constraint));
+    }
+    if is_union { Type::union(members) } else { Some(ty) }
+  }
+
   /// The type of the elements that code adds to an array.
   fn added_type(&mut self, block: usize, mutation: Mutation<'a>) -> Option<Type> {
     let mut types = vec![];
@@ -438,14 +457,18 @@ impl<'a> Symbols<'a> {
         };
         let is_number = |ty: &Type| ty.is_any() || matches!(ty.base(), Type::Enum(_) | Type::Number);
         if self.expression_type(block, &key.expr)?.members().iter().all(is_number) {
-          types.push(self.expression_type(block, value));
+          let ty = self.expression_type(block, value);
+          types.push(ty.and_then(|ty| self.constrained_reference(value, ty)));
         }
       }
       Mutation::Call(_, args) => {
         for arg in args {
           types.push(match arg.spread {
             Some(_) => self.element_type(block, &arg.expr, false),
-            None => self.expression_type(block, &arg.expr),
+            None => {
+              let ty = self.expression_type(block, &arg.expr);
+              ty.and_then(|ty| self.constrained_reference(&arg.expr, ty))
+            }
           });
         }
       }

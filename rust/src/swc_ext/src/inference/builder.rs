@@ -103,6 +103,11 @@ pub(crate) struct Builder<'s, 'a> {
   targets: Vec<Target>,
 }
 
+/// Whether `this` is an object of a class, which can also be one of a derived class.
+fn is_object(receiver: &Receiver) -> bool {
+  matches!(receiver, Receiver::Class { is_static: false, .. })
+}
+
 impl<'s, 'a> Builder<'s, 'a> {
   pub fn new(symbols: &'s mut Symbols<'a>, block: usize) -> Self {
     Self {
@@ -175,6 +180,10 @@ impl<'s, 'a> Builder<'s, 'a> {
       None => self.receiver.clone(),
     };
     if let Some(own) = own {
+      // Something can use the type of an arrow function before its code is read.
+      if !self.symbols.inference.has_receivers && matches!(body, FunctionBody::Arrow(_)) && is_object(&own) {
+        self.symbols.inference.has_receivers = super::signatures::body_mentions_receiver(body);
+      }
       self.symbols.flow.receivers.insert(body.address(), own);
     }
     if let Some(operands) = &mut self.symbols.flow.operands {
@@ -1115,6 +1124,7 @@ impl<'s, 'a> Builder<'s, 'a> {
   fn receiver_of<T>(&mut self, node: &T) {
     self.record(node);
     if let Some(receiver) = &self.receiver {
+      self.symbols.inference.has_receivers |= is_object(receiver);
       self.symbols.flow.receivers.insert(address(node), receiver.clone());
     }
   }

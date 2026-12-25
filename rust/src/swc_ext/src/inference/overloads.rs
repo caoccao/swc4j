@@ -25,6 +25,7 @@ use std::rc::Rc;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
+use super::arguments::has_result;
 use super::calls::uses_any;
 use super::contexts::Call;
 use super::declarations::{
@@ -183,14 +184,12 @@ impl<'a> Symbols<'a> {
     arguments
   }
 
-  /// The position of an argument after the ones before it, some of which can be several.
-  pub(super) fn argument_position(&mut self, block: usize, args: &'a [ExprOrSpread], index: usize) -> Option<usize> {
+  /// The position of an argument after the ones before it. The elements of a tuple count, but another list only counts once.
+  pub(super) fn argument_position(&mut self, block: usize, args: &'a [ExprOrSpread], index: usize) -> usize {
     if args[..index].iter().all(|arg| arg.spread.is_none()) {
-      return Some(index);
+      return index;
     }
-    let before = self.call_arguments(block, &args[..index]);
-    let is_known = before.iter().all(|arg| !matches!(arg, Argument::List(_)));
-    is_known.then_some(before.len())
+    self.call_arguments(block, &args[..index]).len()
   }
 
   /// What `this` is in the called function.
@@ -230,24 +229,47 @@ impl<'a> Symbols<'a> {
     };
     let is_open = |arg: &Argument| matches!(arg, Argument::Expr(expr) if is_context_sensitive(expr));
     let mut skips = site.args.iter().any(is_open);
-    self.with_arguments_of_call(|symbols| {
-      for relation in [Relation::Subtype, Relation::Assignable] {
-        for function in &functions {
-          let selection = symbols.overload(site, *function, relation, &mut skips)?;
-          if selection.is_some() {
-            return selection;
+    self.resolving(site, |symbols| {
+      symbols.with_arguments_of_call(|symbols| {
+        for relation in [Relation::Subtype, Relation::Assignable] {
+          for function in &functions {
+            let selection = symbols.overload(site, *function, relation, &mut skips)?;
+            if selection.is_some() {
+              return selection;
+            }
           }
         }
-      }
-      None
+        None
+      })
     })
+  }
+
+  /// Remember that the signature of a call is not known yet.
+  pub(super) fn resolving<T>(&mut self, site: &CallSite<'a>, read: impl FnOnce(&mut Self) -> T) -> T {
+    let count = self.inference.resolving.len();
+    self.inference.resolving.extend(site.callee.map(address));
+    let result = read(self);
+    self.inference.resolving.truncate(count);
+    result
   }
 
   /// The result of a call with one of these signatures. If an argument is not known, all signatures that are possible can still
   /// have the same result.
-  pub(super) fn call_result(&mut self, site: &CallSite<'a>, functions: &[usize]) -> Option<Type> {
+  /// A signature can stand for a group of functions that starts with it.
+  pub(super) fn call_result(
+    &mut self,
+    site: &CallSite<'a>,
+    functions: &[usize],
+    groups: &[Vec<usize>],
+  ) -> Option<Type> {
     if let Some(selection) = self.selected_signature(site, functions) {
-      return self.selected_result(site, selection);
+      if let Some(callee) = site.callee {
+        self
+          .inference
+          .selected_functions
+          .insert(address(callee), selection.function);
+      }
+      return self.group_result(site, selection, groups);
     }
     let mut result: Option<Type> = None;
     for function in functions {
@@ -257,7 +279,7 @@ impl<'a> Symbols<'a> {
       }
       let selection = self.specialized(site, *function)?;
       let applied = Signature {
-        block: selection.scope,
+        block: self.parameter_block(&signature, selection.scope),
         type_params: None,
         ..signature
       };
@@ -266,7 +288,7 @@ impl<'a> Symbols<'a> {
       {
         continue;
       }
-      let ty = self.selected_result(site, selection)?;
+      let ty = self.group_result(site, selection, groups)?;
       result = Some(match result {
         Some(known) if self.has_same_result(&known, &ty) => known,
         Some(_) => return None,
@@ -274,6 +296,21 @@ impl<'a> Symbols<'a> {
       });
     }
     result
+  }
+
+  /// The result of a signature and of the other functions that it stands for.
+  fn group_result(&mut self, site: &CallSite<'a>, selection: Selection, groups: &[Vec<usize>]) -> Option<Type> {
+    let group = groups.iter().find(|group| group[0] == selection.function);
+    let Some([_, others @ ..]) = group.map(Vec::as_slice) else {
+      return self.selected_result(site, selection);
+    };
+    let mut results = vec![self.selected_result(site, selection)];
+    for function in others {
+      let scope = self.inference.functions[*function].block;
+      let function = *function;
+      results.push(self.selected_result(site, Selection { function, scope }));
+    }
+    Type::union(results)
   }
 
   /// Whether two signatures have the same result. Neither of them has to know the elements of a list.
@@ -341,8 +378,9 @@ impl<'a> Symbols<'a> {
       .collect();
     if !is_open && !missing.is_empty() {
       let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
+      let scope = self.parameter_scope(signature.block, type_params);
       let applied = Signature {
-        block: self.parameter_scope(signature.block, type_params),
+        block: self.parameter_block(&signature, scope),
         type_params: None,
         ..signature.clone()
       };
@@ -379,13 +417,14 @@ impl<'a> Symbols<'a> {
         self.apply(signature.block, type_params, &args)
       }
     };
-    let applied = |scope: usize| Signature {
-      block: scope,
+    let applied = |symbols: &mut Self, scope: usize| Signature {
+      block: symbols.parameter_block(&signature, scope),
       type_params: None,
       ..signature.clone()
     };
     let is_final = !*skips || site.type_args.is_some();
-    let Some(_) = self.accepts_overload(site, &applied(scope), function, relation, skips)? else {
+    let known = applied(self, scope);
+    let Some(_) = self.accepts_overload(site, &known, function, relation, skips)? else {
       return Some(None);
     };
     if is_final || *skips {
@@ -394,7 +433,9 @@ impl<'a> Symbols<'a> {
     // The callbacks tell more about the type arguments.
     let args = self.infer_arguments(site, &signature, type_params);
     let scope = self.apply(signature.block, type_params, &args);
-    self.accepts_overload(site, &applied(scope), function, relation, skips)
+    let known = applied(self, scope);
+    let selection = self.accepts_overload(site, &known, function, relation, skips)?;
+    Some(selection.map(|_| Selection { function, scope }))
   }
 
   /// Whether a signature without type parameters accepts the arguments of a call.
@@ -482,6 +523,10 @@ impl<'a> Symbols<'a> {
         // expects a function there.
         let Argument::Expr(expr) = arg else { break };
         let Some(Some(expected)) = params.at(index) else { break };
+        if expected.is_never() {
+          // Only this argument tells something about the type parameter.
+          break;
+        }
         if !matches!(expr.unwrap_parens(), Expr::Arrow(_) | Expr::Fn(_)) {
           if !matches!(expr.unwrap_parens(), Expr::Array(_) | Expr::Object(_)) {
             break;
@@ -529,7 +574,7 @@ impl<'a> Symbols<'a> {
           if let Argument::Expr(expr) = arg
             && site.is_overload
           {
-            self.ask_places(site.block, expr, Some(&expected), &[]);
+            self.ask_places(site.block, expr, Some(&expected), &[], !skips);
           }
           self.accepts_argument(site.block, arg, &expected, relation, skips)
         }
@@ -547,13 +592,12 @@ impl<'a> Symbols<'a> {
       // One of several lists of parameters has to accept all remaining arguments.
       let mut parts = vec![];
       let length = site.args.len().saturating_sub(count);
-      let is_known_length = !site.args.iter().any(|arg| matches!(arg, Argument::List(_)));
       for (index, arg) in site.args.iter().skip(count).enumerate() {
         parts.push(match arg {
           Argument::Element(ty) => Part::Element(Element::new(ElementKind::Required, ty.clone())),
           Argument::Expr(expr) if skips && is_context_sensitive(expr) => {
             // Its own type is not known yet, but whether it can be one of the list.
-            let expected = self.expected_of_list(&lists, index, is_known_length.then_some(length))?;
+            let expected = self.expected_of_list(&lists, index, length)?;
             let mut accepted = vec![];
             for ty in expected.members() {
               if self.accepts_open(site.block, expr, ty, relation)? {
@@ -566,7 +610,7 @@ impl<'a> Symbols<'a> {
             Part::Element(Element::new(ElementKind::Required, Type::union(accepted)))
           }
           Argument::Expr(expr) => {
-            let expected = self.expected_of_list(&lists, index, is_known_length.then_some(length));
+            let expected = self.expected_of_list(&lists, index, length);
             let ty = self.argument_value(site.block, expr, Some(expected.clone()));
             let ty = match (ty, expected) {
               (Some(ty), Some(expected)) if self.is_literal_of(&ty, &expected) => Some(ty.fix()),
@@ -626,28 +670,34 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// The type that one of several lists has for the argument at a position. With the number of arguments, it can also be one
+  /// The type that one of several lists has for the argument at a position. The number of the arguments tells whether it is one
   /// at the end of the list.
-  pub(super) fn expected_of_list(&mut self, lists: &Type, index: usize, length: Option<usize>) -> Option<Type> {
+  pub(super) fn expected_of_list(&mut self, lists: &Type, index: usize, length: usize) -> Option<Type> {
     let mut types = vec![];
     for list in lists.members() {
-      let Type::Object(scope) = list.plain() else {
-        types.push(self.expected_element(list, Some(index)));
+      let elements = match list.plain() {
+        Type::Object(scope) if self.inference.shapes.get(scope).is_some_and(Shape::is_list) => {
+          self.list_elements(*scope)?
+        }
+        _ => {
+          types.push(self.expected_element(list, Some(index)));
+          continue;
+        }
+      };
+      let Some(start) = elements.iter().position(|element| element.kind == ElementKind::Rest) else {
+        types.extend(elements.get(index).map(|element| element.ty.clone()));
         continue;
       };
-      let elements = self.list_elements(*scope)?;
-      let start = elements
-        .iter()
-        .take_while(|element| element.kind != ElementKind::Rest)
-        .count();
-      let end = elements.len().saturating_sub(start + 1);
-      let position = match length.map(|length| length - index) {
-        _ if index < start => Some(index),
-        Some(left) if start < elements.len() && left <= end => Some(elements.len() - left),
-        _ if start < elements.len() => Some(start),
-        _ => None,
+      let end = elements.len() - start - 1;
+      let left = length.saturating_sub(index);
+      let position = if index < start {
+        index
+      } else if left <= end {
+        elements.len() - left
+      } else {
+        start
       };
-      types.extend(position.map(|position| elements[position].ty.clone()));
+      types.push(elements[position].ty.clone());
     }
     if types.is_empty() {
       return Some(Type::Unknown);
@@ -698,14 +748,21 @@ impl<'a> Symbols<'a> {
 
   /// TypeScript asks the place of a function only once what it says about the result, in the first overload that looks at the
   /// argument. If this one does not expect a function, no later one tells anything. Without any overload that needs the
-  /// result, the selected one does. The type parameters can already have arguments.
+  /// result, the selected one does. The type parameters can already have arguments. The first time, TypeScript skips the
+  /// functions that need the types of their parameters.
   pub(super) fn ask_places(
     &mut self,
     block: usize,
     expr: &'a Expr,
     expected: Option<&Type>,
     args: &[(Id, Option<Type>)],
+    is_complete: bool,
   ) {
+    let known = match expr.unwrap_parens() {
+      Expr::Array(_) | Expr::Object(_) => expected.and_then(|ty| known_place(ty, args)),
+      _ => None,
+    };
+    let expected = known.as_ref().or(expected);
     let body = match expr.unwrap_parens() {
       Expr::Array(array) => {
         for (index, element) in array.elems.iter().enumerate() {
@@ -713,12 +770,16 @@ impl<'a> Symbols<'a> {
             return;
           };
           let expected = expected.and_then(|ty| self.expected_element(ty, Some(index)));
-          self.ask_places(block, expr, expected.as_ref(), args);
+          self.ask_places(block, expr, expected.as_ref(), args, is_complete);
         }
         return;
       }
-      Expr::Arrow(arrow) if arrow.type_params.is_none() && !is_sensitive_arrow(arrow) => FunctionBody::Arrow(arrow),
-      Expr::Fn(function) if function.function.type_params.is_none() && !is_sensitive_function(&function.function) => {
+      Expr::Arrow(arrow) if arrow.type_params.is_none() && (is_complete || !is_sensitive_arrow(arrow)) => {
+        FunctionBody::Arrow(arrow)
+      }
+      Expr::Fn(function)
+        if function.function.type_params.is_none() && (is_complete || !is_sensitive_function(&function.function)) =>
+      {
         FunctionBody::Function(&function.function)
       }
       Expr::Object(object) => {
@@ -728,7 +789,7 @@ impl<'a> Symbols<'a> {
             && let Names::Known(name) = self.object_key(block, &pair.key)
           {
             let expected = expected.and_then(|ty| self.expected_member(ty, &name));
-            self.ask_places(block, &pair.value, expected.as_ref(), args);
+            self.ask_places(block, &pair.value, expected.as_ref(), args, is_complete);
           }
         }
         return;
@@ -786,7 +847,37 @@ impl<'a> Symbols<'a> {
     let is_asked = self.inference.asked_functions.contains(&address);
     let result =
       Type::union(results).filter(|ty| !is_asked && !ty.is_any() && *ty != Type::Unknown && !ty.is_undefined());
-    self.inference.compared_functions.insert(address, result);
+    self.inference.decide_result(address, result.clone());
+    self.ask_returned_functions(block, body, result.as_ref(), args);
+  }
+
+  /// A function that needs its result now looks at the places of the functions that it returns.
+  pub(super) fn ask_returned_functions(
+    &mut self,
+    block: usize,
+    body: FunctionBody<'a>,
+    result: Option<&Type>,
+    args: &[(Id, Option<Type>)],
+  ) {
+    if body.is_async() || body.is_generator() {
+      return;
+    }
+    self.read_function(block, body);
+    let flow = self.flow.functions.get(&body.address());
+    let returns = flow.map(|flow| flow.returns.clone()).unwrap_or_default();
+    let mut has_call = false;
+    for value in returns {
+      has_call |=
+        matches!(value.unwrap_parens(), Expr::Call(call) if call.args.iter().any(|arg| has_result(&arg.expr)));
+      if has_result(value) {
+        self.ask_places(block, value, result, args, true);
+      }
+    }
+    if has_call && body.params().iter().all(|pat| pattern_annotation(pat).is_some()) {
+      // The functions in the arguments of such a call look at their places now, too.
+      let function = self.inference.add_function(block, body);
+      self.return_type(function);
+    }
   }
 
   /// Whether a type accepts a function, or an object with one, whose own type is not known yet.
@@ -903,7 +994,7 @@ impl<'a> Symbols<'a> {
 
   /// The order in which TypeScript tries the overloads. The ones of the last declaration of an interface come first, and
   /// before them the ones with a literal type for a parameter.
-  fn sorted_overloads(&self, functions: &[usize]) -> Vec<usize> {
+  pub(super) fn sorted_overloads(&self, functions: &[usize]) -> Vec<usize> {
     let mut sorted = Vec::with_capacity(functions.len());
     let mut last: Option<&SignatureOrigin> = None;
     // The number of overloads with literal types, and the first position for the other ones of the current interface.
@@ -932,6 +1023,17 @@ impl<'a> Symbols<'a> {
     }
     sorted
   }
+}
+
+/// The type of a place whose type parameters have these arguments. The other ones stay.
+fn known_place(ty: &Type, args: &[(Id, Option<Type>)]) -> Option<Type> {
+  let members = ty.members().iter().map(|ty| {
+    let known = ty
+      .as_parameter()
+      .and_then(|id| args.iter().find(|(name, _)| name == id));
+    known.map_or(Some(ty.clone()), |(_, ty)| ty.clone())
+  });
+  Type::union(members)
 }
 
 /// Whether a type accepts a value that is some object, unless that depends on its members.
@@ -971,7 +1073,7 @@ fn is_literal_annotation(annotation: &TsType) -> bool {
 }
 
 /// An expression without parentheses and type assertions, which do not change what `this` is in a call.
-fn skip_assertions(mut expr: &Expr) -> &Expr {
+pub(crate) fn skip_assertions(mut expr: &Expr) -> &Expr {
   loop {
     expr = match expr {
       Expr::Paren(e) => &e.expr,

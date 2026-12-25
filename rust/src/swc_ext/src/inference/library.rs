@@ -439,8 +439,8 @@ impl<'a> Symbols<'a> {
     let type_arg = type_arg.map(|ty| self.type_of(block, ty));
     match name {
       "at" | "pop" | "shift" => Type::optional(self.element(&ty)),
-      "concat" | "copyWithin" | "fill" | "reverse" | "slice" | "sort" | "splice" | "toReversed" | "toSorted"
-      | "toSpliced" | "with" => {
+      name if returns_list(name) => Some(ty),
+      "concat" | "reverse" | "slice" | "splice" | "toReversed" | "toSorted" | "toSpliced" | "with" => {
         let element = self.element(&ty);
         Some(self.shape(Shape::array(element)))
       }
@@ -742,7 +742,7 @@ impl<'a> Symbols<'a> {
       result: context.expected.clone().flatten(),
       ..self.call_site(block, call)
     };
-    self.call_result(&site, &functions)
+    self.call_result(&site, &functions, &[])
   }
 
   /// The type arguments that the place of a value asks for, if it is one for a type of the library with one of these names.
@@ -852,7 +852,7 @@ pub(super) fn is_function_member(name: &str) -> bool {
 }
 
 /// Whether each object has a member with this name.
-pub(super) fn is_object_member(name: &str) -> bool {
+pub(crate) fn is_object_member(name: &str) -> bool {
   matches!(
     name,
     "constructor"
@@ -863,6 +863,11 @@ pub(super) fn is_object_member(name: &str) -> bool {
       | "toString"
       | "valueOf"
   )
+}
+
+/// Whether a method of an array returns the array itself, which can be a tuple.
+pub(super) fn returns_list(name: &str) -> bool {
+  matches!(name, "copyWithin" | "fill" | "sort")
 }
 
 /// Whether only libraries after ES2022 have a member of arrays or strings with this name.

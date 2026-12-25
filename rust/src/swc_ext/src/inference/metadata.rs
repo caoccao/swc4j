@@ -22,11 +22,13 @@ use std::collections::HashSet;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::calls::InferredNames;
 use super::declarations::{Binding, Field, Kind, Shape, TypeName};
 use super::flow::address;
 use super::library_types::{is_library_alias, library_type};
 use super::lists::Element;
 use super::signatures::SignatureKind;
+use super::substitution::WaitingValue;
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
@@ -107,16 +109,12 @@ enum Member<'a> {
 impl<'a> Symbols<'a> {
   /// Declares the type parameters of a program with their constraints.
   pub(crate) fn add_type_params(&mut self, params: impl IntoIterator<Item = (Id, Option<&'a TsType>)>) {
-    for (id, constraint) in params {
-      self
-        .inference
-        .type_names
-        .entry(id.clone())
-        .or_insert(TypeName::Parameter(0, None));
-      if let Some(constraint) = constraint {
-        self.inference.constraints.insert(id, constraint);
-      }
-    }
+    let params: Vec<_> = params.into_iter().collect();
+    self.inference.add_type_params(0, params.iter().cloned());
+    let constraints = params
+      .into_iter()
+      .filter_map(|(id, constraint)| Some((id, constraint?)));
+    self.inference.constraints.extend(constraints);
   }
 
   /// What the name of a type refers to in a namespace.
@@ -496,6 +494,9 @@ impl<'a> Symbols<'a> {
     }
     Some(Member::Known(match ty.plain() {
       Type::BigInt => RuntimeType::BigInt,
+      Type::Branded(parameter, scope) if parameter.as_parameter().is_some() && self.is_empty_object(*scope) => {
+        return self.runtime_of_both(parameter, &Type::Object(*scope));
+      }
       Type::Branded(primitive, _) => return self.runtime_member(primitive),
       Type::Enum(scope) => {
         // An enum with many members.
@@ -543,15 +544,64 @@ impl<'a> Symbols<'a> {
       },
       Type::String | Type::Template(_) => RuntimeType::String,
       Type::Symbol | Type::Unique(_) => RuntimeType::Symbol,
+      Type::Waiting(_) => match self.waited_value(ty.plain()) {
+        Some(WaitingValue::Awaited(ty)) if ty.as_parameter().is_some() => {
+          let ty = self.constraint_or_unknown(ty.as_parameter()?)?;
+          let ty = self.awaited_type(&ty)?;
+          self.primitive_kind(&ty).unwrap_or(RuntimeType::Object)
+        }
+        Some(WaitingValue::Intersection(parameter, other)) => return self.runtime_of_both(&parameter, &other),
+        _ => RuntimeType::Object,
+      },
       _ => RuntimeType::Object,
     }))
+  }
+
+  /// The primitive constructor of a type, if it has one.
+  fn primitive_kind(&mut self, ty: &Type) -> Option<RuntimeType> {
+    let members = self.runtime_members(ty)?.into_iter().map(|member| match member {
+      Member::Known(ty) => ty,
+      Member::Parameter(_) => RuntimeType::Object,
+    });
+    Some(common(members.collect::<Vec<_>>())).filter(|ty| ty.is_primitive() && *ty != RuntimeType::Object)
+  }
+
+  /// The member for an intersection of a type parameter and a type without one. The constraint and both types can tell the
+  /// constructor.
+  fn runtime_of_both(&mut self, parameter: &Type, other: &Type) -> Option<Member<'a>> {
+    let other_kind = self.primitive_kind(other);
+    let is_empty = matches!(other, Type::Object(scope) if self.is_empty_object(*scope));
+    if (is_empty || other_kind.is_some())
+      && let Some(ty) = self.constrained_values(parameter, other)
+      && let Some(kind) = self.primitive_kind(&ty)
+    {
+      return Some(Member::Known(kind));
+    }
+    match other_kind {
+      Some(kind) => Some(Member::Known(kind)),
+      None => self.runtime_member(parameter),
+    }
   }
 
   /// The constructor that follows from the text of a type, for the ones that depend on a type parameter or on something
   /// that is not known.
   fn written_runtime_type(&mut self, block: usize, ty: &'a TsType) -> Option<RuntimeType> {
     Some(match ty {
-      TsType::TsConditionalType(conditional) => return self.conditional_runtime_type(block, conditional),
+      TsType::TsConditionalType(conditional) => {
+        let condition = Condition {
+          check: &conditional.check_type,
+          extends: &conditional.extends_type,
+          branches: [Some(&conditional.true_type), Some(&conditional.false_type)],
+        };
+        return self.conditional_runtime_type(block, ty, &condition);
+      }
+      TsType::TsIndexedAccessType(access) if let Some(value) = mapped_value(access) => {
+        self.declared_runtime_type(block, value)
+      }
+      TsType::TsLitType(TsLitType { lit: TsLit::Tpl(_), .. }) => RuntimeType::String,
+      // TypeScript does not look at the constraint of a type parameter for the keys or a copy of an object.
+      TsType::TsMappedType(_) => RuntimeType::Object,
+      TsType::TsTypeOperator(operator) if operator.op == TsTypeOperatorOp::KeyOf => RuntimeType::Object,
       TsType::TsParenthesizedType(ty) => self.declared_runtime_type(block, &ty.type_ann),
       TsType::TsTypeOperator(operator) if operator.op == TsTypeOperatorOp::ReadOnly => {
         self.declared_runtime_type(block, &operator.type_ann)
@@ -571,47 +621,108 @@ impl<'a> Symbols<'a> {
         if !self.is_unresolved(name) || !self.is_global_type(block, &name.sym) {
           return None;
         }
-        match name.sym.as_str() {
+        let args = reference.type_params.as_deref().map_or(&[][..], |args| &args.params);
+        match (name.sym.as_str(), args) {
+          ("Awaited", _) => return self.constrained_runtime_type(block, ty, None),
+          ("Capitalize" | "Lowercase" | "Uncapitalize" | "Uppercase", _) => RuntimeType::String,
+          ("Exclude" | "Extract", [check, extends]) => {
+            let mut branches = [Some(&**check), None];
+            if name.sym == "Exclude" {
+              branches.reverse();
+            }
+            let condition = Condition {
+              check,
+              extends,
+              branches,
+            };
+            return self.conditional_runtime_type(block, ty, &condition);
+          }
           // Its result is only known with the arguments.
-          "InstanceType" | "ReturnType" => return None,
-          name => library_type(name)?,
+          ("InstanceType" | "ReturnType", _) => return None,
+          (name, _) => library_type(name)?,
         }
+      }
+      TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(intersection)) => {
+        let kinds = intersection
+          .types
+          .iter()
+          .map(|ty| self.declared_runtime_type(block, ty));
+        let kinds: Vec<_> = kinds.collect();
+        // The constraint of a type parameter only counts next to a primitive type or `{}`.
+        let is_limited = intersection.types.iter().zip(&kinds).any(|(ty, kind)| {
+          let has_parameter = !self.parameters_in(block, ty).is_empty();
+          !has_parameter && (kind.is_primitive() && *kind != RuntimeType::Object || is_empty_literal(ty))
+        });
+        let limited = if is_limited {
+          self.constrained_runtime_type(block, ty, None)
+        } else {
+          None
+        };
+        let kinds = kinds.into_iter().chain(limited).filter(|ty| ty.is_primitive());
+        kinds.min_by_key(|ty| ty.rank()).unwrap_or(RuntimeType::Object)
       }
       TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
         let types = union.types.iter().map(|ty| self.declared_runtime_type(block, ty));
         common(types.collect::<Vec<_>>())
       }
-      ty => return self.constrained_runtime_type(block, &TsTypeOrConditional::Type(ty)),
+      ty => return self.constrained_runtime_type(block, ty, None),
     })
   }
 
   /// TypeScript does not decide a condition about a type parameter. The value has the type of one of the branches, or of
   /// the one that the constraint selects. TypeScript asks for the primitive types in their order here.
-  fn conditional_runtime_type(&mut self, block: usize, conditional: &'a TsConditionalType) -> Option<RuntimeType> {
+  fn conditional_runtime_type(
+    &mut self,
+    block: usize,
+    ty: &'a TsType,
+    condition: &Condition<'a>,
+  ) -> Option<RuntimeType> {
     // A branch with `any` tells nothing.
     let is_any = |ty: &TsType| matches!(ty, TsType::TsKeywordType(ty) if ty.kind == TsKeywordTypeKind::TsAnyKeyword);
-    let branches = [&*conditional.true_type, &*conditional.false_type];
-    let branches = branches.into_iter().filter(|ty| !is_any(ty));
-    let types: Vec<_> = branches.map(|ty| self.declared_runtime_type(block, ty)).collect();
+    // In the first branch, the type parameter also has the type after `extends`.
+    let scope = self.type_scope(block);
+    if let Some(id) = condition.parameter()
+      && let Some(own @ Type::Parameter(_)) = self.request(|symbols| symbols.type_of(block, condition.check))
+      && let Some(expected) = self.request(|symbols| symbols.type_of(block, condition.extends))
+      && !expected.is_any()
+      && expected != Type::Unknown
+      && let Some(ty) = self.request(|symbols| symbols.shared_type(&own, &expected))
+    {
+      self.bind_type(scope, id, Some(ty));
+    }
+    let branches = [scope, block].into_iter().zip(condition.branches);
+    let mut types = vec![];
+    for (block, ty) in branches {
+      match ty {
+        Some(ty) if is_any(ty) => {}
+        Some(ty) => types.push(self.declared_runtime_type(block, ty)),
+        None => types.push(RuntimeType::Never),
+      }
+    }
     let result = if types.is_empty() {
       RuntimeType::Void
     } else {
       common(types)
     };
-    let selected = self.constrained_runtime_type(block, &TsTypeOrConditional::Conditional(conditional));
+    let selected = condition
+      .parameter()
+      .and_then(|_| self.constrained_runtime_type(block, ty, Some(condition)));
     Some(match selected {
-      Some(selected) if selected.rank() < result.rank() => selected,
+      // A constraint that selects `never` does not count.
+      Some(selected) if selected != RuntimeType::Never && selected.rank() < result.rank() => selected,
       _ => result,
     })
   }
 
   /// The constructor of a type if its type parameters are replaced by their constraints. Only a primitive type counts.
-  fn constrained_runtime_type(&mut self, block: usize, ty: &TsTypeOrConditional<'a>) -> Option<RuntimeType> {
+  fn constrained_runtime_type(
+    &mut self,
+    block: usize,
+    ty: &'a TsType,
+    condition: Option<&Condition<'a>>,
+  ) -> Option<RuntimeType> {
     let mut names = Names(vec![]);
-    match ty {
-      TsTypeOrConditional::Conditional(ty) => ty.check_type.visit_with(&mut names),
-      TsTypeOrConditional::Type(ty) => ty.visit_with(&mut names),
-    }
+    condition.map_or(ty, |condition| condition.check).visit_with(&mut names);
     let constraints = names.0.into_iter().filter_map(|id| {
       let constraint = *self.inference.constraints.get(&id)?;
       Some((id, constraint))
@@ -623,13 +734,17 @@ impl<'a> Symbols<'a> {
     let scope = self.type_scope(block);
     let members = self.request(|symbols| {
       for (id, constraint) in constraints {
+        // As a constraint, `any` is the same as `unknown`.
         let constraint = symbols.type_of(block, constraint);
+        let constraint = constraint.map(|ty| if ty.is_any() { Type::Unknown } else { ty });
         symbols.bind_type(scope, id, constraint);
       }
-      let ty = match ty {
-        TsTypeOrConditional::Conditional(ty) => symbols.conditional_type(scope, ty)?,
-        TsTypeOrConditional::Type(ty) => symbols.type_of(scope, ty)?,
-      };
+      if let Some(condition) = condition
+        && !symbols.is_decided(scope, condition)?
+      {
+        return None;
+      }
+      let ty = symbols.type_of(scope, ty)?;
       if ty.is_any() {
         // This has the values of each type, and TypeScript asks for `void` first.
         return Some(vec![Member::Known(RuntimeType::Void)]);
@@ -642,12 +757,71 @@ impl<'a> Symbols<'a> {
     });
     Some(common(types)).filter(|ty| ty.is_primitive() && *ty != RuntimeType::Object)
   }
+
+  /// Whether a constraint selects one branch. If it also has the values of the other one, TypeScript takes both.
+  fn is_decided(&mut self, block: usize, condition: &Condition<'a>) -> Option<bool> {
+    let ty = self.type_of(block, condition.check)?;
+    let mut names = InferredNames::default();
+    names.visit_ts_type(condition.extends);
+    let scope = self.type_scope(block);
+    for name in names.names {
+      self.bind_type(scope, name, Some(Type::Any));
+    }
+    let expected = self.type_of(scope, condition.extends)?;
+    if expected.is_never() {
+      return Some(true);
+    }
+    for member in self.expand(&ty) {
+      if !self.is_assignable(&member, &expected)? && self.is_assignable(&expected, &member)? {
+        return Some(false);
+      }
+    }
+    Some(true)
+  }
 }
 
-/// A type whose parameters get other types.
-enum TsTypeOrConditional<'a> {
-  Conditional(&'a TsConditionalType),
-  Type(&'a TsType),
+/// A condition such as `T extends U ? X : Y`. A missing branch is `never`.
+struct Condition<'a> {
+  branches: [Option<&'a TsType>; 2],
+  check: &'a TsType,
+  extends: &'a TsType,
+}
+
+impl Condition<'_> {
+  /// The type parameter whose members the condition applies to, one after the other.
+  fn parameter(&self) -> Option<Id> {
+    let mut ty = self.check;
+    while let TsType::TsParenthesizedType(inner) = ty {
+      ty = &inner.type_ann;
+    }
+    match ty {
+      TsType::TsTypeRef(TsTypeRef {
+        type_name: TsEntityName::Ident(id),
+        type_params: None,
+        ..
+      }) => Some(id.to_id()),
+      _ => None,
+    }
+  }
+}
+
+/// Whether a type is `{}`.
+fn is_empty_literal(ty: &TsType) -> bool {
+  matches!(ty, TsType::TsTypeLit(literal) if literal.members.is_empty())
+}
+
+/// The type of all values in a type such as `{ [K in keyof T]: X }[keyof T]`.
+fn mapped_value(access: &TsIndexedAccessType) -> Option<&TsType> {
+  let mut object = &*access.obj_type;
+  while let TsType::TsParenthesizedType(inner) = object {
+    object = &inner.type_ann;
+  }
+  match object {
+    TsType::TsMappedType(mapped) if mapped.optional.is_none() && mapped.name_type.is_none() => {
+      mapped.type_ann.as_deref()
+    }
+    _ => None,
+  }
 }
 
 /// The names that a type uses.

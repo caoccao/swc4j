@@ -439,7 +439,7 @@ impl VisitMut for BuiltInNames {
 }
 
 /// A property descriptor that ignores the fields of `Object.prototype`.
-fn descriptor_object(props: Vec<PropOrSpread>) -> ObjectLit {
+pub(super) fn descriptor_object(props: Vec<PropOrSpread>) -> ObjectLit {
   let prototype = key_value("__proto__", Lit::Null(Null { span: DUMMY_SP }).into());
   ObjectLit {
     span: DUMMY_SP,
@@ -447,7 +447,7 @@ fn descriptor_object(props: Vec<PropOrSpread>) -> ObjectLit {
   }
 }
 
-fn key_value(name: &str, value: Expr) -> PropOrSpread {
+pub(super) fn key_value(name: &str, value: Expr) -> PropOrSpread {
   PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
     key: PropName::Ident(IdentName::new(name.into(), DUMMY_SP)),
     value: Box::new(value),

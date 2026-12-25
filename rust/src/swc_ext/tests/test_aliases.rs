@@ -11064,3 +11064,2400 @@ fn test_alias_keys_of_imported_types() {
     assert_eq!(answer, expected, "{declarations} {source} | {target}\n{js}");
   }
 }
+
+/// The members of a generic class without a written type have the type arguments of the object.
+#[test]
+fn test_alias_keys_of_generic_classes() {
+  for (declarations, expected) in [
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x}} const r=new C("a" as const).get()"#,
+      r#""a""#,
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return this.x}} const r=new C(1).get()",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return [this.x]}} const r=new C(1).get()",
+      "number[]",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return {a:this.x}}} const r=new C(1).get()",
+      "{ a: number; }",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){const y=this.x; return y}} const r=new C(1).get()",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return this}} const r=new C(1).get()",
+      "C<number>",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return this}} const r=new C(1).get().x",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(){return this.id()} id(){return this.x}} const r=new C(1).get()",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get(y:T){return y}} const r=new C(1).get(2)",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get y(){return this.x}} const r=new C(1).y",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} get y(){return this.x} z(){return this.y}} const r=new C(1).z()",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} y=()=>this.x} const r=new C(1).y()",
+      "number",
+    ),
+    (
+      "class C<T>{x!:T[]; m(){return this.x}} const r=new C<number>().m()",
+      "number[]",
+    ),
+    (
+      "class C<T>{x!:T[]; m(){return this.x.map(v=>v)}} const r=new C<number>().m()",
+      "number[]",
+    ),
+    (
+      "class C<T>{x!:T[]; m(){return this.x[0]}} const r=new C<number>().m()",
+      "number",
+    ),
+    (
+      "class C<T>{x!:T[]; m(){return this.x.length}} const r=new C<number>().m()",
+      "number",
+    ),
+    (
+      r#"class C<T>{x!:T[]; m<U>(f:(t:T)=>U){return this.x.map(f)}} const r=new C<number>().m(x=>"a")"#,
+      "string[]",
+    ),
+    (
+      r#"class C<T>{x!:T; m<U>(f:(t:T)=>U){return f(this.x)}} const r=new C<number>().m(x=>"a")"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{x!:T; m<U>(f:(t:T)=>U){return new C<U>()}} const r=new C<number>().m(x=>"a").x"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} m<U>(f:(t:T)=>U){return new C(f(this.x))}} const r=new C(1).m(x=>"a").x"#,
+      "string",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} m(){return new C(this.x)}} const r=new C(1).m().x",
+      "number",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} async m(){return this.x}} const r=new C(1).m()",
+      "Promise<number>",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} *m(){yield this.x}} const r=new C(1).m()",
+      "Generator<number, void, unknown>",
+    ),
+    (
+      "class C<T>{constructor(public x:T){} *m(){yield this.x}} const r=[...new C(1).m()]",
+      "number[]",
+    ),
+    (
+      r#"class B<T>{constructor(public x:T){} get(){return this.x}} class C extends B<string>{} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      "class B<T>{constructor(public x:T){} get(){return this.x}} class C<U> extends B<U[]>{} const r=new C([1]).get()",
+      "number[]",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U[]>{get(){return this.x}} const r=new C([1]).get()",
+      "number[]",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C extends B<1>{get(){return this.x}} const r=new C(1).get()",
+      "1",
+    ),
+    (
+      "class B<T>{constructor(public x:T){} get(){return this}} class C extends B<1>{z=1} const r=new C(1).get().z",
+      "number",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x}} declare const c:C<"a">; const r=c.get()"#,
+      r#""a""#,
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x}} declare const c:C<"a">|C<1>; const r=c.get()"#,
+      r#""a" | 1"#,
+    ),
+    (
+      r#"class C<T extends string>{constructor(public x:T){} get(){return this.x}} const r=new C("a").get()"#,
+      r#""a""#,
+    ),
+    (
+      r#"class C<T extends string>{constructor(public x:T){} get(){return this.x.length}} const r=new C("a").get()"#,
+      "number",
+    ),
+    (
+      "class C<T extends {k:number}>{constructor(public x:T){} get(){return this.x.k}} const r=new C({k:1}).get()",
+      "number",
+    ),
+    (
+      "class C<T extends {k:number}>{constructor(public x:T){} get(){return this.x.k}} const r=new C({k:1 as const}).get()",
+      "number",
+    ),
+    (
+      r#"class C<T extends {k:number}>{constructor(public x:T){} get(){return this.x["k"]}} const r=new C({k:1 as const}).get()"#,
+      "number",
+    ),
+    (
+      r#"class C<T,K extends keyof T>{constructor(public x:T,public k:K){} get(){return this.x[this.k]}} const r=new C({k:1},"k").get()"#,
+      "number",
+    ),
+    (
+      "class C<T=string>{x!:T; get(){return this.x}} const r=new C().get()",
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x??1}} const r=new C("a").get()"#,
+      "string | 1",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){if(typeof this.x==="string")return this.x; return 1}} const r=new C("a").get()"#,
+      "string | 1",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T|null){} get(){return this.x!}} const r=new C<string>("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T|null){} get(){if(!this.x)throw 1; return this.x}} const r=new C<string>("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{#x:T; constructor(x:T){this.#x=x} get(){return this.#x}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{x; constructor(x:T){this.x=x} get(){return this.x}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get=()=>this.x} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get=function(this:C<T>){return this.x}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} static of<U>(u:U){return new C(u)} get(){return this.x}} const r=C.of("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} static of<U>(u:U){return new this(u)} get(){return this.x}} const r=C.of("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x} both(){return [this.get(),this.get()] as const}} const r=new C("a").both()"#,
+      "readonly [string, string]",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x} rec():T{return this.rec()} q(){return this.rec()}} const r=new C("a").q()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x} f(){return (y:T)=>y}} const r=new C("a").f()"#,
+      "(y: string) => string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this.x} f(){return ()=>this.x}} const r=new C("a").f()()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return this["x"]}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){const {x}=this; return x}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){const self=this; return self.x}} const r=new C("a").get()"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return Object.assign({},{a:this.x})}} const r=new C("a").get()"#,
+      "{ a: string; }",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return Promise.resolve(this.x)}} const r=new C("a").get()"#,
+      "Promise<string>",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(){return new Map([["a",this.x]])}} const r=new C("a").get()"#,
+      "Map<string, string>",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.b,this.a)}} const r=new C("a",1).swap().a"#,
+      "number",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.b,this.a)}} const r=new C("a",1).swap().swap().a"#,
+      "string",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} pair(){return [this.a,this.b] as [A,B]}} const r=new C("a",1).pair()"#,
+      "[string, number]",
+    ),
+    (
+      "class S<T>{private xs:T[]=[]; push(x:T){this.xs.push(x); return this} pop(){return this.xs.pop()}} const r=new S<number>().push(1).pop()",
+      "number | undefined",
+    ),
+    (
+      "class S<T>{private xs:T[]=[]; push(x:T){this.xs.push(x); return this} all(){return this.xs}} const r=new S<number>().push(1).all()",
+      "number[]",
+    ),
+    (
+      "class S<T>{private xs:T[]=[]; peek(){return this.xs[this.xs.length-1]}} const r=new S<number>().peek()",
+      "number",
+    ),
+    (
+      "class L<T>{constructor(public v:T,public n:L<T>|null){} next(){return this.n}} const r=new L(1,null).next()",
+      "L<number> | null",
+    ),
+    (
+      "class L<T>{constructor(public v:T,public n:L<T>|null){} next(){return this.n?.v}} const r=new L(1,null).next()",
+      "number | undefined",
+    ),
+    (
+      r#"function m<T,U>(x:T[],f:(t:T)=>U){return x.map(f)} const r=m([1],x=>"a")"#,
+      "string[]",
+    ),
+    (
+      r#"function m<T,U>(x:T,f:(t:T)=>U){return f(x)} const r=m(1,x=>"a")"#,
+      "string",
+    ),
+    (
+      r#"function m<U>(f:(t:number)=>U){return f(1)} const r=m(x=>"a")"#,
+      "string",
+    ),
+    (
+      r#"const o={m<U>(f:(t:number)=>U){return f(1)}}; const r=o.m(x=>"a")"#,
+      "string",
+    ),
+    (
+      r#"class C{m<U>(f:(t:number)=>U){return f(1)}} const r=new C().m(x=>"a")"#,
+      "string",
+    ),
+    (r#"class C{m<U>(u:U){return u}} const r=new C().m("a")"#, r#""a""#),
+    (r#"class C<T>{m<U>(u:U){return u}} const r=new C<1>().m("a")"#, r#""a""#),
+    (
+      r#"class C<T>{x!:T; m<U>(u:U){return [u,this.x]}} const r=new C<1>().m("a")"#,
+      "(string | 1)[]",
+    ),
+    (
+      r#"class C{x!:1; m<U>(u:U){return [u,this.x]}} const r=new C().m("a")"#,
+      "(string | 1)[]",
+    ),
+    (r#"class C{x!:1; m<U>(u:U){return u}} const r=new C().m("a")"#, r#""a""#),
+    (
+      r#"function m<T extends string>(x:T){return x.length} const r=m("a")"#,
+      "number",
+    ),
+    (
+      "function m<T extends {k:number}>(x:T){return x.k} const r=m({k:1})",
+      "number",
+    ),
+    (
+      r#"function m<T extends {k:number}>(x:T){return x["k"]} const r=m({k:1})"#,
+      "number",
+    ),
+    (
+      r#"function m<T extends {k:number}>(x:T){return x["k"]} const r=m({k:1 as const})"#,
+      "number",
+    ),
+    (
+      "function m<T extends {k:number}>(x:T){return {a:x.k,b:x}} const r=m({k:1 as const})",
+      "{ a: number; b: { k: 1; }; }",
+    ),
+    (
+      r#"function m<T,K extends keyof T>(x:T,k:K){return x[k]} const r=m({k:1},"k")"#,
+      "number",
+    ),
+    (
+      r#"function m<T>(x:T){if(typeof x==="string")return x; return 1} const r=m("a")"#,
+      r#""a" | 1"#,
+    ),
+    (
+      r#"function m<T>(x:T){if(typeof x==="string")return x; return 1} const r=m(2)"#,
+      "1",
+    ),
+    (
+      r#"function m<A,B>(a:A,b:B){return m2(b,a)} function m2<A,B>(a:A,b:B){return {a,b}} const r=m("a",1)"#,
+      "{ a: number; b: string; }",
+    ),
+    (
+      r#"function m<A,B>(a:A,b:B):{a:A,b:B}{const q=m(b,a);return null!} function n<A,B>(a:A,b:B){return m(b,a)} const r=n("a",1)"#,
+      "{ a: number; b: string; }",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U>{get(){return this.x}} const r=new C(1).get()",
+      "number",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U[]>{get(){return this.x}} declare const c:C<number>; const r=c.get()",
+      "number[]",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U[]>{} const r=new C([1]).x",
+      "number[]",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U[]>{} const r=new C([1])",
+      "C<number>",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U>{} const r=new C([1]).x",
+      "number[]",
+    ),
+    (
+      "class B<T>{constructor(public x:T){}} class C<U> extends B<U>{constructor(u:U){super(u)}} const r=new C([1]).x",
+      "number[]",
+    ),
+    (
+      r#"class C<T>{m<U>(u:U){return u}} const r=new C<1>().m<"a">("a")"#,
+      r#""a""#,
+    ),
+    (r#"class C<T>{m<U>(u:U){return 1}} const r=new C<1>().m("a")"#, "number"),
+    (
+      r#"class C<T>{m<U>(u:U):U{return u}} const r=new C<1>().m("a")"#,
+      r#""a""#,
+    ),
+    (
+      r#"class C<T>{m<U>(u:U){return [u]}} declare const c:C<1>; const r=c.m("a")"#,
+      "string[]",
+    ),
+    (
+      "class C<T>{m(u:T){return [u]}} declare const c:C<1>; const r=c.m",
+      "(u: 1) => 1[]",
+    ),
+    (
+      "class C<T>{m<U>(u:U){return [u]}} declare const c:C<1>; const r=c.m",
+      "<U>(u: U) => U[]",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get<K extends keyof T>(k:K){return this.x[k]}} const r=new C({k:1,j:"a"}).get("k")"#,
+      "number",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get<K extends keyof T>(k:K){return this.x[k]}} const r=new C({k:1,j:"a"}).get("j")"#,
+      "string",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} get(k:keyof T){return this.x[k]}} const r=new C({k:1,j:"a"}).get("j")"#,
+      "string | number",
+    ),
+    (
+      r#"class C<T extends object>{constructor(public x:T){} pick<K extends keyof T>(k:K){return {v:this.x[k]}}} const r=new C({k:1,j:"a"}).pick("j")"#,
+      "{ v: string; }",
+    ),
+    (
+      r#"function f<T,K extends keyof T>(x:T[],k:K){return x.map(v=>v[k])} const r=f([{a:1}],"a")"#,
+      "number[]",
+    ),
+    (
+      r#"function f<K extends "a"|"b">(k:K){return {a:1,b:"z"}[k]} const r=f("a")"#,
+      "number",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.b,this.a)}} const r=new C("a",1).swap()"#,
+      "C<number, string>",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.b,1)}} const r=new C("a",1).swap().a"#,
+      "number",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.a,this.b)}} const r=new C("a",1).swap().a"#,
+      "string",
+    ),
+    (
+      r#"class C<A,B>{constructor(public a:A,public b:B){} swap(){return new C(this.a,this.b)}} const r=new C("a",1).swap().b"#,
+      "number",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const r=new C("a").swap().a"#,
+      "string[]",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const r=new C("a").swap()"#,
+      "C<string[]>",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C({z:this})}} const r=new C("a").swap().a.z.a"#,
+      "string",
+    ),
+    (
+      r#"function m<A,B>(a:A,b:B,n=0):{a:A,b:B}{return null!} function n<A,B>(a:A,b:B){return m(b,a)} const r=n("a",1)"#,
+      "{ a: number; b: string; }",
+    ),
+    (
+      r#"function n<A,B>(a:A,b:B,k=0):{a:A,b:B}{const q=n(b,a); return null!} const r=n("a",1)"#,
+      "{ a: string; b: number; }",
+    ),
+    (
+      r#"function n<A>(a:A,k:number):A[]{const q=n([a],1); return null!} const r=n("a",1)"#,
+      "string[]",
+    ),
+    (
+      r#"function n<A>(a:A){return ()=>{const q=o([a]); return q}} function o<A>(a:A){return {a}} const r=n("a")()"#,
+      "{ a: string[]; }",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const q=new C("a").swap(); const r=q.a"#,
+      "string[]",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} declare const q:C<string[]>; const r=q.a",
+      "string[]",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const q=new C("a"); const p=q.swap(); const r=p.a[0]"#,
+      "string",
+    ),
+    (
+      "class C<A>{a!:A; swap(){return new C<A[]>()}} const q=new C<string>(); const p=q.swap(); const r=p.a",
+      "string[]",
+    ),
+    (
+      "class C<A>{a!:A; swap():C<A[]>{return null!}} const q=new C<string>(); const p=q.swap(); const r=p.a",
+      "string[]",
+    ),
+    (
+      "class C<A>{a!:A; swap(){return null! as C<A[]>}} const q=new C<string>(); const p=q.swap(); const r=p.a",
+      "string[]",
+    ),
+    (
+      "class C<A>{a!:A; swap(){return null! as D<A[]>}} class D<B>{b!:B} const q=new C<string>(); const p=q.swap(); const r=p.b",
+      "string[]",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const q=new C("a").swap(); const r=q["a"]"#,
+      "string[]",
+    ),
+    (
+      r#"class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const q=new C("a").swap(); const r=q.a.length"#,
+      "number",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const r=(null! as C<string>).swap().a",
+      "string[]",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C({z:this.a})}} const r=(null! as C<string>).swap().a",
+      "{ z: string; }",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C({z:1})}} const r=(null! as C<string>).swap().a",
+      "{ z: number; }",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C(null! as {z:A})}} const r=(null! as C<string>).swap().a",
+      "{ z: string; }",
+    ),
+    (
+      "class C<A>{a:A; constructor(a:A){this.a=a} swap(){return new C([this.a])}} const r=(null! as C<string>).swap().a",
+      "string[]",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const r=(null! as C<string[]>).a",
+      "string[]",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} const r:[string[],C<string[]>]=[(null! as C<string[]>).a,(null! as C<string>).swap()]",
+      "[string[], C<string[]>]",
+    ),
+    (
+      "class C<A>{constructor(public a:A){} swap(){return new C([this.a])}} function f(){return (null! as C<string>).swap()} const r=f().a",
+      "string[]",
+    ),
+    (
+      r#"function m<T>(x:T){return typeof x==="string"?x.length:x} const r=m("a")"#,
+      r#"number | "a""#,
+    ),
+    (
+      r#"function m<T>(x:T){return typeof x==="string"?x.length:x} const r=m(true)"#,
+      "number | true",
+    ),
+    (
+      r#"function m<T>(x:T){return typeof x==="string"||typeof x==="number"?x:null} const r=m(true)"#,
+      "null",
+    ),
+    (
+      r#"function m<T>(x:T){return typeof x==="string"||typeof x==="number"?x:null} const r=m(1 as string|number|boolean)"#,
+      "string | number | null",
+    ),
+    (
+      r#"function m<T>(x:T){return typeof x==="function"?1:x} const r=m("a")"#,
+      r#""a" | 1"#,
+    ),
+    (
+      r#"function m<T>(x:T|string){return typeof x==="string"?1:x} const r=m<number>(1)"#,
+      "number",
+    ),
+    (
+      r#"function m<T>(x:T|string){return typeof x!=="string"?1:x} const r=m<number>(1)"#,
+      "string | 1",
+    ),
+    (
+      r#"function m<T>(x:T){if(typeof x==="string")return [x]; return []} const r=m("a")"#,
+      "string[]",
+    ),
+    (
+      r#"function m<T>(x:T){if(typeof x==="string")return {x}; return null} const r=m("a")"#,
+      "{ x: string; } | null",
+    ),
+    (
+      r#"function m<T>(x:T){if(x instanceof Date)return x; return null} const r=m("a")"#,
+      r#"("a" & Date) | null"#,
+    ),
+    (
+      "function m<T>(x:T){if(x instanceof Date)return x; return null} const r=m(new Date())",
+      "Date | null",
+    ),
+    (
+      r#"function m<T>(x:T){if(x instanceof Date)return x.getTime(); return null} const r=m("a")"#,
+      "number | null",
+    ),
+    (
+      "function m<T>(x:T){if(Array.isArray(x))return x; return null} const r=m([1])",
+      "(number[] & any[]) | null",
+    ),
+    (
+      r#"function m<T>(x:T){if(x===1)return x; return null} const r=m("a")"#,
+      r#""a" | null"#,
+    ),
+    (
+      r#"function m<T extends string|number>(x:T){if(typeof x==="string")return x; return null} const r=m("a")"#,
+      r#""a" | null"#,
+    ),
+    (
+      r#"function m<T extends string|number>(x:T){if(typeof x==="string")return x; return x} const r=m("a")"#,
+      r#""a""#,
+    ),
+    (
+      r#"function m<T extends string|number>(x:T){if(typeof x==="string")return x.length; return x} const r=m("a")"#,
+      r#"number | "a""#,
+    ),
+    (
+      r#"function m<T extends string|number>(x:T){if(typeof x==="string")return x.length; return x} const r=m(2)"#,
+      "number",
+    ),
+    (
+      r#"class C{x=1; m<K extends keyof this>(k:K){return this[k]}} const r=new C().m("x")"#,
+      "number",
+    ),
+    (
+      r#"class C{x=1; m<K extends keyof this>(k:K){return k}} const r=new C().m("x")"#,
+      r#""x""#,
+    ),
+    (
+      r#"class C{x=1; m<K extends keyof this>(k:K):K{return k}} const r=new C().m("x")"#,
+      r#""x""#,
+    ),
+    (
+      r#"class C{x=1; m<K extends keyof this>(k:K):this[K]{return this[k]}} const r=new C().m("x")"#,
+      "number",
+    ),
+    (
+      r#"class C{x=1; m<K extends keyof C>(k:K){return this[k]}} const r=new C().m("x")"#,
+      "number",
+    ),
+    (
+      r#"class C{x=1; m(k:keyof this){return k}} const r=new C().m("x")"#,
+      "keyof C",
+    ),
+    (
+      r#"class C{x=1; m(k:keyof this){return this[k]}} class D extends C{y="a"; z(){return this.m("y")}} declare const d:D; const r=d.x"#,
+      "number",
+    ),
+    (
+      r#"class C<T>{constructor(public x:T){} m<K extends keyof this>(k:K){return this[k]}} const r=new C(1).m("x")"#,
+      "number",
+    ),
+    (
+      r#"class C{x=1; y="a"; m<K extends keyof this>(k:K){return this[k]}} class D extends C{z=null} const r=new D().m("z")"#,
+      "null",
+    ),
+    (
+      r#"class C{x=1; y="a"; m<K extends "x"|"y">(k:K){return this[k]}} const r=new C().m("y")"#,
+      "string",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// The arguments of a rest tuple count from both ends, and callbacks come after the other elements.
+#[test]
+fn test_alias_keys_of_rest_tuples() {
+  for (declarations, expected) in [
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; const r=f((v,w)=>{})",
+      "[v: unknown, w: unknown]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; const r=f((...w)=>{})",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; const r=f((v,...w)=>{})",
+      "[v: unknown, ...w: unknown[]]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; const r=f((v:number,w)=>{})",
+      "[v: number, w: unknown]",
+    ),
+    (
+      "declare function f<T extends number[]>(p:(...v:T)=>void):T; const r=f((v,w)=>{})",
+      "[v: number, w: number]",
+    ),
+    (
+      "declare function f<T extends any[],R>(p:(...v:T)=>R):(...v:T)=>R; const r=f((v)=>1)",
+      "(v: any) => number",
+    ),
+    (
+      "declare function f<T extends any[]>(p:{cb:(...v:T)=>void}):T; const r=f({cb:(v)=>{}})",
+      "[v: any]",
+    ),
+    (
+      "declare function f<T extends any[]>(p:{cb:(...v:T)=>void}):T; const r=f({cb(v){}})",
+      "[v: any]",
+    ),
+    (
+      "declare const b:boolean; declare function f<T extends unknown[]>(...p:[number,...T]):{r:T}; const r=f(b?1:2,()=>1)",
+      "{ r: [() => 1]; }",
+    ),
+    (
+      r#"declare const ss:string[]; declare function f(...p:[{k:"a"|"b"},...string[],(x:"a")=>string]):"1"; declare function f(...a:unknown[]):"9"; const r=f({k:"a"},...ss,"a",function(x){return x})"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare function f<T extends unknown[]>(...p:[number,...T,(v:T["length"])=>unknown]):T; declare function f(...a:unknown[]):"9"; const r=f(1,()=>"a",()=>"a")"#,
+      r#"[() => "a"]"#,
+    ),
+    (
+      r#"declare function f<T extends (string|number)[]>(...p:[...T,"a"|"b",(v:T["length"])=>unknown]):T; declare function f(...a:unknown[]):"9"; const r=f("a",()=>1)"#,
+      "[]",
+    ),
+    (
+      r#"declare const ss:string[]; declare function f(...p:[...string[],{a:1}]):"1"; declare function f(...a:unknown[]):"9"; const r=f(...ss,"a",{a:1})"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare function f<T extends unknown[]>(...p:[...T,{cb:(v:T)=>number},unknown]):{r:T}; declare function f(...a:any[]):"9"; const r=f({cb:()=>1},1)"#,
+      "{ r: []; }",
+    ),
+    (
+      r#"declare const b:boolean; declare const tr:[1,...string[]]; declare function f(p:"no"):"0"; declare function f<T extends (string|number)[]>(...p:[number,...T,(v:T[0])=>unknown]):T[0]; declare function f(...a:unknown[]):"9"; const r=f(b?1:2,...tr,v=>[v])"#,
+      "1",
+    ),
+    (
+      r#"declare function f<T extends readonly unknown[]>(...p:[(v:T)=>number,...number[],{k:"a"|"b"},(v:T)=>number]):T["length"]; declare function f(...a:any[]):"9"; const r=f(v=>1,{k:"a"},v=>v[0])"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare const ss:string[]; declare function id<A>(a:A):A; declare function f(...p:["a",true,...string[],"a"]):"1"; declare function f(...a:any[]):"9"; const r=f("a" as const,true,...ss,id("a"))"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare const t2:[1,"a"]; declare function f<T extends any[]>(...p:[T[0],T[0],...T]):{r:T}; declare function f(...a:unknown[]):"9"; const r=f(...t2,["a"])"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare const xs:number[]; declare function id<A>(a:A):A; declare function f(...p:[{k:"a"|"b"},number,...unknown[],"a"]):"1"; declare function f(...a:any[]):"9"; const r=f({k:"a"},1,...xs,1,id("a"))"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare const tr:[1,...string[]]; declare function f(p:"no"):"0"; declare function f<T extends unknown[]>(...p:["a",...T,"a"|"b"]):T; declare function f(...a:any[]):"9"; const r=f("a" as const,...tr,"a")"#,
+      "[1, ...string[]]",
+    ),
+    (
+      r#"declare function id<A>(a:A):A; declare function f<T extends any[]>(...p:[string,string,...T,(v:T)=>T[0]]):T; const r=f(id("a"),"a",id("a"),[1],v=>v[0])"#,
+      "[string, number[]]",
+    ),
+    (
+      r#"declare function f(p:"no"):"0"; declare function f<T extends unknown[]>(...p:[(v:T)=>number,...T,{k:"a"|"b"}]):T["length"]; declare function f(...a:unknown[]):"9"; const r=f(v=>1,{k:"a"})"#,
+      "0",
+    ),
+    (
+      r#"declare const t2:[1,"a"]; declare function f<T extends unknown[]>(...p:[(v:T)=>number,...T,true]):T["length"]; const r=f(v=>v[0],...t2,true)"#,
+      "2",
+    ),
+    (
+      r#"declare const xs:number[]; declare function f<T extends unknown[]>(...p:[...number[],(x:number)=>unknown]):{r:T}; declare function f(...a:unknown[]):"9"; const r=f(...xs,1,(x)=>[x])"#,
+      "{ r: unknown[]; }",
+    ),
+    (
+      r#"declare const b:boolean; declare const xs:number[]; declare function f(p:"no"):"0"; declare function f<T extends readonly unknown[]>(...p:[number,number,...number[],(...v:T)=>void]):T; declare function f(...a:unknown[]):"9"; const r=f(b?1:2,b?1:2,...xs,1,(v,w)=>{})"#,
+      "[v: unknown, w: unknown]",
+    ),
+    (
+      r#"declare const t2:[1,"a"]; declare function f<T extends unknown[]>(...p:[...T,(v:T["length"])=>unknown,(v:T["length"])=>unknown]):T[0]; const r=f(()=>1,...t2,()=>1,()=>1)"#,
+      "() => 1",
+    ),
+    (
+      r#"declare const xs:number[]; declare function f<T extends unknown[]>(...p:[...number[],(x:number)=>unknown]):T["length"]; declare function f(...a:any[]):"9"; const r=f(...xs,(x)=>[x])"#,
+      "number",
+    ),
+    (
+      r#"declare function f(p:"no"):"0"; declare function f(...p:[string,(x:"a")=>string,...unknown[],(x:number)=>unknown,number]):"1"; declare function f(...a:any[]):"9"; const r=f("a",function(x){return x},1,2,x=>x,1)"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare const xs:number[]; declare function f(p:"no"):"0"; declare function f(...p:[...number[],{k:"a"|"b"}]):"1"; const r=f(...xs,{k:"a"})"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare function f(...p:[...("a"|1)[],(x:number)=>unknown]):"1"; declare function f(...a:any[]):"9"; const r=f("a",(x)=>[x])"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare const ss:string[]; declare function f(...p:[(x:"a")=>string,...string[],(x:"a")=>string]):"1"; declare function f(...a:unknown[]):"9"; const r=f(function(x){return x},...ss,x=>x)"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare const xs:number[]; declare function f(...p:[...unknown[],()=>"a"]):"1"; declare function f(...a:unknown[]):"9"; const r=f(...xs,()=>"a")"#,
+      r#""1""#,
+    ),
+    (
+      r#"declare function f<T extends (string|number)[]>(...p:[(v:T)=>number,...T,{k:"a"|"b"}]):(...a:T)=>void; declare function f(...a:unknown[]):"9"; const r=f(()=>1,{k:"a"})"#,
+      "() => void",
+    ),
+    (
+      r#"declare const b:boolean; declare function f<T extends readonly unknown[]>(...p:[number,...T,{cb:(v:T)=>number}]):T["length"]; declare function f(...a:unknown[]):"9"; const r=f(b?1:2,[1],{cb:v=>v[0]})"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare function id<A>(a:A):A; declare function f<T extends readonly unknown[]>(...p:["a",...T]):{r:T}; declare function f(...a:any[]):"9"; const r=f(id("a"),()=>1)"#,
+      "{ r: [() => 1]; }",
+    ),
+    (
+      r#"declare function id<A>(a:A):A; declare function f(p:"no"):"0"; declare function f<T extends readonly unknown[]>(...p:[(v:T)=>number,"a",...T,(v:T)=>number]):T; declare function f(...a:any[]):"9"; const r=f(()=>1,id("a"),{a:1},()=>1)"#,
+      "[{ a: number; }]",
+    ),
+    (
+      r#"declare function f<T extends any[]>(...p:[...number[],T[0]]):(...a:T)=>void; const r=f(1,"a")"#,
+      "(...a: any[]) => void",
+    ),
+    (
+      r#"declare function f<T extends readonly unknown[]>(...p:[number,...number[],(...v:T)=>void]):T; declare function f(...a:any[]):"9"; const r=f(1,(v,w)=>{})"#,
+      "[v: unknown, w: unknown]",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// A call of one of several functions uses a signature that all of them have, or else the parameters of all of them.
+#[test]
+fn test_alias_keys_of_called_unions() {
+  for (declarations, expected) in [
+    (
+      "declare function f<R>(cb:((x:string)=>R)&((x:number)=>R)):R; const r=f(x=>x)",
+      "string | number",
+    ),
+    (
+      "declare function f<R>(cb:{(x:string):R;(x:number):R}):R; const r=f(x=>x)",
+      "string | number",
+    ),
+    (
+      "declare function f<R>(cb:{(x:string):1;(x:number):2},r:R):R; const r=f(x=>1 as any,1)",
+      "1",
+    ),
+    (
+      "declare function f<R>(cb:{(x:string,y:1):R;(x:number):R}):R; const r=f((x)=>x)",
+      "string | number",
+    ),
+    (
+      "declare function f<R>(cb:((x:string,y:1)=>R)&((x:number,y:2)=>R)):R; const r=f((x,y)=>y)",
+      "1 | 2",
+    ),
+    (
+      "declare const f:(<R>(c:(x:string)=>R)=>R)|(<R>(c:(x:number)=>R)=>R); const r=f(x=>x)",
+      "string | number",
+    ),
+    (
+      "declare const f:(<R>(c:(x:string)=>R)=>R)|(<R>(c:(x:number)=>R)=>R[]); const r=f(x=>x)",
+      "string | number | (string | number)[]",
+    ),
+    (
+      "declare const f:(<R>(c:(x:string)=>R)=>R)|((c:(x:number)=>1)=>2); const r=f(x=>1)",
+      "1 | 2",
+    ),
+    (
+      r#"declare const f:((x:"a")=>1)|((x:string)=>2); const r=f("a")"#,
+      "1 | 2",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.map(v=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.map((v,i,a)=>a)",
+      "(string[] | number[])[]",
+    ),
+    ("declare const xs:string[]|number[]; const r=xs.map(String)", "string[]"),
+    (
+      "declare const xs:string[]|number[]; const r=xs.filter(v=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.filter((v,i,a)=>a.length)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.slice(1)",
+      "string[] | number[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.concat()",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.pop()",
+      "string | number | undefined",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.reverse()",
+      "string[] | number[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.flatMap(v=>[v])",
+      "(string | number)[]",
+    ),
+    ("declare const xs:string[]|number[]; const r=xs.length", "number"),
+    (
+      "declare const xs:string[]|readonly number[]; const r=xs.map((v,i)=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|readonly number[]; const r=xs.filter((v,i)=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|readonly number[]; const r=xs.find((v,i,a)=>true)",
+      "string | number | undefined",
+    ),
+    (
+      "declare const xs:[1,2]|string[]; const r=xs.map(v=>v)",
+      "(string | 1 | 2)[]",
+    ),
+    (
+      "declare const xs:[1,2]|string[]; const r=xs.filter(v=>v)",
+      "(string | 1 | 2)[]",
+    ),
+    (
+      r#"declare const xs:[1,2]|["a"]; const r=xs.find(v=>true)"#,
+      r#"1 | 2 | "a" | undefined"#,
+    ),
+    (
+      "declare const xs:string[]|number[]|undefined; const r=xs?.map(v=>v)",
+      "(string | number)[] | undefined",
+    ),
+    (
+      "declare const xs:string[]|number[]|undefined; const r=xs?.find(v=>v)",
+      "string | number | undefined",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.every((v):v is string=>true)",
+      "boolean",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.filter((v):v is never=>true)",
+      "never[]",
+    ),
+    (
+      "declare const xs:string[]|Set<number>; const r=xs.forEach(v=>v)",
+      "void",
+    ),
+    (
+      "declare const xs:Map<string,1>|Map<number,2>; const r=xs.get(null!)",
+      "1 | 2 | undefined",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.map(v=>[v]).map(v=>v[0])",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.filter(v=>v).map(v=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=[...xs].map(v=>v)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.map(<T>(v:T)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare const xs:string[]|number[]; const r=xs.map(<T>(v:T)=>[v])",
+      "unknown[][]",
+    ),
+    (
+      r#"declare const p:Promise<1>|Promise<"a">; const r=p.then(v=>v)"#,
+      r#"Promise<1 | "a">"#,
+    ),
+    (
+      r#"declare const p:Promise<1>|Promise<"a">; const r=p.then()"#,
+      "Promise<1>",
+    ),
+    (
+      r#"declare const p:Promise<1>|Promise<"a">; const r=p.catch(()=>null)"#,
+      r#"Promise<"a" | null> | Promise<1 | null>"#,
+    ),
+    (
+      r#"declare const f:(<T>(x:T)=>T)|((x:()=>"a")=>never); const r=f(()=>"a")"#,
+      "unknown",
+    ),
+    (
+      r#"declare const f:(<T>(x:T)=>T)|((x:()=>string)=>never); const r=f(()=>"a")"#,
+      "unknown",
+    ),
+    (
+      "declare const f:(<T>(x:T)=>T)|((x:{a:1})=>never); const r=f({a:1})",
+      "unknown",
+    ),
+    (
+      r#"declare const f:(<T>(x:T)=>T)|((x:"a")=>never); const r=f("a")"#,
+      "unknown",
+    ),
+    (
+      "declare const f:(<T>(x:T)=>T)|((x:(v:number)=>1)=>never); const r=f(v=>1)",
+      "unknown",
+    ),
+    (
+      "declare const f:(<T>(x:T)=>T)|((x:(v:number)=>unknown)=>never); const r=f(v=>v)",
+      "(v: number) => number",
+    ),
+    (
+      r#"declare const f:(<T>(x?:T)=>T)|((x:()=>"a")=>never); const r=f(()=>"a")"#,
+      "unknown",
+    ),
+    (
+      r#"declare const f:(<T>(...xs:T[])=>T)|((x:()=>"a")=>never); const r=f(()=>"a")"#,
+      "unknown",
+    ),
+    (
+      "declare const f:(<T>(x:T[])=>T)|((x:number[])=>never); const r=f([1])",
+      "number",
+    ),
+    (
+      r#"declare const f:(<T>(x:()=>T)=>T)|((x:()=>"a")=>never); const r=f(()=>"a")"#,
+      r#""a""#,
+    ),
+    (
+      r#"declare const f:(<T>(x:()=>T)=>T)|((x:()=>"a"|1)=>never); const r=f(()=>"a")"#,
+      r#""a""#,
+    ),
+    (r#"declare const v:[1,"a"]; const r=v.sort()"#, r#"[1, "a"]"#),
+    (r#"declare const v:[1,"a"]; const r=v.fill(null!)"#, r#"[1, "a"]"#),
+    (r#"declare const v:[1,"a"]; const r=v.copyWithin(0,1)"#, r#"[1, "a"]"#),
+    (
+      r#"declare const v:["a"]|number[]; const r=v.sort()"#,
+      r#"number[] | ["a"]"#,
+    ),
+    (r#"declare const v:["a"]; const m=v.sort; const r=m()"#, r#"["a"]"#),
+    (r#"declare const v:["a"]|["b"]; const r=v.sort()"#, r#"["a"] | ["b"]"#),
+    ("declare const v:Set<1>; const r=v.add(1)", "Set<1>"),
+    (
+      "declare const v:string[]|number[]; const r=v.flatMap(v=>[v])",
+      "(string | number)[]",
+    ),
+    ("declare const v:string[]; const r=v.flatMap(v=>v)", "string[]"),
+    (
+      "declare const f:(<T,U=undefined>(p:(this:U,v:string)=>T|readonly T[],q?:U)=>T[])|(<T,U=undefined>(p:(this:U,v:number)=>T|readonly T[],q?:U)=>T[]); const r=f(v=>[v])",
+      "(string | number)[]",
+    ),
+    (
+      "declare const f:(<T,U=undefined>(p:(this:U,v:string)=>T,q?:U)=>T[])|(<T,U=undefined>(p:(this:U,v:number)=>T,q?:U)=>T[]); const r=f(v=>[v])",
+      "(string | number)[][]",
+    ),
+    (
+      "declare const f:(<T>(p:(v:string)=>T|readonly T[])=>T[])|(<T>(p:(v:number)=>T|readonly T[])=>T[]); const r=f(v=>[v])",
+      "(string | number)[]",
+    ),
+    (
+      "declare const f:(<T>(p:(v:string)=>T|readonly T[])=>T[])|(<T>(p:(v:number)=>T|readonly T[])=>T[]); const r=f(v=>v)",
+      "(string | number)[]",
+    ),
+    (
+      r#"declare const f:(<T>(p0:T|undefined)=>"g")|{():"r";(p0:number[]):1}; const r=f(null!)"#,
+      r#""r" | "g""#,
+    ),
+    (
+      r#"declare const f:{():"r";(p0:number[]):1}|{():2}; const r=f(null!)"#,
+      "1 | 2",
+    ),
+    (
+      r#"declare const f:{():"r";(p0:number[]):1}|((x?:string)=>2); const r=f("a" as never)"#,
+      r#"2 | "r""#,
+    ),
+    (
+      "declare const v:(1|2)[]|readonly string[]; const r=v.reduceRight((a,v)=>a+1,0)",
+      "number",
+    ),
+    (
+      r#"declare const v:readonly string[]|[1,"a"]; const r=v.reduce((a,v)=>a,0)"#,
+      "number",
+    ),
+    (
+      r#"declare const f:{(p0:(v:string)=>unknown):"r";(p0:()=>string):null;(p0:string|number):2}|{():null;(p0:()=>string):1}|{(p0:(v:string)=>unknown):"r";(p0:()=>string):null;<T>():T[]}; const r=f(null!)"#,
+      r#""r" | null"#,
+    ),
+    (
+      r#"declare const f:{():1;<T,U>():T;(p0:number[],p1:undefined):2}|{(p0:(v:number)=>unknown):2;<T>(p0:{a:T},...r:number[]):T}; const r=f(()=>"a")"#,
+      "1 | 2",
+    ),
+    (
+      r#"declare const v:["a"]|number[][]; const r=v.map((v,i)=>i)"#,
+      "number[]",
+    ),
+    (
+      r#"declare const v:readonly [1,2]|[1,"a"]|never[]; const r=v.flatMap(v=>[v])"#,
+      r#"(1 | 2 | "a")[]"#,
+    ),
+    (
+      r#"declare const f:{(p0:string):"r";<T,U>(p0:T|T[]):T;(p0:string):"r"}|{(p0:string):"r";<T,U>(p0:T|T[]):T;(p0:string):null}|{(p0:string):"r";<T,U>(p0:T|T[]):T;(p0:string):"r"}; const r=f((v:number)=>v)"#,
+      "(v: number) => number",
+    ),
+    (
+      r#"declare const v:number[][]|(string|undefined)[]; const r=v.find(v=>typeof v==="string")"#,
+      "string | undefined",
+    ),
+    (
+      "declare function id<A>(a:A):A; declare const v:boolean[]|(1|2)[]; const r=v.map(id)",
+      "unknown[]",
+    ),
+    (
+      r#"declare const f:{<T>(p0:{a:T}):T;(p0:string|number):1}|{(p0:string|number):1;<T>(p0:{a:T}):T}; const r=f("a" as const)"#,
+      "1",
+    ),
+    (
+      "declare const v:unknown[]|(string|undefined)[]; const r=v.flatMap(v=>[v])",
+      "unknown[]",
+    ),
+    (
+      "declare const v:boolean[]|(1|2)[]; const r=v.flatMap(v=>[v])",
+      "(boolean | 1 | 2)[]",
+    ),
+    (
+      r#"declare const f:{<T>(p0:T|undefined):T[];<T>(p0:(v:string)=>T):T[]}|{<T>(p0:T|undefined):T[];<T>(p0:(v:string)=>T):T[];(p0:any,p1:(v:string,w:1)=>1):1;<T,U>(p0:T):"g"}; const r=f(true)"#,
+      "boolean[]",
+    ),
+    (
+      r#"declare const v:[1,"a"]|readonly [1,2]; const r=v.map((v,i)=>i)"#,
+      "number[]",
+    ),
+    (
+      "declare const v:(string|undefined)[]|number[][]; const r=v.concat([])",
+      "(string | number[] | undefined)[]",
+    ),
+    (
+      r#"declare const v:readonly [1,2]|["a"]; const r=v.filter(v=>typeof v==="string")"#,
+      r#""a"[]"#,
+    ),
+    (
+      "declare const f:{():2;<T extends string|number>(p0:T|undefined):T}|(<T extends string|number>(p0:T|undefined)=>T); const r=f(undefined)",
+      "string | number",
+    ),
+    (
+      "declare const v:number[]|readonly string[]|undefined; const r=v?.filter((v,i)=>i>0)",
+      "(string | number)[] | undefined",
+    ),
+    (
+      r#"declare const v:never[]|{k:"a"}[]; const r=v.reduce((a,v)=>a,0)"#,
+      "number",
+    ),
+    (
+      r#"declare const v:number[]|[1,...string[]]; const r=v.find(v=>typeof v==="string")"#,
+      "string | undefined",
+    ),
+    (
+      r#"declare const v:unknown[]|[1,"a"]; const r=v.flatMap(v=>[v])"#,
+      "unknown[]",
+    ),
+    (
+      r#"declare const v:[1,"a"]|string[]; const r=v.reduce((a,v)=>a,0)"#,
+      "number",
+    ),
+    (
+      r#"declare const v:readonly string[]|["a"]; const r=v.filter(v=>v).map((v,i)=>i)"#,
+      "number[]",
+    ),
+    (
+      "declare const v:string[][]|(string|undefined)[]; const r=v.flatMap(v=>v)",
+      "(string | undefined)[]",
+    ),
+    (
+      r#"declare const v:string[][]|{k:"a"}[]|readonly string[]; const r=v.map(String)"#,
+      "string[]",
+    ),
+    (
+      "declare const v:number[][]|boolean[]; const r=v.flatMap(v=>[v])",
+      "(boolean | number[])[]",
+    ),
+    (
+      r#"declare const v:[1,"a"]|never[]; const r=v.find(v=>v===1)"#,
+      r#"1 | "a" | undefined"#,
+    ),
+    (
+      "declare const v:[1,...string[]]|number[]; const r=v.filter((v,i)=>i>0)",
+      "(string | number)[]",
+    ),
+    (
+      "declare const v:unknown[]|[1,...string[]]; const r=v.map(String)",
+      "string[]",
+    ),
+    (
+      "declare const v:number[][]|readonly [1,2]|undefined; const r=v?.concat()",
+      "(1 | 2 | number[])[] | undefined",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// A method keeps the type of the object that it comes from, also if it is optional or an assertion changes its type.
+#[test]
+fn test_alias_keys_of_extracted_methods() {
+  for (declarations, expected) in [
+    (
+      r#"interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=(b.m as A["m"])!()"#,
+      "A",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m!()",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m!.call(b)",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m!.bind(b)()",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=[b.m!][0]()",
+      "B",
+    ),
+    (
+      "interface A{m?:()=>this} interface B extends A{x:1} declare const b:B; const r=b.m!.call(b)",
+      "B",
+    ),
+    (
+      r#"interface A{m?:()=>this} interface B extends A{x:1} declare const b:B; const r=(b.m as A["m"])!()"#,
+      "A",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const m=b.m; const r=m!()",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const {m}=b; const r=m!()",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m?.call(b)",
+      "B | undefined",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=(b.m!)",
+      "() => B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m",
+      "(() => B) | undefined",
+    ),
+    (
+      "interface A{m?():this[]} interface B extends A{x:1} declare const b:B; const r=b.m!()",
+      "B[]",
+    ),
+    (
+      "interface A{m?(x:this):1} interface B extends A{x:1} declare const b:B; const r=b.m",
+      "((x: B) => 1) | undefined",
+    ),
+    (
+      "interface A{m?():this;m?(x:1):this[]} interface B extends A{x:1} declare const b:B; const m=b.m!; const r=m(1)",
+      "B[]",
+    ),
+    (
+      "interface A{m:(()=>this)|null} interface B extends A{x:1} declare const b:B; const r=b.m!.call(b)",
+      "B",
+    ),
+    (
+      "interface A{m:(()=>this)|(()=>1)} interface B extends A{x:1} declare const b:B; const m=b.m; const r=m()",
+      "1 | B",
+    ),
+    (
+      r#"interface A{m:(()=>this)|string} interface B extends A{x:1} declare const b:B; const m=b.m; const r=typeof m==="function"?m():0"#,
+      "0 | B",
+    ),
+    (
+      "class A{m?():this} class B extends A{x=1} const m=new B().m!; const r=m()",
+      "B",
+    ),
+    (
+      "class A{m?=()=>this} class B extends A{x=1} const m=new B().m!; const r=m()",
+      "B",
+    ),
+    (
+      "interface A<T>{m?():this;v:T} interface B extends A<1>{x:1} declare const b:B; const m=b.m!; const r=m().v",
+      "1",
+    ),
+    (
+      "interface A{p?:this} interface B extends A{x:1} declare const b:B; const r=b.p!",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=(b.m as (()=>A)|undefined)!()",
+      "A",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const o={m:b.m}; const r=o.m!()",
+      "B",
+    ),
+    (
+      "interface A{m?():this} interface B extends A{x:1} declare const b:B; const r=b.m!.bind(b)",
+      "() => B",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// A parameter such as `Partial<T>[]` or `Pick<T, K>` tells the type that it comes from.
+#[test]
+fn test_alias_keys_of_reversed_types() {
+  for (declarations, expected) in [
+    (
+      r#"declare function f<T>(x:(keyof T)[]):T; const r=f(["a"])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:(keyof T)[]):T; const r=f(["a","b"])"#,
+      "{ a: any; b: any; }",
+    ),
+    ("declare function f<T>(x:(keyof T)[]):T; const r=f([])", "unknown"),
+    (
+      r#"declare function f<T>(x:Array<keyof T>):T; const r=f(["a"])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:readonly (keyof T)[]):T; const r=f(["a","b"])"#,
+      "{ a: any; b: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:[keyof T]):T; const r=f(["a"])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:[keyof T,number]):T; const r=f(["a",1])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:[keyof T,keyof T]):T; const r=f(["a","b"])"#,
+      "{ a: any; } & { b: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:Set<keyof T>):T; const r=f(new Set(["a"] as const))"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:Set<keyof T>):T; const r=f(new Set(["a"]))"#,
+      "{ [x: string]: {}; }",
+    ),
+    (
+      r#"declare function f<T>(x:Promise<keyof T>):T; const r=f(Promise.resolve("a" as const))"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:Map<keyof T,1>):T; const r=f(new Map([["a",1]] as const))"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:{k:keyof T}):T; const r=f({k:"a"})"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:{k:keyof T}[]):T; const r=f([{k:"a"},{k:"b"}])"#,
+      "{ a: any; } & { b: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:()=>keyof T):T; const r=f(()=>"a")"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:(keyof T)[]|null):T; const r=f(["a"])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(x?:(keyof T)[]):T; const r=f(["a"])"#,
+      "{ a: any; }",
+    ),
+    (
+      r#"declare function f<T>(...x:(keyof T)[]):T; const r=f("a","b")"#,
+      "{ a: any; } & { b: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:(keyof T)[][]):T; const r=f([["a"],["b"]])"#,
+      "{ a: any; } & { b: any; }",
+    ),
+    (
+      r#"declare function f<T>(x:(keyof T)[],y:T):T; const r=f(["a"],{a:1})"#,
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    ("declare function f<T>(x:Partial<T>[]):T; const r=f([])", "unknown"),
+    (
+      "declare function f<T>(x:Readonly<T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Required<T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:readonly Partial<T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:[Partial<T>]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      r#"declare function f<T>(x:[Partial<T>,string]):T; const r=f([{a:1},"a"])"#,
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Promise<Partial<T>>):T; const r=f(Promise.resolve({a:1}))",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Set<Partial<T>>):T; const r=f(new Set([{a:1}]))",
+      "{ a: number; }",
+    ),
+    (
+      r#"declare function f<T>(x:Map<string,Partial<T>>):T; const r=f(new Map([["a",{a:1}]]))"#,
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:{v:Partial<T>[]}):T; const r=f({v:[{a:1}]})",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[]|undefined):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<Readonly<T>>):T; const r=f({a:1})",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<Readonly<T>>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:{[K in keyof T]:T[K]}[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Pick<T,keyof T>):T; const r=f({a:1})",
+      "{ a: number; }",
+    ),
+    (
+      r#"declare function f<T>(x:Pick<T,keyof T>):T; const r=f({a:1,b:"x"})"#,
+      "{ a: number; b: string; }",
+    ),
+    ("declare function f<T>(x:Pick<T,keyof T>):T; const r=f([1])", "number[]"),
+    (
+      "declare function f<T>(x:Pick<T,keyof T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T,K extends keyof T>(x:Pick<T,K>):[T,K]; const r=f({a:1})",
+      r#"[{ a: number; }, "a"]"#,
+    ),
+    (
+      r#"declare function f<T,K extends keyof T>(x:Pick<T,K>,k:K):T; const r=f({a:1},"a")"#,
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T,K extends keyof T>(x:T,y:Pick<T,K>):K; const r=f({a:1,b:2},{a:1})",
+      r#""a""#,
+    ),
+    (
+      "declare function f<T extends {a:number},K extends keyof T>(x:T,y:Pick<T,K>):K; const r=f({a:1,b:2},{b:1})",
+      r#""b""#,
+    ),
+    (
+      "declare function f<T>(x:Record<keyof T,number>):T; const r=f({a:1})",
+      "{ a: unknown; }",
+    ),
+    (
+      "declare function f<K extends string>(x:Record<K,number>[]):K; const r=f([{a:1}])",
+      r#""a""#,
+    ),
+    (
+      "declare function f<K extends string,V>(x:Record<K,V>[]):[K,V]; const r=f([{a:1}])",
+      r#"["a", number]"#,
+    ),
+    (
+      "type P<A,B>={[K in keyof A]?:B}; declare function f<T>(x:P<T,number>[]):T; const r=f([{a:1}])",
+      "{ a: unknown; }",
+    ),
+    (
+      "type P<A>={[K in keyof A]?:A[K]}; declare function f<T>(x:P<T>[]):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "interface Bx<V>{v:V} declare function f<T>(x:Bx<Partial<T>>):T; const r=f({v:{a:1}})",
+      "{ a: number; }",
+    ),
+    (
+      "interface Bx<V>{v:V} declare const q:Bx<{a:1}>; declare function f<T>(x:Bx<Partial<T>>):T; const r=f(q)",
+      "{ a: 1; }",
+    ),
+    (
+      r#"interface Bx<V>{v:V} declare const q:Bx<"a">; declare function f<T>(x:Bx<keyof T>):T; const r=f(q)"#,
+      "{ a: any; }",
+    ),
+    (
+      "class Bx<V>{constructor(public v:V){}} declare function f<T>(x:Bx<Partial<T>>):T; const r=f(new Bx({a:1}))",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[],y:T):T; const r=f([{a:1}],{a:2,b:3})",
+      "{ a: number; b: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[]|string):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Iterable<Partial<T>>):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      r#"declare function f<T>(x:Iterable<keyof T>):T; const r=f(["a"])"#,
+      "{ a: any; } & { a: any; } & { a: any; }",
+    ),
+    (
+      "declare function f<T>(x:ArrayLike<Partial<T>>):T; const r=f([{a:1}])",
+      "{ a: number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[]):T; declare const v:{a?:1}[]; const r=f(v)",
+      "{ a: 1; }",
+    ),
+    (
+      r#"declare function f<T>(x:Partial<T>[]):T; const r=f([{a:"x"}])"#,
+      "{ a: string; }",
+    ),
+    (
+      r#"declare function f<T>(x:Partial<T>[]):T; const r=f([{a:"x" as const}])"#,
+      r#"{ a: "x"; }"#,
+    ),
+    (
+      r#"declare function f<T extends {a:string}>(x:Partial<T>[]):T; const r=f([{a:"x"}])"#,
+      r#"{ a: "x"; }"#,
+    ),
+    (
+      r#"declare function f<T extends {a:"x"|"y"}>(x:Partial<T>[]):T; const r=f([{a:"x"}])"#,
+      r#"{ a: "x"; }"#,
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// The result of a callback is decided when TypeScript looks at it for the first time.
+#[test]
+fn test_alias_keys_of_callback_results() {
+  for (declarations, expected) in [
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:T):T; const r=f(()=>g(()=>"x"),()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:T):T; const r=f(()=>g(()=>"x"),function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:T):T; const r=f(()=>g(()=>"x"),()=>"x" as const)"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f<T>(p:()=>T,q:T):T; const r=f(()=>()=>"x",()=>"x")"#,
+      "() => string",
+    ),
+    (
+      r#"declare function f<T>(p:()=>T):T; const r=f(()=>()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (r#"declare function g<T>(t:T):T; const r=g(g(()=>"x"))"#, r#"() => "x""#),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(q:T,p:T):T; const r=f(()=>"x",g(()=>"x"))"#,
+      "() => string",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(q:T,p:T):T; const r=f(g(()=>"x"),()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(q:()=>T,p:()=>T):T; const r=f(()=>g(()=>"x"),()=>()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f<T>(q:T,p:T):T; const r=f(()=>"x",()=>"y")"#,
+      "() => string",
+    ),
+    (
+      r#"declare const b:boolean; declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>b?"x":1,()=>g("x"))"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare const b:boolean; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>b?"x":1,()=>"x")"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>g("x"),()=>"x")"#,
+      "string",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>"x",()=>g("x"))"#,
+      "string",
+    ),
+    (
+      r#"declare const b:boolean; declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>b?"x":1,g("x"))"#,
+      r#""x" | 1"#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:"no"):"G"; declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>null,()=>()=>"x")"#,
+      r#"(() => "x") | null"#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:"no"):"G"; declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>()=>"x",()=>null)"#,
+      r#"(() => "x") | null"#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:"no"):"G"; declare function f<T>(p:()=>T):T; const r=f(()=>()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:"no"):"G"; declare function f<T>(p:()=>T,q:1):T; const r=f(()=>()=>"x",1)"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f<T>(p:()=>T,q:"no"):"G"; declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>null,()=>()=>"x")"#,
+      r#"(() => "x") | null"#,
+    ),
+    (
+      r#"declare const c:"x"; declare function f<T>(x:T,y:T|(()=>T)):T; declare function f(...a:unknown[]):"9"; const r=f(()=>c,function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare const c:"x"; declare function f<T>(x:T,y:T|(()=>T)):T; declare function f(...a:unknown[]):"9"; const r=f(()=>c,()=>"x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare const b:boolean; declare function f<T>(x:T,y:T|(()=>T)):T; declare function f(...a:unknown[]):"9"; const r=f(()=>b?"x":"z",function(){return "x"})"#,
+      r#"() => "x" | "z""#,
+    ),
+    (
+      r#"declare function f<T>(x:T,y:T|(()=>T)):T; declare function f(...a:unknown[]):"9"; const r=f(()=>"x",function(){return "x"})"#,
+      "() => string",
+    ),
+    (
+      r#"declare const c:"x"; declare function f<T extends string>(x:T,y:T):"G"; declare function f<T extends ()=>unknown>(x:T,y:T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>c,function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare const c:"x"; declare function f<T extends ()=>unknown>(x:T,y:T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>c,function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare const c:"x"; declare function f<T extends string>(x:T,y:T):"G"; declare function f<T extends ()=>unknown>(x:T,y:T):T; const r=f(()=>c,function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f<T extends string>(x:T):"G"; declare function f<T extends ()=>unknown>(x:T):T; const r=f(function(){return "x"})"#,
+      "() => string",
+    ),
+    (
+      r#"declare function f<T>(x:T|T[],y:T):T; declare function f(...a:unknown[]):"9"; const r=f([],{a:()=>"x"})"#,
+      r#"{ a: () => "x"; }"#,
+    ),
+    (
+      r#"declare function f<T>(x:T|T[],y:T):{r:T}; declare function f(...a:unknown[]):"9"; const r=f([],{a:()=>"x"})"#,
+      r#"{ r: { a: () => "x"; }; }"#,
+    ),
+    (
+      r#"declare function f<T>(x:T|T[],y:T):T; declare function f(...a:unknown[]):"9"; const r=f([{a:()=>"x"}],{a:()=>"x"})"#,
+      "{ a: () => string; }",
+    ),
+    (
+      r#"declare function f<T>(x:T[],y:T):T; declare function f(...a:unknown[]):"9"; const r=f([],{a:()=>"x"})"#,
+      r#"{ a: () => "x"; }"#,
+    ),
+    (
+      "declare function f<T>(x:Partial<T>,q:T&{}):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>,q:T):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Readonly<T>,q:T):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>,q:Partial<T>):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:T,q:T&{}):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:T,q:Partial<T>):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:T&{},q:T):T; const r=f({a:()=>1},{a:()=>1})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>[]):T; const r=f([{a:()=>1},{a:()=>1}])",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:T[]):T; const r=f([{a:()=>1},{a:()=>1}])",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>,q:T):T; const r=f({a:()=>1},{a:()=>2})",
+      "{ a: () => number; }",
+    ),
+    (
+      "declare function f<T>(x:Partial<T>,q:T):T; const r=f({a:()=>1},{a:()=>1,b:1})",
+      "{ a: () => number; b: number; }",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T extends [string]>(a:T):T; const r=f(g(["x"]))"#,
+      "[string]",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(a:T,b:T):T; declare const v:"a"|"b"; const r=f(v,g("a"))"#,
+      r#""a" | "b""#,
+    ),
+    (
+      r#"declare function g<T>(t:T[]):T; declare function f<T>(a:T,b:T):T; declare const v:"a"|"b"; const r=f(v,g(["a"]))"#,
+      r#""a" | "b""#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:()=>T):T; declare function f(...a:unknown[]):"9"; const r=f(null! as "x"|1,()=>g("x"))"#,
+      r#""x" | 1"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; declare const c:"x"|1; const r=f(()=>c,()=>g("x"))"#,
+      r#""x" | 1"#,
+    ),
+    (
+      r#"declare const b:boolean; declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; const r=f(()=>b?"x":"y",()=>g("x"))"#,
+      "string",
+    ),
+    (
+      r#"declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...a:unknown[]):"9"; declare const c:[1]; const r=f(()=>c,()=>[1])"#,
+      "number[]",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:()=>T):T; declare function f(...a:unknown[]):"9"; declare const c:{k:"x"}; const r=f(c,()=>g({k:"x"}))"#,
+      r#"{ k: "x"; }"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:T[]):T; declare function f(...a:unknown[]):"9"; declare const c:"x"|1; const r=f(c,[g("x")])"#,
+      r#""x" | 1"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:()=>T):T; declare function f(...a:unknown[]):"9"; declare const c:"x"|1; const r=f(c,()=>g(g("x")))"#,
+      r#""x" | 1"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:()=>T):[T]; declare const c:"x"|1; const r=f(c,()=>g(1))"#,
+      r#"["x" | 1]"#,
+    ),
+    (
+      r#"declare function f<T>(p:{a:T},q:{a:T}):T; declare function f(...p:any[]):"9"; const r=f({a:function(){return "x"}},{a:()=>1})"#,
+      r#""9""#,
+    ),
+    (
+      r#"declare function f<T>(p:{a:T},q:{a:T}):T; const r=f({a:function(){return "x"}},{a:()=>"x"})"#,
+      "() => string",
+    ),
+    (
+      r#"declare function f<T>(p:T,q:T):T; const r=f(()=>({k:()=>"x"}),()=>({k:()=>"x"}))"#,
+      "() => { k: () => string; }",
+    ),
+    (
+      r#"declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>()=>()=>"x",()=>()=>()=>"x")"#,
+      "() => () => string",
+    ),
+    (r#"const r=[()=>()=>"x",()=>()=>"x"]"#, "(() => () => string)[]"),
+    (
+      r#"declare function f<T>(p:T,q:"no"):"1"; declare function f<T>(p:T,q:T):T; declare function f(...p:any[]):"9"; const r=f(()=>()=>"x",()=>()=>"x")"#,
+      "() => () => string",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:T):T; const r=f(()=>()=>"x",()=>g(()=>"x"))"#,
+      "() => () => string",
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f<T>(p:T,q:T):T; const r=f(()=>g(()=>"x"),()=>g(()=>"x"))"#,
+      r#"() => () => "x""#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:(v:T)=>"no"):"1"; declare function f<T,U>(p:T,q:U):[T,U]; declare function f(...p:any[]):"9"; const r=f(():"x"=>"x",()=>()=>"x")"#,
+      r#"[() => "x", () => () => "x"]"#,
+    ),
+    (
+      r#"declare function f(p:unknown,q:()=>1):"1"; declare function f<T,U>(p:T,q:U):[T,U]; const r=f(()=>"x",()=>()=>"x")"#,
+      r#"[() => "x", () => () => "x"]"#,
+    ),
+    (
+      r#"declare const b:boolean; declare function f<T>(p:T,q:T[]):"1"; declare function f<T>(p:T,q:T|(()=>T)):T; declare function f(...p:any[]):"9"; const r=f(()=>b?"x":1,function(){return "x"})"#,
+      r#"() => "x" | 1"#,
+    ),
+    (
+      r#"declare const c:"x"; declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:T):T; declare function f(...p:any[]):"9"; const r=f(()=>g(()=>"x"),()=>c as "x")"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare function f(p:()=>"a"|"q",q:"no"):"1"; declare function f<T,U>(p:T,q:U):[T,U]; declare function f(...p:any[]):"9"; const r=f(()=>()=>"x",()=>true)"#,
+      r#"[() => () => "x", () => true]"#,
+    ),
+    (
+      r#"declare const b:boolean; declare function g<T>(t:T):T; declare function f<T extends string>(p:T,q:T):"1"; declare function f<T extends ()=>unknown>(p:T,q:T):T; const r=f(function(){return "x"},()=>g(b?"x":"z"))"#,
+      r#"() => "x" | "z""#,
+    ),
+    (
+      r#"declare const b:boolean; declare function g<T>(t:T):T; declare function f<T>(p:()=>T,q:()=>T):T; const r=f(()=>b?"x":"z",()=>g("x"))"#,
+      "string",
+    ),
+    (
+      r#"declare const c:"x"; declare function f(p:()=>1,q:"no"):"1"; declare function f<T,U>(p:T,q:U):[T,U]; declare function f(...p:any[]):"9"; const r=f(()=>()=>"x",()=>c as "x")"#,
+      r#"[() => () => "x", () => "x"]"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f(p:string):"1"; declare function f<T>(p:()=>T,q:T):T; declare function f(...p:any[]):"9"; const r=f(()=>g(()=>"x"),function(){return "x"})"#,
+      r#"() => "x""#,
+    ),
+    (
+      r#"declare const b:boolean; declare function f<T>(p:()=>T,q:"no"):"1"; declare function f<T>(p:T,q:T|(()=>T)):T; declare function f(...p:any[]):"9"; const r=f(()=>b?"x":1,function(){return "x"})"#,
+      r#"() => "x" | 1"#,
+    ),
+    (
+      r#"declare function f<T>(p:T,q:T[]):"1"; declare function f<T>(p:()=>T,q:()=>T):[T]; const r=f(()=>null,()=>()=>"x")"#,
+      r#"[(() => "x") | null]"#,
+    ),
+    (
+      r#"declare function g<T>(t:T):T; declare function f(p:unknown,q:()=>1):"1"; declare function f<T>(p:()=>T,q:()=>T):T; declare function f(...p:any[]):"9"; const r=f(()=>g(()=>"x"),()=>g(()=>"x"))"#,
+      r#"() => "x""#,
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// A rest parameter of a callback has the parameters that are left, and each position of several lists has a type of its own.
+#[test]
+fn test_alias_keys_of_remaining_parameters() {
+  for (declarations, expected) in [
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; const r=f((...v)=>{})",
+      "readonly unknown[]",
+    ),
+    (
+      "declare function f<T extends number[]>(p:(...v:T)=>void):T; const r=f((...v)=>{})",
+      "number[]",
+    ),
+    (
+      "declare function f<T extends number[]>(p:(...v:T)=>void):T; const r=f((a,...v)=>{})",
+      "[a: number, ...v: number[]]",
+    ),
+    (
+      "declare function f<T extends readonly number[]>(p:(...v:T)=>void):T; const r=f((a,...v)=>{})",
+      "[a: number, ...v: number[]]",
+    ),
+    (
+      "declare function f<T extends [number,string]>(p:(...v:T)=>void):T; const r=f((a,...v)=>{})",
+      "[a: number, string]",
+    ),
+    (
+      "declare function f<T extends number[]>(q:[...T],p:(...v:T)=>void):T; const r=f([1],(...v)=>{})",
+      "[1]",
+    ),
+    (
+      "declare function f<T extends number[]>(p:(...v:T)=>void):T; const r=f((a:1,...v)=>{})",
+      "[a: 1, ...v: number[]]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>T[0]):T; const r=f((...v)=>v[0])",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[],R>(p:(...v:T)=>R):R; const r=f((...v)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[],R>(p:(...v:T)=>R):R; const r=f((...v)=>v)",
+      "readonly unknown[]",
+    ),
+    (
+      "declare function f<T extends readonly number[],R>(p:(...v:T)=>R):R; const r=f((...v)=>v)",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<T extends number[],R>(p:(...v:T)=>R):R; const r=f((a,...v)=>a)",
+      "number",
+    ),
+    (
+      "declare function f<T extends unknown[],R>(p:(...v:[number,...T])=>R):T; const r=f((a,...v)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[],R>(p:(a:number,...v:T)=>R):T; const r=f((a,...v)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[],R>(p:(a:number,...v:T)=>R):T; const r=f((a,b,...v)=>v)",
+      "[b: unknown, ...v: unknown[]]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; const r=f(function(...v){})",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:Partial<T>)=>void):T; const r=f((...v)=>{})",
+      "unknown[]",
+    ),
+    (
+      "declare function f<R>(p:(...v:readonly number[])=>R):R; const r=f((...v)=>v)",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<R>(p:(...v:readonly [1,...2[]])=>R):R; const r=f((a,...v)=>v)",
+      "2[]",
+    ),
+    (
+      "declare function f<R>(p:(a:1,...v:readonly number[])=>R):R; const r=f((a,...v)=>v)",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<R>(p:(a:1,...v:readonly number[])=>R):R; const r=f((a,b,...v)=>v)",
+      "number[]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1]|[2,3])=>R):R; const r=f((...v)=>v)",
+      "[1] | [2, 3]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1]|[2,3])=>R):R; const r=f((a,...v)=>a)",
+      "2 | 1",
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:[1]|[2,3])=>R):R; const r=f((a,...v)=>v)",
+      "[1] | [2, 3]",
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:[1]|[2,3])=>R):R; const r=f((...v)=>v)",
+      "[a: 0, 1] | [a: 0, 2, 3]",
+    ),
+    (
+      "declare function f<R>(p:(...v:number[]|string[])=>R):R; const r=f((...v)=>v)",
+      "number[] | string[]",
+    ),
+    (
+      "declare function f<R>(p:(...v:readonly number[]|[string])=>R):R; const r=f((...v)=>v)",
+      "readonly number[] | [string]",
+    ),
+    (
+      "declare function f<R>(p:(this:Date,...v:readonly number[])=>R):R; const r=f(function(...v){return v})",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<T extends unknown[]|[]>(p:(...v:T)=>void):T; const r=f((...v)=>{})",
+      "unknown[] | []",
+    ),
+    (
+      "declare function f<T extends [1]|[2,3],R>(p:(...v:T)=>R):R; const r=f((...v)=>v)",
+      "[1] | [2, 3]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,1]|[2,3])=>R):R; const r=f((a,b)=>a)",
+      "2 | 1",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,1]|[2,3])=>R):R; const r=f((a,b)=>b)",
+      "1 | 3",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,1]|[2,3])=>R):R; const r=f((a,...b)=>b)",
+      "(2 | 1 | 3)[]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; declare const g:(...v:readonly number[])=>void; const r=f(g)",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; declare const g:(a:1,...v:readonly number[])=>void; const r=f(g)",
+      "[a: 1, ...v: number[]]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(a:1,...v:T)=>void):T; declare const g:(a:1,...v:readonly number[])=>void; const r=f(g)",
+      "readonly number[]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; declare const g:(...v:[1]|[2,3])=>void; const r=f(g)",
+      "[1] | [2, 3]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; declare const g:(...v:string[]|[2,3])=>void; const r=f(g)",
+      "string[] | [2, 3]",
+    ),
+    (
+      "declare const g:(a:1,...v:readonly number[])=>void; type r0=typeof g extends (a:any,...v:infer R)=>void?R:0; declare const r:r0",
+      "0",
+    ),
+    (
+      "declare const g:(...v:readonly [1,2])=>void; type r0=Parameters<typeof g>; declare const r:r0",
+      "[1, 2]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,1]|[2,3])=>R):R; const r=f((...v)=>v[0])",
+      "2 | 1",
+    ),
+    (
+      r#"declare function f<R>(p:(...v:["x",1]|["y",3])=>R):R; const r=f((a,b)=>a)"#,
+      r#""x" | "y""#,
+    ),
+    (
+      r#"declare function f<R>(p:(...v:["x",1]|["y",3])=>R):R; const r=f((a,b)=>({a}))"#,
+      r#"{ a: "x" | "y"; }"#,
+    ),
+    (
+      r#"declare function f<R>(p:(...v:["x",1]|["y",3])=>R):R; const r=f((a,b)=>[a,b])"#,
+      r#"(1 | 3 | "x" | "y")[]"#,
+    ),
+    (
+      "declare function f<R>(p:(...v:[true,1]|[false,3])=>R):R; const r=f((a,b)=>a)",
+      "boolean",
+    ),
+    (
+      r#"declare function f<R>(p:(a:1|2,...v:["x",1]|["y",3])=>R):R; const r=f((a,b,c)=>b)"#,
+      r#""x" | "y""#,
+    ),
+    (
+      r#"declare function f<R>(p:(...v:["x",1]|["y",3])=>R):R; const r=f((a,b)=>{let c=a;return c})"#,
+      r#""x" | "y""#,
+    ),
+    (
+      r#"declare const t:["x",1]|["y",3]; const [a]=t; let r=a"#,
+      r#""x" | "y""#,
+    ),
+    (
+      r#"declare function i<R>(p:R):R; declare const t:["x",1]|["y",3]; const r=i(t[0])"#,
+      r#""x" | "y""#,
+    ),
+    (
+      r#"declare function i<R>(p:()=>R):R; declare const t:["x",1]|["y",3]; const r=i(()=>t[0])"#,
+      r#""x" | "y""#,
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:[1]|[2,3])=>R):R; const r=f((a,b,...v)=>v)",
+      "(2 | 1 | 3)[]",
+    ),
+    (
+      "declare function f<R>(p:(a:0,b:1,...v:[1]|[2,3])=>R):R; const r=f((a,...v)=>v)",
+      "[b: 1, 1] | [b: 1, 2, 3]",
+    ),
+    (
+      "declare const g:(...v:number[]|[2,3])=>void; type r0=Parameters<typeof g>; declare const r:r0",
+      "number[] | [2, 3]",
+    ),
+    (
+      "declare const g:()=>void; type r0=Parameters<typeof g>; declare const r:r0",
+      "[]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; declare const g:(a:0,...v:[1]|[2,3])=>void; const r=f(g)",
+      "[a: 0, 1] | [a: 0, 2, 3]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1]|[2,3])=>R):R; const r=f((...[a,b])=>b)",
+      "3 | undefined",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1]|[2,...3[]])=>R):R; const r=f((...[a,b])=>b)",
+      "3 | undefined",
+    ),
+    ("type A=([1]|[2,3])[1]; declare const r:A", "3 | undefined"),
+    ("type A=([1]|3[])[1]; declare const r:A", "1 | 3"),
+    (r#"type A=([1,"x"]|3[])[2]; declare const r:A"#, r#"1 | 3 | "x""#),
+    (r#"declare const t:[1,"x"]|3[]; const r=t[2]"#, r#"1 | 3 | "x""#),
+    (r#"declare const t:[1,"x"]|3[]; const r=t[1]"#, r#"3 | "x""#),
+    ("declare const t:[1]|[2,3]; const r=t[1]", "3 | undefined"),
+    (
+      "declare function f<T extends any[]>(p:(...v:T)=>void):T; declare const g:(...v:[1,2]|[3,4,5])=>void; const r=f(g)",
+      "[1, 2] | [3, 4, 5]",
+    ),
+    (
+      r#"declare function f<T extends any[]>(p:(...v:T)=>void):T; declare const g:(a:0,...v:["a",1]|["b",2])=>void; const r=f(g)"#,
+      r#"[a: 0, "a", 1] | [a: 0, "b", 2]"#,
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(a:any,...v:T)=>void):T; declare const g:(a?:0,...v:[1,2]|[3,4,5])=>void; const r=f(g)",
+      "[1, 2] | [3, 4, 5]",
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:number[]|[string])=>R):R; const r=f((...v)=>v.length)",
+      "number",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(a:T[0],...v:T)=>R):R; const r=f((...[a,b])=>b)",
+      "unknown",
+    ),
+    (
+      r#"declare function f<R>(p:(a?:0,...v:[true]|[false,"s"])=>R):R; const r=f((...v)=>v)"#,
+      r#"[a: 0 | undefined, true] | [a: 0 | undefined, false, "s"]"#,
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(a:0,...v:T)=>R):T; const r=f((a,b)=>[a,b])",
+      "[b: unknown]",
+    ),
+    (
+      "declare function f<T extends any[]>(p:(...v:T)=>void):T; declare const g:(a?:0,...v:[]|[1])=>void; const r=f(g)",
+      "[a: 0 | undefined, 1] | [a?: 0 | undefined]",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(a:T[0],...v:T)=>R):R; const r=f((a,b,...v)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(a:0,...v:T)=>R):R; const r=f((a,...v)=>v)",
+      "unknown[] | []",
+    ),
+    (
+      "declare const g:(...v:readonly number[]|[string,1])=>void; type r0=typeof g extends (a:any,...v:infer R)=>void?R:0; declare const r:r0",
+      "(string | number)[]",
+    ),
+    (
+      "declare function f<T extends number[],R>(p:(...v:T)=>R):T; const r=f((a,b)=>b)",
+      "[a: number, b: number]",
+    ),
+    (
+      "declare function f<R>(p:(a?:0,...v:[1,...2[]])=>R):R; const r=f((a,b=9)=>b)",
+      "number",
+    ),
+    (
+      r#"declare function f<R>(p:(a?:0,...v:["a",1]|["b",2])=>R):R; const r=f((...v)=>v)"#,
+      r#"[a: 0 | undefined, "a", 1] | [a: 0 | undefined, "b", 2]"#,
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; declare const g:(a:0,...v:readonly number[]|[string,1])=>void; const r=f(g)",
+      "[a: 0, ...v: number[]] | [a: 0, string, 1]",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(...v:T)=>void):T; declare const g:(a?:0,...v:number[]|[string])=>void; const r=f(g)",
+      "[a?: 0 | undefined, ...v: number[]] | [a: 0 | undefined, string]",
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:number[]|[string])=>R):R; const r=f((...[a,b])=>b)",
+      "string | number",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(a:0,...v:T)=>R):T; const r=f((a,b,...v)=>v)",
+      "[b: unknown, ...v: unknown[]]",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(...v:[0,...T])=>R):R; const r=f((a,...v)=>v)",
+      "unknown[]",
+    ),
+    (
+      "declare function f<T extends [1]|[2,3],R>(p:(...v:[0,...T])=>R):R; const r=f((...v)=>({v}))",
+      "{ v: [0, 1] | [0, 2, 3]; }",
+    ),
+    (
+      "declare function f<T extends any[],R>(p:(a:0,...v:T)=>R):T; const r=f((a,b)=>b)",
+      "[b: any]",
+    ),
+    (
+      "declare function f<T extends readonly number[],R>(p:(a:T[0],...v:T)=>R):T; const r=f((...v)=>({v}))",
+      "number[]",
+    ),
+    (
+      "declare function f<T extends unknown[]|[],R>(p:(...v:T)=>R):R; const r=f((...v)=>v.length)",
+      "number",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(a:any,...v:T)=>void):T; declare const g:(a?:0,...v:number[]|[string])=>void; const r=f(g)",
+      "number[] | [string]",
+    ),
+    (
+      "declare function f<T extends unknown[],R>(p:(a:0,...v:T)=>R):T; const r=f((a,b,c)=>c)",
+      "[b: unknown, c: unknown]",
+    ),
+    (
+      r#"declare function f<R>(p:(a:0,...v:[true]|[false,"s"])=>R):R; const r=f((...v)=>v)"#,
+      r#"[a: 0, true] | [a: 0, false, "s"]"#,
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:[]|[1])=>R):R; const r=f((...v)=>v[0])",
+      "0",
+    ),
+    (
+      "declare function f<R>(p:(a?:0,...v:[1,2]|[3,4,5])=>R):R; const r=f((a,b,...v)=>v)",
+      "(2 | 1 | 3 | 4 | 5)[]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:[...T,any])=>void):T; declare const g:(...v:number[]|[string])=>void; const r=f(g)",
+      "[]",
+    ),
+    (
+      r#"declare function f<R>(p:(a?:0,...v:["a",1]|["b",2])=>R):R; const r=f((...v)=>v.length)"#,
+      "3",
+    ),
+    (
+      "declare function f<T extends number[],R>(p:(a:0,...v:T)=>R):T; const r=f((a)=>a)",
+      "[]",
+    ),
+    (
+      "declare function f<T extends any[]>(p:(a:any,...v:T)=>void):T; declare const g:(a?:0,...v:[1]|[2,3])=>void; const r=f(g)",
+      "[1] | [2, 3]",
+    ),
+    (
+      "declare function f<T extends readonly number[],R>(p:(a:T[0],...v:T)=>R):T; const r=f((...[a,b])=>b)",
+      "number[]",
+    ),
+    (
+      r#"declare function f<R>(p:(a?:0,...v:[true]|[false,"s"])=>R):R; const r=f((a,...v)=>v)"#,
+      r#"[true] | [false, "s"]"#,
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,2]|[3,4,5])=>R):R; const r=f((...v)=>v)",
+      "[1, 2] | [3, 4, 5]",
+    ),
+    (
+      "declare function f<T extends readonly unknown[]>(p:(...v:T)=>void):T; declare const g:(...v:number[]|[string])=>void; const r=f(g)",
+      "number[] | [string]",
+    ),
+    (
+      "declare function f<R>(p:(...v:[1,2]|[3,4,5])=>R):R; const r=f((...v)=>v[0])",
+      "1 | 3",
+    ),
+    (
+      "declare function f<T extends unknown[]>(p:(a:any,...v:T)=>void):T; declare const g:(a?:0,...v:number[]|[string])=>void; const r=f(g)",
+      "number[] | [string]",
+    ),
+    (
+      r#"declare const g:(a:0,...v:["a",1]|["b",2])=>void; type r0=typeof g extends (a:any,...v:infer R)=>void?R:0; declare const r:r0"#,
+      r#"["a", 1] | ["b", 2]"#,
+    ),
+    (
+      "declare function f<R>(p:(a:0,...v:[1]|[2,3])=>R):R; const r=f((...[a,b])=>b)",
+      "2 | 1",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}
+
+/// The members of these types have the same type again with a larger type argument, so that comparing them never ends. After a
+/// few levels, TypeScript takes them as related.
+#[test]
+fn test_alias_keys_of_growing_types() {
+  let declarations = [
+    "class N<T>{constructor(public x:T){} get(){return this.x} a(){return new N({v:this.x})} b(){return new N([this.x])} c(){return new N(()=>this.x)} d(){return new N(new Map([[1,this.x]]))} }",
+    "class M<T>{constructor(public x:T){} get(){return this.x} a(){return new M({v:this.x})} b(){return new M([this.x])} c(){return new M(()=>this.x)} d(){return new M(new Map([[1,this.x]]))} }",
+    "interface I<T>{x:T;get():T;a():I<{v:T}>;b():I<T[]>;c():I<()=>T>;d():I<Map<number,T>>}",
+    "interface J<T>{x:T;a():J<{v:T}>;b():J<string>}",
+    "interface K<T>{x:T;a():K<{v:string}>}",
+    "const o=new N(1);",
+    "type Q=typeof o;",
+  ];
+  let declarations = declarations.join(" ");
+  for (source, target, expected) in [
+    ("Q", "N<number>", true),
+    ("Q", "N<string>", false),
+    ("Q", "I<number>", true),
+    ("Q", "I<string>", false),
+    ("Q", "M<number>", true),
+    ("Q", "M<string>", false),
+    ("M<number>", "Q", true),
+    ("I<number>", "Q", true),
+    (r#"ReturnType<Q["a"]>"#, "M<{v:number}>", true),
+    (r#"ReturnType<Q["a"]>"#, "M<{v:string}>", false),
+    (r#"ReturnType<Q["a"]>"#, "I<{v:number}>", true),
+    (r#"ReturnType<Q["a"]>"#, "I<{v:1}>", false),
+    ("Q", "J<number>", false),
+    ("Q", "J<string>", false),
+    ("Q", "K<number>", false),
+    ("I<1>", "I<number>", true),
+    ("I<number>", "I<1>", false),
+    ("M<1>", "I<number>", true),
+    ("M<number>", "I<1>", false),
+    ("Q", "N<unknown>", true),
+    ("N<unknown>", "Q", false),
+    ("Q", "I<unknown>", true),
+    ("Q", "Partial<M<number>>", true),
+    ("Q", "Partial<M<string>>", false),
+    ("{[K in keyof Q]:Q[K]}", "Q", true),
+    ("{[K in keyof Q]:Q[K]}", "I<number>", true),
+    ("{[K in keyof Q]:Q[K]}", "I<string>", false),
+  ] {
+    assert_eq!(
+      is_assignable(&declarations, source, target),
+      expected,
+      "{source} | {target}"
+    );
+  }
+  let declarations = [
+    "type A<T>={v:T;a:A<T[]>;b:A<{v:T}>;c:A<()=>T>};",
+    "type B<T>={v:T;a:B<T[]>;b:B<{v:T}>;c:B<()=>T>};",
+    "interface G<T>{v:T;a:G<T[]>;b:G<{v:T}>;c:G<()=>T>}",
+    "interface H<T>{v:T;a:H<T[]>;b:H<{v:T}>;c:H<string>}",
+    "type W<T>={v:T;n:W<T[]>|null};",
+    "type V<T>={v:T;n:V<T[]>|null};",
+    "interface F1<T>{(x:T):F1<T[]>;p:T}",
+    "interface F2<T>{(x:T):F2<T[]>;p:T}",
+  ];
+  let declarations = declarations.join(" ");
+  for (source, target, expected) in [
+    ("A<1>", "B<number>", true),
+    ("A<1>", "B<string>", false),
+    ("A<number>", "B<1>", false),
+    ("A<1>", "G<number>", true),
+    ("G<1>", "H<number>", false),
+    ("H<1>", "G<number>", false),
+    ("G<1>", "A<1>", true),
+    ("W<1>", "V<number>", true),
+    ("W<1>", "V<string>", false),
+    ("F1<1>", "F2<1>", true),
+    ("F1<1>", "F2<number>", false),
+    ("F1<number>", "F2<1>", false),
+    ("F1<number>", "F2<string>", false),
+  ] {
+    assert_eq!(
+      is_assignable(&declarations, source, target),
+      expected,
+      "{source} | {target}"
+    );
+  }
+}
+
+/// Each function in a long list of arguments only takes a few steps.
+#[test]
+fn test_alias_keys_of_many_callbacks() {
+  for (argument, expected) in [
+    ("() => 1", "() => number"),
+    ("(a: number) => a", "(a: number) => number"),
+    ("{ a: () => 1 }", "{ a: () => number; }"),
+  ] {
+    let arguments = vec![argument; 400].join(", ");
+    let declarations = format!("declare function f<T>(...args: T[]): T; const r = f({arguments})");
+    assert_type(&declarations, "typeof r", expected);
+  }
+}
+
+/// A function that returns another one with `this` in it belongs to the object of the method.
+#[test]
+fn test_alias_keys_of_returned_receivers() {
+  for (declarations, expected) in [
+    (
+      "class A{m(){return ()=>this}} class B extends A{y=1} declare const b:B; const r=b.m",
+      "() => () => B",
+    ),
+    (
+      "class A{m(){return ()=>this}} class B extends A{y=1} declare const b:B; const r=b.m()",
+      "() => B",
+    ),
+    (
+      "class A{m(){return ()=>this}} declare const b:A; const r=b.m",
+      "() => () => A",
+    ),
+    (
+      "class A{m(){return {a:()=>this}}} class B extends A{y=1} declare const b:B; const r=b.m",
+      "() => { a: () => B; }",
+    ),
+    (
+      "class A{m(){return {a:()=>this}}} class B extends A{y=1} declare const b:B; const r=b.m().a()",
+      "B",
+    ),
+    (
+      "class A{f=()=>this} class B extends A{y=1} declare const b:B; const r=b.f",
+      "() => B",
+    ),
+    (
+      "class A{f=()=>()=>this} class B extends A{y=1} declare const b:B; const r=b.f",
+      "() => () => B",
+    ),
+    (
+      "class A{f={g:()=>()=>this}} class B extends A{y=1} declare const b:B; const r=b.f.g",
+      "() => () => B",
+    ),
+    (
+      "class A{m(){return ()=>()=>()=>this}} class B extends A{y=1} declare const b:B; const r=b.m",
+      "() => () => () => () => B",
+    ),
+    (
+      "class A{m(){return ()=>[this]}} class B extends A{y=1} declare const b:B; const o={k:b.m}; const r=o.k",
+      "() => () => B[]",
+    ),
+    (
+      r#"class A{m(){return ()=>this}} class B extends A{y=1} const r=null! as B["m"]"#,
+      "() => () => B",
+    ),
+    (
+      "class A{p=1;m(){return ()=>this}} class B extends A{y=1} declare const z:B&{z:1}; const r=z.m()",
+      "() => B & { z: 1; }",
+    ),
+    (
+      "class A<T>{constructor(public x:T){} m(){return ()=>this}} class B extends A<string>{y=1} declare const b:B; const r=b.m",
+      "() => () => B",
+    ),
+    (
+      "class A<T>{constructor(public x:T){} m(){return ()=>this.x}} class B extends A<string>{y=1} declare const b:B; const r=b.m",
+      "() => () => string",
+    ),
+    (
+      "class A{m=function(this:A){return ()=>this}} declare const b:A; const r=b.m",
+      "(this: A) => () => A",
+    ),
+    (
+      "class A{static m(){return ()=>this}} const r=A.m",
+      "() => () => typeof A",
+    ),
+  ] {
+    assert_type(declarations, "typeof r", expected);
+  }
+}

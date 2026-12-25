@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use swc_atoms::Atom;
 
-use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Relation, Shape, Visibility};
+use super::declarations::{AliasOrigin, Base, Comparison, Kind, Property, Relation, Shape, TypeName, Visibility};
 use super::library::{has_own_member, is_object_member};
 use super::lists::{Element, ElementKind};
 use super::signatures::SignatureKind;
@@ -118,6 +118,18 @@ impl<'a> Symbols<'a> {
       (Type::Any | Type::Auto | Type::AutoArray, _) => return Some(!relation.is_subtype()),
       (_, target) if !relation.is_subtype() && self.has_all_values(target) => return Some(true),
       (Type::Unknown, _) => return Some(false),
+      // In the code of a generic function, a value of its type parameter has the type of the constraint.
+      (Type::Parameter(id), target)
+        if relation != Relation::Comparable
+          && !self.is_open_parameter(id)
+          && matches!(self.inference.type_names.get(id), Some(TypeName::Parameter(..)))
+          && self.parameters_of(target).is_empty() =>
+      {
+        return match self.constraint_or_unknown(id)? {
+          Type::Unknown => Some(false),
+          constraint => self.is_assignable(&constraint, target),
+        };
+      }
       (source, target) if source.as_parameter().or(target.as_parameter()).is_some() => return None,
       (Type::Spread(_) | Type::Waiting(_), _) | (_, Type::Spread(_) | Type::Waiting(_)) => return None,
       (Type::Deferred(source), target) => {

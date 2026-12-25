@@ -36,8 +36,20 @@ use crate::symbols::Symbols;
 pub(crate) enum WaitingType<'a> {
   /// An annotation in a generic function, e.g. `Readonly<T>`, `T & string` or `T["a"]`, and its scope.
   Annotation(usize, &'a TsType),
+  Value(WaitingValue),
+}
+
+/// The type of a value in a generic function whose type parameters decide about it.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum WaitingValue {
+  /// The type of `x[k]`, whose key has a type parameter.
+  Accessed(Type, Type),
   /// The value of a promise, or another value itself. The type is a type parameter.
   Awaited(Type),
+  /// A value of a type parameter that also has another type, e.g. after `typeof x === "string"`.
+  Intersection(Type, Type),
+  /// The type `keyof this`. An object of a derived class has more keys.
+  Keys(Type),
 }
 
 /// The types with other ones for the type parameters. A type that contains itself has none here.
@@ -50,9 +62,17 @@ struct Arguments {
 }
 
 impl<'a> Symbols<'a> {
-  /// A type with the type arguments of a scope. The result is none if a type parameter would be left.
-  pub(super) fn with_arguments(&mut self, ty: &Type, scope: usize) -> Option<Type> {
-    let types = self.inference.type_arguments.get(&scope)?.clone();
+  /// A type with the type arguments of a scope and the ones around it. The result is none if a type parameter would be left.
+  pub(super) fn with_arguments(&mut self, ty: &Type, mut scope: usize) -> Option<Type> {
+    let mut types = self.inference.type_arguments.get(&scope)?.clone();
+    while let Some(parent) = self.parent_block(scope)
+      && let Some(outer) = self.inference.type_arguments.get(&parent)
+    {
+      for (name, ty) in outer {
+        types.entry(name.clone()).or_insert_with(|| ty.clone());
+      }
+      scope = parent;
+    }
     let mut arguments = Arguments {
       known: HashMap::new(),
       names: types.keys().cloned().collect(),
@@ -144,19 +164,71 @@ impl<'a> Symbols<'a> {
     Some(Type::Waiting(index))
   }
 
-  /// The type `Awaited<T>`.
-  pub(super) fn waiting_awaited(&mut self, ty: &Type) -> Type {
+  /// The type of `x[k]` in the code of a program, where the types of both can have type parameters.
+  pub(super) fn accessed_member(&mut self, object: &Type, key: &Type) -> Option<Type> {
+    let is_open = key
+      .members()
+      .iter()
+      .any(|ty| matches!(ty, Type::Limited(..) | Type::Parameter(_) | Type::Waiting(_)));
+    if is_open {
+      return Some(self.waiting_value(WaitingValue::Accessed(object.clone(), key.clone())));
+    }
+    self.accessed_type(object, key)
+  }
+
+  /// The type `keyof T`, which is only known for `this` with the object.
+  pub(super) fn keys_of(&mut self, ty: &Type) -> Option<Type> {
+    if ty.has_receiver() {
+      return Some(self.waiting_value(WaitingValue::Keys(ty.clone())));
+    }
+    self.keys_type(ty)
+  }
+
+  pub(super) fn waiting_value(&mut self, value: WaitingValue) -> Type {
     let waiting = &mut self.inference.waiting;
-    let index = *self.inference.waiting_values.entry(ty.clone()).or_insert_with(|| {
-      waiting.push(WaitingType::Awaited(ty.clone()));
+    let index = *self.inference.waiting_values.entry(value.clone()).or_insert_with(|| {
+      waiting.push(WaitingType::Value(value));
       waiting.len() - 1
     });
     Type::Waiting(index)
   }
 
+  /// The value that a type waits for.
+  pub(super) fn waited_value(&self, ty: &Type) -> Option<WaitingValue> {
+    let Type::Waiting(index) = ty else { return None };
+    match &self.inference.waiting[*index] {
+      WaitingType::Annotation(..) => None,
+      WaitingType::Value(value) => Some(value.clone()),
+    }
+  }
+
+  /// The values that belong to a type and to the constraint of a type parameter.
+  pub(super) fn constrained_values(&mut self, parameter: &Type, ty: &Type) -> Option<Type> {
+    let constraint = self.constraint_or_unknown(parameter.as_parameter()?)?;
+    self.intersection([Some(constraint), Some(ty.clone())])
+  }
+
+  /// The values that belong to two types, one of which can be a type parameter.
+  pub(super) fn shared_type(&mut self, first: &Type, second: &Type) -> Option<Type> {
+    if first.as_parameter().is_some() && !matches!(second, Type::Unknown) && !second.is_any() {
+      let is_known = self.parameters_of(second).is_empty();
+      return is_known.then(|| self.waiting_value(WaitingValue::Intersection(first.clone(), second.clone())));
+    }
+    self.intersection([Some(first.clone()), Some(second.clone())])
+  }
+
   /// Read a type again with the arguments that are known now.
   fn substituted_waiting(&mut self, index: usize, arguments: &mut Arguments) -> Option<Type> {
     match self.inference.waiting[index].clone() {
+      WaitingType::Value(WaitingValue::Accessed(object, key)) => {
+        let object = self.substituted(&object, arguments)?;
+        let key = self.substituted(&key, arguments)?;
+        // The members of `this` have the type arguments of the object, which is not known yet.
+        if object.has_receiver() {
+          return Some(self.waiting_value(WaitingValue::Accessed(object, key)));
+        }
+        self.accessed_member(&object, &key)
+      }
       WaitingType::Annotation(block, annotation) => {
         let scope = self.type_scope(block);
         for name in self.parameters_in(block, annotation) {
@@ -169,9 +241,17 @@ impl<'a> Symbols<'a> {
         }
         self.annotated_type(scope, annotation)
       }
-      WaitingType::Awaited(ty) => {
+      WaitingType::Value(WaitingValue::Awaited(ty)) => {
         let ty = self.substituted(&ty, arguments)?;
         self.awaited_type(&ty)
+      }
+      WaitingType::Value(WaitingValue::Intersection(first, second)) => {
+        let first = self.substituted(&first, arguments)?;
+        self.shared_type(&first, &second)
+      }
+      WaitingType::Value(WaitingValue::Keys(object)) => {
+        let object = self.substituted(&object, arguments)?;
+        self.keys_of(&object)
       }
     }
   }
@@ -250,7 +330,7 @@ impl<'a> Symbols<'a> {
       && signature.class.is_none()
       && !signature.annotation.is_some_and(TsType::is_ts_type_predicate);
     if !is_plain {
-      return None;
+      return self.substituted_scope(&signature, arguments);
     }
     let mut params = signature.params.clone();
     for param in &mut params {
@@ -266,6 +346,34 @@ impl<'a> Symbols<'a> {
       params,
       result: Some(result),
       ..signature
+    }))
+  }
+
+  /// A signature with type parameters of its own reads its types again, in a scope with the type arguments.
+  fn substituted_scope(&mut self, signature: &Signature<'a>, arguments: &mut Arguments) -> Option<usize> {
+    if signature.class.is_some()
+      || signature
+        .result
+        .as_ref()
+        .is_some_and(|_| signature.annotation.is_none() && signature.body.is_none())
+    {
+      return None;
+    }
+    let block = self.type_scope(signature.block);
+    for (name, ty) in &arguments.types {
+      self.bind_type(block, name.clone(), ty.clone());
+    }
+    let mut params = signature.params.clone();
+    for param in &mut params {
+      if let Some(ty) = &param.inferred {
+        param.inferred = Some(self.substituted(ty, arguments)?);
+      }
+    }
+    Some(self.inference.add_signature(Signature {
+      block,
+      params,
+      result: None,
+      ..signature.clone()
     }))
   }
 
@@ -314,16 +422,19 @@ impl<'a> Symbols<'a> {
     if !is_plain {
       return None;
     }
+    // An unknown type argument only makes the types of some members unknown.
     let mut names: Vec<(Atom, Field)> = vec![];
     for name in shape.names.keys() {
-      let ty = self.property(scope, name)?;
-      names.push((name.clone(), Field::Known(Some(self.substituted(&ty, arguments)?))));
+      let ty = self.property(scope, name);
+      let ty = ty.and_then(|ty| self.substituted(&ty, arguments));
+      names.push((name.clone(), Field::Known(ty)));
     }
     let mut indexes = Indexes::default();
     for (key, field) in shape.indexes.iter() {
       let field = field.clone();
-      let ty = self.declaration(|symbols| symbols.field(field))?;
-      indexes.insert(&key, Field::Known(Some(self.substituted(&ty, arguments)?)));
+      let ty = self.declaration(|symbols| symbols.field(field));
+      let ty = ty.and_then(|ty| self.substituted(&ty, arguments));
+      indexes.insert(&key, Field::Known(ty));
     }
     let mut functions = [shape.calls.clone(), shape.constructs.clone()];
     for functions in &mut functions {
@@ -331,10 +442,8 @@ impl<'a> Symbols<'a> {
         *function = self.substituted_signature(*function, arguments)?;
       }
     }
-    let element = match &shape.element {
-      Some(element) => Some(Some(self.substituted(element.as_ref()?, arguments)?)),
-      None => None,
-    };
+    let element = shape.element.as_ref();
+    let element = element.map(|element| element.as_ref().and_then(|ty| self.substituted(ty, arguments)));
     let [calls, constructs] = functions;
     Some(self.shape(Shape {
       calls,
@@ -348,10 +457,11 @@ impl<'a> Symbols<'a> {
 
   fn substituted_list(&mut self, scope: usize, shape: &Shape<'a>, arguments: &mut Arguments) -> Option<Type> {
     if shape.kind == Kind::Array && !matches!(&shape.element, Some(Some(Type::Spread(_)))) {
-      let element = self.substituted(shape.element.as_ref()?.as_ref()?, arguments)?;
+      let element = shape.element.as_ref()?.as_ref();
+      let element = element.and_then(|ty| self.substituted(ty, arguments));
       return Some(self.shape(Shape {
         declaration: None,
-        element: Some(Some(element)),
+        element: Some(element),
         ..shape.clone()
       }));
     }
@@ -362,13 +472,13 @@ impl<'a> Symbols<'a> {
           Part::Spread(arguments.types.get(name).cloned().flatten()?)
         }
         ty => {
-          let ty = self.substituted(ty.as_ref()?, arguments)?;
+          let ty = ty.as_ref().and_then(|ty| self.substituted(ty, arguments));
           let ty = if element.kind == ElementKind::Optional {
-            ty.without(Type::is_undefined)
+            ty.map(|ty| ty.without(Type::is_undefined))
           } else {
             ty
           };
-          Part::Element(Element::new(element.kind, Some(ty)))
+          Part::Element(Element::new(element.kind, ty))
         }
       });
     }

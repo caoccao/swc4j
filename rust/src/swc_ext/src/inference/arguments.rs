@@ -28,11 +28,13 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 use super::annotations::{checked_types, is_constraint, is_intersection, without_parens};
 use super::calls::{used_names, uses_any};
 use super::candidates::{Candidate, Candidates};
-use super::declarations::{FunctionBody, Names, OpenParameter, Relation, Signature, pattern_annotation};
+use super::declarations::{
+  CommonType, FunctionBody, Kind, Names, OpenParameter, Relation, Signature, pattern_annotation,
+};
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
 use super::signatures::SignatureKind;
-use super::substitution::WaitingType;
+use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
 use crate::symbols::Symbols;
 
@@ -166,6 +168,15 @@ impl<'a> Symbols<'a> {
     signature: &Signature<'a>,
     type_params: &'a TsTypeParamDecl,
   ) -> Vec<Option<Type>> {
+    self.resolving(site, |symbols| symbols.inferred_arguments(site, signature, type_params))
+  }
+
+  fn inferred_arguments(
+    &mut self,
+    site: &CallSite<'a>,
+    signature: &Signature<'a>,
+    type_params: &'a TsTypeParamDecl,
+  ) -> Vec<Option<Type>> {
     let scope = signature.block;
     let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
     for param in &type_params.params {
@@ -175,7 +186,8 @@ impl<'a> Symbols<'a> {
     let parameters = self.parameter_scope(scope, type_params);
     let mut params = vec![];
     for (param, name) in type_params.params.iter().zip(&names) {
-      let constraint = param.constraint.as_deref().map(|ty| self.type_of(scope, ty));
+      let constraint = param.constraint.as_deref();
+      let constraint = constraint.map(|ty| self.constraint_for(signature, scope, ty));
       if param.is_const {
         let is_mutable = constraint
           .iter()
@@ -212,6 +224,8 @@ impl<'a> Symbols<'a> {
       has_result |= is_known;
       let ty = match (ty, &param.constraint) {
         (Some(ty), Some(Some(constraint))) if is_known => self.limited_argument(ty, None, constraint.clone()),
+        // The literals of another argument do not keep the ones of this call.
+        (Some(ty), _) if param.is_result => Some(ty.widen()),
         (ty, _) => ty,
       };
       let is_result = site.is_unclear
@@ -269,11 +283,13 @@ impl<'a> Symbols<'a> {
       })
       .collect();
     let stand_ins = self.apply(scope, type_params, &stand_ins);
+    let [expected_scope, own_scope, stand_ins] =
+      [expected_scope, parameters, stand_ins].map(|scope| self.parameter_block(signature, scope));
     let mut call = CallInference {
       expected_scope,
       found,
       names,
-      own_scope: parameters,
+      own_scope,
       params,
       results,
       signature,
@@ -369,7 +385,7 @@ impl<'a> Symbols<'a> {
     let constraint = call.type_params.params[index].constraint.as_deref()?;
     let used = used_names(constraint, &call.names);
     if used.is_empty() {
-      return self.type_of(call.signature.block, constraint);
+      return self.constraint_for(call.signature, call.signature.block, constraint);
     }
     let mut args = vec![None; call.names.len()];
     for (index, name) in call.names.iter().enumerate() {
@@ -378,11 +394,28 @@ impl<'a> Symbols<'a> {
       }
     }
     let scope = self.apply(call.signature.block, call.type_params, &args);
-    self.type_of(scope, constraint)
+    self.constraint_for(call.signature, scope, constraint)
+  }
+
+  /// The type of a constraint, in which `this` stands for the object of the method.
+  fn constraint_for(&mut self, signature: &Signature<'a>, scope: usize, constraint: &'a TsType) -> Option<Type> {
+    let ty = self.type_of(scope, constraint)?;
+    match &signature.object {
+      Some(object) if self.mentions_receiver_type(&ty)? => self.with_receiver(&ty, object),
+      _ => Some(ty),
+    }
   }
 
   /// TypeScript takes the constraint if the inferred type does not belong to it.
   fn limited_argument(&mut self, ty: Type, fallback: Option<Type>, constraint: Type) -> Option<Type> {
+    // In its own code, a generic function can get a value of its type parameter.
+    if let Type::Parameter(id) = &ty
+      && let Some(limit) = self.constraint_or_unknown(id)
+      && self.is_assignable(&limit, &constraint)?
+    {
+      return Some(ty);
+    }
+    self.compare_results(&ty, &constraint);
     if ty.is_any() || self.is_assignable(&ty, &constraint)? {
       return Some(ty);
     }
@@ -408,6 +441,7 @@ impl<'a> Symbols<'a> {
           is_later |= asked == Some(index) || self.is_read_later(call, &ArgumentPlace { index, ..place });
         }
         if is_later {
+          self.infer_from_known_arguments(call, &place);
           later.push(place);
         } else {
           self.infer_from_argument(call, &place);
@@ -468,7 +502,7 @@ impl<'a> Symbols<'a> {
           continue;
         };
         let target = match &annotation {
-          Some(ty) if place.is_list => self.expected_element(ty, Some(index - place.index)),
+          Some(ty) if place.is_list => self.expected_of_list(ty, index - place.index, last - place.index),
           ty => ty.clone(),
         };
         if self.read_functions(call, expr, target.as_ref()) || asked == Some(index) {
@@ -510,7 +544,7 @@ impl<'a> Symbols<'a> {
       let Some(annotation) = declared.annotation else {
         continue;
       };
-      if !uses_any(annotation, &call.names) || param > count {
+      if self.names_in(call.own_scope, annotation, &call.found).is_empty() || param > count {
         continue;
       }
       let place = ArgumentPlace {
@@ -560,11 +594,15 @@ impl<'a> Symbols<'a> {
     let Some(Argument::Expr(expr)) = call.arg(place.index) else {
       return false;
     };
+    if call.signature.params[place.param].limit.is_some() {
+      // TypeScript only adapts a generic function to a place with a single signature.
+      return false;
+    }
     let target = self.type_of(call.own_scope, place.annotation);
     let target = match target {
       Some(ty) if place.is_list => {
         let first = place.param;
-        self.expected_element(&ty, Some(place.index - first))
+        self.expected_of_list(&ty, place.index - first, call.site.args.len() - first)
       }
       target => target,
     };
@@ -600,6 +638,67 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The first time, the callbacks in a list tell nothing about the type parameters, but the other arguments do.
+  fn infer_from_known_arguments(&mut self, call: &mut CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
+    let target = self.type_of(call.own_scope, place.annotation);
+    let mut args = call.site.args.to_vec();
+    let length = args.len() - place.index;
+    for (index, arg) in args.iter_mut().enumerate().skip(place.index) {
+      let Argument::Expr(expr) = *arg else { continue };
+      let is_asked = has_function(expr, call.site.open_function);
+      if is_asked || self.is_read_later(call, &ArgumentPlace { index, ..*place }) {
+        *arg = Argument::Element(Some(self.skipped_function()));
+        let target = target
+          .as_ref()
+          .and_then(|ty| self.expected_of_list(ty, index - place.index, length));
+        self.infer_from_parts(call, expr, target.as_ref());
+      }
+    }
+    call.found.top = Some(vec![]);
+    let name = call.names[0].clone();
+    let ty = self.rest_argument(
+      call.site.block,
+      &args[place.index..],
+      call.expected_scope,
+      place.annotation,
+      &name,
+    );
+    self.infer(call.own_scope, place.annotation, ty.as_ref(), false, &mut call.found);
+  }
+
+  /// The type of the callbacks that TypeScript skips the first time.
+  fn skipped_function(&mut self) -> Type {
+    let function = match self.inference.skipped_function {
+      Some(function) => function,
+      None => {
+        let function = self.inference.add_signature(Signature::default());
+        *self.inference.skipped_function.insert(function)
+      }
+    };
+    Type::Function(function)
+  }
+
+  /// Whether a type has such a callback. TypeScript does not infer anything from it.
+  pub(super) fn has_skipped_function(&mut self, ty: &Type) -> bool {
+    match ty {
+      Type::Function(function) => self.inference.skipped_function == Some(*function),
+      Type::Object(scope)
+        if self.inference.skipped_function.is_some()
+          && self
+            .inference
+            .shapes
+            .get(scope)
+            .is_some_and(|shape| shape.kind == Kind::Tuple) =>
+      {
+        let elements = self.list_elements(*scope).unwrap_or_default();
+        elements
+          .iter()
+          .any(|element| element.ty.as_ref().is_some_and(|ty| self.has_skipped_function(ty)))
+      }
+      _ => false,
+    }
+  }
+
   fn infer_from_argument(&mut self, call: &mut CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
     let ArgumentPlace {
       annotation,
@@ -608,7 +707,10 @@ impl<'a> Symbols<'a> {
       ..
     } = *place;
     let block = call.site.block;
-    if call.site.is_overload && !place.is_list {
+    if matches!(call.arg(index), Some(Argument::Expr(expr)) if !place.is_list && has_call(expr)) {
+      self.update_open_parameters(call);
+    }
+    if !place.is_list {
       self.ask_places_of_call(call, place);
     }
     call.found.top = Some(self.whole_names(call, place));
@@ -628,9 +730,6 @@ impl<'a> Symbols<'a> {
     }
     let Some(arg) = call.arg(index) else { return };
     let is_rest = call.signature.params[param].is_rest;
-    if matches!(&arg, Argument::Expr(expr) if has_call(expr)) {
-      self.update_open_parameters(call);
-    }
     if let Some(limit) = call.signature.params[param].limit.clone() {
       let ty = match arg {
         Argument::Element(ty) => ty,
@@ -658,7 +757,12 @@ impl<'a> Symbols<'a> {
         let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
         let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
           Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
-          _ => expected,
+          Some(_) => expected,
+          None => {
+            let scopes = [call.expected_scope, call.stand_ins];
+            let ty = self.open_annotation(call.own_scope, annotation, &call.names, &scopes, is_call);
+            ty.or(expected)
+          }
         };
         let ty = self.argument_value(block, expr, Some(expected.clone()));
         if let (Some(value), Some(expected)) = (&ty, &expected)
@@ -710,13 +814,44 @@ impl<'a> Symbols<'a> {
     let Some(Argument::Expr(expr)) = call.arg(place.index) else {
       return;
     };
-    let target = self.type_of(call.own_scope, place.annotation);
+    let is_known = |name: &Id| !call.found.candidates(name).is_empty() || call.found.fixed(name).is_some();
+    if !has_result(expr) {
+      return;
+    }
+    // Without a candidate, the place for the result can tell the type argument.
+    let mut known: Vec<(Id, Option<Type>)> = vec![];
+    for name in call.names.iter().filter(|name| !is_known(name)) {
+      if let Some(Some(ty)) = self.type_argument(call.expected_scope, name)
+        && ty.as_parameter().is_none()
+      {
+        known.push((name.clone(), Some(ty)));
+      }
+    }
+    if !call.site.is_overload && known.is_empty() && !call.names.iter().any(is_known) {
+      return;
+    }
+    let mut target = self.type_of(call.own_scope, place.annotation);
+    if target.is_none()
+      && let Some(mapping) = self.mapping_of(call.own_scope, place.annotation, &call.names)
+      && mapping.is_plain()
+    {
+      // The members of `Partial<T>` are the ones of `T`.
+      target = Some(Type::Parameter(mapping.parameter));
+    }
     // An earlier argument for the same type parameter can already be a function.
     let args = self.current_arguments(call, &[]);
-    let known = call.names.iter().cloned().zip(args);
-    let known = known.filter(|(name, _)| !call.found.candidates(name).is_empty() || call.found.fixed(name).is_some());
-    let known: Vec<_> = known.collect();
-    self.ask_places(call.site.block, expr, target.as_ref(), &known);
+    known.extend(call.names.iter().cloned().zip(args).filter(|(name, _)| is_known(name)));
+    if !call.site.is_overload {
+      // Only the place of such an argument depends on the arguments before it.
+      let is_open = |ty: &Type| {
+        ty.as_parameter()
+          .is_some_and(|id| known.iter().any(|(name, _)| name == id))
+      };
+      if !target.as_ref().is_some_and(|ty| ty.members().iter().any(is_open)) {
+        return;
+      }
+    }
+    self.ask_places(call.site.block, expr, target.as_ref(), &known, true);
   }
 
   /// The first time, a literal with functions still tells its other parts.
@@ -1176,7 +1311,7 @@ impl<'a> Symbols<'a> {
         _ if is_constant => Some(Type::Parameter(name.clone())),
         // An element of the type parameter keeps the literals of its constraint.
         Some(Type::Parameter(name)) => Some(Type::Spread(name.clone())),
-        Some(ty) => self.expected_element(&ty.clone(), Some(index)),
+        Some(ty) => self.expected_of_list(&ty.clone(), index, args.len()),
         None => None,
       };
       let ty = self.argument_value(block, expr, Some(expected.clone()));
@@ -1239,11 +1374,17 @@ impl<'a> Symbols<'a> {
     // All arguments have to be possible for the parameters of functions.
     let mut contravariant: Option<Type> = None;
     let mut limits = vec![];
+    let mut alternatives = vec![];
     for candidate in arguments {
+      let is_key_owner = candidate.is_key_owner();
       let ty = candidate.ty?;
       limits.push(ty.clone());
+      if candidate.is_alternative && !is_key_owner {
+        alternatives.push(ty.clone());
+      }
       contravariant = Some(match contravariant {
         None => ty,
+        Some(known) if is_key_owner => self.intersection([Some(known), Some(ty)])?,
         Some(known) if self.is_related(Relation::Subtype, &ty, &known)? => ty,
         Some(known) => known,
       });
@@ -1251,6 +1392,14 @@ impl<'a> Symbols<'a> {
     let Some(contravariant) = contravariant else {
       return covariant.map(|ty| (ty, None));
     };
+    if alternatives.iter().any(|ty| ty.is_same(&contravariant)) {
+      for ty in &alternatives {
+        if !ty.is_same(&contravariant) && !self.is_related(Relation::Subtype, &contravariant, ty)? {
+          // The order of the members decides, which nothing tells for certain.
+          return None;
+        }
+      }
+    }
     let Some(covariant) = covariant else {
       return Some((contravariant, None));
     };
@@ -1287,7 +1436,7 @@ impl<'a> Symbols<'a> {
       let (literals, others): (Vec<_>, Vec<_>) = types.into_iter().partition(|ty| is_literal(self, ty));
       types = others;
       if !literals.is_empty() {
-        types.push(self.union_of_results(literals.into_iter().map(Some))?);
+        types.push(self.union_of_literals(literals)?);
       }
     }
     if types.len() < 2 {
@@ -1311,6 +1460,9 @@ impl<'a> Symbols<'a> {
   }
 
   fn common_supertype(&mut self, types: &[Type]) -> Option<Type> {
+    if let Some(ty) = self.extended_supertype(types) {
+      return Some(ty);
+    }
     let mut candidate = types.first()?.clone();
     for ty in &types[1..] {
       if self.is_related(Relation::StrictSubtype, &candidate, ty)? {
@@ -1322,6 +1474,9 @@ impl<'a> Symbols<'a> {
       is_common &= ty.is_same(&candidate) || self.is_related(Relation::StrictSubtype, ty, &candidate)?;
     }
     if is_common {
+      self
+        .inference
+        .keep_type(CommonType::Supertype, types.to_vec(), &candidate);
       return Some(candidate);
     }
     let mut candidate = types.first()?.clone();
@@ -1333,18 +1488,60 @@ impl<'a> Symbols<'a> {
     Some(candidate)
   }
 
+  /// The union of the types of object literals. See `extended_supertype`.
+  fn union_of_literals(&mut self, types: Vec<Type>) -> Option<Type> {
+    let known = self.inference.known_type(CommonType::Union);
+    let further = known.and_then(|(known, ty)| Some((ty.clone(), types.strip_prefix(known.as_slice())?)));
+    let ty = match further {
+      Some((ty, [])) => return Some(ty),
+      Some((ty, further)) => {
+        let types = std::iter::once(ty).chain(further.iter().cloned());
+        self.union_of_results(types.map(Some))
+      }
+      None => self.union_of_results(types.iter().cloned().map(Some)),
+    }?;
+    self.inference.keep_type(CommonType::Union, types, &ty);
+    Some(ty)
+  }
+
+  /// The type that contains all others if the one of the first of them is already known. Each argument of a call adds one type,
+  /// so that comparing all of them again each time would take very long.
+  fn extended_supertype(&mut self, types: &[Type]) -> Option<Type> {
+    let (known, ty) = self.inference.known_type(CommonType::Supertype)?;
+    let count = known.len();
+    let mut candidate = ty.clone();
+    let further = types.strip_prefix(known.as_slice())?;
+    for ty in further {
+      if self.is_related(Relation::StrictSubtype, &candidate, ty)? {
+        candidate = ty.clone();
+      } else if !self.is_related(Relation::StrictSubtype, ty, &candidate)? {
+        return None;
+      }
+    }
+    if types.len() > count {
+      self
+        .inference
+        .keep_type(CommonType::Supertype, types.to_vec(), &candidate);
+    }
+    Some(candidate)
+  }
+
   /// Whether the result of a function can be a type parameter itself.
   fn is_whole_result(&mut self, parameters: usize, signature: &Signature<'a>, name: &Id) -> bool {
     match (signature.annotation, signature.body) {
       (Some(annotation), _) => self.is_whole(parameters, annotation, name),
       (None, Some(body)) => {
-        let function = self.inference.add_function(signature.block, body);
+        let block = self.generic_block(signature.block).unwrap_or(signature.block);
+        let function = self.inference.add_function(block, body);
         let ty = self.own_return_type(function);
         ty.is_none_or(|ty| {
           ty.members().iter().any(|ty| match ty {
             Type::Waiting(index) => match self.inference.waiting[*index].clone() {
               WaitingType::Annotation(block, annotation) => self.is_whole(block, annotation, name),
-              WaitingType::Awaited(ty) => ty.as_parameter() == Some(name),
+              WaitingType::Value(WaitingValue::Accessed(..) | WaitingValue::Keys(_)) => false,
+              WaitingType::Value(WaitingValue::Awaited(ty) | WaitingValue::Intersection(ty, _)) => {
+                ty.as_parameter() == Some(name)
+              }
             },
             ty => ty.as_parameter() == Some(name),
           })
@@ -1389,6 +1586,12 @@ impl<'a> Symbols<'a> {
           return false;
         };
         if name.to_id() == *id {
+          return true;
+        }
+        // The type parameter of a base class can stand for it.
+        if let Some(Some(ty)) = self.type_argument(block, &name.to_id())
+          && ty.members().iter().any(|ty| ty.as_parameter() == Some(id))
+        {
           return true;
         }
         let args = reference.type_params.as_ref().map_or(&[][..], |args| &args.params);
@@ -1499,6 +1702,20 @@ fn has_call(expr: &Expr) -> bool {
   let mut calls = Calls::default();
   expr.visit_with(&mut calls);
   calls.0
+}
+
+/// Whether an argument has a function without a written result.
+pub(super) fn has_result(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Array(array) => array.elems.iter().flatten().any(|element| has_result(&element.expr)),
+    Expr::Arrow(arrow) => arrow.return_type.is_none(),
+    Expr::Fn(function) => function.function.return_type.is_none(),
+    Expr::Object(object) => object.props.iter().any(|prop| match prop {
+      PropOrSpread::Prop(prop) => matches!(&**prop, Prop::KeyValue(pair) if has_result(&pair.value)),
+      PropOrSpread::Spread(_) => false,
+    }),
+    _ => false,
+  }
 }
 
 /// Whether a literal has the function with this address.

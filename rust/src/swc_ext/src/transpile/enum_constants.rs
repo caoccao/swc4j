@@ -21,10 +21,12 @@
 //!
 //! ```js
 //! (function(N) {
-//!   Reflect.defineProperty(N, "E", { value: { A: 42 }, configurable: true, writable: true });
+//!   Reflect.defineProperty(N, "E", { __proto__: null, value: { A: 42 }, configurable: true, writable: true });
 //!   N.v = 1;
 //! })(N || (N = {}));
 //! ```
+//!
+//! If a class has static fields or blocks that run code, its first static block defines them, so that this code can use them.
 
 use std::collections::HashSet;
 use std::mem;
@@ -36,6 +38,7 @@ use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::cjs::object_constructor;
+use super::namespaces::{descriptor_object, key_value};
 use super::var_decl_imports::guard_directive;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::parse::ParsedSourceInner;
@@ -63,8 +66,9 @@ pub(super) fn inline_constants(
     module.visit_mut_with(&mut Inliner { constants });
   }
   if !constants.hidden.is_empty() {
-    let define = define_property(names, unresolved);
+    let (define, can_throw) = define_property(names, unresolved);
     let mut hidden = HiddenProperties {
+      can_throw,
       define,
       enums: &constants.hidden,
     };
@@ -131,85 +135,107 @@ impl VisitMut for Inliner<'_> {
   }
 }
 
-/// The function that defines a property and returns `false` for an object that does not take it, e.g. a frozen class.
-fn define_property(names: &HashSet<Atom>, unresolved: SyntaxContext) -> Expr {
+/// The function that defines a property, and whether it throws for an object that does not take it, e.g. for a frozen class.
+fn define_property(names: &HashSet<Atom>, unresolved: SyntaxContext) -> (Expr, bool) {
   let is_free = |name: &str| !names.contains(&Atom::from(name));
   let global = |name: &str| Expr::from(Ident::new(name.into(), DUMMY_SP, unresolved));
-  let object = if is_free("Reflect") {
-    global("Reflect")
+  let (object, can_throw) = if is_free("Reflect") {
+    (global("Reflect"), false)
   } else if is_free("globalThis") {
-    global("globalThis").make_member("Reflect".into()).into()
+    (global("globalThis").make_member("Reflect".into()).into(), false)
   } else {
-    object_constructor(names, unresolved)
+    (object_constructor(names, unresolved), true)
   };
-  object.make_member("defineProperty".into()).into()
+  (object.make_member("defineProperty".into()).into(), can_throw)
 }
 
-fn property(name: &str, value: impl Into<Box<Expr>>) -> PropOrSpread {
-  let property = KeyValueProp {
-    key: PropName::Ident(name.into()),
-    value: value.into(),
-  };
-  Prop::KeyValue(property).into()
-}
-
-/// Defines the hidden properties right after their object exists.
+/// Defines the hidden properties as soon as their object exists.
 struct HiddenProperties<'a> {
+  can_throw: bool,
   define: Expr,
   enums: &'a HiddenEnums,
 }
 
 impl HiddenProperties<'_> {
-  /// `Reflect.defineProperty(N, "E", { value: { A: 42 }, configurable: true, writable: true });`
-  fn definition(&self, owner: &Ident, hidden: &HiddenEnum) -> ModuleItem {
-    let members = hidden.members.iter().map(|(name, value)| {
-      let key = if name == "__proto__" {
-        // The name alone would set the prototype.
-        PropName::Computed(ComputedPropName {
-          span: DUMMY_SP,
-          expr: Str::from(name.clone()).into(),
-        })
-      } else if Ident::verify_symbol(name).is_ok() {
-        PropName::Ident(name.clone().into())
-      } else {
-        PropName::Str(name.clone().into())
-      };
-      let property = KeyValueProp {
-        key,
-        value: Box::new(value.clone()),
-      };
-      Prop::KeyValue(property).into()
-    });
-    let members = ObjectLit {
-      span: DUMMY_SP,
-      props: members.collect(),
-    };
-    let descriptor = ObjectLit {
-      span: DUMMY_SP,
-      props: vec![
-        property("value", members),
-        property("configurable", true),
-        property("writable", true),
-      ],
-    };
+  /// `Reflect.defineProperty(N, "E", { __proto__: null, value: { A: 42 }, configurable: true, writable: true });`
+  fn definition(&self, owner: &Expr, name: &Atom, value: Expr) -> Stmt {
+    let descriptor = descriptor_object(vec![
+      key_value("value", value),
+      key_value("configurable", true.into()),
+      key_value("writable", true.into()),
+    ]);
     let args = vec![
-      Ident::new(owner.sym.clone(), DUMMY_SP, owner.ctxt).as_arg(),
-      Str::from(hidden.name.clone()).as_arg(),
+      owner.clone().as_arg(),
+      Str::from(name.clone()).as_arg(),
       descriptor.as_arg(),
     ];
-    self.define.clone().as_call(DUMMY_SP, args).into_stmt().into()
+    let stmt = self.define.clone().as_call(DUMMY_SP, args).into_stmt();
+    if !self.can_throw {
+      return stmt;
+    }
+    let block = |stmts: Vec<Stmt>| BlockStmt {
+      stmts,
+      ..Default::default()
+    };
+    let handler = CatchClause {
+      span: DUMMY_SP,
+      param: None,
+      body: block(vec![]),
+    };
+    Stmt::Try(Box::new(TryStmt {
+      span: DUMMY_SP,
+      block: block(vec![stmt]),
+      handler: Some(handler),
+      finalizer: None,
+    }))
   }
 
-  fn definitions(&self, owner: &Ident) -> Vec<ModuleItem> {
-    let hidden = self.enums.get(&owner.span).into_iter().flatten();
-    hidden.map(|hidden| self.definition(owner, hidden)).collect()
+  /// The properties for the enums of an object. The aliases of an enum share its value, as in TypeScript with
+  /// `preserveConstEnums`.
+  fn definitions(&self, id: &Ident, owner: &Expr) -> Vec<Stmt> {
+    let mut definitions = vec![];
+    for hidden in self.enums.get(&id.span).into_iter().flatten() {
+      let Some((first, aliases)) = hidden.names.split_first() else {
+        continue;
+      };
+      definitions.push(self.definition(owner, first, members_object(hidden)));
+      for alias in aliases {
+        let value = if Ident::verify_symbol(first).is_ok() {
+          owner.clone().make_member(first.clone().into())
+        } else {
+          owner.clone().computed_member(Str::from(first.clone()))
+        };
+        definitions.push(self.definition(owner, alias, value.into()));
+      }
+    }
+    definitions
+  }
+
+  fn definitions_after(&self, id: &Ident) -> Vec<ModuleItem> {
+    let owner = Ident::new(id.sym.clone(), DUMMY_SP, id.ctxt).into();
+    self.definitions(id, &owner).into_iter().map(ModuleItem::Stmt).collect()
+  }
+
+  fn add_to_class(&self, class: &mut ClassDecl) {
+    let this = ThisExpr { span: DUMMY_SP }.into();
+    let stmts = self.definitions(&class.ident, &this);
+    if !stmts.is_empty() {
+      let block = StaticBlock {
+        span: DUMMY_SP,
+        body: BlockStmt {
+          stmts,
+          ..Default::default()
+        },
+      };
+      class.class.body.insert(0, ClassMember::StaticBlock(block));
+    }
   }
 
   /// The properties of a namespace come before its own statements, which can already use them.
   fn add_to_namespace(&mut self, id: &Ident, body: &mut TsNamespaceBody) {
     let mut definitions = vec![];
     if is_instantiated_namespace_body(body) {
-      definitions.extend(self.definitions(id));
+      definitions.extend(self.definitions_after(id));
     }
     let mut body = body;
     let block = loop {
@@ -217,7 +243,7 @@ impl HiddenProperties<'_> {
         TsNamespaceBody::TsModuleBlock(block) => break block,
         TsNamespaceBody::TsNamespaceDecl(child) => {
           if is_instantiated_namespace_body(&child.body) {
-            definitions.extend(self.definitions(&child.id));
+            definitions.extend(self.definitions_after(&child.id));
           }
           &mut child.body
         }
@@ -236,13 +262,23 @@ impl HiddenProperties<'_> {
       {
         self.add_to_namespace(id, body);
       }
+      let mut runs_code = false;
+      if let Some(Decl::Class(class)) = declaration_mut(&mut item) {
+        runs_code = class.class.body.iter().any(is_static_code);
+        if runs_code {
+          self.add_to_class(class);
+        }
+      }
       let definitions = match declaration(&item) {
-        Some(Decl::Class(class)) => self.definitions(&class.ident),
+        // A decorator can replace the class.
+        Some(Decl::Class(class)) if !runs_code || !class.class.decorators.is_empty() => {
+          self.definitions_after(&class.ident)
+        }
         Some(Decl::Fn(function)) => {
-          functions.extend(self.definitions(&function.ident));
+          functions.extend(self.definitions_after(&function.ident));
           vec![]
         }
-        Some(Decl::TsEnum(enumeration)) => self.definitions(&enumeration.id),
+        Some(Decl::TsEnum(enumeration)) => self.definitions_after(&enumeration.id),
         _ => vec![],
       };
       items.push(item);
@@ -250,6 +286,46 @@ impl HiddenProperties<'_> {
     }
     insert_first(items, functions);
   }
+}
+
+/// Whether a member of a class runs code when the program declares the class.
+fn is_static_code(member: &ClassMember) -> bool {
+  let value = match member {
+    ClassMember::AutoAccessor(accessor) if accessor.is_static => &accessor.value,
+    ClassMember::ClassProp(prop) if prop.is_static => &prop.value,
+    ClassMember::PrivateProp(prop) if prop.is_static => &prop.value,
+    ClassMember::StaticBlock(_) => return true,
+    _ => return false,
+  };
+  let is_plain = |value: &Expr| matches!(value.unwrap_parens(), Expr::Arrow(_) | Expr::Fn(_) | Expr::Lit(_));
+  value.as_ref().is_some_and(|value| !is_plain(value))
+}
+
+/// `{ A: 42 }`
+fn members_object(hidden: &HiddenEnum) -> Expr {
+  let members = hidden.members.iter().map(|(name, value)| {
+    let key = if name == "__proto__" {
+      // The name alone would set the prototype.
+      PropName::Computed(ComputedPropName {
+        span: DUMMY_SP,
+        expr: Str::from(name.clone()).into(),
+      })
+    } else if Ident::verify_symbol(name).is_ok() {
+      PropName::Ident(name.clone().into())
+    } else {
+      PropName::Str(name.clone().into())
+    };
+    let property = KeyValueProp {
+      key,
+      value: Box::new(value.clone()),
+    };
+    Prop::KeyValue(property).into()
+  });
+  let members = ObjectLit {
+    span: DUMMY_SP,
+    props: members.collect(),
+  };
+  members.into()
 }
 
 fn declaration_mut(item: &mut ModuleItem) -> Option<&mut Decl> {

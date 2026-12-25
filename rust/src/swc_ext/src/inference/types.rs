@@ -335,7 +335,7 @@ pub(crate) enum Type {
   /// The type `unique symbol`, which has one value.
   Unique(UniqueSymbol),
   Unknown,
-  /// A type that a type parameter decides about, e.g. `Readonly<T>`. See `WaitingType`.
+  /// A type that a type parameter decides about, e.g. `Readonly<T>`. See `substitution::WaitingType`.
   Waiting(usize),
 }
 
@@ -402,6 +402,11 @@ impl Type {
   }
 
   /// The type parameter that a type is, also without `null` and `undefined`, or with the members of an object.
+  /// Whether it is `this`, or one of its members is.
+  pub fn has_receiver(&self) -> bool {
+    self.members().iter().any(|ty| matches!(ty, Self::This(_)))
+  }
+
   pub fn as_parameter(&self) -> Option<&Id> {
     match self {
       Self::Branded(ty, _) | Self::Opaque(ty) => ty.as_parameter(),

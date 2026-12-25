@@ -28,12 +28,14 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::annotations::without_parens;
 use super::declarations::{Base, Field, Kind, Parameter, Property, Shape, Signature, TypeName};
+use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::signatures::SignatureKind;
-use super::substitution::WaitingType;
+use super::substitution::{WaitingType, WaitingValue};
 use super::templates::{Template, parts};
 use super::types::{Literal, MAX_TYPES, Type, is_numeric, name_type};
 use crate::symbols::Symbols;
@@ -54,6 +56,9 @@ const KEY_OF: Priority = 256;
 /// A type that a match gives a type parameter.
 #[derive(Clone)]
 pub(super) struct Candidate {
+  /// Whether it is a part of one member of a union. TypeScript looks at the members in the order in which it has created
+  /// their types.
+  pub is_alternative: bool,
   /// Whether it comes from a parameter of a function, so that the type parameter can only be a part of it.
   pub is_argument: bool,
   /// Whether it is the argument of a declaration that can also use it for the parameters of functions.
@@ -62,6 +67,13 @@ pub(super) struct Candidate {
   pub is_whole: bool,
   priority: Priority,
   pub ty: Option<Type>,
+}
+
+impl Candidate {
+  /// Whether it is an object with a key for `keyof T`. The type argument has all of these keys.
+  pub fn is_key_owner(&self) -> bool {
+    self.priority & KEY_OF != 0
+  }
 }
 
 /// The type parameters that something looks for, and what it has found.
@@ -73,6 +85,7 @@ pub(super) struct Candidates {
   instantiated: HashMap<usize, Option<usize>>,
   /// Whether the arguments of a call are the source. The types of their parameters can depend on the result.
   pub is_call: bool,
+  is_alternative: bool,
   is_argument: bool,
   /// Whether a method is around the type, whose parameters TypeScript compares in both directions.
   is_method: bool,
@@ -85,6 +98,8 @@ pub(super) struct Candidates {
   /// The best priority of the last matches.
   last: Priority,
   names: Vec<Id>,
+  /// The objects around the current match.
+  nested: Vec<(usize, usize)>,
   priority: Priority,
   /// Whether the result of a call can be a function.
   pub returns_function: bool,
@@ -102,6 +117,7 @@ impl Candidates {
       found: HashMap::new(),
       instantiated: HashMap::new(),
       is_call,
+      is_alternative: false,
       is_argument: false,
       is_method: false,
       is_unclear: false,
@@ -109,6 +125,7 @@ impl Candidates {
       is_unknown: false,
       last: Priority::MAX,
       names,
+      nested: vec![],
       priority: 0,
       returns_function: true,
       scope: 0,
@@ -125,6 +142,7 @@ impl Candidates {
     }
     self.is_unknown |= ty.is_none();
     self.found.entry(name.clone()).or_default().push(Candidate {
+      is_alternative: self.is_alternative,
       is_argument: self.is_argument && !self.is_method,
       is_unclear: self.is_unclear,
       is_whole,
@@ -220,10 +238,10 @@ fn fixed_start(elements: &[Element]) -> usize {
   elements.iter().position(is_rest).unwrap_or(elements.len())
 }
 
-/// The number of elements that always exist after the last one that stands for any number of them.
+/// The number of elements after the last one that stands for any number of them. Like TypeScript, this also counts optional
+/// ones.
 fn fixed_end(elements: &[Element]) -> usize {
-  let is_required = |element: &&Element| element.kind == ElementKind::Required;
-  elements.iter().rev().take_while(is_required).count()
+  elements.iter().rev().take_while(|element| !is_rest(element)).count()
 }
 
 impl<'a> Symbols<'a> {
@@ -260,9 +278,8 @@ impl<'a> Symbols<'a> {
     if names.is_empty() {
       return;
     }
-    if let Some(target) = self.type_of(scope, annotation) {
-      self.match_types(ty, &target, is_whole, found);
-      return self.add_hidden_names(scope, annotation, found);
+    if self.type_of(scope, annotation).is_some() {
+      return self.match_known_annotation(scope, annotation, false, ty, is_whole, found);
     }
     // Some parts can still tell something.
     match (annotation, ty) {
@@ -354,7 +371,15 @@ impl<'a> Symbols<'a> {
       }
       (annotation, Some(ty)) if let Some(mapping) = self.mapping_of(scope, annotation, &found.names) => {
         let priority = found.priority;
+        if let Some(keys) = mapping.keys {
+          let names = self.record_arguments(ty).0;
+          found.priority = KEYS;
+          self.match_annotation(scope, keys, names.as_ref(), false, found);
+          found.priority = priority;
+        }
         found.priority |= MAPPED;
+        let is_alternative = found.is_alternative;
+        found.is_alternative |= ty.members().len() > 1;
         for ty in ty.members() {
           match self.unmapped(ty, &mapping) {
             Some(Some(ty)) => found.add(&mapping.parameter, Some(ty), false),
@@ -362,8 +387,13 @@ impl<'a> Symbols<'a> {
             None => found.add(&mapping.parameter, None, false),
           }
         }
+        found.is_alternative = is_alternative;
         found.priority = priority;
       }
+      // A value tells nothing about the object that has it as a member, e.g. for `T[0]`.
+      (TsType::TsIndexedAccessType(access), _)
+        if matches!(self.type_of(scope, &access.obj_type), Some(Type::Parameter(_)))
+          && self.names_in(scope, &*access.index_type, found).is_empty() => {}
       _ => names.iter().for_each(|name| found.add(name, None, is_whole)),
     }
   }
@@ -400,11 +430,8 @@ impl<'a> Symbols<'a> {
   ) {
     found.visited.clear();
     found.scope = scope;
-    if ty.members().iter().all(Type::is_nullish)
-      && let Some(target) = Type::optional(self.type_of(scope, annotation))
-    {
-      self.match_types(Some(ty), &target, true, found);
-      return self.add_hidden_names(scope, annotation, found);
+    if ty.members().iter().all(Type::is_nullish) && self.type_of(scope, annotation).is_some() {
+      return self.match_known_annotation(scope, annotation, true, Some(ty), true, found);
     }
     self.match_rest(scope, annotation, ty, rest, true, found);
   }
@@ -440,9 +467,12 @@ impl<'a> Symbols<'a> {
         .any(|limit| !matches!(limit.plain(), Type::Object(_) | Type::Function(_)));
     if has_other && ty.members().len() == 1 && limit.members().len() == 1 {
       for part in parts(self, ty) {
-        let position = limits
-          .iter()
-          .position(|limit| self.is_identical(&part, limit) == Some(true));
+        let results: Vec<_> = limits.iter().map(|limit| self.is_identical(&part, limit)).collect();
+        let position = results.iter().position(|result| *result == Some(true));
+        if position.is_none() && results.contains(&None) {
+          // The other type can be the whole type of the argument.
+          return self.infer(scope, annotation, None, true, found);
+        }
         match position {
           Some(position) => drop(limits.remove(position)),
           // The type of a literal stays as it is.
@@ -483,15 +513,62 @@ impl<'a> Symbols<'a> {
     self.shape(shape)
   }
 
-  /// A type has nothing about the names in its unknown parts.
-  fn add_hidden_names(&mut self, scope: usize, annotation: &'a TsType, found: &mut Candidates) {
-    let mut hidden = vec![];
-    self.hidden_names(scope, annotation, found, &mut hidden);
-    hidden.iter().for_each(|name| found.add(name, None, false));
+  /// Match a type with an annotation whose own type is known, although the one of some parts is not, e.g. `Partial<T>[]`. What
+  /// belongs to such a part is matched with its annotation. An optional type also has `undefined`.
+  fn match_known_annotation(
+    &mut self,
+    scope: usize,
+    annotation: &'a TsType,
+    is_optional: bool,
+    ty: Option<&Type>,
+    is_whole: bool,
+    found: &mut Candidates,
+  ) {
+    let mut parts = vec![];
+    self.unknown_parts(scope, annotation, &found.names, &mut parts);
+    // In this scope, a type parameter of its own stands for each part.
+    let block = if parts.is_empty() {
+      scope
+    } else {
+      self.type_scope(scope)
+    };
+    let mut names: Vec<Id> = vec![];
+    for part in &parts {
+      let name = (format!("\0{}", address(*part)).into(), Default::default());
+      let ty = Some(Type::Parameter(Id::clone(&name)));
+      self.inference.annotations.insert((block, address(*part)), ty);
+      names.push(name);
+    }
+    let count = found.names.len();
+    found.names.extend(names.iter().cloned());
+    let target = self.type_of(block, annotation);
+    match if is_optional { Type::optional(target) } else { target } {
+      Some(target) => self.match_types(ty, &target, is_whole, found),
+      None => names.iter().for_each(|name| found.add(name, None, false)),
+    }
+    found.names.truncate(count);
+    let (priority, is_argument, is_alternative) = (found.priority, found.is_argument, found.is_alternative);
+    for (name, part) in names.iter().zip(parts) {
+      for candidate in found.found.remove(name).unwrap_or_default() {
+        found.priority = candidate.priority;
+        found.is_argument = candidate.is_argument;
+        found.is_alternative = candidate.is_alternative;
+        self.match_annotation(scope, part, candidate.ty.as_ref(), false, found);
+      }
+    }
+    found.priority = priority;
+    found.is_argument = is_argument;
+    found.is_alternative = is_alternative;
   }
 
-  /// The type parameters in the parts of a type that are not known, although the type is.
-  fn hidden_names(&mut self, scope: usize, annotation: &'a TsType, found: &Candidates, hidden: &mut Vec<Id>) {
+  /// The parts of a type that are not known, although the type is.
+  pub(super) fn unknown_parts(
+    &mut self,
+    scope: usize,
+    annotation: &'a TsType,
+    names: &[Id],
+    parts: &mut Vec<&'a TsType>,
+  ) {
     let types: Vec<&'a TsType> = match annotation {
       TsType::TsArrayType(array) => vec![&array.elem_type],
       TsType::TsIndexedAccessType(access) => vec![&access.obj_type, &access.index_type],
@@ -517,15 +594,14 @@ impl<'a> Symbols<'a> {
       _ => return,
     };
     for ty in types {
-      let names = self.names_in(scope, ty, found);
-      if names.is_empty() {
+      if !self.parameters_in(scope, ty).iter().any(|name| names.contains(name)) {
         continue;
       }
       let is_wrapper = matches!(ty, TsType::TsOptionalType(_) | TsType::TsRestType(_));
       if is_wrapper || self.type_of(scope, ty).is_some() {
-        self.hidden_names(scope, ty, found, hidden);
+        self.unknown_parts(scope, ty, names, parts);
       } else {
-        hidden.extend(names);
+        parts.push(without_parens(ty));
       }
     }
   }
@@ -545,11 +621,8 @@ impl<'a> Symbols<'a> {
     if self.names_in(scope, annotation, found).is_empty() {
       return;
     }
-    match Type::optional(self.type_of(scope, annotation)) {
-      Some(target) => {
-        self.match_types(ty, &target, false, found);
-        self.add_hidden_names(scope, annotation, found);
-      }
+    match self.type_of(scope, annotation) {
+      Some(_) => self.match_known_annotation(scope, annotation, true, ty, false, found),
       None => {
         found.is_union_member = ty.is_some_and(|ty| ty.members().iter().any(Type::is_undefined));
         match ty {
@@ -680,6 +753,24 @@ impl<'a> Symbols<'a> {
     self.parameters_of_all(&types)
   }
 
+  /// The type parameters that the names in an annotation stand for. This does not read the types of functions, whose results
+  /// can depend on the current call.
+  pub(super) fn direct_parameters_in(&self, scope: usize, node: &TsType) -> Vec<Id> {
+    let mut names = Names(BTreeSet::new());
+    node.visit_with(&mut names);
+    let parameters = names
+      .0
+      .into_iter()
+      .filter_map(|name| match self.type_argument(scope, &name) {
+        Some(ty) => ty?.members().iter().find_map(Type::as_parameter).cloned(),
+        None => match self.inference.type_names.get(&name) {
+          Some(TypeName::Parameter(..)) => Some(name),
+          _ => None,
+        },
+      });
+    parameters.collect()
+  }
+
   fn parameters_of_all(&mut self, types: &[Type]) -> Vec<Id> {
     let mut names = vec![];
     for ty in types {
@@ -703,7 +794,10 @@ impl<'a> Symbols<'a> {
       Type::Waiting(index) => {
         return match self.inference.waiting[*index].clone() {
           WaitingType::Annotation(block, annotation) => self.parameters_in(block, annotation),
-          WaitingType::Awaited(ty) => self.parameters_of(&ty),
+          WaitingType::Value(WaitingValue::Accessed(object, key)) => self.parameters_of_all(&[object, key]),
+          WaitingType::Value(
+            WaitingValue::Awaited(ty) | WaitingValue::Intersection(ty, _) | WaitingValue::Keys(ty),
+          ) => self.parameters_of(&ty),
         };
       }
       Type::Template(template) => return self.parameters_of_all(&template.1),
@@ -767,6 +861,7 @@ impl<'a> Symbols<'a> {
       body,
       params,
       receiver,
+      type_params,
       ..
     } = self.inference.functions[function].clone();
     let annotations = params.iter().filter_map(|param| param.annotation);
@@ -779,6 +874,10 @@ impl<'a> Symbols<'a> {
       types.extend(self.return_type(function));
     }
     names.extend(self.parameters_of_all(&types));
+    // The type parameters of the signature itself do not depend on the code around it.
+    let own = type_params.iter().flat_map(|params| &params.params);
+    let own: Vec<_> = own.map(|param| param.name.to_id()).collect();
+    names.retain(|name| !own.contains(name));
     names
   }
 
@@ -838,7 +937,13 @@ impl<'a> Symbols<'a> {
     if let Type::Parameter(name) = target
       && found.names.contains(name)
     {
-      return found.add(name, source.cloned(), is_whole);
+      if !source.is_some_and(|source| self.has_skipped_function(source)) {
+        found.add(name, source.cloned(), is_whole);
+      }
+      return;
+    }
+    if matches!(source, Some(source @ Type::Function(_)) if self.has_skipped_function(source)) {
+      return;
     }
     let names = self.names_of(target, found);
     if names.is_empty() {
@@ -882,9 +987,7 @@ impl<'a> Symbols<'a> {
       return self.match_known_types(&Type::Library(library), target, is_whole, found);
     }
     // `Awaited<T>` is a conditional type whose result can be `T`.
-    if let Type::Waiting(index) = target
-      && let WaitingType::Awaited(ty) = self.inference.waiting[*index].clone()
-    {
+    if let Some(WaitingValue::Awaited(ty)) = self.waited_value(target) {
       self.match_types(Some(source), &ty, false, found);
       return Some(());
     }
@@ -908,9 +1011,11 @@ impl<'a> Symbols<'a> {
       return Some(());
     }
     if matches!(source, Type::Union(_)) || *source == Type::boolean() {
+      let is_alternative = std::mem::replace(&mut found.is_alternative, true);
       for ty in source.members() {
         self.match_types(Some(ty), target, false, found);
       }
+      found.is_alternative = is_alternative;
       return Some(());
     }
     if let Type::Template(target) = target {
@@ -979,7 +1084,16 @@ impl<'a> Symbols<'a> {
         if !found.visited.insert((object, *scope)) {
           return Some(());
         }
-        self.match_objects(source, object, *scope, found)
+        if self.is_deeply_nested(object, found.nested.iter().map(|(source, _)| *source), 2)
+          && self.is_deeply_nested(*scope, found.nested.iter().map(|(_, target)| *target), 2)
+        {
+          // Such types never end.
+          return Some(());
+        }
+        found.nested.push((object, *scope));
+        let result = self.match_objects(source, object, *scope, found);
+        found.nested.pop();
+        result
       }
       _ => None,
     }
@@ -1206,9 +1320,17 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  pub(super) fn has_identical_signature(&mut self, first: usize, second: usize) -> Option<bool> {
+  /// Whether two signatures have the same parameters and the same result.
+  pub(super) fn has_identical_signature(&mut self, mut first: usize, mut second: usize) -> Option<bool> {
+    if first == second {
+      return Some(true);
+    }
     if !self.has_identical_parameters(first, second)? {
       return Some(false);
+    }
+    if let Some(params) = self.inference.functions[first].type_params {
+      first = self.renamed_signature(first, params)?;
+      second = self.renamed_signature(second, params)?;
     }
     let (from, to) = (self.return_type(first)?, self.return_type(second)?);
     self.is_identical(&from, &to)
@@ -1217,8 +1339,18 @@ impl<'a> Symbols<'a> {
   /// The same without a look at the results.
   pub(super) fn has_identical_parameters(&mut self, first: usize, second: usize) -> Option<bool> {
     let signatures = [first, second].map(|function| self.inference.functions[function].clone());
-    if signatures.iter().any(|signature| signature.type_params.is_some()) {
-      return (first == second).then_some(true);
+    match signatures.each_ref().map(|signature| signature.type_params) {
+      [None, None] => {}
+      _ if first == second => return Some(true),
+      [Some(params), Some(_)] => {
+        if !self.has_identical_type_params(first, second)? {
+          return Some(false);
+        }
+        let first = self.renamed_signature(first, params)?;
+        let second = self.renamed_signature(second, params)?;
+        return self.has_identical_parameters(first, second);
+      }
+      _ => return Some(false),
     }
     // A function without a type for `this` accepts any object.
     if let [Some(from), Some(to)] = signatures.each_ref().map(|signature| self.receiver(signature))
@@ -1235,6 +1367,38 @@ impl<'a> Symbols<'a> {
     for index in 0..from.count() {
       let (from, to) = (from.at(index)??, to.at(index)??);
       results.push(self.is_identical(&from, &to));
+    }
+    all(results)
+  }
+
+  /// Whether two generic signatures have the same type parameters, apart from the names.
+  pub(super) fn has_identical_type_params(&mut self, first: usize, second: usize) -> Option<bool> {
+    let signatures = [first, second].map(|function| self.inference.functions[function].clone());
+    let [Some(params), Some(others)] = signatures.each_ref().map(|signature| signature.type_params) else {
+      return Some(false);
+    };
+    if params.params.len() != others.params.len() {
+      return Some(false);
+    }
+    let types = |params: &'a TsTypeParamDecl| {
+      params
+        .params
+        .iter()
+        .map(|param| Some(Type::Parameter(param.name.to_id())))
+    };
+    let types: Vec<_> = types(params).collect();
+    let scopes = [
+      self.apply(signatures[0].block, params, &types),
+      self.apply(signatures[1].block, others, &types),
+    ];
+    let mut results = vec![];
+    for (param, other) in params.params.iter().zip(&others.params) {
+      let pair = [(scopes[0], &param.constraint), (scopes[1], &other.constraint)];
+      let [first, second] = pair.map(|(scope, constraint)| match constraint {
+        Some(constraint) => self.type_of(scope, constraint),
+        None => Some(Type::Unknown),
+      });
+      results.push(self.is_identical(&first?, &second?));
     }
     all(results)
   }
@@ -1724,7 +1888,9 @@ impl<'a> Symbols<'a> {
         if targets.last().is_some_and(|last| last.kind == ElementKind::Optional) {
           found.priority |= SPECULATIVE;
         }
-        found.add(name, list, false);
+        if !list.as_ref().is_some_and(|list| self.has_skipped_function(list)) {
+          found.add(name, list, false);
+        }
         found.priority = priority;
       } else if !between.is_empty() && !target.ty.iter().any(has_spread) {
         let element = Type::union(between.iter().map(|element| element.ty.clone()));
@@ -1849,6 +2015,13 @@ impl<'a> Symbols<'a> {
           self.match_declared(to.block, param.annotation?, param.is_optional, ty.as_ref(), found);
         }
       }
+      // A type parameter for all of them gets the list of the parameters, which have the types of its constraint.
+      if let Some(rest) = to.params.last().filter(|param| param.is_rest)
+        && let Some(target @ Type::Parameter(_)) = self.type_of(to.block, rest.annotation?)
+      {
+        let ty = self.rest_of_parameters(source, to.params.len() - 1);
+        self.match_types(ty.as_ref(), &target, false, found);
+      }
       return Some(());
     }
     let arguments = self.arguments(from)?;
@@ -1866,8 +2039,7 @@ impl<'a> Symbols<'a> {
       self.match_declared(to.block, param.annotation?, param.is_optional, ty.as_ref(), found);
     }
     if let Some(rest) = rest {
-      let list = self.parameter_list(source);
-      let ty = list.and_then(|list| self.rest(&list, count));
+      let ty = self.rest_of_parameters(source, count);
       self.match_annotation(to.block, rest.annotation?, ty.as_ref(), false, found);
     }
     Some(())

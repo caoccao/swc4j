@@ -20,7 +20,6 @@
 use swc_atoms::Atom;
 
 use super::declarations::{Property, Relation};
-use super::lists::ElementKind;
 use super::relations::any;
 use super::types::{Literal, Type, is_symbol_name, name_type};
 use crate::symbols::Symbols;
@@ -57,8 +56,7 @@ impl<'a> Symbols<'a> {
     if shape.is_list() {
       let mut results = vec![];
       let elements = self.list_elements(*scope)?;
-      let is_known_length = elements.iter().all(|element| element.kind != ElementKind::Rest);
-      let length = is_known_length.then_some(elements.len());
+      let length = elements.len();
       for (index, element) in elements.into_iter().enumerate() {
         let Some(ty) = element.ty else { continue };
         if !ty.members().iter().any(|ty| self.is_fresh(ty)) {

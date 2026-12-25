@@ -535,7 +535,9 @@ impl<'a> Symbols<'a> {
       ty = match &member.prop {
         MemberProp::Computed(key) => {
           let key = self.expression_type(block, &key.expr)?;
+          let is_open = |ty: &Type| matches!(ty, Type::Limited(..) | Type::Parameter(_) | Type::Waiting(_));
           match self.expand(&key).as_slice() {
+            _ if key.members().iter().any(is_open) => self.accessed_member(owner, &key)?,
             [Type::Literal(value, _)] => self.member(owner, &value.name()?)?,
             [Type::Other | Type::Any] => return Some((receiver?, Type::Any)),
             [key @ (Type::Number | Type::String | Type::Symbol | Type::Template(_) | Type::Unique(_))] => {
@@ -739,7 +741,7 @@ impl<'a> Symbols<'a> {
           result: context.expected.clone().flatten(),
           ..self.call_site(block, call)
         };
-        self.call_result(&site, &functions)
+        self.call_result(&site, &functions, &[])
       }
       Type::Object(scope) => {
         if new.type_args.is_none()
@@ -755,7 +757,22 @@ impl<'a> Symbols<'a> {
           let args = self.constructor_arguments(&site, parent, params, None, type_params)?;
           return self.instance(scope, args);
         }
-        if self.inference.instances.contains_key(&scope) {
+        let is_class = self.inference.instances.contains_key(&scope);
+        if is_class
+          && new.type_args.is_none()
+          && self.inference.class_params.contains_key(&scope)
+          && let Some(functions) = self.signatures_of(&Type::Object(scope), SignatureKind::Construct)
+          && !functions.is_empty()
+        {
+          let site = CallSite {
+            is_instance: true,
+            result_args: self.expected_instance(scope, context, Self::with_context_arguments),
+            open_args: self.expected_instance(scope, context, Self::without_open_parameters),
+            ..self.call_site(block, call)
+          };
+          return self.call_result(&site, &functions, &[]);
+        }
+        if is_class {
           return self.class_instance(block, scope, new.type_args.as_deref());
         }
         let functions = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
@@ -765,7 +782,7 @@ impl<'a> Symbols<'a> {
             result: context.expected.clone().flatten(),
             ..self.call_site(block, call)
           };
-          return self.call_result(&site, &functions);
+          return self.call_result(&site, &functions, &[]);
         }
         self.class_instance(block, scope, new.type_args.as_deref())
       }
@@ -791,10 +808,9 @@ impl<'a> Symbols<'a> {
 
   /// Read the properties in order, because a later one replaces an earlier one.
   pub(super) fn object_literal(&mut self, block: usize, object: &'a ObjectLit, context: &Context) -> Option<Type> {
-    let mut shape = Shape {
-      is_literal: true,
-      ..Shape::object()
-    };
+    let mut shape = Shape::literal();
+    let mut generic: Option<Type> = None;
+    let mut others = vec![];
     // The members whose keys have no single name, with the types of these keys.
     let mut indexed: Vec<(Type, Field)> = vec![];
     for prop in &object.props {
@@ -804,6 +820,17 @@ impl<'a> Symbols<'a> {
           let source = self.expression_type(block, &spread.expr);
           if source.as_ref().is_some_and(Type::is_any) {
             return Some(Type::Any);
+          }
+          if let Some(ty) = &source
+            && (ty.as_parameter().is_some() || ty.has_receiver() && object.props.len() == 1)
+          {
+            // A copy of a value whose type is a type parameter has this type and the one of the other properties.
+            if generic.replace(ty.clone()).is_some() || !indexed.is_empty() {
+              return None;
+            }
+            let earlier = std::mem::replace(&mut shape, Shape::literal());
+            others.extend((!earlier.names.is_empty() || earlier.is_open).then_some(earlier));
+            continue;
           }
           self.spread(source, &mut shape, context.is_constant);
           shape.has_spread = true;
@@ -870,7 +897,16 @@ impl<'a> Symbols<'a> {
     if !indexed.is_empty() && !shape.has_spread && !shape.is_open {
       self.add_literal_indexes(&mut shape, &indexed);
     }
-    Some(self.shape(shape))
+    let Some(generic) = generic else {
+      return Some(self.shape(shape));
+    };
+    others.extend((!shape.names.is_empty() || shape.is_open || !indexed.is_empty()).then_some(shape));
+    if others.is_empty() {
+      return Some(generic);
+    }
+    let others: Vec<_> = others.into_iter().map(|shape| Some(self.shape(shape))).collect();
+    let others = self.intersection(others)?;
+    self.shared_type(&generic, &others)
   }
 
   /// The value of a member of an object literal.

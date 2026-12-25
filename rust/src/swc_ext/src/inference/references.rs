@@ -270,7 +270,11 @@ impl<'a> Symbols<'a> {
     let ty = self.function_context(block, place, function)?.without_nullish();
     match self.signatures_of(&ty, SignatureKind::Call)?.as_slice() {
       [function] => Some(self.inference.functions[*function].clone()),
-      _ => None,
+      functions => {
+        let index = *self.inference.function_indices.get(&function)?;
+        let body = self.inference.functions[index].body?;
+        self.combined_signature(functions, body)
+      }
     }
   }
 

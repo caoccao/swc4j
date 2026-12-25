@@ -38,7 +38,7 @@ use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::signatures::SignatureKind;
-use super::substitution::WaitingType;
+use super::substitution::WaitingValue;
 use super::templates::{StringCase, is_part_of};
 use super::types::{Literal, MAX_TYPES, Origin, Type, UniqueSymbol, is_numeric, property_text};
 use crate::symbols::{Key, Symbols};
@@ -194,6 +194,10 @@ impl<'a> Symbols<'a> {
           let accepted = ty.clone().filter(|_| !index.is_deferred()).map(|ty| vec![ty]);
           return Some(Type::deferred(ty, accepted));
         }
+        // The type argument decides, not the constraint.
+        if object.members().iter().any(|ty| ty.as_parameter().is_some()) {
+          return None;
+        }
         self.accessed_type(&object, &index)
       }
       TsType::TsInferType(infer) => {
@@ -229,7 +233,7 @@ impl<'a> Symbols<'a> {
       TsType::TsTypeOperator(operator) => match operator.op {
         TsTypeOperatorOp::KeyOf => {
           let ty = self.type_of(block, &operator.type_ann)?;
-          self.keys_type(&ty)
+          self.keys_of(&ty)
         }
         TsTypeOperatorOp::ReadOnly => {
           let ty = self.type_of(block, &operator.type_ann)?;
@@ -719,9 +723,18 @@ impl<'a> Symbols<'a> {
       return Some(Type::Object(instance));
     };
     let id = params.params.first()?.name.to_id();
+    // In its own code, `C<T>` is the class without other arguments.
+    if self
+      .inference
+      .generic_objects
+      .get(&instance)
+      .is_some_and(|(_, own)| *own == args)
+    {
+      return Some(Type::Object(instance));
+    }
     let arguments = args.clone();
     let ty = self.instantiate(id.clone(), args, |symbols, args| {
-      let mut shape = symbols.inference.shapes.get(&instance)?.clone();
+      let mut shape = symbols.inference.generic_members.get(&instance)?.clone();
       let mut scopes = HashMap::new();
       let mut scope = |block| {
         let scope = scopes.entry(block);
@@ -1015,7 +1028,15 @@ impl<'a> Symbols<'a> {
       let types = [self.type_of(scope, truthy), self.type_of(block, falsy)];
       return Type::union(types);
     }
-    match self.is_assignable(ty, &expected) {
+    // Only the type argument decides which branch belongs to a type parameter, not its constraint.
+    let is_generic = |symbols: &mut Self, ty: &Type| !symbols.parameters_of(ty).is_empty();
+    let is_open = ty.members().iter().any(|ty| ty.as_parameter().is_some());
+    let is_accepted = match self.is_assignable(ty, &expected) {
+      _ if is_open => None,
+      Some(_) if self.is_generic_code(block) && (is_generic(self, ty) || is_generic(self, &expected)) => None,
+      is_accepted => is_accepted,
+    };
+    match is_accepted {
       Some(true) => self.type_of(scope, truthy),
       Some(false) => self.type_of(block, falsy),
       None => {
@@ -1479,12 +1500,15 @@ impl<'a> Symbols<'a> {
     for index in self.expand(index) {
       types.push(match &index {
         Type::Literal(value, _) if let Some(name) = value.name() => {
-          let types = object
-            .members()
-            .iter()
-            .map(|object| self.keyed_member(object, &name, &index));
-          let types: Vec<_> = types.collect();
-          Type::union(types)
+          let element = self.element_after_tuples(object, &name);
+          element.unwrap_or_else(|| {
+            let types = object
+              .members()
+              .iter()
+              .map(|object| self.keyed_member(object, &name, &index));
+            let types: Vec<_> = types.collect();
+            Type::union(types)
+          })
         }
         Type::Literal(value, _) if value.is_number() => self.indexed_type(object, &Type::Number),
         Type::Number | Type::String | Type::Symbol | Type::Template(_) => self.indexed_type(object, &index),
@@ -1768,6 +1792,10 @@ impl<'a> Symbols<'a> {
         let expected = args.get(1).cloned().flatten()?;
         let mut types = vec![];
         for ty in self.expand(&first?) {
+          // Only the type argument decides, not the constraint.
+          if ty.as_parameter().is_some() {
+            return None;
+          }
           // Nothing is left if the condition always holds, or never does.
           let is_always = matches!(expected, Type::Any | Type::Unknown);
           if ty.is_any() && (name == "Exclude" && is_always || name == "Extract" && expected.is_never()) {
@@ -1938,7 +1966,9 @@ impl<'a> Symbols<'a> {
           self.nested(|symbols| symbols.awaited_type(result))
         }
         // After a guard, a type parameter can be `T & {}`.
-        Type::Branded(plain, _) if plain.as_parameter().is_some() => Some(self.waiting_awaited(ty)),
+        Type::Branded(plain, _) if plain.as_parameter().is_some() => {
+          Some(self.waiting_value(WaitingValue::Awaited(ty.clone())))
+        }
         Type::Branded(..) | Type::Function(_) | Type::Global(_) | Type::Library(_) | Type::Object(_) => {
           let scope = match ty {
             Type::Branded(_, scope) => *scope,
@@ -1959,8 +1989,8 @@ impl<'a> Symbols<'a> {
             Property::Unknown => None,
           }
         }
-        Type::Parameter(_) | Type::Limited(..) => Some(self.waiting_awaited(ty)),
-        Type::Waiting(index) if let WaitingType::Awaited(_) = &self.inference.waiting[*index] => Some(ty.clone()),
+        Type::Parameter(_) | Type::Limited(..) => Some(self.waiting_value(WaitingValue::Awaited(ty.clone()))),
+        ty if let Some(WaitingValue::Awaited(_)) = self.waited_value(ty) => Some(ty.clone()),
         Type::Opaque(_) | Type::Other | Type::Waiting(_) => None,
         ty => Some(ty.clone()),
       });
@@ -1978,7 +2008,7 @@ impl<'a> Symbols<'a> {
       .map(|ty| match ty {
         ty if ty.as_parameter().is_some() => Some(ty.clone()),
         // The value of `await v` with a type parameter for `v` has the type of `v` again.
-        Type::Waiting(index) if let WaitingType::Awaited(ty) = &self.inference.waiting[*index] => Some(ty.clone()),
+        ty if let Some(WaitingValue::Awaited(ty)) = self.waited_value(ty) => Some(ty),
         Type::Library(library) if matches!(library.name.as_str(), "Promise" | "PromiseLike") => {
           let result = library.args.first()?.as_ref()?;
           self.nested(|symbols| symbols.awaited_result(result))

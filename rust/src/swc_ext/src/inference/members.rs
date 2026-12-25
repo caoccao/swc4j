@@ -27,7 +27,7 @@ use swc_ecma_utils::find_pat_ids;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::builder::{Builder, Declaration};
-use super::declarations::{FunctionBody, Names, TypeName};
+use super::declarations::{FunctionBody, Names};
 use super::flow::NestedFunction;
 use crate::symbols::Symbols;
 
@@ -111,9 +111,8 @@ impl<'a> Symbols<'a> {
         };
         block = self.receiver_scope(block, receiver);
       }
-      for param in params.iter().flat_map(|params| &params.params) {
-        let name = TypeName::Parameter(block, param.constraint.as_deref());
-        self.inference.type_names.entry(param.name.to_id()).or_insert(name);
+      if let Some(params) = params {
+        self.type_parameters(block, params);
       }
       self.read_function(block, body);
     }
