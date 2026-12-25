@@ -341,7 +341,8 @@ impl<'a> Symbols<'a> {
   ) -> Option<Type> {
     let Some(ty) = ty else {
       // Only a string or a union with this value can be compared to it. Anything can be compared to null.
-      return value.filter(|value| holds && value.is_unit() && !value.is_nullish());
+      // With `==`, a value of the type `unknown` keeps this type.
+      return value.filter(|value| holds && is_strict && value.is_unit() && !value.is_nullish());
     };
     if ty.is_any() || ty.is_never() {
       return Some(ty);
@@ -637,9 +638,8 @@ impl<'a> Symbols<'a> {
   /// The members of a type that belong to another type, or that do not. `is_derived` tells that `instanceof` tests the
   /// class of a value, and not its members.
   pub(super) fn narrow_to(&mut self, ty: Option<Type>, expected: Type, holds: bool, is_derived: bool) -> Option<Type> {
-    let Some(ty) = ty else {
-      return holds.then_some(expected);
-    };
+    // A value of an unknown type can have a type with fewer values than the one of the guard.
+    let ty = ty?;
     if ty.members().iter().any(|ty| matches!(ty, Type::Conflict(_))) {
       return self.narrow_conflicts(ty, expected, holds, is_derived);
     }

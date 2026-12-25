@@ -27,7 +27,9 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::calls::uses_any;
 use super::contexts::Call;
-use super::declarations::{Kind, Names, Parameter, Property, Relation, Shape, Signature, pattern_annotation};
+use super::declarations::{
+  FunctionBody, Kind, Names, Parameter, Property, Relation, Shape, Signature, SignatureOrigin, pattern_annotation,
+};
 use super::expressions::Context;
 use super::flow::address;
 use super::lists::{Element, ElementKind, Part};
@@ -76,6 +78,15 @@ pub(super) struct CallSite<'a> {
   /// Whether the result is an object of a class, which is never a type parameter itself.
   pub is_instance: bool,
   pub is_new: bool,
+  /// Whether TypeScript reads functions without types together with the other arguments, because an overload before this one
+  /// already gave them types.
+  pub is_ordered: bool,
+  /// Whether this is one of several overloads that TypeScript tries.
+  pub is_overload: bool,
+  /// Whether the place for the result has a type that is not known. It can ask for literal types.
+  pub is_unclear: bool,
+  /// The function in the skipped argument that something asks for.
+  pub open_function: Option<usize>,
   /// The type of the place for the result, if there is one.
   pub result: Option<Type>,
   /// The arguments of the class that this place asks for.
@@ -103,6 +114,10 @@ impl<'a> CallSite<'a> {
       callee: None,
       is_instance: false,
       is_new: false,
+      is_ordered: false,
+      is_overload: false,
+      is_unclear: false,
+      open_function: None,
       result,
       result_args: None,
       open_args: None,
@@ -209,6 +224,10 @@ impl<'a> Symbols<'a> {
       [function] => return self.specialized(site, *function),
       functions => self.sorted_overloads(functions),
     };
+    let site = &CallSite {
+      is_overload: true,
+      ..site.clone()
+    };
     let is_open = |arg: &Argument| matches!(arg, Argument::Expr(expr) if is_context_sensitive(expr));
     let mut skips = site.args.iter().any(is_open);
     self.with_arguments_of_call(|symbols| {
@@ -233,21 +252,44 @@ impl<'a> Symbols<'a> {
     let mut result: Option<Type> = None;
     for function in functions {
       let signature = self.inference.functions[*function].clone();
-      if !accepts_type_arguments(&signature, site.type_args.as_deref())
-        || signature.type_params.is_none()
-          && (self.accepts_count(site, &signature) == Some(false)
-            || self.accepts_arguments(site, &signature, Relation::Assignable, false) == Some(false))
-      {
+      if !accepts_type_arguments(&signature, site.type_args.as_deref()) {
         continue;
       }
       let selection = self.specialized(site, *function)?;
-      let ty = self.selected_result(site, selection)?;
-      if result.as_ref().is_some_and(|known| !known.is_same(&ty)) {
-        return None;
+      let applied = Signature {
+        block: selection.scope,
+        type_params: None,
+        ..signature
+      };
+      if self.accepts_count(site, &applied) == Some(false)
+        || self.accepts_arguments(site, &applied, Relation::Assignable, false) == Some(false)
+      {
+        continue;
       }
-      result = Some(ty);
+      let ty = self.selected_result(site, selection)?;
+      result = Some(match result {
+        Some(known) if self.has_same_result(&known, &ty) => known,
+        Some(_) => return None,
+        None => ty,
+      });
     }
     result
+  }
+
+  /// Whether two signatures have the same result. Neither of them has to know the elements of a list.
+  fn has_same_result(&mut self, first: &Type, second: &Type) -> bool {
+    let array = |ty: &Type| match ty.plain() {
+      Type::Object(scope) => {
+        let shape = self.inference.shapes.get(scope)?;
+        let element = shape.element.clone().filter(|_| shape.kind == Kind::Array)?;
+        Some((element, shape.is_readonly))
+      }
+      _ => None,
+    };
+    match [first, second].map(array) {
+      [Some((None, first)), Some((None, second))] => first == second,
+      _ => self.is_identical(first, second) == Some(true),
+    }
   }
 
   /// A signature with the type arguments of a call.
@@ -267,17 +309,10 @@ impl<'a> Symbols<'a> {
     Some(Selection { function, scope })
   }
 
-  /// The result of a generic function that something calls with values of these types.
-  pub(super) fn context_result(&mut self, function: usize, block: usize, args: &[Option<Type>]) -> Option<Type> {
-    let site = CallSite::with_types(block, args.iter().cloned().map(Argument::Element).collect(), None);
-    let selection = self.specialized(&site, function)?;
-    self.selected_result(&site, selection)
-  }
-
   /// The selection of an overload if it accepts the arguments. The outer option is none if that is not known. TypeScript
   /// reads the functions that get their types from the call for the first overload that accepts the other arguments, and
   /// they keep these types.
-  fn overload(
+  pub(super) fn overload(
     &mut self,
     site: &CallSite<'a>,
     function: usize,
@@ -337,6 +372,7 @@ impl<'a> Symbols<'a> {
             (Skipped::None, true) => Skipped::All,
             (skipped, _) => skipped,
           },
+          is_ordered: site.skipped == Skipped::None && !*skips,
           ..site.clone()
         };
         let args = self.infer_arguments(&site, &signature, type_params);
@@ -433,7 +469,7 @@ impl<'a> Symbols<'a> {
         None => is_known = false,
       }
     }
-    let lists = self.rest_union(signature);
+    let lists = self.rest_list(signature);
     let params = self.arguments(signature)?;
     let count = if lists.is_some() {
       signature.params.len() - 1
@@ -458,7 +494,19 @@ impl<'a> Symbols<'a> {
             None => break,
           }
         }
+        // A type parameter that takes the function itself does not ask for one.
+        let address = match expr.unwrap_parens() {
+          Expr::Arrow(arrow) => FunctionBody::Arrow(arrow).address(),
+          Expr::Fn(function) => FunctionBody::Function(&function.function).address(),
+          _ => 0,
+        };
+        let annotation = signature.params.get(index).and_then(|param| param.annotation);
+        let is_free = annotation.is_some_and(|annotation| self.is_free_parameter(annotation));
         let expects_function = expected.members().iter().map(|ty| match ty.plain() {
+          Type::Function(function) if is_free => {
+            let body = self.inference.functions[*function].body;
+            Some(body.is_none_or(|body| body.address() != address))
+          }
           Type::Function(_) => Some(true),
           Type::Library(_) | Type::Object(_) => {
             let signatures = self.signatures_of(ty, SignatureKind::Call);
@@ -477,7 +525,14 @@ impl<'a> Symbols<'a> {
         continue;
       }
       let is_accepted = match params.at(index) {
-        Some(Some(expected)) => self.accepts_argument(site.block, arg, &expected, relation, skips),
+        Some(Some(expected)) => {
+          if let Argument::Expr(expr) = arg
+            && site.is_overload
+          {
+            self.ask_places(site.block, expr, Some(&expected), &[]);
+          }
+          self.accepts_argument(site.block, arg, &expected, relation, skips)
+        }
         Some(None) => None,
         // Only the last list can have more elements than there are parameters.
         None => break,
@@ -491,12 +546,33 @@ impl<'a> Symbols<'a> {
     if let Some(lists) = lists {
       // One of several lists of parameters has to accept all remaining arguments.
       let mut parts = vec![];
-      for arg in site.args.iter().skip(count) {
+      let length = site.args.len().saturating_sub(count);
+      let is_known_length = !site.args.iter().any(|arg| matches!(arg, Argument::List(_)));
+      for (index, arg) in site.args.iter().skip(count).enumerate() {
         parts.push(match arg {
           Argument::Element(ty) => Part::Element(Element::new(ElementKind::Required, ty.clone())),
-          Argument::Expr(expr) if skips && is_context_sensitive(expr) => return None,
+          Argument::Expr(expr) if skips && is_context_sensitive(expr) => {
+            // Its own type is not known yet, but whether it can be one of the list.
+            let expected = self.expected_of_list(&lists, index, is_known_length.then_some(length))?;
+            let mut accepted = vec![];
+            for ty in expected.members() {
+              if self.accepts_open(site.block, expr, ty, relation)? {
+                accepted.push(Some(ty.clone()));
+              }
+            }
+            if accepted.is_empty() {
+              return Some(false);
+            }
+            Part::Element(Element::new(ElementKind::Required, Type::union(accepted)))
+          }
           Argument::Expr(expr) => {
-            let ty = self.argument_value(site.block, expr, Some(Some(lists.clone())));
+            let expected = self.expected_of_list(&lists, index, is_known_length.then_some(length));
+            let ty = self.argument_value(site.block, expr, Some(expected.clone()));
+            let ty = match (ty, expected) {
+              (Some(ty), Some(expected)) if self.is_literal_of(&ty, &expected) => Some(ty.fix()),
+              (ty, Some(_)) => ty.map(Type::widen),
+              (ty, None) => ty.filter(|ty| !ty.is_unit()),
+            };
             Part::Element(Element::new(ElementKind::Required, ty))
           }
           Argument::List(ty) => Part::Spread(ty.clone()?),
@@ -506,8 +582,77 @@ impl<'a> Symbols<'a> {
       if !self.is_related(relation, &list, &lists)? {
         return Some(false);
       }
+      // The list has the literals of the arguments.
+      if let Type::Object(scope) = &list
+        && !skips
+        && let Some(shape) = self.inference.shapes.get_mut(scope)
+      {
+        shape.is_literal = true;
+        match self.has_excess(&list, &lists, relation) {
+          Some(true) => return Some(false),
+          Some(false) => {}
+          None => is_known = false,
+        }
+      }
     }
     is_known.then_some(true)
+  }
+
+  /// Whether the type parameters that can be a whole type do not have to be functions.
+  pub(super) fn is_free_parameter(&mut self, annotation: &TsType) -> bool {
+    match annotation {
+      TsType::TsParenthesizedType(ty) => self.is_free_parameter(&ty.type_ann),
+      TsType::TsTypeRef(TsTypeRef {
+        type_name: TsEntityName::Ident(id),
+        ..
+      }) => {
+        let constraint = self.constraint_or_unknown(&id.to_id());
+        let signatures = constraint.and_then(|ty| match ty {
+          Type::Unknown => Some(vec![]),
+          ty => self.signatures_of(&ty, SignatureKind::Call),
+        });
+        signatures.is_some_and(|signatures| signatures.is_empty())
+      }
+      TsType::TsUnionOrIntersectionType(ty) => {
+        let types = match ty {
+          TsUnionOrIntersectionType::TsIntersectionType(ty) => &ty.types,
+          TsUnionOrIntersectionType::TsUnionType(ty) => &ty.types,
+        };
+        types.iter().all(|ty| self.is_free_parameter(ty))
+      }
+      TsType::TsKeywordType(_) | TsType::TsLitType(_) | TsType::TsArrayType(_) => true,
+      TsType::TsTypeLit(ty) => ty.members.is_empty(),
+      _ => false,
+    }
+  }
+
+  /// The type that one of several lists has for the argument at a position. With the number of arguments, it can also be one
+  /// at the end of the list.
+  pub(super) fn expected_of_list(&mut self, lists: &Type, index: usize, length: Option<usize>) -> Option<Type> {
+    let mut types = vec![];
+    for list in lists.members() {
+      let Type::Object(scope) = list.plain() else {
+        types.push(self.expected_element(list, Some(index)));
+        continue;
+      };
+      let elements = self.list_elements(*scope)?;
+      let start = elements
+        .iter()
+        .take_while(|element| element.kind != ElementKind::Rest)
+        .count();
+      let end = elements.len().saturating_sub(start + 1);
+      let position = match length.map(|length| length - index) {
+        _ if index < start => Some(index),
+        Some(left) if start < elements.len() && left <= end => Some(elements.len() - left),
+        _ if start < elements.len() => Some(start),
+        _ => None,
+      };
+      types.extend(position.map(|position| elements[position].ty.clone()));
+    }
+    if types.is_empty() {
+      return Some(Type::Unknown);
+    }
+    Type::union(types)
   }
 
   fn accepts_receiver(&mut self, site: &CallSite<'a>, expected: Option<Type>, relation: Relation) -> Option<bool> {
@@ -549,6 +694,99 @@ impl<'a> Symbols<'a> {
     self
       .has_excess(&value, expected, relation)
       .map(|has_excess| !has_excess)
+  }
+
+  /// TypeScript asks the place of a function only once what it says about the result, in the first overload that looks at the
+  /// argument. If this one does not expect a function, no later one tells anything. Without any overload that needs the
+  /// result, the selected one does. The type parameters can already have arguments.
+  pub(super) fn ask_places(
+    &mut self,
+    block: usize,
+    expr: &'a Expr,
+    expected: Option<&Type>,
+    args: &[(Id, Option<Type>)],
+  ) {
+    let body = match expr.unwrap_parens() {
+      Expr::Array(array) => {
+        for (index, element) in array.elems.iter().enumerate() {
+          let Some(ExprOrSpread { spread: None, expr }) = element else {
+            return;
+          };
+          let expected = expected.and_then(|ty| self.expected_element(ty, Some(index)));
+          self.ask_places(block, expr, expected.as_ref(), args);
+        }
+        return;
+      }
+      Expr::Arrow(arrow) if arrow.type_params.is_none() && !is_sensitive_arrow(arrow) => FunctionBody::Arrow(arrow),
+      Expr::Fn(function) if function.function.type_params.is_none() && !is_sensitive_function(&function.function) => {
+        FunctionBody::Function(&function.function)
+      }
+      Expr::Object(object) => {
+        for prop in &object.props {
+          if let PropOrSpread::Prop(prop) = prop
+            && let Prop::KeyValue(pair) = &**prop
+            && let Names::Known(name) = self.object_key(block, &pair.key)
+          {
+            let expected = expected.and_then(|ty| self.expected_member(ty, &name));
+            self.ask_places(block, &pair.value, expected.as_ref(), args);
+          }
+        }
+        return;
+      }
+      _ => return,
+    };
+    let address = body.address();
+    if body.return_type().is_some() || self.inference.compared_functions.contains_key(&address) {
+      return;
+    }
+    let mut functions: Vec<usize> = vec![];
+    for ty in expected.map_or(&[][..], Type::members) {
+      let ty = match ty.as_parameter() {
+        Some(id) => match args.iter().find(|(name, _)| name == id) {
+          Some((_, Some(ty))) => ty.clone(),
+          Some((_, None)) => return,
+          None => continue,
+        },
+        None => ty.clone(),
+      };
+      if ty.is_any() || ty == Type::Unknown {
+        continue;
+      }
+      let Some(signatures) = self.signatures_of(&ty, SignatureKind::Call) else {
+        return;
+      };
+      match signatures.as_slice() {
+        [] => {}
+        [function] => functions.push(*function),
+        // TypeScript finds no signature in an overloaded type.
+        _ => {
+          functions.clear();
+          break;
+        }
+      }
+    }
+    let is_own = |symbols: &Self, function: &usize| {
+      let body = symbols.inference.functions[*function].body;
+      body.is_some_and(|body| body.address() == address)
+    };
+    if functions.iter().any(|function| is_own(self, function)) {
+      // The type argument is this function, so that nothing needs the result.
+      return;
+    }
+    if functions.is_empty() {
+      self.inference.asked_functions.insert(address);
+      return;
+    }
+    let mut results = vec![];
+    for function in functions {
+      self.mark_compared_function(function, None);
+      let Some(ty) = self.return_type(function) else { return };
+      results.push(Some(ty));
+    }
+    let is_asked = self.inference.asked_functions.contains(&address);
+    let result =
+      Type::union(results).filter(|ty| !is_asked && !ty.is_any() && *ty != Type::Unknown && !ty.is_undefined());
+    self.inference.compared_functions.insert(address, result);
   }
 
   /// Whether a type accepts a function, or an object with one, whose own type is not known yet.
@@ -663,15 +901,36 @@ impl<'a> Symbols<'a> {
     result
   }
 
-  /// TypeScript tries the overloads with literal types first.
+  /// The order in which TypeScript tries the overloads. The ones of the last declaration of an interface come first, and
+  /// before them the ones with a literal type for a parameter.
   fn sorted_overloads(&self, functions: &[usize]) -> Vec<usize> {
-    let has_literal = |function: &usize| {
-      let mut params = self.inference.functions[*function].params.iter();
-      params.any(|param| param.annotation.is_some_and(is_literal_annotation))
-    };
-    let mut functions = functions.to_vec();
-    functions.sort_by_key(|function| !has_literal(function));
-    functions
+    let mut sorted = Vec::with_capacity(functions.len());
+    let mut last: Option<&SignatureOrigin> = None;
+    // The number of overloads with literal types, and the first position for the other ones of the current interface.
+    let (mut literals, mut start) = (0, 0);
+    let mut position = 0;
+    for function in functions {
+      let signature = &self.inference.functions[*function];
+      let declaration = &signature.declaration;
+      position = match last {
+        Some(last) if last.list == declaration.list => position + 1,
+        Some(last) if !last.is_merged_with(declaration) => {
+          start = sorted.len();
+          start
+        }
+        _ => start,
+      };
+      last = Some(declaration);
+      let mut params = signature.params.iter();
+      if params.any(|param| param.annotation.is_some_and(is_literal_annotation)) {
+        sorted.insert(literals, *function);
+        literals += 1;
+        start += 1;
+      } else {
+        sorted.insert(position, *function);
+      }
+    }
+    sorted
   }
 }
 
@@ -758,15 +1017,7 @@ pub(super) fn is_context_sensitive(expr: &Expr) -> bool {
       .iter()
       .flatten()
       .any(|element| element.spread.is_none() && is_context_sensitive(&element.expr)),
-    Expr::Arrow(arrow) => {
-      arrow.type_params.is_none()
-        && (arrow.params.iter().any(|pat| pattern_annotation(pat).is_none())
-          || arrow.return_type.is_none()
-            && match &*arrow.body {
-              ArrowFunctionBody::Expr(expr) => is_context_sensitive(expr),
-              ArrowFunctionBody::FunctionBody(body) => has_sensitive_return(&body.stmts),
-            })
-    }
+    Expr::Arrow(arrow) => is_sensitive_arrow(arrow),
     Expr::Bin(BinExpr {
       op: BinaryOp::LogicalOr | BinaryOp::NullishCoalescing,
       left,
@@ -788,8 +1039,18 @@ pub(super) fn is_context_sensitive(expr: &Expr) -> bool {
   }
 }
 
+pub(super) fn is_sensitive_arrow(arrow: &ArrowExpr) -> bool {
+  arrow.type_params.is_none()
+    && (arrow.params.iter().any(|pat| pattern_annotation(pat).is_none())
+      || arrow.return_type.is_none()
+        && match &*arrow.body {
+          ArrowFunctionBody::Expr(expr) => is_context_sensitive(expr),
+          ArrowFunctionBody::FunctionBody(body) => has_sensitive_return(&body.stmts),
+        })
+}
+
 /// The same for a function with a `this` of its own, whose type also depends on the place without a parameter for it.
-fn is_sensitive_function(function: &Function) -> bool {
+pub(super) fn is_sensitive_function(function: &Function) -> bool {
   let is_open = |param: &Param| pattern_annotation(&param.pat).is_none();
   function.type_params.is_none()
     && (function.this_param.is_none()

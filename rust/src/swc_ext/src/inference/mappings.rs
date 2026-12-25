@@ -20,8 +20,8 @@
 use swc_ecma_ast::*;
 
 use super::annotations::{key_operand, type_name};
-use super::calls::stand_in;
-use super::candidates::Candidates;
+use super::arguments::stand_in;
+use super::candidates::{Candidates, is_nullish};
 use super::declarations::{Field, Shape};
 use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
@@ -37,6 +37,8 @@ pub(super) struct Mapping<'a> {
   pub parameter: Id,
   /// The type of the values and its scope, unless they are the ones of the object. The name stands for the type of one value.
   template: Option<(usize, &'a TsType, Id)>,
+  /// The name of the object in the template.
+  object: Option<Id>,
 }
 
 impl<'a> Symbols<'a> {
@@ -67,11 +69,20 @@ impl<'a> Symbols<'a> {
         Some(Mapping {
           adds_optional: is_added(mapped.optional),
           adds_readonly: is_added(mapped.readonly),
+          object: type_name(object),
           parameter,
           template: Some((block, mapped.type_ann.as_deref()?, key)),
         })
       }
       TsType::TsParenthesizedType(ty) => self.mapping_of(scope, &ty.type_ann, names),
+      TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
+        // `null` and `undefined` do not change what the other type says.
+        let mut others = union.types.iter().filter(|ty| !is_nullish(ty));
+        match (others.next(), others.next()) {
+          (Some(ty), None) => self.mapping_of(scope, ty, names),
+          _ => None,
+        }
+      }
       TsType::TsTypeRef(reference) => {
         let args = &reference.type_params.as_ref()?.params;
         if let Some((parent, alias)) = self.type_alias(scope, &reference.type_name) {
@@ -92,6 +103,7 @@ impl<'a> Symbols<'a> {
         Some(Mapping {
           adds_optional: name.sym == "Partial",
           adds_readonly: name.sym == "Readonly",
+          object: None,
           parameter: self.parameter_named(scope, object, names)?,
           template: None,
         })
@@ -105,6 +117,58 @@ impl<'a> Symbols<'a> {
       Type::Parameter(name) if names.contains(&name) => Some(name),
       _ => None,
     }
+  }
+
+  /// What a parameter such as `{ [K in keyof T]: (value: number) => T[K] }` asks of the functions in an argument. The scope has
+  /// the type arguments of the call, but nothing is known about `T`. For the result of a function, a value such as `T[K]` is a
+  /// type parameter of its own, about which the function decides.
+  pub(super) fn mapped_place(
+    &mut self,
+    block: usize,
+    scope: usize,
+    annotation: &'a TsType,
+    type_params: &'a TsTypeParamDecl,
+    is_result: bool,
+  ) -> Option<Type> {
+    let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
+    let own = self.parameter_scope(block, type_params);
+    let parameter = self.mapping_of(own, annotation, &names)?.parameter;
+    let args: Vec<_> = names
+      .iter()
+      .map(|name| {
+        if *name == parameter {
+          Some(Type::Parameter(name.clone()))
+        } else {
+          self.type_argument(scope, name).flatten()
+        }
+      })
+      .collect();
+    let scope = self.apply(block, type_params, &args);
+    let mapping = self.mapping_of(scope, annotation, &names)?;
+    let value = if is_result {
+      Type::Parameter(parameter)
+    } else {
+      Type::Unknown
+    };
+    let ty = match mapping.template {
+      Some((scope, template, _)) => {
+        let values = self.shape(Shape {
+          indexes: Indexes::of_strings(Field::Known(Some(value))),
+          ..Shape::object()
+        });
+        let scope = self.type_scope(scope);
+        self.bind_type(scope, mapping.object?, Some(values));
+        self.type_of(scope, template)
+      }
+      None if is_result => Some(value),
+      None => return None,
+    };
+    let object = self.shape(Shape {
+      indexes: Indexes::of_strings(Field::Known(ty.clone())),
+      ..Shape::object()
+    });
+    let list = self.shape(Shape::array(ty));
+    Type::union([Some(object), Some(list)])
   }
 
   /// The type of the place for a value of a mapped type. `expected` is the type with the constraint of the type parameter.
@@ -147,10 +211,16 @@ impl<'a> Symbols<'a> {
   /// the value tells nothing.
   pub(super) fn unmapped(&mut self, ty: &Type, mapping: &Mapping<'a>) -> Option<Option<Type>> {
     let scope = match ty.plain() {
-      Type::Any | Type::Function(_) | Type::NonPrimitive | Type::Unknown => return Some(None),
+      Type::Any | Type::Function(_) | Type::Method(..) | Type::NonPrimitive | Type::Unknown => return Some(None),
       ty if ty.is_nullish() => return Some(None),
       Type::Object(scope) => *scope,
-      _ => return None,
+      // A primitive value has the members of its interface.
+      ty => self.object_of(ty)?,
+    };
+    // The members of a map or a set are the ones that the library declares.
+    let scope = match self.collection_type(&Type::Object(scope)) {
+      Some(library) if !self.inference.shapes.get(&scope)?.is_list() => self.library_object(&library)?,
+      _ => scope,
     };
     let shape = self.inference.shapes.get(&scope)?;
     if shape.is_list() {
@@ -211,7 +281,7 @@ impl<'a> Symbols<'a> {
     }
     let mut found = Candidates::new(vec![name.clone()], true);
     self.infer(*scope, template, Some(&ty), false, &mut found);
-    let candidates = found.take(name);
+    let candidates = found.best(name);
     if candidates.is_empty() {
       return Some(Type::Unknown);
     }

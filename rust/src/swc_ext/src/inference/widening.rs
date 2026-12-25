@@ -17,9 +17,11 @@
 
 //! What TypeScript does with the types of literals before a declaration, a function or a call gets them.
 
+use std::collections::BTreeMap;
+
 use swc_atoms::Atom;
 
-use super::calls::is_key_type;
+use super::arguments::is_key_type;
 use super::declarations::{Field, Relation};
 use super::types::{Literal, Type};
 use crate::symbols::Symbols;
@@ -221,52 +223,71 @@ impl<'a> Symbols<'a> {
   }
 
   /// Remember the functions in these types that TypeScript compares with each other, e.g. for `[() => 1, () => 2]`. In the
-  /// arguments of a call, an earlier function also tells what a later one is for, e.g. for `f(() => 1, () => 2)`.
+  /// arguments of a call, the first function also tells what a later one is for, e.g. for `f(() => 1, () => 2)`.
   pub(super) fn mark_compared(&mut self, types: &[Type], is_call: bool) {
-    for (index, source) in types.iter().enumerate() {
-      for target in &types[index + 1..] {
-        self.mark_compared_members(source, target, is_call);
+    let mut first: Vec<usize> = vec![];
+    let mut result = None;
+    let mut is_marked = false;
+    for ty in types {
+      let functions = ty.members().iter().filter_map(|ty| match ty {
+        Type::Function(function) => Some(*function),
+        _ => None,
+      });
+      let functions: Vec<_> = functions.collect();
+      if functions.is_empty() {
+        continue;
       }
+      if first.is_empty() {
+        first = functions;
+        continue;
+      }
+      if !is_marked {
+        is_marked = true;
+        for function in &first {
+          self.mark_compared_function(*function, None);
+        }
+        result = if is_call { self.return_type(first[0]) } else { None };
+      }
+      for function in functions {
+        self.mark_compared_function(function, result.clone());
+      }
+    }
+    // The members of literals with the same name belong together, and so do the elements of arrays.
+    let mut members: BTreeMap<Option<Atom>, Vec<Type>> = BTreeMap::new();
+    for ty in types.iter().flat_map(|ty| ty.members()) {
+      let Some(shape) = self
+        .literal_scope(ty)
+        .and_then(|scope| self.inference.shapes.get(&scope))
+      else {
+        continue;
+      };
+      if shape.is_list() {
+        if let Some(Some(ty)) = &shape.element {
+          members.entry(None).or_default().push(ty.clone());
+        }
+        continue;
+      }
+      for (name, field) in &shape.names {
+        if let Field::Known(Some(ty)) = field {
+          members.entry(Some(name.clone())).or_default().push(ty.clone());
+        }
+      }
+    }
+    for types in members.into_values().filter(|types| types.len() > 1) {
+      self.nested(|symbols| {
+        symbols.mark_compared(&types, is_call);
+        Some(())
+      });
     }
   }
 
-  fn mark_compared_members(&mut self, first: &Type, second: &Type, is_call: bool) {
-    for first in first.members() {
-      for second in second.members() {
-        self.nested(|symbols| symbols.mark_compared_pair(first, second, is_call));
-      }
-    }
-  }
-
-  fn mark_compared_pair(&mut self, first: &Type, second: &Type, is_call: bool) -> Option<()> {
-    if let (Type::Function(first), Type::Function(second)) = (first, second) {
-      self.mark_compared_function(*first, None);
-      let result = if is_call { self.return_type(*first) } else { None };
-      self.mark_compared_function(*second, result);
-      return Some(());
-    }
-    let (first, second) = (self.literal_scope(first)?, self.literal_scope(second)?);
-    let (first, second) = (self.inference.shapes.get(&first)?, self.inference.shapes.get(&second)?);
-    let mut pairs = vec![];
-    if first.is_list() && second.is_list() {
-      pairs.push((first.element.clone()??, second.element.clone()??));
-    }
-    for (name, field) in &first.names {
-      if let (Field::Known(Some(first)), Some(Field::Known(Some(second)))) = (field, second.names.get(name)) {
-        pairs.push((first.clone(), second.clone()));
-      }
-    }
-    for (first, second) in pairs {
-      self.mark_compared_members(&first, &second, is_call);
-    }
-    Some(())
-  }
-
-  fn mark_compared_function(&mut self, function: usize, result: Option<Type>) {
+  pub(super) fn mark_compared_function(&mut self, function: usize, result: Option<Type>) {
     let signature = &self.inference.functions[function];
     if signature.annotation.is_none()
       && let Some(body) = signature.body
     {
+      let is_asked = self.inference.asked_functions.contains(&body.address());
+      let result = result.filter(|_| !is_asked);
       self
         .inference
         .compared_functions

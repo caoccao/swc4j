@@ -38,10 +38,12 @@ type DecoratorMetadata = DecoratorMetadataObject | undefined
 type DecoratorMetadataObject = Record<PropertyKey, unknown> & object
 type IteratorResult<T, R = any> = IteratorYieldResult<T> | IteratorReturnResult<R>
 type MethodDecorator = <T>(a: Object, b: string | symbol, c: TypedPropertyDescriptor<T>) => void | TypedPropertyDescriptor<T>
+type OmitThisParameter<F> = unknown extends ThisParameterType<F> ? F : F extends (...a: infer A) => infer R ? (...a: A) => R : F
 type ParameterDecorator = (a: Object, b: string | symbol | undefined, c: number) => void
 type PromiseConstructorLike = new <T>(a: (a: (a: T | PromiseLike<T>) => void, b: (a?: any) => void) => void) => PromiseLike<T>
 type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult
 type PropertyDecorator = (a: Object, b: string | symbol) => void
+type ThisParameterType<F> = F extends (this: infer A, ...b: never) => any ? A : unknown
 type WeakKey = object
 
 globalThis

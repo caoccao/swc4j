@@ -1,0 +1,1527 @@
+/*
+* Copyright (c) 2026. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+
+//! Infers the type arguments of a call from its arguments.
+//!
+//! TypeScript reads the arguments twice. The first time, it skips generic functions and the functions whose parameters get
+//! their types from the call. The second time, it only reads these, one after the other. Such a function needs the types of
+//! its parameters, which fixes the type parameters in them. No later argument can change these anymore, not even the result
+//! of the function itself.
+
+use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
+
+use super::annotations::{checked_types, is_constraint, is_intersection, without_parens};
+use super::calls::{used_names, uses_any};
+use super::candidates::{Candidate, Candidates};
+use super::declarations::{FunctionBody, Names, OpenParameter, Relation, Signature, pattern_annotation};
+use super::lists::{Element, ElementKind, Part};
+use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
+use super::signatures::SignatureKind;
+use super::substitution::WaitingType;
+use super::types::{Literal, MAX_TYPES, Type};
+use crate::symbols::Symbols;
+
+/// What a call knows about a type parameter before it reads the arguments.
+struct TypeParameter {
+  /// The outer option is none without a constraint, and the inner one if it is not known.
+  constraint: Option<Option<Type>>,
+  /// The type parameter that is the constraint.
+  constraint_name: Option<Id>,
+  is_const: bool,
+  /// Whether it stands for keys, e.g. `K extends keyof T`, which keep their literal types.
+  is_key: bool,
+  /// Whether the result can be the type parameter itself, which keeps the literal types of the arguments.
+  is_result: bool,
+  name: Id,
+}
+
+/// The arguments of a call that belong to a parameter.
+#[derive(Clone, Copy)]
+struct ArgumentPlace<'a> {
+  /// The type of the parameter, or of an element of it after `...`.
+  annotation: &'a TsType,
+  index: usize,
+  /// Whether these are all arguments from the index on, for a parameter whose type is not an array.
+  is_list: bool,
+  param: usize,
+}
+
+/// A function in an object or an array literal.
+#[derive(Clone, Copy)]
+enum LiteralFunction<'a> {
+  Expr(&'a Expr),
+  Method(&'a Function),
+}
+
+/// What a call knows while it reads its arguments.
+struct CallInference<'s, 'a> {
+  /// The scope in which the type parameters stand for what the place of the result asks for.
+  expected_scope: usize,
+  found: Candidates,
+  names: Vec<Id>,
+  /// The scope in which they stand for themselves.
+  own_scope: usize,
+  params: Vec<TypeParameter>,
+  /// What the place of the result says about them.
+  results: Candidates,
+  signature: &'s Signature<'a>,
+  site: &'s CallSite<'a>,
+  /// The functions in the current literal that already have a context, and the types of their places.
+  sites: Vec<(LiteralFunction<'a>, Type)>,
+  /// The scope in which they stand for something with their constraints.
+  stand_ins: usize,
+  type_params: &'a TsTypeParamDecl,
+  /// The type parameters for which the place of the result asks for something that is not known.
+  unclear: Vec<Id>,
+}
+
+impl<'a> CallInference<'_, 'a> {
+  fn arg(&self, index: usize) -> Option<Argument<'a>> {
+    self.site.args.get(index).cloned()
+  }
+}
+
+impl<'a> Symbols<'a> {
+  pub(super) fn is_open_parameter(&self, name: &Id) -> bool {
+    self.inference.open_params.iter().any(|open| open.name == *name)
+  }
+
+  /// The types that the place for the result asks of the type parameters if no argument tells them.
+  fn expected_results(
+    &mut self,
+    site: &CallSite<'a>,
+    signature: &Signature<'a>,
+    parameters: usize,
+    names: &[Id],
+  ) -> Option<Candidates> {
+    if let Some(args) = &site.open_args {
+      let mut found = Candidates::new(names.to_vec(), true);
+      for (name, ty) in names.iter().zip(args) {
+        found.add_known(name, ty.clone());
+      }
+      found.remove_never();
+      return Some(found);
+    }
+    let result = site.result.as_ref()?;
+    let open = self.parameters_of(result);
+    if !open.iter().any(|name| self.is_open_parameter(name)) {
+      return None;
+    }
+    let mut found = Candidates::new(names.to_vec(), true);
+    if let Some(annotation) = signature.annotation
+      && !annotation.is_ts_type_predicate()
+      && let Some(result) = self.without_open_parameters(result)
+      && !matches!(result, Type::Any | Type::Unknown)
+    {
+      self.infer(parameters, annotation, Some(&result), true, &mut found);
+      found.remove_never();
+    }
+    Some(found)
+  }
+
+  /// The type that the place for the result asks of a type parameter, e.g. `"a" | "b"` in `const s: Set<"a" | "b"> = new Set()`.
+  fn expected_arguments(
+    &mut self,
+    site: &CallSite<'a>,
+    signature: &Signature<'a>,
+    parameters: usize,
+    names: &[Id],
+  ) -> Candidates {
+    let mut found = Candidates::new(names.to_vec(), true);
+    if let Some(args) = &site.result_args {
+      for (name, ty) in names.iter().zip(args) {
+        found.add_known(name, ty.clone());
+      }
+    }
+    if let Some(annotation) = signature.annotation
+      && !annotation.is_ts_type_predicate()
+      && let Some(result) = &site.result
+      && let Some(result) = self.with_context_arguments(result)
+      && !matches!(result, Type::Any | Type::Unknown)
+    {
+      self.infer(parameters, annotation, Some(&result), true, &mut found);
+    }
+    found
+  }
+
+  /// The type arguments that follow from the arguments of a call.
+  pub(super) fn infer_arguments(
+    &mut self,
+    site: &CallSite<'a>,
+    signature: &Signature<'a>,
+    type_params: &'a TsTypeParamDecl,
+  ) -> Vec<Option<Type>> {
+    let scope = signature.block;
+    let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
+    for param in &type_params.params {
+      let constraint = (scope, param.constraint.as_deref());
+      self.inference.call_constraints.insert(param.name.to_id(), constraint);
+    }
+    let parameters = self.parameter_scope(scope, type_params);
+    let mut params = vec![];
+    for (param, name) in type_params.params.iter().zip(&names) {
+      let constraint = param.constraint.as_deref().map(|ty| self.type_of(scope, ty));
+      if param.is_const {
+        let is_mutable = constraint
+          .iter()
+          .flatten()
+          .any(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+        self.inference.const_params.insert(name.clone(), is_mutable);
+      }
+      let constraint_name = match param.constraint.as_deref().map(without_parens) {
+        Some(TsType::TsTypeRef(TsTypeRef {
+          type_name: TsEntityName::Ident(name),
+          type_params: None,
+          ..
+        })) => Some(name.to_id()).filter(|name| names.contains(name)),
+        _ => None,
+      };
+      params.push(TypeParameter {
+        constraint,
+        constraint_name,
+        is_const: param.is_const,
+        is_key: param.constraint.as_deref().is_some_and(is_key_type),
+        is_result: !site.is_instance && self.is_whole_result(parameters, signature, name),
+        name: name.clone(),
+      });
+    }
+    // The place for the result decides if no argument does, and it keeps the literal types that it names.
+    let mut results = self.expected_arguments(site, signature, parameters, &names);
+    let mut expected = vec![];
+    let mut has_result = false;
+    let mut unclear = vec![];
+    for param in &params {
+      let candidates = results.candidates(&param.name);
+      let ty = Type::union(candidates.iter().map(|candidate| candidate.ty.clone()));
+      let is_known = !candidates.is_empty() && !param.is_const;
+      has_result |= is_known;
+      let ty = match (ty, &param.constraint) {
+        (Some(ty), Some(Some(constraint))) if is_known => self.limited_argument(ty, None, constraint.clone()),
+        (ty, _) => ty,
+      };
+      let is_result = site.is_unclear
+        && signature
+          .annotation
+          .is_some_and(|ty| uses_any(ty, std::slice::from_ref(&param.name)));
+      if is_known && ty.is_none() || is_result {
+        unclear.push(param.name.clone());
+      }
+      expected.push(match ty {
+        Some(ty) if is_known => Some(ty),
+        _ => Some(Type::Parameter(param.name.clone())),
+      });
+    }
+    let expected_scope = if has_result {
+      self.apply(scope, type_params, &expected)
+    } else {
+      parameters
+    };
+    if let Some(known) = self.expected_results(site, signature, parameters, &names) {
+      results = known;
+    }
+    let outer = self.inference.open_params.len();
+    let places = names.iter().zip(expected).map(|(name, place)| OpenParameter {
+      call: outer,
+      context: None,
+      known: None,
+      name: name.clone(),
+      place: Some(place).filter(|ty| ty.as_ref().is_none_or(|ty| ty.as_parameter() != Some(name))),
+    });
+    self.inference.open_params.extend(places);
+    let mut found = Candidates::new(names.clone(), true);
+    let result = signature
+      .annotation
+      .and_then(|annotation| self.type_of(parameters, annotation));
+    found.returns_function = result.is_none_or(|ty| {
+      let signatures = |ty: &Type| match ty.plain() {
+        Type::Function(_) | Type::Library(_) | Type::Object(_) | Type::Waiting(_) => {
+          let signatures = [SignatureKind::Call, SignatureKind::Construct].map(|kind| self.signatures_of(ty, kind));
+          signatures
+            .iter()
+            .any(|signatures| signatures.as_ref().is_none_or(|signatures| !signatures.is_empty()))
+        }
+        _ => false,
+      };
+      ty.members().iter().any(signatures)
+    });
+    let stand_ins: Vec<_> = params
+      .iter()
+      .map(|param| match &param.constraint {
+        _ if param.is_const => Some(Type::Parameter(param.name.clone())),
+        _ if param.is_key => Some(Type::string("")),
+        Some(constraint) => stand_in(constraint.as_ref()?),
+        None => Some(Type::Unknown),
+      })
+      .collect();
+    let stand_ins = self.apply(scope, type_params, &stand_ins);
+    let mut call = CallInference {
+      expected_scope,
+      found,
+      names,
+      own_scope: parameters,
+      params,
+      results,
+      signature,
+      site,
+      sites: vec![],
+      stand_ins,
+      type_params,
+      unclear,
+    };
+    self.infer_from_arguments(&mut call);
+    self.inference.open_params.truncate(outer);
+    self.current_arguments(&call, &[])
+  }
+
+  /// The type arguments that the arguments so far tell. The given names are fixed now.
+  fn current_arguments(&mut self, call: &CallInference<'_, 'a>, fixed: &[Id]) -> Vec<Option<Type>> {
+    let mut known = vec![None; call.params.len()];
+    (0..call.params.len())
+      .map(|index| self.current_argument(call, index, fixed, &mut known))
+      .collect()
+  }
+
+  fn current_argument(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    index: usize,
+    fixed: &[Id],
+    known: &mut Vec<Option<Option<Type>>>,
+  ) -> Option<Type> {
+    if let Some(ty) = &known[index] {
+      return ty.clone();
+    }
+    let (param, decl) = (&call.params[index], &call.type_params.params[index]);
+    if let Some(ty) = call.found.fixed(&param.name) {
+      known[index] = Some(ty.clone());
+      return ty;
+    }
+    // The constraint can use the type parameter itself.
+    known[index] = Some(None);
+    let is_fixed = fixed.contains(&param.name);
+    let mut candidates = call.found.best(&param.name);
+    // The place for the result decides if no argument does.
+    let is_result = candidates.is_empty();
+    if is_result {
+      candidates = call.results.best(&param.name);
+    }
+    let ty = if !candidates.is_empty() {
+      let mut limited = vec![];
+      for other in call
+        .params
+        .iter()
+        .filter(|other| other.constraint_name.as_ref() == Some(&param.name))
+      {
+        limited.extend(call.found.best(&other.name));
+      }
+      self.inferred_type(param, candidates, limited, is_fixed)
+    } else if let Some(default) = decl.default.as_deref() {
+      // The default can use the arguments before it.
+      let args: Vec<_> = (0..index)
+        .map(|index| self.current_argument(call, index, fixed, known))
+        .collect();
+      let scope = self.apply(call.signature.block, call.type_params, &args);
+      self.type_of(scope, default).map(|ty| (ty, None))
+    } else {
+      known[index] = Some(Some(Type::Unknown));
+      let ty = match &param.constraint {
+        Some(_) => self.applied_constraint(call, index, fixed, known),
+        None => Some(Type::Unknown),
+      };
+      known[index] = Some(ty.clone());
+      return ty;
+    };
+    let ty = match ty {
+      Some((ty, fallback)) if decl.constraint.is_some() => {
+        known[index] = Some(Some(ty.clone()));
+        let constraint = self.applied_constraint(call, index, fixed, known);
+        constraint.and_then(|constraint| self.limited_argument(ty, fallback, constraint))
+      }
+      ty => ty.map(|(ty, _)| ty),
+    };
+    known[index] = Some(ty.clone());
+    ty
+  }
+
+  /// The constraint of a type parameter with the other type arguments.
+  fn applied_constraint(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    index: usize,
+    fixed: &[Id],
+    known: &mut Vec<Option<Option<Type>>>,
+  ) -> Option<Type> {
+    let constraint = call.type_params.params[index].constraint.as_deref()?;
+    let used = used_names(constraint, &call.names);
+    if used.is_empty() {
+      return self.type_of(call.signature.block, constraint);
+    }
+    let mut args = vec![None; call.names.len()];
+    for (index, name) in call.names.iter().enumerate() {
+      if used.contains(name) {
+        args[index] = Some(self.current_argument(call, index, fixed, known)?);
+      }
+    }
+    let scope = self.apply(call.signature.block, call.type_params, &args);
+    self.type_of(scope, constraint)
+  }
+
+  /// TypeScript takes the constraint if the inferred type does not belong to it.
+  fn limited_argument(&mut self, ty: Type, fallback: Option<Type>, constraint: Type) -> Option<Type> {
+    if ty.is_any() || self.is_assignable(&ty, &constraint)? {
+      return Some(ty);
+    }
+    match fallback {
+      Some(fallback) if self.is_assignable(&fallback, &constraint)? => Some(fallback),
+      _ => Some(constraint),
+    }
+  }
+
+  /// Read the arguments with the types of the parameters, and match them.
+  fn infer_from_arguments(&mut self, call: &mut CallInference<'_, 'a>) {
+    self.infer_receiver(call);
+    let site = call.site;
+    let asked = match site.skipped {
+      Skipped::From(index) => Some(index),
+      _ => None,
+    };
+    let mut later = vec![];
+    for place in self.argument_places(call) {
+      if place.is_list {
+        let mut is_later = false;
+        for index in place.index..site.args.len() {
+          is_later |= asked == Some(index) || self.is_read_later(call, &ArgumentPlace { index, ..place });
+        }
+        if is_later {
+          later.push(place);
+        } else {
+          self.infer_from_argument(call, &place);
+        }
+        continue;
+      }
+      let is_asked = asked == Some(place.index);
+      let expr = match call.arg(place.index) {
+        Some(Argument::Expr(expr)) => Some(expr),
+        _ => None,
+      };
+      if let Some(expr) = expr
+        && (is_asked || is_context_sensitive(expr) && !site.is_ordered)
+      {
+        // The type of a whole function does not need its result.
+        let is_value =
+          is_asked && is_function(expr) && !is_context_sensitive(expr) && !self.whole_names(call, &place).is_empty();
+        if is_value {
+          self.infer_from_argument(call, &place);
+          if !self.is_free_parameter(place.annotation) {
+            // TypeScript has not read the next arguments yet.
+            return;
+          }
+        } else {
+          let target = self.type_of(call.own_scope, place.annotation);
+          self.infer_from_parts(call, expr, target.as_ref());
+          later.push(place);
+        }
+        continue;
+      }
+      if self.is_generic_argument(call, &place) {
+        if let Some(expr) = expr {
+          let target = self.type_of(call.own_scope, place.annotation);
+          self.infer_from_parts(call, expr, target.as_ref());
+        }
+        later.push(place);
+        continue;
+      }
+      if let Some(expr) = expr.filter(|expr| is_context_sensitive(expr)) {
+        let target = self.type_of(call.own_scope, place.annotation);
+        self.read_functions(call, expr, target.as_ref());
+        call.sites.clear();
+      }
+      self.infer_from_argument(call, &place);
+    }
+    if site.skipped == Skipped::All {
+      return;
+    }
+    for place in later {
+      let annotation = self.type_of(call.own_scope, place.annotation);
+      let last = if place.is_list {
+        site.args.len()
+      } else {
+        place.index + 1
+      };
+      for index in place.index..last {
+        let Some(Argument::Expr(expr)) = call.arg(index) else {
+          continue;
+        };
+        let target = match &annotation {
+          Some(ty) if place.is_list => self.expected_element(ty, Some(index - place.index)),
+          ty => ty.clone(),
+        };
+        if self.read_functions(call, expr, target.as_ref()) || asked == Some(index) {
+          return;
+        }
+        call.sites.clear();
+      }
+      self.infer_from_argument(call, &place);
+    }
+  }
+
+  fn infer_receiver(&mut self, call: &mut CallInference<'_, 'a>) {
+    if let Some(Some(annotation)) = call.signature.receiver
+      && uses_any(annotation, &call.names)
+    {
+      let receiver = match self.call_receiver(call.site) {
+        CallReceiver::Object(ty) | CallReceiver::Unchecked(ty) => ty,
+        CallReceiver::Void => Some(Type::fixed(Literal::Void)),
+      };
+      let names = call.names.clone();
+      let top = names
+        .iter()
+        .filter(|name| self.is_whole(call.own_scope, annotation, name));
+      call.found.top = Some(top.cloned().collect());
+      // TypeScript reads the object before the call. It says nothing about the type parameters of a generic function.
+      call.found.is_call = false;
+      self.infer(call.own_scope, annotation, receiver.as_ref(), true, &mut call.found);
+      call.found.is_call = true;
+    }
+  }
+
+  /// The arguments whose parameters have a type parameter in their types.
+  fn argument_places(&mut self, call: &CallInference<'_, 'a>) -> Vec<ArgumentPlace<'a>> {
+    let mut places = vec![];
+    let count = call.site.args.len();
+    // The parameters of another function are a tuple for the rest parameter.
+    let is_call = call.site.callee.is_some();
+    for (param, declared) in call.signature.params.iter().enumerate() {
+      let Some(annotation) = declared.annotation else {
+        continue;
+      };
+      if !uses_any(annotation, &call.names) || param > count {
+        continue;
+      }
+      let place = ArgumentPlace {
+        annotation,
+        index: param,
+        is_list: declared.is_rest,
+        param,
+      };
+      if !declared.is_rest {
+        if param < count {
+          places.push(place);
+        }
+        continue;
+      }
+      let element = if is_call {
+        self.element_annotation(call.own_scope, annotation)
+      } else {
+        None
+      };
+      match element {
+        Some(annotation) => places.extend((param..count).map(|index| ArgumentPlace {
+          annotation,
+          index,
+          is_list: false,
+          param,
+        })),
+        None => places.push(place),
+      }
+    }
+    places
+  }
+
+  /// The type parameters that the type of a parameter can be itself.
+  fn whole_names(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>) -> Vec<Id> {
+    let names = call.names.iter();
+    let names = names.filter(|name| self.is_whole(call.own_scope, place.annotation, name));
+    names.cloned().collect()
+  }
+
+  /// Whether the first time skips an argument.
+  fn is_read_later(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>) -> bool {
+    let is_sensitive = matches!(call.arg(place.index), Some(Argument::Expr(expr)) if is_context_sensitive(expr));
+    is_sensitive && !call.site.is_ordered || self.is_generic_argument(call, place)
+  }
+
+  fn is_generic_argument(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>) -> bool {
+    let Some(Argument::Expr(expr)) = call.arg(place.index) else {
+      return false;
+    };
+    let target = self.type_of(call.own_scope, place.annotation);
+    let target = match target {
+      Some(ty) if place.is_list => {
+        let first = place.param;
+        self.expected_element(&ty, Some(place.index - first))
+      }
+      target => target,
+    };
+    target.is_some_and(|target| self.has_generic_function(call, expr, &target))
+  }
+
+  /// The same for a function in a literal.
+  fn has_generic_function(&mut self, call: &CallInference<'_, 'a>, expr: &'a Expr, target: &Type) -> bool {
+    match expr {
+      Expr::Array(array) => array.elems.iter().enumerate().any(|(index, element)| {
+        let Some(ExprOrSpread { spread: None, expr }) = element else {
+          return false;
+        };
+        let target = self.part_of_target(call, target, true, |symbols, ty| {
+          symbols.expected_element(ty, Some(index))
+        });
+        target.is_some_and(|target| self.has_generic_function(call, expr, &target))
+      }),
+      Expr::Object(object) => object.props.iter().any(|prop| {
+        let PropOrSpread::Prop(prop) = prop else { return false };
+        let Prop::KeyValue(pair) = &**prop else { return false };
+        if matches!(&*pair.value, Expr::Lit(_)) {
+          return false;
+        }
+        let Names::Known(name) = self.object_key(call.site.block, &pair.key) else {
+          return false;
+        };
+        let target = self.part_of_target(call, target, true, |symbols, ty| symbols.expected_member(ty, &name));
+        target.is_some_and(|target| self.has_generic_function(call, &pair.value, &target))
+      }),
+      Expr::Paren(e) => self.has_generic_function(call, &e.expr, target),
+      expr => self.generic_function(call, expr, target).is_some(),
+    }
+  }
+
+  fn infer_from_argument(&mut self, call: &mut CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
+    let ArgumentPlace {
+      annotation,
+      index,
+      param,
+      ..
+    } = *place;
+    let block = call.site.block;
+    if call.site.is_overload && !place.is_list {
+      self.ask_places_of_call(call, place);
+    }
+    call.found.top = Some(self.whole_names(call, place));
+    if place.is_list {
+      let args = call.site.args.clone();
+      let Some(rest) = args.get(index..) else { return };
+      // A type parameter stands for a tuple of all remaining arguments.
+      let list = self.type_of(call.own_scope, annotation);
+      let name = match list {
+        Some(Type::Parameter(name)) if call.names.contains(&name) => Some(name),
+        _ => None,
+      };
+      let is_whole = name.is_some();
+      let name = name.unwrap_or_else(|| call.names[0].clone());
+      let ty = self.rest_argument(block, rest, call.expected_scope, annotation, &name);
+      return self.infer(call.own_scope, annotation, ty.as_ref(), is_whole, &mut call.found);
+    }
+    let Some(arg) = call.arg(index) else { return };
+    let is_rest = call.signature.params[param].is_rest;
+    if matches!(&arg, Argument::Expr(expr) if has_call(expr)) {
+      self.update_open_parameters(call);
+    }
+    if let Some(limit) = call.signature.params[param].limit.clone() {
+      let ty = match arg {
+        Argument::Element(ty) => ty,
+        Argument::Expr(expr) => {
+          let ty = self.argument_value(block, expr, Some(Some(limit.clone())));
+          ty.map(|ty| if self.is_literal_of(&ty, &limit) { ty.fix() } else { ty })
+        }
+        Argument::List(list) => list
+          .and_then(|list| self.iteration(&list, false))
+          .and_then(|iteration| iteration.yielded),
+      };
+      return match ty {
+        Some(ty) => self.infer_limited(call.own_scope, annotation, &limit, &ty, &mut call.found),
+        None => self.infer(call.own_scope, annotation, None, true, &mut call.found),
+      };
+    }
+    let mut ty = match arg {
+      Argument::Element(ty) => ty,
+      Argument::Expr(expr) => {
+        // Some types need to know more than the name of a type parameter.
+        let expected = self.type_of(call.expected_scope, annotation);
+        let expected = expected.or_else(|| self.type_of(call.stand_ins, annotation));
+        let expected = expected.filter(|_| !uses_any(annotation, &call.unclear));
+        // The place of a call in an argument knows no elements of such a type.
+        let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
+        let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
+          Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
+          _ => expected,
+        };
+        let ty = self.argument_value(block, expr, Some(expected.clone()));
+        if let (Some(value), Some(expected)) = (&ty, &expected)
+          && !is_rest
+          && self.is_literal_of(value, expected)
+        {
+          // The place keeps the type of the literal.
+          ty.map(Type::fix)
+        } else {
+          ty
+        }
+      }
+      Argument::List(list) => list
+        .and_then(|list| self.iteration(&list, false))
+        .and_then(|iteration| iteration.yielded),
+    };
+    if is_rest {
+      return self.infer(call.own_scope, annotation, ty.as_ref(), false, &mut call.found);
+    }
+    let mut whole = None;
+    if call.signature.params[param].is_optional {
+      // The type of the parameter is a union with `undefined`.
+      whole = ty.clone();
+      ty = ty.map(|ty| ty.without(Type::is_undefined).unchecked());
+    }
+    let target = self.type_of(call.own_scope, annotation);
+    let mut is_limited = |ty: &Type| match ty {
+      Type::Branded(ty, _) => {
+        let id = ty.as_parameter();
+        id.is_some_and(|id| self.constraint_or_unknown(id) == Some(Type::Unknown))
+      }
+      _ => false,
+    };
+    if target.map_or_else(
+      || is_intersection(annotation),
+      |ty| ty.members().iter().any(&mut is_limited),
+    ) {
+      // Next to other types, a type parameter takes the type of a literal as it is, but not a union of them.
+      ty = ty.map(|ty| if ty.is_unit() { ty.fix() } else { ty });
+    }
+    match (&whole, &ty) {
+      (Some(whole), Some(ty)) => self.infer_optional(call.own_scope, annotation, whole, ty, &mut call.found),
+      _ => self.infer(call.own_scope, annotation, ty.as_ref(), true, &mut call.found),
+    }
+  }
+
+  /// Ask the place of a function in an argument what it says about the result.
+  fn ask_places_of_call(&mut self, call: &CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
+    let Some(Argument::Expr(expr)) = call.arg(place.index) else {
+      return;
+    };
+    let target = self.type_of(call.own_scope, place.annotation);
+    // An earlier argument for the same type parameter can already be a function.
+    let args = self.current_arguments(call, &[]);
+    let known = call.names.iter().cloned().zip(args);
+    let known = known.filter(|(name, _)| !call.found.candidates(name).is_empty() || call.found.fixed(name).is_some());
+    let known: Vec<_> = known.collect();
+    self.ask_places(call.site.block, expr, target.as_ref(), &known);
+  }
+
+  /// The first time, a literal with functions still tells its other parts.
+  fn infer_from_parts(&mut self, call: &mut CallInference<'_, 'a>, expr: &'a Expr, target: Option<&Type>) {
+    let Some(target) = target else { return };
+    let block = call.site.block;
+    match expr.unwrap_parens() {
+      Expr::Array(array) => {
+        for (index, element) in array.elems.iter().enumerate() {
+          let Some(ExprOrSpread { spread: None, expr }) = element else {
+            return;
+          };
+          let target = self.part_of_target(call, target, false, |symbols, ty| {
+            symbols.expected_element(ty, Some(index))
+          });
+          self.infer_from_part(call, expr, target);
+        }
+      }
+      Expr::Object(object) => {
+        for prop in &object.props {
+          let PropOrSpread::Prop(prop) = prop else { continue };
+          let Prop::KeyValue(pair) = &**prop else { continue };
+          let Names::Known(name) = self.object_key(block, &pair.key) else {
+            continue;
+          };
+          let target = self.part_of_target(call, target, false, |symbols, ty| symbols.expected_member(ty, &name));
+          self.infer_from_part(call, &pair.value, target);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn infer_from_part(&mut self, call: &mut CallInference<'_, 'a>, expr: &'a Expr, target: Option<Type>) {
+    let Some(target) = target else { return };
+    if is_context_sensitive(expr) || has_function(expr, call.site.open_function) {
+      return self.infer_from_parts(call, expr, Some(&target));
+    }
+    if self.generic_function(call, expr, &target).is_some() {
+      return;
+    }
+    let ty = self.argument_value(call.site.block, expr, Some(Some(target.clone())));
+    let ty = ty.map(|ty| {
+      if self.is_literal_of(&ty, &target) {
+        ty.fix()
+      } else {
+        ty.widen()
+      }
+    });
+    call.found.top = Some(vec![]);
+    self.infer_type(ty.as_ref(), &target, false, &mut call.found);
+  }
+
+  /// A part of the type that an argument has to have. The constraint of a type parameter only counts for the types of
+  /// functions.
+  fn part_of_target(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    target: &Type,
+    has_constraints: bool,
+    part: impl Fn(&mut Self, &Type) -> Option<Type>,
+  ) -> Option<Type> {
+    let target = if has_constraints {
+      target.clone()
+    } else {
+      target.without(|ty| ty.as_parameter().is_some_and(|name| call.names.contains(name)))
+    };
+    part(self, &target).filter(|ty| !matches!(ty, Type::Unknown))
+  }
+
+  /// Give the functions in an argument their context, in the order of the program. The result tells whether this is the
+  /// function that something asks for, so that nothing after it counts.
+  fn read_functions(&mut self, call: &mut CallInference<'_, 'a>, expr: &'a Expr, target: Option<&Type>) -> bool {
+    let block = call.site.block;
+    match expr {
+      Expr::Array(array) => {
+        for (index, element) in array.elems.iter().enumerate() {
+          let Some(ExprOrSpread { spread: None, expr }) = element else {
+            return false;
+          };
+          let target = target.and_then(|target| {
+            self.part_of_target(call, target, true, |symbols, ty| {
+              symbols.expected_element(ty, Some(index))
+            })
+          });
+          if self.read_functions(call, expr, target.as_ref()) {
+            return true;
+          }
+          if let Some(target) = target.filter(|_| is_context_sensitive(expr)) {
+            call.sites.push((LiteralFunction::Expr(expr), target));
+          }
+        }
+        false
+      }
+      Expr::Arrow(arrow) => {
+        self.read_argument_function(call, FunctionBody::Arrow(arrow), is_context_sensitive(expr), target)
+          || arrow.type_params.is_some() && self.read_generic_function(call, expr, target)
+      }
+      Expr::Bin(BinExpr {
+        op: BinaryOp::LogicalOr | BinaryOp::NullishCoalescing,
+        left,
+        right,
+        ..
+      }) => self.read_functions(call, left, target) || self.read_functions(call, right, target),
+      Expr::Cond(cond) => self.read_functions(call, &cond.cons, target) || self.read_functions(call, &cond.alt, target),
+      Expr::Fn(function) => {
+        let body = FunctionBody::Function(&function.function);
+        self.read_argument_function(call, body, is_context_sensitive(expr), target)
+          || function.function.type_params.is_some() && self.read_generic_function(call, expr, target)
+      }
+      Expr::Object(object) => {
+        for prop in &object.props {
+          let PropOrSpread::Prop(prop) = prop else { continue };
+          let key = match &**prop {
+            Prop::KeyValue(pair) => &pair.key,
+            Prop::Method(method) => &method.key,
+            _ => continue,
+          };
+          let target = match (target, self.object_key(block, key)) {
+            (Some(target), Names::Known(name)) => {
+              self.part_of_target(call, target, true, |symbols, ty| symbols.expected_member(ty, &name))
+            }
+            _ => None,
+          };
+          match &**prop {
+            Prop::KeyValue(pair) => {
+              if self.read_functions(call, &pair.value, target.as_ref()) {
+                return true;
+              }
+              if let Some(target) = target.filter(|_| is_context_sensitive(&pair.value)) {
+                call.sites.push((LiteralFunction::Expr(&pair.value), target));
+              }
+            }
+            Prop::Method(method) => {
+              let function = &*method.function;
+              let body = FunctionBody::Function(function);
+              if self.read_argument_function(call, body, is_sensitive_function(function), target.as_ref()) {
+                return true;
+              }
+              if let Some(target) = target {
+                call.sites.push((LiteralFunction::Method(function), target));
+              }
+            }
+            _ => {}
+          }
+        }
+        false
+      }
+      Expr::Paren(e) => self.read_functions(call, &e.expr, target),
+      _ => self.read_generic_function(call, expr, target),
+    }
+  }
+
+  /// The next function in a literal can use the results of the ones before it.
+  fn infer_from_sites(&mut self, call: &mut CallInference<'_, 'a>) {
+    let block = call.site.block;
+    for (function, target) in std::mem::take(&mut call.sites) {
+      let ty = match function {
+        LiteralFunction::Expr(expr) => self.argument_value(block, expr, Some(Some(target.clone()))),
+        LiteralFunction::Method(function) => {
+          let function = self.inference.add_function(block, FunctionBody::Function(function));
+          Some(Type::Function(function))
+        }
+      };
+      call.found.top = None;
+      self.infer_type(ty.as_ref(), &target, true, &mut call.found);
+    }
+  }
+
+  /// The function types that the place of a function has.
+  fn target_functions(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    target: Option<&Type>,
+    kind: SignatureKind,
+  ) -> Vec<usize> {
+    let mut functions = vec![];
+    for ty in target.map_or(&[][..], Type::members) {
+      let ty = match ty.as_parameter() {
+        // Its type argument is already known.
+        Some(name) if call.names.contains(name) && call.found.has_candidates() => continue,
+        Some(name) => self.constraint_or_unknown(name),
+        None => Some(ty.clone()),
+      };
+      let Some(signatures) = ty.and_then(|ty| self.signatures_of(&ty, kind)) else {
+        continue;
+      };
+      if let [function] = signatures.as_slice()
+        && self.inference.functions[*function].type_params.is_none()
+      {
+        functions.push(*function);
+      }
+    }
+    functions
+  }
+
+  fn read_argument_function(
+    &mut self,
+    call: &mut CallInference<'_, 'a>,
+    body: FunctionBody<'a>,
+    is_sensitive: bool,
+    target: Option<&Type>,
+  ) -> bool {
+    let is_asked = call.site.open_function == Some(body.address());
+    if body.type_params().is_some() {
+      return is_asked;
+    }
+    let params = body.params();
+    for function in self.target_functions(call, target, SignatureKind::Call) {
+      let known = self.inference.functions[function].clone();
+      if is_sensitive || known.params.len() > params.len() {
+        self.infer_from_written_types(call, body, &known);
+      }
+      if !is_sensitive || self.is_open_list(call, &known) {
+        continue;
+      }
+      let mut names = vec![];
+      for (index, pat) in params.iter().enumerate() {
+        if pattern_annotation(pat).is_none() {
+          let last = if pat.is_rest() { usize::MAX } else { index };
+          names.extend(self.parameter_names(call, &known, index, last));
+        }
+      }
+      if let Some(Some(annotation)) = known.receiver {
+        names.extend(self.names_in(known.block, annotation, &call.found));
+      }
+      self.fix_names(call, &names);
+    }
+    is_asked
+  }
+
+  /// Whether the last parameter of a function type is a type parameter for all of them. It stays open.
+  fn is_open_list(&mut self, call: &CallInference<'_, 'a>, known: &Signature<'a>) -> bool {
+    let Some(last) = known.params.last().filter(|param| param.is_rest) else {
+      return false;
+    };
+    let ty = self.parameter_type(known, last);
+    ty.is_some_and(|ty| ty.as_parameter().is_some_and(|name| call.names.contains(name)))
+  }
+
+  /// The types that a function writes for some of its parameters and for its result.
+  fn infer_from_written_types(
+    &mut self,
+    call: &mut CallInference<'_, 'a>,
+    body: FunctionBody<'a>,
+    known: &Signature<'a>,
+  ) {
+    let block = call.site.block;
+    call.found.top = None;
+    let targets = self.arguments(known);
+    for (index, pat) in body.params().into_iter().enumerate() {
+      let Some(annotation) = pattern_annotation(pat).filter(|_| !pat.is_rest()) else {
+        continue;
+      };
+      let mut ty = self.type_of(block, annotation);
+      if matches!(pat, Pat::Ident(id) if id.id.optional) {
+        ty = Type::optional(ty);
+      }
+      if let Some(Some(target)) = targets.as_ref().and_then(|targets| targets.at(index)) {
+        self.infer_type(ty.as_ref(), &target, true, &mut call.found);
+      }
+    }
+    if let (Some(annotation), Some(target)) = (body.return_type(), known.annotation)
+      && !annotation.is_ts_type_predicate()
+    {
+      let ty = self.type_of(block, annotation);
+      self.infer(known.block, target, ty.as_ref(), true, &mut call.found);
+    }
+  }
+
+  /// The type parameters in the types of some parameters.
+  fn parameter_names(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    known: &Signature<'a>,
+    first: usize,
+    last: usize,
+  ) -> Vec<Id> {
+    let mut names = vec![];
+    for (index, param) in known.params.iter().enumerate() {
+      let is_used = if param.is_rest {
+        index <= last
+      } else {
+        index >= first && index <= last
+      };
+      if !is_used {
+        continue;
+      }
+      names.extend(match (&param.inferred, param.annotation) {
+        (Some(ty), _) => self.parameters_of(ty),
+        (None, Some(annotation)) => self.names_in(known.block, annotation, &call.found),
+        (None, None) => vec![],
+      });
+    }
+    names.retain(|name| call.names.contains(name));
+    names
+  }
+
+  /// No other argument changes these type parameters anymore.
+  fn fix_names(&mut self, call: &mut CallInference<'_, 'a>, names: &[Id]) {
+    if names.iter().all(|name| call.found.fixed(name).is_some()) {
+      return;
+    }
+    self.infer_from_sites(call);
+    let args = self.current_arguments(call, names);
+    for (name, ty) in call.names.iter().zip(args) {
+      if names.contains(name) {
+        call.found.fix(name, ty);
+      }
+    }
+  }
+
+  /// The single signature of a generic function, and the one of its place.
+  fn generic_function(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    expr: &'a Expr,
+    target: &Type,
+  ) -> Option<(usize, usize, SignatureKind)> {
+    let is_possible = match expr.unwrap_parens() {
+      Expr::Arrow(arrow) => arrow.type_params.is_some(),
+      Expr::Fn(function) => function.function.type_params.is_some(),
+      Expr::Array(_)
+      | Expr::Assign(_)
+      | Expr::Bin(_)
+      | Expr::Lit(_)
+      | Expr::New(_)
+      | Expr::Object(_)
+      | Expr::Tpl(_)
+      | Expr::Unary(_)
+      | Expr::Update(_) => false,
+      _ => true,
+    };
+    if !is_possible {
+      return None;
+    }
+    let contexts = [SignatureKind::Call, SignatureKind::Construct].map(|kind| {
+      let functions = self.target_functions(call, Some(target), kind);
+      <[usize; 1]>::try_from(functions).ok().map(|[function]| function)
+    });
+    if contexts == [None; 2] {
+      return None;
+    }
+    let ty = self.argument_value(call.site.block, expr, Some(Some(target.clone())))?;
+    let calls = self.signatures_of(&ty, SignatureKind::Call)?;
+    let constructs = self.signatures_of(&ty, SignatureKind::Construct)?;
+    let (function, context, kind) = match (calls.as_slice(), constructs.as_slice()) {
+      ([function], []) => (*function, contexts[0]?, SignatureKind::Call),
+      ([], [function]) => (*function, contexts[1]?, SignatureKind::Construct),
+      _ => return None,
+    };
+    let is_generic = self.inference.functions[function].type_params.is_some();
+    is_generic.then_some((function, context, kind))
+  }
+
+  /// A generic function takes the types of its parameters from its place.
+  fn read_generic_function(&mut self, call: &mut CallInference<'_, 'a>, expr: &'a Expr, target: Option<&Type>) -> bool {
+    if let Some(target) = target
+      && let Some((function, context, _)) = self.generic_function(call, expr, target)
+    {
+      let is_complete = call.names.iter().all(|name| !call.found.candidates(name).is_empty());
+      // The call can also give the type parameters to the function that it returns.
+      let applied = if call.found.returns_function && !is_complete {
+        None
+      } else {
+        let known = self.inference.functions[context].clone();
+        let own = &self.inference.functions[function].params;
+        let last = match own.last() {
+          Some(param) if param.is_rest => usize::MAX,
+          _ => own.len().wrapping_sub(1),
+        };
+        if last != usize::MAX || !own.is_empty() {
+          let names = self.parameter_names(call, &known, 0, last);
+          if !self.is_open_list(call, &known) {
+            self.fix_names(call, &names);
+          }
+        }
+        let args: Vec<_> = call
+          .names
+          .iter()
+          .map(|name| match call.found.fixed(name) {
+            Some(ty) => ty,
+            None => Some(Type::Parameter(name.clone())),
+          })
+          .collect();
+        let scope = self.apply(call.signature.block, call.type_params, &args);
+        self.signature_in_context(function, context, None, Some(scope))
+      };
+      call.found.instantiate(function, applied);
+    }
+    false
+  }
+
+  /// The annotation of the elements of an array such as `T[]`, `readonly T[]` and `Array<T>`.
+  fn element_annotation(&mut self, scope: usize, annotation: &'a TsType) -> Option<&'a TsType> {
+    match annotation {
+      TsType::TsArrayType(array) => Some(&array.elem_type),
+      TsType::TsParenthesizedType(inner) => self.element_annotation(scope, &inner.type_ann),
+      TsType::TsTypeOperator(operator) if operator.op == TsTypeOperatorOp::ReadOnly => {
+        self.element_annotation(scope, &operator.type_ann)
+      }
+      TsType::TsTypeRef(TsTypeRef {
+        type_name: TsEntityName::Ident(id),
+        type_params: Some(args),
+        ..
+      }) if matches!(id.sym.as_str(), "Array" | "ReadonlyArray")
+        && self.is_unresolved(id)
+        && self.is_global_type(scope, &id.sym) =>
+      {
+        args.params.first().map(|ty| &**ty)
+      }
+      _ => None,
+    }
+  }
+
+  /// Let the calls in the next argument see the type arguments that follow from the ones before it.
+  fn update_open_parameters(&mut self, call: &CallInference<'_, 'a>) {
+    let start = self.inference.open_params.len() - call.params.len();
+    for (index, param) in call.params.iter().enumerate() {
+      let candidates = call.found.best(&param.name);
+      if let Some(ty) = call.found.fixed(&param.name) {
+        self.inference.open_params[start + index].known = Some(ty);
+      } else if !candidates.is_empty() && candidates.len() <= MAX_TYPES {
+        // A call in an argument sees the type that would be fixed now.
+        let ty = self.inferred_type(param, candidates, vec![], true);
+        self.inference.open_params[start + index].known = Some(ty.map(|(ty, _)| ty));
+      }
+    }
+  }
+
+  /// The tuple of the arguments for a rest parameter.
+  fn rest_argument(
+    &mut self,
+    block: usize,
+    args: &[Argument<'a>],
+    scope: usize,
+    annotation: &'a TsType,
+    name: &Id,
+  ) -> Option<Type> {
+    let expected = self.type_of(scope, annotation);
+    let is_constant =
+      matches!(&expected, Some(Type::Parameter(name)) if self.inference.const_params.contains_key(name));
+    let mut parts = vec![];
+    for (index, arg) in args.iter().enumerate() {
+      let expr = match arg {
+        Argument::Element(ty) => {
+          parts.push(Part::Element(Element::new(ElementKind::Required, ty.clone())));
+          continue;
+        }
+        Argument::Expr(expr) => *expr,
+        Argument::List(ty) => {
+          parts.push(Part::Spread(ty.clone()?));
+          continue;
+        }
+      };
+      let expected = match &expected {
+        _ if is_constant => Some(Type::Parameter(name.clone())),
+        // An element of the type parameter keeps the literals of its constraint.
+        Some(Type::Parameter(name)) => Some(Type::Spread(name.clone())),
+        Some(ty) => self.expected_element(&ty.clone(), Some(index)),
+        None => None,
+      };
+      let ty = self.argument_value(block, expr, Some(expected.clone()));
+      let ty = match (ty, expected) {
+        (Some(ty), Some(expected)) => Some(if is_constant || self.is_literal_of(&ty, &expected) {
+          ty.fix()
+        } else {
+          ty.widen()
+        }),
+        (ty, _) => ty.filter(|ty| !ty.is_unit()),
+      };
+      parts.push(Part::Element(Element::new(ElementKind::Required, ty)));
+    }
+    self.tuple(parts, false)
+  }
+
+  /// The type that the candidates of a type parameter have in common, and the other one that TypeScript tries if it does not
+  /// belong to the constraint. The other candidates belong to type parameters that this one limits.
+  fn inferred_type(
+    &mut self,
+    param: &TypeParameter,
+    candidates: Vec<Candidate>,
+    limited: Vec<Candidate>,
+    is_fixed: bool,
+  ) -> Option<(Type, Option<Type>)> {
+    let is_primitive = param.is_const
+      || param.is_key
+      || match &param.constraint {
+        Some(Some(ty)) => has_primitive(ty),
+        Some(None) => return None,
+        None => false,
+      };
+    let widens =
+      !is_primitive && candidates.iter().all(|candidate| candidate.is_whole) && (is_fixed || !param.is_result);
+    let (arguments, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| candidate.is_argument);
+    let mut results = vec![];
+    if !arguments.is_empty() {
+      let limited = limited.iter().filter(|candidate| !candidate.is_argument);
+      results.extend(others.iter().chain(limited).map(|candidate| candidate.ty.clone()));
+    }
+    let covariant = if others.is_empty() {
+      None
+    } else {
+      let mut types = vec![];
+      for candidate in others {
+        let ty = candidate.ty?;
+        types.push(if is_primitive {
+          ty.fix()
+        } else if widens {
+          ty.widen()
+        } else {
+          ty
+        });
+      }
+      let ty = self.common_type(types)?;
+      // Other signatures can still read the same arguments.
+      let ty = self.with_own_literals(ty);
+      Some(self.normalized(ty))
+    };
+    // All arguments have to be possible for the parameters of functions.
+    let mut contravariant: Option<Type> = None;
+    let mut limits = vec![];
+    for candidate in arguments {
+      let ty = candidate.ty?;
+      limits.push(ty.clone());
+      contravariant = Some(match contravariant {
+        None => ty,
+        Some(known) if self.is_related(Relation::Subtype, &ty, &known)? => ty,
+        Some(known) => known,
+      });
+    }
+    let Some(contravariant) = contravariant else {
+      return covariant.map(|ty| (ty, None));
+    };
+    let Some(covariant) = covariant else {
+      return Some((contravariant, None));
+    };
+    let mut is_preferred = false;
+    if !covariant.is_never() && !covariant.is_any() {
+      for limit in &limits {
+        is_preferred |= self.is_assignable(&covariant, limit)?;
+      }
+      // The parameters of functions decide if the other candidates have nothing in common.
+      for ty in results {
+        is_preferred = is_preferred && self.is_assignable(&ty?, &covariant)?;
+      }
+    }
+    Some(if is_preferred {
+      (covariant, Some(contravariant))
+    } else {
+      (contravariant, Some(covariant))
+    })
+  }
+
+  /// The type that contains all others, or the union of literal types of the same kind.
+  pub(super) fn common_type(&mut self, mut types: Vec<Type>) -> Option<Type> {
+    if types.len() > 1 {
+      self.mark_compared(&types, true);
+      // All object literals together are one candidate.
+      let is_literal = |symbols: &Self, ty: &Type| match ty {
+        Type::Object(scope) => symbols
+          .inference
+          .shapes
+          .get(scope)
+          .is_some_and(|shape| shape.is_literal),
+        _ => false,
+      };
+      let (literals, others): (Vec<_>, Vec<_>) = types.into_iter().partition(|ty| is_literal(self, ty));
+      types = others;
+      if !literals.is_empty() {
+        types.push(self.union_of_results(literals.into_iter().map(Some))?);
+      }
+    }
+    if types.len() < 2 {
+      return types.pop();
+    }
+    let nullish = types.iter().flat_map(|ty| ty.members()).filter(|ty| ty.is_nullish());
+    let nullish: Vec<_> = nullish.cloned().map(Some).collect();
+    let types: Vec<_> = types.iter().map(Type::without_nullish).collect();
+    let mut known = types.iter().filter(|ty| !ty.is_never());
+    let base = known.next().map(Type::base);
+    let has_one_base = types.iter().filter(|ty| !ty.is_never()).all(|ty| {
+      let own = ty.base();
+      !own.is_same(ty) && base.as_ref().is_some_and(|base| base.is_same(&own))
+    });
+    let ty = if has_one_base {
+      Type::union(types.into_iter().map(Some))?
+    } else {
+      self.common_supertype(&types)?
+    };
+    Type::union(std::iter::once(Some(ty)).chain(nullish))
+  }
+
+  fn common_supertype(&mut self, types: &[Type]) -> Option<Type> {
+    let mut candidate = types.first()?.clone();
+    for ty in &types[1..] {
+      if self.is_related(Relation::StrictSubtype, &candidate, ty)? {
+        candidate = ty.clone();
+      }
+    }
+    let mut is_common = true;
+    for ty in types {
+      is_common &= ty.is_same(&candidate) || self.is_related(Relation::StrictSubtype, ty, &candidate)?;
+    }
+    if is_common {
+      return Some(candidate);
+    }
+    let mut candidate = types.first()?.clone();
+    for ty in &types[1..] {
+      if self.is_related(Relation::Subtype, &candidate, ty)? {
+        candidate = ty.clone();
+      }
+    }
+    Some(candidate)
+  }
+
+  /// Whether the result of a function can be a type parameter itself.
+  fn is_whole_result(&mut self, parameters: usize, signature: &Signature<'a>, name: &Id) -> bool {
+    match (signature.annotation, signature.body) {
+      (Some(annotation), _) => self.is_whole(parameters, annotation, name),
+      (None, Some(body)) => {
+        let function = self.inference.add_function(signature.block, body);
+        let ty = self.own_return_type(function);
+        ty.is_none_or(|ty| {
+          ty.members().iter().any(|ty| match ty {
+            Type::Waiting(index) => match self.inference.waiting[*index].clone() {
+              WaitingType::Annotation(block, annotation) => self.is_whole(block, annotation, name),
+              WaitingType::Awaited(ty) => ty.as_parameter() == Some(name),
+            },
+            ty => ty.as_parameter() == Some(name),
+          })
+        })
+      }
+      (None, None) => false,
+    }
+  }
+
+  /// Whether a result can be the type parameter itself, also through an alias such as `type Identity<T> = T`. It then
+  /// keeps the literal types of the arguments. In the block, the type parameters stand for themselves.
+  fn is_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
+    self
+      .nested(|symbols| Some(symbols.nested_whole(block, ty, id)))
+      .unwrap_or_default()
+  }
+
+  fn nested_whole(&mut self, block: usize, ty: &'a TsType, id: &Id) -> bool {
+    match ty {
+      TsType::TsConditionalType(ty) => {
+        // `T extends U ? T : never` has another type than `T` in its true branch, unless `U` accepts anything.
+        let (check, extends, _) = checked_types(ty);
+        let is_checked = matches!(check, TsType::TsTypeRef(TsTypeRef {
+          type_name: TsEntityName::Ident(name),
+          ..
+        }) if name.to_id() == *id)
+          && self.type_of(block, extends).is_none_or(|ty| is_constraint(&ty));
+        (!is_checked && self.is_whole(block, &ty.true_type, id)) || self.is_whole(block, &ty.false_type, id)
+      }
+      // A part of another type, e.g. `[T][0]`.
+      TsType::TsIndexedAccessType(_) => {
+        let ty = self.type_of(block, ty);
+        ty.is_some_and(|ty| ty.has(&Type::Parameter(id.clone())))
+      }
+      TsType::TsParenthesizedType(ty) => self.is_whole(block, &ty.type_ann, id),
+      TsType::TsTypePredicate(ty) => {
+        let annotation = ty.type_ann.as_ref();
+        annotation.is_some_and(|annotation| self.is_whole(block, &annotation.type_ann, id))
+      }
+      TsType::TsTypeRef(reference) => {
+        let Some(name) = reference.type_name.as_ident() else {
+          return false;
+        };
+        if name.to_id() == *id {
+          return true;
+        }
+        let args = reference.type_params.as_ref().map_or(&[][..], |args| &args.params);
+        if !args.iter().any(|arg| uses_any(arg, std::slice::from_ref(id))) {
+          return false;
+        }
+        if let Some((parent, alias)) = self.type_alias(block, &reference.type_name) {
+          // A recursive alias has no end.
+          let Some(params) = alias
+            .type_params
+            .as_deref()
+            .filter(|_| self.inference.spend().is_some())
+          else {
+            return false;
+          };
+          let scope = self.parameter_scope(parent, params);
+          return params.params.iter().zip(args).any(|(param, arg)| {
+            self.is_whole(block, arg, id) && self.is_whole(scope, &alias.type_ann, &param.name.to_id())
+          });
+        }
+        matches!(name.sym.as_str(), "Awaited" | "Exclude" | "NoInfer" | "NonNullable")
+          && self.is_unresolved(name)
+          && self.is_global_type(block, &name.sym)
+          && self.is_whole(block, &args[0], id)
+      }
+      TsType::TsUnionOrIntersectionType(ty) => {
+        let types = match ty {
+          TsUnionOrIntersectionType::TsIntersectionType(ty) => &ty.types,
+          TsUnionOrIntersectionType::TsUnionType(ty) => &ty.types,
+        };
+        types.iter().any(|ty| self.is_whole(block, ty, id))
+      }
+      _ => false,
+    }
+  }
+}
+
+/// Whether a constraint such as `T extends string` keeps the literal types of the arguments.
+fn has_primitive(constraint: &Type) -> bool {
+  let is_primitive = |ty: &Type| {
+    matches!(
+      ty,
+      Type::BigInt | Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)
+    )
+  };
+  constraint.members().iter().any(is_primitive)
+}
+
+/// Whether a type is written as `keyof T`.
+pub(super) fn is_key_type(ty: &TsType) -> bool {
+  matches!(without_parens(ty), TsType::TsTypeOperator(operator) if operator.op == TsTypeOperatorOp::KeyOf)
+}
+
+/// The same for a member of a union.
+pub(super) fn has_key_type(ty: &TsType) -> bool {
+  match without_parens(ty) {
+    TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
+      union.types.iter().any(|ty| has_key_type(ty))
+    }
+    ty => is_key_type(ty),
+  }
+}
+
+/// A type that stands for a type parameter where the place of an argument depends on it, e.g. for `Record<K, V>`. A primitive
+/// constraint keeps the literal types of the argument.
+pub(super) fn stand_in(constraint: &Type) -> Option<Type> {
+  Type::union(constraint.members().iter().map(|ty| {
+    Some(match ty {
+      Type::BigInt => Type::fixed(Literal::BigInt("0".into())),
+      Type::Number => Type::fixed(Literal::number(0.0)),
+      Type::String | Type::Template(_) => Type::string(""),
+      ty => ty.clone(),
+    })
+  }))
+}
+
+fn is_function(expr: &Expr) -> bool {
+  matches!(expr.unwrap_parens(), Expr::Arrow(_) | Expr::Fn(_))
+}
+
+/// Finds a call in an expression, also in its functions.
+#[derive(Default)]
+struct Calls(bool);
+
+impl Visit for Calls {
+  noop_visit_type!();
+
+  fn visit_call_expr(&mut self, _: &CallExpr) {
+    self.0 = true;
+  }
+
+  fn visit_expr(&mut self, expr: &Expr) {
+    if !self.0 {
+      expr.visit_children_with(self);
+    }
+  }
+
+  fn visit_new_expr(&mut self, _: &NewExpr) {
+    self.0 = true;
+  }
+
+  fn visit_opt_call(&mut self, _: &OptCall) {
+    self.0 = true;
+  }
+}
+
+fn has_call(expr: &Expr) -> bool {
+  let mut calls = Calls::default();
+  expr.visit_with(&mut calls);
+  calls.0
+}
+
+/// Whether a literal has the function with this address.
+fn has_function(expr: &Expr, function: Option<usize>) -> bool {
+  let Some(address) = function else { return false };
+  match expr {
+    Expr::Array(array) => array
+      .elems
+      .iter()
+      .flatten()
+      .any(|element| has_function(&element.expr, function)),
+    Expr::Arrow(arrow) => FunctionBody::Arrow(arrow).address() == address,
+    Expr::Cond(cond) => has_function(&cond.cons, function) || has_function(&cond.alt, function),
+    Expr::Fn(expr) => FunctionBody::Function(&expr.function).address() == address,
+    Expr::Object(object) => object.props.iter().any(|prop| match prop {
+      PropOrSpread::Prop(prop) => match &**prop {
+        Prop::KeyValue(pair) => has_function(&pair.value, function),
+        Prop::Method(method) => FunctionBody::Function(&method.function).address() == address,
+        _ => false,
+      },
+      PropOrSpread::Spread(_) => false,
+    }),
+    Expr::Paren(e) => has_function(&e.expr, function),
+    _ => false,
+  }
+}

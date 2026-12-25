@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use swc_atoms::{Atom, Wtf8Atom, wtf8::Wtf8Buf};
+use swc_common::Spanned;
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
 use swc_ecma_utils::number::JsNumber;
@@ -180,6 +181,8 @@ pub(crate) struct Parameter<'a> {
   pub pattern: Option<&'a Pat>,
   /// The type inferred from a constructor default or the rest tuple after partial application.
   pub inferred: Option<Type>,
+  /// Another type that an argument also needs, because the called value can be a function with this type for its parameter.
+  pub limit: Option<Type>,
   pub name: Option<&'a Ident>,
   pub annotation: Option<&'a TsType>,
   pub is_optional: bool,
@@ -199,6 +202,7 @@ impl<'a> Parameter<'a> {
       annotation: pattern_annotation(pat),
       initializer: pat.as_assign().map(|assign| &*assign.right),
       inferred: None,
+      limit: None,
       is_optional,
       is_rest: pat.is_rest(),
     }
@@ -223,6 +227,7 @@ impl<'a> Parameter<'a> {
         .and_then(|param| param.param.as_assign())
         .map(|assign| &*assign.right),
       inferred: None,
+      limit: None,
       is_optional,
       is_rest: false,
     }
@@ -241,6 +246,7 @@ impl<'a> Parameter<'a> {
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
       initializer: None,
       inferred: None,
+      limit: None,
       is_optional: id.is_some_and(|id| id.optional),
       is_rest: param.is_rest(),
     }
@@ -256,15 +262,56 @@ pub(crate) struct Signature<'a> {
   pub inherited: Option<usize>,
   pub annotation: Option<&'a TsType>,
   pub body: Option<FunctionBody<'a>>,
+  pub declaration: SignatureOrigin,
   /// Whether only a class that extends the object can call it.
   pub is_abstract: bool,
   /// Whether it belongs to a method, whose parameters TypeScript compares in both directions.
   pub is_method: bool,
+  /// The object of a method that the program reads, e.g. `b` in `const m = b.m`. The type `this` stands for it.
+  pub object: Option<Type>,
   pub params: Vec<Parameter<'a>>,
   /// The type of `this`, which is no argument, if the signature declares it.
   pub receiver: Option<Option<&'a TsType>>,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
+}
+
+/// A type parameter of a call whose arguments are being read.
+pub(super) struct OpenParameter {
+  /// The number of open type parameters before the ones of the same call.
+  pub call: usize,
+  /// The type that the calls in the arguments see. The first one of them decides, even if later arguments tell more.
+  pub context: Option<Option<Type>>,
+  /// The type that the arguments so far tell.
+  pub known: Option<Option<Type>>,
+  pub name: Id,
+  /// The type that the place for the result asks for.
+  pub place: Option<Option<Type>>,
+}
+
+/// The declaration around a signature. Several ones can belong to the same interface or function, and TypeScript tries the
+/// overloads of the last one first.
+#[derive(Clone, Default)]
+pub(crate) struct SignatureOrigin {
+  /// The address of its members or statements.
+  pub list: usize,
+  /// The name that merged declarations share.
+  pub name: Option<Atom>,
+}
+
+impl SignatureOrigin {
+  /// All methods of an object with the same name belong together.
+  pub fn of_method(list: usize) -> Self {
+    Self {
+      list,
+      name: Some(Atom::default()),
+    }
+  }
+
+  /// Whether two signatures belong to the same interface or function.
+  pub fn is_merged_with(&self, other: &Self) -> bool {
+    self.list == other.list || self.name.is_some() && self.name == other.name
+  }
 }
 
 impl<'a> Signature<'a> {
@@ -350,6 +397,14 @@ impl<'a> Field<'a> {
       Self::Overloads(_) => true,
       Self::Signature(_, member) => member.is_ts_method_signature(),
       _ => false,
+    }
+  }
+
+  /// The declarations of a method.
+  fn overloads(&self) -> Vec<Self> {
+    match self {
+      Self::Overloads(fields) => fields.clone(),
+      field => vec![field.clone()],
     }
   }
 
@@ -530,6 +585,8 @@ pub(crate) struct Shape<'a> {
   pub mapped: Option<MappedKeys>,
   /// The members. The name of one with a symbol comes from `UniqueSymbol::name`.
   pub names: BTreeMap<Atom, Field<'a>>,
+  /// The declarations of the members whose types are not known, e.g. because they wait for a type argument.
+  pub(super) unread: HashMap<Atom, Field<'a>>,
   /// The members of a class that not all code can use.
   pub hidden: BTreeMap<Atom, Visibility>,
   /// The names that a number or the member of an enum declares. `keyof` has this type then, not the string.
@@ -709,6 +766,35 @@ impl<'a> Shape<'a> {
     };
   }
 
+  /// The declaration of a member, unless its type is known.
+  pub fn field(&self, name: &Atom) -> Option<&Field<'a>> {
+    match self.names.get(name)? {
+      Field::Known(None) => self.unread.get(name).or(self.names.get(name)),
+      field => Some(field),
+    }
+  }
+
+  /// Add the signatures of another declaration to the methods that both have.
+  pub fn merge_methods(&mut self, other: &Self) {
+    for (name, field) in &mut self.names {
+      if let Some(added) = other
+        .names
+        .get(name)
+        .filter(|added| added.is_method() && field.is_method())
+      {
+        let mut fields = field.overloads();
+        fields.retain(|field| matches!(field, Field::Class(..)));
+        fields.extend(added.overloads());
+        fields.sort_by_key(|field| match field {
+          Field::Class(_, member) => member.span().lo,
+          Field::Signature(_, member) => member.span().lo,
+          _ => Default::default(),
+        });
+        *field = Field::Overloads(fields);
+      }
+    }
+  }
+
   /// A name or a spread that is not known can replace each earlier member.
   pub fn invalidate(&mut self) {
     self.names.clear();
@@ -869,7 +955,7 @@ pub(crate) struct Inference<'a> {
   /// The scopes and the constraints of the type parameters of called functions.
   pub(super) call_constraints: HashMap<Id, (usize, Option<&'a TsType>)>,
   /// The type parameters of the calls whose type arguments are being inferred, with the type that the arguments so far tell.
-  pub(super) open_params: Vec<(Id, Option<Option<Type>>)>,
+  pub(super) open_params: Vec<OpenParameter>,
   /// The classes by their first type parameters.
   pub class_of_parameter: HashMap<Id, usize>,
   /// The scopes of the classes by their addresses.
@@ -912,6 +998,12 @@ pub(crate) struct Inference<'a> {
   assumptions: HashMap<CacheKey, usize>,
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
   comparisons: HashMap<(Comparison, Relation), usize>,
+  /// The functions whose results are being read, from the outer ones to the inner ones. Until the end, they have no type.
+  unfinished_functions: Vec<usize>,
+  /// How often something asked for the result of one of them.
+  unfinished_results: usize,
+  /// The comparisons that are only undecided until the end of such a function.
+  undecided: Vec<(Comparison, Relation)>,
   assigned: HashMap<Node, Option<Type>>,
   /// The checked types of the conditional types around some scopes.
   pub(super) checked: HashMap<usize, Type>,
@@ -944,6 +1036,13 @@ pub(crate) struct Inference<'a> {
   /// The arrays with the elements that the code adds.
   final_arrays: HashMap<Type, Type>,
   function_indices: HashMap<usize, usize>,
+  /// The address of the statements that are being read.
+  pub declaring: usize,
+  /// The methods of objects by the index of the method and the type of the object, and the same for overloaded methods.
+  pub(super) object_functions: HashMap<(usize, Type), usize>,
+  pub(super) object_overloads: HashMap<(usize, Type), Type>,
+  /// The declarations of the methods by the addresses of these.
+  pub method_declarations: HashMap<usize, SignatureOrigin>,
   /// The generic aliases that made functions, arrays and tuples. Only the inference of type parameters asks for them.
   pub(super) other_origins: HashMap<Type, Rc<AliasOrigin>>,
   /// The declarations and the arguments of generic interfaces and classes by the scopes of the objects.
@@ -986,6 +1085,8 @@ pub(crate) struct Inference<'a> {
   /// The bodies of the functions whose results TypeScript needed to compare them with other ones, and what the first of these
   /// functions returns. Their places do not tell anything else about the results.
   pub(super) compared_functions: HashMap<usize, Option<Type>>,
+  /// The bodies of the functions in the arguments of a call whose first overload does not expect a function there.
+  pub(super) asked_functions: HashSet<usize>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
   pub(super) parameters: super::candidates::ParameterNames,
   /// The variables of the parameters by the addresses of their functions.
@@ -1018,7 +1119,17 @@ impl<'a> Inference<'a> {
   }
 
   /// Add the members of an object type or an interface to a shape.
-  pub fn add_members(&mut self, shape: &mut Shape<'a>, block: usize, members: &'a [TsTypeElement]) {
+  pub fn add_members(
+    &mut self,
+    shape: &mut Shape<'a>,
+    block: usize,
+    name: Option<&Ident>,
+    members: &'a [TsTypeElement],
+  ) {
+    let declaration = SignatureOrigin {
+      list: members.as_ptr() as usize,
+      name: name.map(|name| name.sym.clone()),
+    };
     shape.kind = Kind::Object;
     for member in members {
       let (key, computed) = match member {
@@ -1026,6 +1137,7 @@ impl<'a> Inference<'a> {
           let signature = Signature {
             block,
             annotation: call.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            declaration: declaration.clone(),
             type_params: call.type_params.as_deref(),
             ..Default::default()
           };
@@ -1038,6 +1150,7 @@ impl<'a> Inference<'a> {
           let signature = Signature {
             block,
             annotation: construct.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            declaration: declaration.clone(),
             type_params: construct.type_params.as_deref(),
             ..Default::default()
           };
@@ -1051,7 +1164,11 @@ impl<'a> Inference<'a> {
           shape.indexes.add_signature(block, signature);
           continue;
         }
-        TsTypeElement::TsMethodSignature(method) => (&method.key, method.computed),
+        TsTypeElement::TsMethodSignature(method) => {
+          let declaration = SignatureOrigin::of_method(members.as_ptr() as usize);
+          self.method_declarations.insert(address(method), declaration);
+          (&method.key, method.computed)
+        }
         TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
         TsTypeElement::TsSetterSignature(setter) => (&setter.key, setter.computed),
       };
@@ -1218,6 +1335,10 @@ impl<'a> Inference<'a> {
 
   pub fn signature(&mut self, block: usize, scope: usize, function: FunctionBody<'a>) {
     let function = self.add_function(block, function);
+    self.functions[function].declaration = SignatureOrigin {
+      list: self.declaring,
+      name: Some(Atom::default()),
+    };
     self.signatures.entry(scope).or_default().push(function);
     self.shapes.entry(scope).or_insert_with(Shape::object);
   }
@@ -1350,8 +1471,12 @@ impl<'a> Symbols<'a> {
     self.inference.comparisons.insert(comparison, position);
     let start = self.inference.unsettled_count();
     let outer = self.inference.assumed;
+    let unfinished = self.inference.unfinished_results;
     let (result, origin) = self.track(compare);
     self.inference.comparisons.remove(&comparison);
+    if result.is_none() && self.inference.unfinished_results > unfinished {
+      self.inference.undecided.push(comparison);
+    }
     let mut assumed = self.inference.last_assumed;
     if assumed != FINAL {
       if assumed >= position {
@@ -1606,6 +1731,17 @@ impl<'a> Symbols<'a> {
       Value::None => None,
       Value::Parameter { is_contextual, place } => {
         if let Pat::Assign(assign) = variable.pat {
+          if pattern_annotation(variable.pat).is_none()
+            && let Some((function, index)) = place
+            && let Some(ty) = self.contextual_default(function, index)
+          {
+            let source = Source {
+              annotated: Some(ty),
+              is_contextual: true,
+              value: None,
+            };
+            return self.bind_pattern(block, &assign.left, source, false);
+          }
           let expected = (!assign.left.is_ident()).then(|| self.pattern_type(block, &assign.left, false));
           let value = self.initializer(block, &assign.right, expected);
           return self.bind_pattern(
@@ -1613,6 +1749,7 @@ impl<'a> Symbols<'a> {
             &assign.left,
             Source {
               annotated: None,
+              is_contextual: false,
               value: Some(value),
             },
             false,
@@ -1620,11 +1757,13 @@ impl<'a> Symbols<'a> {
         }
         let mut source = Source {
           annotated: Some((!is_contextual).then_some(Type::Any)),
+          is_contextual: false,
           value: None,
         };
         if let Some((function, index)) = place
           && pattern_annotation(variable.pat).is_none()
         {
+          source.is_contextual = true;
           source.annotated = Some(if variable.pat.is_rest() {
             self.contextual_rest(function, index)
           } else {
@@ -1646,6 +1785,7 @@ impl<'a> Symbols<'a> {
             id,
             Source {
               annotated: Some(ty),
+              is_contextual: false,
               value: None,
             },
             false,
@@ -1654,7 +1794,11 @@ impl<'a> Symbols<'a> {
         return self.bind_pattern(block, variable.pat, source, false);
       }
     };
-    let source = Source { annotated: None, value };
+    let source = Source {
+      annotated: None,
+      is_contextual: false,
+      value,
+    };
     self.bind_pattern(block, variable.pat, source, variable.kind == VariableKind::Const);
   }
 
@@ -1663,6 +1807,7 @@ impl<'a> Symbols<'a> {
     let source = match pattern_annotation(pat) {
       Some(annotation) => Source {
         annotated: Some(self.annotated_type(block, annotation)),
+        is_contextual: false,
         ..source
       },
       None => source,
@@ -1821,8 +1966,15 @@ impl<'a> Symbols<'a> {
   /// The type of a part of a pattern with a default value.
   fn with_default(&mut self, block: usize, source: Source, default: &'a Expr, expected: Option<Type>) -> Source {
     let default = self.initializer(block, default, Some(expected));
+    let annotated = source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined)));
     Source {
-      annotated: source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined))),
+      annotated: match annotated {
+        Some(Some(ty)) if source.is_contextual => {
+          Some(self.union_of_results([Some(ty), default.clone().map(Type::widen)]))
+        }
+        annotated => annotated,
+      },
+      is_contextual: source.is_contextual,
       value: Some(match source.value {
         Some(Some(ty)) => self.union_of_results([Some(ty.without(Type::is_undefined)), default]),
         Some(None) => None,
@@ -2002,7 +2154,10 @@ impl<'a> Symbols<'a> {
         let member = self.property(*scope, name)?;
         self.received(member, ty)
       }
-      Type::This(scope) => self.property(*scope, name),
+      Type::This(scope) => Some(match self.property(*scope, name)? {
+        Type::Function(function) => Type::Function(self.function_of_object(function, ty.plain())),
+        member => member,
+      }),
       Type::Parameter(id) if self.inference.has_constraints => {
         let constraint = self.constraint_of(id)?;
         self.nested(|symbols| symbols.member(&constraint, name))
@@ -2064,6 +2219,9 @@ impl<'a> Symbols<'a> {
         let ty = self.declaration(|symbols| symbols.field_of(scope, name, field.clone()));
         if let Some(shape) = self.inference.shapes.get_mut(&scope) {
           shape.names.insert(name.clone(), Field::Known(ty.clone()));
+          if ty.is_none() && matches!(field, Field::Mapped(..) | Field::Signature(..)) {
+            shape.unread.insert(name.clone(), field.clone());
+          }
         }
         self
           .inference
@@ -2443,6 +2601,12 @@ impl<'a> Symbols<'a> {
           let signature = Signature {
             block,
             annotation: method.type_ann.as_ref().map(|annotation| &*annotation.type_ann),
+            declaration: self
+              .inference
+              .method_declarations
+              .get(&address(method))
+              .cloned()
+              .unwrap_or_default(),
             is_method: true,
             type_params: method.type_params.as_deref(),
             ..Default::default()
@@ -2546,9 +2710,12 @@ impl<'a> Symbols<'a> {
     } else {
       self.inference.add_function(block, body)
     };
+    let declaration = self.inference.method_declarations.get(&body.address());
+    self.inference.functions[index].declaration = declaration.cloned().unwrap_or_default();
     self.inference.functions[index].is_method = true;
     match kind {
-      MethodKind::Getter => self.return_type(index),
+      // The type `this` stands for the object that the program reads the member from.
+      MethodKind::Getter => self.own_return_type(index),
       MethodKind::Method => {
         let ty = Some(Type::Function(index));
         if is_optional { Type::optional(ty) } else { ty }
@@ -2799,6 +2966,13 @@ impl<'a> Symbols<'a> {
       }
     }
     members
+  }
+
+  /// The names of the members of an enum in the order of their declarations.
+  pub(crate) fn enum_member_names(&self, scope: usize) -> Vec<Atom> {
+    let enums = self.inference.enums.get(&scope).into_iter().flatten();
+    let members = enums.flat_map(|enumeration| &enumeration.decl.members);
+    members.map(enum_member_name).collect()
   }
 
   /// Use the same values for constant substitution and type inference, including implicit increments.
@@ -3112,6 +3286,7 @@ impl<'a> Symbols<'a> {
   /// The result of a function without type parameters. Its type is not known if it depends on the object of the call.
   pub(super) fn return_type(&mut self, function: usize) -> Option<Type> {
     let ty = self.own_return_type(function);
+    let ty = ty.and_then(|ty| self.type_for_object(ty, function));
     self.without_receiver(ty)
   }
 
@@ -3119,17 +3294,26 @@ impl<'a> Symbols<'a> {
   pub(super) fn own_return_type(&mut self, function: usize) -> Option<Type> {
     let signature = &mut self.inference.functions[function];
     if let Some(result) = signature.result.clone() {
+      if result.is_none() && self.inference.unfinished_functions.contains(&function) {
+        self.inference.unfinished_results += 1;
+      }
       self.recall(&CacheKey::Function(function));
       return result;
     }
     // A recursive function has no type here.
     signature.result = Some(None);
     let (block, annotation, body) = (signature.block, signature.annotation, signature.body);
+    let undecided = self.inference.undecided.len();
+    self.inference.unfinished_functions.push(function);
     let result = self.declaration(|symbols| match (annotation, body) {
       (Some(annotation), _) => symbols.annotated_type(block, annotation),
       (None, Some(body)) => symbols.returned_type(block, body),
       (None, None) => Some(Type::Any),
     });
+    self.inference.unfinished_functions.pop();
+    for comparison in self.inference.undecided.split_off(undecided) {
+      self.inference.assignable.remove(&comparison);
+    }
     self.inference.functions[function].result = Some(result.clone());
     self.inference.unsettle(CacheKey::Function(function), Unread::None);
     result
@@ -3180,7 +3364,9 @@ impl<'a> Symbols<'a> {
   /// The parameter that a function tests, and the type for which it returns a truthy value. The inner option is none if it tells nothing about the type.
   pub(super) fn tested_parameter(&mut self, function: usize, index: usize) -> Option<(usize, Option<Type>)> {
     let signature = self.inference.functions[function].clone();
-    let param = signature.params.get(index)?;
+    let Some(param) = signature.params.get(index) else {
+      return Some((index, None));
+    };
     match signature.annotation {
       Some(TsType::TsTypePredicate(TsTypePredicate {
         asserts: false,
@@ -3335,6 +3521,8 @@ pub(super) enum Property {
 /// The declared type and the first value of a variable or a part of a pattern. The inner option is an unknown type.
 struct Source {
   annotated: Option<Option<Type>>,
+  /// Whether the place of a function tells the declared type. Then a default value adds its own type.
+  is_contextual: bool,
   value: Option<Option<Type>>,
 }
 
@@ -3343,6 +3531,7 @@ impl Source {
     let mut map = |ty: &Option<Option<Type>>| ty.as_ref().map(|ty| ty.as_ref().and_then(&mut map));
     Self {
       annotated: map(&self.annotated),
+      is_contextual: self.is_contextual,
       value: map(&self.value),
     }
   }

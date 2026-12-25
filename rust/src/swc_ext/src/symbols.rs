@@ -32,12 +32,12 @@ use swc_ecma_utils::{find_pat_ids, number::ToJsString};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
-  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Parameter, Shape, Type, TypeName, Value,
-  Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids, private_name, string_name,
-  variable_names,
+  Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Parameter, Shape, SignatureOrigin, Type,
+  TypeName, Value, Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids, private_name,
+  string_name, variable_names,
 };
 use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
-use crate::possible_enums::{PossibleConstants, PossibleEnums};
+use crate::possible_enums::{HiddenEnums, UnknownReads};
 use crate::type_only::{HoistedVars, entity_root, is_instantiated_namespace, is_instantiated_namespace_body};
 
 /// A name and the scope that declares it. Scope zero is the program.
@@ -389,7 +389,12 @@ impl<'a> Symbols<'a> {
           }
           continue;
         }
-        ClassMember::Method(method) => (&method.key, method.is_static),
+        ClassMember::Method(method) => {
+          let declaration = SignatureOrigin::of_method(class.body.as_ptr() as usize);
+          let declarations = &mut self.inference.method_declarations;
+          declarations.insert(address(&*method.function), declaration);
+          (&method.key, method.is_static)
+        }
         ClassMember::TsIndexSignature(signature) => {
           shapes[usize::from(!signature.is_static)]
             .indexes
@@ -465,6 +470,7 @@ impl<'a> Symbols<'a> {
 
   fn collect(&mut self, body: &'a [ModuleItem], block: usize, exports: usize, ambient: bool, global: bool) {
     for item in body {
+      self.inference.declaring = body.as_ptr() as usize;
       let scope = match item {
         ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) => exports,
         ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(import)) if import.is_export => exports,
@@ -748,7 +754,9 @@ impl<'a> Symbols<'a> {
     self.add_this_types(crate::inference::this_types_of_interface(interface), scope);
     let bases = interface.extends.iter().map(|base| (block, Base::Interface(base)));
     shape.bases.extend(bases);
-    self.inference.add_members(&mut shape, block, &interface.body.body);
+    self
+      .inference
+      .add_members(&mut shape, block, Some(&interface.id), &interface.body.body);
     self.inference.shapes.insert(scope, shape);
     self.merge_class(&interface.id);
   }
@@ -776,6 +784,10 @@ impl<'a> Symbols<'a> {
       let is_known = |(_, base): &(usize, Base)| matches!(base, Base::Object(object) if object == interface);
       if !shape.bases.iter().any(is_known) {
         shape.bases.push((0, Base::Object(*interface)));
+      }
+      // Both can declare the same method, whose signatures belong together.
+      if let [Some(own), Some(other)] = inference.shapes.get_disjoint_mut([instance, interface]) {
+        own.merge_methods(other);
       }
     }
   }
@@ -941,6 +953,20 @@ impl<'a> Symbols<'a> {
       }
     }
     enums
+  }
+
+  /// The namespaces in each namespace.
+  pub fn child_namespaces(&self) -> HashMap<usize, Vec<usize>> {
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (key, scope) in &self.namespaces {
+      children.entry(key.0).or_default().push(*scope);
+    }
+    children
+  }
+
+  /// Whether other scripts share the names of the program.
+  pub fn is_script(&self) -> bool {
+    self.inference.global_scope == Some(0)
   }
 
   /// The function whose property an assignment such as `F.x = 1` declares. TypeScript looks for it in the same namespace, or in the program.
@@ -1710,8 +1736,8 @@ impl Visit for ValueUses<'_, '_> {
 pub(crate) struct EnumConstants {
   pub erased: HashSet<Span>,
   pub literals: HashMap<Span, Expr>,
-  /// The members of objects without a known type that can be a constant.
-  pub possible: PossibleConstants,
+  /// The enums that a namespace keeps for the objects without a known type.
+  pub hidden: HiddenEnums,
   pub unresolved: Option<Span>,
 }
 
@@ -1760,8 +1786,22 @@ fn member_path(mut expr: &Expr) -> Option<(&Ident, Vec<(&MemberProp, Span)>)> {
   }
 }
 
+/// The member that names the enum of an access, also after `?.` and in parentheses or assertions that keep its type.
+fn accessed_member(mut expr: &Expr) -> Option<&MemberExpr> {
+  loop {
+    expr = match expr {
+      Expr::Member(member) => return Some(member),
+      Expr::OptChain(chain) => return chain.base.as_member(),
+      Expr::Paren(e) => &e.expr,
+      Expr::TsNonNull(e) => &e.expr,
+      Expr::TsSatisfies(e) => &e.expr,
+      _ => return None,
+    };
+  }
+}
+
 /// The name of a member, if the code has it.
-fn written_name(prop: &MemberProp) -> Option<Atom> {
+pub(crate) fn written_name(prop: &MemberProp) -> Option<Atom> {
   match prop {
     MemberProp::Computed(key) => match computed_name(key.expr.unwrap_parens()) {
       MemberName::Known(name) => Some(name),
@@ -1913,7 +1953,7 @@ struct EnumUses<'s, 'a> {
   constants: EnumConstants,
   enums: &'s ConstantEnums,
   block: usize,
-  possible: PossibleEnums,
+  unknown: UnknownReads,
 }
 
 impl<'a> EnumUses<'_, 'a> {
@@ -1964,22 +2004,14 @@ impl<'a> EnumUses<'_, 'a> {
     }
   }
 
-  /// Look for the constants that a member can be if the type of its object is not known.
-  fn find_possible(&mut self, member: &MemberExpr) {
-    let Some(name) = written_name(&member.prop) else {
-      return;
-    };
-    let Some(owner) = crate::possible_enums::accessed_member(&member.obj) else {
-      return;
-    };
-    // A namespace has no private names.
-    if owner.prop.is_private_name() {
-      return;
-    }
-    let owner = written_name(&owner.prop);
-    let lookup = self.possible.lookup(self.symbols, self.cache, owner, name);
-    if let Some(lookup) = lookup {
-      self.constants.possible.uses.insert(member.span, lookup);
+  /// Remember the names of a member whose object has no known type.
+  fn unknown_read(&mut self, member: &MemberExpr) {
+    if let Some(name) = written_name(&member.prop)
+      && let Some(owner) = accessed_member(&member.obj)
+      // A namespace has no private names.
+      && !owner.prop.is_private_name()
+    {
+      self.unknown.add(written_name(&owner.prop), name);
     }
   }
 
@@ -2024,7 +2056,7 @@ impl Visit for EnumUses<'_, '_> {
         self.constants.record(member.span, value);
       }
       Owner::Other => {}
-      Owner::Unknown => self.find_possible(member),
+      Owner::Unknown => self.unknown_read(member),
     }
   }
 
@@ -2209,11 +2241,12 @@ pub(crate) fn resolve_names(module: &Module, scope: ProgramScope, required: bool
       enums: &enums,
       constants,
       block: 0,
-      possible: PossibleEnums::new(body),
+      unknown: UnknownReads::default(),
     };
     body.visit_with(&mut uses);
+    let unknown = uses.unknown;
     constants = uses.constants;
-    constants.possible.lookups = uses.possible.into_lookups();
+    constants.hidden = unknown.hidden_enums(&mut symbols, &mut cache, body);
   }
   // A bare assignment may export a type. In a dotted expression the receiver can instead be a global value of the same name.
   let mut type_exports = HashSet::new();
@@ -2290,6 +2323,40 @@ impl Symbols<'_> {
       return Receiver::Key((global, id.sym.clone()));
     }
     Receiver::Key(key)
+  }
+
+  /// The namespace that an expression such as `A.B` stands for, but not one of its members.
+  pub fn namespace_of(&self, block: usize, expr: &Expr, cache: &mut HashMap<Key, Target>) -> Option<usize> {
+    let (id, path) = member_path(expr)?;
+    let names = path.iter().rev().map(|(prop, _)| written_name(prop));
+    let Receiver::Key(key) = self.receiver_of(block, id, path.is_empty()) else {
+      return None;
+    };
+    self.namespace_at(key, names.collect::<Option<_>>()?, cache)
+  }
+
+  /// The same for the name in `import V = A.B`.
+  pub fn namespace_of_name(
+    &self,
+    block: usize,
+    name: &TsEntityName,
+    cache: &mut HashMap<Key, Target>,
+  ) -> Option<usize> {
+    let mut names = vec![];
+    let mut name = name;
+    while let TsEntityName::TsQualifiedName(qualified) = name {
+      names.push(qualified.right.sym.clone());
+      name = &qualified.left;
+    }
+    let root = crate::type_only::entity_root(name);
+    self.namespace_at(self.lookup(block, &root.sym, true), names, cache)
+  }
+
+  fn namespace_at(&self, key: Key, names: Vec<Atom>, cache: &mut HashMap<Key, Target>) -> Option<usize> {
+    match self.resolve_path(key, Some(names), cache) {
+      Target::Namespace(scope) if !self.const_enums.contains(&scope) => Some(scope),
+      _ => None,
+    }
   }
 
   /// Whether an alias leads to a declaration of the file or the library. The one of another script can be only a type.

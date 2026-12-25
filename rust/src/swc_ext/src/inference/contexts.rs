@@ -108,10 +108,19 @@ struct FunctionPlace {
 /// How a call gives types to the parameters of its arguments.
 #[derive(Clone, Copy, PartialEq)]
 enum TypeArguments {
-  /// The other arguments tell them.
-  Inferred,
+  /// The other arguments tell them to a function with this address.
+  Inferred(usize),
   /// They stand for themselves.
   Own,
+}
+
+/// Whether a place belongs to the argument of a call.
+fn has_call(destination: &Destination) -> bool {
+  match destination {
+    Destination::Argument(..) => true,
+    Destination::Element(outer, _) | Destination::Property(outer, _) => has_call(outer),
+    _ => false,
+  }
 }
 
 /// Whether a pattern has a default value, also for one of its parts.
@@ -278,9 +287,25 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of a function that gets the types of its parameters from its place.
-  pub(super) fn function_context(&mut self, block: usize, destination: &Destination<'a>) -> Option<Type> {
+  pub(super) fn function_context(
+    &mut self,
+    block: usize,
+    destination: &Destination<'a>,
+    function: usize,
+  ) -> Option<Type> {
     match destination {
-      Destination::Argument(call, index) => self.argument_type(block, *call, *index, TypeArguments::Inferred),
+      Destination::Argument(call, index) => self.argument_type(block, *call, *index, TypeArguments::Inferred(function)),
+      Destination::Element(outer, index) if has_call(outer) => {
+        let ty = self.function_context(block, outer, function);
+        self.part_of_destination(ty, |symbols, ty| symbols.element_of_destination(ty, *index))?
+      }
+      Destination::Property(outer, key) if has_call(outer) => {
+        let ty = self.function_context(block, outer, function);
+        let Names::Known(name) = self.object_key(block, key) else {
+          return None;
+        };
+        self.part_of_destination(ty, |symbols, ty| symbols.property_of_destination(ty, &name))?
+      }
       destination => self.function_place(block, destination)?.ty,
     }
   }
@@ -299,9 +324,13 @@ impl<'a> Symbols<'a> {
       return ResultContext::Type(Some(ty));
     }
     // An async function can return the value or a promise for it.
-    let Some(awaited) = self.awaited_result(&ty) else {
+    let Some(mut awaited) = self.awaited_result(&ty) else {
       return ResultContext::Type(None);
     };
+    // Only a place for a promise keeps the literal types of its value.
+    if ty.is_same(&awaited) {
+      awaited = awaited.base();
+    }
     let promise = self.library_type(&"PromiseLike".into(), &[Some(awaited.clone())]);
     ResultContext::Type(Type::union([Some(awaited), promise]))
   }
@@ -420,18 +449,67 @@ impl<'a> Symbols<'a> {
   /// The type of a parameter without a type of its own, which follows from the place of the function.
   pub(super) fn contextual_parameter(&mut self, function: usize, index: usize) -> Option<Type> {
     let (block, place) = self.flow.function_places.get(&function)?.clone();
-    let signature = self.contextual_signature(block, &place)?;
+    let signature = self.contextual_signature(block, &place, function)?;
     if signature.type_params.is_some() {
       return None;
     }
     let ty = self.arguments(&signature)?.at(index)??;
-    (!has_parameter(&ty)).then_some(ty)
+    let names = self.type_parameters_of_call(block, &place);
+    if (ty.members().iter()).any(|ty| ty.as_parameter().is_some_and(|name| self.is_unsettled(name, &names))) {
+      return None;
+    }
+    // The type arguments of the object and the ones of its method both apply to a type such as `value: T` in `Array<T>`.
+    let annotation = signature.params.get(index).and_then(|param| param.annotation);
+    Some(match (names, annotation) {
+      (Some(names), Some(annotation)) if !super::calls::uses_any(annotation, &names) => self.instantiated(ty),
+      _ => ty,
+    })
+  }
+
+  /// The type of a parameter with a default value if the place of the function tells it. The inner option is none for an unknown
+  /// type.
+  pub(super) fn contextual_default(&mut self, function: usize, index: usize) -> Option<Option<Type>> {
+    let (block, place) = self.flow.function_places.get(&function)?.clone();
+    let Some(ty) = self.function_context(block, &place, function) else {
+      return Some(None);
+    };
+    let functions = self.signatures_of(&ty.without_nullish(), SignatureKind::Call);
+    let [function_type] = functions.as_deref()? else {
+      return None;
+    };
+    let signature = self.inference.functions[*function_type].clone();
+    let Some(params) = self.arguments(&signature) else {
+      return Some(None);
+    };
+    params.at(index)?;
+    let ty = self.contextual_parameter(function, index);
+    Some(ty.map(|ty| ty.without(Type::is_undefined)))
+  }
+
+  /// The type parameters of the generic function that gets a value as an argument.
+  fn type_parameters_of_call(&mut self, block: usize, place: &Destination<'a>) -> Option<Vec<Id>> {
+    let call = match place {
+      Destination::Argument(call, _) => call,
+      Destination::Element(outer, _) | Destination::Property(outer, _) => {
+        return self.type_parameters_of_call(block, outer);
+      }
+      _ => return None,
+    };
+    let ty = self.expression_type(block, call.callee)?;
+    let functions = self.signatures_of(&ty, SignatureKind::Call)?;
+    let params = functions
+      .iter()
+      .filter_map(|function| self.inference.functions[*function].type_params);
+    let names: Vec<_> = params
+      .flat_map(|params| params.params.iter().map(|param| param.name.to_id()))
+      .collect();
+    (!names.is_empty()).then_some(names)
   }
 
   /// The type of a rest parameter without a type of its own: the list of the parameters from an index on.
   pub(super) fn contextual_rest(&mut self, function: usize, index: usize) -> Option<Type> {
     let (block, place) = self.flow.function_places.get(&function)?.clone();
-    let signature = self.contextual_signature(block, &place)?;
+    let signature = self.contextual_signature(block, &place, function)?;
     if signature.type_params.is_some() {
       return None;
     }
@@ -439,7 +517,15 @@ impl<'a> Symbols<'a> {
     let signature = self.inference.add_signature(signature);
     let list = self.parameter_list(signature)?;
     let ty = self.rest(&list, index)?;
-    (self.parameters_of(&ty).is_empty()).then_some(ty)
+    let names = self.type_parameters_of_call(block, &place);
+    let is_known = !(self.parameters_of(&ty).iter()).any(|name| self.is_unsettled(name, &names));
+    is_known.then_some(ty)
+  }
+
+  /// Whether a type parameter belongs to the call that gets a function. The ones of the functions around the call are types of
+  /// their own.
+  fn is_unsettled(&self, name: &Id, names: &Option<Vec<Id>>) -> bool {
+    names.as_ref().is_some_and(|names| names.contains(name)) || self.is_open_parameter(name)
   }
 
   /// The type of the parameter for an argument.
@@ -457,6 +543,10 @@ impl<'a> Symbols<'a> {
     let functions = self.signatures_of(&ty, kind)?;
     let index = self.argument_position(block, call.args, index)?;
     let site = CallSite {
+      open_function: match arguments {
+        TypeArguments::Inferred(function) => Some(function),
+        TypeArguments::Own => None,
+      },
       skipped: Skipped::From(index),
       ..self.call_site(block, call)
     };
@@ -465,6 +555,7 @@ impl<'a> Symbols<'a> {
       functions => self.selected_signature(&site, functions)?.function,
     };
     let mut signature = self.inference.functions[function].clone();
+    let (block_of_signature, type_params) = (signature.block, signature.type_params);
     if let Some(params) = signature.type_params.take() {
       let is_used = signature
         .params
@@ -481,6 +572,13 @@ impl<'a> Symbols<'a> {
         self.selected_signature(&site, &[function])?.scope
       };
     }
+    if let Some(type_params) = type_params
+      && let Some(annotation) = signature.params.get(index).and_then(|param| param.annotation)
+      && let is_result = arguments == TypeArguments::Own
+      && let Some(ty) = self.mapped_place(block_of_signature, signature.block, annotation, type_params, is_result)
+    {
+      return Some(ty);
+    }
     self.arguments(&signature)?.at(index)?
   }
 
@@ -489,8 +587,24 @@ impl<'a> Symbols<'a> {
     self.expected_part(ty, |symbols, scope| match symbols.find_property(scope, name) {
       Property::Known(ty) => Some(Some(ty)),
       Property::Missing => None,
-      Property::Unknown => Some(None),
+      Property::Unknown => Some(symbols.open_place(scope, name)),
     })
+  }
+
+  /// What a property asks of its value if the type waits for the type arguments of a call: a literal for `keyof T`, and
+  /// nothing for a mapped type such as `Partial<T>`.
+  fn open_place(&mut self, scope: usize, name: &Atom) -> Option<Type> {
+    let Some(Field::Signature(block, TsTypeElement::TsPropertySignature(prop))) =
+      self.inference.shapes.get(&scope)?.field(name)
+    else {
+      return None;
+    };
+    let (block, annotation) = (*block, &*prop.type_ann.as_ref()?.type_ann);
+    if super::arguments::has_key_type(annotation) {
+      return Some(Type::string(""));
+    }
+    let names = self.parameters_in(block, annotation);
+    self.mapping_of(block, annotation, &names).map(|_| Type::Unknown)
   }
 
   /// The same for an element of an array literal, whose position is not known after `...`.
@@ -512,7 +626,11 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  fn expected_part(&mut self, ty: &Type, part: impl Fn(&mut Self, usize) -> Option<Option<Type>>) -> Option<Type> {
+  pub(super) fn expected_part(
+    &mut self,
+    ty: &Type,
+    part: impl Fn(&mut Self, usize) -> Option<Option<Type>>,
+  ) -> Option<Type> {
     if ty.is_any() {
       return Some(Type::Any);
     }
@@ -528,7 +646,25 @@ impl<'a> Symbols<'a> {
     if types.is_empty() {
       return Some(Type::Unknown);
     }
-    Type::union(types)
+    // One alternative that accepts anything does not hide what the other ones ask for.
+    let is_open = |ty: &Option<Type>| matches!(ty, Some(Type::Any | Type::Unknown));
+    if !types.iter().all(is_open) {
+      types.retain(|ty| !is_open(ty));
+    }
+    // A literal type also stays next to its primitive type.
+    let known: Option<Vec<_>> = types.iter().cloned().collect();
+    match known {
+      Some(types) if types.len() > 1 && types.iter().any(Type::is_unit) => {
+        let mut members: Vec<Type> = vec![];
+        for ty in types.iter().flat_map(|ty| ty.members()) {
+          if !members.iter().any(|known| known.is_same(ty)) {
+            members.push(ty.clone());
+          }
+        }
+        Some(Type::from_members(members))
+      }
+      _ => Type::union(types),
+    }
   }
 
   /// A type with the constraints of its type parameters.

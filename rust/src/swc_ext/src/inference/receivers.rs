@@ -25,9 +25,10 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::contexts::Destination;
-use super::declarations::{CacheKey, Field, FunctionBody, Unread};
+use super::declarations::{CacheKey, Field, FunctionBody, Shape, Signature, Unread};
 use super::flow::{Node, address};
 use super::references::{private_name, super_id, this_id};
+use super::signatures::has_this_type;
 use super::types::Type;
 use crate::symbols::Symbols;
 
@@ -70,6 +71,13 @@ impl Visit for ThisTypes {
   }
 }
 
+/// Whether a type has the type `this` in it.
+pub(super) fn annotation_mentions_receiver(ty: &TsType) -> bool {
+  let mut types = ThisTypes::default();
+  types.visit_ts_type(ty);
+  !types.0.is_empty()
+}
+
 /// The addresses of the types `this` in a class.
 pub(crate) fn this_types_of_class(class: &Class) -> Vec<usize> {
   let mut types = ThisTypes::default();
@@ -100,16 +108,80 @@ impl<'a> Symbols<'a> {
     Some(Type::This(scope))
   }
 
-  /// The type of a member of an object, in which `this` stands for the object. The type of a method can still have `this`
-  /// until a call.
+  /// The type of a member of an object, in which `this` stands for the object.
   pub(super) fn received(&mut self, ty: Type, object: &Type) -> Option<Type> {
-    if !self.inference.has_receivers || matches!(ty, Type::Function(_)) || ty == *object {
+    if ty == *object {
+      return Some(ty);
+    }
+    match &ty {
+      Type::Function(function) => return Some(Type::Function(self.function_of_object(*function, object))),
+      Type::Object(scope) if let Some(ty) = self.overloads_of_object(*scope, object) => return Some(ty),
+      _ => {}
+    }
+    if !self.inference.has_receivers {
       return Some(ty);
     }
     match self.mentions_receiver_type(&ty) {
       Some(true) => self.with_receiver(&ty, object),
       _ => Some(ty),
     }
+  }
+
+  /// A method that remembers its object, if its type can have `this`.
+  pub(super) fn function_of_object(&mut self, function: usize, object: &Type) -> usize {
+    let signature = &self.inference.functions[function];
+    if signature.object.is_some() || !has_this_type(signature) {
+      return function;
+    }
+    let key = (function, object.clone());
+    if let Some(known) = self.inference.object_functions.get(&key) {
+      return *known;
+    }
+    let signature = Signature {
+      object: Some(object.clone()),
+      result: None,
+      ..signature.clone()
+    };
+    let bound = self.inference.add_signature(signature);
+    self.inference.object_functions.insert(key, bound);
+    bound
+  }
+
+  fn overloads_of_object(&mut self, scope: usize, object: &Type) -> Option<Type> {
+    let shape = self.inference.shapes.get(&scope)?;
+    if shape.calls.len() < 2 || !shape.names.is_empty() || shape.is_interface || shape.is_instance {
+      return None;
+    }
+    let calls = shape.calls.clone();
+    if !calls
+      .iter()
+      .any(|function| has_this_type(&self.inference.functions[*function]))
+    {
+      return None;
+    }
+    let key = (scope, object.clone());
+    if let Some(known) = self.inference.object_overloads.get(&key) {
+      return Some(known.clone());
+    }
+    let calls = calls
+      .into_iter()
+      .map(|function| self.function_of_object(function, object));
+    let calls = calls.collect();
+    let shape = self.inference.shapes.get(&scope)?.clone();
+    let ty = self.shape(Shape { calls, ..shape });
+    self.inference.object_overloads.insert(key, ty.clone());
+    Some(ty)
+  }
+
+  /// A type in the signature of a method, in which `this` stands for the object that the method remembers.
+  pub(super) fn type_for_object(&mut self, ty: Type, function: usize) -> Option<Type> {
+    let Some(object) = self.inference.functions[function].object.clone() else {
+      return Some(ty);
+    };
+    if !self.inference.has_receivers || !self.mentions_receiver_type(&ty)? {
+      return Some(ty);
+    }
+    self.with_receiver(&ty, &object)
   }
 
   /// The type of `this` at a position.

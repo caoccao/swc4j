@@ -19,6 +19,7 @@
 //! a function, as TypeScript does.
 
 mod annotations;
+mod arguments;
 mod builder;
 mod calls;
 mod candidates;
@@ -53,8 +54,8 @@ mod widening;
 
 pub(crate) use calls::InferredNames;
 pub(crate) use declarations::{
-  Base, Binding, Field, FunctionBody, Inference, KeyKind, Parameter, Shape, TypeName, Value, Variable, VariableKind,
-  parameter_name, pattern_annotation, variable_names,
+  Base, Binding, Field, FunctionBody, Inference, KeyKind, Parameter, Shape, SignatureOrigin, TypeName, Value, Variable,
+  VariableKind, parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::{Graph, address};
 pub(crate) use library_declarations::{has_member as library_has_member, is_namespace as is_library_namespace};

@@ -31,7 +31,7 @@ use swc_ecma_ast::*;
 
 use super::builder::is_logical_assignment;
 use super::contexts::Call;
-use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, Shape};
+use super::declarations::{Field, FunctionBody, MAX_KEY_LENGTH, Names, Property, Shape};
 use super::facts::{Facts, TYPE_NAMES};
 use super::flow::{address, reference_expr};
 use super::lists::{Element, ElementKind, Part};
@@ -39,7 +39,7 @@ use super::narrowing::FINAL;
 use super::overloads::CallSite;
 use super::references::private_name;
 use super::signatures::SignatureKind;
-use super::types::{Literal, MAX_TYPES, Origin, Type};
+use super::types::{Literal, MAX_TYPES, Origin, Type, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
 
@@ -359,6 +359,10 @@ impl<'a> Symbols<'a> {
   fn array(&mut self, block: usize, array: &'a ArrayLit, context: &Context) -> Option<Type> {
     let expected = context.expected.as_ref().and_then(Option::as_ref);
     let is_tuple = context.is_constant || context.is_spread || expected.is_some_and(|ty| self.is_tuple_like(ty));
+    if !is_tuple && matches!(context.expected, Some(None)) {
+      // The place can ask for a tuple.
+      return None;
+    }
     if array.elems.is_empty() && !is_tuple {
       return Some(self.shape(Shape {
         is_literal: true,
@@ -713,7 +717,7 @@ impl<'a> Symbols<'a> {
       return Some(ty);
     }
     match &context.expected {
-      Some(None) if matches!(ty, Type::Literal(_, Origin::Fresh)) => None,
+      Some(None) if (ty.members().iter()).any(|ty| matches!(ty, Type::Literal(_, Origin::Fresh))) => None,
       Some(Some(expected)) if self.is_literal_of(&ty, expected) => Some(ty.fix()),
       _ => Some(ty.widen()),
     }
@@ -731,6 +735,7 @@ impl<'a> Symbols<'a> {
       ty @ Type::Library(_) => {
         let functions = self.signatures_of(&ty, SignatureKind::Construct)?;
         let site = CallSite {
+          is_unclear: matches!(context.expected, Some(None)),
           result: context.expected.clone().flatten(),
           ..self.call_site(block, call)
         };
@@ -743,7 +748,7 @@ impl<'a> Symbols<'a> {
         {
           let site = CallSite {
             is_instance: true,
-            result_args: self.expected_instance(scope, context, Self::with_constraints),
+            result_args: self.expected_instance(scope, context, Self::with_context_arguments),
             open_args: self.expected_instance(scope, context, Self::without_open_parameters),
             ..self.call_site(block, call)
           };
@@ -756,6 +761,7 @@ impl<'a> Symbols<'a> {
         let functions = self.signatures_of(&Type::Object(scope), SignatureKind::Construct);
         if let Some(functions) = functions.filter(|functions| !functions.is_empty()) {
           let site = CallSite {
+            is_unclear: matches!(context.expected, Some(None)),
             result: context.expected.clone().flatten(),
             ..self.call_site(block, call)
           };
@@ -789,6 +795,8 @@ impl<'a> Symbols<'a> {
       is_literal: true,
       ..Shape::object()
     };
+    // The members whose keys have no single name, with the types of these keys.
+    let mut indexed: Vec<(Type, Field)> = vec![];
     for prop in &object.props {
       let prop = match prop {
         PropOrSpread::Prop(prop) => &**prop,
@@ -822,12 +830,19 @@ impl<'a> Symbols<'a> {
               PropName::Computed(key) if let Some(Type::Unique(symbol)) = self.expression_type(block, &key.expr) => {
                 symbol.name()
               }
-              // This adds an index signature.
-              _ => {
-                shape.is_open = true;
+              key => {
+                if let Some(index) = self.computed_member(block, key, prop, context) {
+                  indexed.extend(index);
+                } else {
+                  shape.is_open = true;
+                }
                 continue;
               }
             },
+            Names::OneOf(_) if let Some(index) = self.computed_member(block, key, prop, context) => {
+              indexed.extend(index);
+              continue;
+            }
             Names::OneOf(_) | Names::Unknown => {
               shape.invalidate();
               continue;
@@ -841,44 +856,140 @@ impl<'a> Symbols<'a> {
         shape.readonly.insert(name.clone());
       }
       let member = self.member_context(context, &name);
-      let ty = match prop {
-        Prop::Assign(_) => None,
-        Prop::Getter(getter) => {
-          let function = self
-            .inference
-            .add_function(block, FunctionBody::Function(&getter.function));
-          // Its result can depend on `this`, and so on the other properties.
-          shape.setters.remove(&name);
-          shape.names.insert(name, Field::Getter(function));
-          continue;
-        }
-        Prop::KeyValue(pair) if context.is_frozen => {
-          let member = Context {
-            expected: Some(Some(Type::string(""))),
-            ..member
-          };
-          self.expression(block, &pair.value, &member).map(Type::fix)
-        }
-        Prop::KeyValue(pair) => self.mutable(block, &pair.value, &member),
-        Prop::Method(method) => Some(self.function_type(block, FunctionBody::Function(&method.function))),
-        Prop::Setter(_) => {
-          shape.names.entry(name).or_insert(Field::Known(None));
-          continue;
-        }
-        Prop::Shorthand(id) => {
-          let ty = self.identifier(block, id);
-          match &member.expected {
-            _ if member.is_constant || context.is_frozen => ty.map(Type::fix),
-            _ if member.is_destructured => ty,
-            Some(None) => None,
-            Some(Some(expected)) if ty.as_ref().is_some_and(|ty| self.is_literal_of(ty, expected)) => ty.map(Type::fix),
-            _ => ty.map(Type::widen),
-          }
-        }
-      };
-      shape.names.insert(name, Field::Known(ty));
+      if matches!(prop, Prop::Setter(_)) {
+        shape.names.entry(name).or_insert(Field::Known(None));
+        continue;
+      }
+      if matches!(prop, Prop::Getter(_)) {
+        shape.setters.remove(&name);
+      }
+      let field = self.literal_field(block, prop, &member, context.is_frozen);
+      shape.names.insert(name, field);
+    }
+    // A copy of an object without such keys has none of them either. A key of an unknown type can be any of them.
+    if !indexed.is_empty() && !shape.has_spread && !shape.is_open {
+      self.add_literal_indexes(&mut shape, &indexed);
     }
     Some(self.shape(shape))
+  }
+
+  /// The value of a member of an object literal.
+  fn literal_field(&mut self, block: usize, prop: &'a Prop, member: &Context, is_frozen: bool) -> Field<'a> {
+    Field::Known(match prop {
+      Prop::Assign(_) | Prop::Setter(_) => None,
+      Prop::Getter(getter) => {
+        let function = self
+          .inference
+          .add_function(block, FunctionBody::Function(&getter.function));
+        // Its result can depend on `this`, and so on the other properties.
+        return Field::Getter(function);
+      }
+      Prop::KeyValue(pair) if is_frozen => {
+        let member = Context {
+          expected: Some(Some(Type::string(""))),
+          ..member.clone()
+        };
+        self.expression(block, &pair.value, &member).map(Type::fix)
+      }
+      Prop::KeyValue(pair) => self.mutable(block, &pair.value, member),
+      Prop::Method(method) => Some(self.function_type(block, FunctionBody::Function(&method.function))),
+      Prop::Shorthand(id) => {
+        let ty = self.identifier(block, id);
+        match &member.expected {
+          _ if member.is_constant || is_frozen => ty.map(Type::fix),
+          _ if member.is_destructured => ty,
+          Some(None) => None,
+          Some(Some(expected)) if ty.as_ref().is_some_and(|ty| self.is_literal_of(ty, expected)) => ty.map(Type::fix),
+          _ => ty.map(Type::widen),
+        }
+      }
+    })
+  }
+
+  /// A member whose key can be several names. The outer option is none if the type of the key is not known, and the inner one
+  /// if TypeScript drops the member.
+  fn computed_member(
+    &mut self,
+    block: usize,
+    key: &'a PropName,
+    prop: &'a Prop,
+    context: &Context,
+  ) -> Option<Option<(Type, Field<'a>)>> {
+    let PropName::Computed(key) = key else { return None };
+    let ty = self.expression_type(block, &key.expr)?;
+    let mut keys = None;
+    for (index, accepted) in [Type::Number, Type::Symbol, Type::String].into_iter().enumerate() {
+      let accepted = match index {
+        2 => Type::union([Some(Type::String), Some(Type::Number), Some(Type::Symbol)])?,
+        _ => accepted,
+      };
+      if self.is_assignable(&ty, &accepted)? {
+        keys = Some([Type::Number, Type::Symbol, Type::String][index].clone());
+        break;
+      }
+    }
+    let Some(keys) = keys else { return Some(None) };
+    let expected = match &context.expected {
+      Some(Some(expected)) => {
+        let expected = expected.clone();
+        Some(
+          self.expected_part(&expected, |symbols, scope| match symbols.index_type(scope, &keys) {
+            Property::Known(ty) => Some(Some(ty)),
+            Property::Missing => None,
+            Property::Unknown => Some(None),
+          }),
+        )
+      }
+      expected => expected.clone(),
+    };
+    let member = Context {
+      expected,
+      is_frozen: false,
+      is_spread: false,
+      ..context.clone()
+    };
+    let field = self.literal_field(block, prop, &member, context.is_frozen);
+    Some(Some((keys, field)))
+  }
+
+  /// Computed keys give an object literal index signatures. Each one has the types of all members that it can name.
+  fn add_literal_indexes(&mut self, shape: &mut Shape<'a>, computed: &[(Type, Field<'a>)]) {
+    let mut members: Vec<_> = shape
+      .names
+      .iter()
+      .map(|(name, field)| {
+        let keys = if is_symbol_name(name) {
+          Type::Symbol
+        } else if is_numeric(name) {
+          Type::Number
+        } else {
+          Type::String
+        };
+        (keys, field.clone())
+      })
+      .collect();
+    members.extend(computed.iter().cloned());
+    for keys in [Type::Number, Type::String, Type::Symbol] {
+      if !computed.iter().any(|(own, _)| *own == keys) {
+        continue;
+      }
+      let is_named = |own: &Type| *own == keys || keys == Type::String && *own == Type::Number;
+      let fields: Vec<_> = members
+        .iter()
+        .filter(|(own, _)| is_named(own))
+        .map(|(_, field)| field.clone())
+        .collect();
+      let known = fields.iter().map(|field| match field {
+        Field::Known(ty) => ty.clone(),
+        _ => None,
+      });
+      let known: Option<Vec<_>> = known.collect();
+      let field = match known {
+        Some(types) => Field::Known(self.union_of_results(types.into_iter().map(Some))),
+        None => Field::Union(fields),
+      };
+      shape.indexes.insert(&keys, field);
+    }
   }
 
   /// `a && b`, `a || b` and `a ?? b` have the type of an operand. Other operators have no literal type.

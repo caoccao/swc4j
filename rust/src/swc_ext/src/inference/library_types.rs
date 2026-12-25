@@ -333,7 +333,9 @@ impl<'a> Symbols<'a> {
       is_interface: !is_namespace(&library.name),
       ..Shape::object()
     };
-    self.inference.add_members(&mut shape, block, &interface.body.body);
+    self
+      .inference
+      .add_members(&mut shape, block, Some(&interface.id), &interface.body.body);
     if is_namespace(&library.name)
       && library.name != "globalThis"
       && let Some(global) = self.inference.global_scope
@@ -363,7 +365,9 @@ impl<'a> Symbols<'a> {
         shape
           .bases
           .extend(interface.extends.iter().map(|base| (block, Base::Interface(base))));
-        self.inference.add_members(&mut shape, block, &interface.body.body);
+        self
+          .inference
+          .add_members(&mut shape, block, Some(&interface.id), &interface.body.body);
       }
     }
     self.inference.shapes.insert(scope, shape);

@@ -14,227 +14,410 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
-//! Members of constant enums that the types do not tell, e.g. of `o.n.E.A` if the type of `o` is not known.
+//! Members of constant enums that the types do not tell, e.g. of `o.E.A` if the type of `o` is not known.
 //!
-//! The object `o.n` can still be a namespace of the program, whose constant enums do not exist at runtime. The running program
-//! finds out whether it is one, and takes the constant then. Any other object keeps its own member, and the namespace does
-//! not get another one. See `transpile::enum_constants` for the code.
+//! The object `o` can still be a namespace of the program, whose constant enums do not exist at runtime. Such a read stays as
+//! it is, so that nothing changes for any other object. Instead, a namespace that can get there keeps the values in a hidden
+//! property, `Reflect.defineProperty(N, "E", { value: { A: 42 }, .. })`. See `transpile::enum_constants` for the code.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use swc_atoms::Atom;
 use swc_common::Span;
 use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use crate::symbols::{Symbols, Target};
+use crate::symbols::{Symbols, Target, written_name};
 use crate::type_only::is_instantiated_namespace_body;
 
-/// How the running program finds a namespace.
-#[derive(Clone)]
-pub(crate) enum NamespaceObject {
-  /// The names from the outermost namespace to this one.
-  Path { is_ambient: bool, names: Vec<Ident> },
-  /// Only its own block can always name it. This is the name in its declaration.
-  Block(Ident),
-}
-
-/// A constant of a namespace that a member can be.
-pub(crate) struct PossibleConstant {
+/// The values of a constant enum that a namespace keeps at runtime.
+pub(crate) struct HiddenEnum {
   /// The name of the enum, or of its alias in the namespace.
-  pub enumeration: Atom,
-  pub namespace: NamespaceObject,
-  pub value: Expr,
+  pub name: Atom,
+  pub members: Vec<(Atom, Expr)>,
 }
 
-/// What a member can be, e.g. each constant `E.A` of a namespace.
-pub(crate) struct ConstantLookup {
-  pub constants: Vec<PossibleConstant>,
-  /// Whether the enum has a name in the program. Otherwise only the running program knows it.
-  pub is_named: bool,
-}
+/// The hidden enums by the position of the name in the declaration that creates their namespace.
+pub(crate) type HiddenEnums = HashMap<Span, Vec<HiddenEnum>>;
 
+/// The members that objects without a known type can have.
 #[derive(Default)]
-pub(crate) struct PossibleConstants {
-  pub lookups: Vec<ConstantLookup>,
-  /// The index of the lookup for each member.
-  pub uses: HashMap<Span, usize>,
+pub(crate) struct UnknownReads {
+  /// The names of the members by the name of the enum.
+  named: HashMap<Atom, HashSet<Atom>>,
+  /// The names of the members of an enum that only the running program knows.
+  unnamed: HashSet<Atom>,
 }
 
-/// The constant enums of all namespaces that exist at runtime. Many members can share a lookup.
-pub(crate) struct PossibleEnums {
-  /// The scopes of the namespaces and the enums by the names of the enums.
-  enums: Option<HashMap<Atom, Vec<(usize, usize)>>>,
-  /// The lookups by the names of the enum and its member. There is none if no constant has the names.
-  known: HashMap<(Option<Atom>, Atom), Option<usize>>,
-  lookups: Vec<ConstantLookup>,
-  /// The namespaces and the names in their declarations.
-  namespaces: Vec<(Ident, NamespaceObject)>,
-  /// The namespaces by their scopes.
-  objects: HashMap<usize, NamespaceObject>,
-}
-
-impl PossibleEnums {
-  pub fn new(body: &[ModuleItem]) -> Self {
-    let mut namespaces = vec![];
-    add_items(body, Some(&[]), true, false, &mut namespaces);
-    Self {
-      enums: None,
-      known: HashMap::new(),
-      lookups: vec![],
-      namespaces,
-      objects: HashMap::new(),
-    }
+impl UnknownReads {
+  pub fn add(&mut self, enumeration: Option<Atom>, member: Atom) {
+    match enumeration {
+      Some(name) => self.named.entry(name).or_default().insert(member),
+      None => self.unnamed.insert(member),
+    };
   }
 
-  pub fn into_lookups(self) -> Vec<ConstantLookup> {
-    self.lookups
-  }
-
-  /// The constants for a member with these names.
-  pub fn lookup(
-    &mut self,
+  /// The enums that these reads can find.
+  pub fn hidden_enums(
+    self,
     symbols: &mut Symbols,
     cache: &mut HashMap<(usize, Atom), Target>,
-    enumeration: Option<Atom>,
-    member: Atom,
-  ) -> Option<usize> {
-    let key = (enumeration, member);
-    if let Some(known) = self.known.get(&key) {
-      return *known;
+    body: &[ModuleItem],
+  ) -> HiddenEnums {
+    let mut hidden = HiddenEnums::new();
+    if self.named.is_empty() && self.unnamed.is_empty() {
+      return hidden;
     }
-    let enums = self.enums.get_or_insert_with(|| {
-      let mut enums: HashMap<Atom, Vec<(usize, usize)>> = HashMap::new();
-      for ((namespace, name), scope) in symbols.constant_enums_of_namespaces(cache) {
-        enums.entry(name).or_default().push((namespace, scope));
-      }
-      enums.values_mut().for_each(|scopes| scopes.sort_unstable());
-      for (id, object) in self.namespaces.drain(..) {
-        if let Some(scope) = symbols.declared_object(&id) {
-          let is_ambient = |object: &NamespaceObject| matches!(object, NamespaceObject::Path { is_ambient: true, .. });
-          let known = self.objects.entry(scope).or_insert_with(|| object.clone());
-          if is_ambient(known) && !is_ambient(&object) {
-            *known = object;
-          }
-        }
-      }
-      enums
-    });
-    let names: Vec<_> = match &key.0 {
-      Some(name) => vec![name.clone()],
-      None => {
-        let mut names: Vec<_> = enums.keys().cloned().collect();
-        names.sort_unstable();
-        names
-      }
+    let mut enums = symbols.constant_enums_of_namespaces(cache);
+    enums.retain(|((_, name), _)| !self.unnamed.is_empty() || self.named.contains_key(name));
+    if enums.is_empty() {
+      return hidden;
+    }
+    enums.sort_unstable();
+    let owners = owners(symbols, body);
+    let mut uses = NamespaceUses {
+      block: 0,
+      cache,
+      called: HashSet::new(),
+      has_receivers: false,
+      is_everywhere: false,
+      is_ignored: false,
+      passed: HashSet::new(),
+      symbols,
     };
-    let mut constants = vec![];
-    for name in names {
-      for (namespace, scope) in enums.get(&name).into_iter().flatten() {
-        if let Some(namespace) = self.objects.get(namespace)
-          && let Some(value) = symbols.enum_literal(*scope, &key.1)
+    uses.read(body);
+    let passed = uses.into_passed(&owners);
+    for ((namespace, name), scope) in enums {
+      let Some(owner) = owners.get(&namespace) else {
+        continue;
+      };
+      if passed.as_ref().is_some_and(|passed| !passed.contains(&namespace)) {
+        continue;
+      }
+      let named = self.named.get(&name);
+      let is_read = |member: &Atom| self.unnamed.contains(member) || named.is_some_and(|names| names.contains(member));
+      let mut members = vec![];
+      for member in symbols.enum_member_names(scope) {
+        if is_read(&member)
+          && let Some(value) = symbols.enum_literal(scope, &member)
         {
-          constants.push(PossibleConstant {
-            enumeration: name.clone(),
-            namespace: namespace.clone(),
-            value,
-          });
+          members.push((member, value));
         }
       }
+      if !members.is_empty() {
+        hidden.entry(owner.name).or_default().push(HiddenEnum { name, members });
+      }
     }
-    let index = (!constants.is_empty()).then_some(self.lookups.len());
-    if index.is_some() {
-      let is_named = key.0.is_some();
-      self.lookups.push(ConstantLookup { constants, is_named });
-    }
-    self.known.insert(key, index);
-    index
+    hidden
   }
 }
 
-/// Add the namespaces that exist at runtime. The names lead to the block of the items. There are none if other code cannot
-/// use them.
-fn add_items(
-  items: &[ModuleItem],
-  names: Option<&[Ident]>,
-  is_program: bool,
-  is_ambient: bool,
-  namespaces: &mut Vec<(Ident, NamespaceObject)>,
-) {
-  // Without an explicit list of exports, an ambient namespace exports all of its declarations.
-  let exports_all = is_ambient
-    && !items.iter().any(|item| {
-      matches!(
-        item,
-        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(_) | ModuleDecl::TsExportAssignment(_))
-      )
-    });
-  for item in items {
-    let (decl, is_exported) = match item {
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => (&export.decl, true),
-      ModuleItem::Stmt(Stmt::Decl(decl)) => (decl, false),
-      _ => continue,
-    };
-    let Decl::TsModule(module) = decl else { continue };
-    let (TsModuleName::Ident(id), Some(body), false) = (&module.id, &module.body, module.global) else {
+/// The declaration that creates a namespace.
+#[derive(Clone, Copy)]
+struct Owner {
+  /// Whether it is a class or a function, whose instances and calls can lead to it.
+  has_instances: bool,
+  /// Functions exist before all other statements.
+  is_function: bool,
+  /// The position of its name.
+  name: Span,
+}
+
+/// The declarations that create the objects of the namespaces, by their scopes. Several declarations can share an object.
+fn owners(symbols: &Symbols, body: &[ModuleItem]) -> BTreeMap<usize, Owner> {
+  let mut owners: BTreeMap<usize, Owner> = BTreeMap::new();
+  let mut bodies = vec![body];
+  // The nested namespaces have to come before the following statements, so that the first declaration is the one that runs first.
+  let mut declared = vec![];
+  while let Some(items) = bodies.pop() {
+    for item in items {
+      match declaration(item) {
+        Some(Decl::Class(class)) if !class.declare => declared.push((&class.ident, true, false)),
+        Some(Decl::Fn(function)) if !function.declare && function.function.body.is_some() => {
+          declared.push((&function.ident, true, true));
+        }
+        Some(Decl::TsEnum(enumeration)) if !enumeration.declare && !enumeration.is_const => {
+          declared.push((&enumeration.id, false, false));
+        }
+        Some(Decl::TsModule(module)) if !module.declare => {
+          let (TsModuleName::Ident(id), Some(body)) = (&module.id, &module.body) else {
+            continue;
+          };
+          let (mut id, mut body) = (id, body);
+          let block = loop {
+            if is_instantiated_namespace_body(body) {
+              declared.push((id, false, false));
+            }
+            match body {
+              TsNamespaceBody::TsModuleBlock(block) => break block,
+              TsNamespaceBody::TsNamespaceDecl(child) => (id, body) = (&child.id, &child.body),
+            }
+          };
+          bodies.push(&block.body);
+        }
+        _ => {}
+      }
+    }
+  }
+  declared.sort_by_key(|(id, ..)| id.span.lo);
+  for (id, has_instances, is_function) in declared {
+    let Some(scope) = symbols.declared_object(id) else {
       continue;
     };
-    let names = names.filter(|_| is_program || is_exported || exports_all);
-    add_namespace(id, body, names, is_ambient || module.declare, namespaces);
-  }
-}
-
-fn add_namespace(
-  id: &Ident,
-  body: &TsNamespaceBody,
-  names: Option<&[Ident]>,
-  is_ambient: bool,
-  namespaces: &mut Vec<(Ident, NamespaceObject)>,
-) {
-  if !is_instantiated_namespace_body(body) {
-    return;
-  }
-  let names: Option<Vec<_>> = names.map(|names| names.iter().chain([id]).cloned().collect());
-  match &names {
-    Some(names) => {
-      let names = names.clone();
-      namespaces.push((id.clone(), NamespaceObject::Path { is_ambient, names }));
-    }
-    // An ambient namespace has no block at runtime.
-    None if is_ambient => {}
-    None => namespaces.push((id.clone(), NamespaceObject::Block(id.clone()))),
-  }
-  match body {
-    TsNamespaceBody::TsModuleBlock(block) => add_items(&block.body, names.as_deref(), false, is_ambient, namespaces),
-    TsNamespaceBody::TsNamespaceDecl(child) => {
-      add_namespace(&child.id, &child.body, names.as_deref(), is_ambient, namespaces);
+    let owner = Owner {
+      has_instances,
+      is_function,
+      name: id.span,
+    };
+    let known = owners.entry(scope).or_insert(owner);
+    if is_function && !known.is_function {
+      *known = owner;
     }
   }
+  owners
 }
 
-/// The member that names the enum of an access, also after `?.` and in parentheses or assertions that keep its type.
-pub(crate) fn accessed_member(mut expr: &Expr) -> Option<&MemberExpr> {
-  loop {
-    expr = match expr {
-      Expr::Member(member) => return Some(member),
-      Expr::OptChain(chain) => return chain.base.as_member(),
-      Expr::Paren(e) => &e.expr,
-      Expr::TsNonNull(e) => &e.expr,
-      Expr::TsSatisfies(e) => &e.expr,
-      _ => return None,
-    };
+pub(crate) fn declaration(item: &ModuleItem) -> Option<&Decl> {
+  match item {
+    ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => Some(&export.decl),
+    ModuleItem::Stmt(Stmt::Decl(decl)) => Some(decl),
+    _ => None,
   }
 }
 
-/// The same as `accessed_member`, to change it.
-pub(crate) fn accessed_member_mut(mut expr: &mut Expr) -> Option<&mut MemberExpr> {
-  loop {
-    expr = match expr {
-      Expr::Member(member) => return Some(member),
-      Expr::OptChain(chain) => return chain.base.as_mut_member(),
-      Expr::Paren(e) => &mut e.expr,
-      Expr::TsNonNull(e) => &mut e.expr,
-      Expr::TsSatisfies(e) => &mut e.expr,
-      _ => return None,
+/// Finds the namespaces that the program uses as values, e.g. `f(N)` but not `N.x`. All other expressions cannot have them.
+struct NamespaceUses<'s, 'a> {
+  block: usize,
+  cache: &'s mut HashMap<(usize, Atom), Target>,
+  /// The namespaces whose functions are called.
+  called: HashSet<usize>,
+  /// Whether a function reads the object of its call.
+  has_receivers: bool,
+  /// Whether any name can be used, e.g. in `eval()`.
+  is_everywhere: bool,
+  /// Whether the next expression does not lead anywhere.
+  is_ignored: bool,
+  passed: HashSet<usize>,
+  symbols: &'s Symbols<'a>,
+}
+
+impl NamespaceUses<'_, '_> {
+  fn read(&mut self, body: &[ModuleItem]) {
+    // Another script can use the names of a script.
+    self.is_everywhere = self.symbols.is_script();
+    body.visit_with(self);
+  }
+
+  /// The namespaces that other expressions can have, with the ones in them. There is no result if these are all.
+  fn into_passed(self, owners: &BTreeMap<usize, Owner>) -> Option<HashSet<usize>> {
+    if self.is_everywhere {
+      return None;
+    }
+    let mut left: Vec<_> = self.passed.into_iter().collect();
+    left.extend(
+      owners
+        .iter()
+        .filter(|(_, owner)| owner.has_instances)
+        .map(|(scope, _)| *scope),
+    );
+    if self.has_receivers {
+      left.extend(self.called);
+    }
+    let children = self.symbols.child_namespaces();
+    let mut passed = HashSet::new();
+    while let Some(scope) = left.pop() {
+      if passed.insert(scope) {
+        left.extend(children.get(&scope).into_iter().flatten());
+      }
+    }
+    Some(passed)
+  }
+
+  /// The namespace that an expression such as `A.B` stands for.
+  fn namespace(&mut self, expr: &Expr) -> Option<usize> {
+    self.symbols.namespace_of(self.block, expr, self.cache)
+  }
+
+  fn pass_name(&mut self, id: &Ident) {
+    let scope = self.namespace(&id.clone().into());
+    self.passed.extend(scope);
+  }
+
+  /// A function of a namespace gets it as `this`.
+  fn call(&mut self, callee: &Expr) {
+    let member = match callee.unwrap_parens() {
+      Expr::Member(member) => member,
+      Expr::OptChain(OptChainExpr { base, .. }) if base.is_member() => match &**base {
+        OptChainBase::Member(member) => member,
+        OptChainBase::Call(_) => return,
+      },
+      _ => return,
     };
+    if let Some(scope) = self.namespace(&member.obj) {
+      self.called.insert(scope);
+    }
+  }
+}
+
+/// Whether a call only tells something about its first argument, e.g. `Object.keys(N)`.
+fn is_reflection(callee: &Expr) -> bool {
+  let Expr::Member(member) = callee else { return false };
+  let (Expr::Ident(object), MemberProp::Ident(name)) = (&*member.obj, &member.prop) else {
+    return false;
+  };
+  match &*object.sym {
+    "JSON" => name.sym == "stringify",
+    "Object" => matches!(
+      &*name.sym,
+      "getOwnPropertyNames" | "getOwnPropertySymbols" | "hasOwn" | "isExtensible" | "isFrozen" | "isSealed" | "keys"
+    ),
+    "Reflect" => matches!(&*name.sym, "has" | "isExtensible" | "ownKeys"),
+    _ => false,
+  }
+}
+
+impl Visit for NamespaceUses<'_, '_> {
+  noop_visit_type!();
+
+  fn visit_bin_expr(&mut self, expr: &BinExpr) {
+    let is_test = matches!(
+      expr.op,
+      BinaryOp::EqEq | BinaryOp::EqEqEq | BinaryOp::In | BinaryOp::InstanceOf | BinaryOp::NotEq | BinaryOp::NotEqEq
+    );
+    for operand in [&expr.left, &expr.right] {
+      self.is_ignored = is_test;
+      operand.visit_with(self);
+    }
+  }
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    let Callee::Expr(callee) = &call.callee else {
+      return call.visit_children_with(self);
+    };
+    self.is_everywhere |= matches!(callee.unwrap_parens(), Expr::Ident(id) if id.sym == "eval");
+    self.call(callee);
+    callee.visit_with(self);
+    let is_reflection = is_reflection(callee);
+    for (index, arg) in call.args.iter().enumerate() {
+      self.is_ignored = is_reflection && index == 0 && arg.spread.is_none();
+      arg.expr.visit_with(self);
+    }
+  }
+
+  fn visit_export_decl(&mut self, export: &ExportDecl) {
+    // Another module can use the name.
+    let id = match &export.decl {
+      Decl::TsEnum(enumeration) => Some(&enumeration.id),
+      Decl::TsModule(module) => module.id.as_ident(),
+      _ => None,
+    };
+    if let Some(id) = id.filter(|_| self.block == 0) {
+      self.pass_name(id);
+    }
+    export.visit_children_with(self);
+  }
+
+  fn visit_export_named_specifier(&mut self, export: &ExportNamedSpecifier) {
+    if let ModuleExportName::Ident(id) = &export.orig {
+      self.pass_name(id);
+    }
+  }
+
+  fn visit_expr(&mut self, expr: &Expr) {
+    let is_ignored = std::mem::take(&mut self.is_ignored);
+    if let Some(scope) = self.namespace(expr) {
+      if !is_ignored {
+        self.passed.insert(scope);
+      }
+      return;
+    }
+    self.is_ignored = is_ignored && matches!(expr, Expr::Paren(_));
+    expr.visit_children_with(self);
+    self.is_ignored = false;
+  }
+
+  fn visit_expr_stmt(&mut self, stmt: &ExprStmt) {
+    // `Object.freeze(N);` returns the namespace to no one.
+    if let Expr::Call(CallExpr {
+      callee: Callee::Expr(callee),
+      args,
+      ..
+    }) = &*stmt.expr
+      && let Expr::Member(MemberExpr {
+        obj,
+        prop: MemberProp::Ident(name),
+        ..
+      }) = &**callee
+      && obj.is_ident_ref_to("Object")
+      && matches!(&*name.sym, "freeze" | "preventExtensions" | "seal")
+      && let [ExprOrSpread { spread: None, expr }] = args.as_slice()
+      && self.namespace(expr).is_some()
+    {
+      return;
+    }
+    stmt.visit_children_with(self);
+  }
+
+  fn visit_member_expr(&mut self, member: &MemberExpr) {
+    let Some(scope) = self.namespace(&member.obj) else {
+      return member.visit_children_with(self);
+    };
+    // Without its name, the member can be a nested namespace.
+    if written_name(&member.prop).is_none() {
+      self.passed.insert(scope);
+    }
+    member.prop.visit_with(self);
+  }
+
+  fn visit_opt_call(&mut self, call: &OptCall) {
+    self.call(&call.callee);
+    call.visit_children_with(self);
+  }
+
+  fn visit_prop(&mut self, prop: &Prop) {
+    match prop {
+      Prop::Shorthand(id) => self.pass_name(id),
+      _ => prop.visit_children_with(self),
+    }
+  }
+
+  fn visit_tagged_tpl(&mut self, template: &TaggedTpl) {
+    self.call(&template.tag);
+    template.visit_children_with(self);
+  }
+
+  fn visit_this_expr(&mut self, _: &ThisExpr) {
+    self.has_receivers = true;
+  }
+
+  fn visit_ts_import_equals_decl(&mut self, import: &TsImportEqualsDecl) {
+    // The names of other aliases are resolved where the program uses them.
+    if import.is_export
+      && let TsModuleRef::TsEntityName(name) = &import.module_ref
+      && let Some(scope) = self.symbols.namespace_of_name(self.block, name, self.cache)
+    {
+      self.passed.insert(scope);
+    }
+  }
+
+  fn visit_ts_module_block(&mut self, body: &TsModuleBlock) {
+    let parent = self.block;
+    self.block = self.symbols.namespace_block(body.span).unwrap_or(parent);
+    body.visit_children_with(self);
+    self.block = parent;
+  }
+
+  fn visit_ts_module_decl(&mut self, decl: &TsModuleDecl) {
+    decl.body.visit_with(self);
+  }
+
+  fn visit_ts_namespace_decl(&mut self, decl: &TsNamespaceDecl) {
+    decl.body.visit_with(self);
+  }
+
+  fn visit_unary_expr(&mut self, expr: &UnaryExpr) {
+    self.is_ignored = true;
+    expr.arg.visit_with(self);
+    self.is_ignored = false;
   }
 }

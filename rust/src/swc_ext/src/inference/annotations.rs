@@ -31,7 +31,8 @@ use swc_ecma_visit::{Visit, VisitWith};
 use super::calls::{InferPlace, InferredNames};
 use super::candidates::{Candidate, Candidates};
 use super::declarations::{
-  AliasOrigin, Base, CacheKey, Field, Instance, KeyKind, Kind, MappedKeys, Property, Shape, Signature, TypeName,
+  AliasOrigin, Base, CacheKey, Field, Instance, KeyKind, Kind, MappedKeys, Property, Relation, Shape, Signature,
+  TypeName,
 };
 use super::flow::address;
 use super::indexes::Indexes;
@@ -222,7 +223,7 @@ impl<'a> Symbols<'a> {
       TsType::TsTypeLit(literal) => {
         self.inference.spend()?;
         let mut shape = Shape::object();
-        self.inference.add_members(&mut shape, block, &literal.members);
+        self.inference.add_members(&mut shape, block, None, &literal.members);
         Some(self.shape(shape))
       }
       TsType::TsTypeOperator(operator) => match operator.op {
@@ -552,7 +553,8 @@ impl<'a> Symbols<'a> {
             };
             let bases = interface.extends.iter().map(|base| (scope, Base::Interface(base)));
             shape.bases.extend(bases);
-            symbols.inference.add_members(&mut shape, scope, &interface.body.body);
+            let (name, members) = (&interface.id, &interface.body.body);
+            symbols.inference.add_members(&mut shape, scope, Some(name), members);
           }
           Some(symbols.shape(shape))
         });
@@ -1056,7 +1058,7 @@ impl<'a> Symbols<'a> {
     let scope = self.type_scope(block);
     let mut has_receiver = Some(false);
     for (name, (places, is_constrained)) in names.into_iter().zip(places) {
-      let candidates = found.take(&name);
+      let candidates = found.best(&name);
       let is_missing = candidates.is_empty();
       let (arguments, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| candidate.is_argument);
       let types = |candidates: Vec<Candidate>| candidates.into_iter().map(|candidate| candidate.ty);
@@ -2191,6 +2193,11 @@ impl<'a> Symbols<'a> {
           | Type::Unique(_)
       )
     };
+    if let [first, second] = parts.as_slice()
+      && let Some(known) = self.limited_parameter(first, second)
+    {
+      return known;
+    }
     let has_number = parts.contains(&Type::Number);
     if let Some(Type::Literal(Literal::String(text), _)) = parts.iter().find(|ty| ty.is_unit()) {
       // `"a" & `${string}`` is `"a"`, and the other strings have no common value with the template.
@@ -2322,6 +2329,52 @@ impl<'a> Symbols<'a> {
       return Some(Type::Object(self.empty_object()));
     }
     Some(Type::Object(self.intersected_object(objects, is_nonprimitive)))
+  }
+
+  /// A type parameter together with `{}`, `object` or a primitive type is the type parameter itself if its constraint already
+  /// says so, e.g. `T & {}` for `T extends object`. The outer option is none for other types.
+  fn limited_parameter(&mut self, first: &Type, second: &Type) -> Option<Option<Type>> {
+    let (parameter, limit) = match (first, second) {
+      (Type::Parameter(_), limit) => (first, limit),
+      (limit, Type::Parameter(_)) => (second, limit),
+      _ => return None,
+    };
+    let is_simple = |symbols: &Self, ty: &Type| match ty {
+      Type::BigInt
+      | Type::Enum(_)
+      | Type::Literal(..)
+      | Type::NonPrimitive
+      | Type::Number
+      | Type::String
+      | Type::Symbol
+      | Type::Unique(_) => true,
+      Type::Object(scope) => {
+        let shape = symbols.inference.shapes.get(scope);
+        symbols.is_empty_object(*scope) && shape.is_some_and(|shape| !shape.is_instance && !shape.is_interface)
+      }
+      _ => false,
+    };
+    if !is_simple(self, limit) {
+      return None;
+    }
+    let constraint = self.constraint_or_unknown(parameter.as_parameter()?)?;
+    if !constraint.members().iter().all(|ty| is_simple(self, ty)) {
+      return None;
+    }
+    match self.is_related(Relation::StrictSubtype, &constraint, limit) {
+      Some(true) => return Some(Some(parameter.clone())),
+      Some(false) => {}
+      None => return Some(None),
+    }
+    for ty in constraint.members() {
+      if self.is_related(Relation::StrictSubtype, ty, limit) != Some(false) {
+        return None;
+      }
+    }
+    match self.is_related(Relation::StrictSubtype, limit, &constraint) {
+      Some(false) => Some(Some(Type::never())),
+      _ => None,
+    }
   }
 
   fn intersected_object(&mut self, objects: Vec<usize>, is_nonprimitive: bool) -> usize {

@@ -167,6 +167,11 @@ impl<'a> Symbols<'a> {
               }
             })
           }
+          // It is not known whether it does.
+          Some([None]) => {
+            let ty = self.initializer(block, &arg.expr, Some(None));
+            ty.filter(|ty| *ty == ty.clone().widen())
+          }
           _ => self.expression_type(block, &arg.expr).map(Type::widen),
         },
         _ => return None,
@@ -188,13 +193,6 @@ impl<'a> Symbols<'a> {
     }
     let first = args.first().map(|arg| &*arg.expr);
     match name {
-      "Array.from" => {
-        let mut element = self.element_type(block, first?, false);
-        if let [_, callback, ..] = args {
-          element = self.callback_type(block, &callback.expr, &[element, Some(Type::Number)]);
-        }
-        Some(self.shape(Shape::array(element)))
-      }
       "Array.of" => {
         let types: Vec<_> = args.iter().map(|arg| self.expression_type(block, &arg.expr)).collect();
         let element = Type::union(types).map(Type::widen);
@@ -452,7 +450,7 @@ impl<'a> Symbols<'a> {
         self.library_type(&"ArrayIterator".into(), &[Some(entry)])
       }
       "every" | "includes" | "some" => Some(Type::boolean()),
-      "filter" | "find" | "findLast" => {
+      "findLast" => {
         // A callback can select some values, e.g. `x => x === "x"`.
         let element = self.element(&ty);
         let element = match type_arg {
@@ -477,33 +475,6 @@ impl<'a> Symbols<'a> {
       "forEach" => Some(Type::fixed(Literal::Void)),
       "join" | "toLocaleString" | "toString" => Some(Type::String),
       "keys" => self.library_type(&"ArrayIterator".into(), &[Some(Type::Number)]),
-      "flatMap" | "map" => {
-        let element = match type_arg {
-          Some(ty) => ty,
-          None => {
-            // The type arguments of a generic method unwrap the parameter, but not the result.
-            let element = self.element(&ty);
-            let element = element.map(|ty| self.instantiated(ty));
-            let list = self.shape(Shape::array(element.clone()));
-            let result = self.callback_type(block, first?, &[element, Some(Type::Number), Some(list)]);
-            if name == "flatMap" {
-              result.and_then(|ty| self.flat_type(&ty))
-            } else {
-              result
-            }
-          }
-        };
-        Some(self.shape(Shape::array(element)))
-      }
-      "reduce" | "reduceRight" => match (type_arg, args) {
-        (Some(ty), _) => ty,
-        (None, [_]) => self.element(&ty),
-        (None, [callback, initial]) => {
-          let element = self.element(&ty)?;
-          self.reduced_type(block, &callback.expr, &initial.expr, element)
-        }
-        _ => None,
-      },
       "values" => {
         let element = self.element(&ty);
         self.library_type(&"ArrayIterator".into(), &[element])
@@ -545,20 +516,8 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  /// The type that a callback returns for arguments of these types.
-  fn callback_type(&mut self, block: usize, callback: &'a Expr, args: &[Option<Type>]) -> Option<Type> {
-    let Type::Function(function) = self.expression_type(block, callback)? else {
-      return None;
-    };
-    if self.inference.functions[function].type_params.is_some() {
-      return self.context_result(function, block, args);
-    }
-    self.give_arguments(function, args);
-    self.return_type(function)
-  }
-
   /// A type after the type arguments of a generic function applied to it, which also changes the elements of a list.
-  fn instantiated(&mut self, ty: Type) -> Type {
+  pub(super) fn instantiated(&mut self, ty: Type) -> Type {
     let members: Vec<_> = ty.members().iter().map(|ty| self.instantiated_member(ty)).collect();
     if members.iter().all(Option::is_none) {
       return ty;
@@ -622,26 +581,6 @@ impl<'a> Symbols<'a> {
       })
       .collect();
     Type::union(types)
-  }
-
-  /// The result of `list.reduce(callback, initial)`. It is the type of the elements if the callback returns one and the
-  /// initial value is one, or else the one of the initial value.
-  fn reduced_type(&mut self, block: usize, callback: &'a Expr, initial: &'a Expr, element: Type) -> Option<Type> {
-    let initial = self.initializer(block, initial, Some(Some(element.clone())))?;
-    if self.is_assignable(&initial, &element)? {
-      let args = [Some(element.clone()), Some(element.clone()), Some(Type::Number)];
-      let result = self.callback_type(block, callback, &args)?;
-      return self.is_assignable(&result, &element)?.then_some(element);
-    }
-    // TypeScript fixes the type before it reads a callback whose parameters have no types.
-    let is_contextual = match callback.unwrap_parens() {
-      Expr::Arrow(arrow) => arrow
-        .params
-        .first()
-        .is_some_and(|pat| super::pattern_annotation(pat).is_none()),
-      _ => false,
-    };
-    is_contextual.then(|| initial.widen())
   }
 
   /// The type of the elements for which a callback returns a truthy value.
@@ -733,7 +672,7 @@ impl<'a> Symbols<'a> {
         // Both constructors give array literals a context of key-value pairs.
         let expected = self.expected_arguments_of(context, &["Map", "ReadonlyMap", "WeakMap"]);
         let entry = match expected.as_deref() {
-          Some([key, value]) => [key.clone(), value.clone()].map(|ty| Some(ty.unwrap_or(Type::Any))),
+          Some([key, value]) => [key.clone(), value.clone()],
           _ => [Some(Type::Any), Some(Type::Any)],
         };
         let entry = self.shape(Shape::tuple(entry));
@@ -770,10 +709,8 @@ impl<'a> Symbols<'a> {
       ("Set" | "WeakSet", None, [ExprOrSpread { spread: None, expr }]) => {
         // The first argument of `Iterable` is also the type of the elements.
         let expected = self.expected_arguments_of(context, &["Iterable", "ReadonlySet", "Set", "WeakSet"]);
-        let expected = match expected.as_ref().and_then(|args| args.first()) {
-          Some(Some(element)) => Some(Some(self.shape(Shape::array(Some(element.clone()))))),
-          _ => None,
-        };
+        let expected = expected.as_ref().and_then(|args| args.first());
+        let expected = expected.map(|element| Some(self.shape(Shape::array(element.clone()))));
         let items = self.initializer(block, expr, expected)?.without_nullish();
         let element = if items.is_never() {
           Some(if name == "WeakSet" {
@@ -801,6 +738,7 @@ impl<'a> Symbols<'a> {
     // The declarations tell the type of an object without special rules.
     let functions = self.signatures_of(&Type::Global(name.into()), SignatureKind::Construct)?;
     let site = CallSite {
+      is_unclear: matches!(context.expected, Some(None)),
       result: context.expected.clone().flatten(),
       ..self.call_site(block, call)
     };
@@ -821,7 +759,7 @@ impl<'a> Symbols<'a> {
     let expected = context.expected.as_ref()?.as_ref()?;
     let known = self.without_open_parameters(expected);
     let known = arguments(self, known);
-    let limits = self.with_constraints(expected);
+    let limits = self.with_context_arguments(expected);
     let limits = arguments(self, limits)?;
     Some(match known {
       // The calls around it can already have some type arguments.

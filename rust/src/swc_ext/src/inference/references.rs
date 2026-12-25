@@ -246,7 +246,7 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let (block, place) = self.flow.function_places.get(&function)?.clone();
-    let signature = self.contextual_signature(block, &place)?;
+    let signature = self.contextual_signature(block, &place, function)?;
     let [param] = signature.params.as_slice() else {
       return None;
     };
@@ -261,8 +261,13 @@ impl<'a> Symbols<'a> {
   }
 
   /// The signature that the place of a function asks for.
-  pub(super) fn contextual_signature(&mut self, block: usize, place: &Rc<Destination<'a>>) -> Option<Signature<'a>> {
-    let ty = self.function_context(block, place)?.without_nullish();
+  pub(super) fn contextual_signature(
+    &mut self,
+    block: usize,
+    place: &Rc<Destination<'a>>,
+    function: usize,
+  ) -> Option<Signature<'a>> {
+    let ty = self.function_context(block, place, function)?.without_nullish();
     match self.signatures_of(&ty, SignatureKind::Call)?.as_slice() {
       [function] => Some(self.inference.functions[*function].clone()),
       _ => None,
@@ -506,8 +511,9 @@ impl<'a> Symbols<'a> {
           .iter()
           .all(|ty| members.iter().any(|member| member.is_same(ty)))
     });
+    // If that is not known, nothing tells which members are left.
     let is_discriminant = self.is_discriminant(declared.as_ref().unwrap_or(ty), &property.name);
-    is_discriminant.then_some(property)
+    is_discriminant.unwrap_or(true).then_some(property)
   }
 
   fn possible_property(&mut self, query: &Query, block: usize, expr: &'a Expr) -> Option<TestedProperty> {
@@ -560,24 +566,27 @@ impl<'a> Symbols<'a> {
   }
 
   /// Whether a property has different types in the members of a union, and one of them is a literal type.
-  pub(super) fn is_discriminant(&mut self, ty: &Type, name: &Atom) -> bool {
+  pub(super) fn is_discriminant(&mut self, ty: &Type, name: &Atom) -> Option<bool> {
     let members = self.expand(ty);
     if members.len() < 2 || members.len() > MAX_TYPES {
-      return false;
+      return Some(false);
     }
     let mut first: Option<Type> = None;
-    let (mut differs, mut has_literal) = (false, false);
+    let (mut differs, mut has_literal, mut is_known) = (false, false, true);
     for member in members {
       if member.is_nullish() {
         continue;
       }
       let Some(scope) = self.object_of(&member) else {
-        return false;
+        return Some(false);
       };
       let ty = match self.explicit_property(scope, name) {
         Property::Known(ty) => ty,
         Property::Missing => continue,
-        Property::Unknown => return false,
+        Property::Unknown => {
+          is_known = false;
+          continue;
+        }
       };
       has_literal |= ty.is_literal() || !ty.is_never() && ty.members().iter().all(|ty| matches!(ty, Type::Template(_)));
       match &first {
@@ -585,7 +594,7 @@ impl<'a> Symbols<'a> {
         None => first = Some(ty),
       }
     }
-    differs && has_literal
+    (is_known || differs && has_literal).then_some(differs && has_literal)
   }
 }
 

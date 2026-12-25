@@ -20,8 +20,9 @@
 use swc_atoms::Atom;
 
 use super::declarations::{Property, Relation};
+use super::lists::ElementKind;
 use super::relations::any;
-use super::types::{Literal, Type};
+use super::types::{Literal, Type, is_symbol_name, name_type};
 use crate::symbols::Symbols;
 
 impl<'a> Symbols<'a> {
@@ -55,12 +56,16 @@ impl<'a> Symbols<'a> {
     }
     if shape.is_list() {
       let mut results = vec![];
-      for (index, element) in self.list_elements(*scope)?.into_iter().enumerate() {
+      let elements = self.list_elements(*scope)?;
+      let is_known_length = elements.iter().all(|element| element.kind != ElementKind::Rest);
+      let length = is_known_length.then_some(elements.len());
+      for (index, element) in elements.into_iter().enumerate() {
         let Some(ty) = element.ty else { continue };
         if !ty.members().iter().any(|ty| self.is_fresh(ty)) {
           continue;
         }
-        let expected = self.expected_element(target, Some(index))?;
+        let expected = self.expected_of_list(target, index, length);
+        let expected = expected.or_else(|| self.expected_element(target, Some(index)))?;
         results.push(self.has_excess(&ty, &expected, relation));
       }
       return any(results);
@@ -116,14 +121,14 @@ impl<'a> Symbols<'a> {
         continue;
       }
       let ty = self.property(*scope, &name);
-      let expected = Type::from_members(targets.clone());
-      let expected = self.expected_member(&expected, &name);
-      let (Some(ty), Some(expected)) = (ty, expected) else {
+      // Several alternatives together accept a property. The ones without it accept `undefined`.
+      let types: Vec<_> = targets.iter().map(|ty| self.accepted_value(ty, &name)).collect();
+      let (Some(ty), Some(expected)) = (ty, Type::union(types)) else {
         results.push(None);
         continue;
       };
       if targets.len() > 1 || target.members().len() > 1 {
-        // Several alternatives together accept the property, but not all of its values.
+        // They do not accept all values of the property.
         results.push(self.is_related(relation, &ty, &expected).map(|is_related| !is_related));
       }
       if ty.members().iter().any(|ty| self.is_fresh(ty)) {
@@ -145,15 +150,41 @@ impl<'a> Symbols<'a> {
     matches!(ty.plain(), Type::Library(library) if library.name == "Object")
   }
 
-  /// Whether a type has a property or an index signature for a name.
+  /// The type that one of several alternatives has for a property.
+  fn accepted_value(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
+    let undefined = Type::fixed(Literal::Undefined);
+    let scope = match ty.plain() {
+      Type::NonPrimitive | Type::Function(_) => return Some(undefined),
+      ty => self.object_of(ty)?,
+    };
+    match self.explicit_property(scope, name) {
+      Property::Known(ty) => Some(ty),
+      Property::Missing => match self.index_type(scope, &name_type(name)) {
+        Property::Known(ty) => Some(ty),
+        Property::Missing => Some(undefined),
+        Property::Unknown => None,
+      },
+      Property::Unknown => None,
+    }
+  }
+
+  /// Whether a type declares a property or has an index signature for a name. The members of all objects do not count.
   fn knows_property(&mut self, ty: &Type, name: &Atom) -> Option<bool> {
     let scope = match ty.plain() {
       Type::NonPrimitive | Type::Function(_) => return Some(false),
       ty => self.object_of(ty)?,
     };
-    match self.find_property(scope, name) {
+    // An index signature for strings also accepts symbols here.
+    if is_symbol_name(name) && self.indexes(scope)?.strings.is_some() {
+      return Some(true);
+    }
+    match self.explicit_property(scope, name) {
       Property::Known(_) => Some(true),
-      Property::Missing => Some(false),
+      Property::Missing => match self.index_type(scope, &name_type(name)) {
+        Property::Known(_) => Some(true),
+        Property::Missing => Some(false),
+        Property::Unknown => None,
+      },
       // Its type does not matter.
       Property::Unknown => {
         let keys = self.all_keys(scope)?;
@@ -168,7 +199,7 @@ impl<'a> Symbols<'a> {
     let target = Type::from_members(types.clone());
     let mut is_included = vec![true; types.len()];
     for name in names {
-      if !self.is_discriminant(&target, &name) {
+      if !self.is_discriminant(&target, &name)? {
         continue;
       }
       let ty = self.property(source, &name)?;

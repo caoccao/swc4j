@@ -216,7 +216,7 @@ impl<'a> Symbols<'a> {
 
   /// Whether an index signature with some keys covers another key. All properties are strings for JavaScript, so a
   /// signature for strings also covers numbers, and one for numbers the strings that look like one.
-  fn is_covered(&mut self, key: &Type, keys: &Type) -> Option<bool> {
+  pub(super) fn is_covered(&mut self, key: &Type, keys: &Type) -> Option<bool> {
     match (key.plain(), keys) {
       (_, Type::Other) => None,
       (Type::Literal(Literal::String(text), _), Type::Number) => Some(is_numeric(text)),

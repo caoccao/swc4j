@@ -3008,8 +3008,7 @@ fn test_constant_enums_decided_by_types() {
   }
 }
 
-/// The object of a constant enum can have the type of the namespace in many ways. If nothing tells its type, the enum stays,
-/// so that the running program finds the member.
+/// The object of a constant enum can have the type of the namespace in many ways.
 #[test]
 fn test_constant_enums_behind_objects() {
   let run = |code: &str| {
@@ -3046,34 +3045,35 @@ fn test_constant_enums_behind_objects() {
       "{code}\n{js}"
     );
   }
-  // If the type of the object is not known, the running program compares it with the namespace.
-  let check = "return object === N ? 42 : object.E.A;";
-  for (code, is_checked) in [
-    ("declare const o: Missing; const v = o.n.E.A;", true),
-    (
-      "const first = <V>(a: V, b: unknown) => a; const v = [1].reduce(first, N).E.A;",
-      true,
-    ),
+  // If the type of the object is not known, the program reads its own member.
+  for (code, is_hidden) in [
+    ("declare const o: Missing; const v = o.n.E.A; f(N);", true),
+    ("declare const o: Missing; const v = o.n.E.A;", false),
     // TypeScript also reads a member of `any` at runtime.
-    ("const o: any = {}; const v = o.n.E.A;", false),
+    ("const o: any = {}; const v = o.n.E.A; f(N);", false),
     // Another file does not have the type of this namespace.
-    ("import { o } from \"m\"; const v = o.n.E.A;", false),
-    ("import * as o from \"m\"; const v = o.E.A;", false),
+    ("import { o } from \"m\"; const v = o.n.E.A; f(N);", false),
+    ("import * as o from \"m\"; const v = o.E.A; f(N);", false),
     // The object has a member with the same name.
-    ("const o = { E: { A: 1 } }; const v = o.E.A;", false),
-    ("declare const o: Missing; const v = o.n.G.A;", false),
-    ("declare const o: Missing; const v = o.n.E.B;", false),
+    ("const o = { E: { A: 1 } }; const v = o.E.A; f(N);", false),
+    ("declare const o: Missing; const v = o.n.G.A; f(N);", false),
+    ("declare const o: Missing; const v = o.n.E.B; f(N);", false),
   ] {
     let js = run(code);
-    assert!(js.contains(".A") || js.contains(".B"), "{code}\n{js}");
+    assert!(js.contains(".A;") || js.contains(".B;"), "{code}\n{js}");
     assert!(!js.starts_with("error"), "{code}\n{js}");
-    assert_eq!(is_checked, js.contains(check), "{code}\n{js}");
-    // The namespace never gets the enums.
-    assert!(!js.contains("N.E") && !js.contains("= 7"), "{code}\n{js}");
+    assert_eq!(
+      is_hidden,
+      js.contains("Reflect.defineProperty(N, \"E\""),
+      "{code}\n{js}"
+    );
+    // The namespace never gets a visible member.
+    assert!(!js.contains("N.E =") && !js.contains("= 7"), "{code}\n{js}");
   }
 }
 
-/// An access of an object without a known type looks for a constant once, in each place that reads a value.
+/// A member of an object without a known type stays as it is. The namespaces that the program passes on keep the constants in
+/// properties that only reflection shows.
 #[test]
 fn test_constant_enums_of_unknown_objects() {
   let run = |code: &str| {
@@ -3082,106 +3082,133 @@ fn test_constant_enums_of_unknown_objects() {
     assert!(!js.starts_with("error"), "{js}");
     js
   };
-  let namespace = "namespace N { export const enum E { A = 42 } export const t = 0 }";
-  for (code, expected, function) in [
-    ("o.E.A;", "_constant(o);", "object.E.A"),
-    ("o.E?.A;", "_constant(o);", "object.E?.A"),
-    ("o?.E.A;", "_constant(o);", "object?.E.A"),
-    ("(o?.E).A;", "_constant(o);", "(object?.E).A"),
-    ("o![\"E\"]![`A`]!;", "_constant(o);", "object[\"E\"][`A`]"),
-    ("o[k].A;", "_constant(o, k);", "key === \"E\" ? 42 : object[key].A"),
-    ("o.n.E.A.toFixed();", "_constant(o.n).toFixed();", "object.E.A"),
-    ("o.E.A?.x;", "_constant(o)?.x;", "object.E.A"),
-    ("o.E?.A.x;", "_constant(o)?.x;", "object.E?.A"),
-    (
-      "o?.n.E.A.x;",
-      "(_object = o) === null || _object === void 0 ? void 0 : _constant(_object.n).x;",
-      "object.E.A",
-    ),
-    (
-      "o?.[k].A;",
-      "(_object = o) === null || _object === void 0 ? void 0 : _constant(_object, k);",
-      "object[key].A",
-    ),
-    (
-      "o.m?.().E.A;",
-      "(_object = ((object)=>object.m?.bind(object))(o)) === null || _object === void 0 ? void 0 : _constant(_object());",
-      "object.E.A",
-    ),
-    ("typeof o.E.A;", "typeof _constant(o);", "object.E.A"),
-    ("new o.E.A();", "new (_constant(o))();", "object.E.A"),
-    ("o.E.A.x = o.E.A;", "_constant(o).x = _constant(o);", "object.E.A"),
+  let namespace =
+    "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
+  let hidden = |name: &str, member: &str| {
+    format!(
+      "Reflect.defineProperty(N, \"{name}\", {{\n    value: {{\n      {member}\n    }},\n    configurable: true,\n    writable: true\n  }});\n"
+    )
+  };
+  for (code, output) in [
+    ("o.E.A;", "o.E.A;"),
+    ("o.E?.A;", "o.E?.A;"),
+    ("o?.E.A;", "o?.E.A;"),
+    ("(o?.E).A;", "(o?.E).A;"),
+    ("o![\"E\"]![`A`]!;", "o[\"E\"][`A`];"),
+    ("o[k].A;", "o[k].A;"),
+    ("o.n.E.A.toFixed();", "o.n.E.A.toFixed();"),
+    ("o.E?.A.x;", "o.E?.A.x;"),
+    ("o.E?.A!.x;", "o.E?.A.x;"),
+    ("o?.n.E.A.x;", "o?.n.E.A.x;"),
+    ("(o?.[k()])!.A;", "(o?.[k()]).A;"),
+    ("o.m?.().E.A;", "o.m?.().E.A;"),
+    ("(o.m satisfies unknown)?.().E.A;", "o.m?.().E.A;"),
+    ("typeof o.E.A;", "typeof o.E.A;"),
+    ("new o.E.A();", "new o.E.A();"),
+    ("o.E.A.x = o.E.A;", "o.E.A.x = o.E.A;"),
+    ("o.E.A();", "o.E.A();"),
+    ("o.E.A`x`;", "o.E.A`x`;"),
+    ("o.E.A++;", "o.E.A++;"),
+    ("delete o?.E.A.x;", "delete o?.E.A.x;"),
   ] {
     let js = run(&format!("{namespace} {code}"));
+    assert!(js.contains(&format!("\n{output}\n")), "{code}\n{js}");
+    assert!(js.contains(&hidden("E", "A: 42")), "{code}\n{js}");
+    assert_eq!(code.contains("[k"), js.contains(&hidden("G", "A: 7")), "{code}\n{js}");
+  }
+  for (code, expected) in [
+    // The property exists before the namespace can use it, but not before its directives.
+    (
+      "namespace N { 'use strict'; export const enum E { A = 1 } export const t = f(N) }",
+      "'use strict';\n  Reflect.defineProperty(N, \"E\", {",
+    ),
+    // The first block creates the object, which can be frozen before the next one.
+    (
+      "namespace N { export const t = 0 } Object.freeze(N); namespace N { export const enum E { A = 1 } } f(N);",
+      "(function(N) {\n  Reflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "class N {} namespace N { export const enum E { A = 1 } }",
+      "class N {\n}\nReflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "enum N { X } namespace N { export const enum E { A = 1 } } f(N);",
+      "}(N || {});\nReflect.defineProperty(N, \"E\", {",
+    ),
+    // A function exists before all other statements.
+    (
+      "f(N); function N() {} namespace N { export const enum E { A = 1 } }",
+      "Reflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "export namespace N.M { export const enum E { A = 1 } export const t = 0 }",
+      "Reflect.defineProperty(M, \"E\", {",
+    ),
+    (
+      "namespace N { namespace M { export const enum E { A = 1 } export const t = 0 } export const get = () => M }",
+      "Reflect.defineProperty(M, \"E\", {",
+    ),
+    (
+      "namespace N { export const enum D { A = 1 } export import E = D; export const t = 0 } f(N);",
+      "Reflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "namespace N { export function self(this: unknown) { return this } export const enum E { A = 1 } } N.self();",
+      "Reflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
+      "globalThis.Reflect.defineProperty(N, \"E\", {",
+    ),
+    (
+      "const Reflect = 1, globalThis = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
+      "Object.defineProperty(N, \"E\", {",
+    ),
+    (
+      "namespace N { export const enum E { A = 1, __proto__ = 2, 'a-b' = 3 } export const t = 0 } f(N); o.E.__proto__; o.E['a-b'];",
+      "A: 1,\n      [\"__proto__\"]: 2,\n      \"a-b\": 3",
+    ),
+  ] {
+    let js = run(&format!("{code} o.E.A;"));
     assert!(js.contains(expected), "{code}\n{js}");
-    assert!(js.contains("function _constant(object"), "{code}\n{js}");
-    assert!(js.contains(function), "{code}\n{js}");
+    assert!(js.contains("o.E.A;"), "{code}\n{js}");
   }
-  // These need the member itself.
+  // No other expression can have these namespaces, or they do not exist at runtime.
   for code in [
-    "o.E.A();",
-    "o.E.A?.();",
-    "(o.E.A)();",
-    "o.E.A`x`;",
-    "o.E.A++;",
-    "delete o.E.A;",
-    "delete o?.E.A;",
-    "o.E.A = 1;",
-    "(o.E.A) = 1;",
-    "[o.E.A] = [1];",
-    "({ x: o.E.A } = { x: 1 });",
-    "for (o.E.A of [1]) {}",
+    "namespace N { export const enum E { A = 1 } }",
+    "namespace N { export const enum E { A = 1 } export const t = 0 } N.t; f(N.t);",
+    "namespace N { export const enum E { A = 1 } export const t = 0 } Object.keys(N); Reflect.ownKeys(N); 'E' in N; typeof N;",
+    "namespace N { export const enum E { A = 1 } export const t = 0 } Object.freeze(N); if (o === N) f(1);",
+    "namespace N { export const enum E { A = 1 } export function t() { return 1 } } N.t(); N.t?.();",
+    "namespace N { export namespace M { export const enum E { A = 1 } export const t = 0 } } import M = N.M; f(M.t);",
+    "declare namespace N { const enum E { A = 1 } const t: 0; } f(N);",
+    "declare class N {} namespace N { export const enum E { A = 1 } } f(N);",
   ] {
-    let js = run(&format!("{namespace} {code}"));
-    assert!(!js.contains("_constant"), "{code}\n{js}");
+    let js = run(&format!("{code} o.E.A;"));
+    let is_hidden = js.contains("Reflect.defineProperty");
+    assert!(js.contains("o.E.A;") && !is_hidden, "{code}\n{js}");
   }
-  for (namespaces, expected) in [
-    (
-      "export namespace A.B { export const enum E { A = 1 } export const t = 0 }",
-      "object === A?.B ? 1",
-    ),
-    (
-      "namespace A { namespace B { export const enum E { A = 1 } export const t = 0 } export const b = B; }",
-      "object === _namespace ? 1",
-    ),
-    (
-      "declare namespace A { const enum E { A = 1 } const t: 0; }",
-      "typeof A !== \"undefined\" && object === A ? 1",
-    ),
-    (
-      "declare namespace A { namespace B { const enum E { A = 1 } const t: 0; } }",
-      "typeof A !== \"undefined\" && object === A?.B ? 1",
-    ),
-    (
-      "namespace A { export const enum E { A = 1 } export import F = E; export const t = 0 } o.F.A;",
-      "object === A ? 1 : object.F.A",
-    ),
-  ] {
-    let js = run(&format!("{namespaces} o.E.A;"));
-    assert!(js.contains(expected), "{namespaces}\n{js}");
-    assert!(!js.contains("[\"A\"]"), "{namespaces}\n{js}");
-  }
-  // A namespace that does not exist at runtime cannot be the object.
-  let js = run("namespace A { export const enum E { A = 1 } } o.E.A;");
-  assert!(js.contains("o.E.A;") && !js.contains("_constant"), "{js}");
 }
 
-/// Many accesses share the functions, and each one only looks at the enums with its name.
+/// Each read only looks at the enums with its names, also if only the running program knows the name of the enum.
 #[test]
 fn test_constant_enums_of_many_unknown_objects() {
   let count = 400;
   let enums: String = (0..count)
-    .map(|index| format!("export const enum E{index} {{ A = {index} }} "))
+    .map(|index| format!("export const enum E{index} {{ A = {index}, A{index} = {index} }} "))
     .collect();
   let same = "o.E1.A; ".repeat(count);
   let different: String = (0..count).map(|index| format!("o.E{index}.A; ")).collect();
+  let dynamic: String = (0..count).map(|index| format!("o[k].A{index}; ")).collect();
   let missing: String = (0..count).map(|index| format!("o.F{index}.A; ")).collect();
-  for (uses, functions, tests) in [(same, 1, 1), (different, count, count), (missing, 0, 0)] {
-    let code = format!("namespace N {{ {enums} export const t = 0 }} declare const o: Missing; {uses} export {{}};");
+  for (uses, properties) in [(same, 1), (different, count), (dynamic, count), (missing, 0)] {
+    let code = format!(
+      "namespace N {{ {enums} export const t = 0 }} f(N); declare const o: Missing, k: Missing; {uses} export {{}};"
+    );
     let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
-    assert_eq!(functions, js.matches("function _constant").count());
-    assert_eq!(tests, js.matches("object === N").count());
-    assert!(js.len() < count * 130, "{}", js.len());
+    assert_eq!(properties, js.matches("Reflect.defineProperty(N").count());
+    assert_eq!(properties, js.matches("value: {").count());
+    assert!(js.len() < count * 150, "{}", js.len());
   }
 }
 

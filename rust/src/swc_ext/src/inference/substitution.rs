@@ -73,9 +73,29 @@ impl<'a> Symbols<'a> {
     self.substituted(ty, &mut arguments)
   }
 
-  /// The type of a place without the type parameters of the call around it, which have no arguments yet.
-  pub(super) fn with_constraints(&mut self, ty: &Type) -> Option<Type> {
-    self.without_parameters(ty, Self::constraint_or_unknown)
+  /// The type of a place with the type arguments that a call in the arguments of another one sees. Without any, it is the
+  /// constraint of the type parameter.
+  pub(super) fn with_context_arguments(&mut self, ty: &Type) -> Option<Type> {
+    self.without_parameters(ty, |symbols, name| {
+      let mut open = symbols.inference.open_params.iter();
+      let Some(position) = open.rposition(|open| open.name == *name) else {
+        return symbols.constraint_or_unknown(name);
+      };
+      if symbols.inference.open_params[position].context.is_none() {
+        let call = symbols.inference.open_params[position].call;
+        for index in 0..symbols.inference.open_params.len() {
+          let open = &symbols.inference.open_params[index];
+          if open.call != call {
+            continue;
+          }
+          let name = open.name.clone();
+          let known = open.place.clone().or(open.known.clone());
+          let ty = known.unwrap_or_else(|| symbols.constraint_or_unknown(&name));
+          symbols.inference.open_params[index].context = Some(ty);
+        }
+      }
+      symbols.inference.open_params[position].context.clone().flatten()
+    })
   }
 
   /// The type of a place with the type arguments that the calls around it already have. It asks for nothing instead of the
@@ -83,8 +103,8 @@ impl<'a> Symbols<'a> {
   pub(super) fn without_open_parameters(&mut self, ty: &Type) -> Option<Type> {
     self.without_parameters(ty, |symbols, name| {
       let mut open = symbols.inference.open_params.iter().rev();
-      match open.find(|(open, _)| open == name) {
-        Some((_, known)) => known.clone().unwrap_or(Some(Type::never())),
+      match open.find(|open| open.name == *name) {
+        Some(open) => open.known.clone().unwrap_or(Some(Type::never())),
         None => symbols.constraint_or_unknown(name),
       }
     })
@@ -221,6 +241,9 @@ impl<'a> Symbols<'a> {
   }
 
   fn substituted_signature(&mut self, function: usize, arguments: &mut Arguments) -> Option<usize> {
+    if let Some(object) = arguments.receiver.clone().filter(|_| arguments.names.is_empty()) {
+      return Some(self.function_of_object(function, &object));
+    }
     let signature = self.inference.functions[function].clone();
     let is_plain = signature.type_params.is_none()
       && signature.receiver.is_none()

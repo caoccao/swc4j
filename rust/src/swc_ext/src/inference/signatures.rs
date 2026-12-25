@@ -26,6 +26,7 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Relation, Shape, Signature};
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument as CallArgument, CallSite, accepts_type_arguments};
+use super::receivers::annotation_mentions_receiver;
 use super::relations::{all, any};
 use super::types::{Literal, MAX_TYPES, Type};
 use crate::symbols::Symbols;
@@ -63,6 +64,9 @@ struct Argument {
 
 /// The parameters of a signature.
 pub(super) struct Arguments {
+  /// Whether some parameters come after the ones that `rest` stands for, which then has all of their types. Only the whole
+  /// list tells which one an argument belongs to.
+  pub has_end: bool,
   list: Vec<Argument>,
   /// The type of all further arguments. The inner option is an unknown type.
   pub rest: Option<Option<Type>>,
@@ -93,7 +97,7 @@ impl Arguments {
   }
 }
 
-/// Finds `this` in code, except in functions and classes with a `this` of their own.
+/// Finds `this` and `super` in code, except in functions and classes with a `this` of their own.
 struct Receivers(bool);
 
 impl Visit for Receivers {
@@ -102,6 +106,10 @@ impl Visit for Receivers {
   fn visit_class(&mut self, _: &Class) {}
 
   fn visit_function(&mut self, _: &Function) {}
+
+  fn visit_super_prop_expr(&mut self, _: &SuperPropExpr) {
+    self.0 = true;
+  }
 
   fn visit_this_expr(&mut self, _: &ThisExpr) {
     self.0 = true;
@@ -122,6 +130,15 @@ fn body_mentions_receiver(body: FunctionBody) -> bool {
     FunctionBody::Function(function) => function.visit_children_with(&mut receivers),
   }
   receivers.0
+}
+
+/// Whether the type of a function can have the type `this`.
+pub(super) fn has_this_type(signature: &Signature) -> bool {
+  let params = signature.params.iter().filter_map(|param| param.annotation);
+  if params.chain(signature.annotation).any(annotation_mentions_receiver) {
+    return true;
+  }
+  signature.annotation.is_none() && signature.body.is_some_and(body_mentions_receiver)
 }
 
 impl<'a> Symbols<'a> {
@@ -336,7 +353,43 @@ impl<'a> Symbols<'a> {
         SignatureKind::Construct => &shape.constructs,
       });
     }
+    if signatures.len() > 1 && signatures.len() <= MAX_TYPES && self.is_intersection(scope) {
+      return self.different_signatures(&signatures);
+    }
     Some(signatures)
+  }
+
+  /// The signatures of an intersection. Several parts can have the same one, of which only the first counts. The result is
+  /// none if it is not known which one that is and only one of them has a type for `this`.
+  fn different_signatures(&mut self, signatures: &[usize]) -> Option<Vec<usize>> {
+    let mut known: Vec<usize> = vec![];
+    for signature in signatures {
+      let mut is_known = false;
+      for other in &known {
+        let params = self.inference.functions[*other].type_params;
+        let functions = match params {
+          Some(params) => [*other, *signature].map(|function| self.shared_signature(function, params)),
+          None => [Some(*other), Some(*signature)],
+        };
+        let [Some(first), Some(second)] = functions else {
+          continue;
+        };
+        let has_receiver = |function: usize| self.inference.functions[function].receiver.is_some();
+        let is_alike = has_receiver(first) == has_receiver(second);
+        match self.has_identical_signature(first, second) {
+          Some(true) => is_known = true,
+          None if !is_alike => return None,
+          _ => {}
+        }
+        if is_known {
+          break;
+        }
+      }
+      if !is_known {
+        known.push(*signature);
+      }
+    }
+    Some(known)
   }
 
   /// Whether a value has the signatures of an object type.
@@ -372,7 +425,7 @@ impl<'a> Symbols<'a> {
         Some(params) => [signature, expected].map(|function| self.shared_signature(*function, params)),
         None => {
           let result = self.return_type(*expected);
-          let known = self.signature_in_context(*signature, *expected, result);
+          let known = self.signature_in_context(*signature, *expected, result, None);
           if let Some(known) = known
             && let Some(result) = self.is_assignable_signature(known, *expected, None)
           {
@@ -456,12 +509,14 @@ impl<'a> Symbols<'a> {
     })
   }
 
-  /// A signature with the type arguments that follow from the parameters and the result of another one.
+  /// A signature with the type arguments that follow from the parameters and the result of another one. The types of this one
+  /// can need the type arguments of a scope.
   pub(super) fn signature_in_context(
     &mut self,
     function: usize,
     context: usize,
     result: Option<Type>,
+    scope: Option<usize>,
   ) -> Option<usize> {
     let signature = self.inference.functions[function].clone();
     let Some(type_params) = signature.type_params else {
@@ -469,14 +524,19 @@ impl<'a> Symbols<'a> {
     };
     let known = self.inference.functions[context].clone();
     let params = self.arguments(&known)?;
-    let args = params
-      .list
-      .into_iter()
-      .map(|argument| CallArgument::Element(argument.ty));
-    let rest = params
-      .rest
-      .map(|ty| CallArgument::List(Some(self.shape(Shape::array(ty)))));
-    let site = CallSite::with_types(known.block, args.chain(rest).collect(), result);
+    let apply = |symbols: &mut Self, ty: Option<Type>| match scope {
+      Some(scope) => symbols.with_arguments(&ty?, scope),
+      None => ty,
+    };
+    let mut args = vec![];
+    for argument in params.list {
+      args.push(CallArgument::Element(apply(self, argument.ty)));
+    }
+    if let Some(ty) = params.rest {
+      let ty = apply(self, ty);
+      args.push(CallArgument::List(Some(self.shape(Shape::array(ty)))));
+    }
+    let site = CallSite::with_types(known.block, args.into(), result);
     let args = self.infer_arguments(&site, &signature, type_params);
     self.applied_signature(function, |_, _, param| {
       let index = type_params.params.iter().position(|other| std::ptr::eq(other, param))?;
@@ -621,6 +681,17 @@ impl<'a> Symbols<'a> {
     self.return_type(function)
   }
 
+  /// The type of a rest parameter if only a comparison with all arguments together tells whether it accepts them: several
+  /// lists, or one that goes on after a rest element.
+  pub(super) fn rest_list(&mut self, signature: &Signature<'a>) -> Option<Type> {
+    if let Some(lists) = self.rest_union(signature) {
+      return Some(lists);
+    }
+    let has_end = self.arguments(signature)?.has_end;
+    let param = signature.params.last().filter(|_| has_end)?;
+    self.parameter_type(signature, param)
+  }
+
   /// A rest parameter with several possible tuples is a choice of argument lists, not an array of their elements.
   pub(super) fn rest_union(&mut self, signature: &Signature<'a>) -> Option<Type> {
     let param = signature.params.last().filter(|param| param.is_rest)?;
@@ -692,7 +763,7 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
-    let compare_lists = self.rest_union(&from).is_some() || self.rest_union(&to).is_some();
+    let compare_lists = self.rest_list(&from).is_some() || self.rest_list(&to).is_some();
     let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
     let required = if self.inference.relation == Relation::StrictSubtype {
       // Of two functions, the one with fewer parameters is the subtype.
@@ -995,7 +1066,12 @@ impl<'a> Symbols<'a> {
       Type::Deferred(deferred) => vec![deferred.limit.clone()],
       Type::Function(function) if visited.insert(ty.clone()) => {
         let signature = self.inference.functions[*function].clone();
-        if signature.type_params.is_some() {
+        // A method that remembers its object has no `this` left.
+        let is_bound = signature
+          .object
+          .as_ref()
+          .is_some_and(|object| !matches!(object, Type::This(_)));
+        if signature.type_params.is_some() || is_bound {
           return Some(false);
         }
         let params = signature.params.iter();
@@ -1049,14 +1125,35 @@ impl<'a> Symbols<'a> {
   }
 
   pub(super) fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
+    let ty = self.declared_parameter_type(signature, param)?;
+    match &signature.object {
+      Some(object) if self.inference.has_receivers && self.mentions_receiver_type(&ty)? => {
+        self.with_receiver(&ty, object)
+      }
+      _ => Some(ty),
+    }
+  }
+
+  fn declared_parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
     if let Some(ty) = &param.inferred {
       return Some(ty.clone());
     }
     match param.annotation {
       Some(annotation) => self.type_of(signature.block, annotation),
       None if let Some(value) = param.initializer => {
+        if let Some(body) = signature.body {
+          let index = signature.params.iter().position(|other| std::ptr::eq(other, param))?;
+          if let Some(ty) = self.contextual_default(body.address(), index) {
+            return ty;
+          }
+        }
         if param.pattern.is_some() {
-          self.destructured_type(signature.block, value, None).map(Type::widen)
+          let expected = param
+            .pattern
+            .and_then(|pat| self.pattern_type(signature.block, pat, false));
+          self
+            .destructured_type(signature.block, value, expected)
+            .map(Type::widen)
         } else {
           self.expression_type(signature.block, value).map(Type::widen)
         }
@@ -1079,7 +1176,7 @@ impl<'a> Symbols<'a> {
     if signature.type_params.is_some() {
       return None;
     }
-    if self.rest_union(&signature).is_none()
+    if self.rest_list(&signature).is_none()
       && let Some(arguments) = self.arguments(&signature)
     {
       // The last parameters with the type `void` are optional, too.
@@ -1113,6 +1210,7 @@ impl<'a> Symbols<'a> {
   /// The types of the parameters, if the number of them is known.
   pub(super) fn arguments(&mut self, signature: &Signature<'a>) -> Option<Arguments> {
     let mut arguments = Arguments {
+      has_end: false,
       list: vec![],
       rest: None,
     };
@@ -1141,9 +1239,10 @@ impl<'a> Symbols<'a> {
         _ => return None,
       };
       for element in self.list_elements(scope)? {
-        if arguments.rest.is_some() {
-          // Nothing tells the position of an element after a rest element.
-          return None;
+        if let Some(rest) = arguments.rest.take() {
+          arguments.has_end = true;
+          arguments.rest = Some(Type::union([rest, element.ty]));
+          continue;
         }
         match element.kind {
           ElementKind::Rest => arguments.rest = Some(element.ty),
