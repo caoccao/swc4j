@@ -825,6 +825,9 @@ fn run_passes(
   if !syntax.blocks.is_empty() {
     program.visit_mut_with(&mut super::namespace_members::NamespaceMembers::new(&syntax));
   }
+  if !syntax.enums.is_empty() || !syntax.blocks.is_empty() {
+    super::local_names::rename_parameters(&mut program, &syntax.blocks);
+  }
   if kind == ModuleKind::Esm {
     // Only exports with a value are left now.
     super::output_syntax::check_exported_names(&program, exports);

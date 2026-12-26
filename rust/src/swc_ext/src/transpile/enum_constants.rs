@@ -348,15 +348,18 @@ impl HiddenMembers<'_> {
   /// return another class, which then needs the same enums. They run before the static code, unless they are legacy ones.
   fn add_to_class(&mut self, id: Option<&Ident>, class: &mut Class) {
     let mut table = id.and_then(|id| self.table(id));
-    if table.is_none() && !self.enums.derived.contains(&class.span) {
+    let is_derived = self.enums.derived.contains(&class.span);
+    if table.is_none() && !is_derived {
       return;
     }
-    let is_decorated = self.decorate(class, &mut table);
+    let is_decorated = self.decorate(class, &mut table, is_derived);
     if is_decorated && !self.is_legacy {
       return;
     }
     let args = std::iter::once(ThisExpr { span: DUMMY_SP }.into()).chain(table);
-    let entry = self.helpers.call("_addEnums", args);
+    // Only a class with a base class needs to look for it.
+    let add = if is_derived { "_inheritEnums" } else { "_addEnums" };
+    let entry = self.helpers.call(add, args);
     let block = StaticBlock {
       span: DUMMY_SP,
       body: BlockStmt {
@@ -367,7 +370,7 @@ impl HiddenMembers<'_> {
     class.body.insert(0, ClassMember::StaticBlock(block));
   }
 
-  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>) -> bool {
+  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, mut is_derived: bool) -> bool {
     if self.is_legacy {
       for decorator in legacy_class_decorators(class) {
         *decorator = self.helpers.call("_keepEnums", [decorator.take()]);
@@ -379,7 +382,12 @@ impl HiddenMembers<'_> {
     let decorators = class.decorators.iter_mut().rev();
     for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
       self.helpers.bind(&mut decorator.expr);
-      let args = std::iter::once(*decorator.expr.take()).chain(table.take());
+      let mut args = vec![*decorator.expr.take()];
+      args.extend(table.take());
+      if std::mem::take(&mut is_derived) {
+        args.resize_with(2, || *Expr::undefined(DUMMY_SP));
+        args.push(Lit::from(true).into());
+      }
       *decorator.expr = self.helpers.call("_keepEnums", args);
       decorator.span = DUMMY_SP;
     }

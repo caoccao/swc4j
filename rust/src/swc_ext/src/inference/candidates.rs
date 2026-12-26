@@ -29,6 +29,7 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::annotations::without_parens;
+use super::arguments::parts_of;
 use super::declarations::{Base, Field, Kind, Parameter, Property, Shape, Signature, TypeName};
 use super::flow::address;
 use super::indexes::Indexes;
@@ -1511,9 +1512,26 @@ impl<'a> Symbols<'a> {
       }
       // `NoInfer<T>` is the same type as `T`.
       let [from, to] = [from.at(index)??, to.at(index)??].map(|ty| self.without_barrier(ty));
+      if let [Type::Branded(..), Type::Branded(..)] = [&from, &to] {
+        // `T & {}` and `T & object` accept the same values here, but they are two types.
+        let is_object = signatures.each_ref().map(|signature| {
+          let param = signature.params.get(index).and_then(|param| param.annotation);
+          param.is_some_and(|ty| self.has_non_primitive_part(signature.block, ty))
+        });
+        if is_object[0] != is_object[1] {
+          return Some(false);
+        }
+      }
       results.push(self.is_identical(&from, &to));
     }
     all(results)
+  }
+
+  /// Whether a part of an intersection is `object`.
+  fn has_non_primitive_part(&mut self, block: usize, annotation: &'a TsType) -> bool {
+    let parts = parts_of(annotation).iter();
+    let mut types = parts.map(|part| self.type_of(block, part));
+    types.any(|ty| ty == Some(Type::NonPrimitive))
   }
 
   /// Whether two generic signatures have the same type parameters, apart from the names.

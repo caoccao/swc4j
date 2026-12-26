@@ -26,6 +26,7 @@ mod jsx;
 mod jsx_precompile;
 mod key_annotations;
 mod legacy_decorators;
+mod local_names;
 mod names;
 mod namespace_members;
 mod namespaces;

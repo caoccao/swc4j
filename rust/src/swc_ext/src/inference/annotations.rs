@@ -282,6 +282,9 @@ impl<'a> Symbols<'a> {
       TsType::TsTypeRef(reference) => {
         let params = reference.type_params.iter().flat_map(|args| &args.params);
         let args: Vec<_> = params.map(|ty| self.type_of(block, ty)).collect();
+        if let Some(ty) = self.omission_of_parts(block, reference, &args) {
+          return ty;
+        }
         match &reference.type_name {
           TsEntityName::Ident(id) => self.named_or_global_type(block, id, args),
           name => self.type_name(block, name, args),
@@ -331,6 +334,10 @@ impl<'a> Symbols<'a> {
   /// A generic type of TypeScript, which remembers its arguments if it makes a new object.
   fn utility_with_origin(&mut self, name: &Atom, args: Vec<Option<Type>>) -> Option<Type> {
     let ty = self.utility_type(name, &args)?;
+    self.with_utility_origin(name, args, ty)
+  }
+
+  fn with_utility_origin(&mut self, name: &Atom, args: Vec<Option<Type>>, ty: Type) -> Option<Type> {
     // Without the names of the members, the type can be the argument itself.
     let is_argument = matches!(ty, Type::Object(_)) && args.contains(&Some(ty.clone()));
     if UTILITIES.contains(&&**name) && !is_argument {
@@ -2294,20 +2301,12 @@ impl<'a> Symbols<'a> {
       object => Some(self.object_of(object)?),
     };
     let object = scope.map_or_else(|| object.clone(), Type::Object);
-    let mut keys = self.expand(selected);
-    if !is_picked {
+    let keys = if is_picked {
+      self.expand(selected)
+    } else {
       let all = self.keys_type(&object)?;
-      keys = vec![];
-      for key in self.expand(&all) {
-        if key.is_any() && !selected.is_any() {
-          keys.push(Type::String);
-        } else if key.is_recent() {
-          keys.extend((!selected.has(&key)).then_some(key));
-        } else if !self.is_assignable(&key, selected)? {
-          keys.push(key);
-        }
-      }
-    }
+      self.keys_without(&all, selected)?
+    };
     if keys.len() > MAX_TYPES {
       return None;
     }
@@ -2334,6 +2333,72 @@ impl<'a> Symbols<'a> {
       }
     }
     Some(self.shape(shape))
+  }
+
+  /// The keys that are not excluded.
+  fn keys_without(&mut self, all: &Type, excluded: &Type) -> Option<Vec<Type>> {
+    let mut keys = vec![];
+    for key in self.expand(all) {
+      if key.is_any() && !excluded.is_any() {
+        keys.push(Type::String);
+      } else if key.is_recent() {
+        keys.extend((!excluded.has(&key)).then_some(key));
+      } else if !self.is_assignable(&key, excluded)? {
+        keys.push(key);
+      }
+    }
+    Some(keys)
+  }
+
+  /// `Omit<T & { a: 1 }, "a">` for a type argument that excludes the other type. TypeScript already has `keyof T | "a"` for the
+  /// keys before it knows `T`. So these are the keys of both types, although no value has the object. The inner result is the
+  /// type, and there is no outer one if this is not such a type.
+  #[allow(clippy::option_option)]
+  fn omission_of_parts(
+    &mut self,
+    block: usize,
+    reference: &'a TsTypeRef,
+    args: &[Option<Type>],
+  ) -> Option<Option<Type>> {
+    let id = reference.type_name.as_ident()?;
+    let object = reference.type_params.as_ref()?.params.first()?;
+    let TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(parts)) =
+      without_parens(object)
+    else {
+      return None;
+    };
+    let [Some(object), Some(excluded)] = args else {
+      return None;
+    };
+    let has_conflict = match object {
+      Type::Object(scope) => {
+        let scopes = self.parts(*scope);
+        self.has_conflict(&scopes) == Some(true)
+      }
+      object => object.is_never(),
+    };
+    if id.sym != "Omit"
+      || !has_conflict
+      || !self.is_unresolved(id)
+      || !self.is_global_type(block, &id.sym)
+      || self.argument_types_in(block, parts).is_empty()
+    {
+      return None;
+    }
+    let mut keys = vec![];
+    for part in &parts.types {
+      let keys_of_part = self.type_of(block, part).and_then(|ty| self.keys_type(&ty));
+      let Some(all) = keys_of_part else { return Some(None) };
+      let Some(others) = self.keys_without(&all, excluded) else {
+        return Some(None);
+      };
+      keys.extend(others.into_iter().map(Some));
+    }
+    let Some(keys) = Type::union(keys) else {
+      return Some(None);
+    };
+    let ty = self.picked_type(&Type::never(), &keys, true);
+    Some(ty.and_then(|ty| self.with_utility_origin(&id.sym, args.to_vec(), ty)))
   }
 
   /// The object with the members of a primitive type and the ones that it has in addition, e.g. for `string & { a: 1 }`.

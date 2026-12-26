@@ -461,17 +461,7 @@ impl<'a> Symbols<'a> {
         ty => ResultContext::Type(ty),
       };
     }
-    match self.placed_type(block, body) {
-      // The place of such a function is the function itself.
-      ResultContext::Type(None) if self.inference.settled_functions.contains(&body.address()) => {
-        if body.is_async() || body.is_generator() {
-          ResultContext::None
-        } else {
-          ResultContext::Own
-        }
-      }
-      context => context,
-    }
+    self.placed_type(block, body)
   }
 
   fn placed_type(&mut self, block: usize, body: FunctionBody<'a>) -> ResultContext {

@@ -20,7 +20,6 @@
 use swc_ecma_ast::*;
 
 use super::annotations::{key_operand, type_name, without_parens};
-use super::argument_places::{CopiedList, PlacePart};
 use super::arguments::{has_key_type, stand_in};
 use super::candidates::{Candidates, is_nullish};
 use super::declarations::{Field, Shape};
@@ -61,19 +60,6 @@ pub(super) struct Mapping<'a> {
 }
 
 impl Mapping<'_> {
-  /// What the mapped type says about a list.
-  pub fn place_part(&self) -> PlacePart {
-    PlacePart::Copy(CopiedList {
-      is_blocked: self.is_blocked,
-      is_const: false,
-      is_mapped: true,
-      is_optional: self.is_optional,
-      is_pick: self.has_pick || self.keys.is_some(),
-      is_readonly: self.is_readonly,
-      name: self.parameter.clone(),
-    })
-  }
-
   /// Whether its members have the types of the object.
   pub fn is_plain(&self) -> bool {
     self.template.is_none()

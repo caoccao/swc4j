@@ -85,15 +85,18 @@ impl Arguments {
 
   /// The number of arguments that a call needs. The last ones with the type `void` can be missing, too.
   pub fn required(&self) -> usize {
-    let has_void = |ty: &Type| ty.has(&Type::fixed(Literal::Void));
     let is_required = |argument: &Argument| !argument.is_optional;
     let count = || self.list.iter().rposition(is_required).map_or(0, |last| last + 1);
-    let count = self.required.unwrap_or_else(count).min(self.list.len());
-    let accepts_nothing = |argument: &Argument| argument.ty.as_ref().is_some_and(has_void);
-    let last = self.list[..count]
-      .iter()
-      .rposition(|argument| !accepts_nothing(argument));
-    last.map_or(0, |last| last + 1)
+    let mut count = self.required.unwrap_or_else(count);
+    if self.rest.is_none() {
+      count = count.min(self.list.len());
+    }
+    let void = Type::fixed(Literal::Void);
+    let accepts_nothing = |index: &usize| self.at(*index).flatten().is_some_and(|ty| ty.has(&void));
+    while count > 0 && accepts_nothing(&(count - 1)) {
+      count -= 1;
+    }
+    count
   }
 
   /// The type of the argument at a position, if there can be one.

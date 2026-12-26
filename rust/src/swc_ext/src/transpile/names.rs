@@ -262,12 +262,16 @@ impl HostNames {
     self.original.extend(ids);
   }
 
-  /// Hygiene would rename a class if the file also uses a global with its name, even in other code.
+  /// Hygiene would rename a declaration if the file also uses a global with its name, even in other code.
   pub fn hide_globals(&mut self, program: &mut Program) {
+    let classes = std::mem::take(&mut self.classes).into_iter();
+    let mut globals: HashSet<_> = classes.map(|name| (name, self.unresolved)).collect();
+    globals.extend(super::local_names::shared_globals(program));
     let mut renames = vec![];
-    for name in std::mem::take(&mut self.classes) {
-      let alias = self.alias(&name);
-      renames.push(((name, self.unresolved), (alias, self.unresolved)));
+    for id in globals {
+      let alias = self.alias(&id.0);
+      let ctxt = id.1;
+      renames.push((id, (alias, ctxt)));
     }
     if !renames.is_empty() {
       program.visit_mut_with(&mut IdentRenamer::new(&renames.into_iter().collect()));

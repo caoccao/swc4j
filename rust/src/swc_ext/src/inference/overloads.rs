@@ -455,18 +455,20 @@ impl<'a> Symbols<'a> {
     {
       return Some(None);
     }
-    let is_required = |param: &&Parameter| !param.is_optional && !param.is_rest;
     let Some(type_params) = signature.type_params else {
       return self.accepts_overload(site, &signature, function, relation, skips);
     };
     // The last ones can also be missing if they accept `void`. TypeScript looks at this before it knows the type arguments.
-    let missing: Vec<_> = signature
-      .params
-      .iter()
-      .take(signature.required.unwrap_or(count))
-      .skip(site.args.len())
-      .filter(is_required)
-      .collect();
+    let is_required = |param: &&Parameter| !param.is_optional && !param.is_rest;
+    let params = signature.params.iter().take(signature.required.unwrap_or(count));
+    let mut missing: Vec<_> = params.skip(site.args.len()).filter(is_required).collect();
+    // In a combined signature, a required one can also belong to the rest parameter.
+    let rest = signature.params.last().filter(|param| param.is_rest);
+    missing.extend(rest.filter(|_| {
+      signature
+        .required
+        .is_some_and(|required| required >= count && required > site.args.len())
+    }));
     if !is_open && !missing.is_empty() {
       let names: Vec<_> = type_params.params.iter().map(|param| param.name.to_id()).collect();
       let scope = self.parameter_scope(signature.block, type_params);
@@ -477,7 +479,10 @@ impl<'a> Symbols<'a> {
       };
       let mut results = vec![];
       for param in missing {
-        let ty = self.parameter_type(&applied, param);
+        let mut ty = self.parameter_type(&applied, param);
+        if param.is_rest {
+          ty = ty.and_then(|ty| self.element(&ty));
+        }
         let is_generic = param.annotation.is_some_and(|annotation| uses_any(annotation, &names));
         results.push(match ty {
           Some(ty) => Some(ty.has(&Type::fixed(Literal::Void))),

@@ -29,11 +29,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
+use super::names::is_direct_eval;
 use crate::inference::skip_assertions;
 use crate::symbols::written_name;
 
@@ -43,56 +45,211 @@ pub(super) struct EnumObjects<'a> {
   pub enums: &'a HashSet<Span>,
   /// The calls that have to run as soon as the object of an enum exists, with the object as the first argument.
   pub entries: HashMap<Span, Expr>,
-  /// Whether the program can add setters to the prototype of all objects.
+  /// Whether the file can add setters to the prototype of all objects.
   pub has_setters: bool,
   pub unresolved: SyntaxContext,
 }
 
-/// Whether code can add a setter to the prototype of all objects.
+/// Whether code can add a setter to the prototype of all objects. Too many expressions lead to this prototype, so that the
+/// functions that define a setter decide this, with each object that they could get.
 #[derive(Default)]
 pub(super) struct Setters {
-  has_prototype: bool,
-  has_setter: bool,
+  /// The variables that can have the object with these functions.
+  aliases: HashSet<Id>,
+  exist: bool,
+  /// The variables with members whose names only the running program knows.
+  unnamed: HashSet<Id>,
+}
+
+/// The text of a string, also with several parts.
+fn constant_text(expr: &Expr) -> Option<String> {
+  match skip_assertions(expr) {
+    Expr::Bin(bin) if bin.op == BinaryOp::Add => {
+      let mut parts = vec![constant_text(&bin.right)?];
+      let mut left = &*bin.left;
+      while let Expr::Bin(bin) = skip_assertions(left)
+        && bin.op == BinaryOp::Add
+      {
+        parts.push(constant_text(&bin.right)?);
+        left = &bin.left;
+      }
+      parts.push(constant_text(left)?);
+      parts.reverse();
+      Some(parts.concat())
+    }
+    Expr::Lit(Lit::Str(text)) => Some(text.value.to_string_lossy().into_owned()),
+    Expr::Tpl(template) if template.exprs.is_empty() => {
+      let texts = template.quasis.iter();
+      Some(
+        texts
+          .filter_map(|text| Some(text.cooked.as_ref()?.to_string_lossy()))
+          .collect(),
+      )
+    }
+    _ => None,
+  }
+}
+
+/// Whether a property with this descriptor has no setter for sure.
+fn has_no_setter(descriptor: &Expr) -> bool {
+  let Expr::Object(descriptor) = skip_assertions(descriptor) else {
+    return false;
+  };
+  let is_other_name = |name: &PropName| match name {
+    PropName::BigInt(_) | PropName::Num(_) => true,
+    PropName::Computed(_) => false,
+    PropName::Ident(id) => id.sym != "set" && id.sym != "__proto__",
+    PropName::Str(text) => text.value != *"set" && text.value != *"__proto__",
+  };
+  descriptor.props.iter().all(|prop| match prop {
+    PropOrSpread::Prop(prop) => match &**prop {
+      Prop::Assign(_) => false,
+      Prop::Getter(getter) => is_other_name(&getter.key),
+      Prop::KeyValue(value) => is_other_name(&value.key),
+      Prop::Method(method) => is_other_name(&method.key),
+      Prop::Setter(setter) => is_other_name(&setter.key),
+      Prop::Shorthand(id) => id.sym != "set",
+    },
+    PropOrSpread::Spread(_) => false,
+  })
 }
 
 impl Setters {
   pub fn exist(code: &impl VisitWith<Self>) -> bool {
     let mut setters = Self::default();
     code.visit_with(&mut setters);
-    setters.has_prototype && setters.has_setter
+    setters.exist || !setters.aliases.is_disjoint(&setters.unnamed)
   }
 
-  fn add(&mut self, name: &str) {
-    self.has_setter |= matches!(name, "__defineSetter__" | "defineProperties" | "defineProperty");
+  fn add(&mut self, text: &str) {
+    self.exist |= ["__defineSetter__", "defineProperties", "defineProperty"]
+      .iter()
+      .any(|name| text.contains(name));
+  }
+
+  /// Whether the value can be `Object` or `Reflect`.
+  fn is_alias(&self, value: &Expr) -> bool {
+    match skip_assertions(value) {
+      Expr::Ident(id) => matches!(&*id.sym, "Object" | "Reflect") || self.aliases.contains(&id.to_id()),
+      Expr::Member(member) => {
+        written_name(&member.prop).is_some_and(|name| matches!(&*name, "Object" | "Reflect" | "constructor"))
+      }
+      _ => false,
+    }
+  }
+
+  fn add_alias(&mut self, target: Option<&BindingIdent>, value: &Expr) {
+    if let Some(id) = target
+      && self.is_alias(value)
+    {
+      self.aliases.insert(id.to_id());
+    }
   }
 }
 
 impl Visit for Setters {
+  fn visit_assign_expr(&mut self, assign: &AssignExpr) {
+    self.add_alias(assign.left.as_ident(), &assign.right);
+    assign.visit_children_with(self);
+  }
+
+  fn visit_bin_expr(&mut self, bin: &BinExpr) {
+    if bin.op == BinaryOp::Add {
+      let mut parts = String::new();
+      let mut left = bin;
+      // Only the outer one of several additions has the whole text.
+      loop {
+        match constant_text(&left.right) {
+          Some(text) => parts.insert_str(0, &text),
+          None => {
+            self.add(&std::mem::take(&mut parts));
+            left.right.visit_with(self);
+          }
+        }
+        match skip_assertions(&left.left) {
+          Expr::Bin(bin) if bin.op == BinaryOp::Add => left = bin,
+          _ => break,
+        }
+      }
+      match constant_text(&left.left) {
+        Some(text) => parts.insert_str(0, &text),
+        None => left.left.visit_with(self),
+      }
+      return self.add(&parts);
+    }
+    bin.visit_children_with(self);
+  }
+
+  fn visit_call_expr(&mut self, call: &CallExpr) {
+    // The code in a string can also use the variable of the enum.
+    self.exist |= is_direct_eval(call)
+      && call
+        .args
+        .first()
+        .is_some_and(|code| constant_text(&code.expr).is_none());
+    if let Some(member) = call.callee.as_expr().and_then(|callee| callee.as_member())
+      && written_name(&member.prop).is_some_and(|name| name == "defineProperty")
+      && let [object, name, descriptor, ..] = &*call.args
+      && call.args.iter().all(|arg| arg.spread.is_none())
+      && has_no_setter(&descriptor.expr)
+    {
+      member.obj.visit_with(self);
+      object.visit_with(self);
+      name.visit_with(self);
+      return descriptor.visit_with(self);
+    }
+    call.visit_children_with(self);
+  }
+
+  fn visit_ident(&mut self, id: &Ident) {
+    self.add(&id.sym);
+  }
+
   fn visit_ident_name(&mut self, name: &IdentName) {
     self.add(&name.sym);
-    self.has_prototype |= name.sym == "getPrototypeOf";
   }
 
   fn visit_member_expr(&mut self, member: &MemberExpr) {
-    let name = written_name(&member.prop);
-    let is_prototype = |expr: &Expr| {
-      let member = expr.as_member().filter(|member| member.obj.is_ident_ref_to("Object"));
-      member.is_some_and(|member| written_name(&member.prop).is_some_and(|name| name == "prototype"))
-    };
-    if is_prototype(&member.obj) && name.as_ref().is_some_and(|name| name != "__defineSetter__") {
-      // A method such as `Object.prototype.hasOwnProperty` changes nothing.
-      return member.prop.visit_with(self);
+    if let MemberProp::Computed(key) = &member.prop
+      && !matches!(&*key.expr, Expr::Lit(_))
+      && constant_text(&key.expr).is_none()
+    {
+      match skip_assertions(&member.obj) {
+        Expr::Ident(id) if !self.is_alias(&member.obj) => {
+          self.unnamed.insert(id.to_id());
+        }
+        object => self.exist |= self.is_alias(object),
+      }
     }
-    self.has_prototype |= name.is_some_and(|name| match &*name {
-      "__proto__" => true,
-      "prototype" => member.obj.is_ident_ref_to("Object"),
-      _ => false,
-    });
     member.visit_children_with(self);
   }
 
   fn visit_str(&mut self, text: &Str) {
     self.add(&text.value.to_string_lossy());
+  }
+
+  fn visit_tpl_element(&mut self, element: &TplElement) {
+    self.add(&element.raw);
+  }
+
+  fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
+    if let Some(value) = &declarator.init {
+      self.add_alias(declarator.name.as_ident(), value);
+      // The name of a property in a pattern can also be unknown.
+      let has_unknown_name = |prop: &ObjectPatProp| match prop {
+        ObjectPatProp::KeyValue(prop) => prop
+          .key
+          .as_computed()
+          .is_some_and(|key| constant_text(&key.expr).is_none()),
+        _ => false,
+      };
+      self.exist |= self.is_alias(value)
+        && declarator
+          .name
+          .as_object()
+          .is_some_and(|pattern| pattern.props.iter().any(has_unknown_name));
+    }
+    declarator.visit_children_with(self);
   }
 }
 
@@ -221,6 +378,14 @@ impl VisitMut for EnumObjects<'_> {
   fn visit_mut_expr_stmt(&mut self, stmt: &mut ExprStmt) {
     stmt.visit_mut_children_with(self);
     self.add_entry(stmt.span, &mut stmt.expr);
+    if self.enums.contains(&stmt.span)
+      && let Some((_, arg)) = parts(&mut stmt.expr)
+      && let Expr::Ident(id) = arg
+    {
+      // SWC expects that the object of an earlier declaration still exists.
+      let create = ObjectLit::default().make_assign_to(AssignOp::Assign, id.clone().into());
+      *arg = arg.take().make_bin(BinaryOp::LogicalOr, create.wrap_with_paren());
+    }
   }
 
   fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {

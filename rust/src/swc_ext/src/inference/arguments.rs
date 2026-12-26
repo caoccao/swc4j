@@ -26,7 +26,6 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::annotations::{checked_types, is_constraint, is_intersection, without_parens};
-use super::argument_places::ListResults;
 use super::calls::{used_names, uses_any};
 use super::candidates::{Candidate, Candidates};
 use super::declarations::{
@@ -35,6 +34,7 @@ use super::declarations::{
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
 use super::relations::any;
+use super::replay::{ReplayCall, ReplayPlace};
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -315,9 +315,131 @@ impl<'a> Symbols<'a> {
       type_params,
       unclear,
     };
-    self.infer_from_arguments(&mut call);
+    let replayed = self.replayed_arguments(&call);
+    if replayed.len() < call.names.len() {
+      self.infer_from_arguments(&mut call);
+    }
     self.inference.open_params.truncate(outer);
-    self.current_arguments(&call, &[])
+    let is_replayed = |index: usize| replayed.iter().find(|(other, _)| *other == index);
+    if (0..call.names.len()).all(|index| is_replayed(index).is_some()) {
+      return replayed.into_iter().map(|(_, ty)| ty).collect();
+    }
+    let mut args = self.current_arguments(&call, &[]);
+    for (index, ty) in replayed {
+      args[index] = ty;
+    }
+    args
+  }
+
+  /// The type arguments that each depend on a single list, by the indexes of their type parameters.
+  fn replayed_arguments(&mut self, call: &CallInference<'_, 'a>) -> Vec<(usize, Option<Type>)> {
+    let site = call.site;
+    let is_plain = !site.is_overload && !site.is_unclear && site.skipped == Skipped::None;
+    if !is_plain || site.result.is_some() || site.result_args.is_some() || site.open_args.is_some() {
+      return vec![];
+    }
+    if let Some(Some(receiver)) = call.signature.receiver
+      && uses_any(receiver, &call.names)
+    {
+      return vec![];
+    }
+    let places = self.argument_places(call);
+    let used: Vec<_> = places
+      .iter()
+      .map(|place| used_names(place.annotation, &call.names))
+      .collect();
+    let mut args = vec![];
+    for (position, place) in places.iter().enumerate() {
+      let mut names = used[position].clone();
+      // The keys belong to the object of the same mapped type.
+      names.sort_by_key(|name| call.names.iter().position(|other| other == name));
+      names.dedup();
+      let mut others = used.iter().enumerate().filter(|(other, _)| *other != position);
+      if !others.any(|(_, others)| names.iter().any(|name| others.contains(name))) {
+        args.extend(self.replayed_argument(call, place, &names).into_iter().flatten());
+      }
+    }
+    args.sort_by_key(|(index, _)| *index);
+    args
+  }
+
+  fn replayed_argument(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    place: &ArgumentPlace<'a>,
+    names: &[Id],
+  ) -> Option<Vec<(usize, Option<Type>)>> {
+    let param = &call.signature.params[place.param];
+    if place.is_list || param.is_optional {
+      return None;
+    }
+    let Some(Argument::Expr(expr)) = call.arg(place.index) else {
+      return None;
+    };
+    if !expr.unwrap_parens().is_array() {
+      return None;
+    }
+    let indexes = names
+      .iter()
+      .map(|name| call.names.iter().position(|other| other == name));
+    let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
+    let mut places = vec![];
+    if call.signature.parts.is_empty() || call.signature.is_matched {
+      places.push(ReplayPlace {
+        annotation: place.annotation,
+        names: names.to_vec(),
+        scope: call.own_scope,
+      });
+    } else {
+      for function in call.signature.parts.clone() {
+        let signature = self.inference.functions[function].clone();
+        let rest = signature.params.last().filter(|param| param.is_rest);
+        let Some(param) = signature.params.get(place.index).or(rest) else {
+          // This function says nothing about the argument.
+          continue;
+        };
+        if param.is_optional {
+          return None;
+        }
+        let (names, scope) = match signature.type_params {
+          Some(params) => {
+            let names = indexes
+              .iter()
+              .map(|index| Some(params.params.get(*index)?.name.to_id()));
+            let names = names.collect::<Option<_>>()?;
+            (names, self.parameter_scope(signature.block, params))
+          }
+          None => (vec![], signature.block),
+        };
+        let scope = self.parameter_block(&signature, scope);
+        let annotation = if param.is_rest {
+          self.element_annotation(scope, param.annotation?)?
+        } else {
+          param.annotation?
+        };
+        places.push(ReplayPlace {
+          annotation,
+          names,
+          scope,
+        });
+      }
+    }
+    let params: Vec<_> = indexes.iter().map(|index| &call.type_params.params[*index]).collect();
+    let ty = self.replay_call(&ReplayCall {
+      argument: expr,
+      block: call.site.block,
+      params: params.clone(),
+      places,
+      scope: call.own_scope,
+    })?;
+    let mut args = vec![(indexes[0], Some(ty.clone()))];
+    if let ([_, index], [_, param]) = (indexes.as_slice(), params.as_slice()) {
+      let mut types = vec![None; call.names.len()];
+      types[indexes[0]] = Some(ty);
+      let scope = self.apply(call.signature.block, call.type_params, &types);
+      args.push((*index, self.type_of(scope, param.constraint.as_deref()?)));
+    }
+    Some(args)
   }
 
   /// The type arguments that the arguments so far tell. The given names are fixed now.
@@ -802,7 +924,6 @@ impl<'a> Symbols<'a> {
     annotation: &'a TsType,
     expr: &'a Expr,
   ) -> Option<Type> {
-    let has_mutable_list = self.has_mutable_part(call.own_scope, annotation);
     // The part with the members of a type parameter tells everything about the literals.
     let annotation = match self.mapped_part(call, annotation) {
       Some(Some(part)) => part,
@@ -832,14 +953,7 @@ impl<'a> Symbols<'a> {
     // The place of a call in an argument knows no elements of such a type.
     let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
     let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
-      Some(mapping) if !is_call => {
-        let context = self.mapped_context(&mapping, expected);
-        if has_mutable_list {
-          context.and_then(|ty| self.with_mutability(ty, true))
-        } else {
-          context
-        }
-      }
+      Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
       Some(_) => expected,
       None => {
         let scopes = [call.expected_scope, call.stand_ins];
@@ -937,32 +1051,6 @@ impl<'a> Symbols<'a> {
         Some(Type::Parameter(_))
       );
     let is_element = element.is_some();
-    let list = expr.unwrap_parens().as_array().filter(|_| !is_element);
-    // Two arguments for the same type parameter are always compared.
-    let (params, count) = (&call.signature.params, call.site.args.len());
-    let is_used = |name: &&Id| uses_any(place.annotation, std::slice::from_ref(name));
-    let names: Vec<_> = call.names.iter().filter(is_used).cloned().collect();
-    let is_other = |index: usize| {
-      let annotation = params.get(index).or(params.last()).and_then(|param| param.annotation);
-      index != place.index && annotation.is_some_and(|ty| uses_any(ty, &names))
-    };
-    if let Some(list) = list
-      && !(0..count).any(is_other)
-      && !call.site.is_overload
-      && let Some(results) = self.results_of_list(call.own_scope, place.annotation, &call.names, list.elems.len())
-    {
-      let block = call.site.block;
-      match results {
-        ListResults::Later => self.settle_list(block, expr, false),
-        ListResults::Now => self.settle_list(block, expr, true),
-        ListResults::Placed(place) => {
-          for element in list.elems.iter().flatten().filter(|element| element.spread.is_none()) {
-            self.ask_places(block, &element.expr, Some(&place), &[], is_complete);
-          }
-        }
-      }
-      return;
-    }
     let needs_place = call.site.is_overload || is_limited;
     if !needs_place && known.is_empty() && !call.names.iter().any(is_known) {
       return;
@@ -1982,7 +2070,7 @@ fn has_function(expr: &Expr, function: Option<usize>) -> bool {
 }
 
 /// The parts of an intersection.
-fn parts_of(annotation: &TsType) -> &[Box<TsType>] {
+pub(super) fn parts_of(annotation: &TsType) -> &[Box<TsType>] {
   match without_parens(annotation) {
     TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(ty)) => &ty.types,
     _ => &[],

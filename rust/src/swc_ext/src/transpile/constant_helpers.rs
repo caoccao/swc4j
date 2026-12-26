@@ -39,25 +39,28 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 use super::names::{reserve, reserve_from};
 
 /// The variables and functions of the file `enum_constants.js`.
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 11] = [
   "_addEnums",
   "_constants",
   "_enumOf",
+  "_enumOfKey",
   "_hold",
+  "_inheritEnums",
   "_isMissing",
   "_keepEnums",
-  "_keyOf",
   "_link",
   "_methodOf",
   "_take",
 ];
 
 /// The functions and what they need, except for `_constants`.
-const NEEDED: [(&str, &str); 5] = [
-  ("_enumOf", "_keyOf"),
+const NEEDED: [(&str, &str); 7] = [
+  ("_enumOf", "_enumOfKey"),
   ("_hold", "_link"),
+  ("_inheritEnums", "_addEnums"),
   ("_isMissing", "_link"),
   ("_keepEnums", "_addEnums"),
+  ("_keepEnums", "_inheritEnums"),
   ("_take", "_link"),
 ];
 

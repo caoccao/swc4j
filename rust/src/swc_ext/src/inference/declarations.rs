@@ -1239,8 +1239,6 @@ pub(crate) struct Inference<'a> {
   pub(super) skipped_function: Option<usize>,
   /// The bodies of the functions in the arguments of a call whose first overload does not expect a function there.
   pub(super) asked_functions: HashSet<usize>,
-  /// The addresses of the functions whose results no comparison needs before their call has its type arguments.
-  pub(super) settled_functions: HashSet<usize>,
   /// The bodies of the functions whose places ask for a result of a type that is not known.
   pub(super) unclear_functions: HashSet<usize>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.

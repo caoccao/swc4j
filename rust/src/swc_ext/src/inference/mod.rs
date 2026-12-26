@@ -19,7 +19,6 @@
 //! a function, as TypeScript does.
 
 mod annotations;
-mod argument_places;
 mod arguments;
 mod builder;
 mod calls;
@@ -48,6 +47,7 @@ mod overloads;
 mod receivers;
 mod references;
 mod relations;
+mod replay;
 mod signatures;
 mod substitution;
 mod templates;

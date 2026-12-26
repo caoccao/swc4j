@@ -172,20 +172,20 @@ impl<'a> NamespaceMembers<'a> {
       if let Some(object) = object_of_call(&mut stmt) {
         if let Expr::Ident(id) = existing_object(object) {
           stmts.extend(hidden.remove(&id.to_id()).map(variable));
-        } else if let Some(name) = self.exported_name(object, &members.object).cloned()
-          && let Some(local) = members.locals.get(&name.sym)
-          && (members.has_eval || members.declared.contains(&name.sym) || members.used.contains(&name.sym))
-        {
-          if members.declared.insert(name.sym) {
-            stmts.push(variable(local.clone()));
-          }
-          let mut value = object.take();
-          if let Expr::Member(member) = &value {
-            // SWC expects that the object still exists.
+        } else if let Some(name) = self.exported_name(object, &members.object).cloned() {
+          if let Expr::Member(member) = &*object {
+            // SWC expects that the object of an earlier declaration still exists.
             let create = ObjectLit::default().make_assign_to(AssignOp::Assign, member.clone().into());
-            value = value.make_bin(BinaryOp::LogicalOr, create.wrap_with_paren());
+            *object = object.take().make_bin(BinaryOp::LogicalOr, create.wrap_with_paren());
           }
-          *object = value.make_assign_to(AssignOp::Assign, local.clone().into());
+          if let Some(local) = members.locals.get(&name.sym)
+            && (members.has_eval || members.declared.contains(&name.sym) || members.used.contains(&name.sym))
+          {
+            if members.declared.insert(name.sym) {
+              stmts.push(variable(local.clone()));
+            }
+            *object = object.take().make_assign_to(AssignOp::Assign, local.clone().into());
+          }
         }
       }
       stmts.push(stmt);
