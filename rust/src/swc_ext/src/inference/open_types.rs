@@ -164,12 +164,14 @@ pub(crate) struct OpenComparisons<'a> {
   /// The type parameters that have another type, too, in the first branches of conditions with these scopes.
   implied: HashMap<usize, (Id, Type)>,
   /// The names of the keys in mapped types, with their constraints.
-  keys: HashMap<Id, (usize, &'a TsType)>,
+  keys: HashMap<Id, Node<'a>>,
   /// The types of a declaration for one of the markers.
   pub markers: HashSet<Type>,
   /// The marks of the finished comparisons.
   pub marked: HashMap<(Comparison, Relation), Marks>,
   pub marks: Marks,
+  /// The numbers of the keys in mapped types without a name for them.
+  numbered_keys: HashMap<NodeKey, usize>,
   /// The scope in which the type parameters of the current declaration stand for themselves.
   root: usize,
   /// The scopes for the names after `infer`, by the scope and the address of their condition and the checked type.
@@ -1115,14 +1117,19 @@ impl<'a> OpenTypes<'_, 'a> {
   /// The type of the values that belong to all of these types. TypeScript only keeps it as an intersection if a type
   /// parameter is left whose constraint tells nothing about the other types.
   fn intersect(&mut self, nodes: Vec<Node<'a>>) -> Form<'a> {
+    self.intersection(nodes, false)
+  }
+
+  /// `is_constraint` tells that the constraints of type parameters do not simplify the result.
+  fn intersection(&mut self, nodes: Vec<Node<'a>>, is_constraint: bool) -> Form<'a> {
     // The constraints count for the type itself, whatever compares it.
     let relation = std::mem::take(&mut self.symbols.inference.relation);
-    let form = self.all_of(nodes);
+    let form = self.all_of(nodes, is_constraint);
     self.symbols.inference.relation = relation;
     form
   }
 
-  fn all_of(&mut self, nodes: Vec<Node<'a>>) -> Form<'a> {
+  fn all_of(&mut self, nodes: Vec<Node<'a>>, is_constraint: bool) -> Form<'a> {
     // Each combination of the members of unions is a type of its own.
     let mut combinations: Vec<Vec<Node<'a>>> = vec![vec![]];
     for node in nodes {
@@ -1158,10 +1165,10 @@ impl<'a> OpenTypes<'_, 'a> {
     }
     match combinations.len() {
       0 => Form::Known(Type::never()),
-      1 => self.reduced_intersection(combinations.remove(0)),
+      1 => self.reduced_intersection(combinations.remove(0), is_constraint),
       _ => {
         let nodes = combinations.into_iter().map(|combination| {
-          let form = self.reduced_intersection(combination);
+          let form = self.reduced_intersection(combination, is_constraint);
           self.node_of(form)
         });
         let nodes = nodes.collect();
@@ -1222,7 +1229,7 @@ impl<'a> OpenTypes<'_, 'a> {
     }
   }
 
-  fn reduced_intersection(&mut self, nodes: Vec<Node<'a>>) -> Form<'a> {
+  fn reduced_intersection(&mut self, nodes: Vec<Node<'a>>, is_constraint: bool) -> Form<'a> {
     let mut known = vec![];
     let mut generic: Vec<Node<'a>> = vec![];
     for node in nodes {
@@ -1264,6 +1271,7 @@ impl<'a> OpenTypes<'_, 'a> {
       return Form::Known(known);
     }
     if let [variable] = generic.as_slice()
+      && !is_constraint
       && self.is_limit(&known)
       && let Some(form @ (Form::Parameter(_) | Form::Access(..))) = self.form(variable)
       && let Some(constraint) = self.base(variable)
@@ -1336,9 +1344,8 @@ impl<'a> OpenTypes<'_, 'a> {
       Form::Parameter(_) if self.symbols.inference.relation == Relation::Restrictive => None,
       Form::Parameter(id) if id == Marker::Narrow.id() => Some(Node::Known(Marker::Wide.ty())),
       Form::Parameter(id) => {
-        let (block, constraint) = self.declared_constraint(&id)?;
         // As a constraint, `any` is the same as `unknown`.
-        let node = self.written(block, constraint);
+        let node = self.declared_constraint(&id)?;
         let is_any = self.is_any(&node);
         Some(if is_any { Node::Known(Type::Unknown) } else { node })
       }
@@ -1346,17 +1353,18 @@ impl<'a> OpenTypes<'_, 'a> {
     }
   }
 
-  /// The scope and the constraint of a type parameter.
-  fn declared_constraint(&self, id: &Id) -> Option<(usize, &'a TsType)> {
+  /// The constraint of a type parameter.
+  fn declared_constraint(&self, id: &Id) -> Option<Node<'a>> {
     let inference = &self.symbols.inference;
     if let Some(known) = inference.open.keys.get(id) {
-      return Some(*known);
+      return Some(known.clone());
     }
-    match self.symbols.declared_constraint(id) {
-      Some((block, constraint)) => Some((block, constraint?)),
+    let (block, constraint) = match self.symbols.declared_constraint(id) {
+      Some((block, constraint)) => (block, constraint?),
       // The type parameters of an alias only have a scope while something reads its declaration.
-      None => Some((inference.open.root, *inference.constraints.get(id)?)),
-    }
+      None => (inference.open.root, *inference.constraints.get(id)?),
+    };
+    Some(self.written(block, constraint))
   }
 
   /// The type of all values that a type can have, without type parameters.
@@ -1403,6 +1411,13 @@ impl<'a> OpenTypes<'_, 'a> {
       Form::Text(_, nodes) => {
         let is_empty = nodes.iter().any(|node| self.base(node).is_some_and(|ty| ty.is_never()));
         Some(if is_empty { Type::never() } else { Type::String })
+      }
+      Form::Access(object, key)
+        if let Some(Form::Mapped(mapped)) = self.form(&object)
+          && !mapped.is_renamed =>
+      {
+        let member = self.mapped_member(&mapped, &key)?;
+        self.base(&member)
       }
       Form::Access(..) | Form::Condition(_) | Form::Parameter(_) => {
         let constraint = self.constraint(node)?;
@@ -1454,11 +1469,19 @@ impl<'a> OpenTypes<'_, 'a> {
 
   fn constraint_of_access(&mut self, object: &Node<'a>, key: &Node<'a>) -> Option<Node<'a>> {
     if let Some(Form::Mapped(mapped)) = self.form(object) {
-      return if mapped.is_renamed {
-        None
+      if mapped.is_renamed {
+        return None;
+      }
+      if !self.is_generic(&mapped.keys) {
+        return self.mapped_member(&mapped, key);
+      }
+      // Nothing tells yet which member this is.
+      let limit = if self.is_generic(key) {
+        self.constraint(key)
       } else {
-        self.mapped_member(&mapped, key)
+        None
       };
+      return limit.map(|limit| Node::Access(Rc::new([object.clone(), limit])));
     }
     if self.is_generic(key)
       && let Some(limit) = self.constraint(key)
@@ -1733,7 +1756,7 @@ impl<'a> OpenTypes<'_, 'a> {
     if !self.is_generic(&check) {
       return None;
     }
-    let constraint = self.constraint(&check)?;
+    let constraint = self.simpler_type(&check)?;
     let mut nodes = vec![];
     self.distribute(condition, &constraint, true, &mut nodes)?;
     let has_value = nodes.iter().any(|node| !self.is_never(node));
@@ -1806,7 +1829,7 @@ impl<'a> OpenTypes<'_, 'a> {
       _ => self.base(&extends)?,
     };
     let is_top = expected.is_any() || expected == Type::Unknown;
-    let [loose, target] = [&check, &expected].map(|ty| self.with_arguments(ty, &Type::Any));
+    let [loose, target] = [&check, &expected].map(|ty| self.with_arguments(ty, &Type::Wildcard));
     let (loose, target) = (loose?, target?);
     if !is_top && (check.is_any() || !self.symbols.is_assignable(&loose, &target)?) {
       let mut has_both = check.is_any();
@@ -2050,7 +2073,7 @@ impl<'a> OpenTypes<'_, 'a> {
       Form::Narrowed(nodes) if is_target => Some(nodes[0].clone()),
       Form::Narrowed(nodes) => {
         // TypeScript does this again for a type parameter without its constraint.
-        let form = self.all_of(nodes);
+        let form = self.all_of(nodes, false);
         Some(self.node_of(form))
       }
       _ => None,
@@ -2096,10 +2119,6 @@ impl<'a> OpenTypes<'_, 'a> {
           let mut types = vec![];
           for node in &nodes {
             if self.is_generic(node) {
-              let base = self.base(node);
-              if base.is_none_or(|base| self.member(&base, &key).is_none()) {
-                continue;
-              }
               types.push(access(node, &Node::Known(key.clone())));
             } else if let Some(object) = self.known(node)
               && let Some(ty) = self.member(&object, &key)
@@ -2133,6 +2152,14 @@ impl<'a> OpenTypes<'_, 'a> {
       _ => None,
     };
     Some(next.unwrap_or_else(|| node.clone()))
+  }
+
+  /// The simplified type, or the constraint of a type that is already simple.
+  fn simpler_type(&mut self, node: &Node<'a>) -> Option<Node<'a>> {
+    match self.simplified(node, false) {
+      Some(simple) if self.is_same(&simple, node) != Some(true) => Some(simple),
+      _ => self.constraint(node),
+    }
   }
 
   /// `T extends U ? T : never` is `T` if each `T` is a `U`, and `never` if none is. The result is none if this is open.
@@ -2277,7 +2304,7 @@ impl<'a> OpenTypes<'_, 'a> {
       return None;
     }
     constraints.extend(limits);
-    let form = self.intersect(constraints);
+    let form = self.intersection(constraints, true);
     Some(self.node_of(form))
   }
 
@@ -2380,10 +2407,17 @@ impl<'a> OpenTypes<'_, 'a> {
         let (MappedValue::Member(source), MappedValue::Member(target)) = (&first.value, &second.value) else {
           return None;
         };
-        // Without a modifier, the members decide if the arguments do not.
-        let has_same_keys = matches!((&first.keys, &second.keys), (Node::Keys(_), Node::Keys(_)));
+        // The members decide if the arguments do not.
+        let has_same_keys = match (&first.keys, &second.keys) {
+          (Node::Keys(_), Node::Keys(_)) => true,
+          (Node::Keys(_), _) | (_, Node::Keys(_)) => false,
+          _ => first.source.is_some() && second.source.is_some(),
+        };
         let is_same = first.is_optional == second.is_optional && first.is_optional != Some(false);
-        let is_related = has_same_keys && is_same && self.related(source, target) == Some(true);
+        let is_related = has_same_keys
+          && is_same
+          && self.related(source, target) == Some(true)
+          && (matches!(first.keys, Node::Keys(_)) || self.related(&second.keys, &first.keys) == Some(true));
         return is_related.then_some(Some(true));
       }
       _ => return None,
@@ -2449,11 +2483,7 @@ impl<'a> OpenTypes<'_, 'a> {
         {
           return true;
         }
-        let constraint = match self.simplified(object, false) {
-          Some(simple) if self.is_same(&simple, object) != Some(true) => Some(simple),
-          _ => self.constraint(object),
-        };
-        let keys = match (constraint, self.form(object)) {
+        let keys = match (self.simpler_type(object), self.form(object)) {
           (Some(constraint), _) => {
             let form = self.keys_of(&constraint);
             self.node_of(form)
@@ -2507,7 +2537,7 @@ impl<'a> OpenTypes<'_, 'a> {
         let skips_true = !self.is_generic(&check) && !self.is_generic(&extends) && {
           let types = [&check, &extends].map(|node| {
             let ty = self.type_of_node(node)?;
-            self.with_arguments(&ty, &Type::Any)
+            self.with_arguments(&ty, &Type::Wildcard)
           });
           let [Some(loose), Some(expected)] = types else {
             answer.is_unknown = true;
@@ -2676,7 +2706,11 @@ impl<'a> OpenTypes<'_, 'a> {
         return false;
       }
       if let (MappedValue::Member(own), MappedValue::Member(other)) = (&own.value, &mapped.value) {
-        return answer.is_accepted(self.related(own, other));
+        // The constraint of the other object can also tell enough about its members.
+        let key = self.unnamed_key(&mapped.keys);
+        let member = |object: &Node<'a>| Node::Access(Rc::new([object.clone(), key.clone()]));
+        return answer.is_accepted(self.related(own, other))
+          || answer.is_accepted(self.related(&member(own), &member(other)));
       }
       // The key is the same one in both types.
       let key = match (&mapped.value, &own.value) {
@@ -2718,14 +2752,20 @@ impl<'a> OpenTypes<'_, 'a> {
   /// The name of the key of a mapped type as a type parameter.
   fn key_of(&mut self, block: usize, mapped: &'a TsMappedType) -> Option<Node<'a>> {
     let name = mapped.type_param.name.to_id();
-    let constraint = mapped.type_param.constraint.as_deref()?;
-    self
-      .symbols
-      .inference
-      .open
-      .keys
-      .insert(name.clone(), (block, constraint));
+    let constraint = self.written(block, mapped.type_param.constraint.as_deref()?);
+    self.symbols.inference.open.keys.insert(name.clone(), constraint);
     Some(Node::Known(Type::Parameter(name)))
+  }
+
+  /// A type parameter for the key of a mapped type of the library.
+  fn unnamed_key(&mut self, keys: &Node<'a>) -> Node<'a> {
+    let open = &mut self.symbols.inference.open;
+    let count = open.numbered_keys.len();
+    let number = open.numbered_keys.entry(keys.key()).or_insert(count);
+    // No name in a program has a space.
+    let name: Id = (format!("key {number}").into(), Default::default());
+    open.keys.insert(name.clone(), keys.clone());
+    Node::Known(Type::Parameter(name))
   }
 
   /// The rules for the type of the value.

@@ -888,6 +888,27 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testCommonJsConstantEnumsOfReservedNamesAtRuntime() throws Exception {
+        assertCommonJsResults(List.of(
+                List.of("class N {} namespace N { export const enum E { A=42 } } class Reflect {} function f(globalThis: number) {} function read(x: ID<typeof N>) { return x.E.A } export = [read(N),Reflect.name].join();", "\"42,Reflect\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } class WeakMap {} const globalThis=0; export = [read(N), WeakMap.name].join();", "\"42,WeakMap\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } class WeakMap {} function g(globalThis:any){} export = [read(N), WeakMap.name].join();", "\"42,WeakMap\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } function WeakMap() {} function g(globalThis:any){} export = [read(N), WeakMap.name].join();", "\"42,WeakMap\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } const WeakMap=()=>1; function g(globalThis:any){} export = [read(N), WeakMap.name].join();", "\"42,WeakMap\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } const WeakMap=class {}; function g(globalThis:any){} export = [read(N), WeakMap.name].join();", "\"42,WeakMap\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } class Reflect {} const globalThis=0; export = [read(N), Reflect.name].join();", "\"42,Reflect\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } function Reflect() {} function g(globalThis:any){} export = [read(N), Reflect.name].join();", "\"42,Reflect\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } const Reflect=()=>1; function g(globalThis:any){} export = [read(N), Reflect.name].join();", "\"42,Reflect\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x: ID<typeof N>) { return x.E.A } const Reflect=class {}; function g(globalThis:any){} export = [read(N), Reflect.name].join();", "\"42,Reflect\""),
+                List.of("var Reflect=class {}; function f(globalThis:any){} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"Reflect\") === Reflect].join();", "\"42,true\""),
+                List.of("var Reflect=class {}; function f(){const globalThis=0} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"Reflect\") === Reflect].join();", "\"42,true\""),
+                List.of("var WeakMap=class {}; function f(globalThis:any){} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"WeakMap\") === WeakMap].join();", "\"42,true\""),
+                List.of("let Reflect=class {}; function f(globalThis:any){} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"Reflect\") === Reflect].join();", "\"42,true\""),
+                List.of("const Reflect=class {}; function f(globalThis:any){} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"Reflect\") === Reflect].join();", "\"42,true\""),
+                List.of("const WeakMap=class {}; function f(){const globalThis=0} class N {} namespace N {export const enum E {A=42}} function read(x:ID<typeof N>){return x.E.A} export = [read(N),eval(\"WeakMap\") === WeakMap].join();", "\"42,true\"")));
+    }
+
+    @Test
     public void testCommonJsConstantEnumsOfUnknownObjectsAtRuntime() throws Exception {
         assertCommonJsResults(List.of(
                 List.of("namespace N {export const enum E{A=42} export const v=1} function f(o:Unknown,k?:Unknown){return [o.E.A,o.E?.A,o?.E.A,(o?.E).A,o['E']['A'],o[k].A,o?.[k].A]} export=[f(N,'E'),f({E:{A:1}},'E'),Object.keys(N)]", "[[42,42,42,42,42,42,42],[1,1,1,1,1,1,1],[\"v\"]]"),
@@ -1047,7 +1068,49 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("declare const v:number; function read(x:ID<typeof N>) { return x.E.A } function get():number {return read(N)} Object.defineProperty(globalThis, \"v\", {get}); enum N { X = v+1 } namespace N { export const enum E { A=42 } } export = N.X", "43"),
                 List.of("declare const v:number; function read(x:ID<typeof N>) { return x.E.A } function get():number {return read(N)} Object.defineProperty(globalThis, \"v\", {get}); enum N { X = (v) } namespace N { export const enum E { A=42 } } export = N.X", "42"),
                 List.of("declare const v:number; function read(x:ID<typeof N>) { return x.E.A } function get():number {return read(N)} Object.defineProperty(globalThis, \"v\", {get}); enum N { X = get() } namespace N { export const enum E { A=42 } } export = N.X", "42"),
-                List.of("declare const v:number; function read(x:ID<typeof N>) { return x.E.A } function get():number {return read(N)} Object.defineProperty(globalThis, \"v\", {get}); enum N { X = 0 + get() } namespace N { export const enum E { A=42 } } export = N.X", "42")));
+                List.of("declare const v:number; function read(x:ID<typeof N>) { return x.E.A } function get():number {return read(N)} Object.defineProperty(globalThis, \"v\", {get}); enum N { X = 0 + get() } namespace N { export const enum E { A=42 } } export = N.X", "42"),
+                List.of("function g() { const NaN={ valueOf():number{return E.A} }; enum E{A=2,B=+NaN} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let NaN={ valueOf():number{return E.A} }; enum E{A=2,B=+NaN} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const Infinity={ valueOf():number{return E.A} }; enum E{A=2,B=+Infinity} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let Infinity={ valueOf():number{return E.A} }; enum E{A=2,B=+Infinity} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const undefined={ valueOf():number{return E.A} }; enum E{A=2,B=+undefined} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let undefined={ valueOf():number{return E.A} }; enum E{A=2,B=+undefined} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const obj={ valueOf():number{return E.A} }; enum E{A=2,B=+obj} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let obj={ valueOf():number{return E.A} }; enum E{A=2,B=+obj} const r=E.B; return r;} export = g();", "2"),
+                List.of("let seen=0; function get(){seen=E.A;return {x:0}} enum E {A=2,B=get().x=3} export = seen;", "2"),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=get().x=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=get()[\"x\"]=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o[\"x\"]=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=get().x+=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x+=3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x ||= 3} export = [r,x,E.B].join();", "\"2,0,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x ??= 3} export = [r,x,E.B].join();", "\"2,0,0\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x &&= 3} export = [r,x,E.B].join();", "\"2,0,0\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=x=3} export = [r,x,E.B].join();", "\"-1,3,3\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x++} export = [r,x,E.B].join();", "\"2,0,0\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=o.x=E.A} export = [r,x,E.B].join();", "\"2,0,2\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=+o.x} export = [r,x,E.B].join();", "\"2,0,0\""),
+                List.of("let r=-1; let x=0; const o={set x(v:number){ r=E.A }, get x():number{ r=E.A; return 0 }}; function get(){r=E.A; return {x:0}} const v={valueOf(){ r=E.A; return 7 }}; enum E {A=2, B=+get().x} export = [r,x,E.B].join();", "\"2,0,0\""),
+                List.of("function g() { const NaN={ [Symbol.toPrimitive]():number{return E.A} }; enum E{A=2,B=+NaN} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let NaN={ valueOf():number{return E.A} }; enum E{A=2,B=+NaN} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let NaN={ toString():string{return String(E.A)} }; enum E{A=2,B=+NaN} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const Infinity={ [Symbol.toPrimitive]():number{return E.A} }; enum E{A=2,B=+Infinity} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let Infinity={ valueOf():number{return E.A} }; enum E{A=2,B=+Infinity} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let Infinity={ toString():string{return String(E.A)} }; enum E{A=2,B=+Infinity} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const undefined={ [Symbol.toPrimitive]():number{return E.A} }; enum E{A=2,B=+undefined} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let undefined={ valueOf():number{return E.A} }; enum E{A=2,B=+undefined} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let undefined={ toString():string{return String(E.A)} }; enum E{A=2,B=+undefined} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { const obj={ [Symbol.toPrimitive]():number{return E.A} }; enum E{A=2,B=+obj} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let obj={ valueOf():number{return E.A} }; enum E{A=2,B=+obj} const r=E.B; return r;} export = g();", "2"),
+                List.of("function g() { let obj={ toString():string{return String(E.A)} }; enum E{A=2,B=+obj} const r=E.B; return r;} export = g();", "2"),
+                List.of("let seen=\"\"; Object.defineProperty(Object.prototype, \"A\", {set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"A\", {set(v){r=typeof E}}); function f(){return 2} enum E { A=1,B=f() } export = r;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"A\", {set(v){r=typeof E}}); function f(){return 2} enum E { A=1,B=+A } export = r;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"1\",{set(v){r=typeof E}}); function f(){return 2} enum E { A=1,B=f() } export = r;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"1\",{set(v){r=typeof E}}); function f(){return 2} enum E { A=1,B=+A } export = r;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"A\", {set(v){r=typeof E},get(){return 3}}); function f(){return 2} enum E { A=1,B=f() } export = r;", "\"object\""),
+                List.of("let r=\"\"; Object.defineProperty(Object.prototype, \"A\", {set(v){r=typeof E},get(){return 3}}); function f(){return 2} enum E { A=1,B=+A } export = r;", "\"object\"")));
     }
 
     @Test
@@ -1085,6 +1148,32 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 assertThat(runtime.getExecutor(script).executeBoolean()).as(row.get(0)).isTrue();
             }
         }
+    }
+
+    @Test
+    public void testCommonJsNamespaceVariablesAtRuntime() throws Exception {
+        assertCommonJsResults(List.of(
+                List.of("namespace N { export enum E { A=42 } export function read(){return E.A} } Object.defineProperty(N,\"E\",{value:{A:9}}); export = N.read();", "42"),
+                List.of("let r=0; namespace N { export enum E {A=42} function f(){return 42} Reflect.deleteProperty(N,\"E\"); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=42} function f(){return 42} Object.defineProperty(N,\"E\",{value:{A:9}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=42} function f(){return 42} Object.defineProperty(N,\"E\",{get(){return {A:9}}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=42} function f(){return 42} r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=f()} function f(){return 42} Reflect.deleteProperty(N,\"E\"); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=f()} function f(){return 42} Object.defineProperty(N,\"E\",{value:{A:9}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=f()} function f(){return 42} Object.defineProperty(N,\"E\",{get(){return {A:9}}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E {A=f()} function f(){return 42} r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export namespace E {export const A=42} function f(){return 42} Reflect.deleteProperty(N,\"E\"); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export namespace E {export const A=42} function f(){return 42} Object.defineProperty(N,\"E\",{value:{A:9}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export namespace E {export const A=42} function f(){return 42} Object.defineProperty(N,\"E\",{get(){return {A:9}}}); r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export namespace E {export const A=42} function f(){return 42} r=E.A; } export = r;", "42"),
+                List.of("let r=0; namespace N { export enum E { A=42, B=N.E.A+f() } function f(){Reflect.deleteProperty(N,\"E\");return E.A} r=E.B; } export = r;", "84"),
+                List.of("let r=0; namespace N { export enum E { A=42, B=N.E.A+f() } function f(){Object.defineProperty(N,\"E\",{value:{A:9}});return E.A} r=E.B; } export = r;", "84"),
+                List.of("let r=0; namespace N { export enum E { A=42, B=N.E.A+f() } function f(){return E.A} r=E.B; } export = r;", "84"),
+                List.of("namespace N { export enum E { A=42, B=1 } function f(){return E.A} export function read(){return E.A} } Reflect.deleteProperty(N,\"E\"); export = N.read();", "42"),
+                List.of("namespace N { export enum E { A=42, B=1 } function f(){return E.A} export function read(){return E.A} } Object.defineProperty(N,\"E\",{value:{A:9}}); export = N.read();", "42"),
+                List.of("namespace N { export enum E { A=42, B=1 } function f(){return E.A} export function read(){return E.A} } export = N.read();", "42"),
+                List.of("let r = \"\"; const run = (f: () => unknown) => { try { return f() } catch (e: any) { return e.name } }; namespace N { r += run(() => typeof E); export enum E { A = 1 } r += run(() => typeof E); } export = r", "\"ReferenceErrorobject\""),
+                List.of("let r = \"\"; const run = (f: () => unknown) => { try { return f() } catch (e: any) { return e.name } }; namespace N { r += run(() => M.v); namespace M { export const v = 1 } r += run(() => M.v); } export = r", "\"ReferenceError1\"")));
     }
 
     @Test
@@ -1727,7 +1816,13 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("class N {} namespace N { export const enum E { A = 42 } } function dec(t: typeof N) {} @dec class Sub extends N {} namespace Sub { export const enum G { A=7 } } function own(x:ID<typeof Sub>) {return x.G.A} own(Sub); function read(x: ID<typeof N>) { return x.E.A } export = read(Sub)", "42"),
                 List.of("class N {} namespace N { export const enum E { A = 42 } } function dec(t: typeof N) {} @dec class Sub extends N {} function read(x: ID<typeof N>) { return x.E.A } export = read(Sub)", "42"),
                 List.of("class N {} namespace N { export const enum E { A = 42 } } function dec(t: typeof N) {return t} @dec class Sub extends N {} function read(x: ID<typeof N>) { return x.E.A } export = read(Sub)", "42"),
-                List.of("class N {} namespace N { export const enum E { A = 42 } } function dec(t: typeof N) { return class extends t {} } @dec class Sub extends N {} function read(x: ID<typeof N>) { return x.E.A } export = read(Sub)", "42")));
+                List.of("class N {} namespace N { export const enum E { A = 42 } } function dec(t: typeof N) { return class extends t {} } @dec class Sub extends N {} function read(x: ID<typeof N>) { return x.E.A } export = read(Sub)", "42"),
+                List.of("class N {} namespace N { export const enum E { A=42 } } class X {} namespace X {export const enum E {A=8}} function dec(c:typeof N):any{return X} @dec class D extends N {} function other(x:ID<typeof X>){return x.E.A} export = other(X);", "8"),
+                List.of("class N {} namespace N { export const enum E { A=42 } } class X {} namespace X {export const enum E {A=8}} function dec(cls: any):any {return X} @dec class D extends N {} function read(x: ID<typeof N>) { return x.E.A } function other(x:ID<typeof X>){return x.E.A} export = other(X);", "8"),
+                List.of("class N {} namespace N { export const enum E { A=42 } } class X {} namespace X {export const enum E {A=8}} function dec(cls: any):any {return X} @dec @dec class D extends N {} function read(x: ID<typeof N>) { return x.E.A } function other(x:ID<typeof X>){return x.E.A} export = other(X);", "8"),
+                List.of("class X {} namespace X {export const enum E {A=8}} function dec(cls:any):any {return class extends X {}} @dec class N {} namespace N { export const enum E { A=42 } } class D extends N {} function read(x: ID<typeof N>) { return x.E.A } function other(x:ID<typeof X>){return x.E.A} export = [other(X),read(N),read(D)].join();", "\"8,42,42\""),
+                List.of("class N {} namespace N { export const enum E { A=42 } } class X {} namespace X {export const enum E {A=8}} function dec(cls:any):any {return class extends X {}} @dec class D extends N {} function read(x: ID<typeof N>) { return x.E.A } function other(x:ID<typeof X>){return x.E.A} export = read(D);", "42"),
+                List.of("class N {} namespace N { export const enum E { A=42 } } class X {} namespace X {export const enum E {A=8}} function dec(cls:any):any {return class extends X {}} @dec @dec class D extends N {} function read(x: ID<typeof N>) { return x.E.A } function other(x:ID<typeof X>){return x.E.A} export = read(D);", "42")));
     }
 
     @Test
@@ -2199,6 +2294,39 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("var _constants=1", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N)", "42"),
                 List.of("const _constants=1", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N)", "42"),
                 List.of("var _withConstants=1", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result = _withConstants", "1"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } var result=f?.().E.A;", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } function get() { return f } var result=get()?.().E.A;", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } var result=(true ? f : f)?.().E.A;", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } const o={f}; var result=o.f?.().E.A;", "9"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } const o={f}; var result=(o?.f)?.().E.A;", "9"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function f(this:any):Foreign { \"use strict\"; return this===undefined ? good : bad; } var result=(f as ()=>Foreign)?.().E.A;", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } read(good); var result=(globalThis as any)[\"swc4j.constants\"]?._link===good;", "false"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } read(good); var result=(globalThis as any)[\"swc4j.constants\"]?._link===undefined;", "true"),
+                List.of("Object.defineProperty(globalThis, \"swc4j.constants\",{value:0});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("(globalThis as any)[\"swc4j.constants\"]={};", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("Object.defineProperty(Object.prototype, \"swc4j.constants\",{value:1});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("Object.defineProperty(globalThis,\"swc4j.constants\",{get(){throw Error()}});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("Object.defineProperty(globalThis,\"swc4j.constants\",{value:null});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("(globalThis as any)[\"swc4j.constants\"]=1;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } var result=read(good);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } Object.defineProperty(globalThis,\"swc4j.constants\",{value:0}); var result=read(good);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } Object.defineProperty(globalThis,\"swc4j.constants\",{value:0}); var result=read(N);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } (globalThis as any).globalThis={}; var result=read(N);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } delete (globalThis as any).globalThis; var result=read(N);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } (globalThis as any).globalThis=null; var result=read(N);", "42"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } Object.defineProperty(globalThis,\"globalThis\",{get(){throw Error()}}); var result=read(N);", "42"),
+                List.of("var cnt=0; Object.defineProperty(globalThis,\"globalThis\",{get(){cnt++;return this}});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);result+=cnt;", "42"),
+                List.of("delete (globalThis as any).globalThis;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } var result=read(good);", "42"),
+                List.of("var cnt=0; Object.defineProperty(globalThis,\"globalThis\",{get(){cnt++;return this}});", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } var result=read(good);result+=cnt;", "42"),
+                List.of("Object.defineProperty(globalThis,\"globalThis\",{get(){throw Error()}});", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N);", "42"),
+                List.of("(globalThis as any).Reflect=0;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x.E.A } var result=read(good);", "42"),
+                List.of("(globalThis as any).WeakMap=0;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x.E.A } var result=read(good);", "42"),
+                List.of("(globalThis as any).Object=0;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x.E.A } var result=read(good);", "42"),
+                List.of("(globalThis as any).Object=0;", "namespace N { export const enum E { A=42 } export const x=1 } const good={E:{A:42}}, bad={E:{A:9}}; function read(x: Foreign) { return x?.E.A } var result=read(good);", "42"),
+                List.of("(globalThis as any)[\"swc4j.constants\"]={version:\"swc4j 3\"};", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<typeof N>) { return x.E.A } var result=read(N)", "42"),
+                List.of("(Object as any).getPrototypeOf=null;", "class N {} namespace N { export const enum E { A=42 } } class D extends N {} function read(x:ID<typeof N>) { return x.E.A } var result=read(D)", "42"),
+                List.of("(Object as any).getOwnPropertyDescriptor=null;", "class N {} namespace N { export const enum E { A=42 } } class D extends N {} function read(x:ID<typeof N>) { return x.E.A } var result=read(D)", "42"),
+                List.of("(Function.prototype as any).call=null;", "namespace N { export const enum E { A=42 } export const x=1 } function read(x:ID<{ m?(): ID<typeof N>, y: typeof N }>) { return x.m?.().E.A } var result=read({ m() { return this.y }, y: N })", "42"),
+                List.of("class N {} namespace N { export const enum E { A=42 } } function read(x:ID<typeof N>) { return x.E.A }", "namespace B { export const enum E { A=7 } export const x=2 } function other(x:ID<typeof B>) { return x.E.A } class D extends N {} var result=read(D)+other(B)", "49"),
                 // With its own declaration of the enum, the second script has the value itself.
                 List.of("namespace N { export const enum E { A = 42 } export const x = 1 }", "declare namespace N { const enum E { A = 42 } const x: number } function read(x: typeof N) { return x.E.A } var result = read(N)", "42"))) {
             int count = row.size() - 1;

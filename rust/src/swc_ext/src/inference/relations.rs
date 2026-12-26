@@ -116,10 +116,10 @@ impl<'a> Symbols<'a> {
     }
     let relation = self.inference.relation;
     match (source, target) {
-      (Type::Any | Type::Auto | Type::AutoArray, target) if target.is_never() => return Some(false),
-      (Type::Any | Type::Auto | Type::AutoArray, Type::Unknown) => return Some(relation != Relation::StrictSubtype),
-      (_, Type::Any | Type::Auto | Type::AutoArray | Type::Unknown) => return Some(true),
-      (Type::Any | Type::Auto | Type::AutoArray, _) => return Some(!relation.is_subtype()),
+      (source, target) if source.is_any() && target.is_never() => return Some(false),
+      (source, Type::Unknown) if source.is_any() => return Some(relation != Relation::StrictSubtype),
+      (_, target) if target.is_any() || *target == Type::Unknown => return Some(true),
+      (source, _) if source.is_any() => return Some(!relation.is_subtype()),
       (_, target) if !relation.is_subtype() && self.has_all_values(target) => return Some(true),
       (source, target) if self.inference.open.is_active && (self.is_open(source) || self.is_open(target)) => {
         return self.compare_open_types(source, target);

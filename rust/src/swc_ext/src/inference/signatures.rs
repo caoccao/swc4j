@@ -69,6 +69,8 @@ pub(super) struct Arguments {
   /// list tells which one an argument belongs to.
   pub has_end: bool,
   list: Vec<Argument>,
+  /// The number of arguments that a call needs, if the list does not tell it.
+  required: Option<usize>,
   /// The type of all further arguments. The inner option is an unknown type.
   pub rest: Option<Option<Type>>,
   /// The types of the further arguments if several lists of them are possible. The last one counts for all that follow.
@@ -85,7 +87,8 @@ impl Arguments {
   pub fn required(&self) -> usize {
     let has_void = |ty: &Type| ty.has(&Type::fixed(Literal::Void));
     let is_required = |argument: &Argument| !argument.is_optional;
-    let count = self.list.iter().rposition(is_required).map_or(0, |last| last + 1);
+    let count = || self.list.iter().rposition(is_required).map_or(0, |last| last + 1);
+    let count = self.required.unwrap_or_else(count).min(self.list.len());
     let accepts_nothing = |argument: &Argument| argument.ty.as_ref().is_some_and(has_void);
     let last = self.list[..count]
       .iter()
@@ -962,6 +965,7 @@ impl<'a> Symbols<'a> {
         choices: vec![],
         has_end: false,
         list,
+        required: None,
         rest: None,
       });
     }
@@ -1392,6 +1396,7 @@ impl<'a> Symbols<'a> {
     let mut arguments = Arguments {
       has_end: false,
       list: vec![],
+      required: signature.required,
       rest: None,
       choices: vec![],
     };

@@ -337,6 +337,9 @@ pub(crate) enum Type {
   Unknown,
   /// A type that a type parameter decides about, e.g. `Readonly<T>`. See `substitution::WaitingType`.
   Waiting(usize),
+  /// The type `any` for all type parameters, which tells whether a condition can be true. Each type that is made of it, e.g.
+  /// `keyof T`, is the same type again.
+  Wildcard,
 }
 
 impl Type {
@@ -505,7 +508,7 @@ impl Type {
 
   /// `any`, which makes everything around it `any`.
   pub fn is_any(&self) -> bool {
-    matches!(self, Self::Any | Self::Auto | Self::AutoArray)
+    matches!(self, Self::Any | Self::Auto | Self::AutoArray | Self::Wildcard)
   }
 
   pub fn members(&self) -> &[Type] {
@@ -567,7 +570,11 @@ impl Type {
       };
       for ty in ty.members() {
         if ty.is_any() {
-          return Some(Self::Any);
+          return Some(if *ty == Self::Wildcard {
+            Self::Wildcard
+          } else {
+            Self::Any
+          });
         }
         if !is_known || union.len() > MAX_TYPES || union.contains(&Self::Unknown) {
           continue;

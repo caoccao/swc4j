@@ -20,6 +20,7 @@
 use swc_ecma_ast::*;
 
 use super::annotations::{key_operand, type_name, without_parens};
+use super::argument_places::{CopiedList, PlacePart};
 use super::arguments::{has_key_type, stand_in};
 use super::candidates::{Candidates, is_nullish};
 use super::declarations::{Field, Shape};
@@ -31,13 +32,24 @@ use crate::symbols::Symbols;
 
 /// A mapped type for the keys of a type parameter.
 pub(super) struct Mapping<'a> {
-  /// Whether all properties of the mapped type can be missing.
+  /// Whether the mapped type has a question mark itself, and not only the one that its object is made of.
   adds_optional: bool,
+  /// The same for `readonly`.
   adds_readonly: bool,
+  /// Whether all of its properties can be missing.
+  is_optional: bool,
+  is_readonly: bool,
   /// Whether the object is `NoInfer<T>`, about which no value tells anything.
   pub is_blocked: bool,
   /// Whether its declaration uses `keyof T` itself, unlike the one of `Pick<T, K>`.
   is_direct: bool,
+  /// Whether it is a type such as `Pick<T, keyof T>` with members that no code can change, or made of one.
+  has_fixed_pick: bool,
+  /// Whether it is a type such as `Pick<T, keyof T>`, or made of one.
+  has_pick: bool,
+  /// Whether its object has only some keys, e.g. for `Partial<Pick<T, K>>`. A type parameter such as `const T` is an
+  /// ordinary one there.
+  has_picked_object: bool,
   /// The type parameter for the keys, e.g. `K` in `Pick<T, K>`.
   pub keys: Option<&'a TsType>,
   /// The object with the keys.
@@ -49,6 +61,19 @@ pub(super) struct Mapping<'a> {
 }
 
 impl Mapping<'_> {
+  /// What the mapped type says about a list.
+  pub fn place_part(&self) -> PlacePart {
+    PlacePart::Copy(CopiedList {
+      is_blocked: self.is_blocked,
+      is_const: false,
+      is_mapped: true,
+      is_optional: self.is_optional,
+      is_pick: self.has_pick || self.keys.is_some(),
+      is_readonly: self.is_readonly,
+      name: self.parameter.clone(),
+    })
+  }
+
   /// Whether its members have the types of the object.
   pub fn is_plain(&self) -> bool {
     self.template.is_none()
@@ -56,6 +81,11 @@ impl Mapping<'_> {
 }
 
 impl<'a> Symbols<'a> {
+  /// Whether the arguments for a mapped type stay as they are, as with `as const`.
+  pub(super) fn is_const_mapping(&self, mapping: &Mapping) -> bool {
+    !mapping.has_picked_object && self.inference.const_params.contains(&mapping.parameter)
+  }
+
   /// The mapped type that an annotation stands for, if it has the keys of one of these type parameters.
   pub(super) fn mapping_of(&mut self, scope: usize, annotation: &'a TsType, names: &[Id]) -> Option<Mapping<'a>> {
     self.nested(|symbols| symbols.nested_mapping(scope, annotation, names))
@@ -84,8 +114,13 @@ impl<'a> Symbols<'a> {
         Some(Mapping {
           adds_optional: is_added(mapped.optional),
           adds_readonly: is_added(mapped.readonly),
+          is_optional: is_added(mapped.optional),
+          is_readonly: is_added(mapped.readonly),
           is_blocked,
           is_direct: true,
+          has_fixed_pick: false,
+          has_pick: false,
+          has_picked_object: false,
           keys: None,
           object: Some(name),
           parameter,
@@ -139,8 +174,13 @@ impl<'a> Symbols<'a> {
         let mut mapping = Mapping {
           adds_optional: name.sym == "Partial",
           adds_readonly: name.sym == "Readonly",
+          is_optional: name.sym == "Partial",
+          is_readonly: name.sym == "Readonly",
           is_blocked: false,
           is_direct: args.len() == 1,
+          has_fixed_pick: false,
+          has_pick: args.len() == 2,
+          has_picked_object: false,
           keys: args
             .get(1)
             .map(|keys| &**keys)
@@ -160,9 +200,12 @@ impl<'a> Symbols<'a> {
           None => {
             // The keys of `Readonly<T>` are the ones of `T`.
             let inner = self.mapping_of(scope, object, names)?;
-            mapping.adds_optional |= inner.adds_optional;
-            mapping.adds_readonly |= inner.adds_readonly;
+            mapping.is_optional |= inner.is_optional;
+            mapping.is_readonly |= inner.is_readonly;
             mapping.is_blocked = inner.is_blocked;
+            mapping.has_fixed_pick = inner.has_fixed_pick || mapping.has_pick && inner.is_readonly;
+            mapping.has_pick |= inner.has_pick;
+            mapping.has_picked_object = inner.has_picked_object || inner.keys.is_some();
             mapping.object = inner.object;
             mapping.template = inner.template;
             inner.parameter
@@ -176,7 +219,11 @@ impl<'a> Symbols<'a> {
 
   /// Whether a type stands for the keys of a type parameter: `keyof T`, or another type parameter that extends it.
   fn has_all_keys(&mut self, scope: usize, object: &'a TsType, keys: &'a TsType, names: &[Id]) -> bool {
-    let Some((name, _)) = self.object_parameter(scope, object, names) else {
+    let name = match self.object_parameter(scope, object, names) {
+      Some((name, _)) => Some(name),
+      None => self.mapping_of(scope, object, names).map(|mapping| mapping.parameter),
+    };
+    let Some(name) = name else {
       return false;
     };
     let keys = match self.parameter_named(scope, keys, names) {
@@ -253,6 +300,9 @@ impl<'a> Symbols<'a> {
     } else {
       Type::Unknown
     };
+    // The elements of a list that no code can change have no place in a type such as `Pick<T, keyof T>`.
+    let is_fixed = self.is_const_mapping(&mapping) && !self.has_mutable_lists(&mapping.parameter);
+    let has_elements = mapping.keys.is_some() || !mapping.has_fixed_pick && !(mapping.has_pick && is_fixed);
     let ty = match mapping.template {
       Some((scope, template, _)) => {
         let values = self.shape(Shape {
@@ -270,7 +320,7 @@ impl<'a> Symbols<'a> {
       indexes: Indexes::of_strings(Field::Known(ty.clone())),
       ..Shape::object()
     });
-    let list = self.shape(Shape::array(ty));
+    let list = self.shape(Shape::array(if has_elements { ty } else { Some(Type::Unknown) }));
     Type::union([Some(object), Some(list)])
   }
 
@@ -309,6 +359,38 @@ impl<'a> Symbols<'a> {
     self.type_of(scope, annotation)
   }
 
+  /// Whether a type is a mapped type with a question mark, e.g. `Partial<T>`, also with other types that change nothing.
+  pub(super) fn is_partial_mapping(&mut self, block: usize, annotation: &'a TsType) -> bool {
+    if let TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(ty)) =
+      without_parens(annotation)
+    {
+      let is_empty = |symbols: &mut Self, ty: &'a TsType| {
+        let ty = symbols.type_of(block, ty);
+        matches!(ty, Some(Type::Object(scope)) if symbols.is_empty_object(scope))
+      };
+      let others: Vec<_> = ty.types.iter().filter(|ty| !is_empty(self, ty)).collect();
+      return matches!(others.as_slice(), [ty] if self.is_partial_mapping(block, ty));
+    }
+    if matches!(without_parens(annotation), TsType::TsUnionOrIntersectionType(_)) {
+      return false;
+    }
+    match self.type_of(block, annotation) {
+      Some(Type::Object(scope)) => self.inference.shapes.get(&scope).is_some_and(|shape| shape.is_partial),
+      Some(_) => false,
+      None => {
+        let names = self.parameters_in(block, annotation);
+        let mapping = self.mapping_of(block, annotation, &names);
+        mapping.is_some_and(|mapping| mapping.adds_optional)
+      }
+    }
+  }
+
+  /// Whether a type parameter can stand for a list that code can change.
+  pub(super) fn has_mutable_lists(&mut self, parameter: &Id) -> bool {
+    let constraint = self.constraint_or_unknown(parameter);
+    constraint.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)))
+  }
+
   /// The type of the place for a value of a mapped type. `expected` is the type with the constraint of the type parameter.
   pub(super) fn mapped_context(&mut self, mapping: &Mapping<'a>, expected: Option<Type>) -> Option<Type> {
     // An array for such a type is a tuple, as for `readonly [...T]`. With `as const`, it can still change if the type
@@ -316,27 +398,39 @@ impl<'a> Symbols<'a> {
     let constraint = self.constraint_or_unknown(&mapping.parameter);
     let is_unlimited = constraint == Some(Type::Unknown);
     let expected = expected.or(is_unlimited.then_some(Type::Unknown));
-    let is_mutable = constraint
-      .as_ref()
-      .is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
-    let is_readonly = mapping.adds_readonly || !is_mutable;
+    let is_mutable = self.has_mutable_lists(&mapping.parameter);
+    let keeps_lists = if mapping.has_pick {
+      !mapping.is_optional
+    } else {
+      !mapping.is_readonly
+    };
+    let is_readonly = !(is_mutable && keeps_lists);
     let parameter = Type::Parameter(mapping.parameter.clone());
-    let is_const = self.inference.const_params.contains(&mapping.parameter);
-    let list = if is_const || mapping.is_direct {
+    let is_const = self.is_const_mapping(mapping);
+    let list = if mapping.is_direct || is_const && mapping.keys.is_none() {
       self.tuple(vec![Part::Spread(parameter)], is_readonly)
     } else {
       // The place only asks for an array then.
       let element = constraint.as_ref().and_then(|ty| self.element(ty));
       let element = element.and_then(|ty| stand_in(&ty)).unwrap_or(parameter);
       let list = self.shape(Shape::array(Some(element)));
-      self.with_mutability(list, !is_readonly)
+      self.with_mutability(list, is_const || !is_readonly)
     };
     if is_const {
       // All parts of a literal stay as they are. The constraint only tells which arrays can change.
       let shapes = &self.inference.shapes;
       let is_list = |ty: &Type| matches!(ty, Type::Object(scope) if shapes.get(scope).is_some_and(Shape::is_list));
       let limit = constraint.filter(|ty| !is_unlimited && mapping.is_plain() && !ty.members().iter().any(is_list));
-      return Type::union(std::iter::once(list).chain(limit.map(Some)));
+      let mut types = vec![list];
+      types.extend(limit.map(Some));
+      if mapping.keys.is_some() {
+        // Only the members stay as they are, and not the object itself.
+        types.push(Some(self.shape(Shape {
+          indexes: Indexes::of_strings(Field::Known(Some(Type::Parameter(mapping.parameter.clone())))),
+          ..Shape::object()
+        })));
+      }
+      return Type::union(types);
     }
     let mut types = vec![list];
     for ty in expected?.members() {
@@ -422,12 +516,15 @@ impl<'a> Symbols<'a> {
 
   /// The type of a value in the object behind a mapped type.
   fn unmapped_value(&mut self, ty: &Type, mapping: &Mapping<'a>) -> Option<Type> {
-    let ty = if mapping.adds_optional {
+    let mut ty = ty.clone();
+    if mapping.is_optional {
       let void = Type::fixed(Literal::Void);
-      ty.without(|ty| ty.is_undefined() && !ty.is_same(&void))
-    } else {
-      ty.clone()
-    };
+      let present = ty.without(|ty| ty.is_undefined() && !ty.is_same(&void));
+      // The only type of a value also belongs to the object.
+      if !present.is_never() {
+        ty = present;
+      }
+    }
     let Some((scope, template, name)) = &mapping.template else {
       return Some(ty);
     };

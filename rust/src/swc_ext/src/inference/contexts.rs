@@ -461,7 +461,17 @@ impl<'a> Symbols<'a> {
         ty => ResultContext::Type(ty),
       };
     }
-    self.placed_type(block, body)
+    match self.placed_type(block, body) {
+      // The place of such a function is the function itself.
+      ResultContext::Type(None) if self.inference.settled_functions.contains(&body.address()) => {
+        if body.is_async() || body.is_generator() {
+          ResultContext::None
+        } else {
+          ResultContext::Own
+        }
+      }
+      context => context,
+    }
   }
 
   fn placed_type(&mut self, block: usize, body: FunctionBody<'a>) -> ResultContext {
@@ -533,28 +543,40 @@ impl<'a> Symbols<'a> {
     body: Option<FunctionBody<'a>>,
   ) -> Option<Vec<(Option<usize>, Signature<'a>)>> {
     let mut signatures: Vec<(Option<usize>, Signature)> = vec![];
-    let is_union = ty.members().len() > 1;
     for ty in ty.members() {
       let functions = self.signatures_of(ty, SignatureKind::Call)?;
-      let (function, signature) = match functions.as_slice() {
+      signatures.push(match functions.as_slice() {
         [] => continue,
-        [function] => {
-          let signature = self.inference.functions[*function].clone();
-          if is_union && self.has_fewer_parameters(&signature, body?)? {
-            continue;
-          }
-          (Some(*function), signature)
-        }
+        [function] => (Some(*function), self.inference.functions[*function].clone()),
         functions => (None, self.combined_context(functions, body?)?),
-      };
-      if let Some((_, first)) = signatures.first()
+      });
+    }
+    if ty.members().len() == 1 {
+      return Some(signatures);
+    }
+    self.shared_context(signatures, body?)
+  }
+
+  /// The signatures of the members of a union that say something about a function. TypeScript ignores the ones with fewer
+  /// parameters, and all of them if the parameters of the other ones are not the same.
+  pub(super) fn shared_context(
+    &mut self,
+    signatures: Vec<(Option<usize>, Signature<'a>)>,
+    body: FunctionBody<'a>,
+  ) -> Option<Vec<(Option<usize>, Signature<'a>)>> {
+    let mut shared: Vec<(Option<usize>, Signature)> = vec![];
+    for (function, signature) in signatures {
+      if function.is_some() && self.has_fewer_parameters(&signature, body)? {
+        continue;
+      }
+      if let Some((_, first)) = shared.first()
         && !self.has_same_parameters(&first.clone(), &signature)?
       {
         return Some(vec![]);
       }
-      signatures.push((function, signature));
+      shared.push((function, signature));
     }
-    Some(signatures)
+    Some(shared)
   }
 
   /// Whether a function has more parameters than a signature. TypeScript does not use the signature for it then.

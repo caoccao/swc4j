@@ -19,13 +19,15 @@
 //! The code after `?.` does not run without a value before it. As a condition, the chain `x?.n.v` is:
 //!
 //! ```js
-//! (_link = x) === null || _link === void 0 ? void 0 : _link.n.v
+//! _isMissing(x) ? void 0 : _take().n.v
 //! ```
+//!
+//! `_take()` returns the value of `x` and does not keep it, so that no other code can find it later. As the callee of a call, the
+//! value has no object for `this`.
 
 use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
-use swc_ecma_utils::ExprFactory;
 
 use super::constant_helpers::ConstantHelpers;
 use crate::inference::skip_assertions;
@@ -80,17 +82,14 @@ impl ConstantHelpers {
   /// Make a condition of the first `?.` in a chain. The result is the rest of the chain.
   pub fn split<'e>(&mut self, expr: &'e mut Expr) -> Option<&'e mut Expr> {
     let value = self.first_link(expr)?;
-    let void = || *Expr::undefined(DUMMY_SP);
-    let null = Expr::from(Lit::Null(Null { span: DUMMY_SP }));
-    let is_null = self.set_link(value).wrap_with_paren().make_bin(BinaryOp::EqEqEq, null);
-    let is_undefined = self.link().make_bin(BinaryOp::EqEqEq, void());
+    let is_missing = self.call("_isMissing", [value]);
     let rest = expr.take();
     *expr = Expr::Paren(ParenExpr {
       span: DUMMY_SP,
       expr: CondExpr {
         span: DUMMY_SP,
-        test: Box::new(is_null.make_bin(BinaryOp::LogicalOr, is_undefined)),
-        cons: void().into(),
+        test: is_missing.into(),
+        cons: Expr::undefined(DUMMY_SP),
         alt: rest.into(),
       }
       .into(),
@@ -126,7 +125,7 @@ impl ConstantHelpers {
     if let OptChainBase::Call(call) = base {
       self.bind(&mut call.callee);
     }
-    std::mem::replace(part_before(base), self.link())
+    std::mem::replace(part_before(base), self.call("_take", []))
   }
 
   /// Replaces what a call has before its arguments by a function that knows the object of the method. The function is
@@ -148,9 +147,8 @@ impl ConstantHelpers {
     }
     let object = match method {
       Expr::Member(member) => {
-        let link = self.link();
-        let object = std::mem::replace(&mut *member.obj, link);
-        self.set_link(object)
+        let object = std::mem::replace(&mut *member.obj, self.call("_take", []));
+        self.call("_hold", [object])
       }
       Expr::SuperProp(_) => ThisExpr { span: DUMMY_SP }.into(),
       _ => return,

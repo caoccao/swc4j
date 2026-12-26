@@ -216,11 +216,14 @@ impl<'a> Symbols<'a> {
     let mut groups: Vec<Vec<usize>> = vec![];
     for (index, list) in lists.iter().enumerate() {
       for function in list {
+        let Some(group) = self.matching_signatures(lists, *function, index)? else {
+          continue;
+        };
         let mut is_known = false;
         for group in &groups {
-          is_known = is_known || self.has_identical_parameters(group[0], *function)?;
+          is_known = is_known || self.has_identical_parameters(*function, group[0])?;
         }
-        if !is_known && let Some(group) = self.matching_signatures(lists, *function, index)? {
+        if !is_known {
           groups.push(group);
         }
       }
@@ -426,14 +429,10 @@ impl<'a> Symbols<'a> {
     }
     let combined = combined?;
     let mut params = vec![];
-    for index in 0..combined.list.len() {
-      let ty = self.distributed(block, &combined.list[index], &names, &objects)?;
+    for ty in &combined.list {
+      let ty = self.distributed(block, ty, &names, &objects)?;
       let annotation = self.keep_written(ty)?;
-      params.push(Parameter::with_annotation(
-        annotation,
-        index >= combined.required,
-        false,
-      ));
+      params.push(Parameter::with_annotation(annotation, false, false));
     }
     if let Some(ty) = combined.rest {
       let ty = self.distributed(block, &ty.element(), &names, &objects)?;
@@ -452,6 +451,7 @@ impl<'a> Symbols<'a> {
       params,
       parts: group.to_vec(),
       receiver,
+      required: Some(combined.required),
       type_params: base.type_params,
       ..Default::default()
     })
@@ -579,9 +579,12 @@ impl<'a> Symbols<'a> {
       }
       let count = arguments.count() - usize::from(arguments.rest.is_some());
       let list = (0..count).map(|index| self.named(block, arguments.at(index).flatten()));
+      // TypeScript does not count the elements of a rest parameter here, also if they are no optional ones.
+      let mut declared = signature.params.iter();
+      let last = declared.rposition(|param| !param.is_optional && !param.is_rest);
       return Some(WrittenParameters {
         list: list.collect(),
-        required: arguments.required(),
+        required: last.map_or(0, |index| index + 1),
         rest: arguments
           .rest
           .clone()

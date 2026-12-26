@@ -26,6 +26,7 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use super::annotations::{checked_types, is_constraint, is_intersection, without_parens};
+use super::argument_places::ListResults;
 use super::calls::{used_names, uses_any};
 use super::candidates::{Candidate, Candidates};
 use super::declarations::{
@@ -801,6 +802,7 @@ impl<'a> Symbols<'a> {
     annotation: &'a TsType,
     expr: &'a Expr,
   ) -> Option<Type> {
+    let has_mutable_list = self.has_mutable_part(call.own_scope, annotation);
     // The part with the members of a type parameter tells everything about the literals.
     let annotation = match self.mapped_part(call, annotation) {
       Some(Some(part)) => part,
@@ -830,7 +832,14 @@ impl<'a> Symbols<'a> {
     // The place of a call in an argument knows no elements of such a type.
     let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
     let expected = match self.mapping_of(call.own_scope, annotation, &call.names) {
-      Some(mapping) if !is_call => self.mapped_context(&mapping, expected),
+      Some(mapping) if !is_call => {
+        let context = self.mapped_context(&mapping, expected);
+        if has_mutable_list {
+          context.and_then(|ty| self.with_mutability(ty, true))
+        } else {
+          context
+        }
+      }
       Some(_) => expected,
       None => {
         let scopes = [call.expected_scope, call.stand_ins];
@@ -927,11 +936,37 @@ impl<'a> Symbols<'a> {
         self.place_type(call.own_scope, place.annotation, false),
         Some(Type::Parameter(_))
       );
+    let is_element = element.is_some();
+    let list = expr.unwrap_parens().as_array().filter(|_| !is_element);
+    // Two arguments for the same type parameter are always compared.
+    let (params, count) = (&call.signature.params, call.site.args.len());
+    let is_used = |name: &&Id| uses_any(place.annotation, std::slice::from_ref(name));
+    let names: Vec<_> = call.names.iter().filter(is_used).cloned().collect();
+    let is_other = |index: usize| {
+      let annotation = params.get(index).or(params.last()).and_then(|param| param.annotation);
+      index != place.index && annotation.is_some_and(|ty| uses_any(ty, &names))
+    };
+    if let Some(list) = list
+      && !(0..count).any(is_other)
+      && !call.site.is_overload
+      && let Some(results) = self.results_of_list(call.own_scope, place.annotation, &call.names, list.elems.len())
+    {
+      let block = call.site.block;
+      match results {
+        ListResults::Later => self.settle_list(block, expr, false),
+        ListResults::Now => self.settle_list(block, expr, true),
+        ListResults::Placed(place) => {
+          for element in list.elems.iter().flatten().filter(|element| element.spread.is_none()) {
+            self.ask_places(block, &element.expr, Some(&place), &[], is_complete);
+          }
+        }
+      }
+      return;
+    }
     let needs_place = call.site.is_overload || is_limited;
     if !needs_place && known.is_empty() && !call.names.iter().any(is_known) {
       return;
     }
-    let is_element = element.is_some();
     let mut target = match element {
       Some(target) => target,
       None => self.place_type(call.own_scope, place.annotation, false),

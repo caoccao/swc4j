@@ -274,7 +274,7 @@ impl<'a> Symbols<'a> {
 
   fn creates_objects(&mut self, ty: &Type) -> Option<bool> {
     match ty.plain() {
-      Type::Any | Type::Auto | Type::AutoArray | Type::Unknown => Some(false),
+      Type::Any | Type::Auto | Type::AutoArray | Type::Unknown | Type::Wildcard => Some(false),
       Type::Object(scope) if self.inference.instances.contains_key(scope) => Some(true),
       // Only the same signature of all members would count.
       Type::Union(types) => {

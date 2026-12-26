@@ -298,6 +298,8 @@ pub(crate) struct Signature<'a> {
   pub receiver: Option<Option<&'a TsType>>,
   /// Whether the signature is the first one of its parts, and the other ones only tell their results.
   pub is_matched: bool,
+  /// The number of parameters that a call needs, if they do not tell it themselves.
+  pub required: Option<usize>,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
   /// The functions that make this signature, if the called value has one of several types. The result is the one of any of
@@ -1237,6 +1239,8 @@ pub(crate) struct Inference<'a> {
   pub(super) skipped_function: Option<usize>,
   /// The bodies of the functions in the arguments of a call whose first overload does not expect a function there.
   pub(super) asked_functions: HashSet<usize>,
+  /// The addresses of the functions whose results no comparison needs before their call has its type arguments.
+  pub(super) settled_functions: HashSet<usize>,
   /// The bodies of the functions whose places ask for a result of a type that is not known.
   pub(super) unclear_functions: HashSet<usize>,
   /// The type parameters in types, for the ones after `infer` and the ones of calls.
@@ -2526,7 +2530,7 @@ impl<'a> Symbols<'a> {
   /// The type of a member, which can come from a base class or an interface.
   pub(super) fn member(&mut self, ty: &Type, name: &Atom) -> Option<Type> {
     match ty.plain() {
-      Type::Any | Type::Auto | Type::AutoArray | Type::Evolving(_) => Some(Type::Any),
+      Type::Any | Type::Auto | Type::AutoArray | Type::Evolving(_) | Type::Wildcard => Some(Type::Any),
       // The characters of a string have an index signature of their own.
       Type::Branded(primitive, _) if is_numeric(name) && primitive.base() == Type::String => None,
       Type::Branded(primitive, scope) => match self.declared_property(*scope, name) {
@@ -3421,7 +3425,7 @@ impl<'a> Symbols<'a> {
   /// The type of each value that `for...of` reads.
   pub(super) fn element(&mut self, ty: &Type) -> Option<Type> {
     let scope = match ty.plain() {
-      Type::Any | Type::Auto | Type::AutoArray => return Some(Type::Any),
+      ty if ty.is_any() => return Some(Type::Any),
       Type::Library(_) => return self.iteration(ty, false)?.yielded,
       Type::Literal(Literal::String(_), _) | Type::String | Type::Template(_) => return Some(Type::String),
       Type::Object(scope) => *scope,

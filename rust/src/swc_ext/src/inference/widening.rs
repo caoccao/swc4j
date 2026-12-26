@@ -329,6 +329,7 @@ impl<'a> Symbols<'a> {
     let signature = &self.inference.functions[function];
     if signature.annotation.is_none()
       && let Some(body) = signature.body
+      && !self.inference.settled_functions.contains(&body.address())
       && self.is_waiting_for_call(body.address())
     {
       let is_asked = self.inference.asked_functions.contains(&body.address());

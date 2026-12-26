@@ -17,8 +17,8 @@
 //! Members of constant enums that the types do not tell, e.g. of `o.E.A` if the type of `o` is not known.
 //!
 //! The object `o` can still be a namespace of the program, whose constant enums do not exist at runtime. The program must not
-//! see them, so the values are in a map that only the file knows, with the namespace as the key. A read that could find an
-//! enum looks there first, and otherwise reads the member of the object. See `transpile::enum_constants` for the code.
+//! see them, so the values are in a table that only the generated code knows, with the namespace as the key. A read that could
+//! find an enum looks there first, and otherwise reads the member of the object. See `transpile::enum_constants` for the code.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

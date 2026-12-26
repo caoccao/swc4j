@@ -162,7 +162,7 @@ impl<'a> Symbols<'a> {
         WaitingType::Annotation(block, annotation) => {
           let names = self.parameters_in(block, annotation);
           let mapping = self.mapping_of(block, annotation, &names);
-          mapping.is_some_and(|mapping| self.inference.const_params.contains(&mapping.parameter))
+          mapping.is_some_and(|mapping| self.is_const_mapping(&mapping))
         }
         WaitingType::Value(WaitingValue::Both(types)) => types.iter().any(|ty| self.is_const_place(ty)),
         WaitingType::Value(WaitingValue::Intersection(ty, _) | WaitingValue::Uninferred(ty)) => {

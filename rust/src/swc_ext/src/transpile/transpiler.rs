@@ -670,14 +670,8 @@ fn run_passes(
   } else {
     Default::default()
   };
-  let enum_entries = super::enum_constants::inline_constants(
-    module,
-    &constants,
-    &mut host_names.names,
-    unresolved,
-    &options.decorators,
-    source,
-  )?;
+  let enum_entries =
+    super::enum_constants::inline_constants(module, &constants, &mut host_names.names, &options.decorators, source)?;
   let script_aliases = has_assignments && scope.global;
   if script_aliases || !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
@@ -820,10 +814,16 @@ fn run_passes(
     ));
   }
   if !syntax.enums.is_empty() {
+    let has_setters = super::enums::Setters::exist(&program);
     program.visit_mut_with(&mut super::enums::EnumObjects {
       enums: &syntax.enums,
       entries: enum_entries,
+      has_setters,
+      unresolved,
     });
+  }
+  if !syntax.blocks.is_empty() {
+    program.visit_mut_with(&mut super::namespace_members::NamespaceMembers::new(&syntax));
   }
   if kind == ModuleKind::Esm {
     // Only exports with a value are left now.

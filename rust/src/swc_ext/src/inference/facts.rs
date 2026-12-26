@@ -152,7 +152,9 @@ impl<'a> Symbols<'a> {
   /// What can be true about the values of a type that is no union.
   pub(super) fn facts(&mut self, ty: &Type) -> Option<Facts> {
     Some(match ty.plain() {
-      Type::Any | Type::Auto | Type::AutoArray | Type::Unknown => Facts::ALL | Facts::OTHER | Facts::NOT_OTHER,
+      Type::Any | Type::Auto | Type::AutoArray | Type::Unknown | Type::Wildcard => {
+        Facts::ALL | Facts::OTHER | Facts::NOT_OTHER
+      }
       Type::BigInt => Facts::of_value(2).with_truthiness(None),
       Type::Branded(primitive, _) if matches!(**primitive, Type::Parameter(_)) => {
         let facts = self.facts(primitive)?;

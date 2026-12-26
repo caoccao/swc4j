@@ -56,6 +56,7 @@ impl Element {
 }
 
 /// A part of a tuple in the source.
+#[derive(Clone)]
 pub(super) enum Part {
   Element(Element),
   /// `...value`, which has the elements of the value.

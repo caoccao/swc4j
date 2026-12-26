@@ -3041,6 +3041,37 @@ fn test_enums_with_calculated_members() {
       "enum C { A = `${f()}` }",
       "var C = C || {}; (function(C) { C[\"A\"] = `${f()}`; })(C);".into(),
     ),
+    // An assignment also runs the code before it and a setter.
+    (
+      "enum C { A = f().x = 3 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = f().x = 3] = \"A\"; })(C);".into(),
+    ),
+    (
+      "enum C { A = o[\"x\"] ||= 3 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = o[\"x\"] ||= 3] = \"A\"; })(C);".into(),
+    ),
+    // This is no number.
+    (
+      "const NaN = { valueOf() { return 1 } }; enum C { A = +NaN }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = +NaN] = \"A\"; })(C);".into(),
+    ),
+    // A setter of all objects can use the variable, too.
+    (
+      "Object.defineProperty(Object.prototype, \"A\", { set() {} }); enum C { A = 1 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    (
+      "Object.prototype[\"__defineSetter__\"](\"A\", g); enum C { A = 1 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    (
+      "const x = \"__defineSetter__\"; Object.prototype[x](\"A\", g); enum C { A = 1 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    (
+      "Object.defineProperty(f, \"A\", { set() {} }); Object.prototype.hasOwnProperty.call(f, \"__proto__\"); enum C { A = 1 }",
+      format!("var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}(C || {{}});"),
+    ),
     (
       "enum C { A = 1 } enum C { B = f() }",
       format!(
@@ -3140,13 +3171,13 @@ fn test_constant_enums_of_unknown_objects() {
   let without_spaces = |js: &str| js.split_whitespace().collect::<Vec<_>>().join(" ");
   let namespace =
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
-  let missing = |value: &str| format!("(_link = {value}) === null || _link === void 0 ? void 0 : ");
+  let missing = |value: &str| format!("_isMissing({value}) ? void 0 : ");
   let read = |object: &str| format!("_enumOf({object}, \"E\", \"A\")");
   for (code, output) in [
     ("o.E.A;", read("o") + ".A;"),
     ("o.E?.A;", read("o") + "?.A;"),
-    ("o?.E.A;", missing("o") + &read("_link") + ".A;"),
-    ("(o?.E).A;", format!("({}{}).A;", missing("o"), read("_link"))),
+    ("o?.E.A;", missing("o") + &read("_take()") + ".A;"),
+    ("(o?.E).A;", format!("({}{}).A;", missing("o"), read("_take()"))),
     ("o![\"E\"]![`A`]!;", read("o") + "[`A`];"),
     ("o[k].A;", "_enumOf(o, k, \"A\").A;".into()),
     // The key runs once.
@@ -3159,48 +3190,52 @@ fn test_constant_enums_of_unknown_objects() {
     ("o.E.A`x`;", read("o") + ".A`x`;"),
     ("o.E.A++;", read("o") + ".A++;"),
     ("o.E.A();", read("o") + ".A();"),
-    ("o?.E.A();", missing("o") + &read("_link") + ".A();"),
-    ("o?.E?.A;", missing("o") + &read("_link") + "?.A;"),
-    ("o?.[k].A;", missing("o") + "_enumOf(_link, k, \"A\").A;"),
+    ("o?.E.A();", missing("o") + &read("_take()") + ".A();"),
+    ("o?.E?.A;", missing("o") + &read("_take()") + "?.A;"),
+    ("o?.[k].A;", missing("o") + "_enumOf(_take(), k, \"A\").A;"),
     (
       "delete o?.E.A.x;",
-      missing("o").replace("? void 0", "? true") + "delete " + &read("_link") + ".A.x;",
+      missing("o").replace("? void 0", "? true") + "delete " + &read("_take()") + ".A.x;",
     ),
     // Only a missing `o` ends these chains, and not a missing `o.n`.
-    ("o?.n.E.A.x;", missing("o") + &read("_link.n") + ".A.x;"),
-    ("o?.n!.E.A;", missing("o") + &read("_link.n") + ".A;"),
+    ("o?.n.E.A.x;", missing("o") + &read("_take().n") + ".A.x;"),
+    ("o?.n!.E.A;", missing("o") + &read("_take().n") + ".A;"),
     (
       "o?.n?.E.A;",
-      missing("o") + &missing("_link.n") + &read("_link") + ".A;",
+      missing("o") + &missing("_take().n") + &read("_take()") + ".A;",
     ),
     // The key does not run without an object.
-    ("o?.[k()].A;", missing("o") + "_enumOf(_link, k(), \"A\").A;"),
+    ("o?.[k()].A;", missing("o") + "_enumOf(_take(), k(), \"A\").A;"),
     (
       "o?.n?.[k()].A;",
-      missing("o") + &missing("_link.n") + "_enumOf(_link, k(), \"A\").A;",
+      missing("o") + &missing("_take().n") + "_enumOf(_take(), k(), \"A\").A;",
     ),
     (
       "delete o?.n.E.A.x;",
-      missing("o").replace("? void 0", "? true") + "delete " + &read("_link.n") + ".A.x;",
+      missing("o").replace("? void 0", "? true") + "delete " + &read("_take().n") + ".A.x;",
     ),
     // A method keeps its object, and the code reads both of them once.
     (
       "o.m?.().E.A;",
-      missing("_methodOf(_link = o, _link.m)") + &read("_link()") + ".A;",
+      missing("_methodOf(_hold(o), _take().m)") + &read("_take()()") + ".A;",
     ),
     (
       "(o.m satisfies unknown)?.(1).E.A;",
-      missing("_methodOf(_link = o, _link.m)") + &read("_link(1)") + ".A;",
+      missing("_methodOf(_hold(o), _take().m)") + &read("_take()(1)") + ".A;",
     ),
     (
       "o[k()]?.().E.A;",
-      missing("_methodOf(_link = o, _link[k()])") + &read("_link()") + ".A;",
+      missing("_methodOf(_hold(o), _take()[k()])") + &read("_take()()") + ".A;",
     ),
-    ("k?.().E.A;", missing("k") + &read("_link()") + ".A;"),
+    ("k?.().E.A;", missing("k") + &read("_take()()") + ".A;"),
     // The call needs the object of the last member.
     (
       "(o?.n.E.A)();",
-      format!("({}_methodOf(_link = {}, _link.A))();", missing("o"), read("_link.n")),
+      format!(
+        "({}_methodOf(_hold({}), _take().A))();",
+        missing("o"),
+        read("_take().n")
+      ),
     ),
   ] {
     let js = run(&format!("{namespace} {code}"));
@@ -3212,7 +3247,8 @@ fn test_constant_enums_of_unknown_objects() {
     };
     assert!(without_spaces(&js).contains(table), "{code}\n{js}");
     // The file only has the functions and variables that it uses.
-    assert_eq!(output.contains("_link"), js.contains("var _link;"), "{code}\n{js}");
+    assert_eq!(output.contains("_take"), js.contains("var _link;"), "{code}\n{js}");
+    assert_eq!(output.contains("_hold"), js.contains("function _hold"), "{code}\n{js}");
     assert_eq!(
       output.contains("_methodOf"),
       js.contains("function _methodOf"),
@@ -3302,14 +3338,10 @@ fn test_constant_enums_of_unknown_objects() {
       "namespace N { export const enum E { A = 1, __proto__ = 2, 'a-b' = 3 } export const t = 0 } f(N); o.E.__proto__; o.E['a-b'];",
       "{ __proto__: null, A: 1, [\"__proto__\"]: 2, \"a-b\": 3 }",
     ),
-    // The names of the program stay free.
+    // The functions use no global name, so that all names of the program stay the same.
     (
-      "const WeakMap = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
-      "get: globalThis.WeakMap.prototype.get,",
-    ),
-    (
-      "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.().E.A;",
-      "apply: globalThis.Reflect.apply,",
+      "class Reflect {} class WeakMap {} class Object {} function g(globalThis) {} namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.().E.A;",
+      "class Reflect { } class WeakMap { } class Object { } function g(globalThis) {}",
     ),
   ] {
     let js = run(&format!("{code} o.E.A;"));
@@ -3323,14 +3355,14 @@ fn test_constant_enums_of_unknown_objects() {
     assert!(position("var _constants = {") < position("_addEnums("), "{code}\n{js}");
   }
   let js = run(
-    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
+    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6, _hold = 7, _isMissing = 8, _take = 9, _keyOf = 10; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
   );
   assert!(js.contains("_addEnums1(N, "), "{js}");
   assert!(
-    js.contains("(_link1 = _methodOf1(_link1 = o, _link1.m)) === null || _link1 === void 0"),
+    js.contains("_isMissing1(_methodOf1(_hold1(o), _take1().m)) ? void 0 : _enumOf1(_take1()(), k(), \"A\").A;"),
     "{js}"
   );
-  assert!(js.contains("_enumOf1(_link1(), k(), \"A\").A;"), "{js}");
+  assert!(js.contains("? _keyOf1(name) : name"), "{js}");
   // No other expression can have these namespaces, or they do not exist at runtime.
   for code in [
     "namespace N { export const enum E { A = 1 } }",
@@ -3364,18 +3396,16 @@ fn test_constant_enums_of_unknown_methods() {
     js
   };
   let call = |method: &str, args: &str| {
-    format!(
-      "(_link = _methodOf({method})) === null || _link === void 0 ? void 0 : _enumOf(_link({args}), \"E\", \"A\").A;"
-    )
+    format!("_isMissing(_methodOf({method})) ? void 0 : _enumOf(_take()({args}), \"E\", \"A\").A;")
   };
   for (code, output) in [
     (
       "class C { #m() { return o } r() { return this.#m?.().E.A } }",
-      call("_link = this, _link.#m", ""),
+      call("_hold(this), _take().#m", ""),
     ),
     (
       "class C { static #m = () => o; static r() { return C.#m?.(1).E.A } }",
-      call("_link = C, _link.#m", "1"),
+      call("_hold(C), _take().#m", "1"),
     ),
     // `super` is no value, and its methods run with `this`.
     (
@@ -3389,7 +3419,7 @@ fn test_constant_enums_of_unknown_methods() {
     // The object and the arguments can wait.
     (
       "async function g() { (await o).m?.(await k).E.A }",
-      call("_link = await o, _link.m", "await k"),
+      call("_hold(await o), _take().m", "await k"),
     ),
   ] {
     let js = run(code, Default::default());
@@ -3420,21 +3450,29 @@ fn test_constant_enums_of_scripts() {
     assert!(!js.starts_with("error"), "{js}");
     js
   };
-  let object = "globalThis[\"swc4j.constants\"]";
+  // The only variable of a script. Its name depends on the text.
+  let variable = |js: &str| {
+    let name = js.strip_prefix("var ").and_then(|js| js.split(' ').next());
+    let name = name.filter(|name| name.starts_with("_constants_"));
+    name.unwrap_or_else(|| panic!("{js}")).to_string()
+  };
   let namespace = "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N);";
   let js = run(&format!(
     "declare const o: Missing, f: Missing; {namespace} o.E.A; o.m?.().E.A;"
   ));
-  assert!(js.starts_with("{\n  const _constants = "), "{js}");
+  let object = variable(&js);
   for expected in [
-    format!("{object} ?? Object.defineProperty(globalThis, \"swc4j.constants\", {{"),
+    format!("var {object} = {object} ?? ((scope)=>{{\n  var _constants = "),
+    format!("if (\"{object}\" in scope) {{"),
     format!("{object}._addEnums(N, {{"),
     format!("\n{object}._enumOf(o, \"E\", \"A\").A;\n"),
-    format!("\n({object}._link = {object}._methodOf({object}._link = o, {object}._link.m)) === null"),
+    format!("\n{object}._isMissing({object}._methodOf({object}._hold(o), {object}._take().m)) ? void 0 : "),
+    "\n})(this);\n".into(),
   ] {
     assert!(js.contains(&expected), "{expected}\n{js}");
   }
-  // Nothing outside of a block or a function declares a name that the source does not have.
+  assert!(!js.contains("globalThis"), "{js}");
+  // Nothing else outside of a block or a function declares a name that the source does not have.
   let is_declaration = |line: &&str| {
     ["var ", "let ", "const ", "function ", "class "]
       .iter()
@@ -3442,21 +3480,17 @@ fn test_constant_enums_of_scripts() {
   };
   assert_eq!(
     vec!["var N;"],
-    js.lines().filter(is_declaration).collect::<Vec<_>>(),
+    js.lines().skip(1).filter(is_declaration).collect::<Vec<_>>(),
     "{js}"
   );
-  // The values that two names share have the name of the script, which differs from the ones of other scripts.
+  // The variable also has the values that two names share.
   let name = |code: &str| {
     let js = run(&format!(
       "declare const o: Missing, f: Missing; {namespace} o.E.A; o.F.A; {code}"
     ));
-    let names: Vec<_> = js
-      .split("\"].enums[")
-      .skip(1)
-      .map(|text| text.split(']').next())
-      .collect();
-    assert!(names.len() == 3 && names.iter().all(|name| *name == names[0]), "{js}");
-    names[0].map(str::to_string)
+    let object = variable(&js);
+    assert_eq!(2, js.matches(&format!("{object}.values[0]")).count(), "{js}");
+    object
   };
   assert_eq!(name("f(1);"), name("f(1);"));
   assert_ne!(name("f(1);"), name("f(2);"));
@@ -3467,14 +3501,14 @@ fn test_constant_enums_of_scripts() {
     "function read(x: ID<typeof N>) { return x.E.A } var result = read(N);",
   ] {
     let js = run(code);
-    assert!(!js.contains("swc4j.constants"), "{code}\n{js}");
+    assert!(!js.contains("_constants"), "{code}\n{js}");
   }
   for code in [
     "namespace N { export const enum E { A = 42 } export const x = 1 } declare const o: Missing; if (o) o.E.A;",
     "const enum E { A = 42 } namespace M { export const enum E { A = 7 } export const x = 1 } function read(x: ID<typeof N>) { return x.E.A } var result = read(N);",
   ] {
     let js = run(code);
-    assert!(js.contains(&format!("{object}._enumOf(")), "{code}\n{js}");
+    assert!(js.contains(&format!("{}._enumOf(", variable(&js))), "{code}\n{js}");
   }
 }
 
@@ -3513,7 +3547,7 @@ fn test_constant_enums_without_properties() {
     for expected in [
       format!("\n_enumOf(o, \"{name}\", \"A\").A;\n"),
       "\n_enumOf(o, k, \"A\").A;\n".into(),
-      format!("\n(_link = o) === null || _link === void 0 ? void 0 : _enumOf(_link, \"{name}\", \"A\").A;\n"),
+      format!("\n_isMissing(o) ? void 0 : _enumOf(_take(), \"{name}\", \"A\").A;\n"),
       format!("\n_enumOf(o.n, \"{name}\", \"A\")['A'];\n"),
     ] {
       assert!(js.contains(&expected), "{expected}\n{js}");
@@ -3556,8 +3590,8 @@ fn test_constant_enums_of_many_unknown_objects() {
   let different: String = (0..count).map(|index| format!("o.E{index}.A; ")).collect();
   let dynamic: String = (0..count).map(|index| format!("o[k].A{index}; ")).collect();
   let missing: String = (0..count).map(|index| format!("o.F{index}.A; ")).collect();
-  // One of the tables is in the function that adds the enums.
-  for (uses, tables) in [(same, 3), (different, count + 2), (dynamic, count + 2), (missing, 0)] {
+  // Three of the tables are in the functions.
+  for (uses, tables) in [(same, 5), (different, count + 4), (dynamic, count + 4), (missing, 0)] {
     let code = format!(
       "namespace N {{ {enums} export const t = 0 }} f(N); declare const o: Missing, k: Missing; {uses} export {{}};"
     );
@@ -7178,6 +7212,77 @@ fn test_namespace_exports_keep_protected_properties() {
   let descriptors = js.matches("defineProperty(").count();
   assert!(descriptors > 1, "{js}");
   assert_eq!(descriptors, js.matches("__proto__: null").count(), "{js}");
+}
+
+/// Code in a namespace has variables for its exported enums and namespaces, which do not follow the object of the namespace.
+#[test]
+fn test_namespace_variables_of_members() {
+  let object = |name: &str| {
+    format!(
+      "((value)=>Object(value) === value && value)(Object.getOwnPropertyDescriptor(N, \"{name}\") && N.{name}) || (Object.getOwnPropertyDescriptor(N, \"{name}\") ? N.{name} = {{}} : Object.defineProperty(N, \"{name}\", {{ __proto__: null, value: {{}}, enumerable: true, writable: true, configurable: true }}).{name})"
+    )
+  };
+  for (code, expected) in [
+    (
+      "f(() => E); export enum E { A = 1 } E.A; N.E.A; f({ E }, typeof E, class E {});",
+      format!(
+        "f(()=>E); let E; (function(E) {{ E[E[\"A\"] = 1] = \"A\"; }})(E = {}); E.A; N.E.A; f({{ E: E }}, typeof E, class E {{ }});",
+        object("E")
+      ),
+    ),
+    // Without another use, the variable is not necessary.
+    (
+      "export enum E { A = f(E) } N.E;",
+      format!(
+        "(function(N) {{ (function(E) {{ E[E[\"A\"] = f(E)] = \"A\"; }})({}); N.E; }})",
+        object("E")
+      ),
+    ),
+    // Direct code can use it.
+    (
+      "export enum E { A = 1 } eval('E');",
+      format!(
+        "let E; (function(E) {{ E[E[\"A\"] = 1] = \"A\"; }})(E = {});",
+        object("E")
+      ),
+    ),
+    (
+      "export enum E { A = 1 } export enum E { B = E.A } f(E);",
+      format!(
+        "(E = {}); (function(E) {{ E[E[\"B\"] = 1] = \"B\"; }})(E = N.E || (N.E = {{}})); f(E);",
+        object("E")
+      ),
+    ),
+    (
+      "export namespace M { export const v = M; } f(M.v);",
+      format!("let M; (function(M) {{ M.v = M; }})(M = {}); f(M.v);", object("M")),
+    ),
+    // The declaration of a class is a variable already.
+    (
+      "export class M {} export namespace M { export const v = 1; } f(M);",
+      format!(
+        "class M {{ }} N.M = M; (function(M) {{ M.v = 1; }})(M = {}); f(M);",
+        object("M")
+      ),
+    ),
+    (
+      "f(() => M); namespace M { export const v = 1; } M.v;",
+      "f(()=>M); let M; (function(M) { M.v = 1; })(M || (M = {})); M.v; })(N || (N = {}));".into(),
+    ),
+  ] {
+    let code = format!("declare const f: any; namespace N {{ {code} }}");
+    let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+    let js = js.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(js.contains(&expected), "{expected}\n{code}\n{js}");
+  }
+  // Another declaration of the namespace has no such variable.
+  let js = transpile(
+    "a.ts",
+    MediaType::TypeScript,
+    "namespace N { export enum E { A = 1 } E; } namespace N { E.A; }",
+    Default::default(),
+  );
+  assert!(js.contains("(function(N) {\n  N.E.A;\n})"), "{js}");
 }
 
 #[test]
@@ -12847,6 +12952,225 @@ fn test_legacy_decorator_metadata_of_open_types() {
     ));
     let expected = format!("_ts_metadata(\"design:type\", {expected})");
     assert!(js.contains(&expected), "{declarations} | {ty} | {expected}\n{js}");
+  }
+}
+
+/// A constraint of a type parameter does not tell which member of `{ [K in keyof T]: boolean }[keyof T]` a value is. So the
+/// values that also have this constraint have no common type with it.
+#[test]
+fn test_legacy_decorator_metadata_of_mapped_members() {
+  for (params, ty, arg, expected) in [
+    (
+      "T extends number",
+      "Extract<[{[K in keyof T]:string}[keyof T]],[T]>[0]",
+      "number",
+      "Number",
+    ),
+    (
+      "T extends number",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "number",
+      "Number",
+    ),
+    (
+      "T extends string",
+      "Extract<[{[K in keyof T]:number}[keyof T]],[T]>[0]",
+      "string",
+      "Number",
+    ),
+    (
+      "T extends string",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "string",
+      "String",
+    ),
+    (
+      "T extends string",
+      "Extract<[{[K in keyof T]:string}[keyof T]],[T]>[0]",
+      "string",
+      "String",
+    ),
+    (
+      "T extends number",
+      "Extract<[{[K in keyof T]:number}[keyof T]],[T]>[0]",
+      "number",
+      "Number",
+    ),
+    (
+      "T extends number",
+      "Extract<{[K in keyof T]:string}[keyof T],T>",
+      "number",
+      "void 0",
+    ),
+    (
+      "T extends number",
+      "Exclude<{[K in keyof T]:string}[keyof T],T>",
+      "number",
+      "String",
+    ),
+    (
+      "T extends number",
+      "[{[K in keyof T]:string}[keyof T]] extends [T] ? string : number",
+      "number",
+      "Object",
+    ),
+    (
+      "T extends number",
+      "{[K in keyof T]:string}[keyof T]",
+      "number",
+      "String",
+    ),
+    (
+      "T extends string",
+      "Extract<[{[K in keyof T]:1}[keyof T]],[T]>[0]",
+      "string",
+      "Number",
+    ),
+    (
+      "T extends bigint",
+      "Extract<[{[K in keyof T]:string}[keyof T]],[T]>[0]",
+      "bigint",
+      "BigInt",
+    ),
+    (
+      "T extends bigint",
+      "Extract<[{[K in keyof T]:number}[keyof T]],[T]>[0]",
+      "bigint",
+      "Number",
+    ),
+    (
+      "T extends bigint",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "bigint",
+      "BigInt",
+    ),
+    (
+      "T extends bigint",
+      "Extract<[{[K in keyof T]:1}[keyof T]],[T]>[0]",
+      "bigint",
+      "Number",
+    ),
+    (
+      "T extends 1",
+      "Extract<[{[K in keyof T]:string}[keyof T]],[T]>[0]",
+      "1",
+      "Number",
+    ),
+    (
+      "T extends 1",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "1",
+      "Number",
+    ),
+    (
+      r#"T extends "x""#,
+      "Extract<[{[K in keyof T]:number}[keyof T]],[T]>[0]",
+      r#""x""#,
+      "Number",
+    ),
+    (
+      r#"T extends "x""#,
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      r#""x""#,
+      "String",
+    ),
+    (
+      r#"T extends "x""#,
+      "Extract<[{[K in keyof T]:1}[keyof T]],[T]>[0]",
+      r#""x""#,
+      "Number",
+    ),
+    (
+      "T extends any",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "any",
+      "Object",
+    ),
+    (
+      "T extends unknown",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "unknown",
+      "Object",
+    ),
+    (
+      "T extends 1|2",
+      "Extract<[{[K in keyof T]:string}[keyof T]],[T]>[0]",
+      "1|2",
+      "Number",
+    ),
+    (
+      "T extends 1|2",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "1|2",
+      "Number",
+    ),
+    (
+      "T extends string|number",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "string|number",
+      "Object",
+    ),
+    (
+      "T extends string[]",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "string[]",
+      "Object",
+    ),
+    (
+      "T extends readonly string[]",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "readonly string[]",
+      "Object",
+    ),
+    (
+      "T extends [string,number]",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "[string,number]",
+      "Object",
+    ),
+    (
+      "T extends {x:number}",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "{x:number}",
+      "Object",
+    ),
+    (
+      "T extends {x:string}",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "{x:string}",
+      "Object",
+    ),
+    (
+      "T extends {x?:string}",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "{x?:string}",
+      "Object",
+    ),
+    (
+      "T extends Promise<string>",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "Promise<string>",
+      "Object",
+    ),
+    (
+      "T extends ()=>number",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "()=>number",
+      "Object",
+    ),
+    (
+      "T extends {x:string}|{x:number}",
+      "Extract<[{[K in keyof T]:boolean}[keyof T]],[T]>[0]",
+      "{x:string}|{x:number}",
+      "Object",
+    ),
+  ] {
+    let code = format!("type A<{params}> = {ty}; class C {{ @d p!: A<{arg}> }}");
+    let js = legacy_metadata(&code);
+    assert!(
+      js.contains(&format!("_ts_metadata(\"design:type\", {expected})")),
+      "{code}\n{js}"
+    );
   }
 }
 

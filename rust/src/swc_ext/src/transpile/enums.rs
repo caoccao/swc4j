@@ -17,7 +17,7 @@
 //! The code of enums whose members other code calculates.
 //!
 //! SWC only assigns the variable of an enum after all members have their values. In TypeScript, the code that calculates a
-//! member can already use the variable:
+//! member can already use the variable. The same applies to a setter of `Object.prototype` that gets the value of a member.
 //!
 //! ```js
 //! var N = N || {}; // enum N { A = 1, B = f() }
@@ -29,10 +29,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swc_common::{DUMMY_SP, Span};
+use swc_common::{DUMMY_SP, Span, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
-use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use crate::inference::skip_assertions;
 use crate::symbols::written_name;
@@ -43,6 +43,57 @@ pub(super) struct EnumObjects<'a> {
   pub enums: &'a HashSet<Span>,
   /// The calls that have to run as soon as the object of an enum exists, with the object as the first argument.
   pub entries: HashMap<Span, Expr>,
+  /// Whether the program can add setters to the prototype of all objects.
+  pub has_setters: bool,
+  pub unresolved: SyntaxContext,
+}
+
+/// Whether code can add a setter to the prototype of all objects.
+#[derive(Default)]
+pub(super) struct Setters {
+  has_prototype: bool,
+  has_setter: bool,
+}
+
+impl Setters {
+  pub fn exist(code: &impl VisitWith<Self>) -> bool {
+    let mut setters = Self::default();
+    code.visit_with(&mut setters);
+    setters.has_prototype && setters.has_setter
+  }
+
+  fn add(&mut self, name: &str) {
+    self.has_setter |= matches!(name, "__defineSetter__" | "defineProperties" | "defineProperty");
+  }
+}
+
+impl Visit for Setters {
+  fn visit_ident_name(&mut self, name: &IdentName) {
+    self.add(&name.sym);
+    self.has_prototype |= name.sym == "getPrototypeOf";
+  }
+
+  fn visit_member_expr(&mut self, member: &MemberExpr) {
+    let name = written_name(&member.prop);
+    let is_prototype = |expr: &Expr| {
+      let member = expr.as_member().filter(|member| member.obj.is_ident_ref_to("Object"));
+      member.is_some_and(|member| written_name(&member.prop).is_some_and(|name| name == "prototype"))
+    };
+    if is_prototype(&member.obj) && name.as_ref().is_some_and(|name| name != "__defineSetter__") {
+      // A method such as `Object.prototype.hasOwnProperty` changes nothing.
+      return member.prop.visit_with(self);
+    }
+    self.has_prototype |= name.is_some_and(|name| match &*name {
+      "__proto__" => true,
+      "prototype" => member.obj.is_ident_ref_to("Object"),
+      _ => false,
+    });
+    member.visit_children_with(self);
+  }
+
+  fn visit_str(&mut self, text: &Str) {
+    self.add(&text.value.to_string_lossy());
+  }
 }
 
 /// The function in `(function(N) { ... })(N)`, and what it gets.
@@ -75,39 +126,49 @@ fn object(function: &Function) -> Option<Ident> {
   param.pat.as_ident().map(Ident::from)
 }
 
-/// Whether the values of the members can run code of the program. A global name can be an accessor.
-fn runs_code(function: &Function) -> bool {
-  let Some(object) = object(function) else {
-    return false;
-  };
-  let stmts = function.body.iter().flat_map(|body| &body.stmts);
-  let mut stmts = stmts.filter_map(|stmt| stmt.as_expr());
-  stmts.any(|stmt| can_run(&stmt.expr, &object.to_id()))
-}
-
-fn can_run(expr: &Expr, object: &Id) -> bool {
-  match skip_assertions(expr) {
-    // `N[N["A"] = 1] = "A"`
-    Expr::Assign(assign) => {
-      let key = match &assign.left {
-        AssignTarget::Simple(SimpleAssignTarget::Member(member)) => member.prop.as_computed(),
-        _ => None,
-      };
-      can_run(&assign.right, object) || key.is_some_and(|key| can_run(&key.expr, object))
-    }
-    Expr::Bin(bin) => can_run(&bin.left, object) || can_run(&bin.right, object),
-    Expr::Ident(id) => id.to_id() != *object && !matches!(&*id.sym, "Infinity" | "NaN" | "undefined"),
-    Expr::Lit(_) => false,
-    Expr::Member(member) => {
-      written_name(&member.prop).is_none() || !matches!(&*member.obj, Expr::Ident(id) if id.to_id() == *object)
-    }
-    Expr::Tpl(template) => template.exprs.iter().any(|expr| can_run(expr, object)),
-    Expr::Unary(unary) => can_run(&unary.arg, object),
-    _ => true,
-  }
-}
-
 impl EnumObjects<'_> {
+  /// Whether the values of the members can run code of the program. A global name can be an accessor.
+  fn runs_code(&self, function: &Function) -> bool {
+    let Some(object) = object(function) else {
+      return false;
+    };
+    let stmts = function.body.iter().flat_map(|body| &body.stmts);
+    let mut stmts = stmts.filter_map(|stmt| stmt.as_expr());
+    self.has_setters || stmts.any(|stmt| self.value_runs_code(&stmt.expr, &object.to_id()))
+  }
+
+  /// The value in `N["A"] = "a"`, or in the assignment that is the key of `N[N["A"] = 1] = "A"`.
+  fn value_runs_code(&self, member: &Expr, object: &Id) -> bool {
+    let Expr::Assign(assign) = member else {
+      return true;
+    };
+    let key = match &assign.left {
+      AssignTarget::Simple(SimpleAssignTarget::Member(target)) => target.prop.as_computed(),
+      _ => None,
+    };
+    match key.map(|key| &*key.expr) {
+      Some(key @ Expr::Assign(_)) => self.value_runs_code(key, object),
+      _ => self.can_run(&assign.right, object),
+    }
+  }
+
+  fn can_run(&self, expr: &Expr, object: &Id) -> bool {
+    match skip_assertions(expr) {
+      Expr::Bin(bin) => self.can_run(&bin.left, object) || self.can_run(&bin.right, object),
+      Expr::Ident(id) => {
+        let is_constant = id.ctxt == self.unresolved && matches!(&*id.sym, "Infinity" | "NaN" | "undefined");
+        id.to_id() != *object && !is_constant
+      }
+      Expr::Lit(_) => false,
+      Expr::Member(member) => {
+        written_name(&member.prop).is_none() || !matches!(&*member.obj, Expr::Ident(id) if id.to_id() == *object)
+      }
+      Expr::Tpl(template) => template.exprs.iter().any(|expr| self.can_run(expr, object)),
+      Expr::Unary(unary) => self.can_run(&unary.arg, object),
+      _ => true,
+    }
+  }
+
   fn add_entry(&mut self, span: Span, call: &mut Expr) {
     if let Some(mut entry) = self.entries.remove(&span)
       && let Some((function, _)) = parts(call)
@@ -133,7 +194,7 @@ impl EnumObjects<'_> {
     let init = declarator.init.as_mut()?;
     self.add_entry(variable.span, init);
     let (function, arg) = parts(init)?;
-    if !runs_code(function) {
+    if !self.runs_code(function) {
       return None;
     }
     let object = std::mem::replace(arg, name.into());

@@ -200,7 +200,7 @@ impl<'a> Symbols<'a> {
           return Some(Type::deferred(ty, accepted));
         }
         // The type argument decides, not the constraint.
-        if object.members().iter().any(|ty| ty.as_parameter().is_some()) {
+        if self.is_open(&object) {
           return None;
         }
         self.accessed_type(&object, &index)
@@ -1093,6 +1093,9 @@ impl<'a> Symbols<'a> {
       is_deferred |= has_receiver?;
     }
     let expected = self.type_of(scope, &conditional.extends_type)?;
+    if [ty, &expected].contains(&&Type::Wildcard) {
+      return Some(Type::Wildcard);
+    }
     let (truthy, falsy) = (&conditional.true_type, &conditional.false_type);
     if self.inference.open.is_active {
       return match self.open_condition(scope, conditional, ty, &expected)? {
@@ -1174,13 +1177,18 @@ impl<'a> Symbols<'a> {
     if parts.iter().any(|ty| self.is_open(ty)) {
       return None;
     }
+    self.decided_condition(check, expected)
+  }
+
+  /// Whether each value of a type belongs to another one. The result is none if the type parameters in their parts decide.
+  fn decided_condition(&mut self, check: &Type, expected: &Type) -> Option<bool> {
     if matches!(expected, Type::Any | Type::Unknown) {
       return Some(true);
     }
     if check.is_any() {
       return Some(false);
     }
-    let loose = [check, expected].map(|ty| self.without_parameters(ty, |_, _| Some(Type::Any)));
+    let loose = [check, expected].map(|ty| self.without_parameters(ty, |_, _| Some(Type::Wildcard)));
     let [Some(source), Some(target)] = loose else {
       return None;
     };
@@ -1365,10 +1373,16 @@ impl<'a> Symbols<'a> {
     let constraint = mapped.type_param.constraint.as_deref()?;
     let Some(object) = self.key_owner(constraint) else {
       let keys = self.type_of(block, constraint)?;
+      if keys == Type::Wildcard {
+        return Some(keys);
+      }
       let keys = self.expand(&keys);
       return self.mapped_object(block, mapped, Original::None, keys);
     };
     let mut ty = self.type_of(block, object)?;
+    if ty == Type::Wildcard {
+      return Some(ty);
+    }
     if ty.is_deferred() {
       return Some(Type::deferred(Some(Type::NonPrimitive), None));
     }
@@ -1436,6 +1450,10 @@ impl<'a> Symbols<'a> {
     }
     match ty {
       Type::Any => self.mapped_object(block, mapped, Original::Any, vec![Type::String]),
+      Type::Branded(primitive, scope) => {
+        let object = Type::Object(self.branded_object(primitive, *scope)?);
+        self.mapped_member(block, mapped, &object, parameter)
+      }
       Type::Function(_) | Type::NonPrimitive | Type::Unknown => {
         self.mapped_object(block, mapped, Original::None, vec![])
       }
@@ -1481,6 +1499,18 @@ impl<'a> Symbols<'a> {
         self.mapped_object(block, mapped, original, types)
       }
       _ if is_primitive => self.mapped_members(block, mapped),
+      ty if ty.is_never() => self.mapped_object(block, mapped, Original::None, vec![]),
+      // Without a type parameter, only the keys that all types of a union have count.
+      Type::Union(_) if parameter.is_none() => {
+        let keys = self.keys_type(ty)?;
+        let keys = self.expand(&keys);
+        let mut names = keys.iter().filter_map(|key| match key {
+          Type::Literal(value, _) => value.name(),
+          _ => None,
+        });
+        let is_optional = names.any(|name| self.has_optional_member(ty, &name));
+        (!is_optional).then(|| self.mapped_object(block, mapped, Original::None, keys))?
+      }
       _ => None,
     }
   }
@@ -1639,6 +1669,9 @@ impl<'a> Symbols<'a> {
 
   /// The type of `T[K]`.
   pub(super) fn accessed_type(&mut self, object: &Type, index: &Type) -> Option<Type> {
+    if [object, index].contains(&&Type::Wildcard) {
+      return Some(Type::Wildcard);
+    }
     // An empty union can still select an index signature, e.g. the reverse mapping of a numeric enum.
     if index.is_never() {
       return self.never_index(object);
@@ -1784,6 +1817,7 @@ impl<'a> Symbols<'a> {
     }
     match ty.plain() {
       Type::Any => any_key(),
+      Type::Wildcard => Some(Type::Wildcard),
       Type::Function(_) | Type::Method(..) | Type::NonPrimitive | Type::Unknown => Some(Type::never()),
       ty if ty.is_nullish() => Some(Type::never()),
       Type::Object(scope) => {
@@ -1927,6 +1961,16 @@ impl<'a> Symbols<'a> {
     {
       return None;
     }
+    let is_wildcard = |index: usize| args.get(index) == Some(&Some(Type::Wildcard));
+    let has_wildcard = match name {
+      "Array" | "Map" | "ReadonlyArray" | "ReadonlyMap" | "ReadonlySet" | "Set" => false,
+      "Exclude" | "Extract" | "Omit" => is_wildcard(0) || is_wildcard(1),
+      "Pick" => is_wildcard(1),
+      name => is_wildcard(0) && !super::library_declarations::is_declared(name),
+    };
+    if has_wildcard {
+      return Some(Type::Wildcard);
+    }
     let first = args.first().cloned().flatten();
     if let Some(ty) = first.as_ref().filter(|ty| ty.is_deferred())
       && !matches!(
@@ -1975,9 +2019,15 @@ impl<'a> Symbols<'a> {
             continue;
           }
           // Both results name nothing for a type such as a branded string.
-          if matches!(ty, Type::Any | Type::Other) || self.is_assignable(&ty, &expected)? == (name == "Extract") {
-            types.push(Some(ty));
-          }
+          let is_selected = matches!(ty, Type::Any | Type::Other) || {
+            let is_accepted = if self.inference.open.is_active {
+              self.decided_condition(&ty, &expected)
+            } else {
+              self.is_assignable(&ty, &expected)
+            };
+            is_accepted? == (name == "Extract")
+          };
+          types.extend(is_selected.then_some(Some(ty)));
         }
         Type::union(types)
       }
@@ -2063,6 +2113,7 @@ impl<'a> Symbols<'a> {
           {
             return Some(ty);
           }
+          Type::Branded(primitive, scope) => self.branded_object(&primitive, scope)?,
           ty => self.object_of(&ty)?,
         };
         let is_optional = match name {
@@ -2227,7 +2278,8 @@ impl<'a> Symbols<'a> {
   /// The type `Pick<T, K>` for an object, or `Omit<T, K>`.
   fn picked_type(&mut self, object: &Type, selected: &Type, is_picked: bool) -> Option<Type> {
     let scope = match object {
-      Type::Any | Type::Branded(..) | Type::Unknown | Type::Union(_) => None,
+      Type::Branded(..) if is_picked => None,
+      Type::Any | Type::Unknown | Type::Union(_) | Type::Wildcard => None,
       // No object can have all of these types, so this is `never`.
       Type::Object(scope)
         if let parts = self.parts(*scope)
@@ -2235,6 +2287,7 @@ impl<'a> Symbols<'a> {
       {
         return self.picked_type(&Type::never(), selected, is_picked);
       }
+      Type::Branded(primitive, scope) if !is_picked => Some(self.branded_object(primitive, *scope)?),
       Type::Object(scope) => Some(*scope),
       // A function has no properties of its own.
       Type::Function(_) | Type::Method(..) => Some(self.empty_object()),
@@ -2281,6 +2334,18 @@ impl<'a> Symbols<'a> {
       }
     }
     Some(self.shape(shape))
+  }
+
+  /// The object with the members of a primitive type and the ones that it has in addition, e.g. for `string & { a: 1 }`.
+  fn branded_object(&mut self, primitive: &Type, scope: usize) -> Option<usize> {
+    if primitive.as_parameter().is_some() || primitive.is_nullish() {
+      return None;
+    }
+    let primitive = Type::Object(self.object_of(primitive)?);
+    match self.intersection([Some(primitive), Some(Type::Object(scope))])? {
+      Type::Object(scope) => Some(scope),
+      _ => None,
+    }
   }
 
   /// Whether a member of an object is optional. The one of a union is optional if any of its types has it like that.

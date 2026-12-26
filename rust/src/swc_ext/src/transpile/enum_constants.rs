@@ -17,7 +17,7 @@
 //! The values of constant enums, which do not exist at runtime.
 //!
 //! Most members are replaced by their values. If the type of an object is not known, as in `o.E.A`, the object can still be
-//! a namespace of the program. Such a read then looks for the values in a map, and all other objects keep their own members:
+//! a namespace of the program. Such a read then looks for the values in a table, and all other objects keep their own members:
 //!
 //! ```js
 //! (function(N) {
@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
 use swc_common::util::take::Take;
-use swc_common::{DUMMY_SP, Span, SyntaxContext};
+use swc_common::{DUMMY_SP, Span};
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
@@ -59,7 +59,6 @@ pub(super) fn inline_constants(
   module: &mut Module,
   constants: &EnumConstants,
   names: &mut HashSet<Atom>,
-  unresolved: SyntaxContext,
   decorators: &DecoratorsTranspileOption,
   source: &ParsedSourceInner,
 ) -> Result<HashMap<Span, Expr>, ParseDiagnosticsError> {
@@ -75,7 +74,7 @@ pub(super) fn inline_constants(
   let has_reads = !hidden.reads.is_empty();
   let mut helpers = has_reads.then(|| {
     let script = hidden.is_shared.then(|| &*source.text);
-    ConstantHelpers::new(names, unresolved, script)
+    ConstantHelpers::new(names, script)
   });
   if !constants.literals.is_empty() || !constants.erased.is_empty() || has_reads {
     let helpers = helpers.as_mut();
@@ -96,7 +95,7 @@ pub(super) fn inline_constants(
   module.visit_mut_with(&mut DerivedClasses(&mut members));
   members.add_to(&mut module.body);
   let entries = members.entries;
-  let mut added = helpers.declarations(names, unresolved);
+  let mut added = helpers.declarations();
   added.extend(shared);
   insert_first(&mut module.body, added);
   Ok(entries)
@@ -381,13 +380,7 @@ impl HiddenMembers<'_> {
     for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
       self.helpers.bind(&mut decorator.expr);
       let args = std::iter::once(*decorator.expr.take()).chain(table.take());
-      let call = self.helpers.call("_keepEnums", args);
-      // Without parentheses, a decorator can only be the call of a name.
-      *decorator.expr = if self.enums.is_shared {
-        call.wrap_with_paren()
-      } else {
-        call
-      };
+      *decorator.expr = self.helpers.call("_keepEnums", args);
       decorator.span = DUMMY_SP;
     }
     !class.decorators.is_empty()

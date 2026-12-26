@@ -1062,7 +1062,7 @@ impl<'a> Symbols<'a> {
       }
     }
     match source.plain() {
-      Type::Any => {
+      Type::Any | Type::Wildcard => {
         // TypeScript finds nothing in `any`.
         return Some(());
       }
@@ -1493,13 +1493,22 @@ impl<'a> Symbols<'a> {
     {
       return Some(false);
     }
-    let [from, to] = signatures.map(|signature| self.arguments(&signature));
+    let [from, to] = signatures.each_ref().map(|signature| self.arguments(signature));
     let (from, to) = (from?, to?);
     if from.count() != to.count() || from.required() != to.required() || from.rest.is_some() != to.rest.is_some() {
       return Some(false);
     }
     let mut results = vec![];
     for index in 0..from.count() {
+      let is_empty = matches!(from.at(index)?, Some(Type::Object(scope)) if self.is_empty_object(scope));
+      if is_empty
+        && let Some(annotation) = signatures[1].params.get(index).and_then(|param| param.annotation)
+        && self.is_partial_mapping(signatures[1].block, annotation)
+      {
+        // For TypeScript, an empty object is the same type as any mapped type with a question mark, but only in this order.
+        results.push(Some(true));
+        continue;
+      }
       // `NoInfer<T>` is the same type as `T`.
       let [from, to] = [from.at(index)??, to.at(index)??].map(|ty| self.without_barrier(ty));
       results.push(self.is_identical(&from, &to));

@@ -463,6 +463,7 @@ impl<'a> Symbols<'a> {
     let missing: Vec<_> = signature
       .params
       .iter()
+      .take(signature.required.unwrap_or(count))
       .skip(site.args.len())
       .filter(is_required)
       .collect();
@@ -681,6 +682,7 @@ impl<'a> Symbols<'a> {
     if let Some(lists) = lists {
       // One of several lists of parameters has to accept all remaining arguments.
       let mut parts = vec![];
+      let mut open = vec![];
       let length = site.args.len().saturating_sub(count);
       for (index, arg) in site.args.iter().skip(count).enumerate() {
         parts.push(match arg {
@@ -691,16 +693,8 @@ impl<'a> Symbols<'a> {
             if site.is_overload {
               self.ask_places(site.block, expr, Some(&expected), &[], false);
             }
-            let mut accepted = vec![];
-            for ty in expected.members() {
-              if self.accepts_open(site.block, expr, ty, relation)? {
-                accepted.push(Some(ty.clone()));
-              }
-            }
-            if accepted.is_empty() {
-              return Some(false);
-            }
-            Part::Element(Element::new(ElementKind::Required, Type::union(accepted)))
+            open.push((index, *expr));
+            Part::Element(Element::new(ElementKind::Required, None))
           }
           Argument::Expr(expr) => {
             let expected = self.context_of_list(&lists, index, length);
@@ -719,10 +713,22 @@ impl<'a> Symbols<'a> {
           Argument::List(ty) => Part::Spread(ty.clone()?),
         });
       }
-      let list = self.tuple(parts, false)?;
-      if !self.is_related(relation, &list, &lists)? {
-        return Some(false);
-      }
+      let list = if open.is_empty() {
+        let list = self.tuple(parts, false)?;
+        if !self.is_related(relation, &list, &lists)? {
+          return Some(false);
+        }
+        list
+      } else {
+        let results = lists
+          .members()
+          .iter()
+          .map(|list| self.accepts_open_list(site.block, &parts, &open, list, length, relation));
+        return match any(results.collect::<Vec<_>>()) {
+          Some(true) if !is_known => None,
+          result => result,
+        };
+      };
       // The list has the literals of the arguments.
       if let Type::Object(scope) = &list
         && !skips
@@ -802,7 +808,25 @@ impl<'a> Symbols<'a> {
           continue;
         }
       };
-      let Some(start) = elements.iter().position(|element| element.kind == ElementKind::Rest) else {
+      let rest = elements.iter().position(|element| element.kind == ElementKind::Rest);
+      if lists.members().len() > 1 {
+        // For several lists, TypeScript does not look at the end of any of them. An argument after the known positions can
+        // be each of the other elements.
+        let position = rest.unwrap_or(elements.len());
+        let places = if index < position {
+          index..index + 1
+        } else {
+          rest.unwrap_or(0)..elements.len()
+        };
+        for element in &elements[places] {
+          types.push(element.ty.clone());
+          if element.kind == ElementKind::Optional {
+            types.push(Some(Type::fixed(Literal::Undefined)));
+          }
+        }
+        continue;
+      }
+      let Some(start) = rest else {
         types.extend(elements.get(index).map(|element| element.ty.clone()));
         continue;
       };
@@ -955,8 +979,7 @@ impl<'a> Symbols<'a> {
     if body.return_type().is_some() || self.inference.compared_functions.contains_key(&address) {
       return;
     }
-    let mut functions: Vec<usize> = vec![];
-    let mut results = vec![];
+    let mut signatures: Vec<(Option<usize>, Signature)> = vec![];
     for ty in expected.map_or(&[][..], Type::members) {
       let ty = match ty.as_parameter() {
         Some(id) => match args.iter().find(|(name, _)| name == id) {
@@ -969,18 +992,17 @@ impl<'a> Symbols<'a> {
       if ty.is_any() || ty == Type::Unknown {
         continue;
       }
-      let Some(signatures) = self.signatures_of(&ty, SignatureKind::Call) else {
+      let Some(functions) = self.signatures_of(&ty, SignatureKind::Call) else {
         return self.inference.leave_result(address);
       };
-      match signatures.as_slice() {
+      match functions.as_slice() {
         [] => {}
-        [function] => functions.push(*function),
+        [function] => signatures.push((Some(*function), self.inference.functions[*function].clone())),
         // TypeScript makes one signature of all of them.
-        signatures => match self.combined_signature(signatures, body) {
-          Some(signature) => results.push(signature.result.flatten()),
+        functions => match self.combined_signature(functions, body) {
+          Some(signature) => signatures.push((None, signature)),
           None => {
-            functions.clear();
-            results.clear();
+            signatures.clear();
             break;
           }
         },
@@ -990,15 +1012,30 @@ impl<'a> Symbols<'a> {
       let body = symbols.inference.functions[*function].body;
       body.is_some_and(|body| body.address() == address)
     };
-    if functions.iter().any(|function| is_own(self, function)) {
+    if signatures
+      .iter()
+      .any(|(function, _)| function.is_some_and(|function| is_own(self, &function)))
+    {
       // The type argument is this function, so that nothing needs the result.
       return;
     }
-    if functions.is_empty() && results.is_empty() {
+    if signatures.is_empty() {
       self.inference.asked_functions.insert(address);
       return;
     }
-    for function in functions {
+    let Some(signatures) = self.shared_context(signatures, body) else {
+      return self.inference.leave_result(address);
+    };
+    if signatures.is_empty() {
+      // The place says nothing about the result, but something needs it now.
+      return self.inference.decide_result(address, None);
+    }
+    let mut results = vec![];
+    for (function, signature) in signatures {
+      let Some(function) = function else {
+        results.push(signature.result.flatten());
+        continue;
+      };
       self.mark_compared_function(function, None);
       let Some(ty) = self.return_type(function) else {
         return self.inference.leave_result(address);
@@ -1042,6 +1079,34 @@ impl<'a> Symbols<'a> {
       let function = self.inference.add_function(block, body);
       self.return_type(function);
     }
+  }
+
+  /// Whether a list accepts some arguments. The functions at some of the positions have no type yet.
+  fn accepts_open_list(
+    &mut self,
+    block: usize,
+    parts: &[Part],
+    open: &[(usize, &'a Expr)],
+    list: &Type,
+    length: usize,
+    relation: Relation,
+  ) -> Option<bool> {
+    let mut parts = parts.to_vec();
+    for (index, expr) in open {
+      let expected = self.expected_of_list(list, *index, length)?;
+      let mut accepted = vec![];
+      for ty in expected.members() {
+        if self.accepts_open(block, expr, ty, relation)? {
+          accepted.push(Some(ty.clone()));
+        }
+      }
+      if accepted.is_empty() {
+        return Some(false);
+      }
+      parts[*index] = Part::Element(Element::new(ElementKind::Required, Type::union(accepted)));
+    }
+    let arguments = self.tuple(parts, false)?;
+    self.is_related(relation, &arguments, list)
   }
 
   /// Whether a type accepts a function, or an object with one, whose own type is not known yet.
