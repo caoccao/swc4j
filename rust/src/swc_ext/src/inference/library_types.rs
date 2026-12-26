@@ -23,6 +23,7 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
 use super::declarations::{Base, Field, Kind, Property, Shape};
+use super::library::returns_list;
 use super::library_declarations::{
   Declaration, declaration, global_values, is_declared, is_global_name, is_namespace, later_overloads, recent_members,
   type_of_value, value_of_type,
@@ -264,15 +265,7 @@ impl<'a> Symbols<'a> {
       Some(params) => {
         let scope = self.apply(block, params, args);
         let names = params.params.iter().map(|param| param.name.to_id());
-        let args = names.map(|name| {
-          self
-            .inference
-            .type_arguments
-            .get(&scope)?
-            .get(&name)?
-            .clone()
-            .map(Type::fix)
-        });
+        let args = names.map(|name| self.inference.type_arguments.get(&scope)?.get(&name)?.clone());
         args.collect()
       }
       None => vec![],
@@ -302,6 +295,19 @@ impl<'a> Symbols<'a> {
       _ => Type::Library(library.clone()),
     };
     self.declare_object(library, library.scope, Some(this))
+  }
+
+  /// The object with the members of an array whose methods return another list instead of `this`: a tuple, or an intersection
+  /// with the array.
+  fn list_object(&mut self, library: &Rc<LibraryType>, this: &Type) -> Option<usize> {
+    let key = (library.scope, this.clone());
+    if let Some(scope) = self.inference.list_objects.get(&key) {
+      return Some(*scope);
+    }
+    let scope = self.new_scope();
+    let scope = self.declare_object(library, scope, Some(this.clone()))?;
+    self.inference.list_objects.insert(key, scope);
+    Some(scope)
   }
 
   /// The object with the members of a type that another one extends. Its methods return the other one instead of `this`.
@@ -485,7 +491,18 @@ impl<'a> Symbols<'a> {
   /// The type of a method that an array or a tuple has.
   pub(super) fn method_type(&mut self, ty: &Type) -> Option<Type> {
     let Type::Method(list, name) = ty else { return None };
-    let list = Type::Object(*list);
+    self.method_of_list(*list, name, &Type::Object(*list))
+  }
+
+  /// The type of a method that an array or a tuple has. `this` is the type of the whole value.
+  pub(super) fn method_of_list(&mut self, list: usize, name: &Atom, this: &Type) -> Option<Type> {
+    let is_array = this.is_same(&Type::Object(list))
+      && self
+        .inference
+        .shapes
+        .get(&list)
+        .is_some_and(|shape| shape.kind == Kind::Array);
+    let list = Type::Object(list);
     let library = match self.collection_type(&list) {
       Some(library) => library,
       None => {
@@ -494,7 +511,11 @@ impl<'a> Symbols<'a> {
         self.library_interface(if is_readonly { "ReadonlyArray" } else { "Array" }, &[element])?
       }
     };
-    let scope = self.library_object(&library)?;
+    let scope = if is_array || !returns_list(name) {
+      self.library_object(&library)?
+    } else {
+      self.list_object(&library, this)?
+    };
     match self.find_property(scope, name) {
       Property::Known(ty) => Some(ty),
       _ => None,

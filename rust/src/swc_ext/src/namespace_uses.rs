@@ -30,9 +30,8 @@ use crate::symbols::{Symbols, Target, written_name};
 
 /// The namespaces that other expressions can have, with the ones in them.
 pub(crate) struct PassedNamespaces {
-  /// The positions of the classes with a class of the program as their base, their own scopes if they have a name, and the
-  /// ones of their bases.
-  pub derived: Vec<(Span, Option<usize>, usize)>,
+  /// The classes that other classes of the program can be the base of.
+  pub derived: Vec<DerivedClass>,
   /// All of them, e.g. because of `eval()`.
   is_everywhere: bool,
   passed: HashSet<usize>,
@@ -44,11 +43,20 @@ impl PassedNamespaces {
   }
 }
 
+/// A class with a base class.
+pub(crate) struct DerivedClass {
+  /// The scope of the base class, if the name in the code leads to a declaration.
+  pub base: Option<usize>,
+  /// The scope of the class itself, if it has a name.
+  pub scope: Option<usize>,
+  pub span: Span,
+}
+
 /// Finds the namespaces that the program uses as values, e.g. `f(N)` but not `N.x`. All other expressions cannot have them.
 pub(crate) struct NamespaceUses<'s, 'a> {
   block: usize,
   cache: &'s mut HashMap<(usize, Atom), Target>,
-  derived: Vec<(Span, Option<usize>, usize)>,
+  derived: Vec<DerivedClass>,
   /// Whether code reads the object of its call.
   has_receivers: bool,
   /// Whether any name can be used, e.g. in `eval()`.
@@ -131,6 +139,15 @@ impl<'s, 'a> NamespaceUses<'s, 'a> {
     self.passed.extend(scope);
   }
 
+  /// Whether no class of the program can be the value of an expression, e.g. in `extends Error`.
+  fn is_foreign(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Ident(id) => self.symbols.is_foreign(self.block, id),
+      Expr::Lit(_) => true,
+      _ => false,
+    }
+  }
+
   fn class(&mut self, id: Option<&Ident>, class: &Class) {
     let scope = id.and_then(|id| self.symbols.declared_object(id));
     if is_decorated(class) {
@@ -138,10 +155,12 @@ impl<'s, 'a> NamespaceUses<'s, 'a> {
     }
     // The static code has the class as `this`.
     self.received.extend(scope);
-    if let Some(base) = &class.super_class
-      && let Some(base) = self.namespace(skip_assertions(base))
+    if let Some(base) = class.super_class.as_deref().map(skip_assertions)
+      && !self.is_foreign(base)
     {
-      self.derived.push((class.span, scope, base));
+      let base = self.namespace(base);
+      let span = class.span;
+      self.derived.push(DerivedClass { base, scope, span });
     }
     class.visit_children_with(self);
   }

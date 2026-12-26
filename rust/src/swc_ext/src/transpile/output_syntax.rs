@@ -1743,13 +1743,16 @@ impl Visit for Syntax<'_> {
 }
 
 /// Whether ES allows a decorator: `@a.b.c`, `@a.b.c(x)` or `@(x)`. The parser drops the parentheses.
-fn is_es_decorator(decorator: &Decorator, text: &str) -> bool {
+pub(super) fn is_es_decorator(decorator: &Decorator, text: &str) -> bool {
   let Some(rest) = text.get(span_to_range(decorator.span).start + "@".len()..) else {
     return true;
   };
   let mut expr = &*decorator.expr;
   let call = expr.as_call().filter(|call| call.span.hi == decorator.span.hi);
-  if decorator.span.is_dummy() || rest[skip_space(rest, 0)..].starts_with('(') {
+  if call.is_none() && decorator.span.is_dummy() {
+    return true;
+  }
+  if !decorator.span.is_dummy() && rest[skip_space(rest, 0)..].starts_with('(') {
     return call.is_none();
   }
   if let Some(callee) = call.and_then(|call| call.callee.as_expr()) {

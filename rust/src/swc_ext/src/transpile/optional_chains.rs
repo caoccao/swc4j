@@ -22,22 +22,13 @@
 //! (_link = x) === null || _link === void 0 ? void 0 : _link.n.v
 //! ```
 
-use swc_atoms::Atom;
 use swc_common::DUMMY_SP;
 use swc_common::util::take::Take;
 use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 
+use super::constant_helpers::ConstantHelpers;
 use crate::inference::skip_assertions;
-use crate::symbols::written_name;
-
-/// The names of the variable for the value before `?.`, and of the function for a call such as `x.m?.()`.
-pub(super) struct ChainNames {
-  pub has_method: bool,
-  pub has_link: bool,
-  pub link: Atom,
-  pub method: Atom,
-}
 
 /// Whether an expression ends with an optional chain that a member after it continues.
 pub(super) fn is_chain(expr: &Expr) -> bool {
@@ -56,19 +47,42 @@ pub(super) fn part_before(base: &mut OptChainBase) -> &mut Expr {
   }
 }
 
-impl ChainNames {
-  fn link(&self) -> Ident {
-    Ident::new_no_ctxt(self.link.clone(), DUMMY_SP)
+/// The last member or call of a chain, if nothing before it is optional.
+pub(super) fn without_chain(chain: &mut OptChainExpr) -> Expr {
+  match &mut *chain.base {
+    OptChainBase::Call(call) => CallExpr {
+      span: call.span,
+      ctxt: call.ctxt,
+      callee: Callee::Expr(call.callee.take()),
+      args: call.args.take(),
+      type_args: call.type_args.take(),
+    }
+    .into(),
+    OptChainBase::Member(member) => member.take().into(),
   }
+}
 
-  /// Make a condition of the first `?.` in a chain. The result is the rest of the chain, or none if the chain stays as it is.
+/// The value in parentheses or with an assertion.
+pub(super) fn asserted_value(expr: &mut Expr) -> Option<&mut Box<Expr>> {
+  match expr {
+    Expr::Paren(ParenExpr { expr, .. })
+    | Expr::TsAs(TsAsExpr { expr, .. })
+    | Expr::TsConstAssertion(TsConstAssertion { expr, .. })
+    | Expr::TsInstantiation(TsInstantiation { expr, .. })
+    | Expr::TsNonNull(TsNonNullExpr { expr, .. })
+    | Expr::TsSatisfies(TsSatisfiesExpr { expr, .. })
+    | Expr::TsTypeAssertion(TsTypeAssertion { expr, .. }) => Some(expr),
+    _ => None,
+  }
+}
+
+impl ConstantHelpers {
+  /// Make a condition of the first `?.` in a chain. The result is the rest of the chain.
   pub fn split<'e>(&mut self, expr: &'e mut Expr) -> Option<&'e mut Expr> {
     let value = self.first_link(expr)?;
-    self.has_link = true;
     let void = || *Expr::undefined(DUMMY_SP);
     let null = Expr::from(Lit::Null(Null { span: DUMMY_SP }));
-    let value = value.make_assign_to(AssignOp::Assign, self.link().into());
-    let is_null = value.wrap_with_paren().make_bin(BinaryOp::EqEqEq, null);
+    let is_null = self.set_link(value).wrap_with_paren().make_bin(BinaryOp::EqEqEq, null);
     let is_undefined = self.link().make_bin(BinaryOp::EqEqEq, void());
     let rest = expr.take();
     *expr = Expr::Paren(ParenExpr {
@@ -102,49 +116,51 @@ impl ChainNames {
       }
       value
     } else {
-      self.value_before(&mut chain.base)?
+      self.value_before(&mut chain.base)
     };
-    *expr = match &mut *chain.base {
-      OptChainBase::Call(call) => CallExpr {
-        span: call.span,
-        ctxt: call.ctxt,
-        callee: Callee::Expr(call.callee.take()),
-        args: call.args.take(),
-        type_args: call.type_args.take(),
-      }
-      .into(),
-      OptChainBase::Member(member) => member.take().into(),
-    };
+    *expr = without_chain(chain);
     Some(value)
   }
 
-  fn value_before(&mut self, base: &mut OptChainBase) -> Option<Expr> {
-    let link = Box::new(self.link().into());
-    let call = match base {
-      OptChainBase::Call(call) => call,
-      OptChainBase::Member(member) => return Some(*std::mem::replace(&mut member.obj, link)),
-    };
-    // A method needs its object. Nothing else can keep that until the call, because a getter can run the same code.
-    match skip_assertions(&call.callee) {
-      Expr::Member(member) => {
-        let name = match (written_name(&member.prop), &member.prop) {
-          (Some(name), _) => Str::from(name).into(),
-          (None, MemberProp::Computed(key)) => (*key.expr).clone(),
-          (None, _) => return None,
-        };
-        let args = vec![member.obj.clone().as_arg(), name.as_arg()];
-        self.has_method = true;
-        call.callee = link;
-        let method = Ident::new_no_ctxt(self.method.clone(), DUMMY_SP);
-        Some(method.as_call(DUMMY_SP, args))
-      }
-      Expr::OptChain(_) => None,
-      Expr::SuperProp(_) => {
-        let value = std::mem::replace(&mut call.callee, link.make_member("call".into()).into());
-        call.args.insert(0, ThisExpr { span: DUMMY_SP }.as_arg());
-        Some(*value)
-      }
-      _ => Some(*std::mem::replace(&mut call.callee, link)),
+  fn value_before(&mut self, base: &mut OptChainBase) -> Expr {
+    if let OptChainBase::Call(call) = base {
+      self.bind(&mut call.callee);
     }
+    std::mem::replace(part_before(base), self.link())
   }
+
+  /// Replaces what a call has before its arguments by a function that knows the object of the method. The function is
+  /// `undefined` if the method or something before it in an optional chain is missing.
+  pub fn bind(&mut self, callee: &mut Expr) {
+    while let Some(value) = asserted_value(callee) {
+      *callee = *value.take();
+    }
+    let mut method = callee;
+    // The object of a method after a chain only exists if the code gets to the end of the chain.
+    while is_chain(method) {
+      match self.split(method) {
+        Some(rest) => method = rest,
+        None => return,
+      }
+    }
+    while let Some(value) = asserted_value(method) {
+      *method = *value.take();
+    }
+    let object = match method {
+      Expr::Member(member) => {
+        let link = self.link();
+        let object = std::mem::replace(&mut *member.obj, link);
+        self.set_link(object)
+      }
+      Expr::SuperProp(_) => ThisExpr { span: DUMMY_SP }.into(),
+      _ => return,
+    };
+    let value = method.take();
+    *method = self.call("_methodOf", [object, value]);
+  }
+}
+
+/// Whether an expression is a chain in parentheses, whose last object a call still uses.
+pub(super) fn is_chain_in_parens(expr: &Expr) -> bool {
+  !is_chain(expr) && skip_assertions(expr).is_opt_chain()
 }

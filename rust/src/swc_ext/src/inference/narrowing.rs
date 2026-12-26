@@ -366,6 +366,10 @@ impl<'a> Symbols<'a> {
     let initial = match &declared {
       Some(Type::Auto | Type::AutoArray) if is_outer => self.without_auto(declared.clone()),
       Some(Type::Auto | Type::AutoArray) => Some(Type::fixed(Literal::Undefined)),
+      declared if path.is_empty() => match self.inference.first_types.get(id) {
+        Some(first) => first.clone(),
+        None => declared.clone(),
+      },
       declared => declared.clone(),
     };
     let query = Query {

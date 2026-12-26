@@ -259,6 +259,17 @@ impl<'a> Symbols<'a> {
     shape.is_some_and(|shape| shape.is_list() && !shape.is_readonly)
   }
 
+  /// The same for an intersection with such a list.
+  pub(super) fn has_mutable_list(&self, ty: &Type) -> bool {
+    match ty {
+      Type::Object(scope) => {
+        let mut parts = self.parts(*scope).into_iter().map(Type::Object);
+        parts.any(|ty| self.is_mutable_list(&ty))
+      }
+      _ => false,
+    }
+  }
+
   /// The same type, but the elements of its arrays and tuples can change, or cannot.
   pub(super) fn with_mutability(&mut self, ty: Type, is_mutable: bool) -> Option<Type> {
     let members: Vec<_> = ty

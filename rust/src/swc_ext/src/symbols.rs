@@ -296,7 +296,7 @@ impl<'a> Symbols<'a> {
       Decl::Class(class) => {
         let scope = self.new_scope();
         self.bind(&class.ident, Binding::Object(scope));
-        self.class(block, scope, &class.class);
+        self.class(block, scope, Some(&class.ident), &class.class);
         self.merge_class(&class.ident);
       }
       Decl::Fn(function) => {
@@ -305,9 +305,12 @@ impl<'a> Symbols<'a> {
           _ => self.new_scope(),
         };
         self.bind(&function.ident, Binding::Object(scope));
-        self
-          .inference
-          .signature(block, scope, FunctionBody::Function(&function.function));
+        self.inference.signature(
+          block,
+          scope,
+          &function.ident,
+          FunctionBody::Function(&function.function),
+        );
       }
       Decl::TsEnum(enumeration) => {
         let scope = match self.inference.bindings.get(&enumeration.id.to_id()) {
@@ -337,7 +340,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// A class and a merged namespace share the same runtime object.
-  pub fn class(&mut self, block: usize, scope: usize, class: &'a Class) {
+  pub fn class(&mut self, block: usize, scope: usize, name: Option<&Ident>, class: &'a Class) {
     self.inference.class_scopes.insert(address(class), scope);
     self.inference.classes.insert(scope, (block, class));
     self.statics.insert((scope, "prototype".into()));
@@ -393,7 +396,7 @@ impl<'a> Symbols<'a> {
           continue;
         }
         ClassMember::Method(method) => {
-          let declaration = SignatureOrigin::of_method(class.body.as_ptr() as usize);
+          let declaration = SignatureOrigin::new(class.body.as_ptr() as usize, name);
           let declarations = &mut self.inference.method_declarations;
           declarations.insert(address(&*method.function), declaration);
           (&method.key, method.is_static)
@@ -519,7 +522,7 @@ impl<'a> Symbols<'a> {
             DefaultDecl::Class(ClassExpr { ident: Some(id), class }) => {
               let exports = self.value_scope(scope, id);
               self.constructor(exports, id, class_length(class), ambient, true);
-              self.class(block, exports, class);
+              self.class(block, exports, Some(id), class);
               self.merge_class(id);
             }
             DefaultDecl::Fn(FnExpr {
@@ -655,7 +658,7 @@ impl<'a> Symbols<'a> {
           let exports = self.value_scope(scope, &class.ident);
           let is_ambient = ambient || class.declare;
           self.constructor(exports, &class.ident, class_length(&class.class), is_ambient, true);
-          self.class(block, exports, &class.class);
+          self.class(block, exports, Some(&class.ident), &class.class);
           self.merge_class(&class.ident);
           let interface = self.inference.exported_types.get(&(scope, class.ident.sym.clone()));
           if let Some(interface) = interface.cloned() {
@@ -749,7 +752,7 @@ impl<'a> Symbols<'a> {
     let exports = self.value_scope(scope, id);
     self.functions.insert(exports, scope);
     self.constructor(exports, id, expected_arguments(function.params()), is_ambient, false);
-    self.inference.signature(block, exports, function);
+    self.inference.signature(block, exports, id, function);
   }
 
   fn interface(&mut self, block: usize, interface: &'a TsInterfaceDecl) {
@@ -818,6 +821,12 @@ impl<'a> Symbols<'a> {
 
   pub fn is_unresolved(&self, id: &Ident) -> bool {
     id.ctxt == self.unresolved
+  }
+
+  /// Whether a name belongs to no code of the program, and no other script can declare it.
+  pub fn is_foreign(&self, block: usize, id: &Ident) -> bool {
+    let is_known = crate::inference::library_has_value(&id.sym) || !self.is_script();
+    is_known && self.is_unresolved(id) && !self.is_declared(&self.lookup(block, &id.sym, true))
   }
 
   /// Whether the program declares a name in this block or around it.

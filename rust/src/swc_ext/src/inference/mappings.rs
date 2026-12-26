@@ -36,6 +36,8 @@ pub(super) struct Mapping<'a> {
   adds_readonly: bool,
   /// Whether the object is `NoInfer<T>`, about which no value tells anything.
   pub is_blocked: bool,
+  /// Whether its declaration uses `keyof T` itself, unlike the one of `Pick<T, K>`.
+  is_direct: bool,
   /// The type parameter for the keys, e.g. `K` in `Pick<T, K>`.
   pub keys: Option<&'a TsType>,
   /// The object with the keys.
@@ -83,6 +85,7 @@ impl<'a> Symbols<'a> {
           adds_optional: is_added(mapped.optional),
           adds_readonly: is_added(mapped.readonly),
           is_blocked,
+          is_direct: true,
           keys: None,
           object: Some(name),
           parameter,
@@ -137,6 +140,7 @@ impl<'a> Symbols<'a> {
           adds_optional: name.sym == "Partial",
           adds_readonly: name.sym == "Readonly",
           is_blocked: false,
+          is_direct: args.len() == 1,
           keys: args
             .get(1)
             .map(|keys| &**keys)
@@ -316,11 +320,18 @@ impl<'a> Symbols<'a> {
       .as_ref()
       .is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
     let is_readonly = mapping.adds_readonly || !is_mutable;
-    let list = self.tuple(
-      vec![Part::Spread(Type::Parameter(mapping.parameter.clone()))],
-      is_readonly,
-    );
-    if self.inference.const_params.contains(&mapping.parameter) {
+    let parameter = Type::Parameter(mapping.parameter.clone());
+    let is_const = self.inference.const_params.contains(&mapping.parameter);
+    let list = if is_const || mapping.is_direct {
+      self.tuple(vec![Part::Spread(parameter)], is_readonly)
+    } else {
+      // The place only asks for an array then.
+      let element = constraint.as_ref().and_then(|ty| self.element(ty));
+      let element = element.and_then(|ty| stand_in(&ty)).unwrap_or(parameter);
+      let list = self.shape(Shape::array(Some(element)));
+      self.with_mutability(list, !is_readonly)
+    };
+    if is_const {
       // All parts of a literal stay as they are. The constraint only tells which arrays can change.
       let shapes = &self.inference.shapes;
       let is_list = |ty: &Type| matches!(ty, Type::Object(scope) if shapes.get(scope).is_some_and(Shape::is_list));

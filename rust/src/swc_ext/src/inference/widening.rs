@@ -302,6 +302,29 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Remember that TypeScript reads the results of all functions in an array to compare it with a type.
+  pub(super) fn mark_elements(&mut self, ty: &Type) {
+    for ty in ty.members() {
+      if let Type::Function(function) = ty {
+        self.mark_compared_function(*function, None);
+        continue;
+      }
+      let scope = self.literal_scope(ty);
+      let Some(shape) = scope.and_then(|scope| self.inference.shapes.get(&scope)) else {
+        continue;
+      };
+      let mut types: Vec<_> = shape.element.iter().flatten().cloned().collect();
+      types.extend(shape.names.values().filter_map(|field| match field {
+        Field::Known(ty) => ty.clone(),
+        _ => None,
+      }));
+      self.nested(|symbols| {
+        types.iter().for_each(|ty| symbols.mark_elements(ty));
+        Some(())
+      });
+    }
+  }
+
   pub(super) fn mark_compared_function(&mut self, function: usize, result: Option<Type>) {
     let signature = &self.inference.functions[function];
     if signature.annotation.is_none()

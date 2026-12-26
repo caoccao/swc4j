@@ -31,7 +31,7 @@ use super::lists::Tail;
 use super::overloads::{Argument, CallSite, Skipped};
 use super::signatures::SignatureKind;
 use super::substitution::WaitingValue;
-use super::types::Type;
+use super::types::{Literal, Type};
 use crate::symbols::Symbols;
 
 /// A call with its arguments.
@@ -271,8 +271,14 @@ impl<'a> Symbols<'a> {
     };
     match property {
       Property::Known(ty) => Some(Some(ty)),
-      Property::Missing if matches!(ty.plain(), Type::Object(_)) => None,
-      Property::Missing => self.iteration(ty, false).map(|iteration| iteration.yielded),
+      Property::Missing => {
+        // A list has no other elements.
+        let is_list = |scope| self.inference.shapes.get(scope).is_some_and(Shape::is_list);
+        if matches!(ty.plain(), Type::Object(scope) if is_list(scope)) {
+          return None;
+        }
+        self.iteration(ty, false).map(|iteration| iteration.yielded)
+      }
       Property::Unknown => Some(None),
     }
   }
@@ -765,13 +771,28 @@ impl<'a> Symbols<'a> {
   /// The type of a parameter with a default value that does not have the type that the place of the function tells. TypeScript
   /// uses the wider type of the value if all other values belong to it.
   fn type_with_default(&mut self, scope: usize, ty: Type, value: &'a Expr) -> Option<Type> {
-    let known = ty.without(Type::is_undefined);
     let own = self.destructured_type(scope, value, Some(ty.clone()))?;
     if self.is_assignable(&own, &ty)? {
-      return Some(known);
+      return Some(ty);
     }
     let wider = own.widen();
-    Some(if self.is_assignable(&ty, &wider)? { wider } else { known })
+    Some(if self.is_assignable(&ty, &wider)? { wider } else { ty })
+  }
+
+  /// The type of a parameter with a default value at the start of the function. It is never `undefined` there, unless the
+  /// default value can also be it. A type that is only `void` is another one.
+  pub(super) fn type_after_default(&mut self, block: usize, ty: &Type, value: &'a Expr) -> Option<Type> {
+    let undefined = Type::fixed(Literal::Undefined);
+    let has_undefined = |ty: &Type| ty.members().iter().any(|ty| ty.is_same(&undefined));
+    if !has_undefined(ty) {
+      return Some(ty.clone());
+    }
+    let own = self.initializer(block, value, Some(Some(ty.clone())))?;
+    Some(if has_undefined(&own) {
+      ty.clone()
+    } else {
+      ty.without(Type::is_undefined)
+    })
   }
 
   /// The type parameters of the generic function that gets a value as an argument.
@@ -1131,11 +1152,13 @@ impl<'a> Symbols<'a> {
         _ => continue,
       };
       let mut found = part(self, scope);
-      if found == Some(None) && self.is_intersection(scope) {
+      if matches!(found, None | Some(None)) && self.is_intersection(scope) {
         // The type can have no name, e.g. `T & number`. A literal stays if one of the parts keeps it.
         let parts = self.parts(scope);
         let places: Vec<_> = parts.into_iter().filter_map(|scope| part(self, scope)).collect();
-        found = Some(Type::union(places));
+        if found.is_some() || !places.is_empty() {
+          found = Some(Type::union(places));
+        }
       }
       types.extend(found);
     }

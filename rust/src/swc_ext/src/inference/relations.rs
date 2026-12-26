@@ -1125,7 +1125,12 @@ impl<'a> Symbols<'a> {
   /// Whether an object surely has no other properties than the ones in its type.
   fn is_complete(&self, scope: usize) -> bool {
     let shape = self.inference.shapes.get(&scope);
-    shape.is_some_and(|shape| shape.is_literal || shape.kind == Kind::Tuple)
+    shape.is_some_and(|shape| match shape.kind {
+      // Only the literal `[]` counts.
+      Kind::Array => shape.is_literal && matches!(&shape.element, Some(Some(ty)) if ty.is_never()),
+      Kind::Tuple => true,
+      _ => shape.is_literal,
+    })
   }
 
   /// Whether the type of an object has no members at all.

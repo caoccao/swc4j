@@ -208,6 +208,8 @@ pub(super) struct TypeScriptSyntax {
   pub blocks: HashMap<Span, usize>,
   /// The names of nested namespaces and enums.
   pub children: HashSet<Span>,
+  /// The enums.
+  pub enums: HashSet<Span>,
   pub properties: crate::symbols::NamespaceProperties,
   /// The enum members named `__proto__`.
   pub proto_members: HashSet<Span>,
@@ -306,6 +308,11 @@ impl VisitMut for TypeScriptSyntax {
       self.directives.insert(body.span, count);
     }
     body.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_ts_enum_decl(&mut self, enumeration: &mut swc_ecma_ast::TsEnumDecl) {
+    self.enums.insert(enumeration.span);
+    enumeration.visit_mut_children_with(self);
   }
 
   fn visit_mut_ts_enum_member(&mut self, member: &mut swc_ecma_ast::TsEnumMember) {
@@ -663,7 +670,14 @@ fn run_passes(
   } else {
     Default::default()
   };
-  super::enum_constants::inline_constants(module, &constants, &mut host_names.names, unresolved, source)?;
+  let enum_entries = super::enum_constants::inline_constants(
+    module,
+    &constants,
+    &mut host_names.names,
+    unresolved,
+    &options.decorators,
+    source,
+  )?;
   let script_aliases = has_assignments && scope.global;
   if script_aliases || !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
@@ -804,6 +818,12 @@ fn run_passes(
       marks.unresolved,
       marks.top_level,
     ));
+  }
+  if !syntax.enums.is_empty() {
+    program.visit_mut_with(&mut super::enums::EnumObjects {
+      enums: &syntax.enums,
+      entries: enum_entries,
+    });
   }
   if kind == ModuleKind::Esm {
     // Only exports with a value are left now.

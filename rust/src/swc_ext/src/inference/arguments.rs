@@ -801,6 +801,25 @@ impl<'a> Symbols<'a> {
     annotation: &'a TsType,
     expr: &'a Expr,
   ) -> Option<Type> {
+    // The part with the members of a type parameter tells everything about the literals.
+    let annotation = match self.mapped_part(call, annotation) {
+      Some(Some(part)) => part,
+      Some(None) => {
+        // Next to other objects, it tells nothing.
+        let others = parts_of(annotation).iter().filter(|ty| {
+          let mapping = self.mapping_of(call.own_scope, ty, &call.names);
+          mapping.is_none()
+        });
+        let others: Vec<_> = others.collect();
+        let types = others.into_iter().map(|ty| {
+          let known = self.type_of(call.expected_scope, ty);
+          known.or_else(|| self.type_of(call.stand_ins, ty))
+        });
+        let types: Vec<_> = types.collect();
+        return self.intersection(types);
+      }
+      None => annotation,
+    };
     // Some types need to know more than the name of a type parameter.
     let expected = self.type_of(call.expected_scope, annotation);
     let expected = expected.or_else(|| self.type_of(call.stand_ins, annotation));
@@ -820,6 +839,42 @@ impl<'a> Symbols<'a> {
       }
     };
     expected.map(|ty| self.without_barrier(ty))
+  }
+
+  /// The part of an intersection or a union that copies the members of a type parameter. Next to other objects, it only
+  /// counts for a type parameter such as `const T`. Otherwise, the inner result is none.
+  #[allow(clippy::option_option)]
+  fn mapped_part(&mut self, call: &CallInference<'_, 'a>, annotation: &'a TsType) -> Option<Option<&'a TsType>> {
+    if let TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(ty)) = without_parens(annotation) {
+      let mut parts = ty.types.iter().filter_map(|ty| self.mapped_part(call, ty)?);
+      return parts.next().map(Some);
+    }
+    let types = parts_of(annotation);
+    let mut parts = types.iter().filter_map(|ty| {
+      let mapping = self.mapping_of(call.own_scope, ty, &call.names)?;
+      (!mapping.is_blocked).then_some((&**ty, mapping.parameter))
+    });
+    let (part, parameter) = parts.next()?;
+    let is_const = |param: &TypeParameter| param.is_const && param.name == parameter;
+    if call.params.iter().any(is_const) {
+      return Some(Some(part));
+    }
+    let is_open = |symbols: &mut Self, ty: &'a TsType| {
+      let known = symbols
+        .type_of(call.own_scope, ty)
+        .map(|ty| symbols.without_barrier(ty));
+      match known {
+        Some(Type::NonPrimitive | Type::Parameter(_) | Type::Unknown) => true,
+        // `Partial<T> & {}` is `Partial<T>`, but an interface without members stays.
+        Some(Type::Object(scope)) => {
+          let shape = symbols.inference.shapes.get(&scope);
+          symbols.is_empty_object(scope) && shape.is_some_and(|shape| !shape.is_instance && !shape.is_interface)
+        }
+        _ => false,
+      }
+    };
+    let mut others = types.iter().filter(|ty| !std::ptr::eq(&***ty, part));
+    Some(others.all(|ty| is_open(self, ty)).then_some(part))
   }
 
   /// Ask the places of the functions in an argument, or in all arguments of a list, what they say about the results. The
@@ -867,7 +922,11 @@ impl<'a> Symbols<'a> {
     }
     // Next to other types, a type parameter does not take the function itself.
     let is_limited = self.type_of(call.own_scope, place.annotation).is_none()
-      && self.open_target(call.own_scope, place.annotation).is_some();
+      && self.open_target(call.own_scope, place.annotation).is_some()
+      && !matches!(
+        self.place_type(call.own_scope, place.annotation, false),
+        Some(Type::Parameter(_))
+      );
     let needs_place = call.site.is_overload || is_limited;
     if !needs_place && known.is_empty() && !call.names.iter().any(is_known) {
       return;
@@ -1388,16 +1447,16 @@ impl<'a> Symbols<'a> {
         _ if is_constant => Some(Type::Spread(name.clone())),
         // An element of the type parameter keeps the literals of its constraint.
         Some(Type::Parameter(name)) => Some(Type::Spread(name.clone())),
-        Some(ty) => self.expected_of_list(&ty.clone(), index, args.len()),
+        Some(ty) => self.context_of_list(&ty.clone(), index, args.len()),
         None => None,
       };
       let ty = self.argument_value(block, expr, Some(expected.clone()));
       let ty = match (ty, expected) {
-        (Some(ty), Some(expected)) => Some(if is_constant || self.is_literal_of(&ty, &expected) {
-          ty.fix()
-        } else {
-          ty.widen()
-        }),
+        (Some(ty), Some(expected)) => {
+          let is_kept =
+            is_constant || self.is_literal_of(&ty, &expected) || self.has_primitive_part(&expected) == Some(true);
+          Some(if is_kept { ty.fix() } else { ty.widen() })
+        }
         (ty, _) => ty.filter(|ty| !ty.is_unit()),
       };
       parts.push(Part::Element(Element::new(ElementKind::Required, ty)));
@@ -1510,7 +1569,7 @@ impl<'a> Symbols<'a> {
     self.has_primitive_part(&ty)
   }
 
-  fn has_primitive_part(&mut self, ty: &Type) -> Option<bool> {
+  pub(super) fn has_primitive_part(&mut self, ty: &Type) -> Option<bool> {
     let results: Vec<_> = ty
       .members()
       .iter()
@@ -1560,9 +1619,11 @@ impl<'a> Symbols<'a> {
     if types.len() < 2 {
       return types.pop();
     }
-    let nullish = types.iter().flat_map(|ty| ty.members()).filter(|ty| ty.is_nullish());
+    // Unlike `undefined`, the type `void` is a candidate like all others.
+    let is_nullable = |ty: &Type| matches!(ty.plain(), Type::Literal(Literal::Null | Literal::Undefined, _));
+    let nullish = types.iter().flat_map(|ty| ty.members()).filter(|ty| is_nullable(ty));
     let nullish: Vec<_> = nullish.cloned().map(Some).collect();
-    let types: Vec<_> = types.iter().map(Type::without_nullish).collect();
+    let types: Vec<_> = types.iter().map(|ty| ty.without(is_nullable)).collect();
     let mut known = types.iter().filter(|ty| !ty.is_never());
     let base = known.next().map(Type::base);
     let has_one_base = types.iter().filter(|ty| !ty.is_never()).all(|ty| {
@@ -1882,5 +1943,13 @@ fn has_function(expr: &Expr, function: Option<usize>) -> bool {
     }),
     Expr::Paren(e) => has_function(&e.expr, function),
     _ => false,
+  }
+}
+
+/// The parts of an intersection.
+fn parts_of(annotation: &TsType) -> &[Box<TsType>] {
+  match without_parens(annotation) {
+    TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(ty)) => &ty.types,
+    _ => &[],
   }
 }

@@ -3008,6 +3008,65 @@ fn test_constant_enums_decided_by_types() {
   }
 }
 
+/// The code that calculates the member of an enum can already use the variable of the enum, as in the output of TypeScript.
+/// Other enums stay in a single declaration, and tools can remove them if nothing uses them.
+#[test]
+fn test_enums_with_calculated_members() {
+  let pure = "/*#__PURE__*/ function(C)";
+  for (code, expected) in [
+    (
+      "enum C { A, B = A + 1, D = -1, F = NaN }",
+      format!(
+        "var C = {pure} {{ C[C[\"A\"] = 0] = \"A\"; C[C[\"B\"] = 1] = \"B\"; C[C[\"D\"] = -1] = \"D\"; C[C[\"F\"] = NaN] = \"F\"; return C; }}(C || {{}});"
+      ),
+    ),
+    (
+      "export enum C { A = 1 }",
+      format!("export var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}({{}});"),
+    ),
+    (
+      "enum C { A = f(), B = A }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; C[C[\"B\"] = C.A] = \"B\"; })(C);".into(),
+    ),
+    (
+      "export enum C { A = f() }",
+      "export var C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C);".into(),
+    ),
+    // The name can be an accessor of the global object.
+    (
+      "enum C { A = 1, B = x }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; C[C[\"B\"] = x] = \"B\"; })(C);".into(),
+    ),
+    (
+      "enum C { A = `${f()}` }",
+      "var C = C || {}; (function(C) { C[\"A\"] = `${f()}`; })(C);".into(),
+    ),
+    (
+      "enum C { A = 1 } enum C { B = f() }",
+      format!(
+        "var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}(C || {{}}); (function(C) {{ C[C[\"B\"] = f()] = \"B\"; }})(C);"
+      ),
+    ),
+    (
+      "namespace N { enum C { A = f() } g(C) }",
+      "let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C); g(C);".into(),
+    ),
+    (
+      "function g() { enum C { A = f() } return C }",
+      "let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C); return C;".into(),
+    ),
+    (
+      "switch (1) { case 1: enum C { A = f() } }",
+      "case 1: let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C);".into(),
+    ),
+  ] {
+    let code = format!("{code} export {{}};");
+    let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+    let js = js.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(js.contains(&expected), "{code}\n{js}");
+  }
+}
+
 /// The object of a constant enum can have the type of the namespace in many ways.
 #[test]
 fn test_constant_enums_behind_objects() {
@@ -3062,7 +3121,7 @@ fn test_constant_enums_behind_objects() {
     let js = run(code);
     assert!(js.contains(".A;") || js.contains(".B;"), "{code}\n{js}");
     assert!(!js.starts_with("error"), "{code}\n{js}");
-    assert_eq!(is_hidden, js.contains("_constants.set(N, "), "{code}\n{js}");
+    assert_eq!(is_hidden, js.contains("_addEnums(N, "), "{code}\n{js}");
     // The namespace never gets a visible member.
     assert!(!js.contains("N.E =") && !js.contains("= 7"), "{code}\n{js}");
   }
@@ -3082,147 +3141,157 @@ fn test_constant_enums_of_unknown_objects() {
   let namespace =
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
   let missing = |value: &str| format!("(_link = {value}) === null || _link === void 0 ? void 0 : ");
+  let read = |object: &str| format!("_enumOf({object}, \"E\", \"A\")");
   for (code, output) in [
-    ("o.E.A;", "_withConstants(o, \"E\", \"A\").E.A;".to_string()),
-    ("o.E?.A;", "_withConstants(o, \"E\", \"A\").E?.A;".into()),
-    ("o?.E.A;", "_withConstants(o, \"E\", \"A\")?.E.A;".into()),
-    ("(o?.E).A;", "(_withConstants(o, \"E\", \"A\")?.E).A;".into()),
-    (
-      "o![\"E\"]![`A`]!;",
-      "_withConstants(o, \"E\", \"A\")[\"E\"][`A`];".into(),
-    ),
-    ("o[k].A;", "_withConstants(o, k, \"A\")[k].A;".into()),
-    // The key must not run twice.
-    ("o[k()].A;", "_withConstants(o, _key = k(), \"A\")[_key].A;".into()),
-    (
-      "o.n.E.A.toFixed();",
-      "_withConstants(o.n, \"E\", \"A\").E.A.toFixed();".into(),
-    ),
-    ("o.E?.A!.x;", "_withConstants(o, \"E\", \"A\").E?.A.x;".into()),
-    ("typeof o.E.A;", "typeof _withConstants(o, \"E\", \"A\").E.A;".into()),
-    ("new o.E.A();", "new (_withConstants(o, \"E\", \"A\")).E.A();".into()),
-    (
-      "o.E.A.x = o.E.A;",
-      "_withConstants(o, \"E\", \"A\").E.A.x = _withConstants(o, \"E\", \"A\").E.A;".into(),
-    ),
-    ("o.E.A`x`;", "_withConstants(o, \"E\", \"A\").E.A`x`;".into()),
-    ("o.E.A++;", "_withConstants(o, \"E\", \"A\").E.A++;".into()),
+    ("o.E.A;", read("o") + ".A;"),
+    ("o.E?.A;", read("o") + "?.A;"),
+    ("o?.E.A;", missing("o") + &read("_link") + ".A;"),
+    ("(o?.E).A;", format!("({}{}).A;", missing("o"), read("_link"))),
+    ("o![\"E\"]![`A`]!;", read("o") + "[`A`];"),
+    ("o[k].A;", "_enumOf(o, k, \"A\").A;".into()),
+    // The key runs once.
+    ("o[k()].A;", "_enumOf(o, k(), \"A\").A;".into()),
+    ("o.n.E.A.toFixed();", read("o.n") + ".A.toFixed();"),
+    ("o.E?.A!.x;", read("o") + "?.A.x;"),
+    ("typeof o.E.A;", format!("typeof {}.A;", read("o"))),
+    ("new o.E.A();", format!("new ({}).A();", read("o"))),
+    ("o.E.A.x = o.E.A;", format!("{0}.A.x = {0}.A;", read("o"))),
+    ("o.E.A`x`;", read("o") + ".A`x`;"),
+    ("o.E.A++;", read("o") + ".A++;"),
+    ("o.E.A();", read("o") + ".A();"),
+    ("o?.E.A();", missing("o") + &read("_link") + ".A();"),
+    ("o?.E?.A;", missing("o") + &read("_link") + "?.A;"),
+    ("o?.[k].A;", missing("o") + "_enumOf(_link, k, \"A\").A;"),
     (
       "delete o?.E.A.x;",
-      "delete _withConstants(o, \"E\", \"A\")?.E.A.x;".into(),
+      missing("o").replace("? void 0", "? true") + "delete " + &read("_link") + ".A.x;",
     ),
     // Only a missing `o` ends these chains, and not a missing `o.n`.
-    ("o?.n?.E.A;", "_withConstants(o?.n, \"E\", \"A\")?.E.A;".into()),
+    ("o?.n.E.A.x;", missing("o") + &read("_link.n") + ".A.x;"),
+    ("o?.n!.E.A;", missing("o") + &read("_link.n") + ".A;"),
     (
-      "o?.n.E.A.x;",
-      missing("o") + "_withConstants(_link.n, \"E\", \"A\").E.A.x;",
-    ),
-    (
-      "o?.n!.E.A;",
-      missing("o") + "_withConstants(_link.n, \"E\", \"A\").E.A;",
+      "o?.n?.E.A;",
+      missing("o") + &missing("_link.n") + &read("_link") + ".A;",
     ),
     // The key does not run without an object.
-    (
-      "o?.[k()].A;",
-      missing("o") + "_withConstants(_link, _key = k(), \"A\")[_key].A;",
-    ),
+    ("o?.[k()].A;", missing("o") + "_enumOf(_link, k(), \"A\").A;"),
     (
       "o?.n?.[k()].A;",
-      missing("o") + &missing("_link.n") + "_withConstants(_link, _key = k(), \"A\")[_key].A;",
+      missing("o") + &missing("_link.n") + "_enumOf(_link, k(), \"A\").A;",
     ),
     (
       "delete o?.n.E.A.x;",
-      missing("o").replace("? void 0", "? true") + "delete _withConstants(_link.n, \"E\", \"A\").E.A.x;",
+      missing("o").replace("? void 0", "? true") + "delete " + &read("_link.n") + ".A.x;",
     ),
-    // A method keeps its object, and the code reads it once.
+    // A method keeps its object, and the code reads both of them once.
     (
       "o.m?.().E.A;",
-      missing("_methodOf(o, \"m\")") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+      missing("_methodOf(_link = o, _link.m)") + &read("_link()") + ".A;",
     ),
     (
       "(o.m satisfies unknown)?.(1).E.A;",
-      missing("_methodOf(o, \"m\")") + "_withConstants(_link(1), \"E\", \"A\").E.A;",
+      missing("_methodOf(_link = o, _link.m)") + &read("_link(1)") + ".A;",
     ),
     (
       "o[k()]?.().E.A;",
-      missing("_methodOf(o, k())") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+      missing("_methodOf(_link = o, _link[k()])") + &read("_link()") + ".A;",
     ),
+    ("k?.().E.A;", missing("k") + &read("_link()") + ".A;"),
+    // The call needs the object of the last member.
     (
-      "k?.().E.A;",
-      missing("k") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+      "(o?.n.E.A)();",
+      format!("({}_methodOf(_link = {}, _link.A))();", missing("o"), read("_link.n")),
     ),
-    // Such a call needs the object of the chain.
-    ("(o?.n.E.A)();", "(o?.n.E.A)();".into()),
   ] {
     let js = run(&format!("{namespace} {code}"));
     assert!(js.contains(&format!("\n{output}\n")), "{code}\n{js}");
-    let table = if output.contains("[k]") || output.contains("[_key]") {
-      "_constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 }, G: { __proto__: null, A: 7 } });"
+    let table = if output.contains(", k") {
+      "_addEnums(N, { __proto__: null, E: { __proto__: null, A: 42 }, G: { __proto__: null, A: 7 } });"
     } else {
-      "_constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 } });"
+      "_addEnums(N, { __proto__: null, E: { __proto__: null, A: 42 } });"
     };
     assert!(without_spaces(&js).contains(table), "{code}\n{js}");
-    assert_eq!(output.contains("_key"), js.contains("), _key"), "{code}\n{js}");
+    // The file only has the functions and variables that it uses.
+    assert_eq!(output.contains("_link"), js.contains("var _link;"), "{code}\n{js}");
     assert_eq!(
       output.contains("_methodOf"),
       js.contains("function _methodOf"),
       "{code}\n{js}"
     );
+    assert!(!js.contains("function _keepEnums"), "{code}\n{js}");
   }
-  let table = "{ __proto__: null, E: { __proto__: null, A: 1 } })";
+  let table = "{ __proto__: null, E: { __proto__: null, A: 1 } });";
   for (code, expected) in [
     // The table exists before the namespace can use it, but not before its directives.
     (
       "namespace N { 'use strict'; export const enum E { A = 1 } export const t = f(N) }",
-      "'use strict'; _constants.set(N, TABLE; N.t = f(N);",
+      "'use strict'; _addEnums(N, TABLE N.t = f(N);",
     ),
     // Freezing the object changes nothing.
     (
       "namespace N { export const t = 0 } Object.freeze(N); namespace N { export const enum E { A = 1 } } f(N);",
-      "(function(N) { _constants.set(N, TABLE; N.t = 0; })",
+      "(function(N) { _addEnums(N, TABLE N.t = 0; })",
     ),
     // The static code of a class can already use it, and so can its decorators.
     (
       "class N { static x = f(this) } namespace N { export const enum E { A = 1 } } f(N);",
-      "class N { static{ _constants.set(this, TABLE; } static x = f(this); }",
+      "class N { static{ _addEnums(this, TABLE } static x = f(this); }",
     ),
     (
       "enum N { X } namespace N { export const enum E { A = 1 } } f(N);",
-      "}(N || {}); _constants.set(N, TABLE",
+      "var N = N || {}; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = 0] = \"X\"; })(N);",
     ),
     (
       "enum N { X = f(N) } namespace N { export const enum E { A = 1 } }",
-      "N[N[\"X\"] = (_constants.set(N, TABLE, f(N))] = \"X\";",
+      "var N = N || {}; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = f(N)] = \"X\"; })(N);",
     ),
     // A function exists before all other statements.
     (
       "f(N); function N() {} namespace N { export const enum E { A = 1 } }",
-      "_constants.set(N, TABLE; f(N);",
+      "_addEnums(N, TABLE f(N);",
     ),
     (
       "export namespace N.M { export const enum E { A = 1 } export const t = 0 }",
-      "_constants.set(M, TABLE",
+      "_addEnums(M, TABLE",
     ),
     (
       "namespace N { namespace M { export const enum E { A = 1 } export const t = 0 } export const get = () => M }",
-      "_constants.set(M, TABLE",
+      "_addEnums(M, TABLE",
     ),
     (
       "namespace N { export const enum D { A = 1 } export import E = D; export const t = 0 } f(N);",
-      "_constants.set(N, TABLE",
+      "_addEnums(N, TABLE",
     ),
     (
       "namespace N { export function self(this: unknown) { return this } export const enum E { A = 1 } } N.self();",
-      "_constants.set(N, TABLE",
+      "_addEnums(N, TABLE",
     ),
-    // An object of a derived class has the constants of the base class.
+    // A derived class has the constants of its base class, which it finds itself.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} f(M);",
-      "class M extends N { static{ _constants.set(this, _constants.get(N)); } }",
+      "class M extends N { static{ _addEnums(this); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(class extends N {});",
-      "static{ _constants.set(this, _constants.get(N)); }",
+      "f(class extends N { static{ _addEnums(this); } });",
+    ),
+    (
+      "class N {} namespace N { export const enum E { A = 1 } } const B = N; class M extends B {} f(M);",
+      "class M extends B { static{ _addEnums(this); } }",
+    ),
+    (
+      "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (k as any) {}",
+      "class M extends k { static{ _addEnums(this); } }",
+    ),
+    // The own constants of a derived class come next to the ones of its base class.
+    (
+      "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} namespace M { export const enum E { B = 1 } } f(M); o.E.B;",
+      "class M extends N { static{ _addEnums(this, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
+    ),
+    // An enum without code in its values stays in one statement.
+    (
+      "enum N { X } namespace N { export const enum D { A = 1 } } namespace M { export const enum E { A = 1 } export const t = 0 } f(M);",
+      "_addEnums(M, TABLE",
     ),
     // Two names of an enum have the same values.
     (
@@ -3236,11 +3305,11 @@ fn test_constant_enums_of_unknown_objects() {
     // The names of the program stay free.
     (
       "const WeakMap = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
-      "var _constants = new globalThis.WeakMap();",
+      "get: globalThis.WeakMap.prototype.get,",
     ),
     (
       "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.().E.A;",
-      "globalThis.Reflect.apply(method, object, args)",
+      "apply: globalThis.Reflect.apply,",
     ),
   ] {
     let js = run(&format!("{code} o.E.A;"));
@@ -3248,24 +3317,20 @@ fn test_constant_enums_of_unknown_objects() {
       without_spaces(&js).contains(&expected.replace("TABLE", table)),
       "{code}\n{js}"
     );
-    assert!(js.contains("_withConstants(o, \"E\", \"A\").E.A;"), "{code}\n{js}");
+    assert!(js.contains("_enumOf(o, \"E\", \"A\").A;"), "{code}\n{js}");
+    // The file keeps the functions of the engine before any code of the program runs.
+    let position = |text: &str| js.find(text).unwrap_or(usize::MAX);
+    assert!(position("var _constants = {") < position("_addEnums("), "{code}\n{js}");
   }
   let js = run(
-    "const _withConstants = 1, _constants = 2, _enum = 3, _key = 4, _link = 5, _methodOf = 6; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
+    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
   );
-  assert!(js.contains("_constants1.set(N, "), "{js}");
+  assert!(js.contains("_addEnums1(N, "), "{js}");
   assert!(
-    js.contains("(_link1 = _methodOf1(o, \"m\")) === null || _link1 === void 0"),
+    js.contains("(_link1 = _methodOf1(_link1 = o, _link1.m)) === null || _link1 === void 0"),
     "{js}"
   );
-  assert!(
-    js.contains("_withConstants1(_link1(), _key1 = k(), \"A\")[_key1].A;"),
-    "{js}"
-  );
-  // The scripts of a program share the constants.
-  let script = "namespace N { export const enum E { A = 1 } export const t = 0 } declare const o: Missing; o.E.A;";
-  let js = transpile("a.ts", MediaType::TypeScript, script, Default::default());
-  assert!(js.contains("var _constants = _constants ?? new WeakMap();"), "{js}");
+  assert!(js.contains("_enumOf1(_link1(), k(), \"A\").A;"), "{js}");
   // No other expression can have these namespaces, or they do not exist at runtime.
   for code in [
     "namespace N { export const enum E { A = 1 } }",
@@ -3281,6 +3346,135 @@ fn test_constant_enums_of_unknown_objects() {
     assert!(!js.contains("_constants"), "{code}\n{js}");
     let js = run(&format!("{code} {}", if code.contains("F.A") { "" } else { "o.E.A;" }));
     assert!(!js.contains("_constants"), "{code}\n{js}");
+  }
+}
+
+/// The read of a constant of an unknown object keeps the object of each call in front of it.
+#[test]
+fn test_constant_enums_of_unknown_methods() {
+  let namespace = "namespace N { export const enum E { A = 42 } export const t = 0 } f(N);";
+  let run = |code: &str, decorators: DecoratorsTranspileOption| {
+    let code = format!("declare const o: Missing, k: Missing, f: Missing; {namespace} {code} export {{}};");
+    let options = TranspileOptions {
+      decorators,
+      ..Default::default()
+    };
+    let js = transpile("a.ts", MediaType::TypeScript, &code, options);
+    assert!(!js.starts_with("error"), "{js}");
+    js
+  };
+  let call = |method: &str, args: &str| {
+    format!(
+      "(_link = _methodOf({method})) === null || _link === void 0 ? void 0 : _enumOf(_link({args}), \"E\", \"A\").A;"
+    )
+  };
+  for (code, output) in [
+    (
+      "class C { #m() { return o } r() { return this.#m?.().E.A } }",
+      call("_link = this, _link.#m", ""),
+    ),
+    (
+      "class C { static #m = () => o; static r() { return C.#m?.(1).E.A } }",
+      call("_link = C, _link.#m", "1"),
+    ),
+    // `super` is no value, and its methods run with `this`.
+    (
+      "class C extends k { r() { return super.m?.().E.A } }",
+      call("this, super.m", ""),
+    ),
+    (
+      "class C extends k { static r() { return super[k()]?.(1).E.A } }",
+      call("this, super[k()]", "1"),
+    ),
+    // The object and the arguments can wait.
+    (
+      "async function g() { (await o).m?.(await k).E.A }",
+      call("_link = await o, _link.m", "await k"),
+    ),
+  ] {
+    let js = run(code, Default::default());
+    assert!(js.contains(&output), "{code}\n{js}");
+  }
+  let js = run("class C { static r = o.E.A; [o.E.A]() {} }", Default::default());
+  assert_eq!(2, js.matches("_enumOf(o, \"E\", \"A\").A").count(), "{js}");
+  // A decorator can return another class, which has the constants, too.
+  let code = "class B {} namespace B { export const enum E { A = 1 } } @k class C extends B {} f(C); o.E.A;";
+  for decorators in [
+    DecoratorsTranspileOption::Ecma,
+    DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
+    DecoratorsTranspileOption::None,
+  ] {
+    let js = run(code, decorators);
+    assert!(js.contains("_keepEnums(k)"), "{js}");
+  }
+  let js = run("@k class C {} f(C); o.E.A;", DecoratorsTranspileOption::None);
+  assert!(!js.contains("_keepEnums"), "{js}");
+}
+
+/// The names of a script belong to all scripts, so the functions and values for constant enums are in one object without such a
+/// name.
+#[test]
+fn test_constant_enums_of_scripts() {
+  let run = |code: &str| {
+    let js = transpile("a.ts", MediaType::TypeScript, code, Default::default());
+    assert!(!js.starts_with("error"), "{js}");
+    js
+  };
+  let object = "globalThis[\"swc4j.constants\"]";
+  let namespace = "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N);";
+  let js = run(&format!(
+    "declare const o: Missing, f: Missing; {namespace} o.E.A; o.m?.().E.A;"
+  ));
+  assert!(js.starts_with("{\n  const _constants = "), "{js}");
+  for expected in [
+    format!("{object} ?? Object.defineProperty(globalThis, \"swc4j.constants\", {{"),
+    format!("{object}._addEnums(N, {{"),
+    format!("\n{object}._enumOf(o, \"E\", \"A\").A;\n"),
+    format!("\n({object}._link = {object}._methodOf({object}._link = o, {object}._link.m)) === null"),
+  ] {
+    assert!(js.contains(&expected), "{expected}\n{js}");
+  }
+  // Nothing outside of a block or a function declares a name that the source does not have.
+  let is_declaration = |line: &&str| {
+    ["var ", "let ", "const ", "function ", "class "]
+      .iter()
+      .any(|start| line.starts_with(start))
+  };
+  assert_eq!(
+    vec!["var N;"],
+    js.lines().filter(is_declaration).collect::<Vec<_>>(),
+    "{js}"
+  );
+  // The values that two names share have the name of the script, which differs from the ones of other scripts.
+  let name = |code: &str| {
+    let js = run(&format!(
+      "declare const o: Missing, f: Missing; {namespace} o.E.A; o.F.A; {code}"
+    ));
+    let names: Vec<_> = js
+      .split("\"].enums[")
+      .skip(1)
+      .map(|text| text.split(']').next())
+      .collect();
+    assert!(names.len() == 3 && names.iter().all(|name| *name == names[0]), "{js}");
+    names[0].map(str::to_string)
+  };
+  assert_eq!(name("f(1);"), name("f(1);"));
+  assert_ne!(name("f(1);"), name("f(2);"));
+  // Each file is compiled on its own. The first one does not know that the other one reads `E`, and the other one does not know
+  // that the first one has it, so none of them has a lookup. Both of them have to name such an enum and its member.
+  for code in [
+    "namespace N { export const enum E { A = 42 } export const x = 1 }",
+    "function read(x: ID<typeof N>) { return x.E.A } var result = read(N);",
+  ] {
+    let js = run(code);
+    assert!(!js.contains("swc4j.constants"), "{code}\n{js}");
+  }
+  for code in [
+    "namespace N { export const enum E { A = 42 } export const x = 1 } declare const o: Missing; if (o) o.E.A;",
+    "const enum E { A = 42 } namespace M { export const enum E { A = 7 } export const x = 1 } function read(x: ID<typeof N>) { return x.E.A } var result = read(N);",
+  ] {
+    let js = run(code);
+    assert!(js.contains(&format!("{object}._enumOf(")), "{code}\n{js}");
   }
 }
 
@@ -3317,10 +3511,10 @@ fn test_constant_enums_without_properties() {
       "{js}"
     );
     for expected in [
-      format!("\n_withConstants(o, \"{name}\", \"A\").{name}.A;\n"),
-      "\n_withConstants(o, k, \"A\")[k].A;\n".into(),
-      format!("\n_withConstants(o, \"{name}\", \"A\")?.{name}.A;\n"),
-      format!("\n_withConstants(o.n, \"{name}\", \"A\").{name}['A'];\n"),
+      format!("\n_enumOf(o, \"{name}\", \"A\").A;\n"),
+      "\n_enumOf(o, k, \"A\").A;\n".into(),
+      format!("\n(_link = o) === null || _link === void 0 ? void 0 : _enumOf(_link, \"{name}\", \"A\").A;\n"),
+      format!("\n_enumOf(o.n, \"{name}\", \"A\")['A'];\n"),
     ] {
       assert!(js.contains(&expected), "{expected}\n{js}");
     }
@@ -3362,7 +3556,8 @@ fn test_constant_enums_of_many_unknown_objects() {
   let different: String = (0..count).map(|index| format!("o.E{index}.A; ")).collect();
   let dynamic: String = (0..count).map(|index| format!("o[k].A{index}; ")).collect();
   let missing: String = (0..count).map(|index| format!("o.F{index}.A; ")).collect();
-  for (uses, tables) in [(same, 2), (different, count + 1), (dynamic, count + 1), (missing, 0)] {
+  // One of the tables is in the function that adds the enums.
+  for (uses, tables) in [(same, 3), (different, count + 2), (dynamic, count + 2), (missing, 0)] {
     let code = format!(
       "namespace N {{ {enums} export const t = 0 }} f(N); declare const o: Missing, k: Missing; {uses} export {{}};"
     );
@@ -3370,7 +3565,14 @@ fn test_constant_enums_of_many_unknown_objects() {
     assert_eq!(tables, js.matches("__proto__: null").count());
     assert!(js.len() < count * 160, "{}", js.len());
     // The object leads to the values without a loop.
-    assert!(!js.contains("for (") && !js.contains("while ("), "{js}");
+    let lookup = js
+      .split("function _enumOf")
+      .nth(1)
+      .and_then(|code| code.split("\n}\n").next());
+    assert!(
+      !lookup.is_some_and(|code| code.contains("for") || code.contains("while")),
+      "{js}"
+    );
   }
   // The aliases of an enum share its members. All pairs of them would be too many for such a file.
   let run = |count: usize| {
@@ -12642,6 +12844,813 @@ fn test_legacy_decorator_metadata_of_open_types() {
   ] {
     let js = legacy_metadata(&format!(
       "{declarations} function d(...a: any[]) {{}} class C {{ @d a!: {ty} }}"
+    ));
+    let expected = format!("_ts_metadata(\"design:type\", {expected})");
+    assert!(js.contains(&expected), "{declarations} | {ty} | {expected}\n{js}");
+  }
+}
+
+/// TypeScript selects the branch of a condition as soon as the checked type has no type parameter, and reads the members of a
+/// mapped type by its keys.
+#[test]
+fn test_legacy_decorator_metadata_of_selected_keys() {
+  for (declarations, ty, expected) in [
+    (
+      r#"declare const f: {(p0:undefined):"r";<T>(p0:NoInfer<T>):1}|(<const T>(p0:T&{},...r:unknown[])=>T); function get() { return f(()=>1,[1] as const) } type T = [ReturnType<typeof get>] extends [1 | (() => 1)] ? string : number;"#,
+      "T",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: number }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x?: number }>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { x?: number }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: number }>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { x?: number }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x?: number }>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { x?: number }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: number }>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { x?: boolean }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: boolean }>",
+      "Boolean",
+    ),
+    (
+      r#"type A<T extends { x?: boolean }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: boolean }>",
+      "Boolean",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: bigint }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: bigint }>",
+      "BigInt",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x?: symbol }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: symbol }>",
+      "Symbol",
+    ),
+    (
+      r#"type A<T extends { x: string }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x: string | undefined }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x: string | undefined }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string | null }> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{ x?: string | null }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x:string, y:number}> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{x:string, y:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x:string, y:number}> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{x:string, y:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x:1, y:2}> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{x:1, y:2}>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends {x:1, y:2}> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{x:1, y:2}>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T["x" & keyof T], T | string>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T["x" & keyof T], T | boolean>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T[keyof T & "x"], T | number>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T[keyof T & "x"], T | string>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends {x?:string, y?:number}> = Extract<T[keyof T & "x"], T | boolean>;"#,
+      "A<{x?:string, y?:number}>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x"], T | number>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x"], T | string>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = Extract<T["x"], T | boolean>;"#,
+      "A<{ x?: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { x?: string }> = T["x" & keyof T];"#,
+      "A<{ x?: string }>",
+      "Object",
+    ),
+    (
+      r#"type A<T extends { x?: number }> = T["x" & keyof T];"#,
+      "A<{ x?: number }>",
+      "Object",
+    ),
+    (
+      "type A<T extends number> = Extract<T[keyof T], T | number>;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends {x?:string}> = Extract<T["x" & keyof T], T | number>;"#,
+      "A<{x?:string}>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<Readonly<T>[keyof T], T>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<Readonly<T>[keyof T], string>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends number> = Extract<Readonly<T>[keyof T], string>;",
+      "A<number>",
+      "String",
+    ),
+    (
+      "type A<T extends number> = Extract<Readonly<T>[keyof T], T | number>;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends boolean> = Extract<Readonly<T>[keyof T], string>;",
+      "A<boolean>",
+      "String",
+    ),
+    (
+      "type A<T extends bigint> = Extract<Readonly<T>[keyof T], string>;",
+      "A<bigint>",
+      "String",
+    ),
+    (
+      "type A<T extends null> = Extract<Readonly<T>[keyof T], string>;",
+      "A<null>",
+      "String",
+    ),
+    (
+      "type A<T extends undefined> = Extract<Readonly<T>[keyof T], string>;",
+      "A<undefined>",
+      "String",
+    ),
+    (
+      r#"type A<T extends 1 | "x"> = Extract<Readonly<T>[keyof T], string>;"#,
+      r#"A<1 | "x">"#,
+      "String",
+    ),
+    (
+      "type A<T extends unknown> = Extract<Readonly<T>[keyof T], string>;",
+      "A<unknown>",
+      "String",
+    ),
+    (
+      "type A<T extends string[]> = Extract<Readonly<T>[keyof T], string>;",
+      "A<string[]>",
+      "String",
+    ),
+    (
+      "type A<T extends readonly string[]> = Extract<Readonly<T>[keyof T], string>;",
+      "A<readonly string[]>",
+      "String",
+    ),
+    (
+      "type A<T extends [string,number]> = Extract<Readonly<T>[keyof T], string>;",
+      "A<[string,number]>",
+      "String",
+    ),
+    (
+      "type A<T extends {x:number}> = Extract<Readonly<T>[keyof T], string>;",
+      "A<{x:number}>",
+      "String",
+    ),
+    (
+      "type A<T extends {x?:string}> = Extract<Readonly<T>[keyof T], string>;",
+      "A<{x?:string}>",
+      "String",
+    ),
+    (
+      "type A<T extends Promise<string>> = Extract<Readonly<T>[keyof T], string>;",
+      "A<Promise<string>>",
+      "String",
+    ),
+    (
+      "type A<T extends ()=>number> = Extract<Readonly<T>[keyof T], string>;",
+      "A<()=>number>",
+      "String",
+    ),
+    (
+      "type A<T extends {x:string}|{x:number}> = Extract<Readonly<T>[keyof T], string>;",
+      "A<{x:string}|{x:number}>",
+      "String",
+    ),
+  ] {
+    let js = legacy_metadata(&format!(
+      "{declarations} function d(...a: any[]) {{}} class C {{ @d p!: {ty} }}"
+    ));
+    let expected = format!("_ts_metadata(\"design:type\", {expected})");
+    assert!(js.contains(&expected), "{declarations} | {ty} | {expected}\n{js}");
+  }
+}
+
+/// The type after `infer`, and the result of a function, depend on the type parameters of the condition around them.
+#[test]
+fn test_legacy_decorator_metadata_of_inferred_results() {
+  for (declarations, ty, expected) in [
+    (
+      "type A<T extends string> = Extract<T extends infer U ? U : never, T>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<T extends infer U ? U : never, string>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<T extends infer U ? U : never, T | number>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<[T extends infer U ? U : never],[T]>[0];",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends number> = Extract<T extends infer U ? U : never, T>;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends number> = Extract<T extends infer U ? U : never, T | number>;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends number> = (T extends infer U ? U : never) & number;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends number> = Extract<[T extends infer U ? U : never],[T]>[0];",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends bigint> = Extract<T extends infer U ? U : never, T>;",
+      "A<bigint>",
+      "BigInt",
+    ),
+    (
+      "type A<T extends bigint> = Extract<T extends infer U ? U : never, T | number>;",
+      "A<bigint>",
+      "BigInt",
+    ),
+    (
+      "type A<T extends bigint> = Extract<[T extends infer U ? U : never],[T]>[0];",
+      "A<bigint>",
+      "BigInt",
+    ),
+    (
+      "type A<T extends never> = Extract<T extends infer U ? U : never, string>;",
+      "A<never>",
+      "String",
+    ),
+    (
+      "type A<T extends never> = Extract<T extends infer U ? U : never, T | number>;",
+      "A<never>",
+      "Number",
+    ),
+    (
+      "type A<T extends never> = (T extends infer U ? U : never) & number;",
+      "A<never>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends 1 | "x"> = Extract<T extends infer U ? U : never, string>;"#,
+      r#"A<1 | "x">"#,
+      "String",
+    ),
+    (
+      r#"type A<T extends 1 | "x"> = (T extends infer U ? U : never) & number;"#,
+      r#"A<1 | "x">"#,
+      "Number",
+    ),
+    (
+      "type A<T extends unknown> = Extract<T extends infer U ? U : never, string>;",
+      "A<unknown>",
+      "String",
+    ),
+    (
+      "type A<T extends unknown> = (T extends infer U ? U : never) & number;",
+      "A<unknown>",
+      "Number",
+    ),
+    (
+      "type A<T extends string[]> = Extract<T extends infer U ? U : never, string>;",
+      "A<string[]>",
+      "String",
+    ),
+    (
+      "type A<T extends string[]> = (T extends infer U ? U : never) & number;",
+      "A<string[]>",
+      "Number",
+    ),
+    (
+      "type A<T extends readonly string[]> = Extract<T extends infer U ? U : never, string>;",
+      "A<readonly string[]>",
+      "String",
+    ),
+    (
+      "type A<T extends readonly string[]> = (T extends infer U ? U : never) & number;",
+      "A<readonly string[]>",
+      "Number",
+    ),
+    (
+      "type A<T extends [string,number]> = Extract<T extends infer U ? U : never, string>;",
+      "A<[string,number]>",
+      "String",
+    ),
+    (
+      "type A<T extends [string,number]> = (T extends infer U ? U : never) & number;",
+      "A<[string,number]>",
+      "Number",
+    ),
+    (
+      "type A<T extends {x:number}> = Extract<T extends infer U ? U : never, string>;",
+      "A<{x:number}>",
+      "String",
+    ),
+    (
+      "type A<T extends {x:number}> = (T extends infer U ? U : never) & number;",
+      "A<{x:number}>",
+      "Number",
+    ),
+    (
+      "type A<T extends {x?:string}> = Extract<T extends infer U ? U : never, string>;",
+      "A<{x?:string}>",
+      "String",
+    ),
+    (
+      "type A<T extends {x?:string}> = (T extends infer U ? U : never) & number;",
+      "A<{x?:string}>",
+      "Number",
+    ),
+    (
+      "type A<T extends Promise<string>> = Extract<T extends infer U ? U : never, string>;",
+      "A<Promise<string>>",
+      "String",
+    ),
+    (
+      "type A<T extends Promise<string>> = (T extends infer U ? U : never) & number;",
+      "A<Promise<string>>",
+      "Number",
+    ),
+    (
+      "type A<T extends ()=>number> = Extract<T extends infer U ? U : never, string>;",
+      "A<()=>number>",
+      "String",
+    ),
+    (
+      "type A<T extends ()=>number> = (T extends infer U ? U : never) & number;",
+      "A<()=>number>",
+      "Number",
+    ),
+    (
+      "type A<T extends {x:string}|{x:number}> = Extract<T extends infer U ? U : never, string>;",
+      "A<{x:string}|{x:number}>",
+      "String",
+    ),
+    (
+      "type A<T extends {x:string}|{x:number}> = (T extends infer U ? U : never) & number;",
+      "A<{x:string}|{x:number}>",
+      "Number",
+    ),
+    (
+      "type A<T extends string> = Exclude<ReturnType<() => T>, T>;",
+      "A<string>",
+      "void 0",
+    ),
+    (
+      "type A<T extends string> = Exclude<ReturnType<() => T>, number>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = Extract<ReturnType<() => T>, T | number>;",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends string> = (ReturnType<() => T>) & number;",
+      "A<string>",
+      "void 0",
+    ),
+    (
+      "type A<T extends number> = Exclude<ReturnType<() => T>, T>;",
+      "A<number>",
+      "void 0",
+    ),
+    (
+      "type A<T extends number> = Extract<ReturnType<() => T>, string>;",
+      "A<number>",
+      "void 0",
+    ),
+    (
+      "type A<T extends number> = Exclude<ReturnType<() => T>, number>;",
+      "A<number>",
+      "Number",
+    ),
+    (
+      "type A<T extends boolean> = Exclude<ReturnType<() => T>, T>;",
+      "A<boolean>",
+      "void 0",
+    ),
+    (
+      "type A<T extends boolean> = Extract<ReturnType<() => T>, string>;",
+      "A<boolean>",
+      "void 0",
+    ),
+    (
+      "type A<T extends boolean> = Exclude<ReturnType<() => T>, number>;",
+      "A<boolean>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends boolean> = Extract<ReturnType<() => T>, T | number>;",
+      "A<boolean>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends boolean> = (ReturnType<() => T>) & number;",
+      "A<boolean>",
+      "void 0",
+    ),
+    (
+      "type A<T extends bigint> = Exclude<ReturnType<() => T>, T>;",
+      "A<bigint>",
+      "void 0",
+    ),
+    (
+      "type A<T extends bigint> = Extract<ReturnType<() => T>, string>;",
+      "A<bigint>",
+      "void 0",
+    ),
+    (
+      "type A<T extends bigint> = Exclude<ReturnType<() => T>, number>;",
+      "A<bigint>",
+      "BigInt",
+    ),
+    (
+      "type A<T extends bigint> = Extract<ReturnType<() => T>, T | number>;",
+      "A<bigint>",
+      "BigInt",
+    ),
+    (
+      "type A<T extends bigint> = (ReturnType<() => T>) & number;",
+      "A<bigint>",
+      "void 0",
+    ),
+    (
+      "type A<T extends null> = Exclude<ReturnType<() => T>, T>;",
+      "A<null>",
+      "void 0",
+    ),
+    (
+      "type A<T extends null> = Extract<ReturnType<() => T>, string>;",
+      "A<null>",
+      "void 0",
+    ),
+    (
+      "type A<T extends null> = Exclude<ReturnType<() => T>, number>;",
+      "A<null>",
+      "void 0",
+    ),
+    (
+      "type A<T extends null> = Extract<ReturnType<() => T>, T | number>;",
+      "A<null>",
+      "void 0",
+    ),
+    (
+      "type A<T extends null> = (ReturnType<() => T>) & number;",
+      "A<null>",
+      "void 0",
+    ),
+    (
+      "type A<T extends undefined> = Exclude<ReturnType<() => T>, T>;",
+      "A<undefined>",
+      "void 0",
+    ),
+    (
+      "type A<T extends undefined> = Extract<ReturnType<() => T>, string>;",
+      "A<undefined>",
+      "void 0",
+    ),
+    (
+      "type A<T extends undefined> = Exclude<ReturnType<() => T>, number>;",
+      "A<undefined>",
+      "void 0",
+    ),
+    (
+      "type A<T extends undefined> = Extract<ReturnType<() => T>, T | number>;",
+      "A<undefined>",
+      "void 0",
+    ),
+    (
+      "type A<T extends undefined> = (ReturnType<() => T>) & number;",
+      "A<undefined>",
+      "void 0",
+    ),
+    (
+      "type A<T extends never> = Exclude<ReturnType<() => T>, T>;",
+      "A<never>",
+      "void 0",
+    ),
+    (
+      "type A<T extends never> = Extract<ReturnType<() => T>, string>;",
+      "A<never>",
+      "void 0",
+    ),
+    (
+      "type A<T extends never> = Exclude<ReturnType<() => T>, number>;",
+      "A<never>",
+      "void 0",
+    ),
+    (
+      "type A<T extends never> = Extract<ReturnType<() => T>, T | number>;",
+      "A<never>",
+      "void 0",
+    ),
+    (
+      "type A<T extends never> = (ReturnType<() => T>) & number;",
+      "A<never>",
+      "void 0",
+    ),
+    (
+      r#"type A<T extends 1 | "x"> = Exclude<ReturnType<() => T>, T>;"#,
+      r#"A<1 | "x">"#,
+      "void 0",
+    ),
+    (
+      r#"type A<T extends 1 | "x"> = Exclude<ReturnType<() => T>, number>;"#,
+      r#"A<1 | "x">"#,
+      "String",
+    ),
+    (
+      "type A<T extends unknown> = Exclude<ReturnType<() => T>, T>;",
+      "A<unknown>",
+      "void 0",
+    ),
+    (
+      "type A<T extends string[]> = Exclude<ReturnType<() => T>, T>;",
+      "A<string[]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends readonly string[]> = Exclude<ReturnType<() => T>, T>;",
+      "A<readonly string[]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends [string,number]> = Exclude<ReturnType<() => T>, T>;",
+      "A<[string,number]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends {x:number}> = Exclude<ReturnType<() => T>, T>;",
+      "A<{x:number}>",
+      "void 0",
+    ),
+    (
+      "type A<T extends {x?:string}> = Exclude<ReturnType<() => T>, T>;",
+      "A<{x?:string}>",
+      "void 0",
+    ),
+    (
+      "type A<T extends Promise<string>> = Exclude<ReturnType<() => T>, T>;",
+      "A<Promise<string>>",
+      "void 0",
+    ),
+    (
+      "type A<T extends ()=>number> = Exclude<ReturnType<() => T>, T>;",
+      "A<()=>number>",
+      "void 0",
+    ),
+    (
+      "type A<T extends {x:string}|{x:number}> = Exclude<ReturnType<() => T>, T>;",
+      "A<{x:string}|{x:number}>",
+      "void 0",
+    ),
+    (
+      "type A<T extends string[]> = InstanceType<new () => T & object> & string;",
+      "A<any>",
+      "void 0",
+    ),
+    (
+      "type A<T extends { x: 1 }> = [T & object][0] & string;",
+      "A<any>",
+      "void 0",
+    ),
+    (
+      r#"type A<T extends { x: 1 }> = { a: T & object }["a"] & number;"#,
+      "A<any>",
+      "void 0",
+    ),
+    (
+      "type A<T extends string[]> = Extract<InstanceType<new () => T & object>, string>;",
+      "A<any>",
+      "void 0",
+    ),
+    (
+      "type A<T extends object> = InstanceType<new () => T & object>;",
+      "A<any>",
+      "Object",
+    ),
+  ] {
+    let js = legacy_metadata(&format!(
+      "{declarations} function d(...a: any[]) {{}} class C {{ @d p!: {ty} }}"
     ));
     let expected = format!("_ts_metadata(\"design:type\", {expected})");
     assert!(js.contains(&expected), "{declarations} | {ty} | {expected}\n{js}");

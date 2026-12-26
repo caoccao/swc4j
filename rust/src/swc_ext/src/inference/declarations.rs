@@ -37,6 +37,7 @@ use super::builder::{Declaration, is_empty_array};
 use super::contexts::ResultContext;
 use super::flow::{Assigned, Node, Targets, UNREACHABLE, address};
 use super::indexes::Indexes;
+use super::library::returns_list;
 use super::lists::Tail;
 use super::narrowing::FINAL;
 use super::references::{PatternPart, pattern_id};
@@ -295,6 +296,8 @@ pub(crate) struct Signature<'a> {
   pub params: Vec<Parameter<'a>>,
   /// The type of `this`, which is no argument, if the signature declares it.
   pub receiver: Option<Option<&'a TsType>>,
+  /// Whether the signature is the first one of its parts, and the other ones only tell their results.
+  pub is_matched: bool,
   pub type_params: Option<&'a TsTypeParamDecl>,
   pub result: Option<Option<Type>>,
   /// The functions that make this signature, if the called value has one of several types. The result is the one of any of
@@ -336,11 +339,11 @@ pub(crate) struct SignatureOrigin {
 }
 
 impl SignatureOrigin {
-  /// All methods of an object with the same name belong together.
-  pub fn of_method(list: usize) -> Self {
+  /// `name` is the one of the interface, the class or the function.
+  pub fn new(list: usize, name: Option<&Ident>) -> Self {
     Self {
       list,
-      name: Some(Atom::default()),
+      name: name.map(|name| name.sym.clone()),
     }
   }
 
@@ -433,6 +436,22 @@ impl<'a> Field<'a> {
       Self::Overloads(_) => true,
       Self::Signature(_, member) => member.is_ts_method_signature(),
       _ => false,
+    }
+  }
+
+  /// Whether a class or an interface declares the member.
+  fn is_declaration(&self) -> bool {
+    matches!(
+      self,
+      Self::Class(..) | Self::Overloads(_) | Self::Parameter(..) | Self::Signature(..)
+    )
+  }
+
+  /// Whether the declaration has a body or none, if it is a method of a class.
+  fn has_body(&self) -> Option<bool> {
+    match self {
+      Self::Class(_, ClassMember::Method(method)) => Some(method.function.body.is_some()),
+      _ => None,
     }
   }
 
@@ -762,6 +781,12 @@ impl<'a> Shape<'a> {
 
   /// Add a member with everything that its declaration says about it.
   pub fn declare(&mut self, name: Atom, field: Field<'a>) {
+    // The first declaration of a member decides. A property of another declaration can only repeat its type.
+    if matches!(field, Field::Signature(_, TsTypeElement::TsPropertySignature(_)))
+      && self.names.get(&name).is_some_and(Field::is_declaration)
+    {
+      return;
+    }
     if field.is_inferred() {
       self.inferred.insert(name.clone());
     }
@@ -1097,6 +1122,8 @@ pub(crate) struct Inference<'a> {
   assumptions: HashMap<CacheKey, usize>,
   /// The scopes of functions and classes with type parameters.
   generic_blocks: HashSet<usize>,
+  /// Whether the scope of the program also has the type parameters of all code in it.
+  has_all_parameters: bool,
   /// The last types of each kind, and what they have in common.
   common_types: HashMap<CommonType, (Vec<Type>, Type)>,
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
@@ -1159,6 +1186,8 @@ pub(crate) struct Inference<'a> {
   pub(super) functions: Vec<Signature<'a>>,
   /// The first values of the variables.
   initial: HashMap<Id, Option<Type>>,
+  /// The types of parameters with default values at the start of their functions.
+  pub(super) first_types: HashMap<Id, Option<Type>>,
   /// Whether the current declaration needs too much work.
   is_exhausted: bool,
   /// Whether a value is compared with a part of an intersection. TypeScript asks for a common property only with all parts
@@ -1178,6 +1207,8 @@ pub(crate) struct Inference<'a> {
   pub(super) library_block: Option<usize>,
   /// The types of the objects from the library.
   pub(super) library_objects: HashMap<usize, Rc<super::library_types::LibraryType>>,
+  /// The objects with the members of arrays whose methods return another list, by the array and the list.
+  pub(super) list_objects: HashMap<(usize, Type), usize>,
   /// The names of the types of the library by their scopes.
   pub(super) library_names: HashMap<usize, Atom>,
   /// The interfaces of the library by their names and arguments.
@@ -1260,10 +1291,7 @@ impl<'a> Inference<'a> {
     name: Option<&Ident>,
     members: &'a [TsTypeElement],
   ) {
-    let declaration = SignatureOrigin {
-      list: members.as_ptr() as usize,
-      name: name.map(|name| name.sym.clone()),
-    };
+    let declaration = SignatureOrigin::new(members.as_ptr() as usize, name);
     shape.kind = Kind::Object;
     for member in members {
       let (key, computed) = match member {
@@ -1299,8 +1327,7 @@ impl<'a> Inference<'a> {
           continue;
         }
         TsTypeElement::TsMethodSignature(method) => {
-          let declaration = SignatureOrigin::of_method(members.as_ptr() as usize);
-          self.method_declarations.insert(address(method), declaration);
+          self.method_declarations.insert(address(method), declaration.clone());
           (&method.key, method.computed)
         }
         TsTypeElement::TsPropertySignature(prop) => (&prop.key, prop.computed),
@@ -1387,9 +1414,21 @@ impl<'a> Inference<'a> {
   pub fn add_type_params(&mut self, block: usize, params: impl IntoIterator<Item = (Id, Option<&'a TsType>)>) {
     for (id, constraint) in params {
       self.generic_blocks.insert(block);
-      let name = TypeName::Parameter(block, constraint);
-      self.type_names.entry(id).or_insert(name);
+      self.add_type_param(block, id, constraint);
     }
+  }
+
+  /// Declare the type parameters of all code in the scope of the program, for types without their own scope.
+  pub fn add_all_type_params(&mut self, params: impl IntoIterator<Item = (Id, Option<&'a TsType>)>) {
+    for (id, constraint) in params {
+      self.has_all_parameters = true;
+      self.add_type_param(0, id, constraint);
+    }
+  }
+
+  fn add_type_param(&mut self, block: usize, id: Id, constraint: Option<&'a TsType>) {
+    let name = TypeName::Parameter(block, constraint);
+    self.type_names.entry(id).or_insert(name);
   }
 
   /// Remember what some types have in common. It has to be certain.
@@ -1509,12 +1548,9 @@ impl<'a> Inference<'a> {
     Some(())
   }
 
-  pub fn signature(&mut self, block: usize, scope: usize, function: FunctionBody<'a>) {
+  pub fn signature(&mut self, block: usize, scope: usize, name: &Ident, function: FunctionBody<'a>) {
     let function = self.add_function(block, function);
-    self.functions[function].declaration = SignatureOrigin {
-      list: self.declaring,
-      name: Some(Atom::default()),
-    };
+    self.functions[function].declaration = SignatureOrigin::new(self.declaring, Some(name));
     self.signatures.entry(scope).or_default().push(function);
     self.shapes.entry(scope).or_insert_with(Shape::object);
   }
@@ -2062,12 +2098,25 @@ impl<'a> Symbols<'a> {
             && let Some((function, index)) = place
             && let Some(ty) = self.contextual_default(function, index, block, &assign.right)
           {
+            let is_contextual = !assign.left.is_ident();
+            let ty = if is_contextual {
+              ty.map(|ty| ty.without(Type::is_undefined))
+            } else {
+              ty
+            };
+            self.set_first_type(block, assign, ty.as_ref());
             let source = Source {
               annotated: Some(ty),
-              is_contextual: true,
+              is_contextual,
               value: None,
             };
             return self.bind_pattern(block, &assign.left, source, false);
+          }
+          if let Some(annotation) = pattern_annotation(&assign.left)
+            && assign.left.is_ident()
+          {
+            let ty = self.annotated_type(block, annotation);
+            self.set_first_type(block, assign, ty.as_ref());
           }
           let expected = (!assign.left.is_ident()).then(|| self.pattern_type(block, &assign.left, false));
           let value = self.initializer(block, &assign.right, expected);
@@ -2127,6 +2176,14 @@ impl<'a> Symbols<'a> {
       value,
     };
     self.bind_pattern(block, variable.pat, source, variable.kind == VariableKind::Const);
+  }
+
+  /// Remember the type of a parameter at the start of its function, before any assignment.
+  fn set_first_type(&mut self, block: usize, assign: &'a AssignPat, declared: Option<&Type>) {
+    if let (Pat::Ident(id), Some(ty)) = (&*assign.left, declared) {
+      let first = self.type_after_default(block, ty, &assign.right);
+      self.inference.first_types.insert(id.to_id(), first);
+    }
   }
 
   /// Give each name of a pattern the type of its part of the value.
@@ -2292,12 +2349,21 @@ impl<'a> Symbols<'a> {
 
   /// The type of a part of a pattern with a default value.
   fn with_default(&mut self, block: usize, source: Source, default: &'a Expr, expected: Option<Type>) -> Source {
+    // The type that the pattern has there is the place of the value.
+    let expected = source.annotated.clone().flatten().or(expected);
     let default = self.initializer(block, default, Some(expected));
-    let annotated = source.annotated.map(|ty| ty.map(|ty| ty.without(Type::is_undefined)));
+    let undefined = Type::fixed(Literal::Undefined);
+    let has_undefined = |ty: &Type| ty.members().iter().any(|ty| ty.is_same(&undefined));
+    let is_kept = !source.is_contextual && default.as_ref().is_some_and(has_undefined);
+    let annotated = source.annotated.map(|ty| {
+      let is_removed = |ty: &Type| ty.is_undefined() && !is_kept;
+      ty.map(|ty| ty.without(is_removed))
+    });
     Source {
       annotated: match annotated {
         Some(Some(ty)) if source.is_contextual => {
-          Some(self.union_of_results([Some(ty), default.clone().map(Type::widen)]))
+          // A literal that the type also has stays one.
+          Some(self.union_of_results([Some(ty), default.clone()]).map(Type::widen))
         }
         annotated => annotated,
       },
@@ -2463,9 +2529,17 @@ impl<'a> Symbols<'a> {
       Type::Any | Type::Auto | Type::AutoArray | Type::Evolving(_) => Some(Type::Any),
       // The characters of a string have an index signature of their own.
       Type::Branded(primitive, _) if is_numeric(name) && primitive.base() == Type::String => None,
-      Type::Branded(primitive, scope) => match self.find_property(*scope, name) {
-        Property::Known(ty) => Some(ty),
-        Property::Missing => self.member(primitive, name),
+      Type::Branded(primitive, scope) => match self.declared_property(*scope, name) {
+        // Both types can have the member.
+        Property::Known(ty) => match self.member(primitive, name) {
+          None | Some(Type::Other) => Some(ty),
+          Some(other) => self.intersection([Some(other), Some(ty)]),
+        },
+        Property::Missing => match self.member(primitive, name) {
+          // Each object has the members of `Object`.
+          None | Some(Type::Other) if super::library::is_object_member(name) => self.property(*scope, name),
+          ty => ty,
+        },
         Property::Unknown => None,
       },
       Type::Function(_) => self.function_member(name, SignatureKind::Call),
@@ -2672,6 +2746,15 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// The types of the parts of an intersection. An object of the library keeps its name there.
+  pub(super) fn part_types(&self, scope: usize) -> Vec<Type> {
+    let library = |scope: usize| self.inference.library_objects.get(&scope).cloned();
+    let parts = self.parts(scope).into_iter();
+    parts
+      .map(|scope| library(scope).map_or(Type::Object(scope), Type::Library))
+      .collect()
+  }
+
   /// What is known about a member of an object.
   pub(super) fn find_property(&mut self, scope: usize, name: &Atom) -> Property {
     let mut scopes = vec![scope];
@@ -2688,8 +2771,7 @@ impl<'a> Symbols<'a> {
       }
       if let Some(ty) = self.own_property(scope, name) {
         // Such a method returns `this`, which is no longer the array itself.
-        let returns_this = matches!(name.as_str(), "copyWithin" | "fill" | "sort");
-        if returns_this && visited.len() > 1 && matches!(ty, Some(Type::Method(..))) {
+        if returns_list(name) && visited.len() > 1 && matches!(ty, Some(Type::Method(..))) {
           let element = self.element(&Type::Object(scope));
           let library = self.library_interface("Array", &[element]).map(Type::Library);
           let base = library.and_then(|library| self.library_base(&library));
@@ -2842,6 +2924,16 @@ impl<'a> Symbols<'a> {
         Property::Unknown => return Property::Unknown,
       }
     }
+    if returns_list(name)
+      && let Some(ty) = types.iter_mut().find(|ty| matches!(ty, Type::Method(..)))
+      && let Type::Method(list, _) = *ty
+    {
+      // Such a method returns `this`, which has all parts.
+      match self.method_of_list(list, name, &Type::Object(scope)) {
+        Some(method) => *ty = method,
+        None => return Property::Unknown,
+      }
+    }
     if types.len() < 2 {
       return types.pop().map_or(Property::Missing, Property::Known);
     }
@@ -2941,15 +3033,21 @@ impl<'a> Symbols<'a> {
       Field::Overloads(fields) => {
         let is_optional = fields.iter().any(Field::is_optional);
         let mut functions = vec![];
+        let mut previous = None;
         for field in fields {
+          let has_body = field.has_body();
+          let is_implementation = has_body == Some(true) && previous == Some(false);
+          previous = has_body;
+          if is_implementation {
+            continue;
+          }
           match self.field(field)?.without(Type::is_undefined) {
             Type::Function(function) => functions.push(function),
             _ => return None,
           }
         }
-        let calls = self.inference.visible_signatures(&functions);
         let ty = self.shape(Shape {
-          calls,
+          calls: functions,
           ..Shape::object()
         });
         optional(Some(ty), is_optional)
@@ -3011,6 +3109,11 @@ impl<'a> Symbols<'a> {
 
   /// Whether a type in this scope can have type parameters of the code around it, or type arguments.
   pub(super) fn is_generic_code(&self, block: usize) -> bool {
+    self.inference.has_all_parameters || self.is_generic_function_code(block)
+  }
+
+  /// The same for the code of a function, which only has the type parameters around it.
+  pub(super) fn is_generic_function_code(&self, block: usize) -> bool {
     let mut blocks = std::iter::successors(Some(block), |block| self.parent_block(*block));
     blocks
       .any(|block| self.inference.generic_blocks.contains(&block) || self.inference.type_arguments.contains_key(&block))

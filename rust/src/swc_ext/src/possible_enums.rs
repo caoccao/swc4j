@@ -169,14 +169,16 @@ impl UnknownReads {
       }
     }
     hidden.is_shared = symbols.is_script();
+    // Only the running program knows the base class if the code has no name of a declaration.
+    let has_classes = hidden.is_shared || classes.iter().any(|scope| owners[scope].is_constructor);
     let mut derived = passed.derived;
     loop {
       let count = derived.len();
-      derived.retain(|(class, scope, base)| {
-        let is_derived = classes.contains(base);
+      derived.retain(|class| {
+        let is_derived = class.base.map_or(has_classes, |base| classes.contains(&base));
         if is_derived {
-          hidden.derived.insert(*class);
-          classes.extend(*scope);
+          hidden.derived.insert(class.span);
+          classes.extend(class.scope);
         }
         !is_derived
       });
@@ -191,10 +193,19 @@ impl UnknownReads {
 /// The declaration that creates a namespace.
 #[derive(Clone, Copy)]
 struct Owner {
+  /// Whether other classes can extend it.
+  is_constructor: bool,
   /// Functions exist before all other statements.
   is_function: bool,
   /// The position of its name.
   name: Span,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+  Class,
+  Function,
+  Object,
 }
 
 /// The declarations that create the objects of the namespaces, by their scopes. Several declarations can share an object.
@@ -206,12 +217,12 @@ fn owners(symbols: &Symbols, body: &[ModuleItem]) -> BTreeMap<usize, Owner> {
   while let Some(items) = bodies.pop() {
     for item in items {
       match declaration(item) {
-        Some(Decl::Class(class)) if !class.declare => declared.push((&class.ident, false)),
+        Some(Decl::Class(class)) if !class.declare => declared.push((&class.ident, Kind::Class)),
         Some(Decl::Fn(function)) if !function.declare && function.function.body.is_some() => {
-          declared.push((&function.ident, true));
+          declared.push((&function.ident, Kind::Function));
         }
         Some(Decl::TsEnum(enumeration)) if !enumeration.declare && !enumeration.is_const => {
-          declared.push((&enumeration.id, false));
+          declared.push((&enumeration.id, Kind::Object));
         }
         Some(Decl::TsModule(module)) if !module.declare => {
           let (TsModuleName::Ident(id), Some(body)) = (&module.id, &module.body) else {
@@ -220,7 +231,7 @@ fn owners(symbols: &Symbols, body: &[ModuleItem]) -> BTreeMap<usize, Owner> {
           let (mut id, mut body) = (id, body);
           let block = loop {
             if is_instantiated_namespace_body(body) {
-              declared.push((id, false));
+              declared.push((id, Kind::Object));
             }
             match body {
               TsNamespaceBody::TsModuleBlock(block) => break block,
@@ -234,14 +245,18 @@ fn owners(symbols: &Symbols, body: &[ModuleItem]) -> BTreeMap<usize, Owner> {
     }
   }
   declared.sort_by_key(|(id, _)| id.span.lo);
-  for (id, is_function) in declared {
+  for (id, kind) in declared {
     let Some(scope) = symbols.declared_object(id) else {
       continue;
     };
     let name = id.span;
-    let owner = Owner { is_function, name };
+    let owner = Owner {
+      is_constructor: kind != Kind::Object,
+      is_function: kind == Kind::Function,
+      name,
+    };
     let known = owners.entry(scope).or_insert(owner);
-    if is_function && !known.is_function {
+    if owner.is_function && !known.is_function {
       *known = owner;
     }
   }

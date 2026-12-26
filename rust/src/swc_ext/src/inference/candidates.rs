@@ -881,7 +881,7 @@ impl<'a> Symbols<'a> {
     // reading the result would decide about it.
     let mut types: Vec<_> = params.iter().filter_map(|param| param.inferred.clone()).collect();
     let has_result = match body {
-      Some(_) => type_params.is_some() || self.is_generic_code(block),
+      Some(_) => type_params.is_some() || self.is_generic_function_code(block),
       None => self.inference.functions[function].result.is_some(),
     };
     if annotation.is_none() && has_result {
@@ -916,10 +916,14 @@ impl<'a> Symbols<'a> {
       types.extend(shape.element.clone().flatten());
       let tail = shape.tail.iter().flat_map(|tail| tail.ends.iter().chain([&tail.rest]));
       types.extend(tail.flatten().cloned());
-      types.extend(shape.bases.iter().filter_map(|(_, base)| match base {
-        Base::Object(object) => Some(Type::Object(*object)),
-        _ => None,
-      }));
+      if shape.bases.iter().any(|(_, base)| matches!(base, Base::Object(_))) {
+        types.extend(
+          self
+            .part_types(scope)
+            .into_iter()
+            .filter(|ty| *ty != Type::Object(scope)),
+        );
+      }
       let functions = shape.calls.iter().chain(&shape.constructs);
       types.extend(functions.map(|function| Type::Function(*function)));
     }
@@ -1015,8 +1019,17 @@ impl<'a> Symbols<'a> {
       && !matches!(source, Type::Any)
     {
       let mut targets = vec![(**plain).clone()];
-      targets.extend(self.parts(*scope).into_iter().map(Type::Object));
+      targets.extend(self.part_types(*scope));
       return self.match_intersection(source, targets, is_whole, found);
+    }
+    // Each part of an intersection of objects tells something on its own.
+    if let Type::Object(scope) = target
+      && self.is_intersection(*scope)
+    {
+      for part in self.part_types(*scope) {
+        self.match_types(Some(source), &part, false, found);
+      }
+      return Some(());
     }
     if matches!(source, Type::Union(_)) || *source == Type::boolean() {
       let is_alternative = std::mem::replace(&mut found.is_alternative, true);
@@ -1167,10 +1180,10 @@ impl<'a> Symbols<'a> {
     let is_naked = |found: &Candidates, ty: &Type| matches!(ty, Type::Parameter(name) if found.names.contains(name));
     // The parts of `"a" & { .. }` also count one by one.
     let parts = targets.into_iter().flat_map(|ty| match ty {
-      Type::Branded(plain, scope) => {
-        let objects = self.parts(scope).into_iter().map(Type::Object);
-        std::iter::once((*plain).clone()).chain(objects).collect()
-      }
+      Type::Branded(plain, scope) => std::iter::once((*plain).clone())
+        .chain(self.part_types(scope))
+        .collect(),
+      Type::Object(scope) => self.part_types(scope),
       ty => vec![ty],
     });
     let mut targets: Vec<_> = parts.collect();
@@ -1487,7 +1500,8 @@ impl<'a> Symbols<'a> {
     }
     let mut results = vec![];
     for index in 0..from.count() {
-      let (from, to) = (from.at(index)??, to.at(index)??);
+      // `NoInfer<T>` is the same type as `T`.
+      let [from, to] = [from.at(index)??, to.at(index)??].map(|ty| self.without_barrier(ty));
       results.push(self.is_identical(&from, &to));
     }
     all(results)

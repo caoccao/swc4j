@@ -205,7 +205,7 @@ impl<'a> Symbols<'a> {
       }
       Expr::Class(class) => {
         let scope = self.new_scope();
-        self.class(block, scope, &class.class);
+        self.class(block, scope, class.ident.as_ref(), &class.class);
         Some(Type::Object(scope))
       }
       Expr::Cond(cond) => {
@@ -442,7 +442,7 @@ impl<'a> Symbols<'a> {
     if is_tuple {
       // A place for a list that can change also takes one with `as const`.
       let expected = expected.and_then(|ty| self.possible_types(ty));
-      let is_mutable = expected.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+      let is_mutable = expected.is_some_and(|ty| ty.members().iter().any(|ty| self.has_mutable_list(ty)));
       let ty = self.tuple(parts, context.is_constant && !is_mutable)?;
       if let Type::Object(scope) = &ty
         && let Some(shape) = self.inference.shapes.get_mut(scope)

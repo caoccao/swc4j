@@ -89,5 +89,6 @@ mod suspended;
 mod transform;
 
 pub(super) use helpers::{Helper, UsedHelpers};
+pub(super) use legacy_scopes::legacy_class_decorators;
 pub(super) use scan::is_lowered;
 pub(super) use transform::{Settings, transform};

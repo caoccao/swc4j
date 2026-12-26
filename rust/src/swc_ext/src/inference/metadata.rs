@@ -57,7 +57,7 @@ pub(crate) enum RuntimeType {
 
 impl RuntimeType {
   /// Whether a type parameter with this constraint has the same constructor. TypeScript ignores the other ones.
-  fn is_primitive(self) -> bool {
+  pub(super) fn is_primitive(self) -> bool {
     !matches!(self, Self::Array | Self::Function)
   }
 
@@ -87,7 +87,7 @@ pub(crate) enum NameKind {
 }
 
 /// The common result of the members of a union, or an object. A member without a value does not count.
-fn common(types: impl IntoIterator<Item = RuntimeType>) -> RuntimeType {
+pub(super) fn common(types: impl IntoIterator<Item = RuntimeType>) -> RuntimeType {
   let types: Vec<_> = types.into_iter().filter(|ty| *ty != RuntimeType::Never).collect();
   match types.as_slice() {
     [] => RuntimeType::Never,
@@ -101,7 +101,7 @@ impl<'a> Symbols<'a> {
   /// Declares the type parameters of a program with their constraints.
   pub(crate) fn add_type_params(&mut self, params: impl IntoIterator<Item = (Id, Option<&'a TsType>)>) {
     let params: Vec<_> = params.into_iter().collect();
-    self.inference.add_type_params(0, params.iter().cloned());
+    self.inference.add_all_type_params(params.iter().cloned());
     let constraints = params
       .into_iter()
       .filter_map(|(id, constraint)| Some((id, constraint?)));
@@ -336,7 +336,7 @@ impl<'a> Symbols<'a> {
     result
   }
 
-  fn runtime_members(&mut self, ty: &Type) -> Option<Vec<RuntimeType>> {
+  pub(super) fn runtime_members(&mut self, ty: &Type) -> Option<Vec<RuntimeType>> {
     let mut members = self.expand(ty);
     // The same array type counts once.
     while let [first, .., last] = members.as_slice()

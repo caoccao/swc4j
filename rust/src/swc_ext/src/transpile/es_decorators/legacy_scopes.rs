@@ -76,6 +76,17 @@ fn list_mut(call: &mut Expr) -> impl Iterator<Item = &mut Expr> {
   elems.map(|elem| &mut *elem.expr)
 }
 
+/// The decorators of a class whose decorators are calls already, without the ones that a helper creates.
+pub(in crate::transpile) fn legacy_class_decorators(class: &mut Class) -> impl Iterator<Item = &mut Expr> {
+  // Only the call for the class itself has no key.
+  let is_class = |decorator: &&mut Decorator| matches!(&*decorator.expr, Expr::Call(call) if call.args.len() == 2);
+  let decorator = class.decorators.last_mut().filter(is_class);
+  let list = decorator
+    .into_iter()
+    .flat_map(|decorator| list_mut(&mut decorator.expr));
+  list.filter(|decorator| helper_name(decorator).is_none())
+}
+
 /// Whether the decorators in a call use the name of the class. The metadata only reads it, and does that immediately.
 pub(super) fn use_name(call: &Expr, id: &Ident) -> bool {
   let mut decorators = list(call).filter(|expr| helper_name(expr) != Some("_ts_metadata"));

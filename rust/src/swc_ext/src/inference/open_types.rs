@@ -33,6 +33,7 @@ use super::annotations::without_parens;
 use super::calls::{InferredNames, uses_any};
 use super::declarations::{Comparison, Field, MappedKeys, Property, Relation, Shape, TypeName};
 use super::metadata::RuntimeType;
+use super::narrowing::FINAL;
 use super::relations::{all, any};
 use super::signatures::SignatureKind;
 use super::substitution::{Depths, WaitingType, WaitingValue};
@@ -101,6 +102,11 @@ pub(super) struct Marks {
 }
 
 impl Marks {
+  fn add(&mut self, is_unmeasurable: bool) {
+    self.is_unmeasurable |= is_unmeasurable;
+    self.is_unreliable |= !is_unmeasurable;
+  }
+
   pub fn or(self, other: Self) -> Self {
     Self {
       is_unmeasurable: self.is_unmeasurable || other.is_unmeasurable,
@@ -147,8 +153,12 @@ type ScopeKey = (usize, Vec<(Id, Option<Type>)>);
 pub(crate) struct OpenComparisons<'a> {
   /// The conditions that are being compared, by their addresses.
   conditions: Vec<usize>,
+  /// What the finished comparisons of the current declaration tell.
+  compared: HashMap<ComparedNodes, (Option<bool>, Marks)>,
   /// Whether types with type parameters keep them. Otherwise, they are unknown until the type parameters are known.
   pub is_active: bool,
+  /// Whether the current comparison has reached the limit for conditions in themselves.
+  is_limited: bool,
   /// Whether the current comparison depends on a declaration that is being measured.
   pub is_provisional: bool,
   /// The type parameters that have another type, too, in the first branches of conditions with these scopes.
@@ -164,6 +174,8 @@ pub(crate) struct OpenComparisons<'a> {
   root: usize,
   /// The scopes for the names after `infer`, by the scope and the address of their condition and the checked type.
   inferred: HashMap<(usize, usize, Option<Type>), usize>,
+  /// What the types that the program writes are.
+  forms: HashMap<NodeKey, Form<'a>>,
   /// The scopes by the scopes around them and the types of their type parameters.
   scopes: HashMap<ScopeKey, usize>,
   /// How many steps are left.
@@ -223,6 +235,80 @@ enum Node<'a> {
   Written(Place<'a>),
 }
 
+/// The same key for the same type, although the types that conditions select are made again and again.
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum NodeKey {
+  Known(Type),
+  /// A number that is a part of a type.
+  Number(usize),
+  /// The kind of the type and its parts.
+  Parts(u8, Vec<NodeKey>),
+  /// The scope and the address of a type, and the conditions around it.
+  Written(usize, usize, Option<Box<NodeKey>>),
+}
+
+/// Two types that a comparison is about. The result also depends on the relation, and whether the target is a part of an
+/// intersection.
+type ComparedNodes = (NodeKey, NodeKey, Relation, bool);
+
+impl Place<'_> {
+  fn key(&self) -> NodeKey {
+    let implied = self.implied.as_ref().map(|implied| Box::new(implied.key()));
+    NodeKey::Written(self.block, super::flow::address(self.ty), implied)
+  }
+}
+
+impl Implied<'_> {
+  fn key(&self) -> NodeKey {
+    let check = NodeKey::Number(super::flow::address(self.check));
+    let mut parts = vec![check, self.extends.key()];
+    parts.extend(self.outer.as_ref().map(|outer| outer.key()));
+    NodeKey::Parts(17, parts)
+  }
+}
+
+impl<'a> Node<'a> {
+  fn key(&self) -> NodeKey {
+    let list = |nodes: &[Self]| nodes.iter().map(Self::key).collect();
+    match self {
+      Self::Access(parts) => NodeKey::Parts(0, list(&**parts)),
+      Self::Both(nodes) => NodeKey::Parts(1, list(nodes)),
+      Self::Condition(condition) => match &**condition {
+        Condition::Awaited(check) => NodeKey::Parts(2, vec![check.key()]),
+        Condition::Flat(check, depth) => {
+          NodeKey::Parts(3, vec![check.key(), NodeKey::Number(depth.unsigned_abs().into())])
+        }
+        Condition::Result(check, SignatureKind::Call) => NodeKey::Parts(4, vec![check.key()]),
+        Condition::Result(check, SignatureKind::Construct) => NodeKey::Parts(5, vec![check.key()]),
+        Condition::Selected {
+          check,
+          extends,
+          is_extract,
+        } => NodeKey::Parts(6 + u8::from(*is_extract), vec![check.key(), extends.key()]),
+        Condition::Written(place, _) => NodeKey::Parts(8, vec![place.key()]),
+      },
+      Self::Either(nodes) => NodeKey::Parts(9, list(nodes)),
+      Self::Keys(node) => NodeKey::Parts(10, vec![node.key()]),
+      Self::Known(ty) => NodeKey::Known(ty.clone()),
+      Self::Mapped(mapped) => {
+        let flags = usize::from(mapped.is_renamed) * 3 + mapped.is_optional.map_or(0, |flag| 1 + usize::from(flag));
+        let mut parts = vec![NodeKey::Number(flags), mapped.keys.key()];
+        parts.push(match &mapped.value {
+          MappedValue::Member(node) => NodeKey::Parts(12, vec![node.key()]),
+          MappedValue::Same(node) => NodeKey::Parts(13, vec![node.key()]),
+          MappedValue::Written(block, ty) => NodeKey::Written(*block, super::flow::address(*ty), None),
+        });
+        parts.extend(mapped.source.as_ref().map(Self::key));
+        NodeKey::Parts(11, parts)
+      }
+      Self::Narrowed(nodes) => NodeKey::Parts(14, list(nodes)),
+      Self::Opaque => NodeKey::Parts(15, vec![]),
+      Self::Reduced(nodes) => NodeKey::Parts(16, list(nodes)),
+      Self::Written(place) => place.key(),
+    }
+  }
+}
+
 #[derive(Clone)]
 enum Condition<'a> {
   /// `Awaited<T>`.
@@ -241,6 +327,7 @@ enum Condition<'a> {
 }
 
 /// What a type is, apart from the names for it.
+#[derive(Clone)]
 enum Form<'a> {
   Access(Node<'a>, Node<'a>),
   /// `Uppercase<T>` and the like.
@@ -337,6 +424,8 @@ impl<'a> Symbols<'a> {
   pub(super) fn with_open_types<T>(&mut self, root: usize, compare: impl FnOnce(&mut Self) -> T) -> T {
     let open = &mut self.inference.open;
     if !open.is_active {
+      open.compared.clear();
+      open.forms.clear();
       open.work = MAX_WORK;
     }
     let outer = (
@@ -374,9 +463,7 @@ impl<'a> Symbols<'a> {
   /// Remember that the arguments of the current declaration do not tell everything about a type.
   pub(super) fn mark(&mut self, ty: &Type, is_unmeasurable: bool) {
     if self.parameters_of(ty).iter().any(Marker::is_one) {
-      let marks = &mut self.inference.open.marks;
-      marks.is_unmeasurable |= is_unmeasurable;
-      marks.is_unreliable |= !is_unmeasurable;
+      self.inference.open.marks.add(is_unmeasurable);
     }
   }
 
@@ -465,7 +552,12 @@ impl<'a> Symbols<'a> {
     let members = target.members().iter().map(|ty| match self.waited_value(ty) {
       Some(WaitingValue::Both(types)) => {
         let types = types.into_iter().map(|ty| self.without_barrier(ty));
-        let (names, others): (Vec<_>, Vec<_>) = types.partition(|ty| matches!(ty, Type::Parameter(_)));
+        let (mut names, others): (Vec<_>, Vec<_>) = types.partition(|ty| matches!(ty, Type::Parameter(_)));
+        // `T & NoInfer<T>` is the same place as `T`.
+        names.dedup();
+        if others.is_empty() && names.len() == 1 {
+          return names.pop();
+        }
         let limit = self.intersection(others.into_iter().map(Some))?;
         let is_object = matches!(
           limit,
@@ -503,9 +595,15 @@ impl<'a> Symbols<'a> {
         let mut targets = TARGETS.iter();
         let is_member =
           |types: &mut OpenTypes<'_, 'a>, target: Target| types.related(&node, &Node::Known(target.ty())) == Some(true);
-        targets
-          .find(|(target, _)| is_member(&mut types, *target))
-          .map(|(_, ty)| *ty)
+        if let Some((_, ty)) = targets.find(|(target, _)| is_member(&mut types, *target)) {
+          return Some(*ty);
+        }
+        // Only the parts of a type such as `T[]` depend on the type parameters.
+        let known = match types.form(&node)? {
+          Form::Known(ty) => types.symbols.runtime_members(&ty)?,
+          _ => return None,
+        };
+        Some(super::metadata::common(known)).filter(|ty| !ty.is_primitive())
       })
     })
   }
@@ -530,7 +628,6 @@ impl<'a> OpenTypes<'_, 'a> {
   }
 
   fn form(&mut self, node: &Node<'a>) -> Option<Form<'a>> {
-    self.spend()?;
     self
       .symbols
       .nested(|symbols| Some(OpenTypes { symbols }.nested_form(node)))
@@ -539,17 +636,36 @@ impl<'a> OpenTypes<'_, 'a> {
   fn nested_form(&mut self, node: &Node<'a>) -> Form<'a> {
     match node {
       Node::Access(parts) => Form::Access(parts[0].clone(), parts[1].clone()),
-      Node::Both(nodes) => self.intersect(nodes.clone()),
+      Node::Both(nodes) => self.known_form(node, |types| types.intersect(nodes.clone())),
       Node::Condition(condition) => Form::Condition(condition.clone()),
       Node::Either(nodes) => Form::Either(nodes.clone()),
-      Node::Keys(node) => self.keys_of(node),
+      Node::Keys(object) => self.known_form(node, |types| types.keys_of(object)),
       Node::Known(ty) => self.form_of_type(ty),
       Node::Mapped(mapped) => Form::Mapped(mapped.clone()),
       Node::Narrowed(nodes) => Form::Narrowed(nodes.clone()),
       Node::Opaque => Form::Opaque,
       Node::Reduced(nodes) => Form::Both(nodes.clone()),
-      Node::Written(place) => self.form_of_place(place).unwrap_or(Form::Opaque),
+      Node::Written(place) => self.known_form(node, |types| types.form_of_place(place).unwrap_or(Form::Opaque)),
     }
+  }
+
+  /// The form of a type that takes some work. It is the same for all comparisons.
+  fn known_form(&mut self, node: &Node<'a>, read: impl FnOnce(&mut Self) -> Form<'a>) -> Form<'a> {
+    let key = node.key();
+    if let Some(form) = self.symbols.inference.open.forms.get(&key) {
+      return form.clone();
+    }
+    if self.spend().is_none() {
+      return Form::Opaque;
+    }
+    let relation = std::mem::take(&mut self.symbols.inference.relation);
+    let form = read(self);
+    self.symbols.inference.relation = relation;
+    let is_complete = self.symbols.inference.open.work > 0 && !self.symbols.inference.has_limits();
+    if is_complete && !matches!(form, Form::Opaque) {
+      self.symbols.inference.open.forms.insert(key, form.clone());
+    }
+    form
   }
 
   /// The type without another one that waits for the same annotation.
@@ -648,7 +764,7 @@ impl<'a> OpenTypes<'_, 'a> {
     match ty {
       TsType::TsConditionalType(conditional) => {
         let place = Place { ty, ..place.clone() };
-        Some(Form::Condition(Condition::Written(place, conditional).into()))
+        Some(self.resolved(Condition::Written(place, conditional)))
       }
       TsType::TsIndexedAccessType(access) => {
         let (object, key) = (part(&access.obj_type), part(&access.index_type));
@@ -729,9 +845,7 @@ impl<'a> OpenTypes<'_, 'a> {
         Some(ty) => self.form_of_type(&ty),
         None => Form::Opaque,
       },
-      Some(Form::Mapped(mapped)) if !self.is_generic(&mapped.keys) && !mapped.is_renamed => {
-        self.form(&mapped.keys).unwrap_or(Form::Opaque)
-      }
+      Some(Form::Mapped(mapped)) if !mapped.is_renamed => self.form(&mapped.keys).unwrap_or(Form::Opaque),
       Some(Form::Narrowed(nodes)) if self.is_top(&nodes[1]) => self.keys_of(&nodes[0]),
       None | Some(Form::Opaque) => Form::Opaque,
       _ => Form::Keys(node.clone()),
@@ -911,7 +1025,7 @@ impl<'a> OpenTypes<'_, 'a> {
       })))
     };
     match (name.sym.as_str(), args.as_slice()) {
-      ("Awaited", [ty]) => Some(Form::Condition(Condition::Awaited(ty.clone()).into())),
+      ("Awaited", [ty]) => Some(self.resolved(Condition::Awaited(ty.clone()))),
       (name @ ("Capitalize" | "Lowercase" | "Uncapitalize" | "Uppercase"), [ty]) => {
         let is_never = self.is_never(ty);
         Some(if is_never {
@@ -926,7 +1040,7 @@ impl<'a> OpenTypes<'_, 'a> {
           extends: extends.clone(),
           is_extract: name.sym == "Extract",
         };
-        Some(Form::Condition(condition.into()))
+        Some(self.resolved(condition))
       }
       ("FlatArray", [ty, depth]) => {
         let depth = self.known(depth)?;
@@ -934,7 +1048,7 @@ impl<'a> OpenTypes<'_, 'a> {
       }
       ("InstanceType", [ty]) => {
         let condition = Condition::Result(ty.clone(), SignatureKind::Construct);
-        Some(Form::Condition(condition.into()))
+        Some(self.resolved(condition))
       }
       ("NoInfer", [ty]) => Some(Form::Narrowed(vec![ty.clone(), Node::Known(Type::Unknown)])),
       ("NonNullable", [ty]) => {
@@ -943,7 +1057,7 @@ impl<'a> OpenTypes<'_, 'a> {
       }
       ("ReturnType", [ty]) => {
         let condition = Condition::Result(ty.clone(), SignatureKind::Call);
-        Some(Form::Condition(condition.into()))
+        Some(self.resolved(condition))
       }
       ("Omit", [ty, excluded]) => {
         let condition = Condition::Selected {
@@ -1012,24 +1126,22 @@ impl<'a> OpenTypes<'_, 'a> {
     // Each combination of the members of unions is a type of its own.
     let mut combinations: Vec<Vec<Node<'a>>> = vec![vec![]];
     for node in nodes {
-      let members = match self.form(&node) {
+      let (node, form) = match self.form(&node) {
         // An intersection keeps `NoInfer<T>`.
-        Some(Form::Narrowed(nodes)) if self.is_top(&nodes[1]) => vec![node],
-        Some(Form::Narrowed(nodes)) => {
+        Some(Form::Narrowed(nodes)) if !self.is_top(&nodes[1]) => {
           let form = self.intersect(nodes);
-          vec![self.node_of(form)]
+          (self.node_of(form.clone()), Some(form))
         }
+        form => (node, form),
+      };
+      let members = match form {
         Some(Form::Both(nodes)) => {
           combinations
             .iter_mut()
             .for_each(|combination| combination.extend(nodes.clone()));
           continue;
         }
-        Some(Form::Either(nodes)) => nodes,
-        Some(Form::Known(ty)) => {
-          let members = self.symbols.expand(&ty);
-          members.into_iter().map(Node::Known).collect()
-        }
+        Some(Form::Either(_) | Form::Known(_)) => self.members(&node),
         _ => vec![node],
       };
       let extended = combinations.iter().flat_map(|combination| {
@@ -1087,7 +1199,10 @@ impl<'a> OpenTypes<'_, 'a> {
       Form::Both(nodes) | Form::Narrowed(nodes) => {
         let types = nodes.iter().map(|node| self.type_of_node(node));
         let types = types.collect::<Option<Vec<_>>>()?;
-        Some(self.symbols.waiting_value(WaitingValue::Both(types)))
+        Some(self.symbols.waiting_value(match (form, types.as_slice()) {
+          (Form::Narrowed(_), [ty, limit]) => WaitingValue::Intersection(ty.clone(), limit.clone()),
+          _ => WaitingValue::Both(types),
+        }))
       }
       Form::Condition(condition) => match &**condition {
         Condition::Written(place, _) => self.type_of_node(&Node::Written(place.clone())),
@@ -1312,7 +1427,10 @@ impl<'a> OpenTypes<'_, 'a> {
         let types: Vec<_> = types.iter().map(|ty| self.member(ty, key)).collect();
         return Type::union(types);
       }
-      _ => return self.symbols.accessed_type(object, key),
+      _ => {
+        let ty = self.symbols.accessed_type(object, key);
+        return ty.filter(|ty| *ty != Type::Other);
+      }
     };
     let object = &Type::Object(*scope);
     if let Type::Literal(value, _) = key
@@ -1734,7 +1852,29 @@ impl<'a> OpenTypes<'_, 'a> {
     self.is_generic(&self.written(place.block, types[1]))
   }
 
-  /// The type that a condition selects, if it does not depend on a type parameter.
+  /// The type that a condition selects, or the condition itself if it depends on a type parameter. TypeScript decides this as
+  /// soon as it reads the type.
+  fn resolved(&mut self, condition: Condition<'a>) -> Form<'a> {
+    let condition = Rc::new(condition);
+    let check = self.check(&condition);
+    let is_open = matches!(
+      self.form(&check),
+      None
+        | Some(
+          Form::Access(..) | Form::Condition(_) | Form::Keys(_) | Form::Narrowed(_) | Form::Opaque | Form::Parameter(_)
+        )
+    );
+    if is_open {
+      return Form::Condition(condition);
+    }
+    let node = self.settled(Node::Condition(condition.clone()));
+    match node {
+      Node::Condition(_) => Form::Condition(condition),
+      Node::Either(nodes) => self.unite(nodes),
+      node => self.form(&node).unwrap_or(Form::Opaque),
+    }
+  }
+
   fn settled(&mut self, node: Node<'a>) -> Node<'a> {
     let Some(Form::Condition(condition)) = self.form(&node) else {
       return node;
@@ -1794,6 +1934,9 @@ impl<'a> OpenTypes<'_, 'a> {
 
   /// Whether two types are the same one for TypeScript.
   fn is_same(&mut self, first: &Node<'a>, second: &Node<'a>) -> Option<bool> {
+    if first.key() == second.key() && !matches!(first, Node::Opaque) {
+      return Some(true);
+    }
     self.spend()?;
     let (first_form, second_form) = (self.form(first)?, self.form(second)?);
     let mut pairs = |firsts: &[Node<'a>], seconds: &[Node<'a>]| {
@@ -2027,9 +2170,31 @@ impl<'a> OpenTypes<'_, 'a> {
   /// Whether a value of the first type is one of the second type for all type parameters.
   fn related(&mut self, source: &Node<'a>, target: &Node<'a>) -> Option<bool> {
     self.spend()?;
-    self
+    let inference = &mut self.symbols.inference;
+    let key = (source.key(), target.key(), inference.relation, inference.is_target_part);
+    if let Some((result, marks)) = inference.open.compared.get(&key) {
+      inference.open.marks = inference.open.marks.or(*marks);
+      return *result;
+    }
+    let outer = std::mem::take(&mut inference.open.marks);
+    let is_limited = std::mem::take(&mut inference.open.is_limited);
+    let is_provisional = std::mem::take(&mut inference.open.is_provisional);
+    let assumed = std::mem::replace(&mut inference.assumed, FINAL);
+    let result = self
       .symbols
-      .nested(|symbols| OpenTypes { symbols }.nested_related(source, target))
+      .nested(|symbols| OpenTypes { symbols }.nested_related(source, target));
+    let inference = &mut self.symbols.inference;
+    let is_final = inference.assumed == FINAL && !inference.has_limits();
+    let open = &mut inference.open;
+    // A result that relies on an unfinished comparison can still change.
+    if is_final && !open.is_limited && !open.is_provisional && open.work > 0 {
+      open.compared.insert(key, (result, open.marks));
+    }
+    open.marks = open.marks.or(outer);
+    open.is_limited |= is_limited;
+    open.is_provisional |= is_provisional;
+    inference.assumed = inference.assumed.min(assumed);
+    result
   }
 
   fn nested_related(&mut self, source: &Node<'a>, target: &Node<'a>) -> Option<bool> {
@@ -2600,6 +2765,7 @@ impl<'a> OpenTypes<'_, 'a> {
         };
         let conditions = &self.symbols.inference.open.conditions;
         if conditions.iter().filter(|other| **other == address).count() >= MAX_CONDITIONS {
+          self.symbols.inference.open.is_limited = true;
           return true;
         }
         self.symbols.inference.open.conditions.push(address);
@@ -2680,9 +2846,40 @@ impl<'a> OpenTypes<'_, 'a> {
 
   /// Remember that the arguments of the current declaration do not tell everything about a type.
   fn mark(&mut self, node: &Node<'a>, is_unmeasurable: bool) {
-    if let Some(ty) = self.type_of_node(node) {
-      self.symbols.mark(&ty, is_unmeasurable);
+    if self.has_marker(node) {
+      self.symbols.inference.open.marks.add(is_unmeasurable);
     }
+  }
+
+  /// Whether a type depends on the type parameter whose variance is not known yet.
+  fn has_marker(&mut self, node: &Node<'a>) -> bool {
+    if let Some(ty) = self.type_of_node(node) {
+      return self.symbols.parameters_of(&ty).iter().any(Marker::is_one);
+    }
+    let parts = match self.form(node) {
+      Some(Form::Access(object, key)) => vec![object, key],
+      Some(Form::Both(nodes) | Form::Either(nodes) | Form::Narrowed(nodes) | Form::Text(_, nodes)) => nodes,
+      Some(Form::Case(_, node) | Form::Keys(node)) => vec![node],
+      Some(Form::Condition(condition)) => {
+        let branches = self.branches(&condition, Inferred::Names(None));
+        let parts = [self.check(&condition), self.extends(&condition)];
+        parts.into_iter().chain(branches).collect()
+      }
+      Some(Form::Mapped(mapped)) => {
+        let value = match &mapped.value {
+          MappedValue::Member(node) | MappedValue::Same(node) => Some(node.clone()),
+          MappedValue::Written(..) => None,
+        };
+        [mapped.keys.clone()].into_iter().chain(value).collect()
+      }
+      Some(Form::Known(_) | Form::Opaque | Form::Parameter(_)) | None => vec![],
+    };
+    parts.iter().any(|node| {
+      self
+        .symbols
+        .nested(|symbols| OpenTypes { symbols }.has_marker(node).then_some(()))
+        .is_some()
+    })
   }
 
   /// The type with another one for all of its type parameters.
@@ -2710,7 +2907,19 @@ impl<'a> OpenTypes<'_, 'a> {
         let is_same = matches!(&variables, [Some(first), Some(second)] if first == second);
         is_same || ty.eq_ignore_span(check) && !makes_type(ty)
       }
-      (Condition::Selected { .. }, _) => true,
+      // Next to a condition, the limit for the selected type makes another type of it.
+      (
+        Condition::Selected {
+          check,
+          extends,
+          is_extract,
+        },
+        _,
+      ) => {
+        !is_extract
+          || matches!(self.form(check), Some(Form::Access(..) | Form::Parameter(_)))
+          || self.related_as(Relation::Restrictive, check, extends) == Some(true)
+      }
       _ => false,
     }
   }

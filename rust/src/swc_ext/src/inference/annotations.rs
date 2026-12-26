@@ -240,6 +240,17 @@ impl<'a> Symbols<'a> {
       }
       TsType::TsTypeOperator(operator) => match operator.op {
         TsTypeOperatorOp::KeyOf => {
+          // Next to a type parameter, the keys of each part count, also if no object can have all parts.
+          if let TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(intersection)) =
+            without_parens(&operator.type_ann)
+            && intersection.types.iter().any(|ty| self.is_type_argument(block, ty))
+          {
+            let keys = intersection.types.iter().map(|ty| {
+              let ty = self.type_of(block, ty)?;
+              self.keys_of(&ty)
+            });
+            return Type::union(keys.collect::<Vec<_>>());
+          }
           let ty = self.type_of(block, &operator.type_ann)?;
           self.keys_of(&ty)
         }
@@ -277,6 +288,9 @@ impl<'a> Symbols<'a> {
         }
       }
       TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(intersection)) => {
+        if let Some(name) = self.object_parameter_of(block, &intersection.types) {
+          return self.type_argument(block, &name).flatten();
+        }
         // TypeScript reduces `T & any` in the declaration, whatever the type argument is.
         let is_any = |ty: &TsType| matches!(without_parens(ty), TsType::TsKeywordType(ty) if ty.kind == TsKeywordTypeKind::TsAnyKeyword);
         let is_parameter =
@@ -745,6 +759,37 @@ impl<'a> Symbols<'a> {
       Type::Object(class) => self.class_instance(block, class, args),
       _ => None,
     }
+  }
+
+  /// The type parameter in `T & object` if its constraint already says that it is an object. TypeScript forgets the other type
+  /// before it knows the type argument.
+  fn object_parameter_of(&mut self, block: usize, types: &'a [Box<TsType>]) -> Option<Id> {
+    let [first, second] = types else { return None };
+    let is_object = |ty: &TsType| matches!(without_parens(ty), TsType::TsKeywordType(ty) if ty.kind == TsKeywordTypeKind::TsObjectKeyword);
+    let ty = match (is_object(first), is_object(second)) {
+      (false, true) => first,
+      (true, false) => second,
+      _ => return None,
+    };
+    let name = type_name(ty)?;
+    self.type_argument(block, &name)?;
+    let constraint = self.constraint_or_unknown(&name)?;
+    // Only `object` itself is simple enough. TypeScript keeps both types next to a constraint such as `{ x: number }`.
+    (constraint == Type::NonPrimitive).then_some(name)
+  }
+
+  /// Whether each value of a type is an object.
+  pub(super) fn has_only_objects(&mut self, ty: &Type) -> bool {
+    let mut types = ty.members().iter();
+    types.all(|ty| {
+      *ty == Type::NonPrimitive || self.is_related(Relation::StrictSubtype, ty, &Type::NonPrimitive) == Some(true)
+    })
+  }
+
+  /// Whether a type is the name of a type parameter with a type argument.
+  fn is_type_argument(&self, block: usize, ty: &TsType) -> bool {
+    let name = type_name(without_parens(ty));
+    name.is_some_and(|name| self.type_argument(block, &name).is_some())
   }
 
   pub(super) fn instance(&mut self, class: usize, args: Vec<Option<Type>>) -> Option<Type> {
@@ -1972,6 +2017,11 @@ impl<'a> Symbols<'a> {
           object = Type::Object(self.object_of(&object)?);
         }
         let is_homomorphic = matches!(name, "Partial" | "Readonly" | "Required");
+        if name == "Omit" || name == "Pick" {
+          let selected = args.get(1).cloned().flatten();
+          let selected = selected.filter(|ty| name == "Omit" || !ty.is_any())?;
+          return self.picked_type(&object, &selected, name == "Pick");
+        }
         let scope = match object.clone() {
           Type::Object(scope) => scope,
           // A function has no properties of its own.
@@ -2015,11 +2065,6 @@ impl<'a> Symbols<'a> {
           }
           ty => self.object_of(&ty)?,
         };
-        if name == "Omit" || name == "Pick" {
-          let selected = args.get(1).cloned().flatten();
-          let selected = selected.filter(|ty| name == "Omit" || !ty.is_any())?;
-          return self.picked_type(scope, &selected, name == "Pick");
-        }
         let is_optional = match name {
           "Partial" => Some(true),
           "Required" => Some(false),
@@ -2180,13 +2225,25 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type `Pick<T, K>` for an object, or `Omit<T, K>`.
-  fn picked_type(&mut self, scope: usize, selected: &Type, is_picked: bool) -> Option<Type> {
-    if self.inference.shapes.get(&scope)?.is_list() {
-      return None;
-    }
+  fn picked_type(&mut self, object: &Type, selected: &Type, is_picked: bool) -> Option<Type> {
+    let scope = match object {
+      Type::Any | Type::Branded(..) | Type::Unknown | Type::Union(_) => None,
+      // No object can have all of these types, so this is `never`.
+      Type::Object(scope)
+        if let parts = self.parts(*scope)
+          && self.has_conflict(&parts) == Some(true) =>
+      {
+        return self.picked_type(&Type::never(), selected, is_picked);
+      }
+      Type::Object(scope) => Some(*scope),
+      // A function has no properties of its own.
+      Type::Function(_) | Type::Method(..) => Some(self.empty_object()),
+      object => Some(self.object_of(object)?),
+    };
+    let object = scope.map_or_else(|| object.clone(), Type::Object);
     let mut keys = self.expand(selected);
     if !is_picked {
-      let all = self.keys_type(&Type::Object(scope))?;
+      let all = self.keys_type(&object)?;
       keys = vec![];
       for key in self.expand(&all) {
         if key.is_any() && !selected.is_any() {
@@ -2206,21 +2263,32 @@ impl<'a> Symbols<'a> {
       ..Shape::object()
     };
     for key in keys {
-      let field = match &key {
-        Type::Literal(value, _) => Field::Property(scope, value.name()?, None),
-        Type::Number | Type::String | Type::Symbol | Type::Template(_) => {
-          Field::Known(self.indexed_type(&Type::Object(scope), &key))
-        }
-        Type::Unique(symbol) => Field::Property(scope, symbol.name(), None),
+      let name = match &key {
+        Type::Literal(value, _) => Some(value.name()?),
+        Type::Number | Type::String | Type::Symbol | Type::Template(_) => None,
+        Type::Unique(symbol) => Some(symbol.name()),
         _ => return None,
       };
+      let field = match (scope, name) {
+        (Some(scope), Some(name)) => Field::Property(scope, name, None),
+        (Some(_), None) => Field::Known(self.indexed_type(&object, &key)),
+        (None, _) => Field::Known(self.accessed_type(&object, &key)),
+      };
       if let Some(name) = shape.insert_key(&key, field)?
-        && self.is_optional(scope, &name)
+        && self.has_optional_member(&object, &name)
       {
         shape.optionals.insert(name);
       }
     }
     Some(self.shape(shape))
+  }
+
+  /// Whether a member of an object is optional. The one of a union is optional if any of its types has it like that.
+  fn has_optional_member(&mut self, object: &Type, name: &Atom) -> bool {
+    object.members().iter().any(|ty| {
+      let scope = self.object_of(ty);
+      scope.is_some_and(|scope| self.is_optional(scope, name))
+    })
   }
 
   /// Whether an object has something that a mapped type leaves out: signatures and members that not all code can use. The

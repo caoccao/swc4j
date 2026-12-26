@@ -362,6 +362,9 @@ impl<'a> Symbols<'a> {
         };
         if let Some(value) = value {
           symbols.is_related(Relation::Assignable, &value, &expected);
+          if symbols.has_readonly_part(&value, &expected) {
+            symbols.mark_elements(&value);
+          }
         }
       }
       if let Some(param) = applied
@@ -700,13 +703,14 @@ impl<'a> Symbols<'a> {
             Part::Element(Element::new(ElementKind::Required, Type::union(accepted)))
           }
           Argument::Expr(expr) => {
-            let expected = self.expected_of_list(&lists, index, length);
+            let expected = self.context_of_list(&lists, index, length);
             if site.is_overload {
               self.ask_places(site.block, expr, expected.as_ref(), &[], !skips);
             }
             let ty = self.argument_value(site.block, expr, Some(expected.clone()));
             let ty = match (ty, expected) {
-              (Some(ty), Some(expected)) if self.is_literal_of(&ty, &expected) => Some(ty.fix()),
+              // Next to any primitive type, a literal keeps its own type.
+              (Some(ty), Some(expected)) if self.has_primitive_part(&expected)? => Some(ty.fix()),
               (ty, Some(_)) => ty.map(Type::widen),
               (ty, None) => ty.filter(|ty| !ty.is_unit()),
             };
@@ -766,6 +770,27 @@ impl<'a> Symbols<'a> {
   /// The type that one of several lists has for the argument at a position. The number of the arguments tells whether it is one
   /// at the end of the list.
   pub(super) fn expected_of_list(&mut self, lists: &Type, index: usize, length: usize) -> Option<Type> {
+    let types = self.expected_types_of_list(lists, index, length)?;
+    if types.is_empty() {
+      return Some(Type::Unknown);
+    }
+    Type::union(types)
+  }
+
+  /// The same for the place of an argument, where `unknown` does not hide the types of the other lists.
+  pub(super) fn context_of_list(&mut self, lists: &Type, index: usize, length: usize) -> Option<Type> {
+    let mut types = self.expected_types_of_list(lists, index, length)?;
+    let is_unknown = |ty: &Option<Type>| *ty == Some(Type::Unknown);
+    if !types.iter().all(is_unknown) {
+      types.retain(|ty| !is_unknown(ty));
+    }
+    if types.is_empty() {
+      return Some(Type::Unknown);
+    }
+    Type::union(types)
+  }
+
+  fn expected_types_of_list(&mut self, lists: &Type, index: usize, length: usize) -> Option<Vec<Option<Type>>> {
     let mut types = vec![];
     for list in lists.members() {
       let elements = match list.plain() {
@@ -792,10 +817,7 @@ impl<'a> Symbols<'a> {
       };
       types.push(elements[position].ty.clone());
     }
-    if types.is_empty() {
-      return Some(Type::Unknown);
-    }
-    Type::union(types)
+    Some(types)
   }
 
   fn accepts_receiver(&mut self, site: &CallSite<'a>, expected: Option<Type>, relation: Relation) -> Option<bool> {
@@ -808,6 +830,10 @@ impl<'a> Symbols<'a> {
       CallReceiver::Unchecked(_) => return Some(true),
       CallReceiver::Void => Type::fixed(Literal::Void),
     };
+    if let (Type::Parameter(_), Type::Literal(..)) = (&expected, &receiver) {
+      // This is a type parameter of another function, which can stand for any type.
+      return Some(false);
+    }
     self.is_related(relation, &receiver, &expected)
   }
 
@@ -830,6 +856,9 @@ impl<'a> Symbols<'a> {
     if !self.is_related(relation, &value, expected)? {
       return Some(false);
     }
+    if self.has_readonly_part(&value, expected) {
+      self.mark_elements(&value);
+    }
     // Before the callbacks have their types, TypeScript does not look for other properties.
     if skips || !matches!(arg, Argument::Expr(_)) {
       return Some(true);
@@ -837,6 +866,37 @@ impl<'a> Symbols<'a> {
     self
       .has_excess(&value, expected, relation)
       .map(|has_excess| !has_excess)
+  }
+
+  /// Whether a type for an array is an intersection with a list of functions that is `readonly`. TypeScript then compares all
+  /// members of the array with the ones of the type, whose methods have other types.
+  fn has_readonly_part(&mut self, value: &Type, ty: &Type) -> bool {
+    if !value.members().iter().any(|ty| self.is_mutable_list(ty)) {
+      return false;
+    }
+    let mut parts = vec![];
+    for ty in ty.members() {
+      if let Type::Object(scope) = ty
+        && self.is_intersection(*scope)
+      {
+        parts.extend(self.parts(*scope));
+      }
+    }
+    parts.into_iter().any(|scope| {
+      let shape = self.inference.shapes.get(&scope);
+      if !shape.is_some_and(|shape| shape.is_list() && shape.is_readonly) {
+        return false;
+      }
+      let elements = self.list_elements(scope).unwrap_or_default();
+      let is_known = |ty: &Type| !ty.is_any() && !matches!(ty, Type::NonPrimitive | Type::Unknown);
+      elements
+        .iter()
+        .filter_map(|element| element.ty.as_ref())
+        .any(|ty| match ty {
+          Type::Object(scope) => !self.is_empty_object(*scope),
+          ty => is_known(ty),
+        })
+    })
   }
 
   /// TypeScript asks the place of a function only once what it says about the result, in the first overload that looks at the
@@ -1098,11 +1158,11 @@ impl<'a> Symbols<'a> {
 
   fn has_literal_parameter(&self, signature: &Signature) -> bool {
     let mut params = signature.params.iter();
-    params.any(|param| param.annotation.is_some_and(is_literal_annotation))
-      || signature
-        .parts
-        .iter()
-        .any(|part| self.has_literal_parameter(&self.inference.functions[*part]))
+    if signature.is_matched || signature.parts.is_empty() {
+      return params.any(|param| param.annotation.is_some_and(is_literal_annotation));
+    }
+    let mut parts = signature.parts.iter();
+    parts.any(|part| self.has_literal_parameter(&self.inference.functions[*part]))
   }
 
   /// The order in which TypeScript tries the overloads. The ones of the last declaration of an interface come first, and

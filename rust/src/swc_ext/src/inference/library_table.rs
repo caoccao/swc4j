@@ -300,7 +300,7 @@ ReadonlyArray<T>
   toLocaleString(a: string | string[], b?: Intl.NumberFormatOptions & Intl.DateTimeFormatOptions): string
   toString(): string
   values @iterator(): ArrayIterator<T>
-  @unscopables: { [n: number]: boolean | undefined }
+  @unscopables: { [K in keyof readonly any[]]?: boolean }
 
 Array<T>
   ~ findLast findLastIndex toReversed toSorted toSpliced with
@@ -342,7 +342,7 @@ Array<T>
   toLocaleString(a: string | string[], b?: Intl.NumberFormatOptions & Intl.DateTimeFormatOptions): string
   toString(): string
   values @iterator(): ArrayIterator<T>
-  @unscopables: { [n: number]: boolean | undefined }
+  @unscopables: { [K in keyof any[]]?: boolean }
 
 ArrayConstructor
   ~ fromAsync

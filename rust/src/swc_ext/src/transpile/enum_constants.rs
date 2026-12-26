@@ -21,30 +21,30 @@
 //!
 //! ```js
 //! (function(N) {
-//!   _constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 } });
+//!   _addEnums(N, { __proto__: null, E: { __proto__: null, A: 42 } });
 //!   N.v = 1;
 //! })(N || (N = {}));
-//! _withConstants(o, "E", "A").E.A;
+//! _enumOf(o, "E", "A").A;
 //! ```
 //!
-//! The function cannot get an object in the middle of an optional chain such as `x?.n.E.A`, which is a condition then.
+//! The function cannot get an object in the middle of an optional chain such as `x?.n.E.A`, which is a condition then. See
+//! `enum_constants.js` for the functions.
 
-use std::collections::HashSet;
-use std::mem;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
-use swc_common::sync::Lrc;
 use swc_common::util::take::Take;
-use swc_common::{DUMMY_SP, FileName, SourceMap, SyntaxContext};
+use swc_common::{DUMMY_SP, Span, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_parser::parse_file_as_script;
-use swc_ecma_utils::{DropSpan, ExprFactory};
+use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
-use super::names::{reserve, reserve_from};
+use super::DecoratorsTranspileOption;
+use super::constant_helpers::ConstantHelpers;
+use super::es_decorators::legacy_class_decorators;
 use super::namespaces::key_value;
-use super::optional_chains::{ChainNames, is_chain, part_before};
+use super::optional_chains::{asserted_value, is_chain, is_chain_in_parens, part_before, without_chain};
+use super::output_syntax::is_es_decorator;
 use super::var_decl_imports::guard_directive;
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::inference::skip_assertions;
@@ -53,14 +53,16 @@ use crate::possible_enums::HiddenEnums;
 use crate::symbols::{EnumConstants, written_name};
 use crate::type_only::is_instantiated_namespace_body;
 
-/// Substitute constant enum members before removing the aliases that qualify them.
+/// Substitute constant enum members before removing the aliases that qualify them. Returns the code that the bodies of
+/// ordinary enums have to start with, by the positions of their declarations.
 pub(super) fn inline_constants(
   module: &mut Module,
   constants: &EnumConstants,
   names: &mut HashSet<Atom>,
   unresolved: SyntaxContext,
+  decorators: &DecoratorsTranspileOption,
   source: &ParsedSourceInner,
-) -> Result<(), ParseDiagnosticsError> {
+) -> Result<HashMap<Span, Expr>, ParseDiagnosticsError> {
   if let Some(span) = constants.unresolved {
     return Err(ParseDiagnosticsError(vec![ParseDiagnostic::new(
       DiagnosticKind::Invalid("Cannot resolve const enum member".into()),
@@ -70,196 +72,64 @@ pub(super) fn inline_constants(
     )]));
   }
   let hidden = &constants.hidden;
-  let mut lookup = (!hidden.reads.is_empty()).then(|| Lookup {
-    chains: ChainNames {
-      has_link: false,
-      has_method: false,
-      link: reserve(names, "_link"),
-      method: reserve(names, "_methodOf"),
-    },
-    function: reserve(names, "_withConstants"),
-    has_key: false,
-    key: reserve(names, "_key"),
-    map: reserve(names, "_constants"),
+  let has_reads = !hidden.reads.is_empty();
+  let mut helpers = has_reads.then(|| {
+    let script = hidden.is_shared.then(|| &*source.text);
+    ConstantHelpers::new(names, unresolved, script)
   });
-  if !constants.literals.is_empty() || !constants.erased.is_empty() || lookup.is_some() {
-    let lookup = lookup.as_mut();
-    module.visit_mut_with(&mut Inliner { constants, lookup });
+  if !constants.literals.is_empty() || !constants.erased.is_empty() || has_reads {
+    let helpers = helpers.as_mut();
+    module.visit_mut_with(&mut Inliner { constants, helpers });
   }
-  if let Some(lookup) = lookup {
-    let (values, shared) = shared_values(hidden, names);
-    let global = |name: &str| global_value(name, names, unresolved);
-    let mut added = lookup.declarations(hidden.is_shared, global("WeakMap"), global("Reflect"));
-    added.extend(shared);
-    let mut hidden = HiddenMembers {
-      enums: hidden,
-      map: Ident::new_no_ctxt(lookup.map, DUMMY_SP).into(),
-      values,
-    };
-    module.visit_mut_with(&mut DerivedClasses(&hidden));
-    hidden.add_to(&mut module.body);
-    insert_first(&mut module.body, added);
-  }
-  Ok(())
-}
-
-/// The names of the function that looks for the constants of an object, of the map with them, and of the variable for a key
-/// that the code must not calculate twice.
-struct Lookup {
-  chains: ChainNames,
-  function: Atom,
-  has_key: bool,
-  key: Atom,
-  map: Atom,
-}
-
-static FUNCTIONS: LazyLock<Vec<FnDecl>> = LazyLock::new(|| {
-  let source_map = Lrc::new(SourceMap::default());
-  let name = FileName::Custom("enum_constants.js".into()).into();
-  let file = source_map.new_source_file(name, include_str!("enum_constants.js"));
-  let script = parse_file_as_script(&file, Default::default(), EsVersion::latest(), None, &mut vec![]);
-  let functions = script.map(|script| script.body).unwrap_or_default().into_iter();
-  let functions = functions.filter_map(|stmt| match stmt {
-    Stmt::Decl(Decl::Fn(mut function)) => {
-      function.visit_mut_with(&mut DropSpan);
-      Some(function)
-    }
-    _ => None,
-  });
-  functions.collect()
-});
-
-impl Lookup {
-  /// The map, which the scripts of a program share if they have the same name for it, and the functions.
-  fn declarations(&self, is_shared: bool, weak_map: Expr, reflect: Expr) -> Vec<ModuleItem> {
-    let variable = |name: &Atom, init: Option<Expr>| VarDeclarator {
-      span: DUMMY_SP,
-      name: Ident::new_no_ctxt(name.clone(), DUMMY_SP).into(),
-      init: init.map(Box::new),
-      definite: false,
-    };
-    let mut map = Expr::from(NewExpr {
-      callee: Box::new(weak_map),
-      args: Some(vec![]),
-      ..Default::default()
-    });
-    if is_shared {
-      let known = Ident::new_no_ctxt(self.map.clone(), DUMMY_SP);
-      map = known.make_bin(BinaryOp::NullishCoalescing, map);
-    }
-    let mut variables = vec![variable(&self.map, Some(map))];
-    if self.has_key {
-      variables.push(variable(&self.key, None));
-    }
-    if self.chains.has_link {
-      variables.push(variable(&self.chains.link, None));
-    }
-    let variables = Decl::Var(Box::new(VarDecl {
-      kind: VarDeclKind::Var,
-      decls: variables,
-      ..Default::default()
-    }));
-    let is_used = |function: &&FnDecl| &*function.ident.sym != "_methodOf" || self.chains.has_method;
-    let functions = FUNCTIONS.iter().filter(is_used).cloned().map(|mut function| {
-      let lookup = self;
-      let reflect = &reflect;
-      function.visit_mut_with(&mut LookupNames { lookup, reflect });
-      Decl::Fn(function)
-    });
-    let declarations = std::iter::once(variables).chain(functions);
-    declarations.map(|decl| Stmt::Decl(decl).into()).collect()
-  }
-
-  /// `_withConstants(o, "E", "A").E` for `o.E`, or `_withConstants(o, _key = f(), "A")[_key]` for `o[f()]`.
-  fn look_for(&mut self, member: &mut MemberExpr, enum_member: &Atom) {
-    let name = match (written_name(&member.prop), &mut member.prop) {
-      (Some(name), _) => Str::from(name).into(),
-      (None, MemberProp::Computed(key)) if is_simple(&key.expr) => (*key.expr).clone(),
-      (None, MemberProp::Computed(key)) => {
-        self.has_key = true;
-        let variable = Ident::new_no_ctxt(self.key.clone(), DUMMY_SP);
-        let value = std::mem::replace(&mut key.expr, variable.clone().into());
-        value.make_assign_to(AssignOp::Assign, variable.into())
-      }
-      (None, _) => return,
-    };
-    let args = vec![
-      member.obj.take().as_arg(),
-      name.as_arg(),
-      Str::from(enum_member.clone()).as_arg(),
-    ];
-    let function = Ident::new_no_ctxt(self.function.clone(), DUMMY_SP);
-    member.obj = function.as_call(DUMMY_SP, args).into();
-  }
-}
-
-/// Whether an expression is only a name, which code can read twice.
-fn is_simple(expr: &Expr) -> bool {
-  skip_assertions(expr).is_ident()
-}
-
-/// Puts the names of a file into the functions.
-struct LookupNames<'a> {
-  lookup: &'a Lookup,
-  reflect: &'a Expr,
-}
-
-impl VisitMut for LookupNames<'_> {
-  noop_visit_mut_type!();
-
-  fn visit_mut_expr(&mut self, expr: &mut Expr) {
-    if matches!(expr, Expr::Ident(id) if &*id.sym == "Reflect") {
-      *expr = self.reflect.clone();
-    } else {
-      expr.visit_mut_children_with(self);
-    }
-  }
-
-  fn visit_mut_ident(&mut self, id: &mut Ident) {
-    match &*id.sym {
-      "_constants" => id.sym = self.lookup.map.clone(),
-      "_methodOf" => id.sym = self.lookup.chains.method.clone(),
-      "_withConstants" => id.sym = self.lookup.function.clone(),
-      _ => {}
-    }
-  }
-}
-
-/// A global value, also if the program has something else with its name.
-fn global_value(name: &str, names: &HashSet<Atom>, unresolved: SyntaxContext) -> Expr {
-  let is_free = |name: &str| !names.contains(&Atom::from(name));
-  let global = |name: &str| Ident::new(name.into(), DUMMY_SP, unresolved);
-  if !is_free(name) && is_free("globalThis") {
-    global("globalThis").make_member(name.into()).into()
-  } else {
-    global(name).into()
-  }
+  let Some(mut helpers) = helpers else {
+    return Ok(HashMap::new());
+  };
+  let (values, shared) = shared_values(hidden, &mut helpers, names);
+  let mut members = HiddenMembers {
+    entries: HashMap::new(),
+    enums: hidden,
+    helpers: &mut helpers,
+    is_legacy: matches!(decorators, DecoratorsTranspileOption::LegacyTypeScript { .. }),
+    text: &source.text,
+    values,
+  };
+  module.visit_mut_with(&mut DerivedClasses(&mut members));
+  members.add_to(&mut module.body);
+  let entries = members.entries;
+  let mut added = helpers.declarations(names, unresolved);
+  added.extend(shared);
+  insert_first(&mut module.body, added);
+  Ok(entries)
 }
 
 /// The values of each enum, and the variables for the ones that several places use.
-fn shared_values(enums: &HiddenEnums, names: &mut HashSet<Atom>) -> (Vec<Expr>, Vec<ModuleItem>) {
+fn shared_values(
+  enums: &HiddenEnums,
+  helpers: &mut ConstantHelpers,
+  names: &mut HashSet<Atom>,
+) -> (Vec<Expr>, Vec<ModuleItem>) {
   let mut uses = vec![0; enums.values.len()];
   for (_, values) in enums.owners.values().flatten() {
     uses[*values] += 1;
   }
-  let mut next = 0;
-  let mut declarations = vec![];
-  let values = enums.values.iter().zip(uses).map(|(members, uses)| {
-    let object = Expr::from(plain_object(members.iter().cloned()));
-    if uses < 2 {
-      return object;
-    }
-    let name = Ident::new_no_ctxt(reserve_from(names, "_enum", &mut next), DUMMY_SP);
-    let decl = object.into_var_decl(VarDeclKind::Var, name.clone().into());
-    declarations.push(Stmt::Decl(decl.into()).into());
-    name.into()
-  });
-  (values.collect(), declarations)
+  let values = enums
+    .values
+    .iter()
+    .map(|members| Expr::from(plain_object(members.iter().cloned())));
+  let mut values: Vec<_> = values.collect();
+  let is_shared = |index: &usize| uses[*index] > 1;
+  let indexes: Vec<_> = (0..values.len()).filter(is_shared).collect();
+  let shared = indexes.iter().map(|index| values[*index].take()).collect();
+  let (shared, declarations) = helpers.share(shared, names);
+  for (index, name) in indexes.into_iter().zip(shared) {
+    values[index] = name;
+  }
+  (values, declarations)
 }
 
 struct Inliner<'a> {
   constants: &'a EnumConstants,
-  lookup: Option<&'a mut Lookup>,
+  helpers: Option<&'a mut ConstantHelpers>,
 }
 
 fn member_of(expr: &Expr) -> Option<&MemberExpr> {
@@ -270,137 +140,143 @@ fn member_of(expr: &Expr) -> Option<&MemberExpr> {
   }
 }
 
-/// Whether the function can get the object of a member and its key where the member is. In the middle of a chain, this needs a
-/// value that can also be missing.
-fn is_readable(expr: &Expr) -> bool {
-  let Some(member) = member_of(expr) else { return true };
-  let is_optional = expr.as_opt_chain().is_some_and(|chain| chain.optional);
-  let has_simple_key = match &member.prop {
-    MemberProp::Computed(key) => written_name(&member.prop).is_some() || is_simple(&key.expr),
-    _ => true,
-  };
-  if is_optional {
-    has_simple_key
-  } else {
-    !is_chain(&member.obj)
-  }
-}
-
 impl Inliner<'_> {
-  /// Whether a chain has a constant that needs a condition for the parts before it.
+  /// Replaces the constants in a chain. The members after one are ordinary members then, unless they are optional.
+  fn inline(&self, expr: &mut Expr) {
+    if let Some(value) = member_of(expr).and_then(|member| self.constants.literals.get(&member.span)) {
+      *expr = value.clone();
+      return;
+    }
+    match expr {
+      Expr::OptChain(chain) => {
+        let before = part_before(&mut chain.base);
+        self.inline(before);
+        if !chain.optional && !is_chain(before) {
+          *expr = without_chain(chain);
+        }
+      }
+      Expr::TsNonNull(assertion) => self.inline(&mut assertion.expr),
+      _ => {}
+    }
+  }
+
+  /// Whether a chain reads an enum that needs a condition for the parts before it.
   fn needs_condition(&self, expr: &Expr) -> bool {
     match expr {
       Expr::OptChain(chain) => {
         let is_read = |member: &MemberExpr| self.constants.hidden.reads.contains_key(&member.span);
-        if chain.base.as_member().is_some_and(is_read) && !is_readable(expr) {
-          return true;
-        }
-        self.needs_condition(match &*chain.base {
-          OptChainBase::Call(call) => &call.callee,
-          OptChainBase::Member(member) => &member.obj,
-        })
+        chain.base.as_member().is_some_and(is_read)
+          || self.needs_condition(match &*chain.base {
+            OptChainBase::Call(call) => &call.callee,
+            OptChainBase::Member(member) => &member.obj,
+          })
       }
       Expr::TsNonNull(assertion) => self.needs_condition(&assertion.expr),
       _ => false,
     }
   }
 
-  /// Visit a chain whose value has to stay the one of a chain, e.g. in `delete x?.n.v` and `(x?.n.m)()`.
+  /// Visit the parts of a chain that is complete.
   fn visit_chain(&mut self, expr: &mut Expr) {
     match expr {
-      Expr::OptChain(chain) => {
-        match &mut *chain.base {
-          OptChainBase::Call(call) => call.args.visit_mut_with(self),
-          OptChainBase::Member(member) => member.prop.visit_mut_with(self),
+      Expr::OptChain(chain) => match &mut *chain.base {
+        OptChainBase::Call(call) => {
+          call.args.visit_mut_with(self);
+          self.visit_callee(&mut call.callee);
         }
-        self.visit_chain(part_before(&mut chain.base));
-      }
-      expr => match asserted_value(expr) {
-        Some(value) => self.visit_chain(value),
-        None => expr.visit_mut_with(self),
+        OptChainBase::Member(member) => {
+          member.prop.visit_mut_with(self);
+          self.visit_chain(&mut member.obj);
+        }
       },
+      Expr::TsNonNull(assertion) => self.visit_chain(&mut assertion.expr),
+      _ => expr.visit_mut_with(self),
     }
   }
-}
 
-/// The value in parentheses or with an assertion.
-fn asserted_value(expr: &mut Expr) -> Option<&mut Box<Expr>> {
-  match expr {
-    Expr::Paren(ParenExpr { expr, .. })
-    | Expr::TsAs(TsAsExpr { expr, .. })
-    | Expr::TsConstAssertion(TsConstAssertion { expr, .. })
-    | Expr::TsNonNull(TsNonNullExpr { expr, .. })
-    | Expr::TsSatisfies(TsSatisfiesExpr { expr, .. })
-    | Expr::TsTypeAssertion(TsTypeAssertion { expr, .. }) => Some(expr),
-    _ => None,
+  /// Visit the part of a call before its arguments. Even in parentheses, the end of a chain knows its object.
+  fn visit_callee(&mut self, callee: &mut Expr) {
+    if is_chain(callee) {
+      return self.visit_chain(callee);
+    }
+    if is_chain_in_parens(callee)
+      && self.needs_condition(skip_assertions(callee))
+      && let Some(helpers) = self.helpers.as_deref_mut()
+    {
+      helpers.bind(callee);
+    }
+    callee.visit_mut_with(self);
   }
-}
 
-/// Whether an expression is only a chain in parentheses.
-fn is_chain_in_parens(expr: &Expr) -> bool {
-  matches!(expr, Expr::Paren(_)) && skip_assertions(expr).is_opt_chain()
+  /// `delete x?.n.E.A.v` is true without a value before the `?.`. Only the rest of the chain has something to delete.
+  fn split_delete(&mut self, expr: &mut Expr) -> bool {
+    let Expr::Unary(unary) = expr else { return false };
+    if unary.op != UnaryOp::Delete || !self.needs_condition(skip_assertions(&unary.arg)) {
+      return false;
+    }
+    while let Some(value) = asserted_value(&mut unary.arg) {
+      unary.arg = value.take();
+    }
+    let Some(helpers) = self.helpers.as_deref_mut() else {
+      return false;
+    };
+    let Some(rest) = helpers.split(&mut unary.arg) else {
+      return false;
+    };
+    *rest = UnaryExpr {
+      span: DUMMY_SP,
+      op: UnaryOp::Delete,
+      arg: rest.take().into(),
+    }
+    .into();
+    *expr = *unary.arg.take();
+    if let Expr::Paren(ParenExpr { expr, .. }) = expr
+      && let Expr::Cond(condition) = &mut **expr
+    {
+      condition.cons = Lit::from(true).into();
+    }
+    true
+  }
 }
 
 impl VisitMut for Inliner<'_> {
   noop_visit_mut_type!();
 
-  fn visit_mut_expr(&mut self, expr: &mut Expr) {
-    if let Some(value) = member_of(expr).and_then(|member| self.constants.literals.get(&member.span)) {
-      *expr = value.clone();
-      return;
+  fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+    match &mut call.callee {
+      Callee::Expr(callee) => self.visit_callee(callee),
+      callee => callee.visit_mut_with(self),
     }
-    match expr {
-      Expr::Call(call) if matches!(&call.callee, Callee::Expr(callee) if is_chain_in_parens(callee)) => {
-        if let Callee::Expr(callee) = &mut call.callee {
-          self.visit_chain(callee);
-        }
-        return call.args.visit_mut_with(self);
-      }
-      Expr::Unary(unary) if unary.op == UnaryOp::Delete && self.needs_condition(skip_assertions(&unary.arg)) => {
-        // Only the rest of the chain has something to delete.
-        while let Some(value) = asserted_value(&mut unary.arg) {
-          unary.arg = value.take();
-        }
-        let Some(lookup) = self.lookup.as_deref_mut() else {
-          return;
-        };
-        let Some(rest) = lookup.chains.split(&mut unary.arg) else {
-          return self.visit_chain(&mut unary.arg);
-        };
-        *rest = UnaryExpr {
-          span: DUMMY_SP,
-          op: UnaryOp::Delete,
-          arg: rest.take().into(),
-        }
-        .into();
-        *expr = *unary.arg.take();
-        if let Expr::Paren(ParenExpr { expr, .. }) = expr
-          && let Expr::Cond(condition) = &mut **expr
-        {
-          condition.cons = Lit::from(true).into();
-        }
-        return self.visit_mut_expr(expr);
-      }
-      _ => {}
-    }
-    let mut rest = &mut *expr;
-    while self.needs_condition(rest)
-      && let Some(lookup) = self.lookup.as_deref_mut()
-    {
-      rest = match lookup.chains.split(rest) {
-        Some(rest) => rest,
-        // Nothing can take the chain apart.
-        None => return self.visit_chain(expr),
-      };
-    }
-    expr.visit_mut_children_with(self);
+    call.args.visit_mut_with(self);
   }
 
-  fn visit_mut_member_expr(&mut self, member: &mut MemberExpr) {
-    let read = self.constants.hidden.reads.get(&member.span);
-    member.visit_mut_children_with(self);
-    if let (Some(enum_member), Some(lookup)) = (read, self.lookup.as_deref_mut()) {
-      lookup.look_for(member, enum_member);
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    self.inline(expr);
+    self.split_delete(expr);
+    let mut rest = &mut *expr;
+    while self.needs_condition(rest)
+      && let Some(helpers) = self.helpers.as_deref_mut()
+    {
+      match helpers.split(rest) {
+        Some(next) => rest = next,
+        None => return,
+      }
+    }
+    if is_chain(expr) {
+      return self.visit_chain(expr);
+    }
+    expr.visit_mut_children_with(self);
+    if let Expr::Member(member) = expr
+      && let Some(enum_member) = self.constants.hidden.reads.get(&member.span)
+      && let Some(helpers) = self.helpers.as_deref_mut()
+    {
+      let name = match (written_name(&member.prop), &mut member.prop) {
+        (Some(name), _) => Str::from(name).into(),
+        (None, MemberProp::Computed(key)) => *key.expr.take(),
+        (None, _) => return,
+      };
+      let args = [*member.obj.take(), name, Str::from(enum_member.clone()).into()];
+      *expr = helpers.call("_enumOf", args);
     }
   }
 
@@ -411,6 +287,11 @@ impl VisitMut for Inliner<'_> {
     if was_member {
       guard_directive(Some(stmt));
     }
+  }
+
+  fn visit_mut_tagged_tpl(&mut self, tagged: &mut TaggedTpl) {
+    self.visit_callee(&mut tagged.tag);
+    tagged.tpl.visit_mut_with(self);
   }
 
   fn visit_mut_ts_module_block(&mut self, body: &mut TsModuleBlock) {
@@ -441,48 +322,42 @@ impl VisitMut for Inliner<'_> {
 
 /// Keeps the values as soon as their object exists.
 struct HiddenMembers<'a> {
+  /// The code for enums, by their positions.
+  entries: HashMap<Span, Expr>,
   enums: &'a HiddenEnums,
-  map: Expr,
+  helpers: &'a mut ConstantHelpers,
+  is_legacy: bool,
+  text: &'a str,
   values: Vec<Expr>,
 }
 
 impl HiddenMembers<'_> {
-  fn call(&self, method: &str, args: Vec<Expr>) -> Expr {
-    let args = args.into_iter().map(ExprFactory::as_arg).collect();
-    self.map.clone().make_member(method.into()).as_call(DUMMY_SP, args)
+  /// `{ __proto__: null, E: { __proto__: null, A: 42 } }`, if the namespace has any enums.
+  fn table(&self, id: &Ident) -> Option<Expr> {
+    let enums = self.enums.owners.get(&id.span)?.iter();
+    let enums = enums.map(|(name, values)| (name.clone(), self.values[*values].clone()));
+    Some(plain_object(enums).into())
   }
 
-  /// `_constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 } })`, if the namespace has any enums. A class also has
-  /// the ones of its base class.
-  fn entry(&self, id: Option<&Ident>, owner: Expr, base: Option<&Expr>) -> Option<Expr> {
-    let enums = id.and_then(|id| self.enums.owners.get(&id.span));
-    let inherited = base.map(|base| self.call("get", vec![base.clone()]));
-    let table = match (enums, inherited) {
-      (None, inherited) => inherited?,
-      (Some(enums), inherited) => {
-        let enums = enums.iter();
-        let mut table = plain_object(enums.map(|(name, values)| (name.clone(), self.values[*values].clone())));
-        if let Some(inherited) = inherited {
-          table.props[0] = key_value("__proto__", inherited);
-        }
-        table.into()
-      }
-    };
-    Some(self.call("set", vec![owner, table]))
-  }
-
-  fn entry_of(&self, id: &Ident) -> Option<Expr> {
+  fn entry(&mut self, id: &Ident) -> Option<Expr> {
+    let table = self.table(id)?;
     let owner = Ident::new(id.sym.clone(), DUMMY_SP, id.ctxt);
-    self.entry(Some(id), owner.into(), None)
+    Some(self.helpers.call("_addEnums", [owner.into(), table]))
   }
 
-  /// The first code of a class adds the entry, so that all other code of the class and its decorators can use it.
-  fn add_to_class(&self, id: Option<&Ident>, class: &mut Class) {
-    let base = class.super_class.as_deref();
-    let base = base.filter(|_| self.enums.derived.contains(&class.span));
-    let Some(entry) = self.entry(id, ThisExpr { span: DUMMY_SP }.into(), base) else {
+  /// The first code of a class adds the enums, so that all other code of the class can use them. Its decorators can
+  /// return another class, which then needs the same enums. They run before the static code, unless they are legacy ones.
+  fn add_to_class(&mut self, id: Option<&Ident>, class: &mut Class) {
+    let mut table = id.and_then(|id| self.table(id));
+    if table.is_none() && !self.enums.derived.contains(&class.span) {
       return;
-    };
+    }
+    let is_decorated = self.decorate(class, &mut table);
+    if is_decorated && !self.is_legacy {
+      return;
+    }
+    let args = std::iter::once(ThisExpr { span: DUMMY_SP }.into()).chain(table);
+    let entry = self.helpers.call("_addEnums", args);
     let block = StaticBlock {
       span: DUMMY_SP,
       body: BlockStmt {
@@ -493,11 +368,36 @@ impl HiddenMembers<'_> {
     class.body.insert(0, ClassMember::StaticBlock(block));
   }
 
+  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>) -> bool {
+    if self.is_legacy {
+      for decorator in legacy_class_decorators(class) {
+        *decorator = self.helpers.call("_keepEnums", [decorator.take()]);
+      }
+      return true;
+    }
+    // The last decorator runs first. The check of the output reports the invalid ones.
+    let text = self.text;
+    let decorators = class.decorators.iter_mut().rev();
+    for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
+      self.helpers.bind(&mut decorator.expr);
+      let args = std::iter::once(*decorator.expr.take()).chain(table.take());
+      let call = self.helpers.call("_keepEnums", args);
+      // Without parentheses, a decorator can only be the call of a name.
+      *decorator.expr = if self.enums.is_shared {
+        call.wrap_with_paren()
+      } else {
+        call
+      };
+      decorator.span = DUMMY_SP;
+    }
+    !class.decorators.is_empty()
+  }
+
   /// The entry of a namespace comes before its own statements, which can already use it.
   fn add_to_namespace(&mut self, id: &Ident, body: &mut TsNamespaceBody) {
     let mut entries = vec![];
     if is_instantiated_namespace_body(body) {
-      entries.extend(self.entry_of(id));
+      entries.extend(self.entry(id));
     }
     let mut body = body;
     let block = loop {
@@ -505,7 +405,7 @@ impl HiddenMembers<'_> {
         TsNamespaceBody::TsModuleBlock(block) => break block,
         TsNamespaceBody::TsNamespaceDecl(child) => {
           if is_instantiated_namespace_body(&child.body) {
-            entries.extend(self.entry_of(&child.id));
+            entries.extend(self.entry(&child.id));
           }
           &mut child.body
         }
@@ -516,33 +416,18 @@ impl HiddenMembers<'_> {
     insert_first(&mut block.body, entries.collect());
   }
 
-  /// The initializers of an enum can already use its entry.
-  fn add_to_enum(&self, enumeration: &mut TsEnumDecl) -> Option<Expr> {
-    let entry = self.entry_of(&enumeration.id)?;
-    let mut values = enumeration.members.iter_mut().filter_map(|member| member.init.as_mut());
-    let Some(value) = values.find(|value| runs_code(value)) else {
-      return Some(entry);
-    };
-    let exprs = vec![entry.into(), value.take()];
-    **value = SeqExpr { span: DUMMY_SP, exprs }.into();
-    None
-  }
-
   fn add_to(&mut self, items: &mut Vec<ModuleItem>) {
     let mut functions = vec![];
-    for item in mem::take(items) {
-      let mut item = item;
-      let mut entry = None;
-      match declaration_mut(&mut item) {
+    for item in items.iter_mut() {
+      match declaration_mut(item) {
         Some(Decl::Class(class)) if self.enums.owners.contains_key(&class.ident.span) => {
           self.add_to_class(Some(&class.ident), &mut class.class);
-          // A decorator can replace the class.
-          if !class.class.decorators.is_empty() {
-            entry = self.entry_of(&class.ident);
-          }
         }
-        Some(Decl::Fn(function)) => functions.extend(self.entry_of(&function.ident)),
-        Some(Decl::TsEnum(enumeration)) => entry = self.add_to_enum(enumeration),
+        Some(Decl::Fn(function)) => functions.extend(self.entry(&function.ident)),
+        Some(Decl::TsEnum(enumeration)) => {
+          let entry = self.entry(&enumeration.id);
+          self.entries.extend(entry.map(|entry| (enumeration.span, entry)));
+        }
         Some(Decl::TsModule(module)) => {
           if let (TsModuleName::Ident(id), Some(body), false) = (&module.id, &mut module.body, module.declare) {
             self.add_to_namespace(id, body);
@@ -550,8 +435,6 @@ impl HiddenMembers<'_> {
         }
         _ => {}
       }
-      items.push(item);
-      items.extend(entry.map(|entry| entry.into_stmt().into()));
     }
     let functions = functions.into_iter().map(|entry| entry.into_stmt().into());
     insert_first(items, functions.collect());
@@ -559,7 +442,7 @@ impl HiddenMembers<'_> {
 }
 
 /// Adds the enums of the base classes to all classes that are no declaration of a namespace.
-struct DerivedClasses<'h, 'a>(&'h HiddenMembers<'a>);
+struct DerivedClasses<'h, 'a>(&'h mut HiddenMembers<'a>);
 
 impl VisitMut for DerivedClasses<'_, '_> {
   noop_visit_mut_type!();
@@ -575,18 +458,6 @@ impl VisitMut for DerivedClasses<'_, '_> {
   fn visit_mut_class_expr(&mut self, class: &mut ClassExpr) {
     class.class.visit_mut_children_with(self);
     self.0.add_to_class(None, &mut class.class);
-  }
-}
-
-/// Whether the initializer of an enum member can run code of the program.
-fn runs_code(value: &Expr) -> bool {
-  match value {
-    Expr::Bin(bin) => runs_code(&bin.left) || runs_code(&bin.right),
-    Expr::Ident(_) | Expr::Lit(_) => false,
-    Expr::Paren(paren) => runs_code(&paren.expr),
-    Expr::Tpl(template) => template.exprs.iter().any(|expr| runs_code(expr)),
-    Expr::Unary(unary) => runs_code(&unary.arg),
-    _ => true,
   }
 }
 
