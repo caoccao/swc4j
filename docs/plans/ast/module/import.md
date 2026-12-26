@@ -46,7 +46,7 @@ Inner/nested classes are also supported:
 
 ```typescript
 // Inner class import (TestClass.Point becomes TestClass$Point internally)
-import { Point } from 'com.caoccao.javet.swc4j.compiler.ast.module.TestImportConstructors'
+import { Point } from 'com.caoccao.swc4j.compiler.ast.module.TestImportConstructors'
 ```
 
 ### Calling Java Static Methods

@@ -13,11 +13,11 @@ do { statements } while (i < 10)
 do { /* at least once */ } while (false)
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/DoWhileStatementProcessor.java` (to be created)
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/DoWhileStatementProcessor.java` (to be created)
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/dowhilestmt/TestCompileAstDoWhileStmt*.java` (to be created)
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/dowhilestmt/TestCompileAstDoWhileStmt*.java` (to be created)
 
-**AST Definition:** [Swc4jAstDoWhileStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstDoWhileStmt.java)
+**AST Definition:** [Swc4jAstDoWhileStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstDoWhileStmt.java)
 
 ---
 

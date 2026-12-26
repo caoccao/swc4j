@@ -134,4 +134,4 @@ factorial(5) = 120
 
 In this tutorial we've learned how to use if/else branching, while loops, and for loops in compiled code. The compiler generates proper JVM control flow bytecode (`goto`, `if_icmp*`, etc.) for each construct.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler04ControlFlow.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler04ControlFlow.java).

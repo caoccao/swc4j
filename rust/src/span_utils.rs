@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,12 +19,12 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use deno_ast::swc::common::source_map::SmallPos;
-use deno_ast::swc::common::{BytePos, Span};
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::common::source_map::SmallPos;
+use swc_ext::swc::common::{BytePos, Span};
 
 use crate::jni_utils::*;
 
@@ -79,16 +79,28 @@ impl ByteToIndexMap {
     ByteToIndexMap { map: BTreeMap::new() }
   }
 
+  /// The index of a byte position in the text, whose positions start at 1, or
+  /// `None` for the dummy position 0 of a node without a span, such as a node
+  /// that a plugin created.
+  fn index(byte_pos: &BytePos) -> Option<usize> {
+    byte_pos.to_usize().checked_sub(1)
+  }
+
+  /// The span of a byte position. The dummy position has the dummy span,
+  /// whose start, end, line and column are 0.
   pub fn get_span_ex_by_byte_pos(&self, byte_pos: &BytePos) -> SpanEx {
-    *self
-      .map
-      .get(&(byte_pos.to_usize() - 1))
-      .unwrap_or_else(|| panic!("Couldn't find {}", byte_pos.to_usize() - 1))
+    match Self::index(byte_pos) {
+      Some(index) => *self
+        .map
+        .get(&index)
+        .unwrap_or_else(|| panic!("Couldn't find {index}")),
+      None => SpanEx::default(),
+    }
   }
 
   pub fn get_span_ex_by_span(&self, span: &Span) -> SpanEx {
-    let span_start = self.map.get(&(span.lo().to_usize() - 1)).expect("Couldn't find start");
-    let span_end = self.map.get(&(span.hi().to_usize() - 1)).expect("Couldn't find end");
+    let span_start = self.get_span_ex_by_byte_pos(&span.lo());
+    let span_end = self.get_span_ex_by_byte_pos(&span.hi());
     SpanEx {
       start: span_start.start,
       end: span_end.end,
@@ -98,8 +110,9 @@ impl ByteToIndexMap {
   }
 
   pub fn register_by_byte_pos(&mut self, byte_pos: &BytePos) {
-    let position = byte_pos.to_usize() - 1;
-    self.map.entry(position).or_default();
+    if let Some(index) = Self::index(byte_pos) {
+      self.map.entry(index).or_default();
+    }
   }
 
   pub fn register_by_span(&mut self, span: &Span) {
@@ -116,25 +129,67 @@ impl ByteToIndexMap {
     }
   }
 
+  /// Maps the registered byte positions of a text to the positions in the
+  /// Java string, which count UTF-16 code units, so that a character outside
+  /// the Basic Multilingual Plane counts twice. The columns count characters.
+  /// A line ends at a line feed, a carriage return, U+2028 or U+2029, as in
+  /// JavaScript, and a CRLF ends one line.
   pub fn update_by_str(&mut self, s: &str) {
     let mut utf8_byte_length: usize = 0;
-    let mut char_count = 0u32;
+    let mut utf16_index = 0u32;
     let mut line = 1u32;
     let mut column = 1u32;
+    let mut after_carriage_return = false;
     s.chars().for_each(|c| {
-      self.update(&utf8_byte_length, char_count, line, column);
+      self.update(&utf8_byte_length, utf16_index, line, column);
       utf8_byte_length += c.len_utf8();
-      char_count += 1;
-      column = if c == '\n' {
-        line += 1;
-        1
-      } else {
-        column + 1
+      utf16_index += c.len_utf16() as u32;
+      match c {
+        // The carriage return before it has ended the line.
+        '\n' if after_carriage_return => {}
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+          line += 1;
+          column = 1;
+        }
+        _ => column += 1,
       }
+      after_carriage_return = c == '\r';
     });
     column = 1;
-    self.update(&utf8_byte_length, char_count, line, column);
+    self.update(&utf8_byte_length, utf16_index, line, column);
   }
+}
+
+// Scoped to one plugin reconstruction. Nested JNI calls restore the previous
+// mapping and parallel calls on other threads use their own source text.
+scoped_tls::scoped_thread_local!(static BYTE_POSITIONS: Vec<BytePos>);
+
+pub fn with_source_positions<T>(source: &str, read: impl FnOnce() -> T) -> T {
+  let mut positions = Vec::with_capacity(source.len() + 1);
+  for (byte, ch) in source.char_indices() {
+    positions.push(BytePos(byte as u32 + 1));
+    if ch.len_utf16() == 2 {
+      positions.push(BytePos(0)); // Inside a surrogate pair.
+    }
+  }
+  positions.push(BytePos(source.len() as u32 + 1));
+  BYTE_POSITIONS.set(&positions, read)
+}
+
+pub fn span_from_java(env: &mut Env<'_>, obj: JObject<'_>) -> Result<Span> {
+  let class = JAVA_CLASS_SPAN.get().unwrap();
+  let start = class.get_start(env, &obj)?;
+  let end = class.get_end(env, &obj)?;
+  delete_local_ref!(env, obj);
+  if start < 0 || end < start || !BYTE_POSITIONS.is_set() {
+    return Ok(Span::default());
+  }
+  Ok(BYTE_POSITIONS.with(|positions| {
+    match (positions.get(start as usize), positions.get(end as usize)) {
+      (Some(&lo), Some(&hi)) if lo.0 != 0 && hi.0 != 0 => Span::new(lo, hi),
+      _ => Span::default(),
+    }
+  }))
 }
 
 /* JavaSwc4jSpan Begin */
@@ -152,7 +207,7 @@ struct JavaSwc4jSpan {
 impl JavaSwc4jSpan {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/span/Swc4jSpan"))
+      .find_class(JNIString::from("com/caoccao/swc4j/span/Swc4jSpan"))
       .expect("Couldn't find class Swc4jSpan");
     let class = env
       .new_global_ref(class)

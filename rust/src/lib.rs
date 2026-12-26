@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +14,9 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
+
+// Panics must not be caught. See `clippy.toml`.
+#![deny(clippy::disallowed_methods)]
 
 use anyhow::Result;
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -38,7 +41,7 @@ pub mod plugin_utils;
 pub mod span_utils;
 pub mod token_utils;
 
-use crate::jni_utils::{jstring_to_optional_string, jstring_to_string, string_to_jstring, ToJava};
+use crate::jni_utils::{jstring_to_source_code, string_to_jstring, ToJava};
 
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions)]
@@ -67,11 +70,11 @@ pub extern "system" fn JNI_OnLoad(java_vm: JavaVM, _: *const std::ffi::c_void) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreGetVersion<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
 ) -> jstring {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreGetVersion()");
   env
     .with_env(|env| -> jni::errors::Result<jstring> {
       Ok(string_to_jstring!(env, core::get_version()).as_raw())
@@ -80,13 +83,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreGetVersion<'
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreParse<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreParse()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_parse(env, code, options) {
@@ -98,13 +101,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse<'local
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreTransform<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreTransform()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_transform(env, code, options) {
@@ -116,13 +119,13 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform<'l
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile<'local>(
+pub extern "system" fn Java_com_caoccao_swc4j_Swc4jNative_coreTranspile<'local>(
   mut env: EnvUnowned<'local>,
   _: JClass<'local>,
   code: jstring,
   options: jobject,
 ) -> jobject {
-  log::debug!("Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile()");
+  log::debug!("Java_com_caoccao_swc4j_Swc4jNative_coreTranspile()");
   env
     .with_env(|env| -> jni::errors::Result<jobject> {
       Ok(match core_transpile(env, code, options) {
@@ -134,8 +137,7 @@ pub extern "system" fn Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile<'l
 }
 
 fn core_parse<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::ParseOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();
@@ -145,8 +147,7 @@ fn core_parse<'local>(env: &mut Env<'local>, code: jstring, options: jobject) ->
 }
 
 fn core_transform<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::TransformOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();
@@ -156,8 +157,7 @@ fn core_transform<'local>(env: &mut Env<'local>, code: jstring, options: jobject
 }
 
 fn core_transpile<'local>(env: &mut Env<'local>, code: jstring, options: jobject) -> Result<jobject> {
-  let code: Result<String> = jstring_to_string!(env, code);
-  let code = code?;
+  let code = jstring_to_source_code(env, &unsafe { JString::from_raw(env, code) })?;
   let options = unsafe { JObject::from_raw(env, options) };
   let mut options = *options::TranspileOptions::from_java(env, &options)?;
   let mut plugin_host = options.plugin_host.take();

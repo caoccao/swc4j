@@ -6,17 +6,17 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** 🟢 **FULLY IMPLEMENTED** (37 passing tests across 4 files)
 
-**Implementation File:** ✅ [NullLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/NullLiteralProcessor.java)
+**Implementation File:** ✅ [NullLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/NullLiteralProcessor.java)
 
 **Test Files:** ✅ **37 tests across 4 files** (Phases 1, 2, 3, 5 complete)
-- [TestCompileAstNullBasic.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullBasic.java) - 10 tests
-- [TestCompileAstNullTypes.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullTypes.java) - 9 tests
-- [TestCompileAstNullAssignment.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullAssignment.java) - 8 tests
-- [TestCompileAstNullEdgeCases.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullEdgeCases.java) - 10 tests
+- [TestCompileAstNullBasic.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullBasic.java) - 10 tests
+- [TestCompileAstNullTypes.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullTypes.java) - 9 tests
+- [TestCompileAstNullAssignment.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullAssignment.java) - 8 tests
+- [TestCompileAstNullEdgeCases.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullEdgeCases.java) - 10 tests
 
-**Original Test File:** [TestCompileAstNull.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstNull.java) (6 tests - preserved)
+**Original Test File:** TestCompileAstNull.java (6 tests), which was split into the files above
 
-**AST Definition:** [Swc4jAstNull.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstNull.java)
+**AST Definition:** [Swc4jAstNull.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstNull.java)
 
 ---
 
@@ -770,16 +770,16 @@ This is the **only** bytecode pattern for null literals. The simplicity is becau
 ### 📝 Implementation Notes
 
 **Files Modified:**
-- Created: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullBasic.java` (10 tests)
-- Created: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullTypes.java` (9 tests)
-- Created: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullAssignment.java` (8 tests)
-- Created: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullEdgeCases.java` (10 tests)
-- Preserved: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstNull.java` (6 original tests)
-- No changes: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/NullLiteralProcessor.java` (already complete)
+- Created: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullBasic.java` (10 tests)
+- Created: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullTypes.java` (9 tests)
+- Created: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullAssignment.java` (8 tests)
+- Created: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/TestCompileAstNullEdgeCases.java` (10 tests)
+- Preserved: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstNull.java` (6 original tests)
+- No changes: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/NullLiteralProcessor.java` (already complete)
 
 **Package Name:**
 - Used `nulllit` instead of `null` (Java keyword conflict)
-- Directory: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/nulllit/`
+- Directory: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/nulllit/`
 
 **Test Assertion Pattern:**
 - All tests use `assertNull()` for null literal results (simplest pattern)

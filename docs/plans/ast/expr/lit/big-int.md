@@ -6,18 +6,18 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** ✅ **FULLY IMPLEMENTED** (All features implemented, all 80 tests passing)
 
-**Implementation File:** ✅ [BigIntLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/BigIntLiteralProcessor.java)
+**Implementation File:** ✅ [BigIntLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/BigIntLiteralProcessor.java)
 
 **Test Files:** ✅ **7 test files created** (all phases implemented, all tests passing)
-- [TestCompileAstBigIntBasic.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntBasic.java) - 15 tests (Phase 1) ✅
-- [TestCompileAstBigIntConversion.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntConversion.java) - 12 tests (Phase 2) ✅
-- [TestCompileAstBigIntSpecial.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntSpecial.java) - 10 tests (Phase 3) ✅
-- [TestCompileAstBigIntContext.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntContext.java) - 10 tests (Phase 4) ✅
-- [TestCompileAstBigIntRaw.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntRaw.java) - 8 tests (Phase 5) ✅
-- [TestCompileAstBigIntAnnotations.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntAnnotations.java) - 10 tests (Phase 6) ✅
-- [TestCompileAstBigIntEdgeCases.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntEdgeCases.java) - 15 tests (Phase 7) ✅
+- [TestCompileAstBigIntBasic.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntBasic.java) - 15 tests (Phase 1) ✅
+- [TestCompileAstBigIntConversion.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntConversion.java) - 12 tests (Phase 2) ✅
+- [TestCompileAstBigIntSpecial.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntSpecial.java) - 10 tests (Phase 3) ✅
+- [TestCompileAstBigIntContext.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntContext.java) - 10 tests (Phase 4) ✅
+- [TestCompileAstBigIntRaw.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntRaw.java) - 8 tests (Phase 5) ✅
+- [TestCompileAstBigIntAnnotations.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntAnnotations.java) - 10 tests (Phase 6) ✅
+- [TestCompileAstBigIntEdgeCases.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bigint/TestCompileAstBigIntEdgeCases.java) - 15 tests (Phase 7) ✅
 
-**AST Definition:** ✅ [Swc4jAstBigInt.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstBigInt.java)
+**AST Definition:** ✅ [Swc4jAstBigInt.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstBigInt.java)
 
 **Last Updated:** 2026-01-22 - Literal support complete (80/80 tests passing), binary operations complete (64/64 tests passing)
 

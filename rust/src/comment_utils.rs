@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,12 +18,12 @@
 use std::sync::OnceLock;
 
 use anyhow::{Error, Result};
-use deno_ast::swc::common::comments::Comment;
-use deno_ast::MultiThreadedComments;
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
+use swc_ext::swc::common::comments::Comment;
+use swc_ext::ParsedComments;
 
 use crate::jni_utils::*;
 use crate::span_utils::{ByteToIndexMap, ToJavaWithMap};
@@ -47,7 +47,7 @@ impl ToJavaWithMap<ByteToIndexMap> for Comment {
   }
 }
 
-impl ToJavaWithMap<ByteToIndexMap> for MultiThreadedComments {
+impl ToJavaWithMap<ByteToIndexMap> for ParsedComments {
   fn to_java_with_map<'local, 'a>(&self, env: &mut Env<'local>, map: &'_ ByteToIndexMap) -> Result<JObject<'a>>
   where
     'local: 'a,
@@ -105,7 +105,7 @@ struct JavaSwc4jComment {
 impl JavaSwc4jComment {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/comments/Swc4jComment"))
+      .find_class(JNIString::from("com/caoccao/swc4j/comments/Swc4jComment"))
       .expect("Couldn't find class Swc4jComment");
     let class = env
       .new_global_ref(class)
@@ -114,7 +114,7 @@ impl JavaSwc4jComment {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/comments/Swc4jCommentKind;Lcom/caoccao/javet/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/comments/Swc4jCommentKind;Lcom/caoccao/swc4j/span/Swc4jSpan;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jComment::new");
     JavaSwc4jComment {
@@ -161,7 +161,7 @@ struct JavaSwc4jComments {
 impl JavaSwc4jComments {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/comments/Swc4jComments"))
+      .find_class(JNIString::from("com/caoccao/swc4j/comments/Swc4jComments"))
       .expect("Couldn't find class Swc4jComments");
     let class = env
       .new_global_ref(class)
@@ -215,7 +215,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
 
 pub fn comments_new<'local, 'a>(
   env: &mut Env<'local>,
-  comments: &MultiThreadedComments,
+  comments: &ParsedComments,
   map: &ByteToIndexMap,
 ) -> Result<JObject<'a>>
 where

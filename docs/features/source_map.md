@@ -23,7 +23,7 @@ A source map is a JSON file with the following structure:
   "sources": ["original.ts", "utils.ts"],
   "sourcesContent": ["const x = 1;", "export function fn() {}"],
   "names": ["myVar", "myFunc"],
-  "mappings": "AAAA,SAAS,GAAG;EACZ,OAAO"
+  "mappings": "AAAA,SAAS,GAAG;ECAZ,OAAO"
 }
 ```
 
@@ -54,17 +54,21 @@ The `mappings` field uses **Variable-Length Quantity (VLQ)** encoding with Base6
 ### 1. Parsing Transform Output Source Maps
 
 ```java
-import com.caoccao.javet.swc4j.Swc4j;
-import com.caoccao.javet.swc4j.enums.Swc4jSourceMapOption;
-import com.caoccao.javet.swc4j.outputs.Swc4jTransformOutput;
-import com.caoccao.javet.swc4j.utils.SourceMapUtils;
+import com.caoccao.swc4j.Swc4j;
+import com.caoccao.swc4j.enums.Swc4jMediaType;
+import com.caoccao.swc4j.enums.Swc4jSourceMapOption;
+import com.caoccao.swc4j.options.Swc4jTransformOptions;
+import com.caoccao.swc4j.outputs.Swc4jTransformOutput;
+import com.caoccao.swc4j.utils.SourceMapUtils;
 
 Swc4j swc4j = new Swc4j();
 
 // Transform TypeScript with source map generation
 String code = "const add = (a: number, b: number) => a + b;";
-Swc4jTransformOutput output = swc4j.transform(code, transformOptions
-    .setSourceMap(Swc4jSourceMapOption.Separate));
+Swc4jTransformOptions transformOptions = new Swc4jTransformOptions()
+    .setMediaType(Swc4jMediaType.TypeScript)
+    .setSourceMap(Swc4jSourceMapOption.Separate);
+Swc4jTransformOutput output = swc4j.transform(code, transformOptions);
 
 // Parse the source map
 SourceMapUtils sourceMap = SourceMapUtils.of(output.getSourceMap());
@@ -116,7 +120,7 @@ public void reportError(String sourceMapJson, int errorLine, int errorColumn, St
         // Optionally show the original source code line
         String sourceContent = sourceMap.getSourceContents().get(node.sourceFileIndex);
         if (sourceContent != null) {
-            String[] lines = sourceContent.split("\n");
+            String[] lines = sourceContent.split("\\r\\n|[\\r\\n\\u2028\\u2029]", -1);
             if (originalLine < lines.length) {
                 System.err.println("  " + lines[originalLine]);
             }
@@ -134,7 +138,7 @@ public void reportError(String sourceMapJson, int errorLine, int errorColumn, St
 // SourceMapUtils uses lazy parsing - mappings are only decoded on demand
 SourceMapUtils sourceMap = SourceMapUtils.of(largeSourceMapJson);
 
-// Only the requested line is parsed initially
+// Decoding starts at line zero and stops at the requested line
 SourceMapUtils.SourceNode node1 = sourceMap.getNode(5, 10);  // Parses lines 0-5
 
 // Subsequent requests for earlier lines use cached data
@@ -154,12 +158,14 @@ SourceMapUtils.SourceNode node3 = sourceMap.getNode(100, 20); // Parses lines 6-
 static SourceMapUtils of(String sourceMapJson)
 ```
 
-Parse a source map JSON string. Throws `IllegalArgumentException` if:
+The factory reads one JSON object. It throws `IllegalArgumentException` for invalid JSON, missing required fields, unsupported versions or invalid field types.
 
-- JSON is invalid or not an object
-- Required fields are missing (`version`, `sources`, `sourcesContent`, `names`, `mappings`)
-- Version is not "3"
-- Arrays are empty (except `names` can be empty)
+- `version` must be a JSON number equal to 3. Both `3.0` and `3e0` work. The string `"3"` is invalid.
+- `sources` must be an array. An empty array is valid.
+- `mappings` must be a string. An empty string has no mapped positions.
+- `names` and `sourcesContent` are optional arrays. Missing names default to an empty list. Missing source text is padded with `null` up to the number of sources. Array entries may be strings or `null`.
+
+For example, `{"version":3.0,"sources":[],"mappings":""}` is valid and `getNode(0, 0)` returns `null`. Mapping segments are checked on demand, so a lookup can also throw `IllegalArgumentException`.
 
 **Query Methods:**
 
@@ -168,7 +174,9 @@ SourceNode getNode(int line, int column)
 SourceNode getNode(SourcePosition position)
 ```
 
-Get the source mapping for a position in generated code (0-based). Returns `null` if no mapping exists for that position.
+Both methods use zero-based lines and columns. On the requested line, the decoder selects the last segment at or before the requested column. The last duplicate wins. A mapped segment adds the distance from its generated start to its original column. A one-field segment marks an unmapped region until the next mapping on that line.
+
+The decoder has no generated line lengths and does not check original text bounds. With mappings `"AAAA"` and original text `"x"`, `getNode(0, 100)` returns original column 100. Check the actual line and column against the source text before slicing it. Interpolation beyond `Integer.MAX_VALUE` throws `IllegalArgumentException`.
 
 **Accessor Methods:**
 
@@ -243,17 +251,20 @@ Example VLQ decoding:
 The source map specification allows `null` values in arrays to indicate missing or unavailable data. SourceMapUtils preserves these nulls to maintain correct index alignment:
 
 ```java
-// Source map with nulls
-{
-  "sources": ["file1.js", null, "file3.js"],
-  "sourcesContent": ["content1", null, "content3"]
-}
-
-// Accessing via index maintains alignment
-List<String> sources = sourceMap.getSourceFilePaths();
-sources.get(0);  // "file1.js"
-sources.get(1);  // null
-sources.get(2);  // "file3.js"
+var sourceMap = SourceMapUtils.of("""
+    {
+      "version": 3,
+      "sources": ["file1.js", null, "file3.js"],
+      "sourcesContent": ["content1", null, "content3"],
+      "mappings": ""
+    }
+    """);
+var sources = sourceMap.getSourceFilePaths();
+var contents = sourceMap.getSourceContents();
+System.out.println(sources.get(1));  // null
+System.out.println(contents.get(1)); // null
+System.out.println(sources.get(2));  // file3.js
+System.out.println(contents.get(2)); // content3
 ```
 
 ### Index Bounds Checking
@@ -267,16 +278,11 @@ Invalid indices throw `IllegalArgumentException` with descriptive error messages
 
 ### Performance Characteristics
 
-- **Lazy parsing**: Mappings are parsed line-by-line on demand
-- **Cached results**: Parsed lines are cached for subsequent queries
-- **Incremental parsing**: Only parses up to the requested line
-- **Memory efficient**: Avoids parsing the entire mappings string upfront
+The first lookup decodes all lines through the requested line, including every segment of that line. Later lookups beyond the cache decode only the additional lines. A lookup at column 0 of a single-line bundle with 100,001 segments still decodes all 100,001 segments.
 
-**Time Complexity:**
-
-- First query for line N: O(N) - must parse lines 0 through N
-- Subsequent queries for line ≤ N: O(log M) - binary search in cached nodes (M = nodes per line)
-- Query for line > N: O(K) where K = number of new lines to parse
+* Decoding costs `O(C + S + L)` for the newly visited lines, where `C` counts encoded characters, `S` counts segments and `L` counts lines. Each out-of-order line with `M` segments also costs up to `O(M log M)` to sort.
+* Searching a cached line with `M` segments costs `O(log M)` by binary search. An empty line takes constant time.
+* In addition to the mappings string and source tables, the cache uses space proportional to the total number of decoded lines and segments, including unmapped markers.
 
 ## Common Patterns
 
@@ -327,47 +333,52 @@ if (node != null) {
 }
 ```
 
-### Pattern 3: Position Range Mapping
+### Pattern 3: Looking Up Range Endpoints
+
+Look up the two endpoints independently. A matching source file at both ends leaves the interior unknown.
 
 ```java
-/**
- * Map a range in generated code to original source.
- */
-public void mapRange(SourceMapUtils sourceMap, int startLine, int startCol, int endLine, int endCol) {
-    SourceNode startNode = sourceMap.getNode(startLine, startCol);
-    SourceNode endNode = sourceMap.getNode(endLine, endCol);
-
-    if (startNode != null && endNode != null) {
-        // Both start and end positions have mappings
-        if (startNode.sourceFileIndex == endNode.sourceFileIndex) {
-            // Range maps to single source file
-            System.out.printf("Range maps to %s from %d:%d to %d:%d%n",
-                sourceMap.getSourceFilePaths().get(startNode.sourceFileIndex),
-                startNode.originalPosition.line, startNode.originalPosition.column,
-                endNode.originalPosition.line, endNode.originalPosition.column);
-        } else {
-            // Range spans multiple source files
-            System.out.println("Range spans multiple source files");
-        }
+public void printEndpoint(SourceMapUtils map, int line, int column) {
+    SourceNode node = map.getNode(line, column);
+    if (node == null) {
+        System.out.printf("%d:%d is unmapped%n", line, column);
+    } else {
+        System.out.printf("%d:%d maps to %s at %d:%d%n", line, column,
+                map.getSourceFilePaths().get(node.sourceFileIndex),
+                node.originalPosition.line, node.originalPosition.column);
     }
 }
 ```
 
+With sources `["a", "b"]`, the mappings `"AAAA,CCAA,CDAA"` select `a`, `b`, then `a` at columns 0, 1 and 2. With `"AAAA,C,CAAA"`, the middle column is unmapped. In both examples, `printEndpoint(map, 0, 0)` and `printEndpoint(map, 0, 2)` report `a`. Mapping the entire range requires inspecting every intervening line and segment boundary and splitting at source changes and unmapped regions.
+
 ## Integration with swc4j
 
-Source maps are generated by transformation operations when configured:
+Use the imports from the first example. Select `Separate` to read the map from `getSourceMap()`.
 
 ```java
 Swc4j swc4j = new Swc4j();
-
-// Enable source map generation
+String code = "const value: number = 42;";
 Swc4jTransformOptions options = new Swc4jTransformOptions()
-    .setSourceMap(Swc4jSourceMapOption.Separate);  // or Inline
-
+    .setMediaType(Swc4jMediaType.TypeScript)
+    .setSourceMap(Swc4jSourceMapOption.Separate);
 Swc4jTransformOutput output = swc4j.transform(code, options);
-
-// Parse the generated source map
 SourceMapUtils sourceMap = SourceMapUtils.of(output.getSourceMap());
+```
+
+With `Inline`, `getSourceMap()` returns `null`. Debuggers can read the data URL in `getCode()` directly. To decode it in Java, continue the example with the same input and options.
+
+```java
+var inline = swc4j.transform(code, options.setSourceMap(Swc4jSourceMapOption.Inline));
+String generated = inline.getCode();
+String prefix = "//# sourceMappingURL=data:application/json;base64,";
+int offset = generated.lastIndexOf(prefix);
+if (offset >= 0) {
+    String data = generated.substring(offset + prefix.length()).trim();
+    byte[] bytes = java.util.Base64.getDecoder().decode(data);
+    var inlineMap = SourceMapUtils.of(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+    System.out.println(inlineMap.getSourceFilePaths());
+}
 ```
 
 **Source Map Options:**
@@ -378,35 +389,33 @@ SourceMapUtils sourceMap = SourceMapUtils.of(output.getSourceMap());
 
 ## Error Handling
 
-### Invalid JSON Structure
+### Invalid JSON or Mappings
+
+Keep construction and lookup inside the same handler. For example, a map with `"mappings":"!"` fails when the first line is decoded.
 
 ```java
 try {
-    SourceMapUtils sourceMap = SourceMapUtils.of(invalidJson);
+    SourceMapUtils sourceMap = SourceMapUtils.of(sourceMapJson);
+    var node = sourceMap.getNode(line, column);
+    if (node != null) {
+        System.out.println(node.originalPosition.line);
+    }
 } catch (IllegalArgumentException e) {
-    // Handle parsing errors
     System.err.println("Invalid source map: " + e.getMessage());
 }
 ```
 
-Common validation errors:
-
-- Missing required fields (`version`, `sources`, `sourcesContent`, `names`, `mappings`)
-- Unsupported version (only version 3 is supported)
-- Empty arrays (sources and sourcesContent must not be empty)
-- Invalid VLQ encoding in mappings
-- Out-of-bounds indices in mappings
+- Construction checks the required numeric `version` equal to 3, the `sources` array and the `mappings` string. Empty sources are valid. The optional `names` and `sourcesContent` arrays are checked when present.
+- Lookup checks VLQ encoding, segment lengths and source and name indices as it decodes each line.
 
 ### Position Not Found
+
+`getNode` returns `null` for a negative index, a missing line, a column before the first segment or a position in an explicitly unmapped region. Whitespace can inherit a mapping. A large column can also inherit one, even past the end of the line.
 
 ```java
 SourceNode node = sourceMap.getNode(line, column);
 if (node == null) {
-    // No mapping exists for this position
-    // This is normal for:
-    // - Positions in whitespace
-    // - Positions in generated code without source correspondence
-    // - Invalid positions (negative or beyond parsed content)
+    System.out.println("No source mapping for this position");
 }
 ```
 

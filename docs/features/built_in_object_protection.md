@@ -1,6 +1,6 @@
 # Feature - Built-in Object Protection
 
-Javet Sanitizer has built-in support for protecting the built-in objects. The rules are as follows.
+swc4j Sanitizer has built-in support for protecting the built-in objects. The rules are as follows.
 
 * Built-in objects cannot be in the left-hand side in assignment.
 
@@ -25,7 +25,7 @@ try {} catch (Object) {} // Invalid
 The following example shows how to update the built-in object list.
 
 ```java
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone()
+SanitizerOptions options = SanitizerOptions.Default.toClone()
 options.getBuiltInObjectSet().remove("Object");
 options.getBuiltInObjectSet().add("$");
 options.seal();

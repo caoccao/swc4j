@@ -146,4 +146,4 @@ count after 3 increments = 3
 
 In this tutorial we've learned how to define class fields and constructors, use parameter property syntax for auto-generated fields, and define static fields and methods. The compiler generates standard JVM field bytecode (`putfield`, `getfield`, `putstatic`, `getstatic`) and constructor bytecode (`invokespecial <init>`).
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler09ConstructorsAndFields.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler09ConstructorsAndFields.java).

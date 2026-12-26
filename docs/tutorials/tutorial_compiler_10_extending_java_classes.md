@@ -118,4 +118,4 @@ count = 2
 
 In this tutorial we've learned how to extend Java standard library classes, use inherited methods, and register type aliases for convenience. The compiled classes are standard JVM classes that fully participate in the Java type hierarchy and can be cast to their parent types.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler10ExtendingJavaClasses.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler10ExtendingJavaClasses.java).

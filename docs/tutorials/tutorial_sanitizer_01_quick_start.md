@@ -2,26 +2,25 @@
 
 In this tutorial, we are going to learn the follows.
 
-* What is Javet Sanitizer?
+* What is swc4j Sanitizer?
 * Have a quick check.
 
 ## Preparation
 
 * Follow the [instructions](../../) to add swc4j to our project.
-* Follow the [instructions](https://github.com/caoccao/Javet) to add Javet to our project.
 
-## What is Javet Sanitizer?
+## What is swc4j Sanitizer?
 
-Javet Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is built on top of swc4j.
+swc4j Sanitizer is a sanitizer framework for parsing and validating JavaScript, TypeScript code on JVM. It is part of swc4j and built on its parser.
 
-Javet Sanitizer provides a set of rich checkers at AST level for [Javet](https://github.com/caoccao/Javet) so that applications can address and eliminate the potential threats before the JavaScript code is executed.
+swc4j Sanitizer provides a set of rich checkers at AST level so that applications can address and eliminate the potential threats before the JavaScript code is executed.
 
 ## Have a Quick Check
 
 * Create a simple Java application with the code as follows.
 
 ```java
-JavetSanitizerStatementListChecker checker = new JavetSanitizerStatementListChecker();
+SanitizerStatementListChecker checker = new SanitizerStatementListChecker();
 
 // 1. Check if keyword const can be used.
 String codeString = "const a = 1;";
@@ -32,7 +31,7 @@ System.out.println("1. " + codeString + " // Valid.");
 codeString = "var a = 1;";
 try {
     checker.check(codeString);
-} catch (JavetSanitizerException e) {
+} catch (SanitizerException e) {
     System.out.println("2. " + codeString + " // Invalid: " + e.getMessage());
 }
 
@@ -40,7 +39,7 @@ try {
 codeString = "Object = {};";
 try {
     checker.check(codeString);
-} catch (JavetSanitizerException e) {
+} catch (SanitizerException e) {
     System.out.println("3. " + codeString + " // Invalid: " + e.getMessage());
 }
 ```
@@ -55,6 +54,6 @@ try {
 
 ## Conclusion
 
-In this tutorial we've learned how to what Javet Sanitizer is and how to have a quick start.
+In this tutorial we've learned how to what swc4j Sanitizer is and how to have a quick start.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/sanitizer/tutorials/TutorialSanitizer01QuickStart.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/sanitizer/tutorials/TutorialSanitizer01QuickStart.java).

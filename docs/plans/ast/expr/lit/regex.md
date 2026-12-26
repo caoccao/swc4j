@@ -6,16 +6,16 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** ✅ **IMPLEMENTED** (Core features working, 64 tests passing)
 
-**Implementation File:** ✅ [RegexLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/RegexLiteralProcessor.java)
+**Implementation File:** ✅ [RegexLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/RegexLiteralProcessor.java)
 
 **Test Files:** ✅ 4 test files created with 64 tests passing
-- [TestCompileRegexBasic.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileRegexBasic.java) - 14 tests (Phase 1) ✅
-- [TestCompileRegexFlags.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileRegexFlags.java) - 10 tests (Phase 2) ✅
-- [TestCompileRegexAdvanced.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileRegexAdvanced.java) - 14 tests (Phase 3) ✅
-- [TestCompileRegexEscapes.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileRegexEscapes.java) - 11 tests (Phase 4) ✅
-- [TestCompileRegexEdgeCases.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileRegexEdgeCases.java) - 15 tests (Phases 5-6) ✅
+- [TestCompileAstRegexBasic.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/regex/TestCompileAstRegexBasic.java) - 14 tests (Phase 1) ✅
+- [TestCompileAstRegexFlags.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/regex/TestCompileAstRegexFlags.java) - 10 tests (Phase 2) ✅
+- [TestCompileAstRegexAdvanced.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/regex/TestCompileAstRegexAdvanced.java) - 14 tests (Phase 3) ✅
+- [TestCompileAstRegexEscapes.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/regex/TestCompileAstRegexEscapes.java) - 11 tests (Phase 4) ✅
+- [TestCompileAstRegexEdgeCases.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/regex/TestCompileAstRegexEdgeCases.java) - 15 tests (Phases 5-6) ✅
 
-**AST Definition:** ✅ [Swc4jAstRegex.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstRegex.java)
+**AST Definition:** ✅ [Swc4jAstRegex.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstRegex.java)
 
 **Last Updated:** 2026-01-22 - Implementation complete, all tests passing
 

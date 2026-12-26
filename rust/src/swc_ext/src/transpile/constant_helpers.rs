@@ -1,0 +1,234 @@
+/*
+* Copyright (c) 2026-2027. caoccao.com Sam Cao
+* All rights reserved.
+
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+
+* http://www.apache.org/licenses/LICENSE-2.0
+
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*/
+//! The functions and the variables that the output needs for the constant enums of objects without a known type.
+//!
+//! A module has them at its top. All names of a script are global variables, so a script has one variable for all of them,
+//! whose name depends on its text:
+//!
+//! ```js
+//! _enumOf(o, "E", "A").A; // in a module
+//! _constants_1a2b3c._enumOf(o, "E", "A").A; // in a script
+//! ```
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use swc_atoms::Atom;
+use swc_common::sync::Lrc;
+use swc_common::util::take::Take;
+use swc_common::{DUMMY_SP, FileName, SourceMap};
+use swc_ecma_ast::*;
+use swc_ecma_parser::parse_file_as_script;
+use swc_ecma_utils::{DropSpan, ExprFactory};
+use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
+
+use super::names::{reserve, reserve_from};
+
+/// The variables and functions of the file `enum_constants.js`.
+const NAMES: [&str; 11] = [
+  "_addEnums",
+  "_constants",
+  "_enumOf",
+  "_enumOfKey",
+  "_hold",
+  "_inheritEnums",
+  "_isMissing",
+  "_keepEnums",
+  "_link",
+  "_methodOf",
+  "_take",
+];
+
+/// The functions and what they need, except for `_constants`.
+const NEEDED: [(&str, &str); 7] = [
+  ("_enumOf", "_enumOfKey"),
+  ("_hold", "_link"),
+  ("_inheritEnums", "_addEnums"),
+  ("_isMissing", "_link"),
+  ("_keepEnums", "_addEnums"),
+  ("_keepEnums", "_inheritEnums"),
+  ("_take", "_link"),
+];
+
+/// The variable of a script.
+const SCRIPT: &str = "_script";
+
+/// The property for the values that several places of a script use.
+const VALUES: &str = "values";
+
+static CODE: LazyLock<Vec<Stmt>> = LazyLock::new(|| {
+  let source_map = Lrc::new(SourceMap::default());
+  let name = FileName::Custom("enum_constants.js".into()).into();
+  let file = source_map.new_source_file(name, include_str!("enum_constants.js"));
+  let script = parse_file_as_script(&file, Default::default(), EsVersion::latest(), None, &mut vec![]);
+  let mut stmts = script.map(|script| script.body).unwrap_or_default();
+  stmts.visit_mut_with(&mut DropSpan);
+  stmts
+});
+
+/// The names of the functions in one file, and the ones that its code uses.
+pub(super) struct ConstantHelpers {
+  names: HashMap<&'static str, Atom>,
+  /// The variable of a script.
+  script: Option<Atom>,
+  used: HashSet<&'static str>,
+  /// The values that several places of a script use.
+  values: Vec<Expr>,
+}
+
+fn ident(name: &Atom) -> Ident {
+  Ident::new_no_ctxt(name.clone(), DUMMY_SP)
+}
+
+/// A number for the text of a script.
+fn hash(text: &str) -> u64 {
+  let add = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+  text.bytes().fold(0xcbf2_9ce4_8422_2325, add)
+}
+
+impl ConstantHelpers {
+  pub fn new(names: &mut HashSet<Atom>, script: Option<&str>) -> Self {
+    let script = script.map(|text| reserve(names, &format!("_constants_{:x}", hash(text))));
+    let own_names = match &script {
+      // The code of the functions is in a function of its own.
+      Some(name) => HashMap::from([(SCRIPT, name.clone())]),
+      None => NAMES.iter().map(|name| (*name, reserve(names, name))).collect(),
+    };
+    Self {
+      names: own_names,
+      script,
+      used: HashSet::new(),
+      values: vec![],
+    }
+  }
+
+  /// The call of a function.
+  pub fn call(&mut self, name: &'static str, args: impl IntoIterator<Item = Expr>) -> Expr {
+    self.used.insert(name);
+    let args = args.into_iter().map(ExprFactory::as_arg).collect();
+    let function: Expr = match &self.script {
+      Some(script) => ident(script).make_member(name.into()).into(),
+      None => ident(&self.names[name]).into(),
+    };
+    function.as_call(DUMMY_SP, args)
+  }
+
+  /// The expressions for the values that several places use, and the declarations of these values.
+  pub fn share(&mut self, values: Vec<Expr>, names: &mut HashSet<Atom>) -> (Vec<Expr>, Vec<ModuleItem>) {
+    if let Some(script) = &self.script {
+      let list = ident(script).make_member(VALUES.into());
+      let index = |index: usize| list.clone().computed_member(Number::from(index)).into();
+      let shared = (0..values.len()).map(index).collect();
+      self.values = values;
+      return (shared, vec![]);
+    }
+    let mut next = 0;
+    let mut declarations = vec![];
+    let names = values.into_iter().map(|value| {
+      let name = ident(&reserve_from(names, "_enum", &mut next));
+      let decl = value.into_var_decl(VarDeclKind::Var, name.clone().into());
+      declarations.push(Stmt::Decl(decl.into()).into());
+      name.into()
+    });
+    (names.collect(), declarations)
+  }
+
+  /// The code of the functions, which comes before all other statements.
+  pub fn declarations(&mut self) -> Vec<ModuleItem> {
+    let is_script = self.script.is_some();
+    let mut functions = vec![];
+    let mut wrapper = None;
+    for stmt in CODE.iter() {
+      match stmt {
+        Stmt::Block(block) => wrapper = block.stmts.first().filter(|_| is_script).cloned(),
+        _ if is_script || declared_name(stmt).is_none_or(|name| self.is_needed(name)) => functions.push(stmt.clone()),
+        _ => {}
+      }
+    }
+    let mut stmts = match wrapper {
+      Some(mut wrapper) => {
+        wrapper.visit_mut_with(&mut Functions(functions));
+        vec![wrapper]
+      }
+      None => functions,
+    };
+    stmts.visit_mut_with(&mut FileNames(self));
+    stmts.into_iter().map(ModuleItem::from).collect()
+  }
+
+  fn is_needed(&self, name: &str) -> bool {
+    let is_part = |(function, part): &(&str, &str)| *part == name && self.used.contains(function);
+    name == "_constants" || self.used.contains(name) || NEEDED.iter().any(is_part)
+  }
+}
+
+/// The name of a function or of a variable.
+fn declared_name(stmt: &Stmt) -> Option<&str> {
+  match stmt {
+    Stmt::Decl(Decl::Fn(function)) => Some(&*function.ident.sym),
+    Stmt::Decl(Decl::Var(variable)) => Some(&*variable.decls.first()?.name.as_ident()?.sym),
+    _ => None,
+  }
+}
+
+/// Puts the functions into the code around them.
+struct Functions(Vec<Stmt>);
+
+impl VisitMut for Functions {
+  noop_visit_mut_type!();
+
+  fn visit_mut_stmts(&mut self, stmts: &mut Vec<Stmt>) {
+    let is_place = |stmt: &Stmt| matches!(stmt, Stmt::Expr(stmt) if stmt.expr.is_lit());
+    if let Some(index) = stmts.iter().position(is_place) {
+      stmts.splice(index..=index, self.0.drain(..));
+    } else {
+      stmts.visit_mut_children_with(self);
+    }
+  }
+}
+
+/// Uses the names and the values of a file in the functions.
+struct FileNames<'a>(&'a mut ConstantHelpers);
+
+impl VisitMut for FileNames<'_> {
+  noop_visit_mut_type!();
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    match expr {
+      Expr::Lit(Lit::Str(text)) if text.value == SCRIPT => {
+        if let Some(name) = &self.0.script {
+          *expr = Str::from(name.clone()).into();
+        }
+      }
+      Expr::Lit(Lit::Str(text)) if text.value == VALUES => {
+        let values = self.0.values.take().into_iter();
+        *expr = ArrayLit {
+          span: DUMMY_SP,
+          elems: values.map(|value| Some(value.as_arg())).collect(),
+        }
+        .into();
+      }
+      _ => expr.visit_mut_children_with(self),
+    }
+  }
+
+  fn visit_mut_ident(&mut self, id: &mut Ident) {
+    if let Some(name) = self.0.names.get(&*id.sym) {
+      id.sym = name.clone();
+    }
+  }
+}

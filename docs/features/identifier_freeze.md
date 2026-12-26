@@ -10,7 +10,7 @@ Object.keys = (obj) => {}; // Object is frozen.
 The following example shows how to update the to be frozen identifier list.
 
 ```java
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone()
+SanitizerOptions options = SanitizerOptions.Default.toClone()
 options.getToBeFrozenIdentifierList().remove("JSON");
 options.getToBeFrozenIdentifierList().add("XMLHttpRequest");
 options.seal();

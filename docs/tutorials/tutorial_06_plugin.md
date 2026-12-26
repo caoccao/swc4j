@@ -175,4 +175,4 @@ if(a){c;}else{b;}
 
 In this tutorial we've learned what is the plugin system, plugin host, visitor plugin, and how to write plugins to manipulate the AST.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial06Plugin.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial06Plugin.java).

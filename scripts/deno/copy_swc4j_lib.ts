@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License")
@@ -36,7 +36,7 @@ interface Config {
 }
 
 const NAME = "swc4j";
-const VERSION = "2.4.0";
+const VERSION = "3.0.0";
 const OS_CONFIG_MAP: Record<string, Config> = {
   windows: {
     sourceName: NAME,

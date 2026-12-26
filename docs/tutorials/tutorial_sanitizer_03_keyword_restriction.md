@@ -4,14 +4,14 @@ There are a set of [keywords](../features/keyword_restriction.md) that cannot be
 
 ## Sample Keyword - import
 
-By default, keyword `import` is disallowed so that the script cannot reference any modules. If you check a script with keyword `import` in `JavetSanitizerModuleChecker` with the default option, you will get an error. You may create your own option with keyword `import` enabled and the same script will pass the check.
+By default, keyword `import` is disallowed so that the script cannot reference any modules. If you check a script with keyword `import` in `SanitizerModuleChecker` with the default option, you will get an error. You may create your own option with keyword `import` enabled and the same script will pass the check.
 
 ```java
 String codeString = "import { x } from 'x.mjs'; function main() {}";
 // Check the script with the default option.
 try {
-    new JavetSanitizerModuleChecker().check(codeString);
-} catch (JavetSanitizerException e) {
+    new SanitizerModuleChecker().check(codeString);
+} catch (SanitizerException e) {
     System.out.println("/******************************************************/");
     System.out.println(codeString + " // Invalid");
     System.out.println("/******************************************************/");
@@ -19,11 +19,11 @@ try {
 }
 
 // Create a new option with keyword import enabled.
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone()
+SanitizerOptions options = SanitizerOptions.Default.toClone()
         .setKeywordImportEnabled(true)
         .seal();
 // Check the script with the new option.
-new JavetSanitizerModuleChecker(options).check(codeString);
+new SanitizerModuleChecker(options).check(codeString);
 System.out.println("/******************************************************/");
 System.out.println(codeString + " // Valid");
 System.out.println("/******************************************************/");
@@ -46,4 +46,4 @@ import { x } from 'x.mjs'; function main() {} // Valid
 /******************************************************/
 ```
 
-The complete code is at [here](../../src/test/java/com/caoccao/javet/sanitizer/tutorials/TutorialSanitizer03KeywordRestriction.java).
+The complete code is at [here](../../src/test/java/com/caoccao/swc4j/sanitizer/tutorials/TutorialSanitizer03KeywordRestriction.java).

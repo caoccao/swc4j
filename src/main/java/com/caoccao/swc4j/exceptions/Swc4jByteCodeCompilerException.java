@@ -1,0 +1,296 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.exceptions;
+
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.utils.StringUtils;
+
+/**
+ * The type swc4j byte code compiler exception.
+ */
+public final class Swc4jByteCodeCompilerException extends Swc4jException {
+    /**
+     * The AST node that caused the exception.
+     */
+    private final ISwc4jAst ast;
+    /**
+     * The source code being compiled.
+     */
+    private final String sourceCode;
+
+    /**
+     * Instantiates a new swc4j byte code compiler exception.
+     *
+     * @param sourceCode the source code
+     * @param ast        the ast
+     * @param message    the message
+     */
+    public Swc4jByteCodeCompilerException(String sourceCode, ISwc4jAst ast, String message) {
+        super(message);
+        this.sourceCode = sourceCode;
+        this.ast = ast;
+    }
+
+    /**
+     * Instantiates a new swc4j byte code compiler exception.
+     *
+     * @param sourceCode the source code
+     * @param ast        the ast
+     * @param message    the message
+     * @param cause      the cause
+     */
+    public Swc4jByteCodeCompilerException(String sourceCode, ISwc4jAst ast, String message, Throwable cause) {
+        super(message, cause);
+        this.sourceCode = sourceCode;
+        this.ast = ast;
+    }
+
+    /**
+     * Instantiates a new swc4j byte code compiler exception.
+     *
+     * @param sourceCode the source code
+     * @param ast        the ast
+     * @param cause      the cause
+     */
+    public Swc4jByteCodeCompilerException(String sourceCode, ISwc4jAst ast, Throwable cause) {
+        super(cause);
+        this.sourceCode = sourceCode;
+        this.ast = ast;
+    }
+
+    /**
+     * Finds the end position for context display, going forward at most the specified number of words.
+     *
+     * @param line         the source line
+     * @param errorEndCol  the error end column (0-indexed, exclusive)
+     * @param maxWords     maximum number of words to include after the error
+     * @return the end position for context display
+     */
+    private int findContextEnd(String line, int errorEndCol, int maxWords) {
+        if (errorEndCol >= line.length()) {
+            return line.length();
+        }
+
+        int pos = errorEndCol;
+        int wordCount = 0;
+        boolean inWord = false;
+
+        // Count words going forward
+        while (pos < line.length() && wordCount < maxWords) {
+            char c = line.charAt(pos);
+            if (Character.isWhitespace(c)) {
+                if (inWord) {
+                    wordCount++;
+                    inWord = false;
+                }
+            } else {
+                inWord = true;
+            }
+            pos++;
+        }
+
+        // If we ended in a word, that counts as one more word
+        if (inWord) {
+            wordCount++;
+        }
+
+        // If we've reached maxWords, we're done
+        // If not at end of line and we ended on whitespace, trim it
+        if (pos < line.length()) {
+            while (pos > errorEndCol && Character.isWhitespace(line.charAt(pos - 1))) {
+                pos--;
+            }
+        }
+
+        return pos;
+    }
+
+    /**
+     * Finds the start position for context display, going back at most the specified number of words.
+     *
+     * @param line      the source line
+     * @param errorCol  the error column (0-indexed)
+     * @param maxWords  maximum number of words to include before the error
+     * @return the start position for context display
+     */
+    private int findContextStart(String line, int errorCol, int maxWords) {
+        if (errorCol <= 0) {
+            return 0;
+        }
+
+        int pos = errorCol - 1;
+        int wordCount = 0;
+        boolean inWord = false;
+
+        // Skip any whitespace immediately before error
+        while (pos >= 0 && Character.isWhitespace(line.charAt(pos))) {
+            pos--;
+        }
+
+        // Count words going backwards
+        while (pos >= 0 && wordCount < maxWords) {
+            char c = line.charAt(pos);
+            if (Character.isWhitespace(c)) {
+                if (inWord) {
+                    wordCount++;
+                    inWord = false;
+                }
+            } else {
+                inWord = true;
+            }
+            pos--;
+        }
+
+        // Move forward to start of word (skip whitespace)
+        pos++;
+        while (pos < errorCol && Character.isWhitespace(line.charAt(pos))) {
+            pos++;
+        }
+
+        return pos;
+    }
+
+    /**
+     * Finds the end position of the line containing the given position.
+     *
+     * @param source   the source code
+     * @param position the position within the source
+     * @return the index of the newline character or end of string
+     */
+    private int findLineEnd(String source, int position) {
+        while (position < source.length() && !StringUtils.isLineTerminator(source.charAt(position))) {
+            position++;
+        }
+        return position;
+    }
+
+    /**
+     * Finds the start position of the line containing the given position.
+     *
+     * @param source   the source code
+     * @param position the position within the source
+     * @return the index after the preceding newline, or 0 if at the first line
+     */
+    private int findLineStart(String source, int position) {
+        while (position > 0 && !StringUtils.isLineTerminator(source.charAt(position - 1))) {
+            position--;
+        }
+        return position;
+    }
+
+    /**
+     * Gets the AST node that caused the exception.
+     *
+     * @return the AST node, or null if not available
+     */
+    public ISwc4jAst getAst() {
+        return ast;
+    }
+
+    /**
+     * Gets a detailed error message with source code context.
+     * <p>
+     * The format is:
+     * <pre>
+     * Error message here
+     *   Error at position 18, line 1, column 19
+     *   ...x: number = "hello"; return x
+     *                  ^^^^^^^
+     * </pre>
+     * <p>
+     * The caret marks the visible characters of the span on its first line.
+     * If the error doesn't start at the beginning of the line, at most 3 words before
+     * the error are shown with "..." prefix. At most 5 words after the error end are shown.
+     * If the context is truncated, "..." is added at the end.
+     *
+     * @return formatted error message with source context, or just the message if context unavailable
+     */
+    public String getDetailedMessage() {
+        String message = getMessage();
+        if (sourceCode == null || ast == null) {
+            return message;
+        }
+
+        var span = ast.getSpan();
+        if (span == null || span.getStart() < 0 || span.getLine() <= 0 || span.getColumn() <= 0) {
+            return message;
+        }
+
+        // Find the line containing the error
+        int start = span.getStart();
+        int end = span.getEnd();
+        int spanLength = Math.max(1, end - start);
+        // The parser skips one leading byte order mark when computing spans.
+        int offset = sourceCode.startsWith("\uFEFF") ? 1 : 0;
+        if (end < start || end > sourceCode.length() - offset) {
+            return message;
+        }
+        int sourceStart = offset + start;
+        int lineStart = Math.max(offset, findLineStart(sourceCode, sourceStart));
+        int lineEnd = findLineEnd(sourceCode, sourceStart);
+
+        String sourceLine = sourceCode.substring(lineStart, lineEnd);
+        int column = sourceStart - lineStart;
+        int errorEndColumn = Math.min(column + spanLength, sourceLine.length());
+
+        // Build the formatted message
+        StringBuilder sb = new StringBuilder();
+        sb.append(message).append("\n");
+
+        // Add position, line and column info
+        sb.append("  Error at position ").append(start)
+                .append(", line ").append(span.getLine())
+                .append(", column ").append(span.getColumn()).append("\n");
+
+        // Calculate context boundaries based on word counts
+        int contextStart = column > 0 ? findContextStart(sourceLine, column, 3) : 0;
+        int contextEnd = findContextEnd(sourceLine, errorEndColumn, 5);
+
+        // Build the context string with ellipses (with spaces)
+        boolean hasPrefix = contextStart > 0;
+        boolean hasSuffix = contextEnd < sourceLine.length();
+
+        String contextStr;
+        if (hasPrefix && hasSuffix) {
+            contextStr = "... " + sourceLine.substring(contextStart, contextEnd) + " ...";
+        } else if (hasPrefix) {
+            contextStr = "... " + sourceLine.substring(contextStart, contextEnd);
+        } else if (hasSuffix) {
+            contextStr = sourceLine.substring(contextStart, contextEnd) + " ...";
+        } else {
+            contextStr = sourceLine.substring(contextStart, contextEnd);
+        }
+
+        // Calculate caret position in the context string (prefix "... " is 4 chars)
+        int caretStart = column - contextStart + (hasPrefix ? 4 : 0);
+        int visibleCarets = Math.max(1, sourceLine.codePointCount(column, errorEndColumn));
+        sb.append("  ").append(contextStr).append("\n  ");
+        contextStr.substring(0, caretStart).codePoints().forEach(c -> sb.append(c == '\t' ? '\t' : ' '));
+        sb.append("^".repeat(visibleCarets));
+
+        return sb.toString();
+    }
+
+    /**
+     * Gets the source code that was being compiled when the exception occurred.
+     *
+     * @return the source code, or null if not available
+     */
+    public String getSourceCode() {
+        return sourceCode;
+    }
+}

@@ -6,7 +6,7 @@ In a JavaScript module, it is recommended to export function only so that the mo
 * There are some functions that must be declared.
 * To a particular function, the argument count can be also validated.
 
-`JavetSanitizerModuleFunctionChecker` is the one that enforces this check.
+`SanitizerModuleFunctionChecker` is the one that enforces this check.
 
 ## Valid Sample
 

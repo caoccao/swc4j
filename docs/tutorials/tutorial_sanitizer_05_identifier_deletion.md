@@ -7,7 +7,7 @@ There are a set of [identifiers](../features/identifier_deletion.md) that can be
 By default, `WebAssembly` is deleted so that there is not way of accessing `WebAssembly` in V8. If you check a script with `WebAssembly` with the default option, you will get an error. You may create your own option with a set of new identifiers and the same script will pass the check.
 
 ```java
-String codeString = JavetSanitizerFridge.generate(JavetSanitizerOptions.Default);
+String codeString = SanitizerFridge.generate(SanitizerOptions.Default);
 try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
     // Initialize V8 with the default option.
     v8Runtime.getExecutor(codeString).executeVoid();
@@ -21,10 +21,10 @@ try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
 }
 
 // Create a new option with WebAssembly allowed.
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone();
+SanitizerOptions options = SanitizerOptions.Default.toClone();
 options.getToBeDeletedIdentifierList().remove("WebAssembly");
 options.seal();
-codeString = JavetSanitizerFridge.generate(options);
+codeString = SanitizerFridge.generate(options);
 try (V8Runtime v8Runtime = V8Host.getV8Instance().createV8Runtime()) {
     // Initialize V8 with the new option.
     v8Runtime.getExecutor(codeString).executeVoid();
@@ -53,4 +53,4 @@ const a = WebAssembly; // Valid
 /******************************************************/
 ```
 
-The complete code is at [here](../../src/test/java/com/caoccao/javet/sanitizer/tutorials/TutorialSanitizer05IdentifierDeletion.java).
+The complete code is at [here](../../src/test/java/com/caoccao/swc4j/sanitizer/tutorials/TutorialSanitizer05IdentifierDeletion.java).

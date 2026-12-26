@@ -87,12 +87,12 @@ try {
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/TryStatementProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/TryStatementProcessor.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/TestCompileAstTryStmt.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/TestCompileAstTryStmt.java`
 
-**AST Definition:** [Swc4jAstTryStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTryStmt.java)
+**AST Definition:** [Swc4jAstTryStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstTryStmt.java)
 
 ---
 
@@ -227,7 +227,7 @@ Exception table (order matters - first match wins):
 
 ### JavaScript Error Type to Java Exception Mapping
 
-The following Java exception classes are provided in `com.caoccao.javet.swc4j.exceptions`:
+The following Java exception classes are provided in `com.caoccao.swc4j.exceptions`:
 
 | JavaScript Error Type | Java Exception Class | Description                          |
 | --------------------- | -------------------- | ------------------------------------ |
@@ -254,14 +254,14 @@ Exception
 ```
 
 **Exception Class Files:**
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsTypeError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsRangeError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsReferenceError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsSyntaxError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsURIError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsEvalError.java`
-- `src/main/java/com/caoccao/javet/swc4j/exceptions/JsAggregateError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsTypeError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsRangeError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsReferenceError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsSyntaxError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsURIError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsEvalError.java`
+- `src/main/java/com/caoccao/swc4j/exceptions/JsAggregateError.java`
 
 ### TypeScript to Java Property Mapping
 
@@ -1841,8 +1841,8 @@ exception_table {
 - **JVM Specification:** Section 4.7.3 - The Code Attribute (exception_table)
 - **ECMAScript Specification:** Section 13.15 - The try Statement
 - **TypeScript Specification:** Error handling and try-catch
-- **AST Definition:** [Swc4jAstTryStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstTryStmt.java)
-- **AST Definition:** [Swc4jAstCatchClause.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/miscs/Swc4jAstCatchClause.java)
+- **AST Definition:** [Swc4jAstTryStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstTryStmt.java)
+- **AST Definition:** [Swc4jAstCatchClause.java](../../../../src/main/java/com/caoccao/swc4j/ast/miscs/Swc4jAstCatchClause.java)
 
 ---
 

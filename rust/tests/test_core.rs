@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,19 +15,27 @@
 * limitations under the License.
 */
 
-use deno_ast::swc::{
-  atoms::Atom,
-  common::{comments::CommentKind, BytePos, Span, Spanned},
-  parser::token::{IdentLike, Keyword, Token, Word},
-};
-use deno_ast::{JsxClassicOptions, JsxRuntime};
+use swc_ext::swc::common::{comments::CommentKind, BytePos, Span, DUMMY_SP};
+use swc4j::span_utils::ByteToIndexMap;
+use swc_ext::{JsxClassicOptions, JsxRuntime};
 
 use enums::*;
+use swc4j::token_utils::{to_swc4j_token, Swc4jToken};
 use swc4j::*;
 
 #[test]
 fn test_get_version() {
-  assert_eq!(core::get_version(), "2.4.0");
+  assert_eq!(core::get_version(), "3.0.0");
+}
+
+#[test]
+fn test_parse_mode_java_ids() {
+  assert_eq!(swc_ext::ParseMode::Program, ParseMode::default());
+  for (id, mode) in [(0, ParseMode::Program), (1, ParseMode::Module), (2, ParseMode::Script)] {
+    assert_eq!(id, mode.get_id());
+    assert_eq!(mode, ParseMode::parse_by_id(id));
+  }
+  assert_eq!(ParseMode::Program, ParseMode::parse_by_id(-1));
 }
 
 #[test]
@@ -65,43 +73,115 @@ fn test_parse_typescript_with_capture_tokens() {
   assert!(matches!(output.parse_mode, ParseMode::Script));
   assert!(output.tokens.is_some());
   let tokens = output.tokens.unwrap();
-  /*
-   * TokenAndSpan { token: function, had_line_break: true, span: Span { lo: BytePos(1), hi: BytePos(9), ctxt: #0 } }
-   * TokenAndSpan { token: add, had_line_break: false, span: Span { lo: BytePos(10), hi: BytePos(13), ctxt: #0 } }
-   * TokenAndSpan { token: (, had_line_break: false, span: Span { lo: BytePos(13), hi: BytePos(14), ctxt: #0 } }
-   * TokenAndSpan { token: a, had_line_break: false, span: Span { lo: BytePos(14), hi: BytePos(15), ctxt: #0 } }
-   * TokenAndSpan { token: :, had_line_break: false, span: Span { lo: BytePos(15), hi: BytePos(16), ctxt: #0 } }
-   * TokenAndSpan { token: number, had_line_break: false, span: Span { lo: BytePos(16), hi: BytePos(22), ctxt: #0 } }
-   * TokenAndSpan { token: ,, had_line_break: false, span: Span { lo: BytePos(22), hi: BytePos(23), ctxt: #0 } }
-   * TokenAndSpan { token: b, had_line_break: false, span: Span { lo: BytePos(24), hi: BytePos(25), ctxt: #0 } }
-   * TokenAndSpan { token: :, had_line_break: false, span: Span { lo: BytePos(25), hi: BytePos(26), ctxt: #0 } }
-   * TokenAndSpan { token: number, had_line_break: false, span: Span { lo: BytePos(26), hi: BytePos(32), ctxt: #0 } }
-   * TokenAndSpan { token: ), had_line_break: false, span: Span { lo: BytePos(32), hi: BytePos(33), ctxt: #0 } }
-   * TokenAndSpan { token: {, had_line_break: false, span: Span { lo: BytePos(34), hi: BytePos(35), ctxt: #0 } }
-   * TokenAndSpan { token: return, had_line_break: false, span: Span { lo: BytePos(36), hi: BytePos(42), ctxt: #0 } }
-   * TokenAndSpan { token: a, had_line_break: false, span: Span { lo: BytePos(43), hi: BytePos(44), ctxt: #0 } }
-   * TokenAndSpan { token: +, had_line_break: false, span: Span { lo: BytePos(44), hi: BytePos(45), ctxt: #0 } }
-   * TokenAndSpan { token: b, had_line_break: false, span: Span { lo: BytePos(45), hi: BytePos(46), ctxt: #0 } }
-   * TokenAndSpan { token: ;, had_line_break: false, span: Span { lo: BytePos(46), hi: BytePos(47), ctxt: #0 } }
-   * TokenAndSpan { token: }, had_line_break: false, span: Span { lo: BytePos(48), hi: BytePos(49), ctxt: #0 } }
-   */
-  let t0 = &tokens[0];
-  let t1 = &tokens[1];
-  let t2 = &tokens[2];
-  let t3 = &tokens[3];
-  let t12 = &tokens[12];
-  assert_eq!(Token::Word(Word::Keyword(Keyword::Function)), t0.token);
-  assert_eq!(Token::Word(Word::Ident(IdentLike::Other(Atom::new("add")))), t1.token);
-  assert_eq!(Token::LParen, t2.token);
-  assert_eq!(Token::Word(Word::Ident(IdentLike::Other(Atom::new("a")))), t3.token);
-  assert_eq!(Token::Word(Word::Keyword(Keyword::Return)), t12.token);
-  assert!(t0.had_line_break);
-  assert!(!t1.had_line_break);
-  assert!(!t2.had_line_break);
-  assert!(!t3.had_line_break);
-  assert!(!t12.had_line_break);
-  assert_eq!(BytePos(1), t0.span_lo());
-  assert_eq!(BytePos(9), t0.span_hi());
+  assert_eq!(18, tokens.len());
+  let java_tokens: Vec<Swc4jToken> = tokens.iter().map(|token| to_swc4j_token(code, token)).collect();
+  assert!(matches!(java_tokens[0], Swc4jToken::Keyword(TokenType::Function)));
+  assert!(matches!(&java_tokens[1], Swc4jToken::IdentOther(name) if name == "add"));
+  assert!(matches!(java_tokens[2], Swc4jToken::GenericOperator(TokenType::LParen)));
+  assert!(matches!(&java_tokens[3], Swc4jToken::IdentOther(name) if name == "a"));
+  assert!(matches!(&java_tokens[5], Swc4jToken::IdentKnown(name) if name == "number"));
+  assert!(matches!(java_tokens[12], Swc4jToken::Keyword(TokenType::Return)));
+  assert!(matches!(java_tokens[14], Swc4jToken::BinaryOperator(TokenType::Add)));
+  assert!(tokens[0].had_line_break);
+  assert!(!tokens[1].had_line_break);
+  assert!(!tokens[2].had_line_break);
+  assert!(!tokens[3].had_line_break);
+  assert!(!tokens[12].had_line_break);
+  assert_eq!(BytePos(1), tokens[0].span.lo);
+  assert_eq!(BytePos(9), tokens[0].span.hi);
+}
+
+/// The tokens of a script with captured tokens, as Java receives them.
+fn java_tokens(code: &str, media_type: MediaType) -> Vec<Swc4jToken> {
+  let options = options::ParseOptions {
+    capture_tokens: true,
+    media_type,
+    parse_mode: ParseMode::Script,
+    ..Default::default()
+  };
+  let output = core::parse(code.to_owned(), &options, &mut None).unwrap();
+  let tokens = output.tokens.unwrap();
+  tokens.iter().map(|token| to_swc4j_token(code, token)).collect()
+}
+
+#[test]
+fn test_parse_tokens_after_html_comment() {
+  // The lexer skips the comment while it reads the next token, so the span
+  // of the token includes the comment, but its text does not.
+  let first = |code: &str| java_tokens(code, MediaType::JavaScript).remove(0);
+  for space in ["\n", "\n\u{a0}", "\n\u{2003}", "\n/* a */ ", "\n/*/ a */ ", "\n/*/\u{1f4a5}*/"] {
+    let prefix = format!("<!-- c{space}");
+    let token = first(&format!("{prefix}async function f() {{}}"));
+    assert!(matches!(&token, Swc4jToken::IdentKnown(text) if text == "async"), "{token:?}");
+    let token = first(&format!("{prefix}get = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentKnown(text) if text == "get"), "{token:?}");
+    let token = first(&format!("{prefix}1n;"));
+    assert!(matches!(&token, Swc4jToken::BigInt { raw } if raw == "1n"), "{token:?}");
+    let token = first(&format!("{prefix}123;"));
+    assert!(matches!(&token, Swc4jToken::Num { raw, .. } if raw == "123"), "{token:?}");
+    let token = first(&format!("{prefix}\"<!-- abc\";"));
+    assert!(
+      matches!(&token, Swc4jToken::Str { raw, value } if raw == "\"<!-- abc\"" && value == "<!-- abc"),
+      "{token:?}"
+    );
+    let token = first(&format!("{prefix}out = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentOther(text) if text == "out"), "{token:?}");
+    let token = first(&format!("{prefix}override = 1;"));
+    assert!(matches!(&token, Swc4jToken::IdentOther(text) if text == "override"), "{token:?}");
+  }
+  // A template is split at its own backquote, even with one in the comment.
+  let tokens = java_tokens("<!-- `c\n`a${x}b`", MediaType::JavaScript);
+  assert!(matches!(tokens[0], Swc4jToken::GenericOperator(TokenType::BackQuote)));
+  assert!(matches!(&tokens[1], Swc4jToken::Template { raw, cooked: Some(cooked) } if raw == "a" && cooked == "a"));
+  // The same after a closing HTML-style comment at the start of a line.
+  let tokens = java_tokens("x\n--> c\n0x1n", MediaType::JavaScript);
+  assert!(matches!(&tokens[1], Swc4jToken::BigInt { raw } if raw == "0x1n"), "{:?}", tokens[1]);
+}
+
+#[test]
+fn test_span_lines_after_each_line_terminator() {
+  // A line ends at LF, CR, U+2028 and U+2029, and a CRLF ends one line.
+  let code = "a;\rb;\u{2028}c;\u{2029}d;\r\ne;";
+  let mut map = ByteToIndexMap::new();
+  let positions: Vec<usize> = ["b", "c", "d", "e"].iter().map(|name| code.find(name).unwrap() + 1).collect();
+  for position in &positions {
+    map.register_by_byte_pos(&BytePos(*position as u32));
+  }
+  map.update_by_str(code);
+  let lines: Vec<(u32, u32)> = positions
+    .iter()
+    .map(|position| {
+      let span_ex = map.get_span_ex_by_byte_pos(&BytePos(*position as u32));
+      (span_ex.line, span_ex.column)
+    })
+    .collect();
+  assert_eq!(vec![(2, 1), (3, 1), (4, 1), (5, 1)], lines);
+  // A node without a span, such as one that a plugin created, has the dummy
+  // span, also in a debug build.
+  map.register_by_span(&DUMMY_SP);
+  let span_ex = map.get_span_ex_by_span(&DUMMY_SP);
+  assert_eq!((0, 0, 0, 0), (span_ex.start, span_ex.end, span_ex.line, span_ex.column));
+}
+
+#[test]
+fn test_big_int_raw_values() {
+  // A BigInt from Java has the value of its raw text, in every radix.
+  let value = |raw: &str| ast_utils::parse_big_int_raw(raw).map(|value| value.to_string()).ok();
+  assert_eq!(Some("255".to_owned()), value("0xFFn"));
+  assert_eq!(Some("255".to_owned()), value("0XFFn"));
+  assert_eq!(Some("5".to_owned()), value("0b101n"));
+  assert_eq!(Some("63".to_owned()), value("0o77n"));
+  assert_eq!(Some("1000".to_owned()), value("1_000n"));
+  assert_eq!(Some("0".to_owned()), value("0n"));
+  assert_eq!(Some("255".to_owned()), value("0xF_Fn"));
+  // A literal type can have a minus sign.
+  assert_eq!(Some("-1".to_owned()), value("-1n"));
+  assert_eq!(Some("0".to_owned()), value("-0n"));
+  assert_eq!(Some("-31".to_owned()), value("-0x1Fn"));
+  assert_eq!(Some("-10".to_owned()), value("-1_0n"));
+  for raw in ["-n", "--1n", "- 1n", "+1n", "-01n", "-_1n", "-0xn", "", "123", "123x", "1__2n", "_1n", "1_n", "0x_1n", "0xn", "n", "12a3n", "01n", "0_1n", "0x-1n", "0x+fn", "١n", "0xGn", "0b2n"] {
+    assert_eq!(None, value(raw), "{raw}");
+  }
 }
 
 #[test]

@@ -41,13 +41,16 @@ Media type of the source text contains the following values:
 
 ### Parse Mode (Shared)
 
-Parse mode tells SWC to parse the code as Module or Script. Default is `Program` that lets SWC to determine the actual parse mode. The values are as follows:
+Use `Module` or `Script` to choose the input grammar explicitly. The default `Program` lets SWC detect the grammar from the source with the following media-type overrides.
 
-| Parse Mode |
-| ---------- |
-| Program    |
-| Module     |
-| Script     |
+| Media type | Input grammar with `Program` |
+| --- | --- |
+| `Cjs` | `Script` |
+| `Cts` | `Module` |
+| `Mjs` | `Module` |
+| `Mts` | `Module` |
+
+`Cts` uses the module grammar so that TypeScript import and export assignments can be parsed. The [transpiler's module kind](transpile.md#module-kind) selects the output format after parsing succeeds.
 
 ### Plugin Host (Shared)
 

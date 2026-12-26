@@ -105,7 +105,7 @@ This feature provides a compiler that:
 ### Quick Start
 
 ```java
-import com.caoccao.javet.swc4j.compiler.*;
+import com.caoccao.swc4j.compiler.*;
 
 // Create a compiler targeting JDK 17
 ByteCodeCompiler compiler = ByteCodeCompiler.of(

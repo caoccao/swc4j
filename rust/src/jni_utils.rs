@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,11 +15,13 @@
 * limitations under the License.
 */
 
+use std::ffi::CString;
 use std::sync::OnceLock;
 
 use anyhow::Result;
 use jni::objects::{Global, JClass, JMethodID, JObject, JStaticMethodID, JString};
-use jni::strings::JNIString;
+use jni::strings::{JNIStr, JNIString};
+use swc_ext::swc::atoms::{wtf8::{Wtf8, Wtf8Buf}, Wtf8Atom};
 use jni::signature::RuntimeMethodSignature;
 use jni::Env;
 
@@ -63,7 +65,7 @@ macro_rules! call_as_double {
       Ok(java_object) => java_object
         .d()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -82,7 +84,7 @@ macro_rules! call_as_int {
       Ok(java_object) => java_object
         .i()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -94,7 +96,7 @@ macro_rules! call_as_object {
       Ok(java_object) => java_object
         .l()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -114,7 +116,7 @@ macro_rules! call_static_as_boolean {
       Ok(java_object) => java_object
         .z()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -135,7 +137,7 @@ macro_rules! call_static_as_int {
       Ok(java_object) => java_object
         .i()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -148,7 +150,7 @@ macro_rules! call_static_as_object {
       Ok(java_object) => java_object
         .l()
         .map_err(|err| anyhow::anyhow!("Couldn't convert {} because {}", $name, err)),
-      Err(err) => panic!("Couldn't call {} because {}", $name, err),
+      Err(err) => Err(anyhow::anyhow!("Couldn't call {} because {}", $name, err)),
     }
   };
 }
@@ -204,6 +206,68 @@ macro_rules! optional_string_to_jstring {
   };
 }
 pub(crate) use optional_string_to_jstring;
+
+/// Reads the UTF-16 units directly, including unpaired surrogates.
+pub fn jstring_to_wtf8(env: &Env<'_>, value: &JObject<'_>) -> Result<Wtf8Atom> {
+  anyhow::ensure!(!value.is_null(), "Expected a Java string");
+  let value = env.as_cast::<JString>(value)?;
+  Ok(Wtf8Atom::new(Wtf8Buf::from_ill_formed_utf16(&jstring_to_utf16_code_units(env, &value)?)))
+}
+
+/// Reject ill-formed source before SWC assigns offsets. Unlike decoded
+/// literal values, the source must have a lossless UTF-8 representation.
+pub fn jstring_to_source_code(env: &Env<'_>, value: &JString<'_>) -> Result<String> {
+  if value.is_null() {
+    return Ok(String::new());
+  }
+  let units = jstring_to_utf16_code_units(env, value)?;
+  String::from_utf16(&units).map_err(|_| {
+    let offset: usize = char::decode_utf16(units.iter().copied())
+      .map_while(Result::ok)
+      .map(char::len_utf16)
+      .sum();
+    anyhow::anyhow!("Unpaired surrogate in source at UTF-16 offset {offset}")
+  })
+}
+
+fn jstring_to_utf16_code_units(env: &Env<'_>, value: &JString<'_>) -> Result<Vec<u16>> {
+  let raw = env.get_raw();
+  // Safety: the reference is a non-null java.lang.String. Its length
+  // is immutable and the buffer covers exactly that many UTF-16 units.
+  let units = unsafe {
+    let jni = &(**raw).v1_2;
+    let len = (jni.GetStringLength)(raw, value.as_raw());
+    let mut units = vec![0; len as usize];
+    (jni.GetStringRegion)(raw, value.as_raw(), 0, len, units.as_mut_ptr());
+    units
+  };
+  anyhow::ensure!(!env.exception_check(), "Could not read Java string");
+  Ok(units)
+}
+
+/// A Java string with the UTF-16 code units of a WTF-8 text, which may have
+/// unpaired surrogates, e.g. the value of the JavaScript string `'\ud800'`.
+/// A Rust string cannot hold them, but a Java string can.
+pub fn wtf8_to_jstring<'local>(env: &mut Env<'local>, text: &Wtf8) -> Result<JString<'local>> {
+  // Modified UTF-8 encodes each UTF-16 code unit on its own, and NUL with two
+  // bytes, so that there is no NUL in the text.
+  let mut bytes = Vec::with_capacity(text.len() + 1);
+  for unit in text.to_ill_formed_utf16() {
+    match unit {
+      0x01..=0x7F => bytes.push(unit as u8),
+      0x00 | 0x80..=0x7FF => bytes.extend([0xC0 | (unit >> 6) as u8, 0x80 | (unit & 0x3F) as u8]),
+      _ => bytes.extend([
+        0xE0 | (unit >> 12) as u8,
+        0x80 | ((unit >> 6) & 0x3F) as u8,
+        0x80 | (unit & 0x3F) as u8,
+      ]),
+    }
+  }
+  let text = CString::new(bytes)?;
+  // Safety: the bytes are modified UTF-8.
+  let text = unsafe { JNIStr::from_cstr_unchecked(&text) };
+  Ok(JString::from_jni_str(env, text)?)
+}
 
 macro_rules! string_to_jstring {
   ($env: ident, $s: expr) => {

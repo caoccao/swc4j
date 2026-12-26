@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2026. caoccao.com Sam Cao
+ * Copyright (c) 2024-2027. caoccao.com Sam Cao
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,12 +17,12 @@
 import org.gradle.internal.os.OperatingSystem
 
 object Config {
-    const val GROUP_ID = "com.caoccao.javet"
+    const val GROUP_ID = "com.caoccao.swc4j"
     const val NAME = "swc4j"
     const val VERSION = Versions.SWC4J
     const val URL = "https://github.com/caoccao/swc4j"
 
-    const val MODULE_NAME = "$GROUP_ID.$NAME"
+    const val MODULE_NAME = GROUP_ID
 
     object Pom {
         const val ARTIFACT_ID = "swc4j"
@@ -83,7 +83,7 @@ object Config {
         const val JMH = "1.37"
         const val JSON_UNIT_ASSERTJ = "5.1.0"
         const val JUNIT = "6.0.1"
-        const val SWC4J = "2.4.0"
+        const val SWC4J = "3.0.0"
     }
 }
 
@@ -136,17 +136,16 @@ afterEvaluate {
 }
 
 tasks.register<Exec>("buildJNIHeaders") {
-    mkdir("$buildDir/generated/tmp/jni")
-    providers.exec {
-        workingDir("$projectDir")
-        commandLine(
-            "javac",
-            "-h",
-            "rust/src/jni",
-            "-d",
-            "$buildDir/generated/tmp/jni",
-            "src/main/java/com/caoccao/javet/swc4j/Swc4jNative.java",
-        )
+    val classDirectory = "$buildDir/generated/tmp/jni"
+    val headerDirectory = "rust/src/jni"
+    val source = "src/main/java/com/caoccao/swc4j/Swc4jNative.java"
+    inputs.file(source)
+    outputs.file("$headerDirectory/com_caoccao_swc4j_Swc4jNative.h")
+    workingDir = projectDir
+    commandLine("javac", "-h", headerDirectory, "-d", classDirectory, source)
+    doFirst {
+        mkdir(classDirectory)
+        mkdir(headerDirectory)
     }
 }
 

@@ -33,27 +33,27 @@ class Calculator {
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/ArrowExpressionProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/AnonymousInnerClassProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ClosureAnalyzer.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/ArrowExpressionProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/AnonymousInnerClassProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ClosureAnalyzer.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowBasic.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowParams.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowBody.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowClosure.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowFunctionalInterface.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowNested.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowEdgeCases.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowCustomInterface.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowTypeInference.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowRecursive.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowMutableCapture.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowGeneric.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowFnType.java` ✓
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowCaptureLeak.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowBasic.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowParams.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowBody.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowClosure.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowFunctionalInterface.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowNested.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowEdgeCases.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowCustomInterface.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowTypeInference.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowRecursive.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowMutableCapture.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowGeneric.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowFnType.java` ✓
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/arrow/TestCompileAstArrowCaptureLeak.java` ✓
 
-**AST Definition:** [Swc4jAstArrowExpr.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/Swc4jAstArrowExpr.java)
+**AST Definition:** [Swc4jAstArrowExpr.java](../../../../src/main/java/com/caoccao/swc4j/ast/expr/Swc4jAstArrowExpr.java)
 
 ---
 
@@ -1359,7 +1359,7 @@ Use primitive specializations to avoid boxing:
 
 ## References
 
-- **AST Definition:** [Swc4jAstArrowExpr.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/Swc4jAstArrowExpr.java)
+- **AST Definition:** [Swc4jAstArrowExpr.java](../../../../src/main/java/com/caoccao/swc4j/ast/expr/Swc4jAstArrowExpr.java)
 - **JVM Specification:** Chapter 4.7.6 - Inner Classes
 - **Java Lambda Specification:** JSR 335
 - **TypeScript Specification:** Arrow Functions

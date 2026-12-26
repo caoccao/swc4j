@@ -143,4 +143,4 @@ ServiceDog.speak() = Woof
 
 In this tutorial we've learned how to implement Java interfaces, define abstract classes, and combine `extends` with `implements`. The compiled classes fully participate in the Java type system — they can be cast to interfaces and checked with `instanceof`.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler07InterfacesAndAbstractClasses.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler07InterfacesAndAbstractClasses.java).

@@ -6,14 +6,13 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** ✅ Partially Implemented (Basic functionality working)
 
-**Implementation File:** [ArrayLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java) ✅
+**Implementation File:** [ArrayLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java) ✅
 
 **Test Files:**
-- [TestCompileAstArrayLit.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstArrayLit.java) ✅ (255 tests passing)
-- [TestCompileAstArrayLitJavaArrayMethods.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrayMethods.java) ✅ (35 tests for .length, getter, setter)
-- [TestCompileAstArrayLitJavaArrays.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrays.java) ✅ (36 tests passing for supported methods)
+- [arraylit](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit) ✅ (255 tests passing)
+- [TestCompileAstArrayLitJavaArrays.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrays.java) ✅ (36 tests passing for supported methods)
 
-**AST Definition:** [Swc4jAstArrayLit.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstArrayLit.java)
+**AST Definition:** [Swc4jAstArrayLit.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstArrayLit.java)
 
 ---
 
@@ -81,7 +80,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **✅ Implemented Features:**
 
-**Implementation File:** [CallExpressionForArrayProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/callexpr/CallExpressionForArrayProcessor.java) ✅
+**Implementation File:** [CallExpressionForArrayProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/callexpr/CallExpressionForArrayProcessor.java) ✅
 
 **Purpose:** Handles method call expressions on Java arrays (not ArrayList), implementing supported methods and providing clear error messages for unsupported methods.
 
@@ -103,7 +102,7 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
    - ✅ **toString()** - Converts to comma-separated string
 
 3. **ArrayApiUtils Helper Class**
-   - **File:** [ArrayApiUtils.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/utils/ArrayApiUtils.java)
+   - **File:** [ArrayApiUtils.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/ArrayApiUtils.java)
    - Provides static utility methods for all supported array operations
    - Separate implementations for each primitive type (int[], double[], boolean[], etc.) and Object[]
    - Follows JavaScript semantics for compatibility
@@ -1530,8 +1529,8 @@ namespace com {
 - [Java ArrayList Documentation](https://docs.oracle.com/javase/8/docs/api/java/util/ArrayList.html)
 - [Java Arrays Class](https://docs.oracle.com/javase/8/docs/api/java/util/Arrays.html)
 - [JVM Array Instructions](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html#jvms-6.5.newarray)
-- [ArrayLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java)
-- [Swc4jAstArrayLit.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstArrayLit.java)
+- [ArrayLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/ArrayLiteralProcessor.java)
+- [Swc4jAstArrayLit.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstArrayLit.java)
 
 ---
 
@@ -1555,16 +1554,16 @@ namespace com {
   - Type inference updated in TypeResolver for return types
   - 21 comprehensive tests added in TestCompileAstArrayLitJavaArrays.java covering all methods and edge cases
   - **Implementation files:**
-    - [CallExpressionForArrayProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/callexpr/CallExpressionForArrayProcessor.java)
-    - [ArrayApiUtils.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/utils/ArrayApiUtils.java) (NEW)
-  - **Test file:** [TestCompileAstArrayLitJavaArrays.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrays.java)
+    - [CallExpressionForArrayProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/callexpr/CallExpressionForArrayProcessor.java)
+    - [ArrayApiUtils.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/ArrayApiUtils.java) (NEW)
+  - **Test file:** [TestCompileAstArrayLitJavaArrays.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/arraylit/TestCompileAstArrayLitJavaArrays.java)
 
 - ✅ **Java Array .length, getter, and setter** - Previously implemented and working
   - 35 tests in TestCompileAstArrayLitJavaArrayMethods.java verify .length property, arr[i] getter, and arr[i] = value setter
   - Handles all primitive types (int[], double[], boolean[], etc.) and reference types (String[], Object[], etc.)
   - **Implementation files:**
-    - [MemberExpressionProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java) (for .length and getter)
-    - [AssignExpressionProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/AssignExpressionProcessor.java) (for setter)
+    - [MemberExpressionProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java) (for .length and getter)
+    - [AssignExpressionProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/AssignExpressionProcessor.java) (for setter)
 
 - ✅ **toSpliced() method (ES2023)** - Implemented in CallExpressionProcessor.java with ArrayApiUtils helper
   - Non-mutating version of splice() that returns a new array with elements removed/inserted

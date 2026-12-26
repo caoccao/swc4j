@@ -14,11 +14,11 @@ for (; condition; ) { /* body */ }        // init and update optional
 for (;;) { /* infinite loop */ }          // all parts optional
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/ForStatementProcessor.java` (to be created)
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/ForStatementProcessor.java` (to be created)
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/forstmt/TestCompileAstForStmt*.java` (to be created)
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/forstmt/TestCompileAstForStmt*.java` (to be created)
 
-**AST Definition:** [Swc4jAstForStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstForStmt.java)
+**AST Definition:** [Swc4jAstForStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstForStmt.java)
 
 ---
 
