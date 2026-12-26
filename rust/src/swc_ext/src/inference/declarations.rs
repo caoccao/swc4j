@@ -183,8 +183,6 @@ pub(crate) struct Parameter<'a> {
   pub pattern: Option<&'a Pat>,
   /// The type inferred from a constructor default or the rest tuple after partial application.
   pub inferred: Option<Type>,
-  /// Another type that an argument also needs, because the called value can be a function with this type for its parameter.
-  pub limit: Option<Type>,
   pub name: Option<&'a Ident>,
   pub annotation: Option<&'a TsType>,
   pub is_optional: bool,
@@ -192,13 +190,25 @@ pub(crate) struct Parameter<'a> {
 }
 
 impl<'a> Parameter<'a> {
+  /// A parameter that no program writes, with a type that one could write.
+  pub fn with_annotation(annotation: &'a TsType, is_optional: bool, is_rest: bool) -> Self {
+    Self {
+      initializer: None,
+      pattern: None,
+      inferred: None,
+      name: None,
+      annotation: Some(annotation),
+      is_optional,
+      is_rest,
+    }
+  }
+
   /// A parameter that no program writes.
   pub fn with_type(ty: Type, is_optional: bool) -> Self {
     Self {
       initializer: None,
       pattern: None,
       inferred: Some(ty),
-      limit: None,
       name: None,
       annotation: None,
       is_optional,
@@ -218,7 +228,6 @@ impl<'a> Parameter<'a> {
       annotation: pattern_annotation(pat),
       initializer: pat.as_assign().map(|assign| &*assign.right),
       inferred: None,
-      limit: None,
       is_optional,
       is_rest: pat.is_rest(),
     }
@@ -243,7 +252,6 @@ impl<'a> Parameter<'a> {
         .and_then(|param| param.param.as_assign())
         .map(|assign| &*assign.right),
       inferred: None,
-      limit: None,
       is_optional,
       is_rest: false,
     }
@@ -262,7 +270,6 @@ impl<'a> Parameter<'a> {
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
       initializer: None,
       inferred: None,
-      limit: None,
       is_optional: id.is_some_and(|id| id.optional),
       is_rest: param.is_rest(),
     }
@@ -498,7 +505,7 @@ impl<'a> Field<'a> {
   /// Read the types of a member of a class in another scope, which has the arguments of the class.
   pub(super) fn move_to(&mut self, scope: &mut impl FnMut(usize) -> usize) {
     match self {
-      Self::Class(block, _) | Self::Parameter(block, _) => *block = scope(*block),
+      Self::Class(block, _) | Self::Mapped(block, ..) | Self::Parameter(block, _) => *block = scope(*block),
       Self::Overloads(fields) => fields.iter_mut().for_each(|field| field.move_to(scope)),
       _ => {}
     }
@@ -510,6 +517,15 @@ impl<'a> Field<'a> {
 pub(crate) enum Visibility {
   Private,
   Protected,
+}
+
+/// Whether an expression is only a literal, also with a sign.
+fn is_literal(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Lit(_) => true,
+    Expr::Unary(unary) => is_literal(&unary.arg),
+    _ => false,
+  }
 }
 
 /// The name of a parameter that also declares a property.
@@ -823,12 +839,21 @@ impl<'a> Shape<'a> {
         let mut fields = field.overloads();
         fields.retain(|field| matches!(field, Field::Class(..)));
         fields.extend(added.overloads());
+        *field = Field::Overloads(fields);
+      }
+    }
+    self.sort_overloads();
+  }
+
+  /// The overloads of several declarations are in the order of the program.
+  pub fn sort_overloads(&mut self) {
+    for field in self.names.values_mut() {
+      if let Field::Overloads(fields) = field {
         fields.sort_by_key(|field| match field {
           Field::Class(_, member) => member.span().lo,
           Field::Signature(_, member) => member.span().lo,
           _ => Default::default(),
         });
-        *field = Field::Overloads(fields);
       }
     }
   }
@@ -884,11 +909,13 @@ pub(super) enum CacheKey {
 }
 
 /// Two types that the program compares.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Comparison {
   /// Two functions, how a callback changes their comparison, and whether the target is a part of an intersection.
   Functions(usize, usize, Option<Callback>, bool),
   Objects(usize, usize),
+  /// Two types that depend on type parameters.
+  Waiting(usize, usize, bool),
 }
 
 /// How TypeScript compares two types.
@@ -899,6 +926,8 @@ pub(super) enum Relation {
   Assignable,
   /// Whether the types can have the same value, so that a program can compare them.
   Comparable,
+  /// Like `Assignable`, but nothing tells what a type parameter extends.
+  Restrictive,
   /// Like `Subtype`. The order of two types that contain each other is also defined, e.g. of `object` and `{}`.
   StrictSubtype,
   /// Whether all values of the first type belong to the second one. This does not trust `any` and missing properties.
@@ -977,7 +1006,7 @@ pub(crate) struct AliasOrigin {
 type ArgumentKey = (usize, usize, Option<Option<Type>>);
 
 /// What makes a type of a comparison, which can contain itself with other type arguments.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ComparedDeclaration {
   /// The address of a function or of its result, or the one of a type `{ .. }`.
   Function(usize),
@@ -992,7 +1021,7 @@ enum ComparedDeclaration {
 
 /// One side of a comparison of two types.
 struct ComparedType {
-  declaration: Option<ComparedDeclaration>,
+  declarations: Vec<ComparedDeclaration>,
   /// Whether this or an outer type is the third one with the same declaration. An older type does not count, because the
   /// arguments of a type are older than itself.
   is_repeated: bool,
@@ -1071,7 +1100,7 @@ pub(crate) struct Inference<'a> {
   /// The last types of each kind, and what they have in common.
   common_types: HashMap<CommonType, (Vec<Type>, Type)>,
   /// The unfinished comparisons, from the outer ones to the inner ones. Until the end, their types count as assignable.
-  comparisons: HashMap<(Comparison, Relation), usize>,
+  pub(super) comparisons: HashMap<(Comparison, Relation), usize>,
   /// The objects in these comparisons, in the same order.
   comparison_types: Vec<[ComparedType; 2]>,
   /// The functions whose results are being read, from the outer ones to the inner ones. Until the end, they have no type.
@@ -1085,14 +1114,16 @@ pub(crate) struct Inference<'a> {
   pub(super) checked: HashMap<usize, Type>,
   /// The constraints of the type parameters, for the metadata of decorators.
   pub(super) constraints: HashMap<Id, &'a TsType>,
+  /// The comparisons of types with type parameters.
+  pub(super) open: super::open_types::OpenComparisons<'a>,
   /// The declarations of arrays and tuples that TypeScript never treats as the same type. See `is_same_list`.
   pub(super) own_lists: Option<HashSet<usize>>,
   /// How the current types are compared.
   pub(super) relation: Relation,
   /// The constructors of the types in the metadata of decorators.
   pub(super) runtime_types: HashMap<(usize, usize), super::metadata::RuntimeType>,
-  /// The type parameters such as `const T`, and whether an array for one of them can change.
-  pub(super) const_params: HashMap<Id, bool>,
+  /// The type parameters such as `const T`.
+  pub(super) const_params: HashSet<Id>,
   /// How often the arguments of two types of the library were compared.
   #[cfg(test)]
   pub(super) compared_types: usize,
@@ -1135,8 +1166,10 @@ pub(crate) struct Inference<'a> {
   pub(super) is_target_part: bool,
   /// The classes that share their name with an interface, by the scope of the interface.
   pub merged_classes: HashMap<usize, usize>,
-  /// The types of the objects of such classes, if they have type parameters.
-  pub merged_instances: HashSet<usize>,
+  /// The same for the interfaces by the scopes of their classes.
+  pub interface_of_class: HashMap<usize, usize>,
+  /// The pairs of types that are being compared with `is_identical`.
+  pub(super) identical: Vec<(Type, Type)>,
   /// Whether something nests too deeply in the current declaration.
   is_too_deep: bool,
   /// The generic types with an argument that is not known. The same one can stand for different types.
@@ -1145,6 +1178,8 @@ pub(crate) struct Inference<'a> {
   pub(super) library_block: Option<usize>,
   /// The types of the objects from the library.
   pub(super) library_objects: HashMap<usize, Rc<super::library_types::LibraryType>>,
+  /// The names of the types of the library by their scopes.
+  pub(super) library_names: HashMap<usize, Atom>,
   /// The interfaces of the library by their names and arguments.
   pub(super) library_types: HashMap<(Atom, Vec<Option<Type>>), Rc<super::library_types::LibraryType>>,
   /// The types of `this` in the methods of object literals.
@@ -1189,6 +1224,8 @@ pub(crate) struct Inference<'a> {
   pub(super) waiting: Vec<WaitingType<'a>>,
   pub(super) waiting_annotations: HashMap<(usize, usize), usize>,
   pub(super) waiting_values: HashMap<WaitingValue, usize>,
+  /// Where the types go that the program does not write.
+  pub written_types: Option<&'a super::written_types::WrittenTypes>,
   /// The directions in which the arguments of generic declarations are compared, by the names of the declarations.
   pub(super) variances: HashMap<Id, Variances>,
   /// The signatures of values with one of several types, by the functions that make them.
@@ -1633,8 +1670,8 @@ impl<'a> Symbols<'a> {
     if let Some(name) = self.recursive_declaration(scope) {
       return Some(ComparedDeclaration::Object(name));
     }
-    if let Some(library) = self.inference.library_objects.get(&scope) {
-      return Some(ComparedDeclaration::Library(library.name.clone()));
+    if let Some(name) = self.inference.library_names.get(&scope) {
+      return Some(ComparedDeclaration::Library(name.clone()));
     }
     let shape = self.inference.shapes.get(&scope)?;
     match shape.kind {
@@ -1651,37 +1688,68 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Whether the library itself has an array type such as `number[]`.
+  fn is_library_array(&self, scope: usize) -> bool {
+    let shape = self
+      .inference
+      .shapes
+      .get(&scope)
+      .filter(|shape| shape.kind == Kind::Array);
+    let Some((shape, Some(Some(element)))) = shape.map(|shape| (shape, &shape.element)) else {
+      return false;
+    };
+    let is_common = matches!(element, Type::Any | Type::String | Type::Unknown);
+    is_common
+      || !shape.is_readonly && (matches!(element, Type::BigInt | Type::Number | Type::Symbol) || element.is_never())
+  }
+
   /// The declaration of a type in a comparison. Each function type of the program is one of its own.
   fn compared_type(&self, comparison: Comparison, is_target: bool) -> ComparedType {
-    let (declaration, order) = match comparison {
+    let (declarations, order) = match comparison {
       // TypeScript compares a parameter that is a function together with the function around it.
-      Comparison::Functions(_, _, Some(_), _) => (None, 0),
+      Comparison::Functions(_, _, Some(_), _) => (vec![], 0),
       Comparison::Functions(source, target, None, _) => {
         let index = if is_target { target } else { source };
         let signature = &self.inference.functions[index];
-        (signature.identity().map(ComparedDeclaration::Function), index + 1)
+        let declaration = signature.identity().map(ComparedDeclaration::Function);
+        (declaration.into_iter().collect(), index + 1)
       }
+      Comparison::Waiting(..) => (vec![], 0),
       Comparison::Objects(source, target) => {
+        // See `object_comparison`.
+        let target = if target > usize::MAX / 2 {
+          usize::MAX - target
+        } else {
+          target
+        };
         let scope = if is_target { target } else { source };
-        (self.compared_declaration(scope), scope)
+        // TypeScript already has some types before it reads the program.
+        let order = if self.is_library_array(scope) { 0 } else { scope };
+        // Each part of an intersection counts.
+        let parts = self.parts(scope).into_iter();
+        (
+          parts.filter_map(|part| self.compared_declaration(part)).collect(),
+          order,
+        )
       }
     };
-    let mut outer = self
+    let outer = self
       .inference
       .comparison_types
       .iter()
       .map(|types| &types[usize::from(is_target)]);
-    let is_repeated = outer.clone().next_back().is_some_and(|ty| ty.is_repeated)
-      || declaration.is_some() && {
-        let (mut count, mut last) = (0, 0);
-        for ty in outer.by_ref().filter(|ty| ty.declaration == declaration) {
-          count += usize::from(ty.order >= last);
-          last = ty.order;
-        }
-        count + usize::from(order >= last) >= 3
-      };
+    let has_repeated = |declaration: &ComparedDeclaration| {
+      let (mut count, mut last) = (0, 0);
+      for ty in outer.clone().filter(|ty| ty.declarations.contains(declaration)) {
+        count += usize::from(ty.order >= last);
+        last = ty.order;
+      }
+      count + usize::from(order >= last) >= 3
+    };
+    let is_repeated =
+      outer.clone().next_back().is_some_and(|ty| ty.is_repeated) || declarations.iter().any(has_repeated);
     ComparedType {
-      declaration,
+      declarations,
       is_repeated,
       order,
     }
@@ -1701,6 +1769,9 @@ impl<'a> Symbols<'a> {
     }
     if let Some(known) = self.inference.assignable.get(&comparison).copied() {
       self.recall(&key);
+      if let Some(marks) = self.inference.open.marked.get(&comparison) {
+        self.inference.open.marks = self.inference.open.marks.or(*marks);
+      }
       return known;
     }
     let types = [false, true].map(|is_target| self.compared_type(comparison.0, is_target));
@@ -1716,7 +1787,16 @@ impl<'a> Symbols<'a> {
     let start = self.inference.unsettled_count();
     let outer = self.inference.assumed;
     let unfinished = self.inference.unfinished_results;
+    let marks = std::mem::take(&mut self.inference.open.marks);
+    let is_provisional = std::mem::take(&mut self.inference.open.is_provisional);
     let (result, origin) = self.track(compare);
+    let is_final = !self.inference.open.is_provisional || result != Some(true);
+    self.inference.open.is_provisional |= is_provisional;
+    let own_marks = std::mem::replace(&mut self.inference.open.marks, marks);
+    if own_marks != Default::default() {
+      self.inference.open.marks = marks.or(own_marks);
+      self.inference.open.marked.insert(comparison, own_marks);
+    }
     self.inference.comparisons.remove(&comparison);
     self.inference.comparison_types.pop();
     if result.is_none() && self.inference.unfinished_results > unfinished {
@@ -1738,8 +1818,10 @@ impl<'a> Symbols<'a> {
     }
     self.inference.assumed = outer.min(assumed);
     self.inference.last_assumed = assumed;
-    self.inference.assignable.insert(comparison, result);
-    self.unsettle(key, origin);
+    if is_final {
+      self.inference.assignable.insert(comparison, result);
+      self.unsettle(key, origin);
+    }
     result
   }
 
@@ -2408,13 +2490,17 @@ impl<'a> Symbols<'a> {
         self.nested(|symbols| symbols.member_of_constraint(&constraint, name, ty.plain()))
       }
       Type::Conflict(_) | Type::Deferred(_) | Type::Limited(..) | Type::Spread(_) | Type::Unknown => None,
-      ty @ Type::Waiting(_) => match self.waited_value(ty)? {
-        WaitingValue::Intersection(parameter, ty) => {
+      ty @ Type::Waiting(_) => match self.waited_value(ty) {
+        Some(WaitingValue::Intersection(parameter, ty)) => {
           let ty = self.constrained_values(&parameter, &ty)?;
           self.member(&ty, name)
         }
-        WaitingValue::Uninferred(ty) => self.member(&ty, name),
-        _ => None,
+        Some(WaitingValue::Uninferred(ty)) => self.member(&ty, name),
+        // Such a type has the members of all values that it can have.
+        _ => {
+          let ty = self.base_constraint(ty)?;
+          self.nested(|symbols| symbols.member(&ty, name))
+        }
       },
       Type::Union(types) => {
         if let Some(element) = self.element_after_tuples(ty.plain(), name) {
@@ -2586,24 +2672,6 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Whether a class or an interface extends another one.
-  pub(crate) fn has_base(&self, scope: usize) -> bool {
-    let shape = self.inference.shapes.get(&scope);
-    shape.is_some_and(|shape| !shape.bases.is_empty())
-  }
-
-  /// Whether a base class can have a static member with this name.
-  pub(crate) fn has_inherited_member(&mut self, scope: usize, name: &Atom) -> bool {
-    let count = self.inference.shapes.get(&scope).map_or(0, |shape| shape.bases.len());
-    (0..count).any(|index| {
-      let property = self.request(|symbols| {
-        let base = symbols.base(scope, index)?;
-        Some(symbols.find_property(base, name))
-      });
-      !matches!(property, Some(Property::Missing))
-    })
-  }
-
   /// What is known about a member of an object.
   pub(super) fn find_property(&mut self, scope: usize, name: &Atom) -> Property {
     let mut scopes = vec![scope];
@@ -2679,15 +2747,11 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Whether a class or the type of its objects has no members that something else declares, such as a namespace or an
-  /// interface with the same name.
+  /// Whether a class or the type of its objects has no members that something else declares, such as a namespace with the
+  /// same name.
   pub(super) fn has_all_members(&self, scope: usize) -> bool {
     let is_instance = self.inference.shapes.get(&scope).is_some_and(|shape| shape.is_instance);
-    if is_instance {
-      !self.inference.merged_instances.contains(&scope)
-    } else {
-      self.inference.instances.contains_key(&scope)
-    }
+    is_instance || self.inference.instances.contains_key(&scope)
   }
 
   /// The type of a property that an object declares by its name, not by an index signature or as an element of an array.
@@ -3816,9 +3880,16 @@ impl<'a> Symbols<'a> {
       ResultContext::None | ResultContext::Own => None,
       ResultContext::Type(ty) => Some(ty.clone()),
     };
+    let has_const_place = matches!(&expected, Some(Some(ty)) if self.is_const_place(ty));
     let mut types = vec![];
     for value in returns {
-      types.push(self.initializer(block, value, expected.clone()));
+      // A type parameter such as `const T` only keeps the literals in an array or an object that the function returns.
+      let expected = if has_const_place && is_literal(value) {
+        None
+      } else {
+        expected.clone()
+      };
+      types.push(self.initializer(block, value, expected));
     }
     if returns_nothing {
       types.push(Some(Type::fixed(Literal::Undefined)));

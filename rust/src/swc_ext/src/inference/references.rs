@@ -29,7 +29,6 @@ use super::builder::is_logical_assignment;
 use super::contexts::Destination;
 use super::declarations::{Property, Signature, Value, Variable, VariableKind, pattern_annotation};
 use super::flow::{Reference, address, reference_expr};
-use super::signatures::SignatureKind;
 use super::types::{MAX_TYPES, Type};
 use crate::symbols::{MemberName, Symbols, computed_name, member_name};
 
@@ -268,14 +267,10 @@ impl<'a> Symbols<'a> {
     function: usize,
   ) -> Option<Signature<'a>> {
     let ty = self.function_context(block, place, function)?.without_nullish();
-    match self.signatures_of(&ty, SignatureKind::Call)?.as_slice() {
-      [function] => Some(self.inference.functions[*function].clone()),
-      functions => {
-        let index = *self.inference.function_indices.get(&function)?;
-        let body = self.inference.functions[index].body?;
-        self.combined_signature(functions, body)
-      }
-    }
+    let index = self.inference.function_indices.get(&function).copied();
+    let body = index.and_then(|index| self.inference.functions[index].body);
+    let signatures = self.contextual_signatures(&ty, body)?;
+    signatures.into_iter().next().map(|(_, signature)| signature)
   }
 
   /// The type of a variable after the tests of the other variables in its pattern. The outer option is none if they tell

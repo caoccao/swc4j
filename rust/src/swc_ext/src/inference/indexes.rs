@@ -55,6 +55,15 @@ impl<'a> Indexes<'a> {
     }
   }
 
+  /// Reads the types of the signatures of a class in the scopes with its type arguments.
+  pub fn move_to(&mut self, scope: &mut impl FnMut(usize) -> usize) {
+    for (block, _, field) in &mut self.unread {
+      *block = scope(*block);
+      field.move_to(scope);
+    }
+    self.others.iter_mut().for_each(|(_, field)| field.move_to(scope));
+  }
+
   /// Adds the signature for the keys of a type. `combine` gets the known one with the same keys and the new one.
   fn add(&mut self, keys: &Type, field: Field<'a>, combine: impl Fn(Field<'a>, Field<'a>) -> Field<'a>) {
     let known = match keys {

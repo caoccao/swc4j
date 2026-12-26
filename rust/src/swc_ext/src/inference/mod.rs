@@ -31,7 +31,6 @@ mod excess;
 mod expressions;
 mod facts;
 mod flow;
-mod generic_metadata;
 mod indexes;
 mod iterations;
 mod library;
@@ -43,6 +42,7 @@ mod mappings;
 mod members;
 mod metadata;
 mod narrowing;
+mod open_types;
 mod overloads;
 mod receivers;
 mod references;
@@ -54,6 +54,7 @@ mod types;
 mod unions;
 mod variances;
 mod widening;
+mod written_types;
 
 pub(crate) use calls::InferredNames;
 pub(crate) use declarations::{
@@ -61,7 +62,6 @@ pub(crate) use declarations::{
   Variable, VariableKind, parameter_name, pattern_annotation, variable_names,
 };
 pub(crate) use flow::{Graph, address};
-pub(crate) use library::is_object_member;
 pub(crate) use library_declarations::{has_member as library_has_member, is_namespace as is_library_namespace};
 pub(crate) use library_types::{is_library_alias, library_has_value, library_type, library_type_only, library_value};
 pub(crate) use members::{find_members, read_program};
@@ -71,3 +71,4 @@ pub(crate) use overloads::skip_assertions;
 pub(crate) use receivers::{this_types_of_class, this_types_of_interface};
 pub(crate) use references::{pattern_ids, private_name};
 pub(crate) use types::{Type, string_name};
+pub(crate) use written_types::WrittenTypes;

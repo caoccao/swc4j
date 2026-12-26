@@ -202,13 +202,23 @@ impl<'a> Symbols<'a> {
           facts
         }
       },
-      ty @ Type::Waiting(_) => match self.waited_value(ty)? {
-        WaitingValue::Intersection(parameter, ty) => {
+      ty @ Type::Waiting(_) => match self.waited_value(ty) {
+        Some(WaitingValue::Intersection(parameter, ty)) => {
           let ty = self.constrained_values(&parameter, &ty)?;
           self.facts(&ty)?
         }
-        WaitingValue::Uninferred(ty) => self.facts(&ty)?,
-        _ => return None,
+        Some(WaitingValue::Uninferred(ty)) => self.facts(&ty)?,
+        _ => {
+          let constraint = self.base_constraint(ty)?;
+          let mut facts = Facts(0);
+          for member in constraint.members() {
+            if self.is_open(member) {
+              return None;
+            }
+            facts = facts | self.facts(member)?;
+          }
+          facts
+        }
       },
       Type::String | Type::Mapping(_) => Facts::of_value(0).with_truthiness(None),
       Type::Symbol | Type::Unique(_) => Facts::of_value(SYMBOL) | Facts::TRUTHY,

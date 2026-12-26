@@ -255,7 +255,7 @@ impl<'a> Symbols<'a> {
     }
     let ty = match (signature.type_params, signature.annotation) {
       (None, _) => self.own_return_type(function),
-      (Some(_), Some(annotation)) => self.type_of(scope, annotation),
+      (Some(_), Some(annotation)) => self.annotated_type(scope, annotation),
       (Some(_), None) => {
         let ty = self.own_return_type(function)?;
         self.with_arguments(&ty, scope)
@@ -365,7 +365,10 @@ impl<'a> Symbols<'a> {
       type_params: Some(type_params),
       ..Default::default()
     };
-    Some(self.infer_arguments(site, &signature, type_params))
+    let args = self.infer_arguments(site, &signature, type_params);
+    let scope = self.apply(parent, type_params, &args);
+    self.settle_results(site, &signature, scope);
+    Some(args)
   }
 }
 

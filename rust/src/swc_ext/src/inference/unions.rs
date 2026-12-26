@@ -17,38 +17,60 @@
 //! The signatures of a value with one of several types. TypeScript makes each of them of one function per type: an argument
 //! belongs to all of these functions, and the result is the one of any of them.
 
-use swc_ecma_ast::*;
+use std::collections::HashMap;
 
+use swc_common::EqIgnoreSpan;
+use swc_ecma_ast::*;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::annotations::without_parens;
+use super::calls::uses_any;
 use super::declarations::{Names, Parameter, Relation, Shape, Signature};
 use super::overloads::{CallSite, Selection, skip_assertions};
 use super::signatures::SignatureKind;
 use super::types::{MAX_TYPES, Type};
+use super::written_types::{array_of, intersection_of, keyword, member_of, union_of};
 use crate::symbols::Symbols;
 
-/// The type that a function has for a parameter.
-#[derive(Clone)]
-struct Part {
-  /// The position of the function in its group.
-  function: usize,
-  /// The position of the parameter.
-  index: usize,
-  ty: Option<Type>,
-}
+/// The unions of intersections in the parameters of a combined signature that are worth the work.
+const MAX_ALTERNATIVES: usize = 25;
 
-/// The parameters of a group of functions.
-struct Parameters {
-  list: Vec<Vec<Part>>,
+/// The parameters of functions with types that the inference can read like the ones of a program.
+struct WrittenParameters {
+  list: Vec<TsType>,
   /// The number of arguments that a call needs.
   required: usize,
-  /// The parameters that can be missing.
-  optionals: Vec<bool>,
-  /// The types of all further arguments.
-  rest: Option<Vec<Part>>,
+  rest: Option<WrittenRest>,
 }
 
-impl Parameters {
-  fn at(&self, index: usize) -> Vec<Part> {
-    self.list.get(index).or(self.rest.as_ref()).cloned().unwrap_or_default()
+/// The type of all further arguments.
+#[derive(Clone)]
+enum WrittenRest {
+  Element(TsType),
+  /// A list that a type parameter stands for, from this position on.
+  List(TsType, usize),
+}
+
+impl WrittenRest {
+  fn at(&self, index: usize) -> TsType {
+    match self {
+      Self::Element(ty) => ty.clone(),
+      Self::List(ty, start) => member_of(ty.clone(), Some(index - start)),
+    }
+  }
+
+  fn element(self) -> TsType {
+    match self {
+      Self::Element(ty) => ty,
+      Self::List(ty, _) => member_of(ty, None),
+    }
+  }
+}
+
+impl WrittenParameters {
+  fn at(&self, index: usize) -> Option<TsType> {
+    let rest = || self.rest.as_ref().map(|rest| rest.at(index));
+    self.list.get(index).cloned().or_else(rest)
   }
 
   fn count(&self) -> usize {
@@ -63,28 +85,99 @@ impl Parameters {
     } else {
       (other, self)
     };
-    let has_rest = self.rest.is_some() || other.rest.is_some();
-    let mut list = vec![];
-    let mut optionals = vec![];
-    for index in 0..longest.count() {
-      // The order of the functions does not matter for an intersection, but the first one tells the type parameter.
-      list.push([self.at(index), other.at(index)].concat());
-      optionals.push(index >= self.required && index >= other.required);
-    }
-    let rest = match (has_rest, &longest.rest) {
-      (false, _) => None,
-      (true, Some(_)) => {
-        optionals.pop();
-        list.pop()
+    let both = |index: usize| {
+      let types = [longest, shorter]
+        .into_iter()
+        .filter_map(|parameters| parameters.at(index));
+      let mut types: Vec<_> = types.collect();
+      if types.len() == 1 {
+        types.remove(0)
+      } else {
+        intersection_of(types)
       }
-      (true, None) => Some(shorter.at(longest.count())),
+    };
+    let mut list: Vec<_> = (0..longest.count()).map(both).collect();
+    let rest = match (&longest.rest, &shorter.rest) {
+      (Some(_), _) => list.pop().map(WrittenRest::Element),
+      (None, Some(rest)) => Some(WrittenRest::Element(rest.at(longest.count()))),
+      (None, None) => None,
     };
     Self {
       list,
       required: self.required.max(other.required),
-      optionals,
       rest,
     }
+  }
+}
+
+/// The parts of the intersections in a type, one after the other for each member of its unions. There is no result if these are
+/// too many.
+fn alternatives(ty: &TsType) -> Option<Vec<Vec<TsType>>> {
+  let all = match without_parens(ty) {
+    TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(ty)) => {
+      let mut all: Vec<Vec<TsType>> = vec![vec![]];
+      for ty in &ty.types {
+        let parts = alternatives(ty)?;
+        let combined = all
+          .iter()
+          .flat_map(|known| parts.iter().map(|parts| [known.as_slice(), parts].concat()));
+        all = combined.collect();
+        if all.len() > MAX_ALTERNATIVES {
+          return None;
+        }
+      }
+      all
+    }
+    TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(ty)) => {
+      let types = ty.types.iter().map(|ty| alternatives(ty));
+      types.collect::<Option<Vec<_>>>()?.concat()
+    }
+    ty => vec![vec![ty.clone()]],
+  };
+  (all.len() <= MAX_ALTERNATIVES).then_some(all)
+}
+
+/// Several types together, or the only one.
+fn joined(mut types: Vec<TsType>, join: fn(Vec<TsType>) -> TsType) -> TsType {
+  if types.len() == 1 { types.remove(0) } else { join(types) }
+}
+
+/// Puts other names into a type.
+struct Renamer(HashMap<Id, Ident>);
+
+impl Renamer {
+  fn renamed(&mut self, ty: &TsType) -> TsType {
+    let mut ty = ty.clone();
+    ty.visit_mut_with(self);
+    ty
+  }
+}
+
+impl VisitMut for Renamer {
+  fn visit_mut_ident(&mut self, id: &mut Ident) {
+    if let Some(other) = self.0.get(&id.to_id()) {
+      *id = other.clone();
+    }
+  }
+}
+
+/// The names in a type.
+#[derive(Default)]
+struct UsedNames {
+  has_this: bool,
+  names: Vec<Id>,
+}
+
+impl Visit for UsedNames {
+  fn visit_ident(&mut self, id: &Ident) {
+    // The parameter `this` is no type.
+    if id.sym != "this" {
+      self.names.push(id.to_id());
+    }
+  }
+
+  fn visit_ts_this_type(&mut self, _: &TsThisType) {
+    self.has_this = true;
   }
 }
 
@@ -253,180 +346,199 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|function| self.inference.functions[*function].clone())
       .collect();
-    // The type parameters come from a function whose parameters use them.
-    let generic = signatures.iter().enumerate();
-    let generic = generic.filter_map(|(position, signature)| Some((position, signature.type_params?)));
-    let generic: Vec<_> = generic.collect();
-    if generic.is_empty() {
-      return self.combined_with(group, &signatures, None);
-    }
-    let mut bases = generic.into_iter();
-    bases.find_map(|base| self.combined_with(group, &signatures, Some(base)))
-  }
-
-  /// The combined signature with the type parameters of one of the functions.
-  fn combined_with(
-    &mut self,
-    group: &[usize],
-    signatures: &[Signature<'a>],
-    base: Option<(usize, &'a TsTypeParamDecl)>,
-  ) -> Option<Signature<'a>> {
-    let mut combined: Option<Parameters> = None;
-    for (position, function) in group.iter().enumerate() {
-      let function = match base {
-        Some((_, params)) if signatures[position].type_params.is_some() => self.renamed_signature(*function, params)?,
-        _ => *function,
-      };
-      let signature = self.inference.functions[function].clone();
-      if self.rest_list(&signature).is_some() {
-        return None;
+    let base = signatures.iter().find(|signature| signature.type_params.is_some());
+    let base = base.unwrap_or(&signatures[0]);
+    let block = self.type_scope(base.block);
+    let mut combined: Option<WrittenParameters> = None;
+    let mut receivers = vec![];
+    for signature in &signatures {
+      let parameters = self.written_parameters(signature, base, block)?;
+      if let Some(receiver) = signature.receiver {
+        receivers.push(match signature.type_params {
+          Some(_) => self.renamer(signature, base, block)?.renamed(receiver?),
+          None => {
+            let ty = self.receiver(signature)?;
+            self.named(block, ty)
+          }
+        });
       }
-      let arguments = self.arguments(&signature)?;
-      let part = |index: usize, ty: Option<Type>| {
-        let function = position;
-        vec![Part { function, index, ty }]
-      };
-      let count = arguments.count() - usize::from(arguments.rest.is_some());
-      let required = arguments.required();
-      let list = (0..count).map(|index| part(index, arguments.at(index).flatten()));
-      let parameters = Parameters {
-        list: list.collect(),
-        required,
-        optionals: (0..count).map(|index| index >= required).collect(),
-        rest: arguments.rest.clone().map(|ty| part(count, ty)),
-      };
       combined = Some(match combined {
         Some(known) => known.combined(&parameters),
         None => parameters,
       });
     }
-    let Parameters {
-      list, optionals, rest, ..
-    } = combined?;
-    let owner = base.map(|(position, _)| position);
+    let combined = combined?;
+    let names = base.type_params.iter().flat_map(|params| &params.params);
+    let names: Vec<_> = names.map(|param| param.name.to_id()).collect();
     let mut params = vec![];
-    for (parts, is_optional) in list.into_iter().zip(optionals) {
-      params.push(self.combined_parameter(signatures, owner, parts, is_optional, false)?);
+    for index in 0..combined.list.len() {
+      let ty = self.distributed(block, &combined.list[index], &names)?;
+      let annotation = self.keep_written(ty)?;
+      params.push(Parameter::with_annotation(
+        annotation,
+        index >= combined.required,
+        false,
+      ));
     }
-    if let Some(parts) = rest {
-      params.push(self.combined_parameter(signatures, owner, parts, false, true)?);
+    if let Some(ty) = combined.rest {
+      let ty = self.distributed(block, &ty.element(), &names)?;
+      let annotation = self.keep_written(array_of(ty))?;
+      params.push(Parameter::with_annotation(annotation, false, true));
     }
-    let own = &signatures[owner.unwrap_or(0)];
-    // Only the scope of this function tells what the type of `this` is.
-    let has_receiver = |signature: &Signature| signature.receiver.is_some();
-    let is_foreign = |(index, signature): (usize, &Signature)| index != owner.unwrap_or(0) && has_receiver(signature);
-    if signatures.iter().enumerate().any(is_foreign) {
-      return None;
-    }
+    let receiver = match receivers.len() {
+      0 => None,
+      1 => Some(self.keep_written(receivers.remove(0))),
+      _ => Some(self.keep_written(intersection_of(receivers))),
+    };
     Some(Signature {
-      annotation: own.annotation,
-      block: own.block,
+      annotation: base.annotation,
+      block,
       declaration: signatures[0].declaration.clone(),
       params,
       parts: group.to_vec(),
-      receiver: own.receiver,
-      type_params: base.map(|(_, params)| params),
+      receiver,
+      type_params: base.type_params,
       ..Default::default()
     })
   }
 
-  /// A parameter that accepts what all of these types have in common.
-  fn combined_parameter(
-    &mut self,
-    signatures: &[Signature<'a>],
-    owner: Option<usize>,
-    parts: Vec<Part>,
-    is_optional: bool,
-    is_rest: bool,
-  ) -> Option<Parameter<'a>> {
-    let known = |symbols: &mut Self, ty: Type| {
-      let ty = if is_rest {
-        symbols.shape(Shape::array(Some(ty)))
-      } else {
-        ty
-      };
-      Parameter {
-        is_rest,
-        ..Parameter::with_type(ty, is_optional)
-      }
-    };
-    let is_any = |part: &Part| part.ty.as_ref().is_some_and(Type::is_any);
-    if parts.iter().any(is_any) {
-      // Together with `any`, no type parameter is left.
-      return Some(known(self, Type::Any));
-    }
-    if owner.is_none() && parts.iter().any(|part| part.ty.is_none()) {
-      // Without type parameters, the result can still be known.
-      return Some(known(self, Type::Other));
-    }
-    let mut generic: Vec<(Part, Type)> = vec![];
-    let mut others = vec![];
-    // The type of a parameter such as `Partial<T>` waits for the type argument.
-    let mut waiting = None;
-    for part in parts {
-      let Some(ty) = part.ty.clone() else {
-        if waiting.is_some() || Some(part.function) != owner {
-          return None;
-        }
-        waiting = Some(part);
-        continue;
-      };
-      if ty == Type::Unknown {
-        continue;
-      }
-      if self.parameters_of(&ty).is_empty() || signatures[part.function].type_params.is_none() {
-        others.push(Some(ty));
-        continue;
-      }
-      let mut is_known = false;
-      for (known, other) in &mut generic {
-        if known.ty == part.ty || self.is_identical(other, &ty)? {
-          is_known = true;
-          if Some(part.function) == owner {
-            *known = part.clone();
-          }
-          break;
+  /// The same type with the intersections inside of the unions, as TypeScript has them, and without the ones that have no value.
+  fn distributed(&mut self, block: usize, ty: &TsType, names: &[Id]) -> Option<TsType> {
+    let mut types: Vec<TsType> = vec![];
+    for parts in alternatives(ty)? {
+      let mut known = vec![];
+      let mut generic: Vec<TsType> = vec![];
+      for part in parts {
+        if !uses_any(&part, names) {
+          let part = self.keep_written(part)?;
+          known.push(self.type_of(block, part));
+        } else if !generic.iter().any(|other| other.eq_ignore_span(&part)) {
+          generic.push(part);
         }
       }
-      if !is_known {
-        generic.push((part, ty));
+      if known.is_empty() {
+        types.push(joined(generic, intersection_of));
+        continue;
+      }
+      let known = self.intersection(known);
+      match &known {
+        Some(ty) if ty.is_never() => continue,
+        Some(Type::Unknown) if !generic.is_empty() => {}
+        Some(ty) if ty.is_any() => generic = vec![keyword(TsKeywordTypeKind::TsAnyKeyword)],
+        _ => generic.push(self.named(block, known)),
+      }
+      let ty = joined(generic, intersection_of);
+      if !types.iter().any(|other| other.eq_ignore_span(&ty)) {
+        types.push(ty);
       }
     }
-    // Two places of a type parameter in an intersection tell nothing.
-    let is_naked = |ty: &Type| ty.members().iter().any(|ty| ty.as_parameter().is_some());
-    if generic.iter().filter(|(_, ty)| is_naked(ty)).count() > 1 {
-      return None;
-    }
-    let position = generic.iter().position(|(part, _)| Some(part.function) == owner);
-    if (position.is_none() || waiting.is_some()) && !generic.is_empty() {
-      return None;
-    }
-    let own = waiting.or_else(|| position.map(|position| generic.remove(position).0));
-    others.extend(generic.into_iter().map(|(_, ty)| Some(ty)));
-    let limit = if others.is_empty() {
-      None
+    Some(if types.is_empty() {
+      keyword(TsKeywordTypeKind::TsNeverKeyword)
     } else {
-      Some(self.intersection(others)?)
-    };
-    let Some(own) = own else {
-      return Some(known(self, limit.unwrap_or(Type::Unknown)));
-    };
-    let owner = own.function;
-    let declared = &signatures[owner].params;
-    let param = declared.get(own.index).or(declared.last())?.clone();
-    let annotation = param.annotation?;
-    let annotation = match (param.is_rest, is_rest) {
-      (true, false) => self.element_annotation(signatures[owner].block, annotation)?,
-      (false, true) => return None,
-      _ => annotation,
-    };
-    Some(Parameter {
-      annotation: Some(annotation),
-      is_optional,
-      is_rest,
-      limit,
-      ..param
+      joined(types, union_of)
     })
+  }
+
+  /// The names that the types of a generic function have in the scope of a combined signature, which has the type parameters of
+  /// `base`.
+  fn renamer(&mut self, signature: &Signature<'a>, base: &Signature<'a>, block: usize) -> Option<Renamer> {
+    let own = signature.type_params?.params.iter();
+    let names = own.zip(&base.type_params?.params);
+    let names = names.map(|(own, other)| (own.name.to_id(), other.name.clone()));
+    let mut names: HashMap<_, _> = names.collect();
+    if signature.block != base.block {
+      // The other names can stand for types that only the scope of the function knows.
+      let mut used = UsedNames::default();
+      let annotations = signature.params.iter().filter_map(|param| param.annotation);
+      annotations
+        .chain(signature.receiver.flatten())
+        .for_each(|annotation| annotation.visit_with(&mut used));
+      if used.has_this {
+        return None;
+      }
+      for name in used.names {
+        if !names.contains_key(&name)
+          && let Some(ty) = self.type_argument(signature.block, &name)
+        {
+          let id = self.name_of_type(block, ty);
+          names.insert(name, id);
+        }
+      }
+    }
+    Some(Renamer(names))
+  }
+
+  /// The types of the parameters of a function in the scope of a combined signature, with the type parameters of `base`.
+  fn written_parameters(
+    &mut self,
+    signature: &Signature<'a>,
+    base: &Signature<'a>,
+    block: usize,
+  ) -> Option<WrittenParameters> {
+    let Some(mut renamer) = self.renamer(signature, base, block) else {
+      let arguments = self.arguments(signature)?;
+      if arguments.has_end {
+        return None;
+      }
+      let count = arguments.count() - usize::from(arguments.rest.is_some());
+      let list = (0..count).map(|index| self.named(block, arguments.at(index).flatten()));
+      return Some(WrittenParameters {
+        list: list.collect(),
+        required: arguments.required(),
+        rest: arguments
+          .rest
+          .clone()
+          .map(|ty| WrittenRest::Element(self.named(block, ty))),
+      });
+    };
+    let mut list = vec![];
+    let mut rest = None;
+    let mut required = 0;
+    for param in &signature.params {
+      let ty = renamer.renamed(param.annotation?);
+      if !param.is_rest {
+        required = if param.is_optional { required } else { list.len() + 1 };
+        list.push(if param.is_optional {
+          union_of(vec![ty, keyword(TsKeywordTypeKind::TsUndefinedKeyword)])
+        } else {
+          ty
+        });
+        continue;
+      }
+      rest = Some(match without_parens(&ty) {
+        TsType::TsArrayType(array) => WrittenRest::Element((*array.elem_type).clone()),
+        TsType::TsTupleType(tuple) => {
+          // The elements after the first list belong together.
+          let mut types = vec![];
+          for element in &tuple.elem_types {
+            match &*element.ty {
+              TsType::TsRestType(rest) => types.push(member_of((*rest.type_ann).clone(), None)),
+              TsType::TsOptionalType(optional) => {
+                let ty = (*optional.type_ann).clone();
+                let ty = union_of(vec![ty, keyword(TsKeywordTypeKind::TsUndefinedKeyword)]);
+                if types.is_empty() {
+                  list.push(ty)
+                } else {
+                  types.push(ty)
+                }
+              }
+              ty if types.is_empty() => {
+                required = list.len() + 1;
+                list.push(ty.clone());
+              }
+              ty => types.push(ty.clone()),
+            }
+          }
+          WrittenRest::Element(match types.len() {
+            0 => continue,
+            1 => types.remove(0),
+            _ => union_of(types),
+          })
+        }
+        ty => WrittenRest::List(ty.clone(), list.len()),
+      });
+    }
+    Some(WrittenParameters { list, required, rest })
   }
 
   /// The type arguments of a combined signature for one of its functions.

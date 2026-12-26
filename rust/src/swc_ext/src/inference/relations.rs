@@ -121,6 +121,9 @@ impl<'a> Symbols<'a> {
       (_, Type::Any | Type::Auto | Type::AutoArray | Type::Unknown) => return Some(true),
       (Type::Any | Type::Auto | Type::AutoArray, _) => return Some(!relation.is_subtype()),
       (_, target) if !relation.is_subtype() && self.has_all_values(target) => return Some(true),
+      (source, target) if self.inference.open.is_active && (self.is_open(source) || self.is_open(target)) => {
+        return self.compare_open_types(source, target);
+      }
       (Type::Unknown, _) => return Some(false),
       // In the code of a generic function, a value of its type parameter has the type of the constraint.
       (Type::Parameter(id), target)
@@ -175,6 +178,9 @@ impl<'a> Symbols<'a> {
       if result != Some(true)
         && let (Type::Object(scope), Type::Union(types)) = (source, target)
         && let Some((_, origin)) = self.inference.union_origins.get(&(types.as_ptr() as usize))
+        && ![source, target]
+          .iter()
+          .any(|ty| self.inference.open.markers.contains(*ty))
       {
         let origins = [
           self.inference.shapes.get(scope).and_then(|shape| shape.origin.clone()),
@@ -303,6 +309,9 @@ impl<'a> Symbols<'a> {
     });
     if let [Some(from), Some(to)] = origins
       && from.name == to.name
+      && ![source, target]
+        .iter()
+        .any(|ty| self.inference.open.markers.contains(*ty))
     {
       match self.compare_by_variance(&from.name, &from.args, &to.args, false) {
         Relationship::Known(is_related) => return Some(is_related),
@@ -524,7 +533,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// Compares a value with the parts of an intersection.
-  fn with_target_part<T>(&mut self, compare: impl FnOnce(&mut Self) -> T) -> T {
+  pub(super) fn with_target_part<T>(&mut self, compare: impl FnOnce(&mut Self) -> T) -> T {
     let parent = std::mem::replace(&mut self.inference.is_target_part, true);
     let result = compare(self);
     self.inference.is_target_part = parent;
@@ -658,6 +667,7 @@ impl<'a> Symbols<'a> {
       self.inference.generic_objects.get(&source).cloned(),
       self.inference.generic_objects.get(&target).cloned(),
     ) && name == other
+      && !self.is_marked(source, target)
     {
       match self.compare_by_variance(&name, &from, &to, is_part) {
         Relationship::Known(is_related) => return Some(is_related),
@@ -686,6 +696,15 @@ impl<'a> Symbols<'a> {
         result.filter(|is_assignable| *is_assignable && !is_unclear)
       }
     }
+  }
+
+  /// Whether one of the objects stands for its declaration while TypeScript finds out how to compare its arguments.
+  fn is_marked(&self, source: usize, target: usize) -> bool {
+    let markers = &self.inference.open.markers;
+    !markers.is_empty()
+      && [source, target]
+        .iter()
+        .any(|scope| markers.contains(&Type::Object(*scope)))
   }
 
   /// Compares two type arguments. `is_part` tells that their types are parts of an intersection, and so are the arguments.
@@ -735,8 +754,24 @@ impl<'a> Symbols<'a> {
   /// members, so it accepts `Record<number, 1>` for `Record<2, 1>`.
   /// `is_part` tells that the source is a part of an intersection, and so are its arguments.
   fn compare_arguments(&mut self, source: usize, target: usize, is_part: bool) -> Arguments {
+    if self.is_marked(source, target) {
+      return Arguments::Members;
+    }
     let origins = [source, target].map(|scope| self.inference.shapes.get(&scope)?.origin.clone());
     self.compare_aliases(origins, is_part)
+  }
+
+  /// The same for types that depend on type parameters. The result is none if the arguments do not decide.
+  #[allow(clippy::option_option)]
+  pub(super) fn compare_open_aliases(&mut self, origins: [Option<Rc<AliasOrigin>>; 2]) -> Option<Option<bool>> {
+    if origins.iter().any(Option::is_none) {
+      return None;
+    }
+    match self.compare_aliases(origins, false) {
+      Arguments::Excluded => Some(Some(false)),
+      Arguments::Matching => Some(Some(true)),
+      Arguments::Members | Arguments::Unclear => None,
+    }
   }
 
   fn compare_aliases(&mut self, mut origins: [Option<Rc<AliasOrigin>>; 2], is_part: bool) -> Arguments {
@@ -1103,7 +1138,7 @@ impl<'a> Symbols<'a> {
     Some(!has_names && keys.indexes.is_empty())
   }
 
-  /// Whether an object belongs to the classes of the target that have names such as `#a`, which have no known types.
+  /// Whether an object belongs to the classes of the target that have names such as `#a`.
   fn has_private_names_of(&mut self, source: usize, target: usize) -> Option<bool> {
     let scopes = self.lineage(source);
     let mut results = vec![];
@@ -1115,11 +1150,23 @@ impl<'a> Symbols<'a> {
       let class = shape.class;
       let mut shapes = scopes.iter().map(|scope| (scope, self.inference.shapes.get(scope)));
       let own = shapes.find(|(_, shape)| shape.is_some_and(|shape| shape.class == class));
-      results.push(match own {
-        // The arguments of a generic class can also change the types.
-        Some((own, _)) => (*own == scope).then_some(true),
-        None => self.all_keys(source).map(|_| false),
-      });
+      let Some(own) = own.map(|(own, _)| *own) else {
+        results.push(self.all_keys(source).map(|_| false));
+        continue;
+      };
+      if own == scope {
+        results.push(Some(true));
+        continue;
+      }
+      // The arguments of a generic class can also change the types.
+      let names: Vec<_> = shape.privates.keys().cloned().collect();
+      for name in names {
+        let types = [own, scope].map(|scope| self.private_property(scope, &name));
+        results.push(match types {
+          [Some(ty), Some(expected)] => self.is_assignable(&ty, &expected),
+          _ => None,
+        });
+      }
     }
     all(results)
   }

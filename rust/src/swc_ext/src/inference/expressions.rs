@@ -39,6 +39,7 @@ use super::narrowing::FINAL;
 use super::overloads::CallSite;
 use super::references::private_name;
 use super::signatures::SignatureKind;
+use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Origin, Type, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
 use crate::type_only::entity_root;
@@ -105,17 +106,14 @@ impl<'a> Symbols<'a> {
     if is_literal
       && !context.is_constant
       && let Some(Some(expected)) = &context.expected
-      && let Some(is_mutable) = expected.members().iter().find_map(|ty| match ty {
-        Type::Parameter(id) => self.inference.const_params.get(id).copied(),
-        _ => None,
-      })
+      && self.is_const_place(expected)
     {
       let context = Context {
+        expected: context.expected.clone(),
         is_constant: true,
         ..Default::default()
       };
-      let ty = self.nested_expression(block, expr, &context)?.fix();
-      return self.with_mutability(ty, is_mutable);
+      return self.nested_expression(block, expr, &context).map(Type::fix);
     }
     let literal = |value| {
       let origin = if context.is_constant {
@@ -145,6 +143,35 @@ impl<'a> Symbols<'a> {
       }
       _ => ty,
     }
+  }
+
+  /// Whether a place has the type of a type parameter such as `const T`, also with other types as in `T & {}` or `[...T]`.
+  pub(super) fn is_const_place(&mut self, ty: &Type) -> bool {
+    if self.inference.const_params.is_empty() {
+      return false;
+    }
+    ty.members().iter().any(|ty| match ty {
+      Type::Branded(plain, _) => self.is_const_place(plain),
+      Type::Object(scope) if self.inference.shapes.get(scope).is_some_and(Shape::is_list) => {
+        let elements = self.list_elements(*scope).unwrap_or_default();
+        let mut types = elements.iter().filter_map(|element| element.ty.as_ref());
+        types.any(|ty| matches!(ty, Type::Spread(id) if self.inference.const_params.contains(id)))
+      }
+      Type::Parameter(id) | Type::Spread(id) => self.inference.const_params.contains(id),
+      Type::Waiting(index) => match self.inference.waiting[*index].clone() {
+        WaitingType::Annotation(block, annotation) => {
+          let names = self.parameters_in(block, annotation);
+          let mapping = self.mapping_of(block, annotation, &names);
+          mapping.is_some_and(|mapping| self.inference.const_params.contains(&mapping.parameter))
+        }
+        WaitingType::Value(WaitingValue::Both(types)) => types.iter().any(|ty| self.is_const_place(ty)),
+        WaitingType::Value(WaitingValue::Intersection(ty, _) | WaitingValue::Uninferred(ty)) => {
+          self.is_const_place(&ty)
+        }
+        WaitingType::Value(_) => false,
+      },
+      _ => false,
+    })
   }
 
   fn value(

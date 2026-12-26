@@ -26,6 +26,7 @@ mod key_annotations;
 mod legacy_decorators;
 mod names;
 mod namespaces;
+mod optional_chains;
 mod options;
 mod output_syntax;
 mod possible_aliases;

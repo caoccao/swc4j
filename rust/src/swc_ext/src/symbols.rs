@@ -33,8 +33,8 @@ use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 use crate::inference::{
   Base, Binding, Field, FlowTypes, FunctionBody, Graph, Inference, KeyKind, Names, Parameter, Shape, SignatureOrigin,
-  Type, TypeName, Value, Variable, VariableKind, address, parameter_name, pattern_annotation, pattern_ids,
-  private_name, string_name, variable_names,
+  Type, TypeName, Value, Variable, VariableKind, WrittenTypes, address, parameter_name, pattern_annotation,
+  pattern_ids, private_name, string_name, variable_names,
 };
 use crate::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::possible_enums::{HiddenEnums, UnknownReads};
@@ -230,12 +230,13 @@ pub(crate) struct ProgramScope {
 
 impl<'a> Symbols<'a> {
   /// The declarations of a program, without the ones in functions.
-  pub fn new(body: &'a [ModuleItem], scope: ProgramScope) -> Self {
+  pub fn new(body: &'a [ModuleItem], scope: ProgramScope, written_types: &'a WrittenTypes) -> Self {
     let mut symbols = Self {
       unresolved: scope.unresolved,
       ..Default::default()
     };
     symbols.inference.global_scope = scope.global.then_some(0);
+    symbols.inference.written_types = Some(written_types);
     symbols.collect(body, 0, 0, false, scope.global);
     symbols.namespace_members();
     symbols
@@ -246,8 +247,9 @@ impl<'a> Symbols<'a> {
     body: &'a [ModuleItem],
     scope: ProgramScope,
     declarations: &'a LocalDeclarations,
+    written_types: &'a WrittenTypes,
   ) -> Self {
-    let mut symbols = Self::new(body, scope);
+    let mut symbols = Self::new(body, scope, written_types);
     crate::inference::read_program(&mut symbols, body, None);
     for (namespace, declaration) in declarations {
       symbols.local_declaration(*namespace, declaration);
@@ -790,10 +792,18 @@ impl<'a> Symbols<'a> {
     else {
       return;
     };
+    let (interface, instance) = (interface, instance);
     inference.merged_classes.insert(*interface, class);
-    if inference.class_params.contains_key(&class) {
+    inference.interface_of_class.insert(class, *interface);
+    if let Some(params) = inference.class_params.get(&class) {
       // The members of the interface depend on its own type parameters.
-      inference.merged_instances.insert(*instance);
+      let args = params.params.iter();
+      let args: Vec<_> = args.map(|param| Some(Type::Parameter(param.name.to_id()))).collect();
+      let instance = *instance;
+      if let Some(mut shape) = inference.generic_members.get(&instance).cloned() {
+        self.add_merged_interfaces(class, &mut shape, &args);
+        self.inference.shapes.insert(instance, shape);
+      }
     } else if let Some(shape) = inference.shapes.get_mut(instance) {
       let is_known = |(_, base): &(usize, Base)| matches!(base, Base::Object(object) if object == interface);
       if !shape.bases.iter().any(is_known) {
@@ -967,6 +977,11 @@ impl<'a> Symbols<'a> {
       }
     }
     enums
+  }
+
+  /// Whether a name of a namespace belongs to a constant enum of the program.
+  pub fn is_constant_enum(&self, key: &Key) -> bool {
+    self.object(key).is_some_and(|scope| self.const_enums.contains(&scope))
   }
 
   /// The namespaces in each namespace.
@@ -2126,7 +2141,8 @@ pub(crate) fn resolve_names(module: &Module, scope: ProgramScope, required: bool
     return ResolvedNames::default();
   }
   let body = &module.body;
-  let mut symbols = Symbols::new(body, scope);
+  let written_types = WrittenTypes::default();
+  let mut symbols = Symbols::new(body, scope, &written_types);
   let (functions, names) = if enums.ids.is_empty() {
     (None, vec![])
   } else {
@@ -2579,7 +2595,10 @@ fn read_module<T>(code: &str, read: impl for<'a> FnOnce(&mut Symbols<'a>, &'a [M
     global: false,
     unresolved,
   };
-  read(&mut Symbols::new(&module.body, scope), &module.body)
+  read(
+    &mut Symbols::new(&module.body, scope, &WrittenTypes::default()),
+    &module.body,
+  )
 }
 
 /// Repeated uses of constants do not multiply the work for the conditions.

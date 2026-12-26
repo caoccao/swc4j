@@ -41,7 +41,7 @@ pub(super) enum SignatureKind {
 }
 
 /// How TypeScript compares two callbacks.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Callback {
   /// The results can match in either direction.
   Bivariant,
@@ -432,6 +432,19 @@ impl<'a> Symbols<'a> {
   pub(super) fn has_each_signature(&mut self, signatures: &[usize], expected: &[usize]) -> Option<bool> {
     if signatures.len() * expected.len() > MAX_TYPES * MAX_TYPES {
       return None;
+    }
+    let mut pairs = signatures.iter().zip(expected);
+    let is_same_declaration = |(signature, expected): (&usize, &usize)| {
+      let functions = [signature, expected].map(|function| &self.inference.functions[*function]);
+      signature != expected && functions[0].type_params.is_some() && functions[0].identity() == functions[1].identity()
+    };
+    if signatures.len() == expected.len() && !signatures.is_empty() && pairs.all(is_same_declaration) {
+      // These are the same signatures for other type arguments around them, so that their own type parameters are the same.
+      let results = signatures.iter().zip(expected).map(|(signature, expected)| {
+        let functions = [signature, expected].map(|function| self.erased_signature(*function));
+        self.is_assignable_signature(functions[0]?, functions[1]?, None)
+      });
+      return all(results.collect::<Vec<_>>());
     }
     if let ([signature], [expected]) = (signatures, expected) {
       if self.accepts_functions(*expected) {
@@ -828,8 +841,16 @@ impl<'a> Symbols<'a> {
     }
     self.use_result(target);
     let (receivers, result) = ([self.receiver(&from), self.receiver(&to)], self.return_type(target));
-    let compare_lists = self.rest_list(&from).is_some() || self.rest_list(&to).is_some();
-    let (arguments, expected) = (self.arguments(&from)?, self.arguments(&to)?);
+    let lists = [self.rest_list(&from), self.rest_list(&to)];
+    let compare_lists = lists.iter().any(Option::is_some);
+    if let Some(list) = lists.iter().flatten().next() {
+      // A list of parameters that is a type parameter tells less.
+      self.mark(list, false);
+    }
+    let (arguments, expected) = match self.open_lists(&from, &to) {
+      Some(lists) => lists,
+      None => (self.arguments(&from)?, self.arguments(&to)?),
+    };
     let required = if self.inference.relation == Relation::StrictSubtype {
       // Of two functions, the one with fewer parameters is the subtype.
       arguments.count()
@@ -849,7 +870,10 @@ impl<'a> Symbols<'a> {
     {
       results.push(self.is_assignable_parameter(source, target, !is_strict));
     }
-    let count = if compare_lists && arguments.count() > 0 && expected.count() > 0 {
+    let has_open_list = self.open_lists(&from, &to).is_some();
+    let count = if has_open_list {
+      arguments.count()
+    } else if compare_lists && arguments.count() > 0 && expected.count() > 0 {
       if !(expected.list.is_empty()
         && expected
           .rest
@@ -910,6 +934,39 @@ impl<'a> Symbols<'a> {
       });
     }
     all(results)
+  }
+
+  /// The parameters of two functions with as many parameters, if the list after the last ones depends on a type parameter.
+  /// The list then counts as one parameter.
+  fn open_lists(&mut self, source: &Signature<'a>, target: &Signature<'a>) -> Option<(Arguments, Arguments)> {
+    if source.params.len() != target.params.len() {
+      return None;
+    }
+    let mut lists = vec![];
+    for signature in [source, target] {
+      let last = signature.params.last().filter(|param| param.is_rest)?;
+      let ty = self.parameter_type(signature, last)?;
+      let is_open = self.inference.open.is_active && self.is_open(&ty);
+      if !is_open && !ty.is_never() {
+        return None;
+      }
+      if lists.is_empty() {
+        self.mark(&ty, false);
+      }
+      let types = signature
+        .params
+        .iter()
+        .map(|param| self.parameter_type(signature, param));
+      let list = types.map(|ty| Argument { is_optional: false, ty }).collect();
+      lists.push(Arguments {
+        choices: vec![],
+        has_end: false,
+        list,
+        rest: None,
+      });
+    }
+    let target = lists.pop()?;
+    Some((lists.pop()?, target))
   }
 
   /// Whether a function with a parameter of the first type accepts an argument of the second one.
@@ -1203,6 +1260,7 @@ impl<'a> Symbols<'a> {
       Type::Union(types) => types.iter().cloned().map(Some).collect(),
       Type::Waiting(_) => match self.waited_value(ty) {
         Some(WaitingValue::Accessed(object, key)) => vec![Some(object), Some(key)],
+        Some(WaitingValue::Both(types)) => types.into_iter().map(Some).collect(),
         Some(
           WaitingValue::Awaited(ty)
           | WaitingValue::Flat(ty, _)
@@ -1222,43 +1280,12 @@ impl<'a> Symbols<'a> {
   }
 
   pub(super) fn parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
-    let mut ty = self.declared_parameter_type(signature, param)?;
-    if let Some(limit) = &param.limit {
-      let limit = self.with_own_arguments(limit, signature.block)?;
-      ty = self.limited_parameter_type(ty, &limit, param.is_rest)?;
-    }
+    let ty = self.declared_parameter_type(signature, param)?;
     match &signature.object {
       Some(object) if self.inference.has_receivers && self.mentions_receiver_type(&ty)? => {
         self.with_receiver(&ty, object)
       }
       _ => Some(ty),
-    }
-  }
-
-  /// The type of a parameter that also has to accept another type. A list has it for each element.
-  pub(super) fn limited_parameter_type(&mut self, ty: Type, limit: &Type, is_rest: bool) -> Option<Type> {
-    let mut element = if is_rest { self.element(&ty)? } else { ty };
-    if !limit.members().iter().any(|ty| ty.is_nullish() || *ty == Type::Unknown) {
-      // `null` and `undefined` have nothing in common with another type.
-      element = element.without_nullish();
-    }
-    let element = if let Type::Parameter(_) = &element {
-      // The place of an argument can still ask which type parameter it belongs to.
-      match limit {
-        Type::Branded(..) | Type::Function(_) | Type::Library(_) | Type::NonPrimitive | Type::Object(_) => {
-          Some(Type::Branded(element.into(), self.object_of(limit)?))
-        }
-        limit => Some(limit.clone()),
-      }
-    } else if self.is_identical(&element, limit) == Some(true) {
-      Some(element)
-    } else {
-      self.intersection([Some(element), Some(limit.clone())])
-    };
-    if is_rest {
-      Some(self.shape(Shape::array(element)))
-    } else {
-      element
     }
   }
 

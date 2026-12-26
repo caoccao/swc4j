@@ -30,17 +30,24 @@ use super::library_types::global;
 use super::lists::Tail;
 use super::overloads::CallSite;
 use super::signatures::SignatureKind;
-use super::substitution::WaitingValue;
+use super::substitution::{Depths, WaitingValue};
 use super::types::{Literal, Type, UniqueSymbol, is_numeric, is_symbol_name};
 use crate::symbols::Symbols;
 
-/// The depths of `flat()` for an argument of this type. The library knows the ones up to 20. The type `number` can be all of
-/// them after the first step, and there is no end for any other number.
-fn depths(ty: &Type) -> Option<Vec<i8>> {
-  let any_depth = || Some((0..=20).collect());
+/// The depths of `flat()` for an argument of this type. The library finds the next depth in a list for the depths up to 20.
+/// The type `number` and any other negative number stand for all of them after the first step, and there is no end for any
+/// other number.
+pub(super) fn depths(ty: &Type) -> Option<Vec<i8>> {
+  let all_depths = 0..=20;
+  match ty {
+    // An array of nothing.
+    ty if ty.is_never() => return Some(vec![]),
+    Type::Any => return Some(std::iter::once(-1).chain(all_depths).collect()),
+    _ => {}
+  }
   let known = ty.without(Type::is_undefined);
   if known.is_never() {
-    return any_depth();
+    return Some(all_depths.collect());
   }
   let mut depths = vec![];
   for ty in known.members() {
@@ -48,8 +55,8 @@ fn depths(ty: &Type) -> Option<Vec<i8>> {
       Type::Literal(Literal::Number(value), _) if value.0.fract() == 0.0 && (-1.0..=20.0).contains(&value.0) => {
         depths.push(value.0 as i8);
       }
-      Type::Literal(Literal::Number(_), _) => depths.push(i8::MAX),
-      Type::Number => return any_depth(),
+      Type::Literal(Literal::Number(value), _) if value.0 >= 0.0 => depths.push(i8::MAX),
+      Type::Literal(Literal::Number(_), _) | Type::Number => depths.extend(all_depths.clone()),
       _ => return None,
     }
   }
@@ -595,12 +602,27 @@ impl<'a> Symbols<'a> {
 
   /// The type `FlatArray` of the library.
   pub(super) fn flat_array(&mut self, ty: &Type, depth: &Type) -> Option<Type> {
+    if depth.members().iter().any(|ty| ty.as_parameter().is_some()) {
+      // A call can give it a number.
+      return Some(self.waiting_value(WaitingValue::Flat(ty.clone(), Depths::Open(depth.clone().into()))));
+    }
     self.flat_type(ty, &depths(depth)?)
+  }
+
+  /// The same for a type that is known now.
+  pub(super) fn flat_waiting(&mut self, ty: &Type, depths: &Depths) -> Option<Type> {
+    match depths {
+      Depths::Known(depths) => self.flat_type(ty, depths),
+      Depths::Open(depth) => self.flat_array(ty, depth),
+    }
   }
 
   /// The elements of the arrays in a type down to one of these depths, and the other values themselves. The type itself has the
   /// depth -1.
   pub(super) fn flat_type(&mut self, ty: &Type, depths: &[i8]) -> Option<Type> {
+    if depths.is_empty() {
+      return Some(Type::never());
+    }
     let deeper: Vec<_> = depths
       .iter()
       .filter(|depth| **depth >= 0)
@@ -625,7 +647,7 @@ impl<'a> Symbols<'a> {
       }
       if !self.parameters_of(member).is_empty() && self.element(member).is_none() {
         types.push(Some(
-          self.waiting_value(WaitingValue::Flat(member.clone(), depths.into())),
+          self.waiting_value(WaitingValue::Flat(member.clone(), Depths::Known(depths.into()))),
         ));
       } else if self.is_assignable(member, &list)? {
         elements.push(self.element(member));
@@ -911,7 +933,7 @@ pub(super) fn is_function_member(name: &str) -> bool {
 }
 
 /// Whether each object has a member with this name.
-pub(crate) fn is_object_member(name: &str) -> bool {
+pub(super) fn is_object_member(name: &str) -> bool {
   matches!(
     name,
     "constructor"

@@ -488,34 +488,24 @@ impl<'a> Symbols<'a> {
     if ty.is_any() || ty == Type::Unknown {
       return own;
     }
+    let Some(signatures) = self.contextual_signatures(&ty, Some(body)) else {
+      return ResultContext::Type(None);
+    };
     let mut results = vec![];
-    for ty in ty.members() {
-      let Some(functions) = self.signatures_of(ty, SignatureKind::Call) else {
-        return ResultContext::Type(None);
+    for (function, signature) in signatures {
+      let Some(function) = function else {
+        results.push(signature.result.flatten());
+        continue;
       };
-      match functions.as_slice() {
-        [] => {}
-        [function] => {
-          let signature = &self.inference.functions[*function];
-          if signature.type_params.is_some() {
-            return ResultContext::Type(None);
-          }
-          if signature.annotation.is_some_and(TsType::is_ts_type_predicate) {
-            results.push(Some(Type::boolean()));
-            continue;
-          }
-          if signature.annotation.is_some_and(super::arguments::has_key_type) {
-            // A key keeps its literal type.
-            results.push(Some(Type::string("")));
-            continue;
-          }
-          results.push(self.return_type(*function));
-        }
-        functions => match self.combined_signature(functions, body) {
-          Some(signature) => results.push(signature.result.flatten()),
-          None => return ResultContext::None,
-        },
+      if signature.type_params.is_some() {
+        return ResultContext::Type(None);
       }
+      results.push(match signature.annotation {
+        Some(annotation) if annotation.is_ts_type_predicate() => Some(Type::boolean()),
+        // A key keeps its literal type.
+        Some(annotation) if super::arguments::has_key_type(annotation) => Some(Type::string("")),
+        _ => self.return_type(function),
+      });
     }
     if results.is_empty() {
       return own;
@@ -529,9 +519,91 @@ impl<'a> Symbols<'a> {
     ResultContext::Type(Some(ty))
   }
 
+  /// The signatures that a place has for a function, one for each member of its type. The members without a signature do not
+  /// count, and there is none if TypeScript finds different parameters. A combined signature has no function.
+  pub(super) fn contextual_signatures(
+    &mut self,
+    ty: &Type,
+    body: Option<FunctionBody<'a>>,
+  ) -> Option<Vec<(Option<usize>, Signature<'a>)>> {
+    let mut signatures: Vec<(Option<usize>, Signature)> = vec![];
+    let is_union = ty.members().len() > 1;
+    for ty in ty.members() {
+      let functions = self.signatures_of(ty, SignatureKind::Call)?;
+      let (function, signature) = match functions.as_slice() {
+        [] => continue,
+        [function] => {
+          let signature = self.inference.functions[*function].clone();
+          if is_union && self.has_fewer_parameters(&signature, body?)? {
+            continue;
+          }
+          (Some(*function), signature)
+        }
+        functions => (None, self.combined_context(functions, body?)?),
+      };
+      if let Some((_, first)) = signatures.first()
+        && !self.has_same_parameters(&first.clone(), &signature)?
+      {
+        return Some(vec![]);
+      }
+      signatures.push((function, signature));
+    }
+    Some(signatures)
+  }
+
+  /// Whether a function has more parameters than a signature. TypeScript does not use the signature for it then.
+  fn has_fewer_parameters(&mut self, signature: &Signature<'a>, body: FunctionBody<'a>) -> Option<bool> {
+    let is_required = |pat: &&'a Pat| !pat.is_rest() && !Parameter::new(pat).is_optional;
+    let count = body.params().into_iter().take_while(is_required).count();
+    let params = self.arguments(signature)?;
+    Some(params.rest.is_none() && params.count() < count)
+  }
+
+  fn has_same_parameters(&mut self, first: &Signature<'a>, second: &Signature<'a>) -> Option<bool> {
+    let is_generic = [first, second].map(|signature| signature.type_params.is_some());
+    let (first, second) = (self.arguments(first)?, self.arguments(second)?);
+    if first.count() != second.count()
+      || first.required() != second.required()
+      || first.rest.is_some() != second.rest.is_some()
+      || is_generic[0] != is_generic[1]
+    {
+      return Some(false);
+    }
+    if is_generic[0] {
+      return None;
+    }
+    let mut pairs = vec![];
+    for index in 0..first.count() {
+      pairs.push((first.at(index)??, second.at(index)??));
+    }
+    if let (Some(first), Some(second)) = (first.rest, second.rest) {
+      pairs.push((first?, second?));
+    }
+    for (first, second) in pairs {
+      if !self.is_identical(&first, &second)? {
+        return Some(false);
+      }
+    }
+    Some(true)
+  }
+
+  /// The same as `combined_signature`, but with an unknown type for a parameter that is not known. The results are still known.
+  fn combined_context(&mut self, functions: &[usize], body: FunctionBody<'a>) -> Option<Signature<'a>> {
+    self.combined_parameters(functions, body, Some(Type::deferred(None, None)))
+  }
+
   /// The signature that TypeScript makes of several ones for a function without parameter types. A parameter can be any of the
   /// ones at its position, and the result belongs to all of them.
   pub(super) fn combined_signature(&mut self, functions: &[usize], body: FunctionBody<'a>) -> Option<Signature<'a>> {
+    self.combined_parameters(functions, body, None)
+  }
+
+  fn combined_parameters(
+    &mut self,
+    functions: &[usize],
+    body: FunctionBody<'a>,
+    unknown: Option<Type>,
+  ) -> Option<Signature<'a>> {
     let is_required = |pat: &&'a Pat| !pat.is_rest() && !Parameter::new(pat).is_optional;
     let count = body.params().into_iter().take_while(is_required).count();
     let mut signatures = vec![];
@@ -558,7 +630,7 @@ impl<'a> Symbols<'a> {
       let types = signatures
         .iter()
         .map(|(_, _, params)| params.at(index).unwrap_or(Some(Type::Unknown)));
-      let ty = Type::union(types.collect::<Vec<_>>())?;
+      let ty = Type::union(types.collect::<Vec<_>>()).or_else(|| unknown.clone())?;
       let is_optional = signatures.iter().all(|(_, _, params)| index >= params.required());
       params.push(Parameter::with_type(ty, is_optional));
     }
@@ -644,6 +716,9 @@ impl<'a> Symbols<'a> {
       return None;
     }
     let ty = self.arguments(&signature)?.at(index)??;
+    if ty == Type::deferred(None, None) {
+      return None;
+    }
     let names = self.type_parameters_of_call(block, &place);
     if (ty.members().iter()).any(|ty| ty.as_parameter().is_some_and(|name| self.is_unsettled(name, &names))) {
       return None;
@@ -856,7 +931,7 @@ impl<'a> Symbols<'a> {
       signature.block = self.parameter_block(&signature, scope);
     }
     if let Some(type_params) = type_params
-      && let Some(param) = signature.params.get(index).filter(|param| param.limit.is_none())
+      && let Some(param) = signature.params.get(index)
       && let Some(annotation) = param.annotation
       && let is_result = arguments == TypeArguments::Own
       && let Some(ty) = self.mapped_place(block_of_signature, signature.block, annotation, type_params, is_result)
@@ -889,7 +964,22 @@ impl<'a> Symbols<'a> {
       }
       return Some(ty);
     }
-    self.arguments(&signature)?.at(index)?
+    let ty = self.arguments(&signature)?.at(index)?;
+    let param = signature.params.get(index).or(signature.params.last());
+    let annotation = param.and_then(|param| match param.annotation {
+      Some(annotation) if param.is_rest => self.element_annotation(signature.block, annotation),
+      annotation => annotation,
+    });
+    match annotation {
+      Some(annotation) if ty.is_none() => {
+        let scope = match type_params {
+          Some(params) if arguments != TypeArguments::Own => self.parameter_scope(block_of_signature, params),
+          _ => signature.block,
+        };
+        self.place_type(scope, annotation, arguments == TypeArguments::Own)
+      }
+      _ => ty,
+    }
   }
 
   /// Whether a list has the elements of a type parameter.

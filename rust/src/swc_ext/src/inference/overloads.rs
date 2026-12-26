@@ -331,7 +331,7 @@ impl<'a> Symbols<'a> {
 
   /// TypeScript also compares the arguments with a single signature. They belong to it in a valid program, but a function
   /// gets its result there, while no place tells anything about it.
-  fn settle_results(&mut self, site: &CallSite<'a>, signature: &Signature<'a>, scope: usize) {
+  pub(super) fn settle_results(&mut self, site: &CallSite<'a>, signature: &Signature<'a>, scope: usize) {
     let has_results = |arg: &Argument| matches!(arg, Argument::Expr(expr) if has_result(expr));
     if !site.args.iter().any(has_results) {
       return;
@@ -351,11 +351,16 @@ impl<'a> Symbols<'a> {
     });
     self.resolving(site, |symbols| {
       for (index, arg) in site.args[..count].iter().enumerate() {
-        if let Argument::Expr(expr) = arg
-          && has_result(expr)
-          && let Some(Some(expected)) = params.at(index)
-          && let Some(value) = symbols.argument_value(site.block, expr, Some(Some(expected.clone())))
-        {
+        let Some(Some(expected)) = params.at(index) else {
+          continue;
+        };
+        // The type argument can be a function of another argument, so that a value without a function also needs its result.
+        let value = match arg {
+          Argument::Expr(expr) => symbols.argument_value(site.block, expr, Some(Some(expected.clone()))),
+          Argument::Element(ty) => ty.clone(),
+          Argument::List(_) => None,
+        };
+        if let Some(value) = value {
           symbols.is_related(Relation::Assignable, &value, &expected);
         }
       }

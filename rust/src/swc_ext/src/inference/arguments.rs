@@ -33,6 +33,7 @@ use super::declarations::{
 };
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
+use super::relations::any;
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -44,7 +45,11 @@ struct TypeParameter {
   constraint: Option<Option<Type>>,
   /// The type parameter that is the constraint.
   constraint_name: Option<Id>,
+  /// Whether the constraint keeps literal types, if it is known.
+  has_primitive: Option<bool>,
   is_const: bool,
+  /// Whether the constraint names type parameters of the same call.
+  is_dependent: bool,
   /// Whether it stands for keys, e.g. `K extends keyof T`, which keep their literal types.
   is_key: bool,
   /// Whether the result can be the type parameter itself, which keeps the literal types of the arguments.
@@ -192,15 +197,16 @@ impl<'a> Symbols<'a> {
     }
     let mut params = vec![];
     for (param, name) in type_params.params.iter().zip(&names) {
-      let constraint = param.constraint.as_deref();
-      let constraint = constraint.map(|ty| self.constraint_for(signature, scope, ty));
+      let (block, constraint) = self.inference.call_constraints[name];
+      let is_dependent = block != scope;
+      let constraint = constraint.map(|ty| self.constraint_for(signature, block, ty));
       if param.is_const {
-        let is_mutable = constraint
-          .iter()
-          .flatten()
-          .any(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
-        self.inference.const_params.insert(name.clone(), is_mutable);
+        self.inference.const_params.insert(name.clone());
       }
+      let has_primitive = match param.constraint.as_deref() {
+        Some(annotation) => self.has_primitive(block, annotation, constraint.as_ref().and_then(Option::as_ref), &names),
+        None => Some(false),
+      };
       let constraint_name = match param.constraint.as_deref().map(without_parens) {
         Some(TsType::TsTypeRef(TsTypeRef {
           type_name: TsEntityName::Ident(name),
@@ -212,7 +218,9 @@ impl<'a> Symbols<'a> {
       params.push(TypeParameter {
         constraint,
         constraint_name,
+        has_primitive,
         is_const: param.is_const,
+        is_dependent,
         is_key: param.constraint.as_deref().is_some_and(is_key_type),
         is_result: !site.is_instance && self.is_whole_result(parameters, signature, name),
         name: name.clone(),
@@ -229,7 +237,9 @@ impl<'a> Symbols<'a> {
       let is_known = !candidates.is_empty() && !param.is_const;
       has_result |= is_known;
       let ty = match (ty, &param.constraint) {
-        (Some(ty), Some(Some(constraint))) if is_known => self.limited_argument(ty, None, constraint.clone()),
+        (Some(ty), Some(Some(constraint))) if is_known && !param.is_dependent => {
+          self.limited_argument(ty, None, constraint.clone())
+        }
         // The literals of another argument do not keep the ones of this call.
         (Some(ty), _) if param.is_result => Some(ty.widen()),
         (ty, _) => ty,
@@ -470,7 +480,7 @@ impl<'a> Symbols<'a> {
             return;
           }
         } else {
-          let target = self.type_of(call.own_scope, place.annotation);
+          let target = self.place_type(call.own_scope, place.annotation, false);
           self.infer_from_parts(call, expr, target.as_ref());
           later.push(place);
         }
@@ -478,14 +488,14 @@ impl<'a> Symbols<'a> {
       }
       if self.is_generic_argument(call, &place) {
         if let Some(expr) = expr {
-          let target = self.type_of(call.own_scope, place.annotation);
+          let target = self.place_type(call.own_scope, place.annotation, false);
           self.infer_from_parts(call, expr, target.as_ref());
         }
         later.push(place);
         continue;
       }
       if let Some(expr) = expr.filter(|expr| is_context_sensitive(expr)) {
-        let target = self.type_of(call.own_scope, place.annotation);
+        let target = self.place_type(call.own_scope, place.annotation, false);
         self.read_functions(call, expr, target.as_ref());
         call.sites.clear();
       }
@@ -495,7 +505,7 @@ impl<'a> Symbols<'a> {
       return;
     }
     for place in later {
-      let annotation = self.type_of(call.own_scope, place.annotation);
+      let annotation = self.place_type(call.own_scope, place.annotation, false);
       let last = if place.is_list {
         site.args.len()
       } else {
@@ -598,11 +608,11 @@ impl<'a> Symbols<'a> {
     let Some(Argument::Expr(expr)) = call.arg(place.index) else {
       return false;
     };
-    if call.signature.params[place.param].limit.is_some() {
+    if is_intersection(place.annotation) {
       // TypeScript only adapts a generic function to a place with a single signature.
       return false;
     }
-    let target = self.type_of(call.own_scope, place.annotation);
+    let target = self.place_type(call.own_scope, place.annotation, false);
     let target = match target {
       Some(ty) if place.is_list => {
         let first = place.param;
@@ -645,7 +655,7 @@ impl<'a> Symbols<'a> {
 
   /// The first time, the callbacks in a list tell nothing about the type parameters, but the other arguments do.
   fn infer_from_known_arguments(&mut self, call: &mut CallInference<'_, 'a>, place: &ArgumentPlace<'a>) {
-    let target = self.type_of(call.own_scope, place.annotation);
+    let target = self.place_type(call.own_scope, place.annotation, false);
     let mut args = call.site.args.to_vec();
     let length = args.len() - place.index;
     for (index, arg) in args.iter_mut().enumerate().skip(place.index) {
@@ -734,36 +744,6 @@ impl<'a> Symbols<'a> {
     }
     let Some(arg) = call.arg(index) else { return };
     let is_rest = call.signature.params[param].is_rest;
-    if let Some(limit) = call.signature.params[param].limit.clone() {
-      let ty = match arg {
-        Argument::Element(ty) => ty,
-        Argument::Expr(expr) => {
-          // The place asks for both types.
-          let expected = if is_rest {
-            None
-          } else {
-            self.expected_argument(call, annotation, expr)
-          };
-          let expected = expected.and_then(|ty| self.limited_parameter_type(ty, &limit, false));
-          let expected = expected.unwrap_or_else(|| limit.clone());
-          let ty = self.argument_value(block, expr, Some(Some(expected.clone())));
-          ty.map(|ty| {
-            if self.is_literal_of(&ty, &expected) {
-              ty.fix()
-            } else {
-              ty
-            }
-          })
-        }
-        Argument::List(list) => list
-          .and_then(|list| self.iteration(&list, false))
-          .and_then(|iteration| iteration.yielded),
-      };
-      return match ty {
-        Some(ty) => self.infer_limited(call.own_scope, annotation, &limit, &ty, &mut call.found),
-        None => self.infer(call.own_scope, annotation, None, true, &mut call.found),
-      };
-    }
     let mut ty = match arg {
       Argument::Element(ty) => ty,
       Argument::Expr(expr) => {
@@ -787,12 +767,13 @@ impl<'a> Symbols<'a> {
       return self.infer(call.own_scope, annotation, ty.as_ref(), false, &mut call.found);
     }
     let mut whole = None;
-    if call.signature.params[param].is_optional {
+    // The combined signature of a union has no `undefined` in the types of its optional parameters.
+    if call.signature.params[param].is_optional && call.signature.parts.is_empty() {
       // The type of the parameter is a union with `undefined`.
       whole = ty.clone();
       ty = ty.map(|ty| ty.without(Type::is_undefined).unchecked());
     }
-    let target = self.type_of(call.own_scope, annotation);
+    let target = self.place_type(call.own_scope, annotation, false);
     let mut is_limited = |ty: &Type| match ty {
       Type::Branded(ty, _) => {
         let id = ty.as_parameter();
@@ -823,6 +804,9 @@ impl<'a> Symbols<'a> {
     // Some types need to know more than the name of a type parameter.
     let expected = self.type_of(call.expected_scope, annotation);
     let expected = expected.or_else(|| self.type_of(call.stand_ins, annotation));
+    // Nothing else stands for a type parameter such as `const T`.
+    let has_const = call.params.iter().any(|param| param.is_const);
+    let expected = expected.or_else(|| self.place_type(call.own_scope, annotation, true).filter(|_| has_const));
     let expected = expected.filter(|_| !uses_any(annotation, &call.unclear));
     // The place of a call in an argument knows no elements of such a type.
     let is_call = matches!(expr.unwrap_parens(), Expr::Call(_) | Expr::New(_) | Expr::OptChain(_));
@@ -848,7 +832,7 @@ impl<'a> Symbols<'a> {
     if !(place.index..count).any(|index| matches!(call.arg(index), Some(Argument::Expr(expr)) if has_result(expr))) {
       return;
     }
-    let Some(list) = self.type_of(call.own_scope, place.annotation) else {
+    let Some(list) = self.place_type(call.own_scope, place.annotation, false) else {
       return;
     };
     for index in place.index..count {
@@ -881,15 +865,17 @@ impl<'a> Symbols<'a> {
         known.push((name.clone(), Some(ty)));
       }
     }
-    let limit = &call.signature.params[place.param].limit;
-    let needs_place = call.site.is_overload || limit.is_some();
+    // Next to other types, a type parameter does not take the function itself.
+    let is_limited = self.type_of(call.own_scope, place.annotation).is_none()
+      && self.open_target(call.own_scope, place.annotation).is_some();
+    let needs_place = call.site.is_overload || is_limited;
     if !needs_place && known.is_empty() && !call.names.iter().any(is_known) {
       return;
     }
     let is_element = element.is_some();
     let mut target = match element {
       Some(target) => target,
-      None => self.type_of(call.own_scope, place.annotation),
+      None => self.place_type(call.own_scope, place.annotation, false),
     };
     target = target.map(|ty| self.without_barrier(ty));
     if target.is_none()
@@ -899,13 +885,6 @@ impl<'a> Symbols<'a> {
     {
       // The members of `Partial<T>` are the ones of `T`.
       target = Some(Type::Parameter(mapping.parameter));
-    }
-    if let Some(limit) = limit {
-      // The place asks for both types.
-      target = match target {
-        Some(ty) if ty.as_parameter().is_none() => self.intersection([Some(ty), Some(limit.clone())]),
-        _ => Some(limit.clone()),
-      };
     }
     // An earlier argument for the same type parameter can already be a function.
     let args = self.current_arguments(call, &[]);
@@ -1100,16 +1079,7 @@ impl<'a> Symbols<'a> {
     kind: SignatureKind,
   ) -> Vec<usize> {
     let mut functions = vec![];
-    for ty in target.map_or(&[][..], Type::members) {
-      let ty = match ty.as_parameter() {
-        // Its type argument is already known.
-        Some(name) if call.names.contains(name) && call.found.has_candidates() => continue,
-        Some(name) => self.constraint_or_unknown(name),
-        None => Some(ty.clone()),
-      };
-      let Some(signatures) = ty.and_then(|ty| self.signatures_of(&ty, kind)) else {
-        continue;
-      };
+    for signatures in self.target_signatures(call, target, kind) {
       if let [function] = signatures.as_slice()
         && self.inference.functions[*function].type_params.is_none()
       {
@@ -1117,6 +1087,26 @@ impl<'a> Symbols<'a> {
       }
     }
     functions
+  }
+
+  /// The signatures of each member of the type that the place of a function has.
+  fn target_signatures(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    target: Option<&Type>,
+    kind: SignatureKind,
+  ) -> Vec<Vec<usize>> {
+    let mut signatures = vec![];
+    for ty in target.map_or(&[][..], Type::members) {
+      let ty = match ty.as_parameter() {
+        // Its type argument is already known.
+        Some(name) if call.names.contains(name) && call.found.has_candidates() => continue,
+        Some(name) => self.constraint_or_unknown(name),
+        None => Some(ty.clone()),
+      };
+      signatures.extend(ty.and_then(|ty| self.signatures_of(&ty, kind)));
+    }
+    signatures
   }
 
   fn read_argument_function(
@@ -1150,6 +1140,23 @@ impl<'a> Symbols<'a> {
         names.extend(self.names_in(known.block, annotation, &call.found));
       }
       self.fix_names(call, &names);
+    }
+    if is_sensitive {
+      // A parameter of the function gets the types that all of these signatures have at its position.
+      let signatures = self.target_signatures(call, target, SignatureKind::Call);
+      let mut names = vec![];
+      for function in signatures.into_iter().filter(|functions| functions.len() > 1).flatten() {
+        let known = self.inference.functions[function].clone();
+        for (index, pat) in params.iter().enumerate() {
+          if pattern_annotation(pat).is_none() {
+            let last = if pat.is_rest() { usize::MAX } else { index };
+            names.extend(self.parameter_names(call, &known, index, last));
+          }
+        }
+      }
+      if !names.is_empty() {
+        self.fix_names(call, &names);
+      }
     }
     is_asked
   }
@@ -1363,8 +1370,7 @@ impl<'a> Symbols<'a> {
     name: &Id,
   ) -> Option<Type> {
     let expected = self.type_of(scope, annotation);
-    let is_constant =
-      matches!(&expected, Some(Type::Parameter(name)) if self.inference.const_params.contains_key(name));
+    let is_constant = matches!(&expected, Some(Type::Parameter(name)) if self.inference.const_params.contains(name));
     let mut parts = vec![];
     for (index, arg) in args.iter().enumerate() {
       let expr = match arg {
@@ -1379,7 +1385,7 @@ impl<'a> Symbols<'a> {
         }
       };
       let expected = match &expected {
-        _ if is_constant => Some(Type::Parameter(name.clone())),
+        _ if is_constant => Some(Type::Spread(name.clone())),
         // An element of the type parameter keeps the literals of its constraint.
         Some(Type::Parameter(name)) => Some(Type::Spread(name.clone())),
         Some(ty) => self.expected_of_list(&ty.clone(), index, args.len()),
@@ -1396,7 +1402,10 @@ impl<'a> Symbols<'a> {
       };
       parts.push(Part::Element(Element::new(ElementKind::Required, ty)));
     }
-    self.tuple(parts, false)
+    // The elements of a type parameter such as `const T` only change if its constraint is a list that does.
+    let constraint = self.constraint_or_unknown(name).filter(|_| is_constant);
+    let is_readonly = constraint.is_some_and(|ty| !ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+    self.tuple(parts, is_readonly)
   }
 
   /// The type that the candidates of a type parameter have in common, and the other one that TypeScript tries if it does not
@@ -1408,13 +1417,7 @@ impl<'a> Symbols<'a> {
     limited: Vec<Candidate>,
     is_fixed: bool,
   ) -> Option<(Type, Option<Type>)> {
-    let is_primitive = param.is_const
-      || param.is_key
-      || match &param.constraint {
-        Some(Some(ty)) => has_primitive(ty),
-        Some(None) => return None,
-        None => false,
-      };
+    let is_primitive = param.is_const || param.is_key || param.has_primitive?;
     let widens =
       !is_primitive && candidates.iter().all(|candidate| candidate.is_whole) && (is_fixed || !param.is_result);
     let (arguments, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| candidate.is_argument);
@@ -1489,6 +1492,50 @@ impl<'a> Symbols<'a> {
     } else {
       (contravariant, Some(covariant))
     })
+  }
+
+  /// Whether a constraint such as `T extends string` keeps the literal types of the arguments. The constraint has the type if it
+  /// is known.
+  fn has_primitive(&mut self, block: usize, constraint: &'a TsType, ty: Option<&Type>, names: &[Id]) -> Option<bool> {
+    if let Some(ty) = ty {
+      return self.has_primitive_part(ty);
+    }
+    if let TsType::TsIndexedAccessType(_) = without_parens(constraint) {
+      return Some(false);
+    }
+    if self.mapping_of(block, constraint, names).is_some() {
+      return Some(false);
+    }
+    let ty = self.open_type(block, constraint)?;
+    self.has_primitive_part(&ty)
+  }
+
+  fn has_primitive_part(&mut self, ty: &Type) -> Option<bool> {
+    let results: Vec<_> = ty
+      .members()
+      .iter()
+      .map(|ty| match self.waited_value(ty) {
+        Some(WaitingValue::Both(types)) => {
+          let results: Vec<_> = types.iter().map(|ty| self.has_primitive_part(ty)).collect();
+          any(results)
+        }
+        Some(WaitingValue::Uninferred(_)) => Some(false),
+        _ => match ty {
+          Type::Branded(ty, _) => self.has_primitive_part(ty),
+          Type::BigInt
+          | Type::Enum(_)
+          | Type::Literal(..)
+          | Type::Number
+          | Type::String
+          | Type::Symbol
+          | Type::Template(_)
+          | Type::Unique(_) => Some(true),
+          Type::Waiting(_) if !self.is_member_access(ty) => None,
+          _ => Some(false),
+        },
+      })
+      .collect();
+    any(results)
   }
 
   /// The type that contains all others, or the union of literal types of the same kind.
@@ -1639,9 +1686,12 @@ impl<'a> Symbols<'a> {
           ty.members().iter().any(|ty| match ty {
             Type::Waiting(index) => match self.inference.waiting[*index].clone() {
               WaitingType::Annotation(block, annotation) => self.is_whole(block, annotation, name),
-              WaitingType::Value(WaitingValue::Accessed(..) | WaitingValue::Keys(_) | WaitingValue::Uninferred(_)) => {
-                false
-              }
+              WaitingType::Value(
+                WaitingValue::Accessed(..)
+                | WaitingValue::Both(_)
+                | WaitingValue::Keys(_)
+                | WaitingValue::Uninferred(_),
+              ) => false,
               WaitingType::Value(
                 WaitingValue::Awaited(ty) | WaitingValue::Flat(ty, _) | WaitingValue::Intersection(ty, _),
               ) => ty.as_parameter() == Some(name),
@@ -1730,17 +1780,6 @@ impl<'a> Symbols<'a> {
       _ => false,
     }
   }
-}
-
-/// Whether a constraint such as `T extends string` keeps the literal types of the arguments.
-fn has_primitive(constraint: &Type) -> bool {
-  let is_primitive = |ty: &Type| {
-    matches!(
-      ty,
-      Type::BigInt | Type::Enum(_) | Type::Literal(..) | Type::Number | Type::String | Type::Template(_)
-    )
-  };
-  constraint.members().iter().any(is_primitive)
 }
 
 /// Whether a type is written as `keyof T`.

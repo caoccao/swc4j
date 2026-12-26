@@ -124,6 +124,7 @@ impl<'a> Symbols<'a> {
       return ty;
     }
     let declaration = address(ty);
+    let declared = ty;
     let (ty, origin) = self
       .track(|symbols| symbols.with_whole_targets(|symbols| symbols.nested(|symbols| symbols.nested_type(block, ty))));
     if let Some(Type::Object(scope)) = &ty
@@ -132,7 +133,11 @@ impl<'a> Symbols<'a> {
     {
       shape.declaration.get_or_insert(declaration);
     }
-    let ty = self.checked_type(block, ty);
+    let ty = match self.checked_type(block, ty) {
+      None if self.inference.open.is_active => self.waiting_annotation(block, declared),
+      Some(ty) if self.inference.open.is_active => Some(self.implied_type(block, ty)),
+      ty => ty,
+    };
     self.inference.annotations.insert(key, ty.clone());
     self.unsettle(CacheKey::Annotation(key), origin);
     ty
@@ -166,7 +171,7 @@ impl<'a> Symbols<'a> {
         let element = self.type_of(block, &array.elem_type);
         Some(self.shape(Shape::array(element)))
       }
-      TsType::TsConditionalType(conditional) => self.conditional_type(block, conditional),
+      TsType::TsConditionalType(conditional) => self.conditional_type(block, ty, conditional),
       TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsConstructorType(constructor)) => {
         let signature = Signature {
           block,
@@ -272,6 +277,14 @@ impl<'a> Symbols<'a> {
         }
       }
       TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(intersection)) => {
+        // TypeScript reduces `T & any` in the declaration, whatever the type argument is.
+        let is_any = |ty: &TsType| matches!(without_parens(ty), TsType::TsKeywordType(ty) if ty.kind == TsKeywordTypeKind::TsAnyKeyword);
+        let is_parameter =
+          |symbols: &Self, ty: &TsType| type_name(ty).is_some_and(|name| symbols.type_argument(block, &name).is_some());
+        if intersection.types.iter().any(|ty| is_any(ty)) && intersection.types.iter().any(|ty| is_parameter(self, ty))
+        {
+          return Some(Type::Any);
+        }
         let mut types = vec![];
         for ty in &intersection.types {
           self.intersected_types(block, ty, &mut types);
@@ -601,6 +614,20 @@ impl<'a> Symbols<'a> {
         let known = self.inference.union_origins.get(&(types.as_ptr() as usize));
         known.map(|(_, origin)| origin.clone())
       }
+      Type::Waiting(_) => {
+        if let Some((name, args)) = alias {
+          let origin = AliasOrigin {
+            args,
+            inner: None,
+            is_copy: is_copy(decl),
+            is_homomorphic: homomorphic_param(decl).is_some(),
+            is_plain: is_plain(declared),
+            name,
+          };
+          self.inference.other_origins.insert(ty.clone(), origin.into());
+        }
+        return ty;
+      }
       _ => return ty,
     };
     let is_union = matches!(ty, Type::Union(_));
@@ -752,11 +779,31 @@ impl<'a> Symbols<'a> {
       for (block, _) in &mut shape.bases {
         *block = scope(*block);
       }
+      shape.indexes.move_to(&mut scope);
+      symbols.add_merged_interfaces(class, &mut shape, args);
       Some(symbols.shape(shape))
     });
     let block = self.inference.classes.get(&class)?.0;
     self.add_generic_object(&ty, id, block, Some(params), arguments);
     ty
+  }
+
+  /// Adds the members of the interfaces with the name of a class, whose type parameters have the same arguments.
+  pub(crate) fn add_merged_interfaces(&mut self, class: usize, shape: &mut Shape<'a>, args: &[Option<Type>]) {
+    let Some(interface) = self.inference.interface_of_class.get(&class).copied() else {
+      return;
+    };
+    for (block, interface) in self.inference.interfaces.get(&interface).cloned().unwrap_or_default() {
+      let scope = match &interface.type_params {
+        Some(params) => self.apply(block, params, args),
+        None => block,
+      };
+      let bases = interface.extends.iter().map(|base| (scope, Base::Interface(base)));
+      shape.bases.extend(bases);
+      let (name, members) = (&interface.id, &interface.body.body);
+      self.inference.add_members(shape, scope, Some(name), members);
+    }
+    shape.sort_overloads();
   }
 
   /// Remember the arguments of a generic interface or class, also the ones that the program leaves out.
@@ -959,7 +1006,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// `T extends U ? X : Y` applies to each member of a union that a type parameter stands for.
-  pub(super) fn conditional_type(&mut self, block: usize, conditional: &'a TsConditionalType) -> Option<Type> {
+  fn conditional_type(&mut self, block: usize, node: &'a TsType, conditional: &'a TsConditionalType) -> Option<Type> {
     self.inference.spend()?;
     let parameter = match &*conditional.check_type {
       TsType::TsTypeRef(TsTypeRef {
@@ -978,7 +1025,13 @@ impl<'a> Symbols<'a> {
     for member in members {
       let scope = self.type_scope(block);
       self.bind_type(scope, parameter.clone(), Some(member.clone()));
-      types.push(self.conditional_branch(scope, conditional, &member));
+      let ty = self.conditional_branch(scope, conditional, &member);
+      types.push(match ty {
+        None if self.inference.open.is_active && !matches!(member, Type::Parameter(_)) => {
+          self.waiting_annotation(scope, node)
+        }
+        ty => ty,
+      });
     }
     Type::union(types)
   }
@@ -996,6 +1049,13 @@ impl<'a> Symbols<'a> {
     }
     let expected = self.type_of(scope, &conditional.extends_type)?;
     let (truthy, falsy) = (&conditional.true_type, &conditional.false_type);
+    if self.inference.open.is_active {
+      return match self.open_condition(scope, conditional, ty, &expected)? {
+        true => self.type_of(scope, truthy),
+        false if ty.is_any() => Type::union([self.type_of(scope, truthy), self.type_of(block, falsy)]),
+        false => self.type_of(block, falsy),
+      };
+    }
     is_deferred |= expected.is_deferred() || self.has_deferred_elements(scope, conditional);
     if is_deferred {
       let mut branches = [self.type_of(scope, truthy), self.type_of(block, falsy)];
@@ -1047,6 +1107,43 @@ impl<'a> Symbols<'a> {
         truthy.is_same(&falsy).then_some(truthy)
       }
     }
+  }
+
+  /// Whether a condition holds, if no type parameter can change that.
+  fn open_condition(
+    &mut self,
+    block: usize,
+    conditional: &'a TsConditionalType,
+    check: &Type,
+    expected: &Type,
+  ) -> Option<bool> {
+    let mut parts = vec![check.clone(), expected.clone()];
+    if let (TsType::TsTupleType(first), TsType::TsTupleType(second)) = (
+      without_parens(&conditional.check_type),
+      without_parens(&conditional.extends_type),
+    ) && first.elem_types.len() == second.elem_types.len()
+    {
+      let elements = first.elem_types.iter().chain(&second.elem_types);
+      parts.extend(elements.filter_map(|element| self.type_of(block, &element.ty)));
+    }
+    if parts.iter().any(|ty| self.is_open(ty)) {
+      return None;
+    }
+    if matches!(expected, Type::Any | Type::Unknown) {
+      return Some(true);
+    }
+    if check.is_any() {
+      return Some(false);
+    }
+    let loose = [check, expected].map(|ty| self.without_parameters(ty, |_, _| Some(Type::Any)));
+    let [Some(source), Some(target)] = loose else {
+      return None;
+    };
+    if !self.is_related(Relation::Assignable, &source, &target)? {
+      return Some(false);
+    }
+    let is_always = self.is_related(Relation::Restrictive, check, expected)?;
+    is_always.then_some(true)
   }
 
   /// TypeScript also looks at the elements of two tuples with the same length.
@@ -1759,6 +1856,32 @@ impl<'a> Symbols<'a> {
   /// The generic types of TypeScript itself.
   pub(super) fn utility_type(&mut self, name: &str, args: &[Option<Type>]) -> Option<Type> {
     self.inference.spend()?;
+    if self.inference.open.is_active
+      && matches!(
+        name,
+        "Awaited"
+          | "Capitalize"
+          | "ConstructorParameters"
+          | "Exclude"
+          | "Extract"
+          | "FlatArray"
+          | "InstanceType"
+          | "Lowercase"
+          | "Omit"
+          | "Parameters"
+          | "Partial"
+          | "Pick"
+          | "Readonly"
+          | "Record"
+          | "Required"
+          | "ReturnType"
+          | "Uncapitalize"
+          | "Uppercase"
+      )
+      && args.iter().flatten().any(|ty| self.is_open(ty))
+    {
+      return None;
+    }
     let first = args.first().cloned().flatten();
     if let Some(ty) = first.as_ref().filter(|ty| ty.is_deferred())
       && !matches!(
@@ -1825,6 +1948,9 @@ impl<'a> Symbols<'a> {
             Type::Literal(Literal::Null | Literal::Undefined, _) => continue,
             Type::Literal(Literal::Void, _) => self.intersection([Some(ty.clone()), Some(object)]),
             Type::Unknown => Some(object),
+            ty if self.inference.open.is_active && self.is_open(ty) => {
+              self.intersection([Some(ty.clone()), Some(object)])
+            }
             Type::Parameter(_) => self.non_nullish(ty),
             Type::Branded(primitive, scope) if self.is_empty_object(*scope) && !primitive.is_nullish() => {
               Some((**primitive).clone())
@@ -1836,6 +1962,12 @@ impl<'a> Symbols<'a> {
       }
       "Omit" | "Partial" | "Pick" | "Readonly" | "Required" => {
         let mut object = first?;
+        if let Some(WaitingValue::Uninferred(ty)) = self.waited_value(&object)
+          && ty.as_parameter().is_none()
+        {
+          // The keys of `NoInfer<T[]>` are known, so that `Readonly<NoInfer<T[]>>` is the same as `Readonly<T[]>`.
+          object = ty;
+        }
         if matches!(object, Type::Global(_) | Type::Library(_)) || self.collection_type(&object).is_some() {
           object = Type::Object(self.object_of(&object)?);
         }
@@ -1998,15 +2130,14 @@ impl<'a> Symbols<'a> {
         }
         Type::Parameter(_) | Type::Limited(..) => Some(self.waiting_value(WaitingValue::Awaited(ty.clone()))),
         ty if let Some(WaitingValue::Awaited(_)) = self.waited_value(ty) => Some(ty.clone()),
-        Type::Opaque(_) | Type::Other | Type::Waiting(_) => None,
+        Type::Waiting(_) => Some(self.waiting_value(WaitingValue::Awaited(ty.clone()))),
+        Type::Opaque(_) | Type::Other => None,
         ty => Some(ty.clone()),
       });
     }
     Type::union(types)
   }
 
-  /// The type of the value that a method `then` gives to its first argument. A part of its type that is no function adds
-  /// nothing.
   /// The type of the promise that an async function returns. TypeScript leaves a type parameter there as it is.
   pub(super) fn awaited_result(&mut self, ty: &Type) -> Option<Type> {
     let types: Vec<_> = ty
@@ -2026,6 +2157,8 @@ impl<'a> Symbols<'a> {
     Type::union(types)
   }
 
+  /// The type of the value that a method `then` gives to its first argument. A part of its type that is no function adds
+  /// nothing.
   fn result_of_then(&mut self, function: usize) -> Option<Type> {
     let Some(callbacks) = self.first_argument(function)? else {
       return Some(Type::never());
@@ -2111,6 +2244,9 @@ impl<'a> Symbols<'a> {
   /// A value of an intersection has all of its types.
   pub(super) fn intersection(&mut self, types: impl IntoIterator<Item = Option<Type>>) -> Option<Type> {
     let types = types.into_iter().collect::<Option<Vec<_>>>()?;
+    if self.inference.open.is_active && types.iter().any(|ty| self.is_open(ty)) {
+      return self.open_intersection(types);
+    }
     if types.iter().any(Type::is_deferred) {
       let limits: Vec<_> = types.iter().map(Type::limit).collect();
       let limit = self.intersection(limits);
@@ -2301,10 +2437,12 @@ impl<'a> Symbols<'a> {
       let parameter = parts.remove(position);
       return Some(Type::Branded(parameter.into(), self.empty_object()));
     }
-    if parts
-      .iter()
-      .any(|ty| matches!(ty, Type::Branded(..) | Type::Enum(_) | Type::Other | Type::Parameter(_)))
-    {
+    if parts.iter().any(|ty| {
+      matches!(
+        ty,
+        Type::Branded(..) | Type::Enum(_) | Type::Other | Type::Parameter(_) | Type::Waiting(_)
+      )
+    }) {
       return None;
     }
     // A function is an object with a signature, and the library declares the members of its types.
@@ -2433,7 +2571,7 @@ impl<'a> Symbols<'a> {
 
   /// Whether objects have a property without a common value, so that no object can be all of them. As in TypeScript,
   /// one of its types must be literal, and none can be `never` already.
-  fn has_conflict(&mut self, objects: &[usize]) -> Option<bool> {
+  pub(super) fn has_conflict(&mut self, objects: &[usize]) -> Option<bool> {
     let lineages: Vec<_> = objects.iter().map(|scope| self.lineage(*scope)).collect();
     let shapes = &self.inference.shapes;
     let shapes_of = |scopes: &Vec<usize>| scopes.iter().filter_map(|scope| shapes.get(scope)).collect();

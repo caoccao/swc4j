@@ -93,6 +93,7 @@ impl Visit for HostNames {
           | "Map"
           | "TypeError"
           | "Error"
+          | "WeakMap"
       )
     {
       self.names.insert(id.sym.clone());

@@ -28,7 +28,7 @@ use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use crate::inference::Names;
+use crate::inference::{Names, WrittenTypes};
 use crate::local_declarations::local_declarations;
 use crate::skipped_lines::skip_space;
 use crate::symbols::{MemberName, ProgramScope, Symbols, member_name};
@@ -193,7 +193,8 @@ fn accessor_names(module: &Module, classes: &[DecoratedAccessors], scope: Progra
     return Default::default();
   }
   let declarations = local_declarations(module, roots);
-  let mut symbols = Symbols::with_local_declarations(&module.body, scope, &declarations);
+  let written_types = WrittenTypes::default();
+  let mut symbols = Symbols::with_local_declarations(&module.body, scope, &declarations, &written_types);
   let mut names = HashMap::new();
   for class in classes {
     let block = class.namespace.and_then(|body| symbols.namespace_block(body));

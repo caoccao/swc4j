@@ -35,7 +35,7 @@ use super::indexes::Indexes;
 use super::lists::{Element, ElementKind, Part};
 use super::relations::{all, any};
 use super::signatures::SignatureKind;
-use super::substitution::{WaitingType, WaitingValue};
+use super::substitution::{Depths, WaitingType, WaitingValue};
 use super::templates::{Template, parts};
 use super::types::{Literal, MAX_TYPES, Type, UniqueSymbol, is_numeric, name_type};
 use crate::symbols::Symbols;
@@ -91,6 +91,8 @@ pub(super) struct Candidates {
   is_argument: bool,
   /// Whether a method is around the type, whose parameters TypeScript compares in both directions.
   is_method: bool,
+  /// Whether the union of the current parameter also has `undefined`.
+  is_optional: bool,
   is_unclear: bool,
   /// Whether the annotation is the only member that is left of a union. TypeScript then does not look for the same parts of
   /// two intersections.
@@ -123,6 +125,7 @@ impl Candidates {
       is_alternative: false,
       is_argument: false,
       is_method: false,
+      is_optional: false,
       is_unclear: false,
       is_union_member: false,
       is_unknown: false,
@@ -214,7 +217,7 @@ pub(crate) struct ParameterNames {
 }
 
 /// All names in a type or a member.
-pub(super) struct Names(BTreeSet<Id>);
+pub(crate) struct Names(BTreeSet<Id>);
 
 impl Visit for Names {
   fn visit_ident(&mut self, id: &Ident) {
@@ -284,6 +287,12 @@ impl<'a> Symbols<'a> {
     if self.type_of(scope, annotation).is_some() {
       return self.match_known_annotation(scope, annotation, false, ty, is_whole, found);
     }
+    if !is_union_member
+      && matches!(annotation, TsType::TsUnionOrIntersectionType(_))
+      && let Some(target) = self.open_target(scope, annotation)
+    {
+      return self.match_types(ty, &target, is_whole, found);
+    }
     // Some parts can still tell something.
     match (annotation, ty) {
       (TsType::TsParenthesizedType(inner), ty) => {
@@ -351,6 +360,15 @@ impl<'a> Symbols<'a> {
         found.priority = priority;
         self.match_annotation(scope, value, types.1.as_ref(), false, found);
       }
+      (
+        TsType::TsTypeRef(TsTypeRef {
+          type_name: TsEntityName::Ident(id),
+          ..
+        }),
+        _,
+      ) if id.sym == "Omit" && self.is_unresolved(id) && self.is_global_type(scope, &id.sym) => {
+        // No value tells anything about the other keys of an object.
+      }
       (TsType::TsTypeOperator(operator), Some(ty)) if operator.op == TsTypeOperatorOp::KeyOf => {
         // Only literals and `string` tell something about the object.
         let is_literal = !ty.is_never() && (*ty == Type::boolean() || ty.members().iter().all(Type::is_unit));
@@ -379,6 +397,9 @@ impl<'a> Symbols<'a> {
           found.priority = KEYS;
           self.match_annotation(scope, keys, names.as_ref(), false, found);
           found.priority = priority;
+        }
+        if mapping.is_blocked {
+          return;
         }
         found.priority |= MAPPED;
         let is_alternative = found.is_alternative;
@@ -436,83 +457,11 @@ impl<'a> Symbols<'a> {
     if ty.members().iter().all(Type::is_nullish) && self.type_of(scope, annotation).is_some() {
       return self.match_known_annotation(scope, annotation, true, Some(ty), true, found);
     }
+    found.is_optional = self
+      .open_target(scope, annotation)
+      .is_some_and(|ty| ty.members().len() > 1);
     self.match_rest(scope, annotation, ty, rest, true, found);
-  }
-
-  /// The same as `infer` for an argument that also needs another type, as if the parameter had an intersection of both types.
-  pub(super) fn infer_limited(
-    &mut self,
-    scope: usize,
-    annotation: &'a TsType,
-    limit: &Type,
-    ty: &Type,
-    found: &mut Candidates,
-  ) {
-    let parts = |symbols: &mut Self, ty: &Type| match ty.plain() {
-      Type::Object(scope) => symbols.parts(*scope).into_iter().map(Type::Object).collect(),
-      _ => vec![ty.clone()],
-    };
-    let mut limits = parts(self, limit);
-    let mut rest = vec![];
-    let target = self.type_of(scope, annotation).map(|ty| {
-      // `null` and `undefined` have nothing in common with another type.
-      if limit.members().iter().any(Type::is_nullish) {
-        ty
-      } else {
-        ty.without_nullish()
-      }
-    });
-    let is_naked = matches!(target, Some(Type::Parameter(_)));
-    // TypeScript does not look for the same parts of an intersection of ordinary objects. A type such as `Partial<T>` or
-    // `T["a"]` is none of them.
-    let is_object = |ty: &Type| matches!(ty.plain(), Type::Function(_) | Type::Library(_) | Type::Object(_));
-    // With several alternatives, the other type belongs to each of them.
-    let has_object = target
-      .as_ref()
-      .is_some_and(|ty| ty.members().len() > 1 || is_object(ty));
-    let has_other = !has_object || !limits.iter().all(is_object);
-    if has_other && ty.members().len() == 1 && limit.members().len() == 1 {
-      for part in parts(self, ty) {
-        let results: Vec<_> = limits.iter().map(|limit| self.is_identical(&part, limit)).collect();
-        let position = results.iter().position(|result| *result == Some(true));
-        if position.is_none() && results.contains(&None) {
-          // The other type can be the whole type of the argument.
-          return self.infer(scope, annotation, None, true, found);
-        }
-        match position {
-          Some(position) => drop(limits.remove(position)),
-          // The type of a literal stays as it is.
-          None if part.is_unit() => rest.push(Some(part.fix())),
-          None => rest.push(Some(part)),
-        }
-      }
-      if rest.is_empty() {
-        return;
-      }
-    } else {
-      rest.push(Some(ty.clone()));
-    }
-    let ty = match rest.as_slice() {
-      [ty] => ty.clone(),
-      _ => self.intersection(rest),
-    };
-    let priority = found.priority;
-    if is_naked && !limits.is_empty() {
-      found.priority |= NAKED;
-    }
-    self.infer(scope, annotation, ty.as_ref(), true, found);
-    found.priority = priority;
-    // The other type can also have the type parameters.
-    for limit in limits {
-      if !self.names_of(&limit, found).is_empty() {
-        let is_parameter = limit.as_parameter().is_some();
-        if is_parameter {
-          found.priority |= NAKED;
-        }
-        self.match_types(ty.as_ref(), &limit, is_parameter, found);
-        found.priority = priority;
-      }
-    }
+    found.is_optional = false;
   }
 
   /// The object that TypeScript sees in keys such as `"a" | "b"`.
@@ -669,68 +618,96 @@ impl<'a> Symbols<'a> {
     found: &mut Candidates,
   ) {
     let is_union_member = std::mem::take(&mut found.is_union_member);
-    let mut naked = vec![];
-    let mut others = vec![];
-    // Whether the type parameter is the only thing that is left without the same parts of both types.
-    let mut is_alone = true;
+    // The types of the parts, and whether each is a type parameter of the call.
+    let mut left = vec![];
     for target in targets {
-      match self.type_of(scope, target) {
-        Some(Type::Parameter(name)) if found.names.contains(&name) => naked.push(target),
-        known if self.names_in(scope, &**target, found).is_empty() => others.push((known, false)),
-        _ => {
-          is_alone = false;
-          self.match_annotation(scope, target, Some(ty), false, found);
-        }
-      }
+      let known = self.type_of(scope, target);
+      let is_naked = matches!(&known, Some(Type::Parameter(name)) if found.names.contains(name));
+      let has_names = is_naked || !self.names_in(scope, &**target, found).is_empty();
+      left.push((&**target, known, is_naked, has_names));
     }
-    // Nothing tells which part belongs to which of several type parameters.
-    let [target] = naked.as_slice() else { return };
-    if is_union_member {
+    let naked: Vec<_> = left.iter().filter(|(_, _, is_naked, _)| *is_naked).collect();
+    if is_union_member && let [(target, ..)] = naked.as_slice() {
+      let target: &'a TsType = target;
+      let others: Vec<_> = left
+        .iter()
+        .filter(|(_, _, is_naked, has_names)| !is_naked && *has_names)
+        .collect();
+      for (target, ..) in others {
+        self.match_annotation(scope, target, Some(ty), false, found);
+      }
       let priority = found.priority;
       found.priority |= NAKED;
       self.match_annotation(scope, target, Some(ty), is_whole, found);
       found.priority = priority;
       return;
     }
-    let parts = match ty.plain() {
-      Type::Object(scope) => self.parts(*scope).into_iter().map(Type::Object).collect(),
-      ty => vec![ty.clone()],
+    // Types that are the same on both sides tell nothing about the other ones. TypeScript does not look for them in an
+    // intersection of ordinary objects.
+    let is_object = |ty: &Option<Type>| {
+      let ty = ty.as_ref().map(Type::plain);
+      matches!(ty, Some(Type::Function(_) | Type::Library(_) | Type::Object(_)))
     };
-    let mut rest = vec![];
-    for part in parts {
-      // Two types with the same source are identical for TypeScript.
-      let mut is_known = Some(false);
-      for (other, is_matched) in &mut others {
-        let Some(other) = other else {
-          is_known = None;
-          break;
-        };
-        match self.is_identical(&part, other) {
-          Some(true) => {
-            is_known = Some(true);
-            *is_matched = true;
+    let mut source = Some(ty.clone());
+    if ty.members().len() == 1 && !left.iter().all(|(_, known, ..)| is_object(known)) {
+      let parts = match ty.plain() {
+        Type::Object(scope) => self.parts(*scope).into_iter().map(Type::Object).collect(),
+        _ => vec![ty.clone()],
+      };
+      let count = parts.len();
+      let mut matched = vec![false; left.len()];
+      let mut rest = vec![];
+      for part in parts {
+        // Two types with the same source are identical for TypeScript.
+        let mut is_known = Some(false);
+        for (index, (_, other, is_naked, has_names)) in left.iter().enumerate() {
+          if *is_naked || *has_names && other.is_none() {
+            continue;
           }
-          Some(false) => {}
-          None => is_known = None,
+          match other.as_ref().and_then(|other| self.is_identical(&part, other)) {
+            Some(true) => {
+              is_known = Some(true);
+              matched[index] = true;
+            }
+            Some(false) => {}
+            None if *has_names => {}
+            None => is_known = is_known.filter(|is_known| *is_known),
+          }
+        }
+        match is_known {
+          Some(true) => {}
+          Some(false) => rest.push(Some(part)),
+          None => rest.push(None),
         }
       }
-      match is_known {
-        Some(true) => {}
-        Some(false) => rest.push(Some(part)),
-        None => rest.push(None),
+      let mut is_matched = matched.into_iter();
+      left.retain(|_| is_matched.next() != Some(true));
+      if rest.is_empty() || left.is_empty() {
+        return;
+      }
+      if rest.len() < count || rest.contains(&None) {
+        source = self.intersection(rest);
       }
     }
-    if rest.is_empty() {
-      // The other types are the whole type, so that it tells nothing about the type parameter.
+    if let [(target, _, is_naked, has_names)] = left.as_slice() {
+      if *has_names {
+        self.match_annotation(scope, target, source.as_ref(), is_whole && *is_naked, found);
+      }
       return;
     }
-    let ty = self.intersection(rest);
-    let priority = found.priority;
-    if !is_alone || others.iter().any(|(_, is_matched)| !is_matched) {
-      found.priority |= NAKED;
+    for (target, _, is_naked, has_names) in &left {
+      if !is_naked && *has_names {
+        self.match_annotation(scope, target, source.as_ref(), false, found);
+      }
     }
-    self.match_annotation(scope, target, ty.as_ref(), is_whole, found);
-    found.priority = priority;
+    // Nothing tells which part belongs to which of several type parameters.
+    let mut naked = left.iter().filter(|(_, _, is_naked, _)| *is_naked);
+    if let (Some((target, ..)), None) = (naked.next(), naked.next()) {
+      let priority = found.priority;
+      found.priority |= NAKED;
+      self.match_annotation(scope, target, source.as_ref(), is_whole, found);
+      found.priority = priority;
+    }
   }
 
   /// The type parameters that an annotation uses, also through the arguments of the declaration around it.
@@ -753,21 +730,30 @@ impl<'a> Symbols<'a> {
   }
 
   pub(super) fn parameters_in<T: VisitWith<Names>>(&mut self, scope: usize, node: &T) -> Vec<Id> {
-    let mut names = Names(BTreeSet::new());
-    node.visit_with(&mut names);
-    let types: Vec<_> = names
-      .0
-      .iter()
-      .filter_map(|name| match self.type_argument(scope, name) {
-        Some(ty) => ty,
-        // In the body of a generic function, its type parameters stand for themselves.
-        None => match self.inference.type_names.get(name) {
-          Some(TypeName::Parameter(..)) => Some(Type::Parameter(name.clone())),
-          _ => None,
-        },
-      })
+    let types: Vec<_> = self
+      .argument_types_in(scope, node)
+      .into_iter()
+      .map(|(_, ty)| ty)
       .collect();
     self.parameters_of_all(&types)
+  }
+
+  /// The names of type parameters in an annotation with the types that they stand for.
+  pub(super) fn argument_types_in<T: VisitWith<Names>>(&self, scope: usize, node: &T) -> Vec<(Id, Type)> {
+    let mut names = Names(BTreeSet::new());
+    node.visit_with(&mut names);
+    let types = names.0.into_iter().filter_map(|name| {
+      let ty = match self.type_argument(scope, &name) {
+        Some(ty) => ty?,
+        // In the body of a generic function, its type parameters stand for themselves.
+        None => match self.inference.type_names.get(&name) {
+          Some(TypeName::Parameter(..)) => Type::Parameter(name.clone()),
+          _ => return None,
+        },
+      };
+      Some((name, ty))
+    });
+    types.collect()
   }
 
   /// The type parameters that the names in an annotation stand for. This does not read the types of functions, whose results
@@ -812,9 +798,11 @@ impl<'a> Symbols<'a> {
         return match self.inference.waiting[*index].clone() {
           WaitingType::Annotation(block, annotation) => self.parameters_in(block, annotation),
           WaitingType::Value(WaitingValue::Accessed(object, key)) => self.parameters_of_all(&[object, key]),
+          WaitingType::Value(WaitingValue::Both(types)) => self.parameters_of_all(&types),
+          WaitingType::Value(WaitingValue::Flat(ty, Depths::Open(depth))) => self.parameters_of_all(&[ty, *depth]),
           WaitingType::Value(
             WaitingValue::Awaited(ty)
-            | WaitingValue::Flat(ty, _)
+            | WaitingValue::Flat(ty, Depths::Known(_))
             | WaitingValue::Intersection(ty, _)
             | WaitingValue::Keys(ty)
             | WaitingValue::Uninferred(ty),
@@ -1017,24 +1005,18 @@ impl<'a> Symbols<'a> {
       self.match_types(Some(source), &ty, false, found);
       return Some(());
     }
-    // Each part of an intersection such as `T & {}` gets the whole type.
+    if self.is_member_of_parameter(target) {
+      return Some(());
+    }
+    if let Some(WaitingValue::Both(targets)) = self.waited_value(target) {
+      return self.match_intersection(source, targets, is_whole, found);
+    }
     if let Type::Branded(plain, scope) = target
       && !matches!(source, Type::Any)
     {
-      if source.members().len() == 1 && self.is_identical(source, &Type::Object(*scope)) == Some(true) {
-        // The other part is the whole type, so that it tells nothing about the type parameter.
-        return Some(());
-      }
-      let priority = found.priority;
-      if plain.as_parameter().is_some() {
-        found.priority |= NAKED;
-      }
-      self.match_types(Some(source), plain, false, found);
-      found.priority = priority;
-      if !self.is_empty_object(*scope) {
-        self.match_types(Some(source), &Type::Object(*scope), false, found);
-      }
-      return Some(());
+      let mut targets = vec![(**plain).clone()];
+      targets.extend(self.parts(*scope).into_iter().map(Type::Object));
+      return self.match_intersection(source, targets, is_whole, found);
     }
     if matches!(source, Type::Union(_)) || *source == Type::boolean() {
       let is_alternative = std::mem::replace(&mut found.is_alternative, true);
@@ -1174,6 +1156,71 @@ impl<'a> Symbols<'a> {
     Some(())
   }
 
+  /// The matches of an intersection. Its other parts tell nothing about a type parameter if the source is the same.
+  fn match_intersection(
+    &mut self,
+    source: &Type,
+    targets: Vec<Type>,
+    is_whole: bool,
+    found: &mut Candidates,
+  ) -> Option<()> {
+    let is_naked = |found: &Candidates, ty: &Type| matches!(ty, Type::Parameter(name) if found.names.contains(name));
+    // The parts of `"a" & { .. }` also count one by one.
+    let parts = targets.into_iter().flat_map(|ty| match ty {
+      Type::Branded(plain, scope) => {
+        let objects = self.parts(scope).into_iter().map(Type::Object);
+        std::iter::once((*plain).clone()).chain(objects).collect()
+      }
+      ty => vec![ty],
+    });
+    let mut targets: Vec<_> = parts.collect();
+    let mut source = source.clone();
+    if source.members().len() == 1 {
+      let mut sources = match source.plain() {
+        Type::Object(scope) => self.parts(*scope).into_iter().map(Type::Object).collect(),
+        _ => vec![source.clone()],
+      };
+      let count = sources.len();
+      let mut matched = (vec![], vec![]);
+      for (position, target) in targets.iter().enumerate() {
+        for (index, source) in sources.iter().enumerate() {
+          if !is_naked(found, target) && self.is_identical(source, target)? {
+            matched.0.push(index);
+            matched.1.push(position);
+          }
+        }
+      }
+      let mut index = 0..;
+      sources.retain(|_| index.next().is_some_and(|index| !matched.0.contains(&index)));
+      let mut position = 0..;
+      targets.retain(|_| position.next().is_some_and(|position| !matched.1.contains(&position)));
+      if sources.is_empty() || targets.is_empty() {
+        return Some(());
+      }
+      if sources.len() < count {
+        source = self.intersection(sources.into_iter().map(Some))?;
+      }
+      // The type of a literal stays as it is.
+      source = if source.is_unit() { source.fix() } else { source };
+    }
+    if let [target] = targets.as_slice() {
+      self.match_types(Some(&source), target, is_whole, found);
+      return Some(());
+    }
+    let (naked, others): (Vec<_>, Vec<_>) = targets.into_iter().partition(|ty| is_naked(found, ty));
+    for target in others {
+      self.match_types(Some(&source), &target, false, found);
+    }
+    // Nothing tells which part belongs to which of several type parameters.
+    if let [target] = naked.as_slice() {
+      let priority = found.priority;
+      found.priority |= NAKED;
+      self.match_types(Some(&source), target, is_whole, found);
+      found.priority = priority;
+    }
+    Some(())
+  }
+
   /// Match the members of a union that belong together first. What is left belongs to the type parameter in the union.
   fn match_union(
     &mut self,
@@ -1182,6 +1229,7 @@ impl<'a> Symbols<'a> {
     is_whole: bool,
     found: &mut Candidates,
   ) -> Option<()> {
+    let is_optional = std::mem::take(&mut found.is_optional);
     let mut members = source.members().to_vec();
     if members.is_empty() {
       // `never` is a type of its own here and no union without members.
@@ -1245,7 +1293,8 @@ impl<'a> Symbols<'a> {
       for target in &others {
         let last = std::mem::replace(&mut found.last, Priority::MAX);
         let is_unknown = std::mem::take(&mut found.is_unknown);
-        self.match_types(Some(source), target, false, found);
+        let is_whole = is_whole && self.variable_of_intersection(target, found).is_some();
+        self.match_types(Some(source), target, is_whole, found);
         is_matched |= found.last == found.priority;
         is_known &= !found.is_unknown;
         found.is_unknown |= is_unknown;
@@ -1272,7 +1321,27 @@ impl<'a> Symbols<'a> {
     for target in &naked {
       self.match_types(Some(&source), target, is_whole, found);
     }
+    if naked.is_empty() && !is_optional {
+      // The union `T & (A | B)` has all of its members, too.
+      let mut names = others.iter().map(|ty| self.variable_of_intersection(ty, found));
+      if let Some(Some(name)) = names.next()
+        && names.all(|other| other.as_ref() == Some(&name))
+      {
+        self.match_types(Some(&source), &Type::Parameter(name), is_whole, found);
+      }
+    }
     Some(())
+  }
+
+  /// The type parameter in an intersection.
+  fn variable_of_intersection(&self, ty: &Type, found: &Candidates) -> Option<Id> {
+    let types = match (ty, self.waited_value(ty)) {
+      (_, Some(WaitingValue::Both(types))) => types,
+      (Type::Branded(plain, _), _) => vec![(**plain).clone()],
+      _ => return None,
+    };
+    let mut names = types.iter().filter_map(Type::as_parameter);
+    names.find(|name| found.names.contains(name)).cloned()
   }
 
   /// TypeScript does not find an alias such as `Partial` in a union with `{}`.
@@ -1324,7 +1393,29 @@ impl<'a> Symbols<'a> {
       [None, None] => {}
       _ => return Some(false),
     }
+    if let (Type::Object(first), Type::Object(second)) = (first.plain(), second.plain())
+      && let [Some((name, args)), Some((other, others))] =
+        [first, second].map(|scope| self.inference.generic_objects.get(scope).cloned())
+      && name == other
+    {
+      // The arguments of the same declaration tell everything.
+      let pairs = args.iter().zip(&others);
+      let results = pairs.map(|(first, second)| self.is_identical(first.as_ref()?, second.as_ref()?));
+      return all(results.collect::<Vec<_>>());
+    }
+    let pair = (first.clone(), second.clone());
+    if self.inference.identical.contains(&pair) {
+      // These two types contain themselves.
+      return Some(true);
+    }
     self.inference.spend()?;
+    self.inference.identical.push(pair);
+    let result = self.has_identical_structure(first, second);
+    self.inference.identical.pop();
+    result
+  }
+
+  fn has_identical_structure(&mut self, first: &Type, second: &Type) -> Option<bool> {
     self.nested(|symbols| {
       for kind in [SignatureKind::Call, SignatureKind::Construct] {
         let (first, second) = (

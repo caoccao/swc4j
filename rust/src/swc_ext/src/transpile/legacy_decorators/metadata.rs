@@ -25,7 +25,9 @@ use swc_ecma_utils::ExprFactory;
 
 use super::scopes::{Annotation, Annotations, read_annotations};
 use crate::decorators::AccessorNames;
-use crate::inference::{NameKind, RuntimeType, is_library_alias, library_type, library_value, pattern_annotation};
+use crate::inference::{
+  NameKind, RuntimeType, WrittenTypes, is_library_alias, library_type, library_value, pattern_annotation,
+};
 use crate::symbols::{ProgramScope, Symbols};
 use crate::transpile::es_decorators::{Helper, UsedHelpers};
 use crate::type_only::entity_root;
@@ -92,7 +94,8 @@ impl TypeValues {
     if annotations.found.is_empty() {
       return Self::default();
     }
-    let mut symbols = Symbols::with_local_declarations(&module.body, scope, &annotations.nested);
+    let written_types = WrittenTypes::default();
+    let mut symbols = Symbols::with_local_declarations(&module.body, scope, &annotations.nested, &written_types);
     let params = annotations.params.iter();
     symbols.add_type_params(params.map(|(id, constraint)| (id.clone(), constraint.as_ref())));
     let mut serializer = Serializer {

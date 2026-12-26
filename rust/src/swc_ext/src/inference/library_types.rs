@@ -287,6 +287,7 @@ impl<'a> Symbols<'a> {
       name: key.0.clone(),
       scope: self.new_scope(),
     });
+    self.inference.library_names.insert(library.scope, library.name.clone());
     self.inference.library_types.insert(key, library.clone());
     Some(library)
   }

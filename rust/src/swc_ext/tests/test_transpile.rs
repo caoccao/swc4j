@@ -3062,18 +3062,14 @@ fn test_constant_enums_behind_objects() {
     let js = run(code);
     assert!(js.contains(".A;") || js.contains(".B;"), "{code}\n{js}");
     assert!(!js.starts_with("error"), "{code}\n{js}");
-    assert_eq!(
-      is_hidden,
-      js.contains("Reflect.defineProperty(N, \"E\""),
-      "{code}\n{js}"
-    );
+    assert_eq!(is_hidden, js.contains("_constants.set(N, "), "{code}\n{js}");
     // The namespace never gets a visible member.
     assert!(!js.contains("N.E =") && !js.contains("= 7"), "{code}\n{js}");
   }
 }
 
-/// A member of an object without a known type stays as it is. The namespaces that the program passes on keep the constants in
-/// properties that only reflection shows.
+/// A member of an object without a known type stays as it is. The object can still be a namespace that the program passes on, so
+/// that the read first looks for the constants of the object.
 #[test]
 fn test_constant_enums_of_unknown_objects() {
   let run = |code: &str| {
@@ -3082,195 +3078,257 @@ fn test_constant_enums_of_unknown_objects() {
     assert!(!js.starts_with("error"), "{js}");
     js
   };
+  let without_spaces = |js: &str| js.split_whitespace().collect::<Vec<_>>().join(" ");
   let namespace =
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
-  let hidden = |name: &str, member: &str| {
-    format!(
-      "Reflect.defineProperty(N, \"{name}\", {{\n    __proto__: null,\n    value: {{\n      {member}\n    }},\n    configurable: true,\n    writable: true\n  }});\n"
-    )
-  };
+  let missing = |value: &str| format!("(_link = {value}) === null || _link === void 0 ? void 0 : ");
   for (code, output) in [
-    ("o.E.A;", "o.E.A;"),
-    ("o.E?.A;", "o.E?.A;"),
-    ("o?.E.A;", "o?.E.A;"),
-    ("(o?.E).A;", "(o?.E).A;"),
-    ("o![\"E\"]![`A`]!;", "o[\"E\"][`A`];"),
-    ("o[k].A;", "o[k].A;"),
-    ("o.n.E.A.toFixed();", "o.n.E.A.toFixed();"),
-    ("o.E?.A.x;", "o.E?.A.x;"),
-    ("o.E?.A!.x;", "o.E?.A.x;"),
-    ("o?.n.E.A.x;", "o?.n.E.A.x;"),
-    ("(o?.[k()])!.A;", "(o?.[k()]).A;"),
-    ("o.m?.().E.A;", "o.m?.().E.A;"),
-    ("(o.m satisfies unknown)?.().E.A;", "o.m?.().E.A;"),
-    ("typeof o.E.A;", "typeof o.E.A;"),
-    ("new o.E.A();", "new o.E.A();"),
-    ("o.E.A.x = o.E.A;", "o.E.A.x = o.E.A;"),
-    ("o.E.A();", "o.E.A();"),
-    ("o.E.A`x`;", "o.E.A`x`;"),
-    ("o.E.A++;", "o.E.A++;"),
-    ("delete o?.E.A.x;", "delete o?.E.A.x;"),
+    ("o.E.A;", "_withConstants(o, \"E\", \"A\").E.A;".to_string()),
+    ("o.E?.A;", "_withConstants(o, \"E\", \"A\").E?.A;".into()),
+    ("o?.E.A;", "_withConstants(o, \"E\", \"A\")?.E.A;".into()),
+    ("(o?.E).A;", "(_withConstants(o, \"E\", \"A\")?.E).A;".into()),
+    (
+      "o![\"E\"]![`A`]!;",
+      "_withConstants(o, \"E\", \"A\")[\"E\"][`A`];".into(),
+    ),
+    ("o[k].A;", "_withConstants(o, k, \"A\")[k].A;".into()),
+    // The key must not run twice.
+    ("o[k()].A;", "_withConstants(o, _key = k(), \"A\")[_key].A;".into()),
+    (
+      "o.n.E.A.toFixed();",
+      "_withConstants(o.n, \"E\", \"A\").E.A.toFixed();".into(),
+    ),
+    ("o.E?.A!.x;", "_withConstants(o, \"E\", \"A\").E?.A.x;".into()),
+    ("typeof o.E.A;", "typeof _withConstants(o, \"E\", \"A\").E.A;".into()),
+    ("new o.E.A();", "new (_withConstants(o, \"E\", \"A\")).E.A();".into()),
+    (
+      "o.E.A.x = o.E.A;",
+      "_withConstants(o, \"E\", \"A\").E.A.x = _withConstants(o, \"E\", \"A\").E.A;".into(),
+    ),
+    ("o.E.A`x`;", "_withConstants(o, \"E\", \"A\").E.A`x`;".into()),
+    ("o.E.A++;", "_withConstants(o, \"E\", \"A\").E.A++;".into()),
+    (
+      "delete o?.E.A.x;",
+      "delete _withConstants(o, \"E\", \"A\")?.E.A.x;".into(),
+    ),
+    // Only a missing `o` ends these chains, and not a missing `o.n`.
+    ("o?.n?.E.A;", "_withConstants(o?.n, \"E\", \"A\")?.E.A;".into()),
+    (
+      "o?.n.E.A.x;",
+      missing("o") + "_withConstants(_link.n, \"E\", \"A\").E.A.x;",
+    ),
+    (
+      "o?.n!.E.A;",
+      missing("o") + "_withConstants(_link.n, \"E\", \"A\").E.A;",
+    ),
+    // The key does not run without an object.
+    (
+      "o?.[k()].A;",
+      missing("o") + "_withConstants(_link, _key = k(), \"A\")[_key].A;",
+    ),
+    (
+      "o?.n?.[k()].A;",
+      missing("o") + &missing("_link.n") + "_withConstants(_link, _key = k(), \"A\")[_key].A;",
+    ),
+    (
+      "delete o?.n.E.A.x;",
+      missing("o").replace("? void 0", "? true") + "delete _withConstants(_link.n, \"E\", \"A\").E.A.x;",
+    ),
+    // A method keeps its object, and the code reads it once.
+    (
+      "o.m?.().E.A;",
+      missing("_methodOf(o, \"m\")") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+    ),
+    (
+      "(o.m satisfies unknown)?.(1).E.A;",
+      missing("_methodOf(o, \"m\")") + "_withConstants(_link(1), \"E\", \"A\").E.A;",
+    ),
+    (
+      "o[k()]?.().E.A;",
+      missing("_methodOf(o, k())") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+    ),
+    (
+      "k?.().E.A;",
+      missing("k") + "_withConstants(_link(), \"E\", \"A\").E.A;",
+    ),
+    // Such a call needs the object of the chain.
+    ("(o?.n.E.A)();", "(o?.n.E.A)();".into()),
   ] {
     let js = run(&format!("{namespace} {code}"));
     assert!(js.contains(&format!("\n{output}\n")), "{code}\n{js}");
-    assert!(js.contains(&hidden("E", "A: 42")), "{code}\n{js}");
-    assert_eq!(code.contains("[k"), js.contains(&hidden("G", "A: 7")), "{code}\n{js}");
+    let table = if output.contains("[k]") || output.contains("[_key]") {
+      "_constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 }, G: { __proto__: null, A: 7 } });"
+    } else {
+      "_constants.set(N, { __proto__: null, E: { __proto__: null, A: 42 } });"
+    };
+    assert!(without_spaces(&js).contains(table), "{code}\n{js}");
+    assert_eq!(output.contains("_key"), js.contains("), _key"), "{code}\n{js}");
+    assert_eq!(
+      output.contains("_methodOf"),
+      js.contains("function _methodOf"),
+      "{code}\n{js}"
+    );
   }
+  let table = "{ __proto__: null, E: { __proto__: null, A: 1 } })";
   for (code, expected) in [
-    // The property exists before the namespace can use it, but not before its directives.
+    // The table exists before the namespace can use it, but not before its directives.
     (
       "namespace N { 'use strict'; export const enum E { A = 1 } export const t = f(N) }",
-      "'use strict';\n  Reflect.defineProperty(N, \"E\", {",
+      "'use strict'; _constants.set(N, TABLE; N.t = f(N);",
     ),
-    // The first block creates the object, which can be frozen before the next one.
+    // Freezing the object changes nothing.
     (
       "namespace N { export const t = 0 } Object.freeze(N); namespace N { export const enum E { A = 1 } } f(N);",
-      "(function(N) {\n  Reflect.defineProperty(N, \"E\", {",
+      "(function(N) { _constants.set(N, TABLE; N.t = 0; })",
     ),
+    // The static code of a class can already use it, and so can its decorators.
     (
-      "class N {} namespace N { export const enum E { A = 1 } } f(N);",
-      "class N {\n}\nReflect.defineProperty(N, \"E\", {",
+      "class N { static x = f(this) } namespace N { export const enum E { A = 1 } } f(N);",
+      "class N { static{ _constants.set(this, TABLE; } static x = f(this); }",
     ),
     (
       "enum N { X } namespace N { export const enum E { A = 1 } } f(N);",
-      "}(N || {});\nReflect.defineProperty(N, \"E\", {",
+      "}(N || {}); _constants.set(N, TABLE",
+    ),
+    (
+      "enum N { X = f(N) } namespace N { export const enum E { A = 1 } }",
+      "N[N[\"X\"] = (_constants.set(N, TABLE, f(N))] = \"X\";",
     ),
     // A function exists before all other statements.
     (
       "f(N); function N() {} namespace N { export const enum E { A = 1 } }",
-      "Reflect.defineProperty(N, \"E\", {",
+      "_constants.set(N, TABLE; f(N);",
     ),
     (
       "export namespace N.M { export const enum E { A = 1 } export const t = 0 }",
-      "Reflect.defineProperty(M, \"E\", {",
+      "_constants.set(M, TABLE",
     ),
     (
       "namespace N { namespace M { export const enum E { A = 1 } export const t = 0 } export const get = () => M }",
-      "Reflect.defineProperty(M, \"E\", {",
+      "_constants.set(M, TABLE",
     ),
     (
       "namespace N { export const enum D { A = 1 } export import E = D; export const t = 0 } f(N);",
-      "Reflect.defineProperty(N, \"E\", {",
+      "_constants.set(N, TABLE",
     ),
     (
       "namespace N { export function self(this: unknown) { return this } export const enum E { A = 1 } } N.self();",
-      "Reflect.defineProperty(N, \"E\", {",
+      "_constants.set(N, TABLE",
+    ),
+    // An object of a derived class has the constants of the base class.
+    (
+      "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} f(M);",
+      "class M extends N { static{ _constants.set(this, _constants.get(N)); } }",
     ),
     (
-      "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
-      "globalThis.Reflect.defineProperty(N, \"E\", {",
+      "class N {} namespace N { export const enum E { A = 1 } } f(class extends N {});",
+      "static{ _constants.set(this, _constants.get(N)); }",
     ),
-    // Unlike `Reflect.defineProperty`, this function throws an error for a frozen object.
-    (
-      "const Reflect = 1, globalThis = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
-      "try {\n    Object.defineProperty(N, \"E\", {",
-    ),
-    // Two names of an enum have the same object.
+    // Two names of an enum have the same values.
     (
       "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N); o.F.A;",
-      "Reflect.defineProperty(N, \"F\", {\n    __proto__: null,\n    value: N.E,",
+      "var _enum = { __proto__: null, A: 1 };",
     ),
     (
       "namespace N { export const enum E { A = 1, __proto__ = 2, 'a-b' = 3 } export const t = 0 } f(N); o.E.__proto__; o.E['a-b'];",
-      "A: 1,\n      [\"__proto__\"]: 2,\n      \"a-b\": 3",
+      "{ __proto__: null, A: 1, [\"__proto__\"]: 2, \"a-b\": 3 }",
+    ),
+    // The names of the program stay free.
+    (
+      "const WeakMap = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N);",
+      "var _constants = new globalThis.WeakMap();",
+    ),
+    (
+      "const Reflect = 1; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.().E.A;",
+      "globalThis.Reflect.apply(method, object, args)",
     ),
   ] {
     let js = run(&format!("{code} o.E.A;"));
-    assert!(js.contains(expected), "{code}\n{js}");
-    assert!(js.contains("o.E.A;"), "{code}\n{js}");
+    assert!(
+      without_spaces(&js).contains(&expected.replace("TABLE", table)),
+      "{code}\n{js}"
+    );
+    assert!(js.contains("_withConstants(o, \"E\", \"A\").E.A;"), "{code}\n{js}");
   }
+  let js = run(
+    "const _withConstants = 1, _constants = 2, _enum = 3, _key = 4, _link = 5, _methodOf = 6; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
+  );
+  assert!(js.contains("_constants1.set(N, "), "{js}");
+  assert!(
+    js.contains("(_link1 = _methodOf1(o, \"m\")) === null || _link1 === void 0"),
+    "{js}"
+  );
+  assert!(
+    js.contains("_withConstants1(_link1(), _key1 = k(), \"A\")[_key1].A;"),
+    "{js}"
+  );
+  // The scripts of a program share the constants.
+  let script = "namespace N { export const enum E { A = 1 } export const t = 0 } declare const o: Missing; o.E.A;";
+  let js = transpile("a.ts", MediaType::TypeScript, script, Default::default());
+  assert!(js.contains("var _constants = _constants ?? new WeakMap();"), "{js}");
   // No other expression can have these namespaces, or they do not exist at runtime.
   for code in [
     "namespace N { export const enum E { A = 1 } }",
     "class N {} namespace N { export const enum E { A = 1 } }",
     "namespace N { export const enum E { A = 1 } export const t = 0 } N.t; f(N.t);",
-    "namespace N { export const enum E { A = 1 } export const t = 0 } Object.keys(N); Reflect.ownKeys(N); 'E' in N; typeof N;",
-    "namespace N { export const enum E { A = 1 } export const t = 0 } Object.freeze(N); if (o === N) f(1);",
     "namespace N { export const enum E { A = 1 } export function t() { return 1 } } N.t(); N.t?.();",
     "namespace N { export namespace M { export const enum E { A = 1 } export const t = 0 } } import M = N.M; f(M.t);",
     "declare namespace N { const enum E { A = 1 } const t: 0; } f(N);",
     "declare class N {} namespace N { export const enum E { A = 1 } } f(N);",
+    "namespace N { export const enum E { A = 1 } export const enum F { B = 1 } export const t = 0 } f(N); o.F.A;",
   ] {
-    let js = run(&format!("{code} o.E.A;"));
-    let is_hidden = js.contains("Reflect.defineProperty");
-    assert!(js.contains("o.E.A;") && !is_hidden, "{code}\n{js}");
+    let js = run(&code.replace("o.F.A;", ""));
+    assert!(!js.contains("_constants"), "{code}\n{js}");
+    let js = run(&format!("{code} {}", if code.contains("F.A") { "" } else { "o.E.A;" }));
+    assert!(!js.contains("_constants"), "{code}\n{js}");
   }
 }
 
-/// A hidden property could change what the program sees: a name that every object has, a member of a base class, or a class
-/// whose own code runs before its namespace. A list has these enums, and only the reads that can find them look there.
+/// The program sees no difference between a namespace with such an enum and one without it: there is no property, whatever the
+/// name of the enum is, and nothing looks into other objects than the ones of the program.
 #[test]
-fn test_constant_enums_that_no_property_can_have() {
-  let run = |code: &str| {
-    let code = format!("declare const o: Missing, k: Missing, f: Missing; {code} export {{}};");
-    let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
-    assert!(!js.starts_with("error"), "{js}");
-    js
-  };
-  let entry = |owner: &str, name: &str, values: &str| {
-    format!("_constants = {{\n  owner: {owner},\n  name: \"{name}\",\n  values: {values},\n  next: _constants\n}};")
-  };
-  let without_spaces = |js: &str| js.split_whitespace().collect::<Vec<_>>().join(" ");
-  let values = "{ __proto__: null, A: 42 }";
-  for (code, owner, name) in [
-    // Every function has the first names, and every object has the others.
-    ("function N() {} namespace N { ENUM(name) }", "N", "name"),
-    ("function N() {} namespace N { ENUM(length) }", "N", "length"),
-    ("class N {} namespace N { ENUM(call) }", "N", "call"),
-    ("namespace N { ENUM(toString) }", "N", "toString"),
-    ("namespace N { ENUM(constructor) }", "N", "constructor"),
-    // The base class has the member, or it is not known.
-    (
-      "class Base { static E = { A: 9 } } class N extends Base {} namespace N { ENUM(E) }",
-      "N",
-      "E",
-    ),
-    ("class N extends f {} namespace N { ENUM(E) }", "N", "E"),
+fn test_constant_enums_without_properties() {
+  for (declaration, name) in [
+    ("function N() {}", "name"),
+    ("function N() {}", "length"),
+    ("class N {}", "call"),
+    ("", "toString"),
+    ("", "constructor"),
+    ("class Base { static E = { A: 9 } } class N extends Base {}", "E"),
+    ("class N extends (f as any) {}", "E"),
   ] {
-    let member = format!("export const enum {name} {{ A = 42 }} export const t = 0");
-    let code = code.replace(&format!("ENUM({name})"), &member);
-    let js = run(&format!(
-      "{code} f(N); o.{name}.A; o[k].A; o?.{name}.A; o.n.{name}['A'];"
-    ));
-    let text = without_spaces(&js);
-    let expected = without_spaces(&entry(owner, name, values));
-    assert!(text.contains(&expected), "{code}\n{js}");
-    assert!(!js.contains(&format!("(N, \"{name}\"")), "{code}\n{js}");
+    let code = format!(
+      "declare const o: Missing, k: Missing, f: Missing; {declaration} namespace N {{ export const enum {name} {{ A = 42 }} export const t = 0 }} f(N);"
+    );
+    let run = |reads: &str| {
+      let js = transpile(
+        "a.ts",
+        MediaType::TypeScript,
+        &format!("{code} {reads} export {{}};"),
+        Default::default(),
+      );
+      assert!(!js.starts_with("error"), "{js}");
+      js
+    };
+    let js = run(&format!("o.{name}.A; o[k].A; o?.{name}.A; o.n.{name}['A'];"));
+    assert!(js.contains(&format!("{name}: {{")), "{js}");
+    assert!(
+      !js.contains(&format!("(N, \"{name}\"")) && !js.contains(&format!("N.{name}")),
+      "{js}"
+    );
     for expected in [
       format!("\n_withConstants(o, \"{name}\", \"A\").{name}.A;\n"),
-      "\n_withConstants(o, void 0, \"A\")[k].A;\n".into(),
+      "\n_withConstants(o, k, \"A\")[k].A;\n".into(),
       format!("\n_withConstants(o, \"{name}\", \"A\")?.{name}.A;\n"),
       format!("\n_withConstants(o.n, \"{name}\", \"A\").{name}['A'];\n"),
     ] {
-      assert!(js.contains(&expected), "{code} {expected}\n{js}");
+      assert!(js.contains(&expected), "{expected}\n{js}");
     }
     // Reads with other names stay the same, and so does the file if nothing else reads the enum.
-    let js = run(&format!("{code} f(N); o.{name}.B; o.other.A;"));
+    let js = run(&format!("o.{name}.B; o.other.A;"));
     assert!(js.contains(&format!("\no.{name}.B;\no.other.A;\n")), "{js}");
-    assert!(
-      !js.contains("_constants") && !js.contains("Reflect.defineProperty"),
-      "{js}"
-    );
+    assert!(!js.contains("_constants"), "{js}");
   }
-  // The code of the class uses the list, and its keys are the same as before. All other code can use the property.
-  let js = run("class N { static x = f(this) } namespace N { export const enum E { A = 42 } } o.E.A;");
-  let text = without_spaces(&js);
-  assert!(text.contains(&without_spaces(&entry("this", "E", "_enum"))), "{js}");
-  assert!(
-    text.contains(&format!("var _enum = {values}; class N {{ static{{ _constants =")),
-    "{js}"
-  );
-  assert!(
-    text.contains("} static x = f(this); } Reflect.defineProperty(N, \"E\", { __proto__: null, value: _enum,"),
-    "{js}"
-  );
-  assert!(js.contains("\n_withConstants(o, \"E\", \"A\").E.A;\n"), "{js}");
-  // The names of the program stay free.
-  let js = run(
-    "const _withConstants = 1, _constants = 2, _enum = 3; function N() {} namespace N { export const enum name { A = 42 } export const t = 0 } f(N); o.name.A;",
-  );
-  assert!(js.contains("_constants1 = {\n  owner: N,"), "{js}");
-  assert!(js.contains("\n_withConstants1(o, \"name\", \"A\").name.A;\n"), "{js}");
 }
 
 /// Each namespace uses the same values, so the output grows with the source and not with the pairs of enums and namespaces.
@@ -3288,7 +3346,7 @@ fn test_constant_enums_with_shared_values() {
     transpile("a.ts", MediaType::TypeScript, &code, Default::default())
   };
   let js = run(64);
-  assert_eq!(64, js.matches("value: _enum,").count(), "{js}");
+  assert_eq!(64, js.matches("F: _enum").count(), "{js}");
   assert_eq!(1, js.matches("A63: 63").count(), "{js}");
   assert!(run(128).len() < js.len() * 5 / 2, "{}", js.len());
 }
@@ -3304,17 +3362,18 @@ fn test_constant_enums_of_many_unknown_objects() {
   let different: String = (0..count).map(|index| format!("o.E{index}.A; ")).collect();
   let dynamic: String = (0..count).map(|index| format!("o[k].A{index}; ")).collect();
   let missing: String = (0..count).map(|index| format!("o.F{index}.A; ")).collect();
-  for (uses, properties) in [(same, 1), (different, count), (dynamic, count), (missing, 0)] {
+  for (uses, tables) in [(same, 2), (different, count + 1), (dynamic, count + 1), (missing, 0)] {
     let code = format!(
       "namespace N {{ {enums} export const t = 0 }} f(N); declare const o: Missing, k: Missing; {uses} export {{}};"
     );
     let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
-    assert_eq!(properties, js.matches("Reflect.defineProperty(N").count());
-    assert_eq!(properties, js.matches("value: {").count());
+    assert_eq!(tables, js.matches("__proto__: null").count());
     assert!(js.len() < count * 160, "{}", js.len());
+    // The object leads to the values without a loop.
+    assert!(!js.contains("for (") && !js.contains("while ("), "{js}");
   }
-  // The aliases of an enum share its members.
-  let size = |count: usize| {
+  // The aliases of an enum share its members. All pairs of them would be too many for such a file.
+  let run = |count: usize| {
     let members: String = (0..count).map(|index| format!("A{index} = {index}, ")).collect();
     let aliases: String = (0..count)
       .map(|index| format!("export import F{index} = E; "))
@@ -3325,87 +3384,68 @@ fn test_constant_enums_of_many_unknown_objects() {
     );
     transpile("a.ts", MediaType::TypeScript, &code, Default::default()).len()
   };
-  assert!(size(128) < size(64) * 5 / 2);
+  assert!(run(128) < run(64) * 5 / 2);
+  assert!(run(2_000) < run(1_000) * 5 / 2);
 }
 
-/// Only a namespace that other code can get has the hidden properties. Many expressions pass one on without naming it.
+/// Only a namespace that other code can get has the table. Many expressions pass one on without naming it.
 #[test]
 fn test_constant_enums_of_passed_namespaces() {
-  let count = |code: &str| {
+  let is_passed = |code: &str| {
     let code = format!("declare const o: Missing, k: Missing; {code} o.E.A; export {{}};");
     let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
     assert!(!js.starts_with("error"), "{js}");
-    js.matches("Reflect.defineProperty").count()
+    js.contains("_constants")
   };
   let members = "export const enum E { A = 1 }";
   for (code, expected) in [
-    // A function with the name of a method of `Reflect`, `Object` or `JSON` gets the object.
+    ("namespace N { MEMBERS export const t = 0 } o.x = N;", true),
+    ("namespace N { MEMBERS export const t = 0 } o[N as any];", true),
+    ("namespace N { MEMBERS export const t = 0 } const v = { N };", true),
+    ("namespace N { MEMBERS export const t = 0 } const { t } = N;", true),
+    ("namespace N { MEMBERS export const t = 0 } export { N };", true),
+    ("namespace N { MEMBERS export const t = 0 } export default N;", true),
+    ("export namespace N { MEMBERS export const t = 0 }", true),
+    ("namespace N { MEMBERS export const t = 0 } N[k];", true),
+    ("namespace N { MEMBERS export const t = 0 } eval(k);", true),
     (
-      "const Reflect = { has: f }; namespace N { MEMBERS export const t = 0 } Reflect.has(N, 't');",
-      1,
+      "namespace N { export namespace M { MEMBERS export const t = 0 } } f(N);",
+      true,
+    ),
+    ("namespace N { MEMBERS export const t = 0 } N.t; N[\"t\"];", false),
+    ("namespace N { MEMBERS export const t = 0 } typeof N.t;", false),
+    // Code of the program can run with the namespace as `this`.
+    (
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } N.g();",
+      true,
     ),
     (
-      "function g(Object: any) { Object.keys(N) } namespace N { MEMBERS export const t = 0 }",
-      1,
-    ),
-    ("namespace N { MEMBERS export const t = 0 } Reflect.has(N, 't');", 0),
-    // Code of the program runs for these conversions.
-    (
-      "namespace N { MEMBERS export function toJSON() { return f(this) } } JSON.stringify(N);",
-      1,
-    ),
-    ("namespace N { MEMBERS export const t = 0 } JSON.stringify(N, f);", 1),
-    ("namespace N { MEMBERS export const t = 0 } JSON.stringify(N);", 0),
-    (
-      "namespace N { MEMBERS export function valueOf() { return f(this) } } +N;",
-      1,
-    ),
-    (
-      "namespace N { MEMBERS export function toString() { return f(this) } } `${N}`;",
-      1,
-    ),
-    (
-      "namespace N { MEMBERS export function toString() { return f(this) } } o[N];",
-      1,
-    ),
-    // The wrappers of TypeScript leave the object of the method.
-    (
-      "namespace N { MEMBERS export function g(this: any) { return f(this) } } N.g!();",
-      1,
-    ),
-    (
-      "namespace N { MEMBERS export function g(this: any) { return f(this) } } (N.g as any)();",
-      1,
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } (N.g!)();",
+      true,
     ),
     (
       "namespace N { MEMBERS export function g(this: any) { return f(this) } } (<any>N.g)?.();",
-      1,
+      true,
     ),
-    ("namespace N { MEMBERS export const t = 0 } void N; !N;", 0),
-    // An object of a class has the class as its constructor.
-    ("class N {} namespace N { MEMBERS } new N();", 1),
-    ("class N {} namespace N { MEMBERS } class M extends N {}", 1),
-    ("class N {} namespace N { MEMBERS } typeof N;", 0),
+    (
+      "namespace N { MEMBERS export function g(this: any) { return f(this) } } N?.g``;",
+      true,
+    ),
+    (
+      "namespace N { MEMBERS export function g() { return f(1) } } N.g();",
+      false,
+    ),
+    // An object of a class leads to the class.
+    ("class N {} namespace N { MEMBERS } new N();", true),
+    ("class N {} namespace N { MEMBERS } class M extends N {}", true),
+    (
+      "class N { static m() { return f(this) } } namespace N { MEMBERS }",
+      true,
+    ),
+    ("@f class N {} namespace N { MEMBERS }", true),
+    ("class N {} namespace N { MEMBERS export const t = 0 } N.t;", false),
   ] {
-    assert_eq!(expected, count(&code.replace("MEMBERS", members)), "{code}");
-  }
-  // These names already mean something for each function, or for each object.
-  for (declaration, name, is_hidden) in [
-    ("class N {}", "name", false),
-    ("class N {}", "length", false),
-    ("function N() {}", "bind", false),
-    ("function N() {}", "caller", false),
-    ("class N {}", "toString", false),
-    ("class N {}", "names", true),
-    ("", "name", true),
-    ("", "bind", true),
-    ("", "valueOf", false),
-    ("", "hasOwnProperty", false),
-  ] {
-    let code = format!(
-      "{declaration} namespace N {{ export const enum {name} {{ A = 1 }} export const t = 0 }} f(N); o.{name}.A; o[k].A;"
-    );
-    assert_eq!(usize::from(is_hidden), count(&code), "{code}");
+    assert_eq!(expected, is_passed(&code.replace("MEMBERS", members)), "{code}");
   }
 }
 
@@ -12062,5 +12102,548 @@ fn test_legacy_decorator_metadata_of_constrained_aliases() {
       let expected = format!("_ts_metadata(\"design:type\", {expected})");
       assert!(js.contains(&expected), "{constraint} | {alias} | {expected}\n{js}");
     }
+  }
+}
+
+/// Conditions about types with type parameters, whose variances, overloads and constraints decide about the constructor.
+#[test]
+fn test_legacy_decorator_metadata_of_open_types() {
+  for (declarations, ty, expected) in [
+    (
+      "interface Box<T> { get value(): string; set value(v: string | T) } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      r#"class Box<T> { get value(): string { return "" } set value(v: string | T) {} } type P = Box<1> extends Box<2> ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      "class Box<T> { f(x: string): void; f(x: string | T) {} } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "class Box<T> { f(x: string): void; f(x: string | number): void; f(x: string | number | T) {} } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "class Box<T> {} interface Box<T> { x: T } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<T> { x: T } class Box<T> {} type P = Box<number> extends Box<1> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<T> { a: 1 } interface Box<out T> { b: 1 } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<out T> { a: 1 } interface Box<in T> { b: 1 } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<T> { a: 1 } interface Box<in out T> { b: T } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<T> { x: T extends T ? T : never } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: T extends T ? T : T } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "interface Box<T> { x: T extends any ? never : T } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: T extends never ? T : number } type P = Box<number> extends Box<1> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: { a: T } | { a: unknown } } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: { a: T } & { a: any } } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: (T & { a: 1 }) | { a: 1 } } type P = Box<1> extends Box<2> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface Box<T> { x: Awaited<T> } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "type R<T> = Promise<T>; interface Box<T> { x: Awaited<R<T>> } type P = Box<1> extends Box<number> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface A<T> { x: Promise<T> } interface B<T> { x: Promise<T> } type P = A<A<A<number>>> extends B<B<B<1>>> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface A<T> { x: Set<T> } interface B<T> { x: Set<T> } type P = A<A<A<number>>> extends B<B<B<1>>> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface A<T> { x: Map<number, T> } interface B<T> { x: Map<number, T> } type P = A<A<A<number>>> extends B<B<B<1>>> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "interface A<T> { x: T[] } interface B<T> { x: T[] } type P = A<A<A<number>>> extends B<B<B<1>>> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(-2) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(-1.5) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(1 as any) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(1 as never) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"function f<D extends number>(d: D) { return ([["E"]] as const).flat(d)[0] } function get() { return f(1) } type P = ReturnType<typeof get> extends "E" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"function f<D extends number>(d: D) { return ([["E"]] as const).flat(d)[0] } function get() { return f(0) } type P = ReturnType<typeof get> extends "E" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function all<T extends readonly unknown[]>(a: T) { return Promise.all(a) } function get() { return all([1, "a"]) } type P = Awaited<ReturnType<typeof get>> extends [number, string] ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function all<T extends readonly unknown[]>(a: T) { return Promise.all(a) } function get() { return all([1, "a"] as const) } type P = Awaited<ReturnType<typeof get>> extends [number, string] ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"function all<T extends readonly unknown[]>(a: T) { return Promise.all(a) } function get() { return all([Promise.resolve(1), "a"]) } type P = Awaited<ReturnType<typeof get>> extends [number, string] ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare const h: () => "x"; declare function f<T>(p: T, q: NoInfer<T>): T; function get() { return f(() => "x", h) } type P = ReturnType<typeof get> extends (() => "x") ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<T>(p: T, q: NoInfer<T>): T; function get() { return f(() => { return "x" }, (): "x" => "x") } type P = ReturnType<typeof get> extends (() => "x") ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<const T>(a: () => T): T; function get() { return f(() => "x") } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<const T>(a: T | (() => T)): T; function get() { return f(() => "x") } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<const T>(a: NoInfer<T> | (() => T)): T; function get() { return f(() => "x") } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<T = "x">(v: Readonly<NoInfer<T>>): T; function get() { return f("x") } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare function f<T>(v: Readonly<NoInfer<T>>): T; function get() { return f("x") } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare const f: (<T>(x: T) => T) | ((this: void, x: number) => 1); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare const f: ((this: void, x: number) => 1) | (<T>(x: T) => T); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare const f: (<T>(this: void, x: T) => T) | (<U>(this: void, x: U) => "g"); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: T) => 1) | ((x: number) => 2); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | 2 ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: T) => 1) | (<U extends unknown[]>(...args: U) => 2); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | 2 ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: [...T, number]) => T[0]) | ((x: 1, y: 2) => 2); function get() { return f(1, 2) } type P = ReturnType<typeof get> extends 1 | 2 ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: [...T]) => T[0]) | ((x: number) => 2); function get() { return f(1) } type P = ReturnType<typeof get> extends number ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: [...T]) => T[0]) | ((x: number) => 2); function get() { return f(1 as const) } type P = unknown extends ReturnType<typeof get> ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T extends unknown[]>(...args: [...T]) => T) | ((x: number, y: number) => 2); function get() { return f(1, 2) } type P = unknown extends ReturnType<typeof get> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare const f: (<T>(x: T | undefined) => T) | (<U>(x: U) => "g"); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare const f: (<T>(x: T | T[]) => T) | (<U>(x: U) => "g"); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T>(x: T | T[]) => T) | { <T>(x: (v: string) => T): T; (): 1 }; function get() { return f(() => null) } type P = ReturnType<typeof get> extends 1 | (() => null) ? string : number;",
+      "P",
+      "String",
+    ),
+    (
+      "declare const f: (<T>(x: T | T[]) => T) | { <T>(x: (v: string) => T): T; (): 1 }; function get() { return f(() => null) } type P = null extends ReturnType<typeof get> ? string : number;",
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare const f: (<T>(x: (v: T) => void) => T) | (<T>(x: T) => T); function get() { return f(() => "x") } type P = ReturnType<typeof get> extends (() => string) ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      "type A<T extends string> = NoInfer<T> extends infer U ? U : never;",
+      "A<string>",
+      "Object",
+    ),
+    (
+      "type A<T extends number> = NoInfer<T> extends infer U ? U : never;",
+      "A<number>",
+      "Object",
+    ),
+    (
+      "type A<T extends boolean> = NoInfer<T> extends infer U ? U : never;",
+      "A<boolean>",
+      "Object",
+    ),
+    (r#"type A<T> = ({ a: T } & { a: number })["a"];"#, "A<string>", "Number"),
+    (
+      r#"type A<T extends string | number> = ({ a: T } & { a: number })["a"];"#,
+      "A<string | number>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends Promise<string>> = ({ a: T } & { a: number })["a"];"#,
+      "A<Promise<string>>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { a: string }> = ({ a: T } & { a: number })["a"];"#,
+      "A<{ a: string }>",
+      "Number",
+    ),
+    ("type A<T> = keyof (T | { a: string });", "A<string>", "String"),
+    ("type A<T> = keyof (T | { 1: string });", "A<string>", "Number"),
+    (
+      "type A<T> = keyof (T | { a: number, b: string });",
+      "A<string>",
+      "String",
+    ),
+    (
+      "type A<T extends [string, number]> = Extract<[T], T>;",
+      "A<[string, number]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends [string, number]> = Extract<T, [T]>;",
+      "A<[string, number]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends [string, number]> = Extract<T, [T, T, T]>;",
+      "A<[string, number]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends [string, number]> = Extract<[T, T, T], T>;",
+      "A<[string, number]>",
+      "void 0",
+    ),
+    (
+      "type A<T extends Promise<string>> = Parameters<(x: T & string) => void>[0];",
+      "A<Promise<string>>",
+      "String",
+    ),
+    (
+      "type A<T extends Promise<string>> = Parameters<(x: Exclude<T, T>) => void>[0];",
+      "A<Promise<string>>",
+      "void 0",
+    ),
+    (
+      "type A<T extends Promise<string>> = ConstructorParameters<new (x: T & string) => {}>[0];",
+      "A<Promise<string>>",
+      "String",
+    ),
+    (
+      "type A<T extends Promise<string>> = ConstructorParameters<new (x: Exclude<T, T>) => {}>[0];",
+      "A<Promise<string>>",
+      "void 0",
+    ),
+    (
+      "type OnlyNumbers<V> = Extract<V, number>; type A<T extends { a: string }> = OnlyNumbers<Awaited<T>>;",
+      "A<{ a: string }>",
+      "Number",
+    ),
+    (
+      "type OnlyNumbers<V> = Extract<V, number>; type A<T extends string[]> = OnlyNumbers<Awaited<T>>;",
+      "A<string[]>",
+      "Number",
+    ),
+    (
+      "type OnlyNumbers<V> = Extract<V, number>; type A<T extends () => number> = OnlyNumbers<Awaited<T>>;",
+      "A<() => number>",
+      "Number",
+    ),
+    (
+      "type A<T extends string[]> = Extract<Awaited<T>, number>;",
+      "A<string[]>",
+      "Number",
+    ),
+    (
+      "type A<T extends string, U extends number> = T & U;",
+      "A<string, number>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends string, U extends number> = U & T;",
+      "A<string, number>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends string, U extends number> = [T] extends [U] ? T : never;",
+      "A<string, number>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends number, U extends bigint> = T & U;",
+      "A<number, bigint>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends number, U extends bigint> = U & T;",
+      "A<number, bigint>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends number, U extends bigint> = [T] extends [U] ? T : never;",
+      "A<number, bigint>",
+      "Boolean",
+    ),
+    (
+      "type A<T extends number | string, U extends T> = U extends string ? T : never;",
+      "A<string | number, 1>",
+      "Object",
+    ),
+    (
+      "type A<T extends number | string, U extends T> = U extends number ? T : never;",
+      "A<string | number, 1>",
+      "Object",
+    ),
+    (
+      "type A<T extends number | string, U extends T> = U extends string ? T : string;",
+      "A<string | number, 1>",
+      "Object",
+    ),
+    ("type A<T extends string[]> = FlatArray<T, 0>;", "A<string[]>", "String"),
+    (
+      "type A<T extends readonly number[]> = FlatArray<T, 1>;",
+      "A<readonly number[]>",
+      "Number",
+    ),
+    (
+      "type A<T extends boolean> = FlatArray<T, 1> & string;",
+      "A<boolean>",
+      "void 0",
+    ),
+    (
+      r#"type A<T extends { a: string }> = { [K in keyof T as K]: T[K] }["a"];"#,
+      "A<{ a: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string }> = { [K in keyof T as K]: number }["a"];"#,
+      "A<{ a: string }>",
+      "Number",
+    ),
+    (
+      r#"type A<T extends { a: string }> = Omit<T, never>["a"];"#,
+      "A<{ a: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string }> = Omit<T, keyof {}>["a"];"#,
+      "A<{ a: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string, b: string }> = T[keyof Pick<T, "a">];"#,
+      "A<{ a: string, b: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string, b: string }> = T[keyof Pick<T, "a" | "b">];"#,
+      "A<{ a: string, b: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string, b: string }> = T[keyof Readonly<Pick<T, "a">>];"#,
+      "A<{ a: string, b: string }>",
+      "String",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(-1) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"function get() { return ([["E"]] as const).flat(1) } type P = ReturnType<typeof get>[number] extends "E" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"function get() { return Promise.all([1, "a"]) } type P = Awaited<ReturnType<typeof get>> extends [number, string] ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare function f<T>(p: T, q: NoInfer<T>): T; function get() { return f(() => "x", () => "x") } type P = ReturnType<typeof get> extends (() => "x") ? string : number;"#,
+      "P",
+      "Number",
+    ),
+    (
+      r#"declare function f<const T>(a: () => T): T; function get() { return f(() => "x" as const) } type P = ReturnType<typeof get> extends "x" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare const f: (<T>(x: T) => T) | ((x: number) => 1); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      r#"declare const f: (<T>(x: T) => T) | (<U>(x: U) => "g"); function get() { return f(1) } type P = ReturnType<typeof get> extends 1 | "g" ? string : number;"#,
+      "P",
+      "String",
+    ),
+    (
+      "type A<T extends number> = T extends infer U ? U : never;",
+      "A<number>",
+      "Number",
+    ),
+    ("type A<T> = T & number;", "A<string>", "Number"),
+    (
+      "type A<T> = keyof (T | { a: number, 1: string });",
+      "A<string>",
+      "Object",
+    ),
+    (
+      "type A<T extends [string, number]> = Extract<T, T>;",
+      "A<[string, number]>",
+      "Object",
+    ),
+    (
+      "type A<T extends Promise<string>> = Parameters<(x: T) => void>[0];",
+      "A<Promise<string>>",
+      "Object",
+    ),
+    (
+      "type A<T extends number | string, U extends T> = U extends string ? U : never;",
+      "A<string | number, 1>",
+      "String",
+    ),
+    (
+      "type A<T extends string[]> = FlatArray<T, -1>;",
+      "A<string[]>",
+      "Object",
+    ),
+    (
+      r#"type A<T extends { a: string }> = { [K in keyof T]: T[K] }["a"];"#,
+      "A<{ a: string }>",
+      "String",
+    ),
+    (
+      r#"type A<T extends { a: string }> = T["a"];"#,
+      "A<{ a: string }>",
+      "String",
+    ),
+    (
+      "type A<T extends { a: string, b: string }> = T[keyof { a: string }];",
+      "A<{ a: string, b: string }>",
+      "String",
+    ),
+  ] {
+    let js = legacy_metadata(&format!(
+      "{declarations} function d(...a: any[]) {{}} class C {{ @d a!: {ty} }}"
+    ));
+    let expected = format!("_ts_metadata(\"design:type\", {expected})");
+    assert!(js.contains(&expected), "{declarations} | {ty} | {expected}\n{js}");
   }
 }

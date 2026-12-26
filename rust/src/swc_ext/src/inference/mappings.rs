@@ -19,7 +19,7 @@
 
 use swc_ecma_ast::*;
 
-use super::annotations::{key_operand, type_name};
+use super::annotations::{key_operand, type_name, without_parens};
 use super::arguments::{has_key_type, stand_in};
 use super::candidates::{Candidates, is_nullish};
 use super::declarations::{Field, Shape};
@@ -34,6 +34,8 @@ pub(super) struct Mapping<'a> {
   /// Whether all properties of the mapped type can be missing.
   adds_optional: bool,
   adds_readonly: bool,
+  /// Whether the object is `NoInfer<T>`, about which no value tells anything.
+  pub is_blocked: bool,
   /// The type parameter for the keys, e.g. `K` in `Pick<T, K>`.
   pub keys: Option<&'a TsType>,
   /// The object with the keys.
@@ -61,7 +63,8 @@ impl<'a> Symbols<'a> {
     match annotation {
       TsType::TsMappedType(mapped) => {
         let object = key_operand(mapped.type_param.constraint.as_deref()?)?;
-        let parameter = self.parameter_named(scope, object, names)?;
+        let (parameter, is_blocked) = self.object_parameter(scope, object, names)?;
+        let name = self.object_name(scope, object)?;
         if mapped.name_type.is_some() {
           return None;
         }
@@ -72,15 +75,16 @@ impl<'a> Symbols<'a> {
           ..Shape::object()
         });
         let block = self.type_scope(scope);
-        self.bind_type(block, type_name(object)?, Some(values));
+        self.bind_type(block, name.clone(), Some(values));
         self.bind_type(block, key.clone(), Some(Type::String));
         let is_added =
           |modifier: Option<TruePlusMinus>| matches!(modifier, Some(TruePlusMinus::True | TruePlusMinus::Plus));
         Some(Mapping {
           adds_optional: is_added(mapped.optional),
           adds_readonly: is_added(mapped.readonly),
+          is_blocked,
           keys: None,
-          object: type_name(object),
+          object: Some(name),
           parameter,
           template: Some((block, mapped.type_ann.as_deref()?, key)),
         })
@@ -105,6 +109,18 @@ impl<'a> Symbols<'a> {
         let TsEntityName::Ident(name) = &reference.type_name else {
           return None;
         };
+        let is_global =
+          Self::is_library_name(name) || self.is_unresolved(name) && self.is_global_type(scope, &name.sym);
+        if is_global
+          && name.sym == "NoInfer"
+          && let [object] = args.as_slice()
+        {
+          let mapping = self.mapping_of(scope, object, names)?;
+          return Some(Mapping {
+            is_blocked: true,
+            ..mapping
+          });
+        }
         let (object, is_known) = match args.as_slice() {
           [object] => (object, matches!(name.sym.as_str(), "Partial" | "Readonly" | "Required")),
           // With all keys, the result has the same members.
@@ -114,14 +130,13 @@ impl<'a> Symbols<'a> {
           ),
           _ => return None,
         };
-        let is_global =
-          Self::is_library_name(name) || self.is_unresolved(name) && self.is_global_type(scope, &name.sym);
         if !is_known || !is_global {
           return None;
         }
         let mut mapping = Mapping {
           adds_optional: name.sym == "Partial",
           adds_readonly: name.sym == "Readonly",
+          is_blocked: false,
           keys: args
             .get(1)
             .map(|keys| &**keys)
@@ -130,13 +145,20 @@ impl<'a> Symbols<'a> {
           parameter: Default::default(),
           template: None,
         };
-        mapping.parameter = match self.parameter_named(scope, object, names) {
-          Some(parameter) => parameter,
+        mapping.parameter = match self.object_parameter(scope, object, names) {
+          Some((parameter, is_blocked)) => {
+            // The keys tell the object of `Pick<NoInfer<T>, keyof T>`.
+            let object = args.get(1).and_then(|keys| key_operand(keys));
+            let keys = object.and_then(|object| self.object_parameter(scope, object, names));
+            mapping.is_blocked = keys.map_or(is_blocked, |(_, is_blocked)| is_blocked);
+            parameter
+          }
           None => {
             // The keys of `Readonly<T>` are the ones of `T`.
             let inner = self.mapping_of(scope, object, names)?;
             mapping.adds_optional |= inner.adds_optional;
             mapping.adds_readonly |= inner.adds_readonly;
+            mapping.is_blocked = inner.is_blocked;
             mapping.object = inner.object;
             mapping.template = inner.template;
             inner.parameter
@@ -150,7 +172,7 @@ impl<'a> Symbols<'a> {
 
   /// Whether a type stands for the keys of a type parameter: `keyof T`, or another type parameter that extends it.
   fn has_all_keys(&mut self, scope: usize, object: &'a TsType, keys: &'a TsType, names: &[Id]) -> bool {
-    let Some(name) = self.parameter_named(scope, object, names) else {
+    let Some((name, _)) = self.object_parameter(scope, object, names) else {
       return false;
     };
     let keys = match self.parameter_named(scope, keys, names) {
@@ -160,7 +182,33 @@ impl<'a> Symbols<'a> {
       },
       None => keys,
     };
-    key_operand(keys).is_some_and(|object| self.parameter_named(scope, object, names) == Some(name))
+    key_operand(keys)
+      .is_some_and(|object| matches!(self.object_parameter(scope, object, names), Some((other, _)) if other == name))
+  }
+
+  /// The name of the object of a mapped type in the program.
+  fn object_name(&self, scope: usize, ty: &'a TsType) -> Option<Id> {
+    match without_parens(ty) {
+      TsType::TsTypeRef(TsTypeRef {
+        type_name: TsEntityName::Ident(name),
+        type_params: Some(args),
+        ..
+      }) if name.sym == "NoInfer" && self.is_unresolved(name) && self.is_global_type(scope, &name.sym) => {
+        self.object_name(scope, args.params.first()?)
+      }
+      ty => type_name(ty),
+    }
+  }
+
+  /// The type parameter that is the object of a mapped type, and whether it is written as `NoInfer<T>`.
+  fn object_parameter(&mut self, scope: usize, ty: &'a TsType, names: &[Id]) -> Option<(Id, bool)> {
+    let ty = self.type_of(scope, ty)?;
+    let plain = self.without_barrier(ty.clone());
+    let is_blocked = plain != ty;
+    match plain {
+      Type::Parameter(name) if names.contains(&name) => Some((name, is_blocked)),
+      _ => None,
+    }
   }
 
   fn parameter_named(&mut self, scope: usize, ty: &'a TsType, names: &[Id]) -> Option<Id> {
@@ -264,12 +312,21 @@ impl<'a> Symbols<'a> {
     let constraint = self.constraint_or_unknown(&mapping.parameter);
     let is_unlimited = constraint == Some(Type::Unknown);
     let expected = expected.or(is_unlimited.then_some(Type::Unknown));
-    let is_mutable = constraint.is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
+    let is_mutable = constraint
+      .as_ref()
+      .is_some_and(|ty| ty.members().iter().any(|ty| self.is_mutable_list(ty)));
     let is_readonly = mapping.adds_readonly || !is_mutable;
     let list = self.tuple(
       vec![Part::Spread(Type::Parameter(mapping.parameter.clone()))],
       is_readonly,
     );
+    if self.inference.const_params.contains(&mapping.parameter) {
+      // All parts of a literal stay as they are. The constraint only tells which arrays can change.
+      let shapes = &self.inference.shapes;
+      let is_list = |ty: &Type| matches!(ty, Type::Object(scope) if shapes.get(scope).is_some_and(Shape::is_list));
+      let limit = constraint.filter(|ty| !is_unlimited && mapping.is_plain() && !ty.members().iter().any(is_list));
+      return Type::union(std::iter::once(list).chain(limit.map(Some)));
+    }
     let mut types = vec![list];
     for ty in expected?.members() {
       let Type::Object(scope) = ty.plain() else {
