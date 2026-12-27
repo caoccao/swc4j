@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use swc_atoms::Atom;
+use swc_atoms::{Atom, Wtf8Atom};
 use swc_common::Span;
 use swc_ecma_ast::*;
 
@@ -40,9 +40,9 @@ pub(crate) struct HiddenEnums {
   /// their namespace.
   pub owners: HashMap<Span, Vec<(Atom, usize)>>,
   /// The reads such as `o.E` that have to look for a namespace, with the name of the member of the enum.
-  pub reads: HashMap<Span, Atom>,
+  pub reads: HashMap<Span, Wtf8Atom>,
   /// The members of the enums that a program can read.
-  pub values: Vec<Vec<(Atom, Expr)>>,
+  pub values: Vec<Vec<(Wtf8Atom, Expr)>>,
 }
 
 /// The read of a member such as `o.E.A`.
@@ -104,10 +104,12 @@ impl UnknownReads {
       names.entry(*scope).or_default().insert(name);
     }
     let mut indexes = HashMap::new();
+    let mut spellings = HashMap::new();
     let mut found: HashSet<(Option<&Atom>, Atom)> = HashSet::new();
     for (scope, names) in names {
       let mut members = HashMap::new();
-      for (index, name) in symbols.enum_member_names(scope).into_iter().enumerate() {
+      for (index, (name, spelling)) in symbols.enum_member_names(scope).into_iter().enumerate() {
+        spellings.insert(name.clone(), spelling);
         members.insert(name, index);
       }
       let mut requested = BTreeMap::new();
@@ -127,7 +129,7 @@ impl UnknownReads {
       }
       let values = requested
         .into_values()
-        .filter_map(|member| Some((member.clone(), symbols.enum_literal(scope, member)?)));
+        .filter_map(|member| Some((spellings[member].clone(), symbols.enum_literal(scope, member)?)));
       let values: Vec<_> = values.collect();
       if !values.is_empty() {
         indexes.insert(scope, hidden.values.len());
@@ -154,7 +156,9 @@ impl UnknownReads {
     };
     for (UnknownRead { enums, member }, spans) in &self.reads {
       if has_enum(enums, member) {
-        hidden.reads.extend(spans.iter().map(|span| (*span, member.clone())));
+        hidden
+          .reads
+          .extend(spans.iter().map(|span| (*span, spellings[member].clone())));
       }
     }
     if hidden.reads.is_empty() {

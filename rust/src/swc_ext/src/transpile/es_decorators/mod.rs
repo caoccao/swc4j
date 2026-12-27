@@ -91,5 +91,6 @@ mod transform;
 pub(super) use function::use_strict;
 pub(super) use helpers::{Helper, UsedHelpers};
 pub(super) use legacy_scopes::legacy_class_decorators;
+pub(super) use loops::move_head_with;
 pub(super) use scan::is_lowered;
 pub(super) use transform::{Settings, transform};

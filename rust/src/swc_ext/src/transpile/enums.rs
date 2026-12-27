@@ -213,6 +213,7 @@ impl Visit for Definitions {
     }
     // The key of `N[N["A"] = 1] = "A"` is the value of a member.
     if let MemberProp::Computed(key) = &member.prop
+      && key.span.is_dummy()
       && let Expr::Assign(assign) = &*key.expr
       && let AssignTarget::Simple(SimpleAssignTarget::Member(target)) = &assign.left
       && let (Expr::Ident(object), Expr::Ident(id)) = (&*member.obj, &*target.obj)

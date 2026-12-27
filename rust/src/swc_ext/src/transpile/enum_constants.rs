@@ -32,10 +32,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swc_atoms::Atom;
+use swc_atoms::{Atom, Wtf8Atom};
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span};
 use swc_ecma_ast::*;
+use swc_ecma_utils::number::ToJsString;
 use swc_ecma_utils::{ExprFactory, StmtLike};
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
@@ -77,7 +78,10 @@ pub(super) fn inline_constants(
   let mut helpers = has_reads.then(|| {
     // The options can ask for a module, although its code has no import and no export.
     let script = (hidden.is_shared && options.module_kind != Some(ModuleKind::Esm)).then(|| &*source.text);
-    ConstantHelpers::new(names, script)
+    let eval_name = host
+      .has_direct_eval
+      .then(|| super::constant_helpers::hash(&source.text));
+    ConstantHelpers::new(names, script, eval_name)
   });
   if !constants.literals.is_empty() || !constants.erased.is_empty() || has_reads {
     let helpers = helpers.as_mut();
@@ -92,9 +96,6 @@ pub(super) fn inline_constants(
     global: true,
     in_parameter: false,
     names,
-    eval_name: host
-      .has_direct_eval
-      .then(|| super::constant_helpers::hash(&source.text)),
     next_base: 0,
     next_key: 0,
     entries: HashMap::new(),
@@ -436,7 +437,6 @@ struct HiddenMembers<'a> {
   global: bool,
   in_parameter: bool,
   names: &'a mut HashSet<Atom>,
-  eval_name: Option<u64>,
   next_base: usize,
   next_key: usize,
   /// The code for enums, by their positions.
@@ -452,7 +452,7 @@ impl HiddenMembers<'_> {
   /// `{ __proto__: null, E: { __proto__: null, A: 42 } }`, if the namespace has any enums.
   fn table(&self, id: &Ident) -> Option<Expr> {
     let enums = self.enums.owners.get(&id.span)?.iter();
-    let enums = enums.map(|(name, values)| (name.clone(), self.values[*values].clone()));
+    let enums = enums.map(|(name, values)| (name.clone().into(), self.values[*values].clone()));
     Some(plain_object(enums).into())
   }
 
@@ -512,7 +512,7 @@ impl HiddenMembers<'_> {
   /// Storage for a base or a field key, local to the function that evaluates the class.
   fn slot(&mut self, is_key: bool) -> SimpleAssignTarget {
     // Dynamic eval can refer to any ordinary name. Use the same reserved space as the script helpers.
-    let name = match &mut self.eval_name {
+    let name = match &mut self.helpers.eval_name {
       Some(next) => super::constant_helpers::reserve_helper(self.names, next),
       None if is_key => reserve_from(self.names, "_field", &mut self.next_key),
       None => reserve_from(self.names, "_base", &mut self.next_base),
@@ -635,11 +635,7 @@ impl HiddenMembers<'_> {
     if stmts.is_empty() {
       return;
     }
-    for stmt in &mut stmts {
-      if let Stmt::Decl(Decl::Var(var)) = stmt {
-        var.kind = VarDeclKind::Let;
-      }
-    }
+    make_lexical(&mut stmts);
     stmts.push(body.take());
     *body = BlockStmt {
       stmts,
@@ -655,21 +651,32 @@ impl HiddenMembers<'_> {
 
   fn named_initializer(&mut self, value: &mut Expr, name: impl FnOnce(&mut Self) -> Option<Expr>) {
     // Keep an object literal intact so that the engine supplies the name from its computed key.
-    // In a parameter with direct eval only the class itself can be moved into a new scope.
-    if self.in_parameter
-      && !matches!(skip_assertions(value), Expr::Class(_))
-      && !(self.eval_name.is_none() && matches!(skip_assertions(value), Expr::Object(_)))
-    {
-      return value.visit_mut_with(self);
+    // Moving an object containing direct eval could change the scope of its declarations.
+    if self.in_parameter {
+      match skip_assertions(value) {
+        Expr::Class(_) => {}
+        expr if assigns_class(expr) => {}
+        Expr::Object(_) if self.helpers.eval_name.is_none() => {}
+        _ => return value.visit_mut_with(self),
+      }
     }
     let mut stmts = self.local(value);
     if stmts.is_empty() {
       return;
     }
     let mut result = value.take();
+    let mut params = vec![];
+    let mut args = vec![];
     if matches!(skip_assertions(&result), Expr::Class(class) if class.ident.is_none())
-      && let Some(key) = name(self)
+      && let Some(mut key) = name(self)
     {
+      // Reentrant evaluation of the class may overwrite the outer slot before the final lookup.
+      if !key.is_lit() {
+        let saved = Ident::new_no_ctxt(self.helpers.key.clone(), DUMMY_SP);
+        args.push(key.as_arg());
+        params.push(saved.clone().into());
+        key = saved.into();
+      }
       // Preserve the name supplied by the initializer without introducing a class binding.
       let prop = Prop::KeyValue(KeyValueProp {
         // Some engines name a computed property only after static initialization.
@@ -697,19 +704,44 @@ impl HiddenMembers<'_> {
       .into(),
     );
     *value = ArrowExpr {
+      params,
       body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
       ..Default::default()
     }
     .wrap_with_paren()
-    .as_call(DUMMY_SP, vec![]);
+    .as_call(DUMMY_SP, args);
   }
 }
 
-fn field_name(key: &PropName) -> Option<Atom> {
-  match crate::symbols::member_name(key) {
-    crate::symbols::MemberName::Known(name) => Some(name),
-    _ => None,
+fn make_lexical(stmts: &mut [Stmt]) {
+  for stmt in stmts {
+    if let Stmt::Decl(Decl::Var(var)) = stmt {
+      var.kind = VarDeclKind::Let;
+    }
   }
+}
+
+/// Keep the assignment with the class so the engine supplies the name after type erasure.
+fn assigns_class(expr: &Expr) -> bool {
+  matches!(expr, Expr::Assign(assign) if matches!(assign.op,
+    AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign
+  ) && skip_assertions(&assign.right).is_class())
+}
+
+/// A runtime key retains every UTF-16 code unit, including a leading NUL or a lone surrogate.
+fn field_name(key: &PropName) -> Option<Wtf8Atom> {
+  Some(match key {
+    PropName::Ident(id) => id.sym.clone().into(),
+    PropName::Str(s) => s.value.clone(),
+    PropName::Num(n) => n.value.to_js_string().into(),
+    PropName::BigInt(n) => n.value.to_string().into(),
+    PropName::Computed(key) => match &*key.expr {
+      Expr::Lit(Lit::Str(s)) => s.value.clone(),
+      Expr::Lit(Lit::Num(n)) => n.value.to_js_string().into(),
+      Expr::Tpl(t) if t.exprs.is_empty() => t.quasis.first()?.cooked.clone()?,
+      _ => return None,
+    },
+  })
 }
 
 impl VisitMut for HiddenMembers<'_> {
@@ -733,19 +765,6 @@ impl VisitMut for HiddenMembers<'_> {
       }
       ArrowFunctionBody::FunctionBody(body) => body.visit_mut_with(self),
     }
-  }
-
-  fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
-    if self.in_parameter
-      && matches!(
-        assign.op,
-        AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign
-      )
-      && let AssignTarget::Simple(SimpleAssignTarget::Ident(id)) = &assign.left
-    {
-      return self.initializer(&mut assign.right, Some(id.sym.clone()));
-    }
-    assign.visit_mut_children_with(self);
   }
 
   fn visit_mut_assign_pat(&mut self, pat: &mut AssignPat) {
@@ -776,33 +795,54 @@ impl VisitMut for HiddenMembers<'_> {
     }
   }
 
-  fn visit_mut_do_while_stmt(&mut self, stmt: &mut DoWhileStmt) {
-    self.loop_body(&mut stmt.body);
-    stmt.test.visit_mut_with(self);
-  }
-
-  fn visit_mut_for_in_stmt(&mut self, stmt: &mut ForInStmt) {
-    stmt.left.visit_mut_with(self);
-    stmt.right.visit_mut_with(self);
-    self.loop_body(&mut stmt.body);
-  }
-
-  fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
-    stmt.left.visit_mut_with(self);
-    stmt.right.visit_mut_with(self);
-    self.loop_body(&mut stmt.body);
-  }
-
-  fn visit_mut_for_stmt(&mut self, stmt: &mut ForStmt) {
-    stmt.init.visit_mut_with(self);
-    stmt.test.visit_mut_with(self);
-    stmt.update.visit_mut_with(self);
-    self.loop_body(&mut stmt.body);
-  }
-
-  fn visit_mut_while_stmt(&mut self, stmt: &mut WhileStmt) {
-    stmt.test.visit_mut_with(self);
-    self.loop_body(&mut stmt.body);
+  fn visit_mut_stmt(&mut self, stmt: &mut Stmt) {
+    let mut target = &mut *stmt;
+    while let Stmt::Labeled(label) = target {
+      target = &mut label.body;
+    }
+    // A class in a repeated test, update or binding needs a fresh key on each evaluation.
+    // Keep yield, await and direct eval in the surrounding function.
+    let (mut head, body) = match target {
+      Stmt::DoWhile(stmt) => (self.local(&mut stmt.test), &mut stmt.body),
+      Stmt::While(stmt) => (self.local(&mut stmt.test), &mut stmt.body),
+      Stmt::For(stmt) => {
+        stmt.init.visit_mut_with(self);
+        let mut head = self.local(&mut stmt.test);
+        head.extend(self.local(&mut stmt.update));
+        (head, &mut stmt.body)
+      }
+      Stmt::ForIn(stmt) => {
+        stmt.right.visit_mut_with(self);
+        (self.local(&mut stmt.left), &mut stmt.body)
+      }
+      Stmt::ForOf(stmt) => {
+        stmt.right.visit_mut_with(self);
+        (self.local(&mut stmt.left), &mut stmt.body)
+      }
+      _ => return target.visit_mut_children_with(self),
+    };
+    self.loop_body(body);
+    if head.is_empty() {
+      return;
+    }
+    make_lexical(&mut head);
+    let next = super::es_decorators::move_head_with(stmt, head, |name| {
+      let name = match &mut self.helpers.eval_name {
+        Some(next) => super::constant_helpers::reserve_helper(self.names, next),
+        None => reserve_from(self.names, name, &mut self.next_key),
+      };
+      Ident::new_no_ctxt(name, DUMMY_SP)
+    });
+    if let Some(next) = next {
+      let mut stmts = vec![temporary(&next.sym)];
+      make_lexical(&mut stmts);
+      stmts.push(stmt.take());
+      *stmt = BlockStmt {
+        stmts,
+        ..Default::default()
+      }
+      .into();
+    }
   }
 
   fn visit_mut_class_decl(&mut self, class: &mut ClassDecl) {
@@ -846,7 +886,7 @@ impl VisitMut for HiddenMembers<'_> {
   }
 
   fn visit_mut_expr(&mut self, expr: &mut Expr) {
-    if self.in_parameter && expr.is_class() {
+    if self.in_parameter && (expr.is_class() || assigns_class(expr)) {
       self.initializer(expr, None);
     } else {
       expr.visit_mut_children_with(self);
@@ -860,7 +900,7 @@ impl VisitMut for HiddenMembers<'_> {
         self.named_initializer(&mut prop.value, |this| this.property_name(&mut prop.key));
       } else {
         let name = field_name(&prop.key).filter(|name| name != "__proto__");
-        self.initializer(&mut prop.value, name);
+        self.named_initializer(&mut prop.value, |_| name.map(|n| Str::from(n).into()));
       }
     } else {
       prop.value.visit_mut_with(self);
@@ -874,7 +914,7 @@ impl VisitMut for HiddenMembers<'_> {
 }
 
 /// `{ __proto__: null, A: 42 }`, which has no members of other objects.
-fn plain_object(members: impl IntoIterator<Item = (Atom, Expr)>) -> ObjectLit {
+fn plain_object(members: impl IntoIterator<Item = (Wtf8Atom, Expr)>) -> ObjectLit {
   let prototype = key_value("__proto__", Lit::Null(Null { span: DUMMY_SP }).into());
   let members = members.into_iter().map(|(name, value)| {
     let key = if name == "__proto__" {
@@ -883,8 +923,8 @@ fn plain_object(members: impl IntoIterator<Item = (Atom, Expr)>) -> ObjectLit {
         span: DUMMY_SP,
         expr: Str::from(name).into(),
       })
-    } else if Ident::verify_symbol(&name).is_ok() {
-      PropName::Ident(name.into())
+    } else if let Some(text) = name.as_str().filter(|s| Ident::verify_symbol(s).is_ok()) {
+      PropName::Ident(text.into())
     } else {
       PropName::Str(name.into())
     };

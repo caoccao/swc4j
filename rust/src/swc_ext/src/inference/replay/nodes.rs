@@ -87,11 +87,13 @@ pub(super) enum Node {
   /// A mapped type without members, e.g. `Partial<() => void>`.
   Hollow(MappedNode),
   Intersection(Vec<NodeId>),
-  /// Context from an iterable or generator annotation with a single type argument.
+  /// An iterable or iterator annotation. Only the latter requires a next method.
   Iterable {
     element: NodeId,
     is_async: bool,
-    is_generator: bool,
+    needs_next: bool,
+    /// Explicit completion and next-input arguments, if present.
+    slots: [Option<NodeId>; 2],
   },
   /// `keyof T`
   Keys(NodeId),
@@ -137,7 +139,9 @@ pub(super) enum Node {
   Unresolved(MappedNode),
 }
 
+#[derive(Clone)]
 pub(super) struct ObjectNode {
+  pub optionals: HashSet<Atom>,
   pub is_literal: bool,
   /// Whether each property can be missing, as with `Partial`.
   pub is_partial: bool,
@@ -282,6 +286,7 @@ impl Replay {
 
   pub fn object(&mut self, props: Vec<(Atom, NodeId)>, is_literal: bool, is_readonly: bool) -> NodeId {
     self.objects.push(ObjectNode {
+      optionals: HashSet::new(),
       is_literal,
       is_partial: false,
       is_readonly,
@@ -644,13 +649,15 @@ impl Replay {
       Node::Iterable {
         element,
         is_async,
-        is_generator,
+        needs_next,
+        slots,
       } => {
         let element = self.instantiate(element, args)?;
         Some(self.add(Node::Iterable {
           element,
           is_async,
-          is_generator,
+          needs_next,
+          slots,
         }))
       }
       Node::Keys(ty) => {

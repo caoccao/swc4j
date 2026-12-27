@@ -3508,10 +3508,19 @@ impl<'a> Symbols<'a> {
   }
 
   /// The names of the members of an enum in the order of their declarations.
-  pub(crate) fn enum_member_names(&self, scope: usize) -> Vec<Atom> {
+  pub(crate) fn enum_member_names(&self, scope: usize) -> Vec<(Atom, Wtf8Atom)> {
     let enums = self.inference.enums.get(&scope).into_iter().flatten();
     let members = enums.flat_map(|enumeration| &enumeration.decl.members);
-    members.map(enum_member_name).collect()
+    members
+      .map(|member| {
+        let key = enum_member_name(member);
+        let text = match &member.id {
+          TsEnumMemberId::Str(s) => s.value.clone(),
+          TsEnumMemberId::Ident(_) => key.clone().into(),
+        };
+        (key, text)
+      })
+      .collect()
   }
 
   /// Use the same values for constant substitution and type inference, including implicit increments.

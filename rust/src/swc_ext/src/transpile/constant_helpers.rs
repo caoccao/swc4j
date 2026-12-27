@@ -106,6 +106,7 @@ pub(super) struct ConstantHelpers {
   has_global_call: bool,
   /// The name of the parameter for the key of an optional call.
   pub key: Atom,
+  pub eval_name: Option<u64>,
   names: HashMap<&'static str, Atom>,
   /// The variable of a script.
   pub script: Option<Atom>,
@@ -138,22 +139,27 @@ pub(super) fn reserve_helper(names: &mut HashSet<Atom>, next: &mut u64) -> Atom 
 }
 
 impl ConstantHelpers {
-  pub fn new(names: &mut HashSet<Atom>, script: Option<&str>) -> Self {
+  pub fn new(names: &mut HashSet<Atom>, script: Option<&str>, mut eval_name: Option<u64>) -> Self {
     let script = script.map(|text| reserve_helper(names, &mut hash(text)));
+    let mut allocate = |name: &str| match &mut eval_name {
+      Some(next) => reserve_helper(names, next),
+      None => reserve(names, name),
+    };
     let own_names = match &script {
       // The code of the functions is in a function of its own.
       Some(name) => HashMap::from([(SCRIPT, name.clone()), (SHARED.0, SHARED.1.into())]),
-      None => NAMES.iter().map(|name| (*name, reserve(names, name))).collect(),
+      None => NAMES.iter().map(|name| (*name, allocate(name))).collect(),
     };
     Self {
-      call: reserve(names, "_call"),
+      call: allocate("_call"),
       call_variable: CallVariable::Global,
       has_function_call: false,
       has_global_call: false,
-      key: reserve(names, "_key"),
+      key: allocate("_key"),
       names: own_names,
       script,
-      target: reserve(names, "_target"),
+      target: allocate("_target"),
+      eval_name,
       used: HashSet::new(),
       values: vec![],
     }
@@ -199,7 +205,10 @@ impl ConstantHelpers {
     let mut next = 0;
     let mut declarations = vec![];
     let names = values.into_iter().map(|value| {
-      let name = ident(&reserve_from(names, "_enum", &mut next));
+      let name = ident(&match &mut self.eval_name {
+        Some(next) => reserve_helper(names, next),
+        None => reserve_from(names, "_enum", &mut next),
+      });
       let decl = value.into_var_decl(VarDeclKind::Var, name.clone().into());
       declarations.push(Stmt::Decl(decl.into()).into());
       name.into()

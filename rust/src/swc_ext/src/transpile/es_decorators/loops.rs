@@ -95,25 +95,42 @@ pub(super) fn move_head(stmt: &mut Stmt) -> Option<Ident> {
   while let Stmt::Labeled(labeled) = target {
     target = &mut labeled.body;
   }
-  let scope = match target {
-    Stmt::ForIn(target) if Classes::need_variables(&target.left) => Scope::take(&target.left, &mut target.right),
-    Stmt::ForOf(target) if Classes::need_variables(&target.left) => Scope::take(&target.left, &mut target.right),
-    _ => None,
+  let needed = match target {
+    Stmt::DoWhile(stmt) => Classes::need_variables(&stmt.test),
+    Stmt::For(stmt) => Classes::need_variables(&stmt.test) || Classes::need_variables(&stmt.update),
+    Stmt::ForIn(stmt) => Classes::need_variables(&stmt.left),
+    Stmt::ForOf(stmt) => Classes::need_variables(&stmt.left),
+    Stmt::While(stmt) => Classes::need_variables(&stmt.test),
+    _ => false,
   };
-  let next = move_loop_head(target);
-  if let Some(scope) = scope {
-    scope.wrap(stmt);
+  if !needed {
+    return None;
   }
-  next
+  move_head_with(stmt, vec![], private_ident)
 }
 
-fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
-  match stmt {
-    Stmt::DoWhile(DoWhileStmt { span, test, body }) if Classes::need_variables(test) => {
-      let next = private_ident("_next");
+/// Both decorators and computed field names can need bindings that must survive the iteration.
+/// Keep the original label on the loop even when the right side needs its own scope.
+pub(in crate::transpile) fn move_head_with(
+  stmt: &mut Stmt,
+  mut head: Vec<Stmt>,
+  mut name: impl FnMut(&str) -> Ident,
+) -> Option<Ident> {
+  let mut target = &mut *stmt;
+  while let Stmt::Labeled(labeled) = target {
+    target = &mut labeled.body;
+  }
+  let scope = match target {
+    Stmt::ForIn(stmt) => Scope::take(&stmt.left, &mut stmt.right, &mut name),
+    Stmt::ForOf(stmt) => Scope::take(&stmt.left, &mut stmt.right, &mut name),
+    _ => None,
+  };
+  let next = match target {
+    Stmt::DoWhile(DoWhileStmt { span, test, body }) => {
+      let next = name("_next");
       let test = Expr::from(next.clone()).make_bin(BinaryOp::LogicalAnd, negated(test.take()));
-      let head = vec![break_if(test), assign(next.clone(), true.into()).into_stmt()];
-      *stmt = ForStmt {
+      head.extend([break_if(test), assign(next.clone(), true.into()).into_stmt()]);
+      *target = ForStmt {
         span: *span,
         init: Some(VarDeclOrExpr::Expr(Box::new(assign(next.clone(), false.into())))),
         test: None,
@@ -123,8 +140,8 @@ fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
       .into();
       Some(next)
     }
-    Stmt::For(stmt) if Classes::need_variables(&stmt.test) || Classes::need_variables(&stmt.update) => {
-      let next = private_ident("_next");
+    Stmt::For(stmt) => {
+      let next = name("_next");
       let reset = assign(next.clone(), false.into());
       stmt.init = Some(match stmt.init.take() {
         Some(VarDeclOrExpr::Expr(init)) => VarDeclOrExpr::Expr(Box::new(sequence([*init], reset))),
@@ -132,7 +149,7 @@ fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
         Some(VarDeclOrExpr::VarDecl(mut init)) => {
           init.decls.push(VarDeclarator {
             span: DUMMY_SP,
-            name: private_ident("_start").into(),
+            name: name("_start").into(),
             init: Some(Box::new(reset)),
             definite: false,
           });
@@ -140,7 +157,6 @@ fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
         }
         None => VarDeclOrExpr::Expr(Box::new(reset)),
       });
-      let mut head = vec![];
       head.extend(stmt.update.take().map(|update| {
         Stmt::from(IfStmt {
           span: DUMMY_SP,
@@ -154,17 +170,17 @@ fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
       stmt.body = with_head(head, *stmt.body.take());
       Some(next)
     }
-    Stmt::ForIn(stmt) if Classes::need_variables(&stmt.left) => {
-      stmt.body = with_target(&mut stmt.left, *stmt.body.take());
+    Stmt::ForIn(stmt) => {
+      stmt.body = with_target(&mut stmt.left, *stmt.body.take(), head, name("_item"));
       None
     }
-    Stmt::ForOf(stmt) if Classes::need_variables(&stmt.left) => {
-      stmt.body = with_target(&mut stmt.left, *stmt.body.take());
+    Stmt::ForOf(stmt) => {
+      stmt.body = with_target(&mut stmt.left, *stmt.body.take(), head, name("_item"));
       None
     }
-    Stmt::While(WhileStmt { span, test, body }) if Classes::need_variables(test) => {
-      let head = vec![break_if(negated(test.take()))];
-      *stmt = ForStmt {
+    Stmt::While(WhileStmt { span, test, body }) => {
+      head.push(break_if(negated(test.take())));
+      *target = ForStmt {
         span: *span,
         init: None,
         test: None,
@@ -175,7 +191,11 @@ fn move_loop_head(stmt: &mut Stmt) -> Option<Ident> {
       None
     }
     _ => None,
+  };
+  if let Some(scope) = scope {
+    scope.wrap(stmt);
   }
+  next
 }
 
 /// The object of a loop with the variables that have no value there.
@@ -187,13 +207,13 @@ struct Scope {
 
 impl Scope {
   /// Takes the object of a loop if it can use the variables in the head.
-  fn take(left: &ForHead, object: &mut Expr) -> Option<Self> {
+  fn take(left: &ForHead, object: &mut Expr, name: &mut impl FnMut(&str) -> Ident) -> Option<Self> {
     let ForHead::VarDecl(var) = left else { return None };
     let names: Vec<Ident> = find_pat_ids(&var.decls);
     if var.kind == VarDeclKind::Var || !names.iter().any(|name| mentions(&*object, name)) {
       return None;
     }
-    let items = private_ident("_items");
+    let items = name("_items");
     let object = std::mem::replace(object, items.clone().into());
     Some(Self { items, names, object })
   }
@@ -251,8 +271,7 @@ fn with_head(mut head: Vec<Stmt>, body: Stmt) -> Box<Stmt> {
 }
 
 /// Assigns the elements of `for (const { a = class { ... } } of b)` in the body.
-fn with_target(left: &mut ForHead, body: Stmt) -> Box<Stmt> {
-  let item = private_ident("_item");
+fn with_target(left: &mut ForHead, body: Stmt, mut head: Vec<Stmt>, item: Ident) -> Box<Stmt> {
   let declaration = VarDecl {
     kind: VarDeclKind::Const,
     decls: vec![VarDeclarator {
@@ -289,5 +308,6 @@ fn with_target(left: &mut ForHead, body: Stmt) -> Box<Stmt> {
       return Box::new(body);
     }
   };
-  with_head(vec![stmt], body)
+  head.push(stmt);
+  with_head(head, body)
 }

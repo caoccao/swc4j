@@ -3178,6 +3178,15 @@ fn test_enums_with_calculated_members() {
       "const p={f(){return super['g'+'et'](Object,k)}}; enum C { A = 1 }",
       calculated.into(),
     ),
+    // A computed read in the source can resemble the reverse mapping generated for an enum.
+    (
+      "const O:any=Object; O[O.key=k](Object.prototype,'A',d); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "const O:any=Object; O[O.key=k](Object.prototype,'1',d); enum C { A = 1 }",
+      calculated.into(),
+    ),
     // An unknown function might install a setter that observes the writes.
     ("f()[g()](f(), \"A\", {}); enum C { A = 1 }", calculated.into()),
     (
@@ -3281,6 +3290,34 @@ fn test_constant_enums_behind_objects() {
     assert_eq!(is_hidden, js.contains("_addEnums(N, "), "{code}\n{js}");
     // The namespace never gets a visible member.
     assert!(!js.contains("N.E =") && !js.contains("= 7"), "{code}\n{js}");
+  }
+}
+
+/// A computed key survives suspension and a class assignment keeps the runtime target's parentheses.
+#[test]
+fn test_constant_enums_in_class_initializers() {
+  let code = r#"
+    class N {}
+    namespace N { export const enum E { A = 42 } export const v = 1 }
+    function read(x: ID<typeof N>) { return x.E.A }
+    let X: any;
+    function f(x = (((X as any)) ??= class extends N {}), y = (((X) as any) ??= class extends N {})) {}
+    function* g() {
+      outer: while (a.push(class { [k] = class extends N {}; [yield k]() {} })) { continue outer; }
+    }
+    export {};
+  "#;
+  let js = transpile("a.ts", MediaType::TypeScript, code, Default::default());
+  let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
+  for part in [
+    "return X ??= class extends",
+    "return (X) ??= class extends",
+    "outer: for(;;){ let _field;",
+    "[_field = _fieldKey(k)] = ((_key)=>",
+    "})(_field); [yield k]()",
+    "continue outer;",
+  ] {
+    assert!(text.contains(part), "{part}\n{js}");
   }
 }
 
@@ -3619,14 +3656,6 @@ fn test_constant_enums_of_unknown_methods() {
         ),
     ),
     (
-      "function g() { return o.m?.(async () => await k, eval(\"var x\")).E.A }",
-      "function g() { var _call; return ".to_string()
-        + &call(
-          "_isSkipped",
-          "_call = _start(o), _take().m?.((_call.isCalled = true, async ()=>await k), eval(\"var x\"))",
-        ),
-    ),
-    (
       "await o.m?.(await k).E.A;",
       call(
         "_isSkipped",
@@ -3635,16 +3664,39 @@ fn test_constant_enums_of_unknown_methods() {
       .replace("_isSkipped", "await (_isSkipped")
       .replace(".A;", ".A);"),
     ),
-    // A parameter has no place for a variable.
-    (
-      "function g(x = o.m?.(eval(\"1\")).E.A) {}",
-      r#"_isMissing(_methodOf(_hold(o), _take().m, true)) ? void 0 : _enumOf(_take()(eval("1")), "E", "A").A) {}"#
-        .into(),
-    ),
   ] {
     let js = run(code, Default::default());
     let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains(&output), "{code}\n{js}");
+  }
+  // Direct eval sees only reserved helper names. The arguments stay in the original scope.
+  for (code, before, after) in [
+    (
+      r#"function g() { return o.m?.(async () => await k, eval("var x")).E.A }"#,
+      "function g() { var _constants_",
+      r#".isCalled = true, async ()=>await k), eval("var x"))) ? void 0 :"#,
+    ),
+    // A parameter has no place for a variable.
+    (
+      r#"function g(x = o.m?.(eval("1")).E.A) {}"#,
+      "function g(x = _constants_",
+      r#"()(eval("1")), "E", "A").A) {}"#,
+    ),
+  ] {
+    let js = run(code, Default::default());
+    let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains(before) && text.contains(after), "{code}\n{js}");
+    for name in [
+      "_call",
+      "_enumOf",
+      "_hold",
+      "_isSkipped",
+      "_methodOf",
+      "_start",
+      "_take",
+    ] {
+      assert!(!js.contains(name), "{code}\n{js}");
+    }
   }
   let js = run("class C { static r = o.E.A; [o.E.A]() {} }", Default::default());
   assert_eq!(2, js.matches("_enumOf(o, \"E\", \"A\").A").count(), "{js}");

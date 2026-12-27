@@ -25,8 +25,9 @@ use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  ComputedPropName, Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, KeyValueProp, Lit, Module,
-  ModuleDecl, ModuleItem, Program, Prop, PropName, Stmt, Str, TsImportEqualsDecl, TsModuleRef,
+  AssignTarget, ComputedPropName, Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, KeyValueProp, Lit,
+  Module, ModuleDecl, ModuleItem, ParenExpr, Program, Prop, PropName, SimpleAssignTarget, Stmt, Str,
+  TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
@@ -215,6 +216,7 @@ pub(super) struct TypeScriptSyntax {
   /// The names in the declarations and assignments of a namespace.
   pub writes: HashSet<Span>,
   directives: HashMap<Span, usize>,
+  parenthesized_targets: HashSet<Span>,
   in_namespace: bool,
   merged_types: HashSet<Span>,
 }
@@ -258,11 +260,51 @@ impl Visit for WrittenNames {
   fn visit_prop_name(&mut self, _: &swc_ecma_ast::PropName) {}
 }
 
+/// Only parentheses around the runtime target survive erasure of a type assertion.
+fn has_target_parens(target: &AssignTarget) -> bool {
+  let mut expr = match target {
+    AssignTarget::Simple(SimpleAssignTarget::Paren(target)) => &*target.expr,
+    AssignTarget::Simple(SimpleAssignTarget::TsNonNull(target)) => &*target.expr,
+    _ => return false,
+  };
+  let mut parens = matches!(target, AssignTarget::Simple(SimpleAssignTarget::Paren(_)));
+  loop {
+    expr = match expr {
+      Expr::Ident(_) => return parens,
+      Expr::Paren(inner) => {
+        parens = true;
+        &inner.expr
+      }
+      Expr::TsNonNull(inner) => &inner.expr,
+      Expr::TsAs(inner) => {
+        parens = false;
+        &inner.expr
+      }
+      Expr::TsTypeAssertion(inner) => {
+        parens = false;
+        &inner.expr
+      }
+      Expr::TsSatisfies(inner) => {
+        parens = false;
+        &inner.expr
+      }
+      _ => return false,
+    };
+  }
+}
+
 impl VisitMut for TypeScriptSyntax {
   noop_visit_mut_type!();
 
   fn visit_mut_assign_expr(&mut self, assign: &mut swc_ecma_ast::AssignExpr) {
     self.add_writes(&assign.left);
+    // The engine can use an assignment target to name an anonymous class. Parentheses
+    // around a runtime identifier affect that choice, unlike those around an assertion.
+    if has_target_parens(&assign.left)
+      && matches!(crate::inference::skip_assertions(&assign.right), Expr::Class(class) if class.ident.is_none())
+    {
+      self.parenthesized_targets.insert(assign.span);
+    }
     assign.visit_mut_children_with(self);
   }
 
@@ -477,11 +519,27 @@ impl VisitMut for PrototypeShorthands {
   }
 }
 
-struct GuardDirectives(HashMap<Span, usize>);
+struct RestoreSyntax {
+  directives: HashMap<Span, usize>,
+  parenthesized_targets: HashSet<Span>,
+}
 
-impl VisitMut for GuardDirectives {
+impl VisitMut for RestoreSyntax {
+  fn visit_mut_assign_expr(&mut self, assign: &mut swc_ecma_ast::AssignExpr) {
+    assign.visit_mut_children_with(self);
+    if self.parenthesized_targets.contains(&assign.span)
+      && let AssignTarget::Simple(SimpleAssignTarget::Ident(id)) = &assign.left
+    {
+      assign.left = SimpleAssignTarget::Paren(ParenExpr {
+        span: id.span,
+        expr: Box::new(Expr::Ident(id.id.clone())),
+      })
+      .into();
+    }
+  }
+
   fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
-    if let Some(&count) = self.0.get(&body.span) {
+    if let Some(&count) = self.directives.get(&body.span) {
       var_decl_imports::guard_directive(body.stmts.get_mut(count));
     }
     body.visit_mut_children_with(self);
@@ -1001,9 +1059,12 @@ fn run_passes(
     super::namespaces::BuiltInNames::update(&mut program);
   }
   host_names.restore_globals(&mut program);
-  // Apply the guard to the final statements, after stripping and fixing.
-  if !syntax.directives.is_empty() {
-    program.mutate(visit_mut_pass(GuardDirectives(syntax.directives)));
+  // Restore observable parentheses and guard directives after stripping and fixing.
+  if !syntax.directives.is_empty() || !syntax.parenthesized_targets.is_empty() {
+    program.mutate(visit_mut_pass(RestoreSyntax {
+      directives: syntax.directives,
+      parenthesized_targets: syntax.parenthesized_targets,
+    }));
   }
   // Code with a top-level `await` can also be the body of an async function.
   let is_module =

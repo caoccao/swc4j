@@ -502,6 +502,15 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
         String prefix = "class N {} namespace N {export const enum E {A=42} export const v=1} function read(x:ID<typeof N>){return x.E.A} ";
         String global = "const k=['_','base'].join(''); (globalThis as any)[k]={E:{A:9}}; ";
         assertCommonJsResults(List.of(
+                List.of(prefix + "let i=0;function enter(){if(!i++)f();return 'k'} function f(k:any=i?'Z':'X',o={[k]:class extends N {[enter()](){}}}){return [o[k].name,new o[k]() instanceof N]} eval('');export = f()", "[\"X\",true]"),
+                List.of(prefix + "const k=['_','fieldKey'].join('');(globalThis as any)[k]=9;function write(name:string){eval(name+'=7')}write(k);class D{[k]=class extends N {}} export = [(globalThis as any)[k],new D()[k].name,read(N)]", "[7,\"_fieldKey\",42]"),
+                List.of(prefix + "const a:any[]=[];let k='X';while(a.length<2 && a.push(class D{[k]=class extends N {}})){k='Z'}export = [new a[0]().X.name,new a[1]().Z.name]", "[\"X\",\"Z\"]"),
+                List.of(prefix + "const a:any[]=[];let k='X';for(const [D=class {[k]=class extends N {}}] of [[],[]]){a.push(D);k='Z'}export = [new a[0]().X.name,new a[1]().Z.name]", "[\"X\",\"Z\"]"),
+                List.of(prefix + "const a:any[]=[];function* g(){let k='X';outer:for(;a.length<2;a.push(class{[k]=class extends N {};[yield k](){}}),k='Z'){continue outer}}const it=g();it.next();it.next('a');it.next('b');export = [new a[0]().X.name,new a[1]().Z.name]", "[\"X\",\"Z\"]"),
+                List.of(prefix + "let X:any;function f(v=((X as any)??=class extends N {})){return v.name}export = [f(),read(X),(X={name:'Z'},f())]", "[\"X\",42,\"Z\"]"),
+                List.of(prefix + "class D{'\\u0000x'=class extends N {}; static '\\ud800'=class extends N {}}export = [new D()['\\u0000x'].name.length,D['\\ud800'].name.charCodeAt(0)]", "[2,55296]"),
+                List.of("class N{} namespace N {export const enum E {'\\u0000x'=42,'\\udc00'=7} export const v=1}function read(x:ID<typeof N>){return [x?.E['\\u0000x'],x.E['\\udc00']]}export = [read(N),read({E:{'\\u0000x':3,'\\udc00':4}} as any)]", "[[42,7],[3,4]]"),
+                List.of("let seen='';const O:any=Object; const k=['define','Property'].join('');O[O.key=k](Object.prototype,'1',{set(){seen=typeof E}});enum E{A=1}export = seen", "\"object\""),
                 List.of(prefix + global + "function make(code:string){class C extends N {} eval(code);return read(C)} export = [make(k+'.E.A=7'),(globalThis as any)[k].E.A]", "[42,7]"),
                 List.of(prefix + global + "function make(code:string){const C=class extends (0 as number,N) {};eval(code);return read(N)} export = [make(k+'.E.A=7'),(globalThis as any)[k].E.A]", "[42,7]"),
                 List.of(prefix + "const k=Symbol('key');let calls=0;class D { [(calls++,k)]=class extends N {} } export = [new D()[k].name,new D()[k].name,calls,read(N)]", "[\"[key]\",\"[key]\",1,42]"),
@@ -516,6 +525,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     public void testCommonJsConstantEnumsOfContextualResults() throws Exception {
         String prefix = "namespace N {export const enum E {A=42} export const enum G {A=7}} ";
         assertCommonJsResults(List.of(
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await Promise.resolve<1>(1)]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<1[]>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T|(()=>T)):T; function get(){return f((function*(){yield* [()=>1];return ()=>1})())} export = N[null! as (ReturnType<typeof get> extends Generator<()=>number,()=>1>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([({v=1}={})=>v])} export = N[null! as ([{v:2}] extends Parameters<ReturnType<typeof get>>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T):T; function get(b:boolean){return f([async()=>b?1:1 as const])} export = N[null! as (ReturnType<typeof get> extends (()=>Promise<1>)[]?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T|Iterable<T>):T; function get(){return f((function*(){yield [1]})())} export = N[null! as (ReturnType<typeof get> extends number[]?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T|[T]):T; function get(){return f([(v=1)=>v,()=>1])} export = N[null! as (ReturnType<typeof get>['length'] extends 2?'E':'G')].A", "42")));

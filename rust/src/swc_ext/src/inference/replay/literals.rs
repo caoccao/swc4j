@@ -53,6 +53,15 @@ impl ElementPosition {
   }
 }
 
+/// Where a default acquires its contextual type. The index identifies the enclosing callback.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum DefaultPlace {
+  Parameter(usize),
+  Element,
+  Property(usize),
+  Supplied,
+}
+
 #[derive(PartialEq)]
 pub(super) enum LiteralKind {
   /// Conditional arms or distinct returns sharing one contextual type.
@@ -63,6 +72,7 @@ pub(super) enum LiteralKind {
   /// A default is checked against the parameter type it supplied, independently of the outer list.
   Default {
     input: Option<NodeId>,
+    owner: DefaultPlace,
     tuple: bool,
   },
   Function(usize),
@@ -76,6 +86,10 @@ pub(super) struct ArgumentLiteral {
   pub argument: usize,
   /// Whether `as const` stands around it.
   pub is_asserted: bool,
+  /// An await expression ends the const context inherited from a containing literal.
+  pub explicit_await: bool,
+  /// This function is the argument of a Promise.resolve call.
+  pub in_promise: bool,
   /// Whether it is also a part of such an assertion, so that its type never widens.
   pub is_regular: bool,
   /// A yield* expression contributes the delegated elements.
@@ -85,6 +99,22 @@ pub(super) struct ArgumentLiteral {
   pub kind: LiteralKind,
   /// The literal around this one, and the position in it.
   pub parent: Option<(usize, usize)>,
+}
+
+impl ArgumentLiteral {
+  pub fn new(argument: usize, parent: Option<(usize, usize)>, kind: LiteralKind) -> Self {
+    Self {
+      argument,
+      parent,
+      kind,
+      is_asserted: false,
+      explicit_await: false,
+      in_promise: false,
+      is_regular: false,
+      is_delegate: false,
+      is_variable: false,
+    }
+  }
 }
 
 /// What a function of the argument returns.
@@ -106,7 +136,7 @@ pub(super) struct ArgumentFunction {
   /// The last parameter gives the element type of a rest array.
   pub has_rest: bool,
   pub is_async: bool,
-  pub completion: Option<NodeId>,
+  pub completion: Option<Returned>,
   is_checked: bool,
   /// Whether it is a method, whose parameters TypeScript compares in both directions.
   pub is_bivariant: bool,
@@ -165,6 +195,7 @@ impl Replay {
     self.spend()?;
     match &self.literals[literal].kind {
       LiteralKind::Alternatives(parts) => {
+        let promised = parts.iter().all(|part| self.literals[*part].in_promise);
         let types = parts.clone().into_iter().map(|part| {
           let ty = self.create(part)?;
           if self.literals[part].is_delegate {
@@ -179,7 +210,15 @@ impl Replay {
           }
         });
         let types = types.collect::<Option<Vec<_>>>()?;
-        self.union(&types, Reduction::Subtype)
+        // Conditional promises are compared before unwrapping their payloads.
+        self.union(
+          &types,
+          if promised {
+            Reduction::Literal
+          } else {
+            Reduction::Subtype
+          },
+        )
       }
       LiteralKind::Array(elements) => {
         let elements = elements.clone();
@@ -381,6 +420,10 @@ impl Replay {
   /// without affecting a fresh occurrence in a different expression.
   fn is_fixed(&self, literal: usize, ty: NodeId) -> bool {
     let literal = &self.literals[literal];
+    // A delegate supplies an inferred element type, already widened where appropriate.
+    if literal.is_delegate {
+      return true;
+    }
     match &literal.kind {
       LiteralKind::Alternatives(parts) => parts.iter().any(|part| self.is_fixed(*part, ty)),
       LiteralKind::Value(value) => literal.is_regular && self.members(*value).contains(&ty),
@@ -463,6 +506,9 @@ impl Replay {
       {
         return Some(true);
       }
+      if self.literals[literal].explicit_await {
+        return Some(false);
+      }
       current = self.literals[literal].parent.map(|(parent, _)| parent);
     }
     Some(false)
@@ -507,18 +553,36 @@ impl Replay {
     };
     match self.literals[parent].kind {
       LiteralKind::Alternatives(_) => return self.place(parent, for_signature),
-      LiteralKind::Default { input, .. } => return Some(if matches!(self.step, Step::Finish) { input } else { None }),
+      LiteralKind::Default { input, owner, .. } => {
+        // An omitted element has the type of its own initializer. A supplied
+        // position already has an input type independent of the inner default.
+        let use_input = match owner {
+          DefaultPlace::Element => true,
+          DefaultPlace::Supplied => false,
+          DefaultPlace::Property(owner) => {
+            self.step != Step::Finish || matches!(self.place_signature(owner)?, PlaceSignature::Result(_))
+          }
+          DefaultPlace::Parameter(owner) => {
+            self.step == Step::Finish && !matches!(self.place_signature(owner)?, PlaceSignature::Result(_))
+          }
+        };
+        return Some(if use_input { input } else { None });
+      }
       LiteralKind::Call(function) | LiteralKind::Function(function) => {
         let place = match self.literals[parent].kind {
           LiteralKind::Call(_) => self.place(parent, for_signature)?,
           _ => self.place_of_result(parent)?,
         };
         if self.literals[parent].is_delegate {
-          // The outer generator already supplied the place of the delegated element.
-          return Some(place);
+          // The inner generator has its own inference context. Only an inferred signature
+          // can supply the result when a nested callback is inspected later.
+          return Some(if matches!(self.step, Step::Finish) { place } else { None });
         }
         return match place {
           Some(place) if self.functions[function].completion.is_some() => {
+            if index == 1 {
+              return self.completion_place(place);
+            }
             self.yield_place(place, self.functions[function].is_async)
           }
           Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
@@ -717,13 +781,21 @@ impl Replay {
       LiteralKind::Function(function) => (function, self.place_of_result(parent)?),
       _ => return None,
     };
-    let Some(place) = place else { return Some(()) };
     let is_async = self.functions[function].is_async;
+    if is_async
+      && let LiteralKind::Call(inner) = self.literals[part].kind
+      && !self.functions[inner].is_async
+    {
+      // The async iteration protocol awaits each synchronous iterator result.
+      return self.infer_results(yielded, yielded);
+    }
+    let Some(place) = place else { return Some(()) };
     for ty in self.members(place) {
       let compare = match self.nodes[self.without_barrier(ty)] {
         Node::Array { .. } | Node::Tuple { .. } => is_async,
+        Node::Signature(_) | Node::Promise(_) => true,
         Node::Iterable { is_async: true, .. } => true,
-        Node::Iterable { is_generator, .. } if is_async => !is_generator,
+        Node::Iterable { needs_next, .. } if is_async => !needs_next,
         Node::Iterable { .. } => matches!(self.nodes[yielded], Node::Function(_)),
         _ => false,
       };
@@ -732,6 +804,24 @@ impl Replay {
       }
     }
     Some(())
+  }
+
+  /// A generator return expression has a different context from its yields.
+  #[allow(clippy::option_option)]
+  fn completion_place(&mut self, place: NodeId) -> Option<Option<NodeId>> {
+    let results: Vec<_> = self
+      .members(place)
+      .into_iter()
+      .filter_map(|id| match self.nodes[self.without_barrier(id)] {
+        Node::Generator { returned, .. } => Some(returned),
+        Node::Iterable { slots, .. } => slots[0],
+        _ => None,
+      })
+      .collect();
+    if results.is_empty() {
+      return Some(None);
+    }
+    self.union(&results, Reduction::Literal).map(Some)
   }
 
   /// Only iterable alternatives give a context to a yield expression.
@@ -747,7 +837,8 @@ impl Replay {
         Node::Iterable {
           element,
           is_async: false,
-          is_generator: true,
+          needs_next: true,
+          ..
         } => elements.push(element),
         Node::Generator {
           yielded,
@@ -774,7 +865,7 @@ impl Replay {
     for ty in self.members(place) {
       let ty = self.without_barrier(ty);
       types.push(match self.nodes[ty] {
-        Node::Promise(ty) if !matches!(self.nodes[ty], Node::Promise(_) | Node::Union(_)) => ty,
+        Node::Promise(ty) if !matches!(self.nodes[ty], Node::Promise(_)) => ty,
         _ => ty,
       });
     }
@@ -1081,14 +1172,19 @@ impl Replay {
     };
     let signature = match self.literals[literal].kind {
       LiteralKind::Call(_) => PlaceSignature::None,
+      // A comparison of the enclosing mapped tuple cannot widen the callback
+      // already inferred as the argument of Promise.resolve.
+      _ if self.literals[literal].in_promise && matches!(self.step, Step::Compare) => {
+        PlaceSignature::Function(function)
+      }
       _ => self.place_signature(literal)?,
     };
     // A union of signatures can itself contain this function. Its own result keeps
-    // the literal unless the function first wraps it in a promise.
+    // the literal unless the function wraps it in a promise or generator.
     let own = |ty: &PlaceSignature| matches!(ty, PlaceSignature::Function(index) if *index == function);
     let is_own = own(&signature) || matches!(&signature, PlaceSignature::Union(types) if types.iter().any(own));
     let place = if is_own {
-      if !self.functions[function].is_async {
+      if !self.functions[function].is_async && self.functions[function].completion.is_none() {
         return self.set_result(function, value);
       }
       None
@@ -1108,8 +1204,15 @@ impl Replay {
   }
 
   fn set_result(&mut self, function: usize, mut result: NodeId) -> Option<NodeId> {
-    if let Some(returned) = self.functions[function].completion {
+    if let Some(completion) = self.functions[function].completion {
       let is_async = self.functions[function].is_async;
+      let returned = match completion {
+        Returned::Value(value) => value,
+        Returned::Part(part) => {
+          let ty = self.create_part(part)?;
+          self.widen(ty)?
+        }
+      };
       result = self.add(Node::Generator {
         returned,
         yielded: result,

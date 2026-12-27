@@ -367,7 +367,7 @@ impl Replay {
           ..
         },
         Node::Iterable {
-          is_generator: true,
+          needs_next: true,
           is_async: true,
           ..
         },
@@ -377,7 +377,8 @@ impl Replay {
         Node::Iterable {
           element: target,
           is_async: false,
-          is_generator: false,
+          needs_next: false,
+          ..
         },
       ) => {
         let element = self.element(source)?;

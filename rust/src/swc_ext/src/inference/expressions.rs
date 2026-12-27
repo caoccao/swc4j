@@ -196,7 +196,11 @@ impl<'a> Symbols<'a> {
       Expr::Arrow(arrow) => Some(self.function_type(block, FunctionBody::Arrow(arrow))),
       Expr::Assign(assign) => self.assignment_type(block, assign, context),
       Expr::Await(e) => {
-        let ty = self.expression(block, &e.arg, context)?;
+        let own = Context {
+          is_constant: false,
+          ..context.clone()
+        };
+        let ty = self.expression(block, &e.arg, &own)?;
         self.awaited_type(&ty)
       }
       Expr::Bin(bin) => self.binary(block, bin, context),
@@ -218,6 +222,11 @@ impl<'a> Symbols<'a> {
         Some(Type::Object(scope))
       }
       Expr::Cond(cond) => {
+        let own = Context {
+          is_constant: false,
+          ..context.clone()
+        };
+        let context = &own;
         let mut cond = cond;
         let mut types = vec![];
         loop {
@@ -1102,17 +1111,29 @@ impl<'a> Symbols<'a> {
         left => break left,
       }
     };
-    let ty = if operands.last().is_some_and(|(op, _)| *op == BinaryOp::LogicalAnd) {
+    let own = if operands.last().is_some_and(|(op, _)| *op == BinaryOp::LogicalAnd) {
       // `a && b` only has the place for `b`.
-      let own = Context {
-        is_constant: context.is_constant,
-        ..Default::default()
-      };
-      self.expression(block, first, &own)
+      Context::default()
     } else {
-      self.expression(block, first, context)
+      self.logical_context(context, first)
     };
+    let ty = self.expression(block, first, &own);
     self.logical_operands(block, ty, operands, context)
+  }
+
+  /// A logical expression supplies its result to the containing literal. Its operands
+  /// are separate expressions and do not inherit an implicit const assertion.
+  fn logical_context(&mut self, context: &Context, operand: &Expr) -> Context {
+    let mut own = context.clone();
+    own.is_constant = false;
+    // A nested container can still have a const type parameter as its own expected type.
+    if !matches!(operand.unwrap_parens(), Expr::Array(_) | Expr::Object(_))
+      && let Some(Some(expected)) = &own.expected
+      && self.is_const_place(expected)
+    {
+      own.expected = None;
+    }
+    own
   }
 
   /// The operands are in reverse order.
@@ -1164,7 +1185,8 @@ impl<'a> Symbols<'a> {
       } else {
         context
       };
-      let right = self.expression(block, operand, context);
+      let own = self.logical_context(context, operand);
+      let right = self.expression(block, operand, &own);
       ty = if op == BinaryOp::LogicalAnd {
         Type::union([Some(rest), right])
       } else {

@@ -234,7 +234,9 @@ impl Replay {
       }
       (Node::Object(source), Node::Object(target)) => {
         let (source, target) = (&self.objects[*source], &self.objects[*target]);
-        let has_same_modifiers = source.is_partial == target.is_partial && source.is_readonly == target.is_readonly;
+        let has_same_modifiers = source.is_partial == target.is_partial
+          && source.is_readonly == target.is_readonly
+          && source.optionals == target.optionals;
         let (source, target) = (source.props.clone(), target.props.clone());
         if source.len() != target.len() || !has_same_modifiers {
           return Some(false);
@@ -395,8 +397,13 @@ impl Replay {
         let (source, target) = (self.objects[*first].props.clone(), self.objects[*second].props.clone());
         let has = |props: &[(Atom, NodeId)], name| props.iter().any(|(key, _)| key == name);
         let is_partial = self.objects[*second].is_partial;
-        if self.objects[*first].is_partial && !is_partial
-          || !is_partial && target.iter().any(|(name, _)| !has(&source, name))
+        if !is_partial
+          && target.iter().any(|(name, _)| {
+            !self.objects[*second].optionals.contains(name)
+              && (self.objects[*first].is_partial
+                || self.objects[*first].optionals.contains(name)
+                || !has(&source, name))
+          })
         {
           return Some(false);
         }
@@ -443,19 +450,39 @@ impl Replay {
         self.is_related(element, other, relation)
       }
       (
-        Node::Generator { yielded, is_async, .. },
+        Node::Generator {
+          yielded,
+          returned,
+          is_async,
+        },
         Node::Iterable {
           element,
           is_async: other,
+          slots,
           ..
         },
-      ) if is_async == other => self.is_related(*yielded, *element, relation),
+      ) if is_async == other => {
+        if let Some(end) = slots[0]
+          && !self.is_related(*returned, end, relation)?
+        {
+          return Some(false);
+        }
+        // A generator with no typed next destination accepts any input.
+        if let Some(input) = slots[1] {
+          let unknown = self.add(Node::Unknown);
+          if !self.is_related(input, unknown, relation)? {
+            return Some(false);
+          }
+        }
+        self.is_related(*yielded, *element, relation)
+      }
       (
         Node::Array { .. } | Node::Tuple { .. },
         Node::Iterable {
           element: other,
           is_async: false,
-          is_generator: false,
+          needs_next: false,
+          ..
         },
       ) => {
         let element = self.element(source)?;
@@ -589,8 +616,22 @@ impl Replay {
           }
         }
       }
-      (Node::Generator { yielded: source, .. }, Node::Generator { yielded: target, .. })
-      | (Node::Promise(source), Node::Promise(target)) => self.infer_results(source, target)?,
+      (
+        Node::Generator {
+          yielded: source,
+          returned,
+          ..
+        },
+        Node::Generator {
+          yielded: target,
+          returned: end,
+          ..
+        },
+      ) => {
+        self.infer_results(source, target)?;
+        self.infer_results(returned, end)?;
+      }
+      (Node::Promise(source), Node::Promise(target)) => self.infer_results(source, target)?,
       _ => {}
     }
     Some(())
@@ -600,9 +641,8 @@ impl Replay {
   fn can_have_parameters(&self, id: NodeId) -> bool {
     let is_possible = |ty: &NodeId| self.can_have_parameters(*ty);
     match &self.nodes[id] {
-      Node::Array { element, .. } | Node::Generator { yielded: element, .. } | Node::Promise(element) => {
-        is_possible(element)
-      }
+      Node::Generator { yielded, returned, .. } => is_possible(yielded) || is_possible(returned),
+      Node::Array { element, .. } | Node::Promise(element) => is_possible(element),
       Node::Function(_)
       | Node::Hollow(_)
       | Node::Mapped(_)

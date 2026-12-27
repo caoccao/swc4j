@@ -2155,6 +2155,7 @@ impl<'a> Symbols<'a> {
         .yields
         .iter()
         .filter_map(|value| value.expr.arg.as_deref())
+        .chain(flow.returns.iter().copied())
         .collect()
     } else {
       flow.returns.clone()
