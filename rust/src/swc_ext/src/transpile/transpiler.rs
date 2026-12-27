@@ -298,10 +298,14 @@ impl VisitMut for TypeScriptSyntax {
 
   fn visit_mut_assign_expr(&mut self, assign: &mut swc_ecma_ast::AssignExpr) {
     self.add_writes(&assign.left);
-    // The engine can use an assignment target to name an anonymous class. Parentheses
-    // around a runtime identifier affect that choice, unlike those around an assertion.
+    // Parentheses on a runtime identifier can affect the inferred name of an anonymous function or class.
     if has_target_parens(&assign.left)
-      && matches!(crate::inference::skip_assertions(&assign.right), Expr::Class(class) if class.ident.is_none())
+      && match crate::inference::skip_assertions(&assign.right) {
+        Expr::Arrow(_) => true,
+        Expr::Fn(function) => function.ident.is_none(),
+        Expr::Class(class) => class.ident.is_none(),
+        _ => false,
+      }
     {
       self.parenthesized_targets.insert(assign.span);
     }
@@ -872,11 +876,11 @@ fn run_passes(
   }
   if !syntax.enums.is_empty() {
     let is_script = scope.global && options.module_kind != Some(ModuleKind::Esm);
-    let setters = super::enums::Definitions::find(&program, is_script);
+    let observable_writes = super::enums::Definitions::find(&program, is_script);
     program.visit_mut_with(&mut super::enums::EnumObjects {
       enums: &syntax.enums,
       entries: enum_entries,
-      setters,
+      observable_writes,
       unresolved,
     });
   }

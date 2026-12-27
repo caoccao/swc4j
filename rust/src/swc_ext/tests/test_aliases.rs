@@ -26843,6 +26843,49 @@ fn test_alias_keys_of_conditional_results() {
   for (parameter, argument, expected) in [
     (
       "<T>(x:T[])",
+      "[async()=>[await Promise.resolve(()=>1),await Promise.resolve(()=>2),1]]",
+      "()=>Promise<(number|(()=>1)|(()=>2))[]>",
+    ),
+    ("<const T>(x:T[])", "[b ? 1 : null!]", "number"),
+    ("<const T>(x:T[])", "[b ? undefined! : true]", "boolean"),
+    ("<const T>(x:T[])", "[b ? 1 as const : null as never]", "1"),
+    (
+      "<T>(x:T[])",
+      "[async()=>[await (async()=>1)()]]",
+      "()=>Promise<number[]>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async()=>[(async()=>1)()]]",
+      "()=>Promise<Promise<number>[]>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async()=>({v:await (async function(){return 1})()})]",
+      "()=>Promise<{v:number}>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async()=>[await Promise.resolve(()=>1),await Promise.resolve(()=>2)]]",
+      "()=>Promise<((()=>1)|(()=>2))[]>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async()=>[await Promise.resolve(function(){return ()=>1}),await Promise.resolve(function(){return ()=>1})]]",
+      "()=>Promise<(()=>()=>1)[]>",
+    ),
+    (
+      "<const T>(x:(()=>T)[])",
+      "[async()=>[await (void 0,await 1)]]",
+      "Promise<readonly [1]>",
+    ),
+    (
+      "<const T>(x:(()=>T)[])",
+      "[async()=>[await Promise.resolve(1)]]",
+      "Promise<readonly [number]>",
+    ),
+    (
+      "<T>(x:T[])",
       "[async()=>[await Promise.resolve<1>(1),await Promise.resolve(1 as const)]]",
       "() => Promise<1[]>",
     ),
@@ -26938,6 +26981,71 @@ fn test_alias_keys_of_conditional_results() {
 #[test]
 fn test_alias_keys_of_contextual_generators() {
   for (parameter, argument, expected) in [
+    (
+      "<T>(x:(()=>T)[])",
+      "[async function*(){yield Promise.resolve({x:1});return {x:1}}]",
+      "AsyncGenerator<{x:number},{x:number},unknown>",
+    ),
+    (
+      "<T>(x:(()=>T)[])",
+      "[function*(){yield* [];yield 1}]",
+      "Generator<number,void,unknown>",
+    ),
+    (
+      "<T>(x:(()=>T)[])",
+      "[async function*(){yield 1;yield* [] as const}]",
+      "AsyncGenerator<number,void,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[function*(){yield 0;return true?1:null}]",
+      "()=>Generator<number,1|null,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[function*(){yield 0;if(true)return 1;return 2}]",
+      "()=>Generator<number,1|2,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async function*(){yield 0;if(true)return 1;return}]",
+      "()=>AsyncGenerator<number,1|undefined,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[function*(){return yield* [()=>1]}]",
+      "()=>Generator<()=>1,undefined,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[async function*(){return yield* (function*(){yield 1;return ()=>1})()}]",
+      "()=>AsyncGenerator<number,()=>1,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[function*(){yield* [true];return ()=>1}]",
+      "()=>Generator<boolean,()=>1,unknown>",
+    ),
+    (
+      "<T>(x:T[])",
+      "[function*(){yield* (function*(){return 1})();yield ()=>1}]",
+      "()=>Generator<()=>1,void,unknown>",
+    ),
+    (
+      "<T>(x:T|Iterator<T>)",
+      "(async function*(){yield ()=>1;return ()=>1})()",
+      "AsyncGenerator<()=>1,()=>number,unknown>",
+    ),
+    (
+      "<T>(x:T|AsyncIterable<T,unknown>)",
+      "(function*(){yield ()=>1;return ()=>1})()",
+      "Generator<()=>1,()=>1,unknown>",
+    ),
+    (
+      "<T>(x:T|AsyncIterator<T,any,number>)",
+      "(function*(){yield ()=>1;return ()=>1})()",
+      "Generator<()=>number,()=>1,unknown>",
+    ),
     ("<T>(x:T|Iterable<T>)", "(function*(){yield* [1 as const]})()", "1"),
     ("<T>(x:T|Iterable<T>)", "(function*(){yield* [1]})()", "number"),
     (
@@ -27068,9 +27176,110 @@ fn test_alias_keys_of_contextual_generators() {
   }
 }
 
+/// Ordinary and callback signatures must agree on optional slots even when the body needs flow analysis.
+#[test]
+fn test_alias_keys_of_binding_signatures() {
+  for (callback, expected) in [
+    ("([,v=2]=[1])=>v+1", "(arg?: [number, number?])=>number"),
+    ("({v=1}={})=>v.toString()", "(arg?: {v?:number})=>string"),
+    ("([v=1,,w=1]=[])=>String(v)", "(arg?: [number?, any?, number?])=>string"),
+  ] {
+    assert_type(&format!("const r={callback}"), "typeof r", expected);
+    let code = format!("declare function f<T>(x:T[]):T; const r=f([{callback}])");
+    assert_type(&code, "typeof r", expected);
+  }
+}
+
 #[test]
 fn test_alias_keys_of_callback_parameters() {
   for (parameter, argument, expected) in [
+    (
+      "<T>(x:T[])",
+      "[([,v=2]=[1])=>v+1]",
+      "(arg?: [number, number?]) => number",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([...v]=[1,2] as const)=>v]",
+      "(arg?: readonly [1,2]) => [1,2]",
+    ),
+    (
+      "<T>(x:T)",
+      "[([v=true]=[])=>{v=true;return v}]",
+      "((arg?: [boolean?])=>true)[]",
+    ),
+    ("<T>(x:(()=>T)[])", "[([v=1]=[1 as const])=>v]", "1"),
+    ("<T>(x:(()=>T)[])", "[({v=1}={v:1 as const})=>[v]]", "1[]"),
+    ("<T>(x:T[])", "[([v]=[1] as const)=>v]", "(arg?: [1]) => 1"),
+    (
+      "<T>(x:T[])",
+      "[([v]:readonly [1]=[1] as const)=>v]",
+      "(arg?: readonly [1]) => 1",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([v]=[[1]] as const)=>v]",
+      "(arg?: [readonly [1]]) => readonly [1]",
+    ),
+    ("<T>(x:T[])", "[([v=[1]]=[[1] as const])=>v]", "(arg?: [[1]]) => [1]"),
+    ("<T>(x:T[])", "[([v=1 as const]=[1])=>({v})]", "(arg?: [1]) => {v:1}"),
+    ("<T>(x:T[])", "[([...v]=[])=>v]", "(arg?: never[]) => never[]"),
+    ("<T>(x:T[])", "[([...v]=[1,2])=>v]", "(arg?: number[]) => number[]"),
+    (
+      "<T>(x:T[])",
+      "[([a,...v]=[1,2,3])=>v]",
+      "(arg?: [number,number,number]) => [number,number]",
+    ),
+    ("<T>(x:(()=>T)[])", "[([a,...[v=1]]=[1])=>v]", "number"),
+    ("<T>(x:T[])", "[([...[v=1]] = [])=>v]", "(arg?: never[]) => number"),
+    (
+      "<T>(x:T[])",
+      "[([...[v=()=>1]]=[()=>1])=>v]",
+      "(arg?: (()=>number)[]) => ()=>number",
+    ),
+    ("<T>(x:T[])", "[([,v=1]=[])=>0]", "(arg?: [any?, number?]) => 0"),
+    (
+      "<T>(x:T[])",
+      "[([,,v=()=>1]=[])=>v]",
+      "(arg?: [any?, any?, (()=>1)?]) => ()=>1",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([v=1,,w=1]=[])=>v]",
+      "(arg?: [number?, any?, number?]) => number",
+    ),
+    ("<T>(x:T[])", "[({v=1}={})=>({v})]", "(arg?: {v?:number}) => {v:number}"),
+    (
+      "<T>(x:T[])",
+      "[({v=()=>1}={})=>({...{v:v}})]",
+      "(arg?: {v?:()=>number}) => {v:()=>number}",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([v=1]=[])=>{v=1;return v}]",
+      "(arg?: [number?]) => number",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([v=true]=[])=>{v=true;return v}]",
+      "(arg?: [boolean?]) => true",
+    ),
+    ("<T>(x:T[])", "[([v=()=>1]=[])=>v!]", "(arg?: [(()=>1)?]) => ()=>1"),
+    (
+      "<T>(x:T[])",
+      "[([v=()=>1]=[])=>v as unknown]",
+      "(arg?: [(()=>1)?]) => unknown",
+    ),
+    (
+      "<T>(x:T[])",
+      "[([v=()=>1]=[])=>{let w=v;return w}]",
+      "(arg?: [(()=>1)?]) => ()=>1",
+    ),
+    (
+      "<T>(x:T[])",
+      "[({v=()=>1}={})=>{const w=v;return w}]",
+      "(arg?: {v?:()=>number}) => ()=>number",
+    ),
     ("<T>(x:T[])", "[([v=1]=[])=>v]", "(arg?: [number?]) => number"),
     ("<T>(x:T[])", "[([v=1 as const]=[])=>v]", "(arg?: [1?]) => 1"),
     ("<T>(x:T[])", "[([v=()=>1]=[])=>v]", "(arg?: [(() => 1)?]) => () => 1"),

@@ -27,8 +27,7 @@
 //! })(N || (N = {}));
 //! ```
 //!
-//! A possible setter also makes the writes observable when the enum itself is unused. Only keep SWC's
-//! pure annotation when the writes and the member initializers are both inert.
+//! Keep SWC's pure annotation only when initializers have no effects and writes cannot call setters or throw.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,17 +47,16 @@ pub(super) struct EnumObjects<'a> {
   pub enums: &'a HashSet<Span>,
   /// The calls that have to run as soon as the object of an enum exists, with the object as the first argument.
   pub entries: HashMap<Span, Expr>,
-  /// Whether the prototype of all objects can have setters.
-  pub setters: bool,
+  /// Whether a write can call a setter or fail on an inherited property.
+  pub observable_writes: bool,
   pub unresolved: SyntaxContext,
 }
 
-/// Finds the functions that define a setter. Too many expressions lead to the prototype of all objects, so that the object
-/// that they get does not matter.
+/// The receiver can alias Object.prototype, so scan for observable writes regardless of its name.
 pub(super) struct Definitions(bool);
 
-/// Whether a property with this descriptor can have a setter.
-fn can_have_setter(descriptor: &Expr) -> bool {
+/// An inherited getter can rewrite later descriptors, so any accessor makes the whole file conservative.
+fn observable_descriptor(descriptor: &Expr) -> bool {
   let Expr::Object(descriptor) = skip_assertions(descriptor) else {
     return true;
   };
@@ -68,8 +66,7 @@ fn can_have_setter(descriptor: &Expr) -> bool {
     PropName::Ident(id) => Some(id.sym.to_string()),
     PropName::Str(text) => Some(text.value.to_string_lossy().into_owned()),
   };
-  let mut has_data = false;
-  let mut inherits = true;
+  let mut writable = false;
   for prop in &descriptor.props {
     let PropOrSpread::Prop(prop) = prop else {
       return true;
@@ -80,11 +77,15 @@ fn can_have_setter(descriptor: &Expr) -> bool {
       Prop::Getter(_) | Prop::Assign(_) => return true,
       Prop::KeyValue(prop) => {
         let key = name(&prop.key);
-        if key.as_deref() == Some("__proto__") && !prop.key.is_computed() {
-          if !matches!(skip_assertions(&prop.value), Expr::Lit(Lit::Null(_))) {
-            return true;
-          }
-          inherits = false;
+        if key.as_deref() == Some("__proto__")
+          && !prop.key.is_computed()
+          && !matches!(skip_assertions(&prop.value), Expr::Lit(Lit::Null(_)))
+        {
+          return true;
+        }
+        if key.as_deref() == Some("writable") {
+          writable = matches!(skip_assertions(&prop.value), Expr::Lit(Lit::Bool(value)) if value.value);
+          continue;
         }
         key
       }
@@ -92,17 +93,15 @@ fn can_have_setter(descriptor: &Expr) -> bool {
       Prop::Setter(setter) => name(&setter.key),
       Prop::Shorthand(id) => Some(id.sym.to_string()),
     };
-    match key.as_deref() {
-      Some("value" | "writable") => has_data = true,
-      Some("set") | None => return true,
-      _ => {}
+    if matches!(key.as_deref(), Some("writable" | "get" | "set") | None) {
+      return true;
     }
   }
-  inherits && !has_data
+  !writable
 }
 
 impl Definitions {
-  /// The code of a module can only know its own setters. A script shares its objects with the other scripts.
+  /// The code of a module can only know its own prototype changes. A script shares its objects with the other scripts.
   pub fn find(code: &impl VisitWith<Self>, is_script: bool) -> bool {
     let mut definitions = Self(is_script);
     if !is_script {
@@ -121,7 +120,13 @@ impl Definitions {
   fn add_text(&mut self, text: &str) {
     // The code in a string can have an escape sequence in a name.
     let has_name = |text: &str| {
-      let names = ["__defineSetter__", "defineProperties", "defineProperty"];
+      let names = [
+        "__defineGetter__",
+        "__defineSetter__",
+        "defineProperties",
+        "defineProperty",
+        "freeze",
+      ];
       names.iter().any(|name| text.contains(name))
     };
     if matches!(text, "eval" | "Function")
@@ -149,7 +154,7 @@ impl Visit for Definitions {
       && let [_, _, descriptor] = &*call.args
       && call.args.iter().all(|arg| arg.spread.is_none())
     {
-      self.0 |= can_have_setter(&descriptor.expr);
+      self.0 |= observable_descriptor(&descriptor.expr);
       member.obj.visit_with(self);
       return call.args.visit_with(self);
     }
@@ -295,7 +300,7 @@ impl EnumObjects<'_> {
     };
     let stmts = function.body.iter().flat_map(|body| &body.stmts);
     let mut stmts = stmts.filter_map(|stmt| stmt.as_expr());
-    self.setters || stmts.any(|stmt| self.value_runs_code(&stmt.expr, &object.to_id()))
+    self.observable_writes || stmts.any(|stmt| self.value_runs_code(&stmt.expr, &object.to_id()))
   }
 
   /// The value in `N["A"] = "a"`, or in the assignment that is the key of `N[N["A"] = 1] = "A"`.

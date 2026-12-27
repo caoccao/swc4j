@@ -69,6 +69,8 @@ pub(super) enum LiteralKind {
   Array(Vec<ArrayPart>),
   /// The immediate call of a function, whose result has the place of the call.
   Call(usize),
+  /// The result of a yield* used as a return expression.
+  Completion(usize),
   /// A default is checked against the parameter type it supplied, independently of the outer list.
   Default {
     input: Option<NodeId>,
@@ -94,8 +96,12 @@ pub(super) struct ArgumentLiteral {
   pub is_regular: bool,
   /// A yield* expression contributes the delegated elements.
   pub is_delegate: bool,
+  /// The yielded and returned types of the same iteration.
+  pub iteration: Option<(NodeId, NodeId)>,
   /// Whether it is a variable or a member of one instead of a literal.
   pub is_variable: bool,
+  /// A destructuring pattern can supply a mutable array context even for `as const`.
+  pub mutable_list: bool,
   pub kind: LiteralKind,
   /// The literal around this one, and the position in it.
   pub parent: Option<(usize, usize)>,
@@ -112,7 +118,9 @@ impl ArgumentLiteral {
       in_promise: false,
       is_regular: false,
       is_delegate: false,
+      iteration: None,
       is_variable: false,
+      mutable_list: false,
     }
   }
 }
@@ -199,10 +207,11 @@ impl Replay {
         let types = parts.clone().into_iter().map(|part| {
           let ty = self.create(part)?;
           if self.literals[part].is_delegate {
-            let yielded = match self.nodes[ty] {
-              Node::Generator { yielded, .. } => yielded,
-              _ => self.element(ty)?,
+            let (yielded, returned) = match self.nodes[ty] {
+              Node::Generator { yielded, returned, .. } => (yielded, returned),
+              _ => (self.element(ty)?, self.undefined()),
             };
+            self.literals[part].iteration = Some((yielded, returned));
             self.check_delegate(part, yielded)?;
             Some(yielded)
           } else {
@@ -230,6 +239,11 @@ impl Replay {
         let skips_methods = std::mem::take(&mut self.skips_methods);
         let ty = self.ask(function)?;
         self.skips_methods = skips_methods;
+        if self.literals[literal].explicit_await
+          && let Node::Promise(value) = self.nodes[ty]
+        {
+          return Some(value);
+        }
         Some(ty)
       }
       LiteralKind::Function(function) => {
@@ -265,9 +279,14 @@ impl Replay {
         }
         Some(self.object(types, true, is_const))
       }
+      LiteralKind::Completion(delegate) => Some(self.literals[*delegate].iteration?.1),
       LiteralKind::Default { .. } => None,
       LiteralKind::Value(ty) => Some(*ty),
     }
+  }
+
+  pub(super) fn is_promised_callback(&self, ty: NodeId) -> bool {
+    matches!(self.nodes[ty], Node::Function(index) if self.literals[self.functions[index].literal].in_promise)
   }
 
   /// Whether a part of the argument has a method.
@@ -283,7 +302,7 @@ impl Replay {
         let mut elements = elements.iter().filter(|element| !element.is_spread);
         elements.any(|element| self.has_method(element.literal))
       }
-      LiteralKind::Call(_) | LiteralKind::Default { .. } => false,
+      LiteralKind::Call(_) | LiteralKind::Completion(_) | LiteralKind::Default { .. } => false,
       LiteralKind::Function(function) => {
         let function = &self.functions[*function];
         function.is_method
@@ -342,7 +361,7 @@ impl Replay {
         is_readonly: false,
       }));
     }
-    let mut is_mutable = false;
+    let mut is_mutable = self.literals[literal].mutable_list;
     for place in place.map(|place| self.members(place)).into_iter().flatten() {
       is_mutable = is_mutable || self.is_mutable_list(place)?;
     }
@@ -399,8 +418,8 @@ impl Replay {
     if !matches!(self.nodes[ty], Node::Plain(_) | Node::Union(_)) || self.is_const(literal)? {
       return Some(ty);
     }
-    // A const container keeps the completed conditional even though its arms only get the element type.
-    if matches!(self.literals[literal].kind, LiteralKind::Alternatives(_))
+    // A const container preserves the resulting scalar even when its context cannot reach the operand.
+    if (matches!(self.literals[literal].kind, LiteralKind::Alternatives(_)) || self.literals[literal].explicit_await)
       && let Some((parent, _)) = self.literals[literal].parent
       && self.is_const(parent)?
     {
@@ -421,11 +440,14 @@ impl Replay {
   fn is_fixed(&self, literal: usize, ty: NodeId) -> bool {
     let literal = &self.literals[literal];
     // A delegate supplies an inferred element type, already widened where appropriate.
-    if literal.is_delegate {
-      return true;
+    if let Some((yielded, _)) = literal.iteration {
+      return self.members(yielded).contains(&ty);
     }
     match &literal.kind {
       LiteralKind::Alternatives(parts) => parts.iter().any(|part| self.is_fixed(*part, ty)),
+      LiteralKind::Completion(delegate) => self.literals[*delegate]
+        .iteration
+        .is_some_and(|(_, returned)| self.members(returned).contains(&ty)),
       LiteralKind::Value(value) => literal.is_regular && self.members(*value).contains(&ty),
       _ => literal.is_regular,
     }
@@ -576,12 +598,19 @@ impl Replay {
         if self.literals[parent].is_delegate {
           // The inner generator has its own inference context. Only an inferred signature
           // can supply the result when a nested callback is inspected later.
-          return Some(if matches!(self.step, Step::Finish) { place } else { None });
+          if self.step != Step::Finish {
+            return Some(None);
+          }
+          // The outer yield context applies to delegated elements. The inner generator determines its own completion.
+          if index == 1 {
+            return Some(self.literals[parent].iteration.map(|(_, returned)| returned));
+          }
+          return Some(place);
         }
         return match place {
           Some(place) if self.functions[function].completion.is_some() => {
             if index == 1 {
-              return self.completion_place(place);
+              return self.completion_place(place, self.functions[function].is_async);
             }
             self.yield_place(place, self.functions[function].is_async)
           }
@@ -808,16 +837,30 @@ impl Replay {
 
   /// A generator return expression has a different context from its yields.
   #[allow(clippy::option_option)]
-  fn completion_place(&mut self, place: NodeId) -> Option<Option<NodeId>> {
-    let results: Vec<_> = self
-      .members(place)
-      .into_iter()
-      .filter_map(|id| match self.nodes[self.without_barrier(id)] {
-        Node::Generator { returned, .. } => Some(returned),
-        Node::Iterable { slots, .. } => slots[0],
-        _ => None,
-      })
-      .collect();
+  fn completion_place(&mut self, place: NodeId, is_async: bool) -> Option<Option<NodeId>> {
+    let mut results = vec![];
+    for id in self.members(place) {
+      match self.nodes[self.without_barrier(id)] {
+        Node::Generator {
+          returned,
+          is_async: other,
+          ..
+        } if other == is_async => results.push(returned),
+        Node::Iterable {
+          slots, is_async: other, ..
+        } if other == is_async => results.extend(slots[0]),
+        // Comparing async and sync next() signatures checks the completion against the default any.
+        Node::Iterable {
+          slots,
+          is_async: false,
+          needs_next: true,
+          ..
+        } if is_async => {
+          results.push(slots[0].unwrap_or_else(|| self.add(Node::Any)));
+        }
+        _ => {}
+      }
+    }
     if results.is_empty() {
       return Some(None);
     }
@@ -1157,6 +1200,7 @@ impl Replay {
         if matches!(self.literals[part].kind, LiteralKind::Alternatives(_))
           && let Node::Union(types) = &self.nodes[result]
           && types.iter().all(|ty| matches!(self.nodes[*ty], Node::Plain(_)))
+          && self.functions[function].completion.is_none()
         {
           return None;
         }
@@ -1209,7 +1253,12 @@ impl Replay {
       let returned = match completion {
         Returned::Value(value) => value,
         Returned::Part(part) => {
-          let ty = self.create_part(part)?;
+          // Form the completion union before widening a single fresh scalar.
+          let mut ty = self.create(part)?;
+          if matches!(self.nodes[ty], Node::Plain(_)) && !self.is_fixed(part, ty) {
+            let place = self.place(part, false)?;
+            ty = self.placed_literal(ty, place)?;
+          }
           self.widen(ty)?
         }
       };

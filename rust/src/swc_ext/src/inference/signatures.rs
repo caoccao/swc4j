@@ -23,7 +23,9 @@ use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::declarations::{Base, Comparison, FunctionBody, Kind, Parameter, Property, Relation, Shape, Signature};
+use super::declarations::{
+  Base, Comparison, Field, FunctionBody, Kind, Names, Parameter, Property, Relation, Shape, Signature,
+};
 use super::lists::{Element, ElementKind, MAX_ELEMENTS, Part};
 use super::overloads::{Argument as CallArgument, CallSite, accepts_type_arguments};
 use super::receivers::annotation_mentions_receiver;
@@ -1296,6 +1298,53 @@ impl<'a> Symbols<'a> {
     }
   }
 
+  /// Preserve optional pattern members when the body needs ordinary flow analysis.
+  fn default_parameter_type(&mut self, block: usize, pattern: &'a Pat, value: &'a Expr) -> Option<Type> {
+    let expected = self.pattern_type(block, pattern, false);
+    let input = self.initializer(block, value, Some(expected.clone()))?.widen();
+    let (Some(Type::Object(context)), Type::Object(scope)) = (expected, &input) else {
+      return Some(input);
+    };
+    let mut shape = self.inference.shapes.get(scope)?.clone();
+    match pattern {
+      Pat::Array(array) if shape.kind == Kind::Tuple && shape.tail.is_none() => {
+        let Some(last) = array.elems.iter().rposition(|pat| matches!(pat, Some(Pat::Assign(_)))) else {
+          return Some(input);
+        };
+        if last >= MAX_ELEMENTS {
+          return None;
+        }
+        for index in shape.names.len()..=last {
+          let key = Atom::from(index.to_string());
+          let ty = Type::optional(self.property(context, &key));
+          shape.names.insert(key, Field::Known(ty));
+          shape.optional += 1;
+        }
+      }
+      Pat::Object(object) if shape.is_literal => {
+        for prop in &object.props {
+          let key = match prop {
+            ObjectPatProp::Assign(a) if a.value.is_some() => a.key.sym.clone(),
+            ObjectPatProp::KeyValue(pair) if pair.value.is_assign() => {
+              let Names::Known(name) = self.object_key(block, &pair.key) else {
+                continue;
+              };
+              name
+            }
+            _ => continue,
+          };
+          shape.optionals.insert(key.clone());
+          shape
+            .names
+            .entry(key.clone())
+            .or_insert_with(|| Field::Known(Type::optional(self.property(context, &key))));
+        }
+      }
+      _ => return Some(input),
+    }
+    Some(self.shape(shape))
+  }
+
   fn declared_parameter_type(&mut self, signature: &Signature<'a>, param: &Parameter<'a>) -> Option<Type> {
     if let Some(ty) = &param.inferred {
       return Some(ty.clone());
@@ -1319,13 +1368,8 @@ impl<'a> Symbols<'a> {
             return ty;
           }
         }
-        if param.pattern.is_some() {
-          let expected = param
-            .pattern
-            .and_then(|pat| self.pattern_type(signature.block, pat, false));
-          self
-            .destructured_type(signature.block, value, expected)
-            .map(Type::widen)
+        if let Some(pattern) = param.pattern {
+          self.default_parameter_type(signature.block, pattern, value)
         } else {
           self.expression_type(signature.block, value).map(Type::widen)
         }

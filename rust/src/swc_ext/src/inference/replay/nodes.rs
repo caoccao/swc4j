@@ -448,7 +448,8 @@ impl Replay {
       }
       let unit = self.unit_member(source);
       for target in members.clone() {
-        if source == target {
+        // Defer comparison so each Promise.resolve supplies its own callback context.
+        if source == target || self.is_promised_callback(source) && self.is_promised_callback(target) {
           continue;
         }
         if let Some((name, value)) = &unit

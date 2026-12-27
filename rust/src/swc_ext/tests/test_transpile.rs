@@ -3132,8 +3132,25 @@ fn test_enums_with_calculated_members() {
     ),
     (
       "Object.defineProperty(f(), \"A\", { __proto__: null, get() {} }); enum C { A = 1 }",
-      pure_enum.clone(),
+      calculated.into(),
     ),
+    (
+      "Object.defineProperty(Object.prototype, 'enumerable', { __proto__: null, get() { delete this.writable; this.set = f; } }); Object.defineProperty(Object.prototype, 'A', { writable: true }); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "Object.defineProperty(Object.prototype, 'A', { value: 5 }); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "Object.defineProperty(Object.prototype, '1', { writable: false }); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "Object.freeze(Object.prototype); enum C { valueOf = 1 }",
+      "var C; (function(C) { C[C[\"valueOf\"] = 1] = \"valueOf\"; })(C || (C = {}));".into(),
+    ),
+    ("Object.seal(Object.prototype); enum C { A = 1 }", pure_enum.clone()),
     // The text of a name can have several parts and escape sequences.
     (
       "f()[`define\\u0050roperty`](f(), \"A\", g); enum C { A = 1 }",
@@ -3290,6 +3307,19 @@ fn test_constant_enums_behind_objects() {
     assert_eq!(is_hidden, js.contains("_addEnums(N, "), "{code}\n{js}");
     // The namespace never gets a visible member.
     assert!(!js.contains("N.E =") && !js.contains("= 7"), "{code}\n{js}");
+  }
+}
+
+#[test]
+fn test_anonymous_assignment_targets() {
+  for rhs in ["()=>1", "async ()=>1", "function() {}", "function*() {}"] {
+    for op in ["=", "||=", "??="] {
+      for (target, emitted) in [("(X)", "(X)"), ("((X) as any)", "(X)"), ("(X as any)", "X"), ("X", "X")] {
+        let code = format!("let X: any; function f(x = ({target} {op} ({rhs}))) {{}} export {{}};");
+        let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+        assert!(js.contains(&format!("{emitted} {op} ")), "{code}\n{js}");
+      }
+    }
   }
 }
 

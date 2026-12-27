@@ -303,6 +303,13 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testAnonymousAssignmentNames() throws Exception {
+        assertCommonJsResults(List.of(
+                List.of("let X:any; (X)=(()=>1); const first=X.name; (X as any)=function(){}; export = [first,X.name]", "[\"\",\"X\"]"),
+                List.of("let X:any; function f(x=((X)??=function*(){})){return x.name} export = f()", "\"\"")));
+    }
+
+    @Test
     public void testCommonJsAliasResolutionAtRuntime() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
                 .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
@@ -525,6 +532,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     public void testCommonJsConstantEnumsOfContextualResults() throws Exception {
         String prefix = "namespace N {export const enum E {A=42} export const enum G {A=7}} ";
         assertCommonJsResults(List.of(
+                List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([([v=1]=[1 as const])=>v])} export = N[null! as (ReturnType<typeof get> extends 1?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await (async()=>1)()]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<number[]>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([function*(){return yield* [()=>1]}])} export = N[null! as (ReturnType<typeof get> extends ()=>Generator<()=>1,undefined>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await Promise.resolve<1>(1)]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<1[]>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T|(()=>T)):T; function get(){return f((function*(){yield* [()=>1];return ()=>1})())} export = N[null! as (ReturnType<typeof get> extends Generator<()=>number,()=>1>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([({v=1}={})=>v])} export = N[null! as ([{v:2}] extends Parameters<ReturnType<typeof get>>?'E':'G')].A", "42"),
@@ -1136,6 +1146,7 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
     public void testCommonJsEnumsOfChangedPrototypesAtRuntime() throws Exception {
         assertCommonJsResults(List.of(
+                List.of("let seen=''; Object.defineProperty(Object.prototype,'enumerable',{__proto__:null,get(this:any){delete this.value;this.set=()=>{seen=typeof E};return true}} as any); Object.defineProperty(Object.prototype,'A',{value:5}); enum E{A=1} export = seen", "\"object\""),
                 List.of("let seen=''; const k=['define','Property'].join(''); Object.getOwnPropertyDescriptor(Object,k)!.value(Object.prototype,'1',{set(){seen=typeof E}}); enum E{A=1} export = seen", "\"object\""),
                 List.of("let seen=''; const k=['define','Property'].join(''); const o={__proto__:Reflect,f(){return super['g'+'et'](Object,k)}}; o.f()(Object.prototype,'A',{set(){seen=typeof E}}); enum E{A=1} export = seen", "\"object\""),
                 List.of("let seen=\"\";(Object.prototype as any).set=()=>{seen=typeof E}; Object.defineProperty(Object.prototype, \"A\", {[\"__proto__\"]:null} as any); enum E{A=1} export = seen;", "\"object\""),
