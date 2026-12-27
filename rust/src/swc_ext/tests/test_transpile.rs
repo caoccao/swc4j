@@ -11179,7 +11179,7 @@ fn test_ecma_decorators_keep_classes_in_place() {
       &[
         "var _key;\n",
         "[_key = _toKey(k())]: ((_name)=>{\n",
-        "        _setName(this, _name);\n",
+        "        const _className = _setName(this, _name);\n",
         "  })(_key)\n",
       ],
     ),

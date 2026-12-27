@@ -233,10 +233,12 @@ impl Replay {
           }
         });
         let types = types.collect::<Option<Vec<_>>>()?;
+        // A missing property of a conditional default is projected before the empty object can absorb the supplied arm.
+        let objects = self.inside_default(literal) && types.iter().all(|ty| matches!(self.nodes[*ty], Node::Object(_)));
         // Conditional promises are compared before unwrapping their payloads.
         self.union(
           &types,
-          if promised {
+          if promised || objects {
             Reduction::Literal
           } else {
             Reduction::Subtype
@@ -440,7 +442,7 @@ impl Replay {
     let place = self.place(literal, false)?;
     let mut members = self.members(ty);
     for member in &mut members {
-      if !self.is_fixed(literal, *member) {
+      if !self.is_fixed(literal, *member, false)? {
         *member = self.placed_literal(*member, place)?;
       }
     }
@@ -449,28 +451,40 @@ impl Replay {
 
   /// Equal occurrences share a node. A fixed occurrence keeps the literal when the union collapses,
   /// without affecting a fresh occurrence in a different expression.
-  fn is_fixed(&self, literal: usize, ty: NodeId) -> bool {
+  fn is_fixed(&mut self, literal: usize, ty: NodeId, awaited: bool) -> Option<bool> {
+    self.spend()?;
     let literal = &self.literals[literal];
+    // A promise payload cannot fix an equal scalar in another arm unless the promise is actually unwrapped.
+    let awaited = awaited || literal.explicit_await;
+    if literal.in_promise && !awaited {
+      return Some(false);
+    }
     // A delegate supplies an inferred element type, already widened where appropriate.
     if let Some((yielded, _)) = literal.iteration {
-      return self.members(yielded).contains(&ty);
+      return Some(self.members(yielded).contains(&ty));
     }
-    let promised = |result| {
-      self
-        .members(result)
-        .into_iter()
-        .any(|member| matches!(self.nodes[member], Node::Promise(inner) if self.members(inner).contains(&ty)))
+    let value = match &literal.kind {
+      LiteralKind::Alternatives(parts) => {
+        for part in parts.clone() {
+          if self.is_fixed(part, ty, awaited)? {
+            return Some(true);
+          }
+        }
+        return Some(false);
+      }
+      LiteralKind::NonNull(part) => return self.is_fixed(*part, ty, awaited),
+      LiteralKind::Completion(delegate) => self.literals[*delegate].iteration?.1,
+      // Trace a call to the particular return expression that supplied this member.
+      LiteralKind::Call(function) if self.functions[*function].is_async && !awaited => return Some(false),
+      LiteralKind::Call(function) => match self.functions[*function].returned {
+        Returned::Part(part) => return self.is_fixed(part, ty, awaited),
+        Returned::Value(value) if self.functions[*function].is_regular => value,
+        _ => return Some(false),
+      },
+      LiteralKind::Value(value) if literal.is_regular => *value,
+      _ => return Some(false),
     };
-    match &literal.kind {
-      LiteralKind::Alternatives(parts) => parts.iter().any(|part| self.is_fixed(*part, ty)),
-      LiteralKind::NonNull(part) => self.is_fixed(*part, ty),
-      LiteralKind::Completion(delegate) => self.literals[*delegate]
-        .iteration
-        .is_some_and(|(_, returned)| self.members(returned).contains(&ty)),
-      LiteralKind::Call(function) => literal.is_regular || self.functions[*function].result.is_some_and(promised),
-      LiteralKind::Value(value) => literal.is_regular && (self.members(*value).contains(&ty) || promised(*value)),
-      _ => literal.is_regular,
-    }
+    Some(self.members(value).contains(&ty) || awaited && self.awaited_members(value)?.contains(&ty))
   }
 
   /// Whether a list in a place is a tuple.
@@ -940,6 +954,12 @@ impl Replay {
     if !matches!(self.nodes[ty], Node::Promise(_) | Node::Union(_)) {
       return Some(ty);
     }
+    let values = self.awaited_members(ty)?;
+    self.union(&values, Reduction::Literal)
+  }
+
+  /// Use the same bounded traversal for the value and the origin of each resolved literal.
+  fn awaited_members(&mut self, ty: NodeId) -> Option<Vec<NodeId>> {
     let mut pending = self.members(ty);
     let mut values = vec![];
     while let Some(member) = pending.pop() {
@@ -949,7 +969,7 @@ impl Replay {
         _ => values.push(member),
       }
     }
-    self.union(&values, Reduction::Literal)
+    Some(values)
   }
 
   /// The place of what an async function returns, which is the value of a promise or the value itself.
@@ -1244,7 +1264,8 @@ impl Replay {
       Returned::Part(part) => {
         // This is the type of a variable with this value, too.
         let mut result = self.create(part)?;
-        if self.functions[function].completion.is_some() && self.functions[function].is_async {
+        let awaited = self.functions[function].completion.is_some() && self.functions[function].is_async;
+        if awaited {
           result = self.awaited_value(result)?;
         }
         let result = self.widen(result)?;
@@ -1259,7 +1280,7 @@ impl Replay {
         }
         if !matches!(self.literals[part].kind, LiteralKind::Alternatives(_))
           || !matches!(self.nodes[result], Node::Plain(_))
-          || self.is_fixed(part, result)
+          || self.is_fixed(part, result, awaited)?
         {
           return self.set_result(function, result);
         }
@@ -1311,7 +1332,7 @@ impl Replay {
           if is_async {
             ty = self.awaited_value(ty)?;
           }
-          if matches!(self.nodes[ty], Node::Plain(_)) && !self.is_fixed(part, ty) {
+          if matches!(self.nodes[ty], Node::Plain(_)) && !self.is_fixed(part, ty, is_async)? {
             let place = self.place(part, false)?;
             ty = self.placed_literal(ty, place)?;
           }

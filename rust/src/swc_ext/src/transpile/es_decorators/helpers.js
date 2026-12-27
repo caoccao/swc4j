@@ -220,14 +220,18 @@ function _runInitializers(receiver, initializers, value) {
   }
 }
 
-// Names an anonymous class, unless it has a static member with this key. A function with a symbol as its key has a name
-// that no code can change.
+// TypeScript uses the empty string for both absent and empty symbol descriptions. A static member can hide the constructor name.
 function _setName(target, name) {
+  if (typeof name === "symbol") {
+    // Let the engine read the symbol description without invoking a user-defined getter.
+    const { name: text } = { [name]: () => {} }[name];
+    name = text === "[]" ? "" : text;
+  }
   const descriptor = Object.getOwnPropertyDescriptor(target, "name");
   if (!descriptor || descriptor.value === "" && !descriptor.writable) {
-    const { name: value } = { [name]: () => {} }[name];
-    Object.defineProperty(target, "name", { __proto__: null, configurable: true, value });
+    Object.defineProperty(target, "name", { __proto__: null, configurable: true, value: name });
   }
+  return name;
 }
 
 // Removes a method with a temporary key, and gives its functions their names.

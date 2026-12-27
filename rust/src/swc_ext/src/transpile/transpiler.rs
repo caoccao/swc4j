@@ -217,6 +217,7 @@ pub(super) struct TypeScriptSyntax {
   pub writes: HashSet<Span>,
   directives: HashMap<Span, usize>,
   parenthesized_targets: HashSet<Span>,
+  wrapped_class_targets: HashSet<Span>,
   in_namespace: bool,
   merged_types: HashSet<Span>,
 }
@@ -307,6 +308,12 @@ impl VisitMut for TypeScriptSyntax {
       AssignTarget::Simple(SimpleAssignTarget::TsNonNull(target)) => has_target_parens(&target.expr, false),
       _ => false,
     };
+    // Decorated classes only inherit a bare identifier, even when erasure removes all wrappers.
+    if assign.left.as_ident().is_none()
+      && matches!(crate::inference::skip_assertions(&assign.right), Expr::Class(class) if class.ident.is_none())
+    {
+      self.wrapped_class_targets.insert(assign.span);
+    }
     if parenthesized && is_anonymous(&assign.right) {
       self.parenthesized_targets.insert(assign.span);
     }
@@ -949,6 +956,7 @@ fn run_passes(
       evaluated: host_names.evaluated().clone(),
       helpers: helpers.unwrap_or_default(),
       is_module: is_strict,
+      wrapped_class_targets: std::mem::take(&mut syntax.wrapped_class_targets),
       legacy_keys,
       unresolved,
     };

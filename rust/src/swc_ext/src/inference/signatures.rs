@@ -1299,7 +1299,7 @@ impl<'a> Symbols<'a> {
   }
 
   /// Preserve optional pattern members when the body needs ordinary flow analysis.
-  fn default_parameter_type(&mut self, block: usize, pattern: &'a Pat, value: &'a Expr) -> Option<Type> {
+  pub(super) fn default_parameter_type(&mut self, block: usize, pattern: &'a Pat, value: &'a Expr) -> Option<Type> {
     let expected = self.pattern_type(block, pattern, false);
     let input = self.initializer(block, value, Some(expected.clone()))?.widen();
     let (Some(Type::Object(context)), Type::Object(scope)) = (expected, &input) else {

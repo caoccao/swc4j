@@ -42,6 +42,8 @@ pub(super) struct Query {
   pub declared: Option<Type>,
   /// The type before the first statement.
   pub initial: Option<Type>,
+  /// The initial type already includes the initializer of an unchanged local copy.
+  pub is_copy: bool,
   /// The outermost function to follow the variable to.
   pub container: usize,
 }

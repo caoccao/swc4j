@@ -312,6 +312,21 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testAnonymousDecoratedClassNames() throws Exception {
+        String prefix = "let seen = ''; function d(v:any,c:ClassDecoratorContext){seen=c.name?.toUpperCase() ?? 'missing'} ";
+        assertCommonJsResults(new Swc4jTranspileOptions().setDecorators(Swc4jDecoratorsTranspileOption.Ecma()), List.of(
+                List.of(prefix + "const k=Symbol('tag'); let n=0; const o={[(++n,k)]:@d class {}}; export=[seen,o[k].name,n]", "[\"[TAG]\",\"[tag]\",1]"),
+                List.of(prefix + "const k=Symbol(''); class C { static [k]=@d class {} } export=[seen,C[k].name]", "[\"\",\"\"]"),
+                List.of(prefix + "const k=Symbol(); class C { [k]=@d class {} } const x=new C(); export=[seen,x[k].name]", "[\"\",\"\"]"),
+                List.of(prefix + "const k=Symbol('tag'); let same=false; function m(v:any,c:any){same=c.name===k} const o={[k]:@d class { @m [k](){} }}; export=[seen,same]", "[\"[TAG]\",true]"),
+                List.of(prefix + "let X:any; X=@d class {}; export=[seen,X.name]", "[\"X\",\"X\"]"),
+                List.of(prefix + "let X:any; (X)=@d class {}; export=[seen,X.name]", "[\"\",\"\"]"),
+                List.of(prefix + "let X:any; X! ??= @d class {}; export=[seen,X.name]", "[\"\",\"\"]"),
+                List.of(prefix + "let X:any; (X as any) ||= @d class {}; export=[seen,X.name]", "[\"\",\"\"]"),
+                List.of("let X:any=1; function m(){} (X) &&= class { @m f(){} }; export=X.name", "\"\"")));
+    }
+
+    @Test
     public void testCommonJsAliasResolutionAtRuntime() throws Exception {
         var options = new Swc4jTranspileOptions().setMediaType(Swc4jMediaType.TypeScript)
                 .setModuleKind(Swc4jModuleKind.Cjs).setSourceMap(Swc4jSourceMapOption.None);
@@ -534,6 +549,10 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     public void testCommonJsConstantEnumsOfContextualResults() throws Exception {
         String prefix = "namespace N {export const enum E {A=42} export const enum G {A=7}} ";
         assertCommonJsResults(List.of(
+                List.of(prefix + "declare const z:1|null; declare function f<T>(x:(()=>T)[]):T; function get(){return f([(v=z)=>{const a=v;if(a==null)throw 0;return a}])} export = N[null! as (ReturnType<typeof get> extends 1?'E':'G')].A", "42"),
+                List.of(prefix + "declare const z:[1]|[]; declare function f<T>(x:(()=>T)[]):T; function get(){return f([([v]=z)=>v])} export = N[null! as (ReturnType<typeof get> extends 1?'E':'G')].A", "7"),
+                List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(b:boolean){return f([({v=[1]}=b?{v:[1] as const}:{v:undefined})=>v])} export = N[null! as (ReturnType<typeof get> extends [1]?'E':'G')].A", "42"),
+                List.of(prefix + "declare const z:Promise<Promise<1>>; declare function f<T>(x:(()=>T)[]):T; function get(){return f([async function*(){yield z;return z}])} export = N[null! as (ReturnType<typeof get> extends AsyncGenerator<1,1>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([({v=true}={v:true})=>({v})])} export = N[null! as (ReturnType<typeof get> extends {v:true}?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([([...[v=[1]]]=[[1] as const])=>v])} export = N[null! as (number[] extends ReturnType<typeof get>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await (()=>true?(async()=>1)():null)()]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<(number|null)[]>?'E':'G')].A", "42"),

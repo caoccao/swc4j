@@ -48,6 +48,7 @@ pub(in crate::transpile) struct Settings {
   /// The variables for the keys of members with legacy decorators, if the classes have such ones.
   pub legacy_keys: Option<HashMap<BytePos, Ident>>,
   pub unresolved: SyntaxContext,
+  pub wrapped_class_targets: HashSet<Span>,
 }
 
 /// Lowers the classes of a module with decorators or accessors. Returns the variables with the names of classes, which
@@ -64,6 +65,7 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
     helpers,
     is_module,
     legacy_keys,
+    wrapped_class_targets,
     unresolved,
   } = settings;
   let mut private_names = PrivateNames::of(module);
@@ -84,6 +86,7 @@ pub(in crate::transpile) fn transform(module: &mut Module, settings: Settings) -
     temporaries: vec![],
     unresolved,
     uses_shared_key: false,
+    wrapped_class_targets,
   };
   module.visit_mut_with(&mut classes);
   let mut stmts = classes.helpers.declarations();
@@ -138,6 +141,7 @@ pub(super) struct Classes {
   pub temporaries: Vec<Ident>,
   pub unresolved: SyntaxContext,
   uses_shared_key: bool,
+  wrapped_class_targets: HashSet<Span>,
 }
 
 impl Classes {
@@ -469,7 +473,9 @@ impl VisitMut for Classes {
   fn visit_mut_assign_expr(&mut self, assign: &mut AssignExpr) {
     assign.left.visit_mut_with(self);
     match assign.left.as_ident() {
-      Some(id) if names_value(assign.op) => self.named(&mut assign.right, || text(id)),
+      Some(id) if names_value(assign.op) && !self.wrapped_class_targets.contains(&assign.span) => {
+        self.named(&mut assign.right, || text(id))
+      }
       _ => assign.right.visit_mut_with(self),
     }
   }

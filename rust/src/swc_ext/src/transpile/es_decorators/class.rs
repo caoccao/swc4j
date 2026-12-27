@@ -323,7 +323,7 @@ pub(super) fn lower(
 ) -> Lowered {
   let ClassValue {
     ident,
-    name,
+    mut name,
     shared_name,
   } = value;
   classes.class_names.extend(ident.iter().map(Ident::to_id));
@@ -383,10 +383,21 @@ pub(super) fn lower(
   if let Some(class_decorators) = class_decorators {
     let id = lowering.variable("_class", None);
     let extra = lowering.variable("_classExtra", Some(empty_list()));
-    let name = name.as_ref().map(|name| name.arg(lowering.classes));
+    // The computed key still indexes the property. Only the class and its decorators share the display name.
+    let name = if let Some(key) = name.take_if(|name| name.value.is_ident()) {
+      let display = private_ident("_className");
+      let args = [this(), key.arg(lowering.classes)];
+      let set_name = lowering.helper(Helper::SetName, args);
+      block.insert(0, declare(VarDeclKind::Const, [(display.clone(), Some(set_name))]));
+      display.into()
+    } else {
+      name
+        .as_ref()
+        .map_or_else(|| Str::from("").into(), |name| name.arg(lowering.classes))
+    };
     let args = [
       this(),
-      name.unwrap_or_else(|| Str::from("").into()),
+      name,
       Str::from("class").into(),
       class_decorators.into(),
       lowering.metadata.clone().into(),

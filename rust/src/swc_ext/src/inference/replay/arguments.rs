@@ -17,15 +17,19 @@
 
 //! Replays the call of a function with a literal and its result for the type parameters.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
+use swc_atoms::Atom;
 use swc_ecma_ast::*;
 use swc_ecma_utils::find_pat_ids;
 
 use super::literals::{ArgumentFunction, ArgumentLiteral, ArrayPart, DefaultPlace, LiteralKind, Returned};
 use super::matching::Inferred;
-use super::nodes::{MappedKeys, MappedNode, Node, NodeId, Reduction, Replay, ReplayParameter, Step, TupleElement};
-use super::relations::Relation;
+use super::nodes::{
+  MappedKeys, MappedNode, Node, NodeId, ObjectNode, Reduction, Replay, ReplayParameter, Step, TupleElement,
+};
+use super::relations::{Relation, tuple_ends};
 use crate::inference::annotations::{key_operand, without_parens};
 use crate::inference::calls::called_function;
 use crate::inference::contexts::ResultContext;
@@ -785,6 +789,12 @@ impl<'a> Symbols<'a> {
   /// Contextualize each member before its literal widens. A nested array can have its own tuple and mutability context.
   fn pattern_context(&mut self, literal: usize, expected: &Type, replay: &mut Replay) -> Option<()> {
     replay.spend()?;
+    if let LiteralKind::Alternatives(parts) = &replay.literals[literal].kind {
+      for part in parts.clone() {
+        self.pattern_context(part, expected, replay)?;
+      }
+      return Some(());
+    }
     if let LiteralKind::Value(ty) = replay.literals[literal].kind
       && let Node::Plain(value) = &replay.nodes[ty]
       && (expected.is_unit() || expected == &Type::boolean())
@@ -808,7 +818,7 @@ impl<'a> Symbols<'a> {
     replay.literals[literal].tuple_context = self.is_tuple_like(expected);
     for (key, part) in members {
       if let Some(expected) = self.property(*scope, &key) {
-        self.pattern_context(part, &expected, replay)?;
+        self.pattern_context(part, &expected.without(Type::is_undefined), replay)?;
       }
     }
     Some(())
@@ -834,10 +844,6 @@ impl<'a> Symbols<'a> {
       && let Some(expected) = self.pattern_type(call.block, pat, false)
     {
       self.pattern_context(literal, &expected, replay)?;
-      // A rest-only pattern accepts an iterable, which does not require a mutable array.
-      if matches!(pat, Pat::Array(array) if matches!(array.elems.first(), None | Some(Some(Pat::Rest(_))))) {
-        replay.literals[literal].mutable_list = false;
-      }
     }
     let ty = replay.create_part(literal)?;
     let input = replay.widen(ty)?;
@@ -866,8 +872,11 @@ impl<'a> Symbols<'a> {
           return Some((input, replay.without_undefined(input)?));
         }
         DefaultPlace::Uncontextualized
-      } else if place == DefaultPlace::Uncontextualized {
-        place
+      } else if place == DefaultPlace::Uncontextualized
+        || place == DefaultPlace::Element && matches!(pattern, Some(Pat::Array(_) | Pat::Object(_)))
+      {
+        // A nested tuple element infers its fallback in the context of its own pattern.
+        DefaultPlace::Uncontextualized
       } else {
         DefaultPlace::Supplied(input)
       }
@@ -924,7 +933,7 @@ impl<'a> Symbols<'a> {
         let mut tuple = match replay.nodes[input].clone() {
           Node::Tuple {
             elements, is_readonly, ..
-          } if initializer.is_some() => Some((elements, is_readonly)),
+          } if initializer.is_some() && !elements.iter().any(|e| e.is_rest) => Some((elements, is_readonly)),
           _ => None,
         };
         for (i, part) in pat.elems.iter().enumerate() {
@@ -938,9 +947,14 @@ impl<'a> Symbols<'a> {
             let given = replay.pattern_element(input, i)?;
             let (binding, value) = match part {
               Pat::Assign(a) => {
-                // A named property can supply the context of its nested tuple. Rest slices cannot.
+                // Only a single parameter tuple can acquire a missing optional position from this default.
                 let place = match initializer {
-                  Some(DefaultPlace::Parameter(_) | DefaultPlace::Property(_)) => DefaultPlace::Element,
+                  Some(DefaultPlace::Parameter(_) | DefaultPlace::Property(_))
+                    if given.is_some() || tuple.is_some() =>
+                  {
+                    DefaultPlace::Element
+                  }
+                  Some(DefaultPlace::Supplied(_)) if given.is_some() => DefaultPlace::Element,
                   _ => DefaultPlace::Uncontextualized,
                 };
                 let (ty, value) = self.binding_default(call, owner, (Some(&a.left), &a.right), given, place, replay)?;
@@ -971,56 +985,109 @@ impl<'a> Symbols<'a> {
           }));
         }
       }
-      Pat::Object(pat) if let Node::Object(index) = replay.nodes[input] => {
-        let mut object = replay.objects[index].clone();
-        for prop in &pat.props {
-          let (key, binding, default) = match prop {
-            ObjectPatProp::Assign(a) => (a.key.sym.clone(), None, a.value.as_deref()),
-            ObjectPatProp::KeyValue(pair) => {
-              let Names::Known(key) = self.object_key(call.block, &pair.key) else {
-                return None;
-              };
-              match &*pair.value {
-                Pat::Assign(a) => (key, Some(&*a.left), Some(&*a.right)),
-                pat => (key, Some(pat), None),
-              }
-            }
-            ObjectPatProp::Rest(_) => continue,
-          };
-          let given = replay.own_property(input, &key);
-          let value = if let Some(default) = default {
-            let place = match initializer {
-              Some(DefaultPlace::Parameter(_)) => DefaultPlace::Property(owner),
-              _ => DefaultPlace::Uncontextualized,
-            };
-            let (ty, value) = self.binding_default(call, owner, (binding, default), given, place, replay)?;
-            object.optionals.insert(key.clone());
-            if given.is_none() {
-              object.props.push((key, ty));
-            }
-            value
-          } else if let Some(ty) = given {
-            ty
-          } else {
-            continue;
-          };
-          if let ObjectPatProp::Assign(a) = prop {
-            replay.locals.insert(a.key.to_id(), value);
-          } else if let Some(binding) = binding
-            && given.is_some()
-          {
-            self.nested(|s| s.project_pattern(call, owner, binding, value, None, replay))?;
-          }
-        }
-        if initializer.is_some() {
-          let index = replay.objects.len();
-          replay.objects.push(object);
-          return Some(replay.add(Node::Object(index)));
-        }
-      }
+      Pat::Object(pat) => return self.project_object(call, owner, pat, input, initializer, replay),
       _ => {}
     }
     Some(input)
+  }
+
+  /// Combine supplied properties before applying a default. Each alternative keeps its own caller-facing shape.
+  fn project_object(
+    &mut self,
+    call: &ReplayCall<'a>,
+    owner: usize,
+    pat: &'a ObjectPat,
+    input: NodeId,
+    initializer: Option<DefaultPlace>,
+    replay: &mut Replay,
+  ) -> Option<NodeId> {
+    if pat.props.len() > MAX_LITERALS {
+      return None;
+    }
+    let members = replay.members(input);
+    let mut objects = vec![];
+    for &ty in &members {
+      let Node::Object(index) = replay.nodes[ty] else {
+        return None;
+      };
+      objects.push(replay.objects[index].clone());
+    }
+    let mut props = vec![];
+    let mut last = HashMap::new();
+    for prop in &pat.props {
+      let (key, binding, default) = match prop {
+        ObjectPatProp::Assign(a) => (a.key.sym.clone(), None, a.value.as_deref()),
+        ObjectPatProp::KeyValue(pair) => {
+          let Names::Known(key) = self.object_key(call.block, &pair.key) else {
+            return None;
+          };
+          match &*pair.value {
+            Pat::Assign(a) => (key, Some(&*a.left), Some(&*a.right)),
+            pat => (key, Some(pat), None),
+          }
+        }
+        ObjectPatProp::Rest(_) => continue,
+      };
+      last.insert(key.clone(), props.len());
+      props.push((key, prop, binding, default));
+    }
+    let place = match initializer {
+      Some(DefaultPlace::Parameter(_) | DefaultPlace::Supplied(_)) => DefaultPlace::Property(owner),
+      _ => DefaultPlace::Uncontextualized,
+    };
+    let mut inputs = HashMap::new();
+    for (index, (key, prop, binding, default)) in props.iter().cloned().enumerate() {
+      replay.spend()?;
+      let final_index = last[&key];
+      // The final declaration of a missing key supplies the input for every binding of that key.
+      let (source, projected) = match inputs.entry(key.clone()) {
+        Entry::Occupied(entry) => *entry.get(),
+        Entry::Vacant(entry) => {
+          let (_, _, pattern, default) = props[final_index];
+          let input = match replay.pattern_property(&mut objects, &key, default.is_some())? {
+            Some(ty) => (ty, None),
+            None => {
+              let Some(default) = default else { continue };
+              let (ty, value) = self.binding_default(call, owner, (pattern, default), None, place, replay)?;
+              for object in &mut objects {
+                object.props.push((key.clone(), ty));
+              }
+              (ty, Some(value))
+            }
+          };
+          *entry.insert(input)
+        }
+      };
+      // A missing member was already projected while inferring its input. Earlier bindings still have their own defaults.
+      let projected = projected.filter(|_| index == final_index);
+      let value = match (projected, default) {
+        (Some(value), _) => value,
+        (_, Some(default)) => {
+          self
+            .binding_default(call, owner, (binding, default), Some(source), place, replay)?
+            .1
+        }
+        _ => source,
+      };
+      if let ObjectPatProp::Assign(a) = prop {
+        replay.locals.insert(a.key.to_id(), value);
+      } else if let Some(binding) = binding
+        && projected.is_none()
+      {
+        let context = (place != DefaultPlace::Uncontextualized).then_some(DefaultPlace::Supplied(source));
+        self.nested(|s| s.project_pattern(call, owner, binding, value, context, replay))?;
+      }
+    }
+    if initializer.is_none() {
+      return Some(input);
+    }
+    let mut types = vec![];
+    for object in objects {
+      let index = replay.objects.len();
+      replay.objects.push(object);
+      types.push(replay.add(Node::Object(index)));
+    }
+    replay.union(&types, Reduction::Literal)
   }
 
   /// Read the return expressions recorded for this function, excluding returns of nested functions.
@@ -1271,29 +1338,23 @@ impl<'a> Symbols<'a> {
     Some(replay.functions.len() - 1)
   }
 
-  /// Follow unchanged local copies. Reassigned unions need flow analysis at the read.
+  /// Follow unchanged copies back to the parameter, then narrow each read in evaluation order.
   fn replay_local(&mut self, id: &Ident, replay: &mut Replay) -> Option<(NodeId, bool)> {
-    let name = id.to_id();
-    let assigned = |id: &Id| self.inference.last_assignments.contains_key(id);
-    if let Some(&ty) = replay.locals.get(&name) {
-      if assigned(&name) && matches!(replay.nodes[ty], Node::Union(_) | Node::Any | Node::Unknown) {
-        let declared = self.replayed_type(replay, ty)?;
-        let read = self.narrowed(&(name, vec![]), Some(declared), address(id), Some(id))?;
-        let fixed = read.clone().fix() == read;
-        return Some((self.replay_known_type(&[], &read, replay)?, fixed));
-      }
-      return Some((ty, true));
-    }
-    let mut name = name;
+    let mut read = id;
+    let mut copies = vec![];
     let mut seen = HashSet::new();
-    let mut asserted = false;
-    loop {
+    let mut ty = loop {
       replay.spend()?;
-      if assigned(&name) || !seen.insert(name.clone()) {
-        return None;
-      }
+      let name = read.to_id();
+      let assigned = self.inference.last_assignments.contains_key(&name);
       if let Some(&ty) = replay.locals.get(&name) {
-        return Some((if asserted { replay.non_null(ty)? } else { ty }, true));
+        if assigned && !copies.is_empty() {
+          return None;
+        }
+        break ty;
+      }
+      if assigned || !seen.insert(name.clone()) {
+        return None;
       }
       let variable = self.variable_of(&name)?;
       if !variable.pat.is_ident() || pattern_annotation(variable.pat).is_some() {
@@ -1301,11 +1362,36 @@ impl<'a> Symbols<'a> {
       }
       let Value::Expr(init) = variable.value else { return None };
       let mut source = init.unwrap_parens();
+      let asserted = source.is_ts_non_null();
       while let Expr::TsNonNull(assertion) = source {
-        asserted = true;
         source = assertion.expr.unwrap_parens();
       }
-      name = source.as_ident()?.to_id();
+      copies.push((read, asserted));
+      read = source.as_ident()?;
+    };
+    let mut fixed = true;
+    let mut is_copy = false;
+    loop {
+      let declared = self.replayed_type(replay, ty)?;
+      let narrowed = self.narrowed_binding(
+        &(read.to_id(), vec![]),
+        Some(declared.clone()),
+        address(read),
+        Some(read),
+        is_copy,
+      )?;
+      if narrowed != declared {
+        fixed = narrowed.clone().fix() == narrowed;
+        ty = self.replay_known_type(&[], &narrowed, replay)?;
+      }
+      let Some((next, asserted)) = copies.pop() else {
+        return Some((ty, fixed));
+      };
+      if asserted {
+        ty = replay.non_null(ty)?;
+      }
+      read = next;
+      is_copy = true;
     }
   }
 
@@ -1510,7 +1596,7 @@ fn callee_of(expr: &Expr) -> Option<&Expr> {
 }
 
 impl Replay {
-  fn inside_default(&self, mut literal: usize) -> bool {
+  pub(super) fn inside_default(&self, mut literal: usize) -> bool {
     while let Some((parent, _)) = self.literals[literal].parent {
       if matches!(self.literals[parent].kind, LiteralKind::Default { .. }) {
         return true;
@@ -1520,36 +1606,103 @@ impl Replay {
     false
   }
 
+  /// Keep an omitted property distinct from an explicitly supplied undefined.
+  #[allow(clippy::option_option)]
+  fn pattern_property(&mut self, objects: &mut [ObjectNode], key: &Atom, has_default: bool) -> Option<Option<NodeId>> {
+    let mut supplied = vec![];
+    let mut missing = vec![];
+    for object in objects {
+      self.spend()?;
+      if has_default {
+        object.optionals.insert(key.clone());
+      }
+      if let Some((_, ty)) = object.props.iter().find(|(name, _)| name == key) {
+        supplied.push(*ty);
+      } else {
+        missing.push(object);
+      }
+    }
+    if supplied.is_empty() {
+      return Some(None);
+    }
+    let mut input = self.union(&supplied, Reduction::Literal)?;
+    if !missing.is_empty() {
+      let ty = if has_default {
+        input
+      } else {
+        let undefined = self.undefined();
+        input = self.union(&[input, undefined], Reduction::Literal)?;
+        undefined
+      };
+      for object in missing {
+        object.optionals.insert(key.clone());
+        object.props.push((key.clone(), ty));
+      }
+    }
+    Some(Some(input))
+  }
+
   /// Read all alternatives at this position without changing the original union.
   #[allow(clippy::option_option)]
   fn pattern_element(&mut self, input: NodeId, index: usize) -> Option<Option<NodeId>> {
     let mut types = vec![];
+    let mut missing = false;
+    let mut fixed = false;
     for ty in self.members(input) {
+      self.spend()?;
       match &self.nodes[ty] {
-        Node::Tuple { elements, .. } => types.extend(elements.get(index).map(|part| part.ty)),
+        Node::Tuple { elements, .. } => {
+          let (first, _) = tuple_ends(elements);
+          if first < elements.len() && first <= index {
+            types.extend(elements[first..].iter().map(|part| part.ty));
+          } else if let Some(part) = elements.get(index) {
+            fixed = true;
+            types.push(part.ty);
+          } else {
+            missing = true;
+          }
+        }
         Node::Array { element, .. } => types.push(*element),
         _ => return None,
       }
     }
+    // Without a named position, a mixed union uses its number index signature.
+    if !fixed && let Some(element) = self.common_element(input) {
+      return Some(Some(element));
+    }
     if types.is_empty() {
       return Some(None);
+    }
+    if missing {
+      types.push(self.undefined());
     }
     self.union(&types, Reduction::Literal).map(Some)
   }
 
-  /// A rest binding creates a mutable container, preserving the element types of each alternative.
+  /// A rest binding copies tuples up to the variadic region. After it starts, no suffix position is fixed.
   fn rest_slice(&mut self, input: NodeId, index: usize) -> Option<NodeId> {
+    if let Some(element) = self.common_element(input) {
+      return Some(self.array(element, false));
+    }
     let mut tails = vec![];
     for ty in self.members(input) {
-      tails.push(match &self.nodes[ty] {
-        Node::Array { element, .. } => self.array(*element, false),
-        Node::Tuple { elements, .. } => self.add(Node::Tuple {
-          elements: elements.get(index..).unwrap_or_default().to_vec(),
+      self.spend()?;
+      let Node::Tuple { elements, .. } = &self.nodes[ty] else {
+        return None;
+      };
+      let (first, suffix) = tuple_ends(elements);
+      if first < elements.len() && (index > first || index == first && suffix == 0) {
+        let types: Vec<_> = elements[first..].iter().map(|part| part.ty).collect();
+        let element = self.union(&types, Reduction::Literal)?;
+        tails.push(self.array(element, false));
+      } else {
+        let elements = elements.get(index..).unwrap_or_default().to_vec();
+        tails.push(self.add(Node::Tuple {
+          elements,
           is_literal: false,
           is_readonly: false,
-        }),
-        _ => return None,
-      });
+        }));
+      }
     }
     self.union(&tails, Reduction::Literal)
   }

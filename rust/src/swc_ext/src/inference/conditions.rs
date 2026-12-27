@@ -632,6 +632,7 @@ impl<'a> Symbols<'a> {
       index: self.flow_types.index(&reference),
       reference,
       initial: declared.clone(),
+      is_copy: false,
       declared: declared.clone(),
       container: 0,
     };

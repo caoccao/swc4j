@@ -217,6 +217,10 @@ impl<'a> Symbols<'a> {
   pub(super) fn pattern_type(&mut self, block: usize, pat: &'a Pat, is_assignment: bool) -> Option<Type> {
     match pat {
       Pat::Array(array) => self.array_pattern_type(block, array, is_assignment),
+      // A nested binding still supplies its member contexts when its own fallback omits them.
+      Pat::Assign(assign) if !is_assignment && matches!(&*assign.left, Pat::Array(_) | Pat::Object(_)) => {
+        self.default_parameter_type(block, &assign.left, &assign.right)
+      }
       Pat::Assign(assign) => {
         let expected = self.pattern_type(block, &assign.left, is_assignment);
         self.initializer(block, &assign.right, Some(expected)).map(Type::widen)
@@ -1299,7 +1303,11 @@ impl<'a> Symbols<'a> {
     let has_rest = matches!(array.elems.last(), Some(Some(Pat::Rest(_))));
     let elements = &array.elems[..array.elems.len() - usize::from(has_rest)];
     if elements.is_empty() {
-      return Some(self.shape(Shape::array(Some(Type::Any))));
+      // A rest binding copies the input and accepts a readonly source at any nesting depth.
+      return Some(self.shape(Shape {
+        is_readonly: !is_assignment,
+        ..Shape::array(Some(Type::Any))
+      }));
     }
     let types: Vec<_> = elements
       .iter()

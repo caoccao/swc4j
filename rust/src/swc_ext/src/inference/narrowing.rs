@@ -92,6 +92,7 @@ struct Selection {
 
 struct Known {
   declared: Option<Type>,
+  is_copy: bool,
   flow: FlowType,
   /// The outermost unfinished loop that it depends on.
   origin: usize,
@@ -206,7 +207,11 @@ impl FlowTypes {
     let known = level.is_none().then_some(&self.known);
     let partial = self.partial[level.unwrap_or(0)..].iter().rev();
     let mut found = known.into_iter().chain(partial.map(|partial| &partial.known));
-    let known = found.find_map(|known| known.get(&key).filter(|known| known.declared == query.declared))?;
+    let known = found.find_map(|known| {
+      known
+        .get(&key)
+        .filter(|known| known.is_copy == query.is_copy && known.declared == query.declared)
+    })?;
     let (flow, origin) = (known.flow.clone(), known.origin);
     self.depend(origin);
     Some(flow)
@@ -223,6 +228,7 @@ impl FlowTypes {
       (node, query.index),
       Known {
         declared: query.declared.clone(),
+        is_copy: query.is_copy,
         flow: flow.clone(),
         origin,
       },
@@ -333,6 +339,18 @@ impl<'a> Symbols<'a> {
     address: usize,
     name: Option<&Ident>,
   ) -> Option<Type> {
+    self.narrowed_binding(reference, declared, address, name, false)
+  }
+
+  /// A replay can supply the type at a copy's initializer before the callback has a complete signature.
+  pub(super) fn narrowed_binding(
+    &mut self,
+    reference: &Reference,
+    declared: Option<Type>,
+    address: usize,
+    name: Option<&Ident>,
+    is_copy: bool,
+  ) -> Option<Type> {
     let node = self.flow.positions.get(&address).copied().unwrap_or(UNREACHABLE);
     let (id, path) = reference;
     let kind = self.reference_kind(id);
@@ -378,6 +396,7 @@ impl<'a> Symbols<'a> {
       reference: reference.clone(),
       declared,
       initial,
+      is_copy,
       container,
     };
     let flow = self.type_at(&query, node);
@@ -490,6 +509,7 @@ impl<'a> Symbols<'a> {
       reference: reference.clone(),
       declared,
       initial: Some(Type::fixed(Literal::Undefined)),
+      is_copy: false,
       container,
     };
     let flow = self.type_at(&query, node);
@@ -819,6 +839,10 @@ impl<'a> Symbols<'a> {
     let Event::Assignment { value, .. } = self.flow.steps[node].event else {
       return Effect::None;
     };
+    if query.is_copy && matches!(value, Assigned::Declared) {
+      // Asking for the initializer again would re-enter inference of the enclosing call.
+      return Effect::Set(FlowType::new(query.initial.clone()));
+    }
     if matches!(value, Assigned::Compound) {
       return Effect::Change;
     }

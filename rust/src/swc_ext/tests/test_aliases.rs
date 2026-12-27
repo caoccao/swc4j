@@ -27032,6 +27032,175 @@ fn test_alias_keys_of_nested_binding_defaults() {
 }
 
 #[test]
+fn test_alias_keys_of_guarded_callback_bindings() {
+  for (ty, callback, expected) in [
+    ("boolean", "({v=true}={})=>{const w=v;return w}", "boolean"),
+    ("boolean", "(v=z)=>{let w=v;if(!w)throw 0;return w}", "true"),
+    ("1|null", "(v=z)=>{if(v===null)throw 0;return v}", "1"),
+    ("1|null", "(v:1|null=z)=>{if(v===null)throw 0;return v}", "1"),
+    ("1|null", "([v]=[z])=>{if(!v)throw 0;return ()=>v}", "()=>1"),
+    ("1|null", "({v}={v:z})=>{if(v==null)throw 0;return {v}}", "{v:1}"),
+    (
+      "1|null",
+      "(v=z)=>{const a=v;const w=a;if(w==null)throw 0;return w}",
+      "1",
+    ),
+    (
+      "1|null",
+      "(v=z)=>{if(v==null)throw 0;const a=v;const w=a;return [w]}",
+      "1[]",
+    ),
+    ("1|null", "(v=z)=>{const a=v;if(a==null)throw 0;return v}", "1|null"),
+    ("1|null", "(v=z)=>{if(v!==null){void v}return v}", "1|null"),
+    ("1|2", "(v=z)=>{if(v===1)throw 0;return v}", "2"),
+    ("1|'a'", "(v=z)=>typeof v==='string'?v:null!", "'a'"),
+    (
+      "1|undefined",
+      "(v=z)=>{switch(v){case undefined:throw 0;default:return v}}",
+      "1",
+    ),
+    ("[1]|1", "(v=z)=>{if(!Array.isArray(v))throw 0;return v}", "[1]"),
+    ("1|'a'", "(v=z)=>{if(!isNumber(v))throw 0;return v}", "1"),
+  ] {
+    let code = format!(
+      "declare const z:{ty}; declare function isNumber(x:unknown):x is number; declare function f<T>(x:(()=>T)[]):T; function get(){{return f([{callback}])}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  let code = "declare const z:1|2; declare function f<T>(x:(()=>T)[]):T; function get(){return f([(v=z)=>{if(typeof v!=='string')throw 0;return v}])}";
+  assert_condition(code, "[ReturnType<typeof get>] extends [never]", true);
+  let code = "declare const z:1|null; declare function f<T>(x:T[]):T; function get(){return f([(v=z)=>{if(!v)throw 0;return v}])}";
+  assert_type(code, "ReturnType<typeof get>", "(v?:1|null)=>1");
+}
+
+#[test]
+fn test_alias_keys_of_variadic_callback_bindings() {
+  for (ty, pattern, expected) in [
+    ("[1]|[]", "[v]", "1|undefined"),
+    ("[1]|[2,3]", "[,v]", "3|undefined"),
+    ("[1]|[2,3]", "[...[,v]]", "3|undefined"),
+    ("[1]|[2,3]", "[,v=3]", "3"),
+    ("[...1[],2]", "[v]", "1|2"),
+    ("[...1[],2]", "[,v=2]", "1|2"),
+    ("[...1[],2]", "[,...v]", "(1|2)[]"),
+    ("[1,...2[],3]", "[,...[v]]", "2|3"),
+    ("[1,...2[],3]", "[,...v]", "[...2[],3]"),
+    ("[1,...2[],3]", "[,,...v]", "(2|3)[]"),
+    ("[1?,...2[]]", "[,,...[...v]]", "2[]"),
+    ("[1?,...2[]]|[2]", "[,...[v]]", "2"),
+    ("[1]|2[]", "[,v]", "1|2"),
+    ("[1]|2[]", "[...v]", "(1|2)[]"),
+    ("[1]|2[]", "[u,...[...v]]", "(1|2)[]"),
+    ("[1]|[2,3]|4[]", "[,v]", "3|4|undefined"),
+  ] {
+    let code = format!(
+      "declare const z:{ty}; declare function f<T>(x:(()=>T)[]):T; function get(){{return f([({pattern}=z)=>v])}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
+fn test_alias_keys_of_conditional_binding_defaults() {
+  for (callback, expected) in [
+    ("({p:[v=()=>1]=[]}={})=>v", "()=>1"),
+    ("({p:[v=()=>1]=[]}={p:[]})=>v", "()=>number"),
+    ("({p:{v=()=>1}={}}={})=>v", "()=>number"),
+  ] {
+    let code = format!("declare function f<T>(x:(()=>T)[]):T; function get(){{return f([{callback}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  for (callback, expected) in [
+    ("([v]=b?[1]:[2])=>0", "(arg?:[number])=>0"),
+    ("([v]=b?[1] as const:[] as const)=>v", "(arg?:[1]|[])=>1|undefined"),
+    ("([v=1]=b?[]:[])=>v", "(arg?:[number?])=>number"),
+    ("([,,v=()=>1]=b?[0]:[])=>v", "(arg?:[number]|[])=>()=>number"),
+    (
+      "({v=[1]}=b?{v:[1] as const}:{v:undefined})=>v",
+      "(arg?:{v?:[1]}|{v?:undefined})=>[1]",
+    ),
+    ("([[v=1]=[1]]=[[1 as const]])=>v", "(arg?:[[1]])=>number"),
+    ("([[v=1]=[1 as const]]=[[1 as const]])=>v", "(arg?:[[1]])=>1"),
+    ("([{v=1}={v:1}]=[{v:1 as const}])=>v", "(arg?:[{v:1}])=>number"),
+    ("({p:[...v]}={p:[1] as const})=>v", "(arg?:{p:readonly [1]})=>[1]"),
+    ("({p:[...[v=1]]}={p:[1] as const})=>v", "(arg?:{p:readonly [1]})=>1"),
+    ("([{v=[1]}={}]=[{v:[1] as const}])=>v", "(arg?:[{v:[1]}])=>number[]"),
+  ] {
+    let code = format!("declare function f<T>(x:T[]):T; function get(b:boolean){{return f([{callback}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  // Omission is allowed even when an explicit undefined is outside the supplied member type.
+  for (callback, key, expected) in [
+    ("({v=true}=b?{v:true}:{})=>v", "v", "true"),
+    ("({v:w=false}=b?{v:false}:{})=>w", "v", "false"),
+    ("({p:{v=[1]}={v:[1]}}={p:{v:[1] as const}})=>v", "p", "[1]"),
+  ] {
+    let code = format!(
+      "declare function f<T>(x:T[]):T; function get(b:boolean){{return f([{callback}])}} type C=ReturnType<typeof get>"
+    );
+    assert_type(&code, "ReturnType<C>", expected);
+    assert_condition(&code, "[{}] extends Parameters<C>", true);
+    assert_condition(&code, &format!("[{{{key}:undefined}}] extends Parameters<C>"), false);
+  }
+  for (callback, expected) in [
+    ("({v=true,v:w=2}={})=>[v,w]", "readonly [boolean|number,number]"),
+    ("({v=2,v:w=true}={})=>[v,w]", "readonly [number|boolean,boolean]"),
+    ("({v=1,v:w='q'}={v:2})=>[v,w]", "readonly [number,number|string]"),
+    ("({v=[1]}=b?{v:[1] as const}:{v:null})=>v", "[1]|null"),
+    ("({p:[v=[1]]=[[1]]}={p:[[1] as const]})=>v", "[1]"),
+  ] {
+    let code = format!("declare function f<const T>(x:(()=>T)[]):T; function get(b:boolean){{return f([{callback}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
+fn test_alias_keys_of_fixed_call_results() {
+  for (ty, callback, expected) in [
+    ("1", "()=>[(()=>z)()]", "1[]"),
+    ("1", "()=>[(()=>1)()]", "number[]"),
+    ("1", "()=>[(()=>1 as const)()]", "1[]"),
+    ("1|2", "()=>({v:(function(){return z})()})", "{v:1|2}"),
+    ("1|null", "(v=(()=>z)())=>{if(!v)throw 0;return v}", "1"),
+    (
+      "1",
+      "function*(){yield (()=>z)();return (()=>1)()}",
+      "Generator<1,number,unknown>",
+    ),
+    ("Promise<1>|2", "async()=>[await (()=>z)()]", "Promise<(1|2)[]>"),
+    ("Promise<Promise<1>>", "async()=>[await z]", "Promise<1[]>"),
+    ("Promise<Promise<1>>", "()=>[b?z:1]", "(Promise<Promise<1>>|number)[]"),
+    ("Promise<Promise<1>>", "async()=>[await (b?z:1)]", "Promise<1[]>"),
+    (
+      "Promise<Promise<1>|null>",
+      "async()=>[await (()=>z)()]",
+      "Promise<(1|null)[]>",
+    ),
+    ("Promise<Promise<number>>", "async()=>[await z]", "Promise<number[]>"),
+    (
+      "Promise<Promise<1>>",
+      "async function*(){yield z;return z}",
+      "AsyncGenerator<1,1,unknown>",
+    ),
+    (
+      "Promise<Promise<1>>",
+      "async function*(){yield z;return 1}",
+      "AsyncGenerator<1,number,unknown>",
+    ),
+    (
+      "Promise<Promise<1>>",
+      "async function*(){yield 1;return z}",
+      "AsyncGenerator<number,1,unknown>",
+    ),
+  ] {
+    let code = format!(
+      "declare const b:boolean,z:{ty}; declare function f<T>(x:(()=>T)[]):T; function get(){{return f([{callback}])}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
 fn test_alias_keys_of_awaited_alternatives() {
   for (expression, expected) in [
     ("await (b?(async()=>1)():(async()=>2)())", "number"),
