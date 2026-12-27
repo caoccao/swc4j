@@ -26978,6 +26978,136 @@ fn test_alias_keys_of_conditional_results() {
   }
 }
 
+/// Check the external signature and the initialized local together, in both assignment directions.
+#[test]
+fn test_alias_keys_of_nested_binding_defaults() {
+  for (argument, expected) in [
+    ("([v,,]=[1])=>v", "(arg?:[number,any?])=>number"),
+    ("([v,]=[1])=>v", "(arg?:[number])=>number"),
+    ("([,v=1,,...w]=[])=>w", "(arg?:[any?,number?,any?])=>[]"),
+    ("([[v=1]=[]]=[])=>v", "(arg?:[[number?]?])=>number"),
+    ("([[v=1]]=[[]])=>v", "(arg?:[[]])=>number"),
+    (
+      "([v,...[w=[1]]]=[[1],[1]] as const)=>w",
+      "(arg?:[readonly [1],[1]])=>number[]",
+    ),
+    (
+      "([u,...[v,...w]]=[[1],[1],[1]])=>w",
+      "(arg?:[number[],[number],[number]])=>[[number]]",
+    ),
+    (
+      "([...[...v]]=[{x:1}] as const)=>v",
+      "(arg?:readonly [{readonly x:1}])=>[{readonly x:1}]",
+    ),
+    ("([v=[1]]=[] as []|[[1]])=>v", "(arg?:[]|[[1]])=>[1]"),
+    ("([v=()=>1]=[] as []|[()=>1])=>v", "(arg?:[]|[()=>1])=>()=>1"),
+    ("([v={x:1}]=[] as []|[{x:1}])=>v", "(arg?:[]|[{x:1}])=>{x:1}"),
+    ("([v=()=>1]=[()=>1 as never])=>v", "(arg?:[()=>never])=>()=>number"),
+  ] {
+    let code = format!("declare function f<T>(x:T[]):T; function get(){{return f([{argument}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  for (argument, expected) in [
+    ("({v=true}={v:true})=>({...{v}})", "{v:true}"),
+    ("({v:a=false}={v:true})=>a", "boolean"),
+    ("([v=1]=[2 as const])=>v", "number"),
+    ("([v=()=>1]=[()=>1 as number])=>v", "()=>number"),
+    ("({p:[v=1]}={p:[]})=>v", "number"),
+    ("({p:{v=1 as const}={}}={})=>v", "1"),
+    ("([...[v=[1]]]=[[1] as const])=>v", "number[]|readonly [1]"),
+    ("([...[v=1]]=[1] as const)=>v", "1"),
+    ("([,...[v=()=>1]]=[0])=>v", "()=>number"),
+    ("([v=[1]]=[[1] as const])=>{const a=v;let b=a;return {b}}", "{b:[1]}"),
+    ("([v=[1]]=[[1] as const])=>{const a=v!;return a}", "[1]"),
+    ("([v=[1]]=[] as []|[[1]|null])=>{const a=v!;return a}", "[1]"),
+    (
+      "([v=[1]]=[[1] as const])=>{const a:number[]=v;const b=a;return b}",
+      "number[]",
+    ),
+    ("([v=[1]]=[] as []|[[1]|null])=>{let a=v;a=null;return a}", "null"),
+  ] {
+    let code = format!("declare function f<T>(x:(()=>T)[]):T; function get(){{return f([{argument}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
+fn test_alias_keys_of_awaited_alternatives() {
+  for (expression, expected) in [
+    ("await (b?(async()=>1)():(async()=>2)())", "number"),
+    ("b?(async()=>1)():null", "Promise<number>|null"),
+    ("await (()=>b?(async()=>1)():null)()", "number|null"),
+    ("await (()=>b?(async()=>1)():undefined)()", "number|undefined"),
+    ("await (async()=>()=>1)()!", "()=>1"),
+    ("await (async()=>b?1:null)()!", "number|null"),
+    ("(await (async()=>b?1:null)())!", "number"),
+    ("await (b?Promise.resolve(()=>1):(async()=>()=>1)())", "()=>number"),
+    ("await (b?v:Promise.resolve(()=>1))", "()=>1"),
+  ] {
+    let code = format!(
+      "declare const b:boolean, v:Promise<()=>1>; declare function f<T>(x:T[]):T; function get(){{return f([async()=>[{expression}]])}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", &format!("()=>Promise<({expected})[]>"));
+  }
+}
+
+#[test]
+fn test_alias_keys_of_generator_promises_and_const_delegates() {
+  for (argument, expected) in [
+    (
+      "async function*(){yield (async()=>1)();return (async()=>'done')()}",
+      "AsyncGenerator<number,string,unknown>",
+    ),
+    (
+      "async function*(){yield b?(async()=>1)():null;return b?(async()=>'done')():null}",
+      "AsyncGenerator<number|null,string|null,unknown>",
+    ),
+    (
+      "function*(){yield (async()=>1)();return (async()=>'done')()}",
+      "Generator<Promise<number>,Promise<string>,unknown>",
+    ),
+    (
+      "async function*(){return yield* [(async()=>1)()]}",
+      "AsyncGenerator<number,undefined,unknown>",
+    ),
+    (
+      "function*(){return yield* [(async()=>1)()]}",
+      "Generator<Promise<number>,undefined,unknown>",
+    ),
+    (
+      "async function*(){return yield* (function*(){yield (async()=>1)();return (async()=>'done')()})()}",
+      "AsyncGenerator<number,string,unknown>",
+    ),
+    ("function*(){yield* [[1] as const]}", "Generator<[1],void,unknown>"),
+    (
+      "async function*(){yield* [[1] as const];yield [1]}",
+      "AsyncGenerator<number[],void,unknown>",
+    ),
+  ] {
+    let code = format!(
+      "declare const b:boolean; declare function f<T>(x:(()=>T)[]):T; function get(){{return f([{argument}])}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  for (argument, expected) in [
+    (
+      "function*(){return yield* [[1]] as const}",
+      "()=>Generator<readonly [1],undefined,unknown>",
+    ),
+    (
+      "async function*(){yield* [];yield* [[1]] as const}",
+      "()=>AsyncGenerator<readonly [1],void,unknown>",
+    ),
+    (
+      "function*(){yield* [[1] as const]}",
+      "()=>Generator<readonly [1],void,unknown>",
+    ),
+  ] {
+    let code = format!("declare function f<T>(x:T[]):T; function get(){{return f([{argument}])}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
 #[test]
 fn test_alias_keys_of_contextual_generators() {
   for (parameter, argument, expected) in [

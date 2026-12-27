@@ -306,6 +306,8 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     public void testAnonymousAssignmentNames() throws Exception {
         assertCommonJsResults(List.of(
                 List.of("let X:any; (X)=(()=>1); const first=X.name; (X as any)=function(){}; export = [first,X.name]", "[\"\",\"X\"]"),
+                List.of("let X:any; [(X)=()=>0]=[]; const first=X.name; ({a:(X as any)=class {}}={}); export = [first,X.name]", "[\"\",\"X\"]"),
+                List.of("let X:any; for ([(X)=function*(){}] of [[]]) {} export = X.name", "\"\""),
                 List.of("let X:any; function f(x=((X)??=function*(){})){return x.name} export = f()", "\"\"")));
     }
 
@@ -532,6 +534,11 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     public void testCommonJsConstantEnumsOfContextualResults() throws Exception {
         String prefix = "namespace N {export const enum E {A=42} export const enum G {A=7}} ";
         assertCommonJsResults(List.of(
+                List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([({v=true}={v:true})=>({v})])} export = N[null! as (ReturnType<typeof get> extends {v:true}?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([([...[v=[1]]]=[[1] as const])=>v])} export = N[null! as (number[] extends ReturnType<typeof get>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await (()=>true?(async()=>1)():null)()]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<(number|null)[]>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([async function*(){return yield* [(async()=>1)()]}])} export = N[null! as (ReturnType<typeof get> extends AsyncGenerator<number,undefined>?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([function*(){yield* [[1]] as const}])} export = N[null! as (ReturnType<typeof get> extends ()=>Generator<number[]>?'E':'G')].A", "7"),
                 List.of(prefix + "declare function f<T>(x:(()=>T)[]):T; function get(){return f([([v=1]=[1 as const])=>v])} export = N[null! as (ReturnType<typeof get> extends 1?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([async()=>[await (async()=>1)()]])} export = N[null! as (ReturnType<typeof get> extends ()=>Promise<number[]>?'E':'G')].A", "42"),
                 List.of(prefix + "declare function f<T>(x:T[]):T; function get(){return f([function*(){return yield* [()=>1]}])} export = N[null! as (ReturnType<typeof get> extends ()=>Generator<()=>1,undefined>?'E':'G')].A", "42"),

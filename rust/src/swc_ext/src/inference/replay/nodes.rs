@@ -827,6 +827,13 @@ impl Replay {
     }
   }
 
+  /// Keep the non-nullish alternatives of an asserted expression.
+  pub(super) fn non_null(&mut self, ty: NodeId) -> Option<NodeId> {
+    let mut members = self.members(ty);
+    members.retain(|ty| !self.is_nullish(*ty));
+    self.union(&members, Reduction::Literal)
+  }
+
   /// The object with the members of a list or of another such object.
   pub fn picked(&mut self, mapped: MappedNode, object: NodeId) -> Option<NodeId> {
     let (is_optional, list) = match self.nodes[object] {

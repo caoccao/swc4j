@@ -25,9 +25,9 @@ use swc_common::errors::HANDLER;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, SourceMap, Span, SyntaxContext};
 use swc_ecma_ast::{
-  AssignTarget, ComputedPropName, Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase, KeyValueProp, Lit,
-  Module, ModuleDecl, ModuleItem, ParenExpr, Program, Prop, PropName, SimpleAssignTarget, Stmt, Str,
-  TsImportEqualsDecl, TsModuleRef,
+  AssignPat, AssignTarget, ComputedPropName, Decl, ExportDecl, Expr, FunctionBody, ImportDecl, ImportPhase,
+  KeyValueProp, Lit, Module, ModuleDecl, ModuleItem, ParenExpr, Pat, Program, Prop, PropName, SimpleAssignTarget, Stmt,
+  Str, TsImportEqualsDecl, TsModuleRef,
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
@@ -261,13 +261,7 @@ impl Visit for WrittenNames {
 }
 
 /// Only parentheses around the runtime target survive erasure of a type assertion.
-fn has_target_parens(target: &AssignTarget) -> bool {
-  let mut expr = match target {
-    AssignTarget::Simple(SimpleAssignTarget::Paren(target)) => &*target.expr,
-    AssignTarget::Simple(SimpleAssignTarget::TsNonNull(target)) => &*target.expr,
-    _ => return false,
-  };
-  let mut parens = matches!(target, AssignTarget::Simple(SimpleAssignTarget::Paren(_)));
+fn has_target_parens(mut expr: &Expr, mut parens: bool) -> bool {
   loop {
     expr = match expr {
       Expr::Ident(_) => return parens,
@@ -293,23 +287,41 @@ fn has_target_parens(target: &AssignTarget) -> bool {
   }
 }
 
+fn is_anonymous(expr: &Expr) -> bool {
+  match crate::inference::skip_assertions(expr) {
+    Expr::Arrow(_) => true,
+    Expr::Fn(function) => function.ident.is_none(),
+    Expr::Class(class) => class.ident.is_none(),
+    _ => false,
+  }
+}
+
 impl VisitMut for TypeScriptSyntax {
   noop_visit_mut_type!();
 
   fn visit_mut_assign_expr(&mut self, assign: &mut swc_ecma_ast::AssignExpr) {
     self.add_writes(&assign.left);
     // Parentheses on a runtime identifier can affect the inferred name of an anonymous function or class.
-    if has_target_parens(&assign.left)
-      && match crate::inference::skip_assertions(&assign.right) {
-        Expr::Arrow(_) => true,
-        Expr::Fn(function) => function.ident.is_none(),
-        Expr::Class(class) => class.ident.is_none(),
-        _ => false,
-      }
-    {
+    let parenthesized = match &assign.left {
+      AssignTarget::Simple(SimpleAssignTarget::Paren(target)) => has_target_parens(&target.expr, true),
+      AssignTarget::Simple(SimpleAssignTarget::TsNonNull(target)) => has_target_parens(&target.expr, false),
+      _ => false,
+    };
+    if parenthesized && is_anonymous(&assign.right) {
       self.parenthesized_targets.insert(assign.span);
     }
     assign.visit_mut_children_with(self);
+  }
+
+  fn visit_mut_assign_pat(&mut self, pat: &mut AssignPat) {
+    // Only assignment patterns can have an expression as their target, including in loop heads.
+    if let Pat::Expr(target) = &*pat.left
+      && has_target_parens(target, false)
+      && is_anonymous(&pat.right)
+    {
+      self.parenthesized_targets.insert(pat.span);
+    }
+    pat.visit_mut_children_with(self);
   }
 
   fn visit_mut_export_decl(&mut self, export: &mut swc_ecma_ast::ExportDecl) {
@@ -539,6 +551,21 @@ impl VisitMut for RestoreSyntax {
         expr: Box::new(Expr::Ident(id.id.clone())),
       })
       .into();
+    }
+  }
+
+  fn visit_mut_assign_pat(&mut self, pat: &mut AssignPat) {
+    pat.visit_mut_children_with(self);
+    if self.parenthesized_targets.contains(&pat.span) {
+      let id = match &*pat.left {
+        Pat::Ident(id) => &id.id,
+        Pat::Expr(expr) if let Expr::Ident(id) = &**expr => id,
+        _ => return,
+      };
+      *pat.left = Pat::Expr(Box::new(Expr::Paren(ParenExpr {
+        span: id.span,
+        expr: Box::new(Expr::Ident(id.clone())),
+      })));
     }
   }
 

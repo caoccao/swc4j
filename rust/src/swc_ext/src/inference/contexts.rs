@@ -1308,10 +1308,17 @@ impl<'a> Symbols<'a> {
         None => Some(Type::Any),
       })
       .collect();
-    let tail = has_rest.then(|| Tail {
-      ends: vec![],
-      rest: Some(Type::Any),
-    });
+    let tail = match array.elems.last() {
+      Some(Some(Pat::Rest(rest))) => Some(Tail {
+        ends: vec![],
+        rest: if is_assignment {
+          Some(Type::Any)
+        } else {
+          self.pattern_type(block, &rest.arg, false)
+        },
+      }),
+      _ => None,
+    };
     Some(self.shape(Shape {
       tail,
       ..Shape::tuple(types)

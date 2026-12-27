@@ -1308,13 +1308,11 @@ impl<'a> Symbols<'a> {
     let mut shape = self.inference.shapes.get(scope)?.clone();
     match pattern {
       Pat::Array(array) if shape.kind == Kind::Tuple && shape.tail.is_none() => {
-        let Some(last) = array.elems.iter().rposition(|pat| matches!(pat, Some(Pat::Assign(_)))) else {
-          return Some(input);
-        };
-        if last >= MAX_ELEMENTS {
+        let fixed = array.elems.len() - usize::from(matches!(array.elems.last(), Some(Some(Pat::Rest(_)))));
+        if fixed > MAX_ELEMENTS {
           return None;
         }
-        for index in shape.names.len()..=last {
+        for index in shape.names.len()..fixed {
           let key = Atom::from(index.to_string());
           let ty = Type::optional(self.property(context, &key));
           shape.names.insert(key, Field::Known(ty));

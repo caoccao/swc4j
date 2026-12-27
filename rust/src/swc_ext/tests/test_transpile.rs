@@ -3323,6 +3323,21 @@ fn test_anonymous_assignment_targets() {
   }
 }
 
+#[test]
+fn test_anonymous_destructuring_defaults() {
+  for (target, emitted) in [("(X)", "(X)"), ("((X) as any)", "(X)"), ("(X as any)", "X"), ("X", "X")] {
+    for assignment in [
+      format!("[{target}=()=>0]=[]"),
+      format!("({{a:[{target}=function*(){{}}]}}={{a:[]}})"),
+      format!("for ({{a:{target}=class {{}}}} of [{{}}]) {{}}"),
+    ] {
+      let code = format!("let X:any; {assignment}; export {{}};");
+      let js = transpile("a.ts", MediaType::TypeScript, &code, Default::default());
+      assert!(js.contains(&format!("{emitted} = ")), "{code}\n{js}");
+    }
+  }
+}
+
 /// A computed key survives suspension and a class assignment keeps the runtime target's parentheses.
 #[test]
 fn test_constant_enums_in_class_initializers() {
