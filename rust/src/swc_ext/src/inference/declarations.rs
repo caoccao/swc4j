@@ -1231,6 +1231,8 @@ pub(crate) struct Inference<'a> {
   /// The bodies of the functions whose results TypeScript needed to compare them with other ones, and what the first of these
   /// functions returns. Their places do not tell anything else about the results.
   pub(super) compared_functions: HashMap<usize, Option<Type>>,
+  /// The results of functions that return a literal with parts, whose type also depends on that moment.
+  pub(super) settled_results: HashMap<usize, Type>,
   /// The overloads that calls use, by the addresses of the called functions.
   pub(super) selected_functions: HashMap<usize, usize>,
   /// The addresses of the functions in the calls whose signatures are not known yet.
@@ -1375,6 +1377,17 @@ impl<'a> Inference<'a> {
   /// can have read the function before.
   pub(super) fn decide_result(&mut self, address: usize, result: Option<Type>) {
     self.compared_functions.insert(address, result);
+    if let Some(function) = self.function_indices.get(&address)
+      && !self.unfinished_functions.contains(function)
+      && self.functions[*function].result.take().is_some()
+    {
+      self.common_types.clear();
+    }
+  }
+
+  /// Remember the result of a function whose place decided about more than one literal.
+  pub(super) fn settle_result(&mut self, address: usize, result: Type) {
+    self.settled_results.insert(address, result);
     if let Some(function) = self.function_indices.get(&address)
       && !self.unfinished_functions.contains(function)
       && self.functions[*function].result.take().is_some()
@@ -3835,7 +3848,10 @@ impl<'a> Symbols<'a> {
         let ty = symbols.own_return_type(function)?;
         symbols.with_arguments(&ty, block)
       }
-      (None, Some(body)) => symbols.returned_type(block, body),
+      (None, Some(body)) => match symbols.inference.settled_results.get(&body.address()) {
+        Some(ty) => Some(ty.clone()),
+        None => symbols.returned_type(block, body),
+      },
       (None, None) => Some(Type::Any),
     });
     self.inference.unfinished_functions.pop();

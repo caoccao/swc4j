@@ -19,17 +19,18 @@
 
 use swc_ecma_ast::*;
 
-use super::literals::{ArgumentFunction, ArgumentLiteral, LiteralKind};
+use super::literals::{ArgumentFunction, ArgumentLiteral, LiteralKind, Returned};
 use super::matching::Inferred;
 use super::nodes::{MappedKeys, MappedNode, Node, NodeId, Reduction, Replay, ReplayParameter, Step, TupleElement};
 use super::relations::Relation;
 use crate::inference::annotations::{key_operand, without_parens};
 use crate::inference::declarations::{Field, FunctionBody, Kind, Names, Shape};
+use crate::inference::flow::address;
 use crate::inference::lists::{Element, ElementKind, Part};
 use crate::inference::types::Type;
 use crate::symbols::Symbols;
 
-/// How many parts an argument of a replay can have.
+/// How many parts the arguments of a replay can have.
 const MAX_LITERALS: usize = 100;
 
 /// The type of the parameter in one of the functions that a call belongs to.
@@ -41,24 +42,33 @@ pub(in crate::inference) struct ReplayPlace<'a> {
   pub scope: usize,
 }
 
-/// A call with one argument that tells the type parameters.
+/// An argument, and its places in the functions that a call belongs to.
+pub(in crate::inference) struct ReplayArgument<'a> {
+  pub expr: &'a Expr,
+  pub places: Vec<ReplayPlace<'a>>,
+}
+
+/// A call whose arguments tell the type parameters.
 pub(in crate::inference) struct ReplayCall<'a> {
-  pub argument: &'a Expr,
+  pub arguments: Vec<ReplayArgument<'a>>,
   /// The scope of the code with the call.
   pub block: usize,
-  /// The type parameters in the place of the argument.
+  /// Whether the result can be the first type parameter itself, which keeps the literal types of the arguments.
+  pub is_result: bool,
+  /// The type parameters in the places of the arguments.
   pub params: Vec<&'a TsTypeParam>,
-  pub places: Vec<ReplayPlace<'a>>,
   /// The scope in which they stand for themselves.
   pub scope: usize,
 }
 
 impl<'a> Symbols<'a> {
-  /// The type argument for the first type parameter of a call with a list as its argument. Another one can only have its keys.
+  /// The type argument for the first type parameter of a call with a literal as its argument. Another one can only have its keys.
   /// There is no result if the replay does not know enough about the call. This also decides about the results of the functions
-  /// in the argument.
+  /// in the arguments.
   pub(in crate::inference) fn replay_call(&mut self, call: &ReplayCall<'a>) -> Option<Type> {
     let mut replay = Replay::default();
+    // TypeScript has this type before all other ones, which decides about the order of a union.
+    replay.add(Node::Skipped);
     let names: Vec<_> = call.params.iter().map(|param| param.name.to_id()).collect();
     for param in &call.params {
       let constraint = match param.constraint.as_deref() {
@@ -68,6 +78,7 @@ impl<'a> Symbols<'a> {
       replay.params.push(ReplayParameter {
         constraint,
         is_const: param.is_const,
+        is_result: call.is_result && replay.params.is_empty(),
       });
       replay.inferred.push(Inferred::default());
     }
@@ -78,47 +89,54 @@ impl<'a> Symbols<'a> {
     if !matches!(others.as_slice(), [] | [_]) || others.iter().any(|constraint| *constraint != Some(keys)) {
       return None;
     }
-    let mut combined: Option<NodeId> = None;
-    for place in &call.places {
-      self.replay_parts(&place.names, place.scope, place.annotation, &mut replay)?;
-      let ty = self.replay_type(&place.names, place.scope, place.annotation, &mut replay)?;
-      // TypeScript combines two functions at a time.
-      combined = Some(match combined {
-        Some(known) => replay.intersection(&[known, ty])?,
-        None => ty,
-      });
+    let mut roots = vec![];
+    for argument in &call.arguments {
+      let mut combined: Option<NodeId> = None;
+      for place in &argument.places {
+        self.replay_parts(&place.names, place.scope, place.annotation, &mut replay)?;
+        let ty = self.replay_type(&place.names, place.scope, place.annotation, &mut replay)?;
+        // TypeScript combines two functions at a time.
+        combined = Some(match combined {
+          Some(known) => replay.intersection(&[known, ty])?,
+          None => ty,
+        });
+      }
+      replay.places.push(combined?);
     }
-    replay.place = combined?;
-    if !replay.is_generic(replay.place) {
+    for argument in 0..call.arguments.len() {
+      // A place such as `T | unknown` says nothing about the type parameters.
+      if replay.is_generic(replay.places[argument]) {
+        let expr = call.arguments[argument].expr;
+        roots.push(self.replay_literal(call, argument, expr, None, &mut replay)?);
+      }
+    }
+    if roots.is_empty() {
       return None;
     }
-    self.replay_literal(call.block, call.argument, None, &mut replay)?;
-    let place = replay.place;
-    let source = replay.create(0)?;
-    replay.step = Step::Compare;
-    replay.match_argument(source, place)?;
-    let ty = replay.type_argument(0)?;
-    if replay.inferred[0].candidates.is_empty() && call.params[0].default.is_some() {
-      return None;
+    let has_default = call.params[0].default.is_some();
+    if roots.iter().any(|root| replay.has_method(*root)) {
+      // TypeScript looks at the call without the methods first.
+      let places = replay.places.clone();
+      replay.skips_methods = true;
+      replay.resolve_call(&roots, has_default)?;
+      replay.skips_methods = false;
+      replay.places = places;
     }
-    // Now TypeScript checks the argument with the type arguments.
-    let keys = replay.add(Node::Keys(ty));
-    replay.place = replay.instantiate(place, &[ty, keys])?;
-    replay.step = Step::Create;
-    let source = replay.create(0)?;
-    replay.step = Step::Compare;
-    if !replay.is_related(source, replay.place, Relation::Assignable)? {
-      // The program is not valid.
-      return None;
-    }
+    let ty = replay.resolve_call(&roots, has_default)?;
     replay.step = Step::Finish;
     for index in 0..replay.functions.len() {
       replay.ask(index)?;
     }
-    let ty = self.replayed_type(call.block, call.argument, &replay, ty)?;
+    let ty = self.replayed_type(call, &replay, ty)?;
     for function in &replay.functions {
-      let value = match &replay.nodes[function.value] {
-        Node::Plain(value) if function.result == Some(function.value) => Some(value.clone()),
+      let Returned::Value(value) = function.returned else {
+        let result = self.replayed_type(call, &replay, function.result?)?;
+        self.inference.unclear_functions.remove(&function.address);
+        self.inference.settle_result(function.address, result);
+        continue;
+      };
+      let value = match &replay.nodes[value] {
+        Node::Plain(ty) if function.result == Some(value) => Some(ty.clone()),
         _ => None,
       };
       self.inference.unclear_functions.remove(&function.address);
@@ -232,9 +250,13 @@ impl<'a> Symbols<'a> {
         ..
       }) => {
         let list = self.replay_type(names, scope, type_ann, replay)?;
-        readonly_list(replay, list)
+        replay.with_readonly(list, true)
       }
       TsType::TsTypeLit(ty) if !ty.members.is_empty() => {
+        let key = (address(ty), scope);
+        if let Some(known) = replay.parts.get(&key) {
+          return Some(*known);
+        }
         let mut props = vec![];
         for member in &ty.members {
           let TsTypeElement::TsPropertySignature(prop) = member else {
@@ -247,7 +269,9 @@ impl<'a> Symbols<'a> {
           let ty = self.replay_type(names, scope, &prop.type_ann.as_ref()?.type_ann, replay)?;
           props.push((name.sym.clone(), ty));
         }
-        Some(replay.object(props, false, false))
+        let object = replay.object(props, false, false);
+        replay.parts.insert(key, object);
+        Some(object)
       }
       TsType::TsTypeRef(reference) => self.replay_reference(names, scope, annotation, reference, replay),
       TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(ty)) => {
@@ -316,9 +340,8 @@ impl<'a> Symbols<'a> {
       ("NoInfer", [ty]) => {
         let ty = self.replay_type(names, scope, ty, replay)?;
         match replay.nodes[ty] {
-          Node::Mapped(_) | Node::Parameter(_) => Some(replay.add(Node::NoInfer(ty))),
           Node::NoInfer(_) => Some(ty),
-          _ => None,
+          _ => Some(replay.no_infer(ty)),
         }
       }
       ("Partial" | "Readonly" | "Required", [object]) => {
@@ -391,7 +414,7 @@ impl<'a> Symbols<'a> {
     let plain = self.without_barrier(ty.clone());
     if plain != *ty {
       let inner = self.replay_known_type(names, &plain, replay)?;
-      return matches!(replay.nodes[inner], Node::Parameter(_)).then(|| replay.add(Node::NoInfer(inner)));
+      return Some(replay.no_infer(inner));
     }
     if ty.is_never() {
       return Some(replay.add(Node::Never));
@@ -450,20 +473,23 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// Read the parts of the argument.
+  /// Read the parts of an argument.
   fn replay_literal(
     &mut self,
-    block: usize,
+    call: &ReplayCall<'a>,
+    argument: usize,
     expr: &'a Expr,
     parent: Option<(usize, usize)>,
     replay: &mut Replay,
   ) -> Option<usize> {
+    let block = call.block;
     let index = replay.literals.len();
     if index >= MAX_LITERALS {
       return None;
     }
     let unknown = replay.add(Node::Unknown);
     replay.literals.push(ArgumentLiteral {
+      argument,
       kind: LiteralKind::Value(unknown),
       parent,
     });
@@ -474,25 +500,44 @@ impl<'a> Symbols<'a> {
           let Some(ExprOrSpread { spread: None, expr }) = element else {
             return None;
           };
-          elements.push(self.replay_literal(block, expr, Some((index, position)), replay)?);
+          elements.push(self.replay_literal(call, argument, expr, Some((index, position)), replay)?);
         }
         if elements.is_empty() {
           return None;
         }
         LiteralKind::Array(elements)
       }
-      Expr::Object(object) if parent.is_some() => {
+      Expr::Object(object) => {
         let mut props = vec![];
         for (position, prop) in object.props.iter().enumerate() {
           let PropOrSpread::Prop(prop) = prop else { return None };
-          let Prop::KeyValue(pair) = &**prop else { return None };
-          let Names::Known(name) = self.object_key(block, &pair.key) else {
+          let key = match &**prop {
+            Prop::KeyValue(pair) => &pair.key,
+            Prop::Method(method) => &method.key,
+            _ => return None,
+          };
+          let Names::Known(name) = self.object_key(block, key) else {
             return None;
           };
           if props.iter().any(|(other, _)| *other == name) {
             return None;
           }
-          let value = self.replay_literal(block, &pair.value, Some((index, position)), replay)?;
+          let parent = Some((index, position));
+          let value = match &**prop {
+            Prop::KeyValue(pair) => self.replay_literal(call, argument, &pair.value, parent, replay)?,
+            Prop::Method(method) => {
+              let literal = replay.literals.len();
+              replay.literals.push(ArgumentLiteral {
+                argument,
+                kind: LiteralKind::Value(unknown),
+                parent,
+              });
+              let body = FunctionBody::Function(&method.function);
+              replay.literals[literal].kind = self.replay_function(call, body, literal, replay)?;
+              literal
+            }
+            _ => return None,
+          };
           props.push((name, value));
         }
         if props.is_empty() {
@@ -500,35 +545,10 @@ impl<'a> Symbols<'a> {
         }
         LiteralKind::Object(props)
       }
-      Expr::Arrow(arrow) => {
-        let ArrowFunctionBody::Expr(value) = &*arrow.body else {
-          return None;
-        };
-        if arrow.is_generator || !arrow.params.is_empty() || arrow.type_params.is_some() || arrow.return_type.is_some()
-        {
-          return None;
-        }
-        let address = FunctionBody::Arrow(arrow).address();
-        // The place of an async function has a promise, which says nothing about the literal.
-        let value = match self.replay_value(block, value, replay) {
-          Some(value) if !arrow.is_async => value,
-          Some(_) => replay.add(Node::Opaque(address)),
-          None if is_closed(value) => replay.add(Node::Opaque(address)),
-          None => return None,
-        };
-        let result = match self.inference.compared_functions.get(&address) {
-          Some(_) if self.inference.unclear_functions.contains(&address) => return None,
-          Some(Some(place)) => {
-            let is_kept = matches!(&replay.nodes[value], Node::Plain(ty) if *ty == place.clone().fix());
-            Some(if is_kept { value } else { return None })
-          }
-          Some(None) => Some(replay.placed_literal(value, None)?),
-          None => None,
-        };
-        replay
-          .functions
-          .push(ArgumentFunction::new(address, index, value, result));
-        LiteralKind::Function(replay.functions.len() - 1)
+      Expr::Arrow(arrow) => self.replay_function(call, FunctionBody::Arrow(arrow), index, replay)?,
+      Expr::Fn(function) if function.ident.is_none() => {
+        let body = FunctionBody::Function(&function.function);
+        self.replay_function(call, body, index, replay)?
       }
       expr => LiteralKind::Value(self.replay_value(block, expr, replay)?),
     };
@@ -536,10 +556,69 @@ impl<'a> Symbols<'a> {
     Some(index)
   }
 
+  /// Read a function of an argument that returns a single value.
+  fn replay_function(
+    &mut self,
+    call: &ReplayCall<'a>,
+    body: FunctionBody<'a>,
+    literal: usize,
+    replay: &mut Replay,
+  ) -> Option<LiteralKind> {
+    let value = returned_value(body)?;
+    if body.is_generator() || body.type_params().is_some() || body.return_type().is_some() || body.receiver().is_some()
+    {
+      return None;
+    }
+    let mut params = vec![];
+    let mut required = 0;
+    for param in body.params() {
+      // Without a type, a parameter gets one from the place.
+      let Pat::Ident(id) = param else { return None };
+      let ty = self.type_of(call.block, &id.type_ann.as_ref()?.type_ann)?;
+      params.push(self.replay_known_type(&[], &ty, replay)?);
+      if !id.optional {
+        required = params.len();
+      }
+    }
+    let address = body.address();
+    let argument = replay.literals[literal].argument;
+    // The place of an async function has a promise, which says nothing about the literal.
+    let returned = match self.replay_value(call.block, value, replay) {
+      Some(value) if !body.is_async() => Returned::Value(value),
+      Some(_) => Returned::Value(replay.add(Node::Opaque(address))),
+      None if body.is_async() => {
+        if !is_closed(value) {
+          return None;
+        }
+        Returned::Value(replay.add(Node::Opaque(address)))
+      }
+      None => Returned::Part(self.replay_literal(call, argument, value, Some((literal, 0)), replay)?),
+    };
+    let known = self.inference.compared_functions.get(&address).cloned();
+    let result = match (known, returned) {
+      (Some(_), _) if self.inference.unclear_functions.contains(&address) => return None,
+      (Some(Some(place)), Returned::Value(value)) => {
+        let is_kept = matches!(&replay.nodes[value], Node::Plain(ty) if *ty == place.clone().fix());
+        Some(if is_kept { value } else { return None })
+      }
+      (Some(None), Returned::Value(value)) => Some(replay.placed_literal(value, None)?),
+      // Something else has already looked at the place.
+      (Some(_), Returned::Part(_)) => return None,
+      (None, _) => None,
+    };
+    let mut function = ArgumentFunction::new(address, literal, returned, result);
+    function.is_method = matches!(body, FunctionBody::Function(_));
+    function.params = params;
+    function.required = required;
+    replay.functions.push(function);
+    Some(LiteralKind::Function(replay.functions.len() - 1))
+  }
+
   /// The type of a value that has the same one in each place, except that a literal can widen.
   fn replay_value(&mut self, block: usize, expr: &'a Expr, replay: &mut Replay) -> Option<NodeId> {
     let is_literal = match expr.unwrap_parens() {
       Expr::Lit(Lit::BigInt(_) | Lit::Bool(_) | Lit::Num(_) | Lit::Str(_)) => true,
+      Expr::Tpl(template) => template.exprs.is_empty(),
       Expr::Unary(UnaryExpr {
         op: UnaryOp::Minus,
         arg,
@@ -558,29 +637,34 @@ impl<'a> Symbols<'a> {
   }
 
   /// The type of the engine for the result of a replay.
-  fn replayed_type(&mut self, block: usize, argument: &'a Expr, replay: &Replay, id: NodeId) -> Option<Type> {
+  fn replayed_type(&mut self, call: &ReplayCall<'a>, replay: &Replay, id: NodeId) -> Option<Type> {
     self.inference.spend()?;
     match &replay.nodes[id] {
       Node::Any => Some(Type::Any),
       Node::Array {
         element, is_readonly, ..
       } => {
-        let element = self.replayed_type(block, argument, replay, *element)?;
+        let element = self.replayed_type(call, replay, *element)?;
         let list = self.shape(Shape::array(Some(element)));
         self.with_mutability(list, !is_readonly)
       }
       Node::Empty | Node::Hollow(_) => Some(self.shape(Shape::object())),
       Node::Function(index) => {
-        let body = function_body(argument, replay.functions[*index].address)?;
-        Some(Type::Function(self.inference.add_function(block, body)))
+        let address = replay.functions[*index].address;
+        let mut arguments = call.arguments.iter();
+        let body = arguments.find_map(|argument| function_body(argument.expr, address))?;
+        Some(Type::Function(self.inference.add_function(call.block, body)))
       }
       Node::Never => Some(Type::never()),
       Node::NonPrimitive => Some(Type::NonPrimitive),
       Node::Object(index) => {
         let object = &replay.objects[*index];
+        if object.is_partial {
+          return None;
+        }
         let mut shape = Shape::object();
         for (name, ty) in &object.props {
-          let ty = self.replayed_type(block, argument, replay, *ty)?;
+          let ty = self.replayed_type(call, replay, *ty)?;
           shape.names.insert(name.clone(), Field::Known(Some(ty)));
           if object.is_readonly {
             shape.readonly.insert(name.clone());
@@ -600,13 +684,13 @@ impl<'a> Symbols<'a> {
             TupleElement { is_optional: true, .. } => ElementKind::Optional,
             _ => ElementKind::Required,
           };
-          let ty = self.replayed_type(block, argument, replay, element.ty)?;
+          let ty = self.replayed_type(call, replay, element.ty)?;
           parts.push(Part::Element(Element::new(kind, Some(ty))));
         }
         self.tuple(parts, *is_readonly)
       }
       Node::Union(types) => {
-        let types = types.iter().map(|ty| self.replayed_type(block, argument, replay, *ty));
+        let types = types.iter().map(|ty| self.replayed_type(call, replay, *ty));
         let types: Vec<_> = types.collect::<Option<_>>()?;
         Type::union(types.into_iter().map(Some))
       }
@@ -634,17 +718,41 @@ fn is_closed(expr: &Expr) -> bool {
   }
 }
 
+/// The only value that a function returns.
+fn returned_value(body: FunctionBody<'_>) -> Option<&Expr> {
+  let stmts = match body {
+    FunctionBody::Arrow(arrow) => match &*arrow.body {
+      ArrowFunctionBody::Expr(value) => return Some(value),
+      ArrowFunctionBody::FunctionBody(body) => &body.stmts,
+    },
+    FunctionBody::Constructor(_) => return None,
+    FunctionBody::Function(function) => &function.body.as_ref()?.stmts,
+  };
+  match stmts.as_slice() {
+    [Stmt::Return(ReturnStmt { arg, .. })] => arg.as_deref(),
+    _ => None,
+  }
+}
+
 /// The function with this address in a literal.
 fn function_body(expr: &Expr, address: usize) -> Option<FunctionBody<'_>> {
+  let own = match expr.unwrap_parens() {
+    Expr::Arrow(arrow) => Some(FunctionBody::Arrow(arrow)),
+    Expr::Fn(function) => Some(FunctionBody::Function(&function.function)),
+    _ => None,
+  };
+  if let Some(body) = own {
+    return function_in(body, address);
+  }
   match expr.unwrap_parens() {
     Expr::Array(array) => {
       let mut elements = array.elems.iter().flatten();
       elements.find_map(|element| function_body(&element.expr, address))
     }
-    Expr::Arrow(arrow) => Some(FunctionBody::Arrow(arrow)).filter(|body| body.address() == address),
     Expr::Object(object) => object.props.iter().find_map(|prop| match prop {
       PropOrSpread::Prop(prop) => match &**prop {
         Prop::KeyValue(pair) => function_body(&pair.value, address),
+        Prop::Method(method) => function_in(FunctionBody::Function(&method.function), address),
         _ => None,
       },
       PropOrSpread::Spread(_) => None,
@@ -653,32 +761,68 @@ fn function_body(expr: &Expr, address: usize) -> Option<FunctionBody<'_>> {
   }
 }
 
-fn readonly_list(replay: &mut Replay, list: NodeId) -> Option<NodeId> {
-  match replay.nodes[list].clone() {
-    Node::Array { element, .. } => Some(replay.array(element, true)),
-    Node::Tuple { elements, .. } => Some(replay.add(Node::Tuple {
-      elements,
-      is_literal: false,
-      is_readonly: true,
-    })),
-    _ => None,
+/// This function, or one in the value that it returns.
+fn function_in(body: FunctionBody<'_>, address: usize) -> Option<FunctionBody<'_>> {
+  if body.address() == address {
+    return Some(body);
   }
+  function_body(returned_value(body)?, address)
 }
 
 impl Replay {
+  /// The type argument of the first type parameter for the arguments with these literals. The places have it afterwards.
+  fn resolve_call(&mut self, roots: &[usize], has_default: bool) -> Option<NodeId> {
+    for root in roots {
+      let argument = self.literals[*root].argument;
+      self.step = Step::Create(argument);
+      let source = self.create(*root)?;
+      self.step = Step::Compare;
+      self.match_argument(source, self.places[argument])?;
+    }
+    let ty = self.type_argument(0)?;
+    if self.inferred[0].candidates.is_empty() && has_default {
+      return None;
+    }
+    // Now TypeScript checks the arguments with the type arguments.
+    let keys = self.add(Node::Keys(ty));
+    for argument in 0..self.places.len() {
+      self.places[argument] = self.instantiate(self.places[argument], &[ty, keys])?;
+    }
+    let inferred = std::mem::take(&mut self.inferred);
+    for root in roots {
+      let argument = self.literals[*root].argument;
+      self.step = Step::Create(argument);
+      let source = self.create(*root)?;
+      self.step = Step::Compare;
+      if !self.is_related(source, self.places[argument], Relation::Assignable)? {
+        // The program is not valid.
+        return None;
+      }
+    }
+    self.inferred = inferred;
+    Some(ty)
+  }
+
   fn map_object(
     &mut self,
     object: NodeId,
     keys: MappedKeys,
     (optional, readonly): (Option<bool>, Option<bool>),
   ) -> Option<NodeId> {
+    let mapped = MappedNode {
+      keys,
+      object,
+      optional,
+      readonly,
+    };
     match self.nodes[object] {
-      Node::Mapped(_) | Node::NoInfer(_) | Node::Parameter(_) => Some(self.add(Node::Mapped(MappedNode {
-        keys,
-        object,
-        optional,
-        readonly,
-      }))),
+      Node::NoInfer(inner) if self.is_list(inner) => self.picked(mapped, inner),
+      // A mapped type for a list is a list.
+      Node::Array { .. } | Node::Tuple { .. } if keys == MappedKeys::All => self.mapped(mapped, &[]),
+      Node::Mapped(_) | Node::Parameter(_) => Some(self.add(Node::Mapped(mapped))),
+      Node::NoInfer(inner) if matches!(self.nodes[inner], Node::Mapped(_) | Node::Parameter(_)) => {
+        Some(self.add(Node::Mapped(mapped)))
+      }
       _ => None,
     }
   }

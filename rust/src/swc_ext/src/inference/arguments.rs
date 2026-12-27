@@ -34,7 +34,7 @@ use super::declarations::{
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
 use super::relations::any;
-use super::replay::{ReplayCall, ReplayPlace};
+use super::replay::{ReplayArgument, ReplayCall, ReplayPlace};
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -346,90 +346,73 @@ impl<'a> Symbols<'a> {
     let places = self.argument_places(call);
     let used: Vec<_> = places
       .iter()
-      .map(|place| used_names(place.annotation, &call.names))
+      .map(|place| {
+        let mut names = used_names(place.annotation, &call.names);
+        // The keys belong to the object of the same mapped type.
+        names.sort_by_key(|name| call.names.iter().position(|other| other == name));
+        names.dedup();
+        names
+      })
       .collect();
     let mut args = vec![];
-    for (position, place) in places.iter().enumerate() {
-      let mut names = used[position].clone();
-      // The keys belong to the object of the same mapped type.
-      names.sort_by_key(|name| call.names.iter().position(|other| other == name));
-      names.dedup();
-      let mut others = used.iter().enumerate().filter(|(other, _)| *other != position);
-      if !others.any(|(_, others)| names.iter().any(|name| others.contains(name))) {
-        args.extend(self.replayed_argument(call, place, &names).into_iter().flatten());
+    let mut is_done = vec![false; places.len()];
+    for position in 0..places.len() {
+      if is_done[position] {
+        continue;
       }
+      let names = &used[position];
+      let is_linked = |others: &Vec<Id>| names.iter().any(|name| others.contains(name));
+      let linked: Vec<_> = (0..places.len()).filter(|other| is_linked(&used[*other])).collect();
+      let mut group = vec![];
+      for other in linked {
+        is_done[other] = true;
+        group.push(places[other]);
+        if used[other] != *names {
+          // They tell more about one of the type parameters.
+          group.clear();
+          break;
+        }
+      }
+      args.extend(self.replayed_group(call, &group, names).into_iter().flatten());
     }
     args.sort_by_key(|(index, _)| *index);
     args
   }
 
-  fn replayed_argument(
+  /// The type arguments that follow from these places, which have the same type parameters.
+  fn replayed_group(
     &mut self,
     call: &CallInference<'_, 'a>,
-    place: &ArgumentPlace<'a>,
+    group: &[ArgumentPlace<'a>],
     names: &[Id],
   ) -> Option<Vec<(usize, Option<Type>)>> {
-    let param = &call.signature.params[place.param];
-    if place.is_list || param.is_optional {
-      return None;
-    }
-    let Some(Argument::Expr(expr)) = call.arg(place.index) else {
-      return None;
-    };
-    if !expr.unwrap_parens().is_array() {
-      return None;
-    }
     let indexes = names
       .iter()
       .map(|name| call.names.iter().position(|other| other == name));
     let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
-    let mut places = vec![];
-    if call.signature.parts.is_empty() || call.signature.is_matched {
-      places.push(ReplayPlace {
-        annotation: place.annotation,
-        names: names.to_vec(),
-        scope: call.own_scope,
-      });
-    } else {
-      for function in call.signature.parts.clone() {
-        let signature = self.inference.functions[function].clone();
-        let rest = signature.params.last().filter(|param| param.is_rest);
-        let Some(param) = signature.params.get(place.index).or(rest) else {
-          // This function says nothing about the argument.
-          continue;
-        };
-        if param.is_optional {
-          return None;
-        }
-        let (names, scope) = match signature.type_params {
-          Some(params) => {
-            let names = indexes
-              .iter()
-              .map(|index| Some(params.params.get(*index)?.name.to_id()));
-            let names = names.collect::<Option<_>>()?;
-            (names, self.parameter_scope(signature.block, params))
-          }
-          None => (vec![], signature.block),
-        };
-        let scope = self.parameter_block(&signature, scope);
-        let annotation = if param.is_rest {
-          self.element_annotation(scope, param.annotation?)?
-        } else {
-          param.annotation?
-        };
-        places.push(ReplayPlace {
-          annotation,
-          names,
-          scope,
-        });
+    let mut arguments = vec![];
+    for place in group {
+      let Some(Argument::Expr(expr)) = call.arg(place.index) else {
+        return None;
+      };
+      if place.is_list || call.signature.params[place.param].is_optional {
+        return None;
       }
+      arguments.push(ReplayArgument {
+        expr,
+        places: self.replay_places(call, place, names, &indexes)?,
+      });
+    }
+    // The other rules know the types of values without any parts.
+    if !arguments.iter().any(|argument| has_list(argument.expr)) {
+      return None;
     }
     let params: Vec<_> = indexes.iter().map(|index| &call.type_params.params[*index]).collect();
     let ty = self.replay_call(&ReplayCall {
-      argument: expr,
+      arguments,
       block: call.site.block,
+      is_result: call.params[*indexes.first()?].is_result,
       params: params.clone(),
-      places,
       scope: call.own_scope,
     })?;
     let mut args = vec![(indexes[0], Some(ty.clone()))];
@@ -440,6 +423,99 @@ impl<'a> Symbols<'a> {
       args.push((*index, self.type_of(scope, param.constraint.as_deref()?)));
     }
     Some(args)
+  }
+
+  /// The number of parameters that a combined signature has, and whether it has a rest parameter.
+  fn combined_length(&self, functions: &[usize]) -> (usize, bool) {
+    let lengths = functions.iter().map(|function| {
+      let params = &self.inference.functions[*function].params;
+      (params.len(), params.last().is_some_and(|param| param.is_rest))
+    });
+    let combined = lengths.reduce(|left, right| {
+      let longest = if left.0 >= right.0 { left } else { right };
+      let has_rest = left.1 || right.1;
+      (longest.0 + usize::from(has_rest && !longest.1), has_rest)
+    });
+    combined.unwrap_or_default()
+  }
+
+  /// The functions with a parameter for an argument, and its position. TypeScript combines two signatures at a time. The last
+  /// parameter of the longer one takes all other arguments if it is a rest parameter, also with the type that the other
+  /// signature has at this position.
+  fn combined_positions(&self, functions: &[usize], index: usize) -> Vec<(usize, usize)> {
+    let Some((last, others)) = functions.split_last() else {
+      return vec![];
+    };
+    if others.is_empty() {
+      return vec![(*last, index)];
+    }
+    let (left, right) = (self.combined_length(others), self.combined_length(&[*last]));
+    let longest = if left.0 >= right.0 { left } else { right };
+    let has_rest = left.1 || right.1;
+    if has_rest && !longest.1 && index >= longest.0 {
+      // Only the shorter one has a parameter for it.
+      return if left.0 >= right.0 {
+        vec![(*last, longest.0)]
+      } else {
+        self.combined_positions(others, longest.0)
+      };
+    }
+    let index = if longest.1 { index.min(longest.0 - 1) } else { index };
+    let mut positions = self.combined_positions(others, index);
+    positions.push((*last, index));
+    positions
+  }
+
+  /// The places of an argument in the functions that a call belongs to.
+  fn replay_places(
+    &mut self,
+    call: &CallInference<'_, 'a>,
+    place: &ArgumentPlace<'a>,
+    names: &[Id],
+    indexes: &[usize],
+  ) -> Option<Vec<ReplayPlace<'a>>> {
+    let mut places = vec![];
+    if call.signature.parts.is_empty() || call.signature.is_matched {
+      places.push(ReplayPlace {
+        annotation: place.annotation,
+        names: names.to_vec(),
+        scope: call.own_scope,
+      });
+      return Some(places);
+    }
+    for (function, index) in self.combined_positions(&call.signature.parts, place.index) {
+      let signature = self.inference.functions[function].clone();
+      let rest = signature.params.last().filter(|param| param.is_rest);
+      let Some(param) = signature.params.get(index).or(rest) else {
+        // This function says nothing about the argument.
+        continue;
+      };
+      if param.is_optional {
+        return None;
+      }
+      let (names, scope) = match signature.type_params {
+        Some(params) => {
+          let names = indexes
+            .iter()
+            .map(|index| Some(params.params.get(*index)?.name.to_id()));
+          let names = names.collect::<Option<_>>()?;
+          (names, self.parameter_scope(signature.block, params))
+        }
+        None => (vec![], signature.block),
+      };
+      let scope = self.parameter_block(&signature, scope);
+      let annotation = if param.is_rest {
+        self.element_annotation(scope, param.annotation?)?
+      } else {
+        param.annotation?
+      };
+      places.push(ReplayPlace {
+        annotation,
+        names,
+        scope,
+      });
+    }
+    Some(places)
   }
 
   /// The type arguments that the arguments so far tell. The given names are fixed now.
@@ -2021,6 +2097,25 @@ impl Visit for Calls {
 
   fn visit_opt_call(&mut self, _: &OptCall) {
     self.0 = true;
+  }
+}
+
+/// Whether a literal has a list, or a function in another part of it.
+fn has_list(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Array(_) => true,
+    Expr::Arrow(arrow) => match &*arrow.body {
+      ArrowFunctionBody::Expr(value) => has_list(value) || is_function(value),
+      ArrowFunctionBody::FunctionBody(_) => false,
+    },
+    Expr::Object(object) => object.props.iter().any(|prop| match prop {
+      PropOrSpread::Prop(prop) => match &**prop {
+        Prop::KeyValue(pair) => has_list(&pair.value) || is_function(&pair.value),
+        prop => prop.is_method(),
+      },
+      PropOrSpread::Spread(_) => false,
+    }),
+    _ => false,
   }
 }
 

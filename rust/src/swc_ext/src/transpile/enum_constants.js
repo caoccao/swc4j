@@ -1,6 +1,6 @@
 // The functions that the output needs to read constant enums of objects without a known type. Each file gets its own names for
 // them. Other code can change or remove each function of the engine, or run code of its own when something reads it. So this
-// file has no global name, and it only asks for such a function where the syntax of the language is not enough.
+// file has no global name, and it uses the syntax of the language instead of such a function.
 //
 // A constructor can return any object, which is `this` in the class that extends it. This gives a function or a private field
 // an object without `call()` or a property.
@@ -45,14 +45,26 @@ var _constants = class Table extends class {
   }
 };
 
+// The optional call that is about to read its method. A getter can start other ones, which are done before it ends.
+var _call;
+
 // The object in the middle of an optional chain, which the next expression takes at once.
 var _link;
+
+// The object without a method, for a call of `(o?.m)()`.
+var _none = { __proto__: null };
 
 // Adds enums to a namespace, which other scripts can extend.
 function _addEnums(object, enums) {
   let known = _constants.get(object);
   if (!known) _constants.set(object, known = { __proto__: null });
   for (const name in enums) known[name] = { __proto__: null, ...known[name], ...enums[name] };
+}
+
+// Runs before the first argument of a call, so only if the method exists.
+function _called() {
+  _call.isCalled = true;
+  _call = _call.outer;
 }
 
 // Returns the enum `name` of the namespace `object` if it has the constant `member`, or the property of the object. The
@@ -92,30 +104,9 @@ function _hold(object) {
 }
 
 // Adds the enums of the base class to a class, and its own ones.
-function _inheritEnums(object, enums) {
-  if (!_constants.get(object)) {
-    let base;
-    try {
-      const { getPrototypeOf } = {}.constructor;
-      base = getPrototypeOf(object);
-    } catch {
-      // The class can have a property with the name `__proto__`.
-      try {
-        new class extends class {
-          constructor() {
-            return object;
-          }
-        } {
-          constructor() {
-            super();
-            base = super.__proto__;
-          }
-        }();
-      } catch {}
-    }
-    const known = _constants.get(base);
-    if (known) _constants.set(object, { __proto__: known });
-  }
+function _inheritEnums(object, base, enums) {
+  const known = _constants.get(base);
+  if (known && !_constants.get(object)) _constants.set(object, { __proto__: known });
   if (enums) _addEnums(object, enums);
 }
 
@@ -126,12 +117,54 @@ function _isMissing(object) {
   return false;
 }
 
+// Whether the object has no such method. Otherwise it calls the method without arguments, and `_take()` returns the result.
+// `run` gets the method or calls it. The key can be code that runs only once.
+function _isMissingMethod(object, run, key) {
+  let value;
+  if (typeof object === "function" || typeof object === "object" && object !== null) {
+    const method = run(object, false, key);
+    if (method === null || method === void 0) return true;
+    new class extends class {
+      constructor() {
+        return object;
+      }
+
+      get method() {
+        return method;
+      }
+    } {
+      constructor() {
+        super();
+        value = super.method();
+      }
+    }();
+  } else {
+    // No constructor can return such a value, so only the call itself knows it.
+    value = run(object, true, key);
+    if (value === void 0) {
+      const method = run(object, false, key);
+      if (method === null || method === void 0) return true;
+    }
+  }
+  _link = value;
+  return false;
+}
+
+// Whether an optional call with arguments did not run. Otherwise `_take()` returns its result.
+function _isSkipped(call, value) {
+  const isSkipped = !call.isCalled && value === void 0;
+  if (!call.isCalled) _call = call.outer;
+  if (!isSkipped) _link = value;
+  return isSkipped;
+}
+
 // Returns a class decorator after which the class still has its enums, also if the decorator returns another class. If the
-// other class existed before, all code that knows it still finds its own values.
-function _keepEnums(decorator, enums, isDerived) {
+// other class existed before, all code that knows it still finds its own values. The base class has its value when the
+// decorator runs.
+function _keepEnums(decorator, enums, baseOf) {
   return typeof decorator !== "function" ? decorator : (...args) => {
     const object = args[0];
-    if (isDerived) _inheritEnums(object, enums);
+    if (baseOf) _inheritEnums(object, baseOf(), enums);
     else if (enums) _addEnums(object, enums);
     const count = _constants.count();
     const result = args.length === 1 ? decorator(object) : decorator(object, args[1]);
@@ -150,19 +183,18 @@ function _keepEnums(decorator, enums, isDerived) {
   };
 }
 
-// Returns a function that calls a method of the object, or the missing method.
+// Returns the key of the call that `_start()` got, and does not keep it any longer.
+function _key() {
+  const key = _call.key;
+  _call.key = void 0;
+  return key;
+}
+
+// Returns a function that calls a decorator with its object, or a missing decorator.
 function _methodOf(object, method) {
   if (method === null || method === void 0) return method;
-  if (typeof object !== "function" && (typeof object !== "object" || object === null)) {
-    // No constructor can return such a value.
-    const { apply, bind, call } = () => {};
-    if (apply && bind && call) {
-      const run = call.bind(apply);
-      return (...args) => run(method, object, args);
-    }
-    if (object === null || object === void 0) return (...args) => method(...args);
-    object = {}.constructor(object);
-  }
+  // No constructor can return another value.
+  if (typeof object !== "function" && typeof object !== "object") return (value, context) => method.call(object, value, context);
   return new class extends class {
     constructor() {
       return object;
@@ -174,21 +206,18 @@ function _methodOf(object, method) {
   } {
     constructor() {
       super();
-      return (...args) => {
-        // The iterator of an array can be code of the program, too.
-        switch (args.length) {
-          case 0:
-            return super.method();
-          case 1:
-            return super.method(args[0]);
-          case 2:
-            return super.method(args[0], args[1]);
-          default:
-            return super.method(...args);
-        }
-      };
+      return (value, context) => super.method(value, context);
     }
   }();
+}
+
+// Prepares an optional call with arguments, whose object is the next one for `_take()`. A getter that throws an error leaves
+// its call behind, so the number of the calls has a limit, which the stack does not reach.
+function _start(object, key) {
+  const depth = _call ? _call.depth + 1 : 0;
+  const isFull = depth === 10000;
+  _link = object;
+  return _call = { __proto__: null, depth: isFull ? 0 : depth, isCalled: false, key, outer: isFull ? void 0 : _call };
 }
 
 // Returns the last object, and does not keep it any longer.
@@ -199,42 +228,49 @@ function _take() {
 }
 
 // All names of a script are global, so it has the functions in one variable, whose name depends on the text of the script. The
-// scripts share the table, because one can extend the namespaces of another one. If the global object already has something
-// else with this name, the script uses its own table.
+// scripts share the table, because one can extend the namespaces of another one. They find it by the names of the global
+// variables, so that this code does not read any other value, which could be an accessor or a proxy.
 {
   var _script = _script?._addEnums ? _script : ((scope) => {
     "functions";
-    try {
-      const name = "swc4j.constants";
-      // The variable is no property of `this` in a function or in a module.
-      if ("_script" in scope) {
-        if (name in scope) {
-          // Without these functions, there is no way to avoid a getter.
-          const { getOwnPropertyDescriptor: one, getOwnPropertyDescriptors: all } = {}.constructor;
-          const valueOf = (object, name) => ({ __proto__: null, ...one ? one(object, name) : all(object)[name] }).value;
-          const table = valueOf(scope, name);
-          let isTable = valueOf(table, "version") === _constants.version;
-          for (const name in { __proto__: null, count: 0, get: 0, isNew: 0, set: 0 }) {
-            isTable &&= typeof valueOf(table, name) === "function";
-          }
-          if (isTable) _constants = table;
-        } else {
-          // There is no setter with this name, either.
-          scope[name] = _constants;
+    const isShared = (name) => {
+      const start = "_constants_";
+      if (name.length < 27) return false;
+      for (let i = 0; i < name.length; i++) {
+        const c = name[i];
+        if (i < 11 ? c !== start[i] : (c < "0" || c > "9") && (c < "a" || c > "f")) return false;
+      }
+      return true;
+    };
+    // The variable is no property of `this` in a function or in a module.
+    if ("_script" in scope) {
+      for (const name in scope) {
+        const other = isShared(name) ? scope[name] : void 0;
+        if (other?.version === _constants.version) {
+          _constants = other._constants;
+          break;
         }
       }
-    } catch {}
+    }
     return {
       __proto__: null,
       _addEnums: _addEnums,
+      _called: _called,
+      _constants: _constants,
       _enumOf: _enumOf,
       _hold: _hold,
       _inheritEnums: _inheritEnums,
       _isMissing: _isMissing,
+      _isMissingMethod: _isMissingMethod,
+      _isSkipped: _isSkipped,
       _keepEnums: _keepEnums,
+      _key: _key,
       _methodOf: _methodOf,
+      _none: _none,
+      _start: _start,
       _take: _take,
-      values: "values"
+      values: "values",
+      version: _constants.version
     };
   })(this);
 }

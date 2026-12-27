@@ -33,4 +33,4 @@ mod matching;
 mod nodes;
 mod relations;
 
-pub(super) use arguments::{ReplayCall, ReplayPlace};
+pub(super) use arguments::{ReplayArgument, ReplayCall, ReplayPlace};

@@ -103,7 +103,7 @@ String code = swc4j.transpile("import \"./dep7.mjs\";", options).getCode();
 // require("./dep7.mjs");
 ```
 
-Static side-effect imports and empty re-exports such as `export {} from "m"` load their dependencies in source order. CommonJS emits these loads as `require()` calls after directives and before executable statements, regardless of `varDeclImports`. Explicit `require()` calls stay in place.
+Static side-effect imports and empty re-exports such as `export {} from "m"` load their dependencies in source order. CommonJS emits these loads as `require()` calls after directives and before executable statements, regardless of `varDeclImports`. The output of a module also gets the directive `"use strict"`, as in TypeScript. Explicit `require()` calls stay in place.
 
 CommonJS rejects surviving ES value imports and exports, static import attributes, deferred and source imports, top-level `await`, `await using`, `for await` and `import.meta`. Use `Esm` for files that need those features.
 

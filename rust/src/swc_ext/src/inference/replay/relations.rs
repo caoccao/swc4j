@@ -123,6 +123,9 @@ impl Replay {
       (Node::Opaque(_), _) | (_, Node::Opaque(_)) => None,
       (_, Node::Empty | Node::Hollow(_)) => Some(true),
       (Node::NonPrimitive, _) => Some(false),
+      // `Readonly<T>` has the members of `T`, and the other way round.
+      (Node::Mapped(mapped), Node::Parameter(_)) => Some(self.is_mapping_of(*mapped, target)),
+      (Node::Parameter(_), Node::Mapped(mapped)) => Some(mapped.object == source && mapped.optional != Some(false)),
       (_, Node::Mapped(_) | Node::Parameter(_)) => Some(false),
       (Node::Mapped(mapped), _) => self.is_mapped_related(*mapped, source, target, relation),
       (Node::Parameter(_), _) => match self.base_constraint(source)? {
@@ -130,6 +133,20 @@ impl Replay {
         None => Some(false),
       },
       _ => self.is_object_related(source, target, relation),
+    }
+  }
+
+  /// Whether a mapped type has all members of a type parameter.
+  fn is_mapping_of(&mut self, mut mapped: MappedNode, parameter: NodeId) -> bool {
+    loop {
+      let keys = self.mapped_keys(mapped);
+      if mapped.optional == Some(true) || self.nodes[keys] != Node::Keys(parameter) {
+        return false;
+      }
+      match self.nodes[mapped.object] {
+        Node::Mapped(inner) => mapped = inner,
+        _ => return mapped.object == parameter,
+      }
     }
   }
 
@@ -191,13 +208,17 @@ impl Replay {
         self.is_related(*element, *other, Relation::Identity)
       }
       (Node::Function(_) | Node::Signature(_), Node::Function(_) | Node::Signature(_)) => {
+        if self.parameters(source) != self.parameters(target) {
+          return Some(false);
+        }
         let source = self.result(source)?;
         let target = self.result(target)?;
         self.is_related(source, target, Relation::Identity)
       }
       (Node::Object(source), Node::Object(target)) => {
+        let is_partial = self.objects[*source].is_partial != self.objects[*target].is_partial;
         let (source, target) = (self.objects[*source].props.clone(), self.objects[*target].props.clone());
-        if source.len() != target.len() {
+        if source.len() != target.len() || is_partial {
           return Some(false);
         }
         for (name, ty) in source {
@@ -256,6 +277,8 @@ impl Replay {
   fn is_object_related(&mut self, source: NodeId, target: NodeId, relation: Relation) -> Option<bool> {
     let (first, second) = (self.nodes[source].clone(), self.nodes[target].clone());
     match (&first, &second) {
+      (Node::Skipped, Node::Function(_) | Node::Signature(_))
+      | (Node::Function(_) | Node::Signature(_), Node::Skipped) => Some(true),
       (
         Node::Array { is_readonly, .. } | Node::Tuple { is_readonly, .. },
         Node::Array {
@@ -300,6 +323,19 @@ impl Replay {
         self.is_related(element, other, relation)
       }
       (Node::Function(_) | Node::Signature(_), Node::Function(_) | Node::Signature(_)) => {
+        let (params, required) = self.parameters(&first);
+        let (others, _) = self.parameters(&second);
+        let count = if relation == Relation::StrictSubtype {
+          params.len()
+        } else {
+          required
+        };
+        if count > others.len() {
+          return Some(false);
+        }
+        if params.iter().zip(&others).any(|(param, other)| param != other) {
+          return None;
+        }
         // TypeScript asks the target first.
         let target = self.result(&second)?;
         if matches!(&self.nodes[target], Node::Plain(ty) if *ty == Type::fixed(Literal::Void)) {
@@ -311,21 +347,47 @@ impl Replay {
       (Node::Object(first), Node::Object(second)) => {
         let (source, target) = (self.objects[*first].props.clone(), self.objects[*second].props.clone());
         let has = |props: &[(Atom, NodeId)], name| props.iter().any(|(key, _)| key == name);
-        if target.iter().any(|(name, _)| !has(&source, name)) {
+        let is_partial = self.objects[*second].is_partial;
+        if self.objects[*first].is_partial && !is_partial
+          || !is_partial && target.iter().any(|(name, _)| !has(&source, name))
+        {
           return Some(false);
         }
         if self.objects[*second].is_literal && source.iter().any(|(name, _)| !has(&target, name)) {
           return Some(false);
         }
         for (name, other) in &target {
-          let ty = source.iter().find(|(key, _)| key == name).map(|(_, ty)| *ty)?;
+          let Some(ty) = source.iter().find(|(key, _)| key == name).map(|(_, ty)| *ty) else {
+            continue;
+          };
           if !self.is_related(ty, *other, relation)? {
             return Some(false);
           }
         }
         Some(true)
       }
-      (Node::Array { .. } | Node::Tuple { .. }, Node::Picked { list, .. }) => {
+      (
+        Node::Array { is_readonly, .. } | Node::Tuple { is_readonly, .. },
+        Node::Picked {
+          is_optional,
+          list,
+          mapped,
+        },
+      ) => {
+        let list = &self.picked_list(*list, *mapped)?;
+        // Only a list that code can change has some of the methods.
+        if *is_readonly && !is_optional && self.is_mutable_list(*list)? {
+          return Some(false);
+        }
+        if let Node::Tuple { elements: others, .. } = &self.nodes[*list] {
+          let others = others.clone();
+          let Node::Tuple { elements, .. } = &first else {
+            return Some(false);
+          };
+          if !self.is_tuple_related(elements, &others, relation)? {
+            return Some(false);
+          }
+        }
         self.compare_members(source, *list)?;
         let (element, other) = (self.element(source)?, self.element(*list)?);
         self.is_related(element, other, relation)
@@ -399,8 +461,8 @@ impl Replay {
     self.spend()?;
     match (self.nodes[source].clone(), self.nodes[target].clone()) {
       (first @ (Node::Function(_) | Node::Signature(_)), second @ (Node::Function(_) | Node::Signature(_))) => {
-        self.result(&first)?;
-        self.result(&second)?;
+        let (source, target) = (self.result(&first)?, self.result(&second)?);
+        self.compare_results(source, target)?;
       }
       (Node::Array { .. } | Node::Tuple { .. }, Node::Array { .. } | Node::Tuple { .. }) => {
         let (source, target) = (self.element(source)?, self.element(target)?);
@@ -424,6 +486,14 @@ impl Replay {
       _ => {}
     }
     Some(())
+  }
+
+  /// The parameters of a function type, and the number of the ones that a call needs.
+  fn parameters(&self, function: &Node) -> (Vec<NodeId>, usize) {
+    match function {
+      Node::Function(index) => (self.functions[*index].params.clone(), self.functions[*index].required),
+      _ => (vec![], 0),
+    }
   }
 
   /// The result of a function type. TypeScript might need it for the first time.
@@ -468,6 +538,10 @@ impl Replay {
           },
           _ => Some(false),
         }
+      }
+      Node::Picked { list, mapped, .. } => {
+        let list = self.picked_list(list, mapped)?;
+        self.is_mutable_list(list)
       }
       Node::Union(types) => {
         for ty in types {

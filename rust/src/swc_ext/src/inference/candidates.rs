@@ -1472,6 +1472,17 @@ impl<'a> Symbols<'a> {
     self.is_identical(&from, &to)
   }
 
+  /// The type of the parameter for an argument, or of an element of it after `...`.
+  fn annotation_at(&mut self, signature: &Signature<'a>, index: usize) -> Option<&'a TsType> {
+    let rest = signature.params.last().filter(|param| param.is_rest);
+    let param = signature.params.get(index).or(rest)?;
+    if param.is_rest {
+      self.element_annotation(signature.block, param.annotation?)
+    } else {
+      param.annotation
+    }
+  }
+
   /// The same without a look at the results.
   pub(super) fn has_identical_parameters(&mut self, first: usize, second: usize) -> Option<bool> {
     let signatures = [first, second].map(|function| self.inference.functions[function].clone());
@@ -1503,7 +1514,7 @@ impl<'a> Symbols<'a> {
     for index in 0..from.count() {
       let is_empty = matches!(from.at(index)?, Some(Type::Object(scope)) if self.is_empty_object(scope));
       if is_empty
-        && let Some(annotation) = signatures[1].params.get(index).and_then(|param| param.annotation)
+        && let Some(annotation) = self.annotation_at(&signatures[1], index)
         && self.is_partial_mapping(signatures[1].block, annotation)
       {
         // For TypeScript, an empty object is the same type as any mapped type with a question mark, but only in this order.
@@ -1515,7 +1526,7 @@ impl<'a> Symbols<'a> {
       if let [Type::Branded(..), Type::Branded(..)] = [&from, &to] {
         // `T & {}` and `T & object` accept the same values here, but they are two types.
         let is_object = signatures.each_ref().map(|signature| {
-          let param = signature.params.get(index).and_then(|param| param.annotation);
+          let param = self.annotation_at(signature, index);
           param.is_some_and(|ty| self.has_non_primitive_part(signature.block, ty))
         });
         if is_object[0] != is_object[1] {

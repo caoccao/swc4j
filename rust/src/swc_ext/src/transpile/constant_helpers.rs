@@ -39,30 +39,41 @@ use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 use super::names::{reserve, reserve_from};
 
 /// The variables and functions of the file `enum_constants.js`.
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 18] = [
   "_addEnums",
+  "_call",
+  "_called",
   "_constants",
   "_enumOf",
   "_enumOfKey",
   "_hold",
   "_inheritEnums",
   "_isMissing",
+  "_isMissingMethod",
+  "_isSkipped",
   "_keepEnums",
+  "_key",
   "_link",
   "_methodOf",
+  "_none",
+  "_start",
   "_take",
 ];
 
 /// The functions and what they need, except for `_constants`.
-const NEEDED: [(&str, &str); 7] = [
+const NEEDED: [(&str, &str); 8] = [
   ("_enumOf", "_enumOfKey"),
   ("_hold", "_link"),
   ("_inheritEnums", "_addEnums"),
-  ("_isMissing", "_link"),
   ("_keepEnums", "_addEnums"),
   ("_keepEnums", "_inheritEnums"),
+  ("_start", "_call"),
+  ("_start", "_link"),
   ("_take", "_link"),
 ];
+
+/// The variable for the value of a base class.
+const BASE: &str = "_base";
 
 /// The variable of a script.
 const SCRIPT: &str = "_script";
@@ -82,6 +93,10 @@ static CODE: LazyLock<Vec<Stmt>> = LazyLock::new(|| {
 
 /// The names of the functions in one file, and the ones that its code uses.
 pub(super) struct ConstantHelpers {
+  /// The variables of a module for the values of base classes.
+  bases: Vec<Ident>,
+  /// The number after the last one of these variables.
+  next_base: usize,
   names: HashMap<&'static str, Atom>,
   /// The variable of a script.
   script: Option<Atom>,
@@ -102,14 +117,16 @@ fn hash(text: &str) -> u64 {
 
 impl ConstantHelpers {
   pub fn new(names: &mut HashSet<Atom>, script: Option<&str>) -> Self {
-    let script = script.map(|text| reserve(names, &format!("_constants_{:x}", hash(text))));
+    let script = script.map(|text| reserve(names, &format!("_constants_{:016x}", hash(text))));
     let own_names = match &script {
       // The code of the functions is in a function of its own.
       Some(name) => HashMap::from([(SCRIPT, name.clone())]),
       None => NAMES.iter().map(|name| (*name, reserve(names, name))).collect(),
     };
     Self {
+      bases: vec![],
       names: own_names,
+      next_base: 0,
       script,
       used: HashSet::new(),
       values: vec![],
@@ -118,13 +135,29 @@ impl ConstantHelpers {
 
   /// The call of a function.
   pub fn call(&mut self, name: &'static str, args: impl IntoIterator<Item = Expr>) -> Expr {
-    self.used.insert(name);
     let args = args.into_iter().map(ExprFactory::as_arg).collect();
-    let function: Expr = match &self.script {
+    self.value(name).as_call(DUMMY_SP, args)
+  }
+
+  /// A function or a variable.
+  pub fn value(&mut self, name: &'static str) -> Expr {
+    self.used.insert(name);
+    match &self.script {
       Some(script) => ident(script).make_member(name.into()).into(),
       None => ident(&self.names[name]).into(),
-    };
-    function.as_call(DUMMY_SP, args)
+    }
+  }
+
+  /// A variable for the value of a base class, which the code of the class can read later.
+  pub fn base(&mut self, names: &mut HashSet<Atom>) -> Expr {
+    if let Some(script) = &self.script {
+      let name = format!("{BASE}{}", self.next_base);
+      self.next_base += 1;
+      return ident(script).make_member(IdentName::new(name.into(), DUMMY_SP)).into();
+    }
+    let name = ident(&reserve_from(names, BASE, &mut self.next_base));
+    self.bases.push(name.clone());
+    name.into()
   }
 
   /// The expressions for the values that several places use, and the declarations of these values.
@@ -151,6 +184,19 @@ impl ConstantHelpers {
   pub fn declarations(&mut self) -> Vec<ModuleItem> {
     let is_script = self.script.is_some();
     let mut functions = vec![];
+    if !self.bases.is_empty() {
+      let decls = std::mem::take(&mut self.bases).into_iter().map(|name| VarDeclarator {
+        span: DUMMY_SP,
+        name: name.into(),
+        init: None,
+        definite: false,
+      });
+      let decl = VarDecl {
+        decls: decls.collect(),
+        ..Default::default()
+      };
+      functions.push(Stmt::Decl(decl.into()));
+    }
     let mut wrapper = None;
     for stmt in CODE.iter() {
       match stmt {

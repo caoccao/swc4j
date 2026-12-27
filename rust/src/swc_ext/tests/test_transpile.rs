@@ -1069,7 +1069,8 @@ import type t = require("t");
 import deep = A.B.C;
 export = { fs, path, deep };"#;
   // 2.4.0 dropped the last name of `A.B.C`.
-  let expected = r#"const fs = require("fs");
+  let expected = r#""use strict";
+const fs = require("fs");
 const path = require("path");
 exports.path = path;
 const deep = A.B.C;
@@ -1101,7 +1102,7 @@ fn test_commonjs_with_es_export() {
 
 #[test]
 fn test_commonjs_with_type_only_declarations() {
-  let expected = "const x = require(\"m\");\nmodule.exports = x;\n";
+  let expected = "\"use strict\";\nconst x = require(\"m\");\nmodule.exports = x;\n";
   // Declarations of types decide nothing and are removed, before or after
   // `import x = require()`.
   let code = "import type { T } from \"types\";\nimport x = require(\"m\");\nexport = x;";
@@ -1177,7 +1178,8 @@ var exports = 1;
 import fs = require("fs");
 function f() { const module = fs; var require = 1; return module; }
 export = f;"#;
-  let expected = r#"var exports = 1;
+  let expected = r#""use strict";
+var exports = 1;
 const fs = require("fs");
 function f() {
   const module1 = fs;
@@ -1222,7 +1224,7 @@ fn test_commonjs_with_only_type_declarations() {
     development: false,
     import_source: Some("preact".to_owned()),
   });
-  let expected = "const { jsx: _jsx } = require(\"preact/jsx-runtime\");\nmodule.exports = _jsx(C, {\n  prop: 3\n});\n";
+  let expected = "\"use strict\";\nconst { jsx: _jsx } = require(\"preact/jsx-runtime\");\nmodule.exports = _jsx(C, {\n  prop: 3\n});\n";
   for code in [
     "import type lib = require(\"x\");\nmodule.exports = <C prop={3}/>;",
     "import type { X } from \"x\";\nmodule.exports = <C prop={3}/>;",
@@ -1247,7 +1249,7 @@ fn test_commonjs_with_emptied_imports() {
     ..Default::default()
   };
   assert_eq!(
-    "module.exports = 1;\n",
+    "\"use strict\";\nmodule.exports = 1;\n",
     transpile(
       "a.cts",
       MediaType::Cts,
@@ -1256,7 +1258,7 @@ fn test_commonjs_with_emptied_imports() {
     )
   );
   assert_eq!(
-    "require(\"register\");\nmodule.exports = 1;\n",
+    "\"use strict\";\nrequire(\"register\");\nmodule.exports = 1;\n",
     transpile(
       "a.cts",
       MediaType::Cts,
@@ -1265,7 +1267,7 @@ fn test_commonjs_with_emptied_imports() {
     )
   );
   assert_eq!(
-    "require(\"register\");\nrequire(\"reexport\");\nmodule.exports = 1;\n",
+    "\"use strict\";\nrequire(\"register\");\nrequire(\"reexport\");\nmodule.exports = 1;\n",
     transpile(
       "a.cts",
       MediaType::Cts,
@@ -1276,7 +1278,7 @@ fn test_commonjs_with_emptied_imports() {
   // Declarations of types are always removed.
   let code = "import type { T } from \"register\";\nexport type { U } from \"reexport\";\nexport = 1;";
   assert_eq!(
-    "module.exports = 1;\n",
+    "\"use strict\";\nmodule.exports = 1;\n",
     transpile(
       "a.cts",
       MediaType::Cts,
@@ -1290,7 +1292,7 @@ fn test_commonjs_with_emptied_imports() {
 fn test_commonjs_with_types_of_other_kinds() {
   // A default interface and a namespace with only types are types too, in
   // either order.
-  let expected = "const fs = require(\"node:fs\");\nconsole.log(fs);\n";
+  let expected = "\"use strict\";\nconst fs = require(\"node:fs\");\nconsole.log(fs);\n";
   for code in [
     "export default interface Shape { size: number }\nexport namespace N { export interface I {} }\nimport fs = require(\"node:fs\");\nconsole.log(fs);",
     "import fs = require(\"node:fs\");\nexport namespace N { export interface I {} }\nexport default interface Shape { size: number }\nconsole.log(fs);",
@@ -1400,7 +1402,7 @@ fn test_commonjs_export_of_types() {
   }
   let code = "interface Foo {}\nconst Foo = 1;\nexport = Foo;";
   assert_eq!(
-    "const Foo = 1;\nmodule.exports = Foo;\n",
+    "\"use strict\";\nconst Foo = 1;\nmodule.exports = Foo;\n",
     transpile("a.cts", MediaType::Cts, code, TranspileOptions::default())
   );
 }
@@ -1411,7 +1413,7 @@ fn test_commonjs_export_assignment_at_end() {
   // may declare the value.
   let code = "export = value;\nconst value = 1;\nconsole.log(\"body\");";
   assert_eq!(
-    "const value = 1;\nconsole.log(\"body\");\nmodule.exports = value;\n",
+    "\"use strict\";\nconst value = 1;\nconsole.log(\"body\");\nmodule.exports = value;\n",
     transpile("a.cts", MediaType::Cts, code, TranspileOptions::default())
   );
   let expected = r#"error: SyntaxError: Duplicate identifier 'export='.
@@ -1434,7 +1436,7 @@ fn test_commonjs_export_assignment_at_end() {
 fn test_commonjs_module_kind_by_code() {
   // A `.ts` or `.tsx` file may be either kind, so its code decides.
   let code = "import fs = require(\"node:fs\");\nexport = fs;";
-  let expected = "const fs = require(\"node:fs\");\nmodule.exports = fs;\n";
+  let expected = "\"use strict\";\nconst fs = require(\"node:fs\");\nmodule.exports = fs;\n";
   assert_eq!(
     expected,
     transpile("a.ts", MediaType::TypeScript, code, TranspileOptions::default())
@@ -1788,10 +1790,13 @@ fn test_commonjs_hoists_aliases_and_erased_bindings() {
     assert!(merged.contains("const C = A.v;"), "{merged}");
     assert!(merged.contains("module.exports = C;\n"), "{merged}");
     assert_eq!(
-      "module.exports = 1;\n",
+      "\"use strict\";\nmodule.exports = 1;\n",
       run("namespace module { export type T = number } export = 1;")
     );
-    assert_eq!("var module;\n", run("interface T {} export = T; var module;"));
+    assert_eq!(
+      "\"use strict\";\nvar module;\n",
+      run("interface T {} export = T; var module;")
+    );
     for (name, target) in [("X", "N.x"), ("fs", "require(\"node:fs\")")] {
       let output = run(&format!(
         "namespace N {{ export const x = 42; }} export = {name}; import {name} = {target};"
@@ -1960,8 +1965,26 @@ fn test_commonjs_final_script_checks() {
       assert!(!run(&format!("function f() {{ const {name} = 1; }}")).starts_with("error:"));
     }
     assert!(run("async function f(){ await import('m'); }").contains("await import("));
-    assert!(run("export = 3; 'use strict'; f();").starts_with("('use strict');"));
-    assert!(run("'use client'; interface X {} 'use server'; f();").starts_with("'use client';\n('use server');"));
+    assert!(run("export = 3; 'use strict'; f();").starts_with("\"use strict\";\n('use strict');"));
+    // The code of a `.cts` file is strict, and so is a file with an import or an export.
+    let directive = if module_kind.is_none() { "\"use strict\";\n" } else { "" };
+    let result = run("'use client'; interface X {} 'use server'; f();");
+    assert!(
+      result.starts_with(&format!("'use client';\n{directive}('use server');")),
+      "{result}"
+    );
+    let result = run("'use client'; interface X {} 'use server'; export = 1;");
+    assert!(
+      result.starts_with("'use client';\n\"use strict\";\n('use server');\n"),
+      "{result}"
+    );
+    // The source already has the directive, or no code that needs it.
+    let result = run("'use client'; 'use strict'; import 'm'; export = 1;");
+    assert!(
+      result.starts_with("'use client';\n'use strict';\nrequire(\"m\");\n"),
+      "{result}"
+    );
+    assert_eq!("", run("export {};"));
   }
 }
 
@@ -2120,7 +2143,7 @@ fn test_variable_imports_after_type_stripping() {
     },
   );
   assert_eq!(
-    "'use client';\nrequire(\"register\");\nrequire(\"more\");\ninit();\nrequire('local');\nmodule.exports = 1;\n",
+    "'use client';\n\"use strict\";\nrequire(\"register\");\nrequire(\"more\");\ninit();\nrequire('local');\nmodule.exports = 1;\n",
     output
   );
 }
@@ -2383,7 +2406,7 @@ fn test_static_dependencies_and_loader_diagnostics() {
     };
     let output = run("'use client'; init(); import 'a'; require('local'); export {} from 'b'; export = 1;");
     assert_eq!(
-      "'use client';\nrequire(\"a\");\nrequire(\"b\");\ninit();\nrequire('local');\nmodule.exports = 1;\n",
+      "'use client';\n\"use strict\";\nrequire(\"a\");\nrequire(\"b\");\ninit();\nrequire('local');\nmodule.exports = 1;\n",
       output
     );
     for declaration in ["import 'a.cjs'", "export {} from 'a.json'"] {
@@ -2447,7 +2470,10 @@ fn test_javascript_module_initialization() {
       assert!(run(import, Some(ModuleKind::Cjs)).starts_with("error:"), "{import}");
     }
     assert!(run("export {} from 'm';", None).contains("'m'"));
-    assert_eq!("require(\"m\");\n", run("export {} from 'm';", Some(ModuleKind::Cjs)));
+    assert_eq!(
+      "\"use strict\";\nrequire(\"m\");\n",
+      run("export {} from 'm';", Some(ModuleKind::Cjs))
+    );
     assert_eq!("", run("export {};", Some(ModuleKind::Cjs)));
   }
   assert_eq!(
@@ -3013,6 +3039,9 @@ fn test_constant_enums_decided_by_types() {
 #[test]
 fn test_enums_with_calculated_members() {
   let pure = "/*#__PURE__*/ function(C)";
+  let early = |variable: &str, object: &str| {
+    format!("{variable} = /*#__PURE__*/ (()=>(function(C) {{ C[C[\"A\"] = 1] = \"A\"; return C; }})({object}))();")
+  };
   for (code, expected) in [
     (
       "enum C { A, B = A + 1, D = -1, F = NaN }",
@@ -3073,8 +3102,30 @@ fn test_enums_with_calculated_members() {
       "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
     ),
     (
-      "const O = Object; O[g()](f(), \"A\", {}); enum C { A = 1 }",
+      "f({}, \"A\", {}, Object.defineProperty(f(), \"A\", g)); enum C { A = 1 }",
       "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    (
+      "Object.defineProperty({}, \"A\", {}, h()); enum C { A = 1 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    // The descriptor can inherit a setter.
+    (
+      "f().set = g; Object.defineProperty(f(), \"A\", {}); enum C { A = 1 }",
+      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+    ),
+    // Only the running program knows the function. Tools can still remove an enum that nothing uses.
+    (
+      "f()[g()](f(), \"A\", {}); enum C { A = 1 }",
+      early("var C", "C || (C = {})"),
+    ),
+    (
+      "const { [g()]: h } = f(); export enum C { A = 1 }",
+      early("export var C", "C = {}"),
+    ),
+    (
+      "f()[g()](f(), \"A\", {}); function h() { enum C { A = 1 } }",
+      "function h() { let C = {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C); }".into(),
     ),
     (
       "const { defineProperty: define } = Object; define(f(), \"A\", g); enum C { A = 1 }",
@@ -3082,7 +3133,7 @@ fn test_enums_with_calculated_members() {
     ),
     // These properties have no setter.
     (
-      "Object.defineProperty(Object.prototype, \"A\", { value: g, writable: true }); Object[\"keys\"](f)[g()]; enum C { A = 1 }",
+      "Object.defineProperty(Object.prototype, \"A\", { value: g, writable: true }); m.set(1); Object[\"keys\"](f)[0]; enum C { A = 1 }",
       format!("var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}(C || {{}});"),
     ),
     // The object of the first declaration does not have to exist anymore.
@@ -3186,6 +3237,8 @@ fn test_constant_enums_of_unknown_objects() {
   let namespace =
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
   let missing = |value: &str| format!("_isMissing({value}) ? void 0 : ");
+  let missing_method = |args: &str| format!("_isMissingMethod({args}) ? void 0 : ");
+  let skipped = |args: &str| format!("_isSkipped({args}) ? void 0 : ");
   let read = |object: &str| format!("_enumOf({object}, \"E\", \"A\")");
   for (code, output) in [
     ("o.E.A;", read("o") + ".A;"),
@@ -3231,30 +3284,52 @@ fn test_constant_enums_of_unknown_objects() {
     // A method keeps its object, and the code reads both of them once.
     (
       "o.m?.().E.A;",
-      missing("_methodOf(_hold(o), _take().m)") + &read("_take()()") + ".A;",
+      missing_method("o, (object, isCall)=>isCall ? object.m?.() : object.m") + &read("_take()") + ".A;",
     ),
     (
       "(o.m satisfies unknown)?.(1).E.A;",
-      missing("_methodOf(_hold(o), _take().m)") + &read("_take()(1)") + ".A;",
+      skipped("_start(o), _take().m?.((_called(), 1))") + &read("_take()") + ".A;",
     ),
     (
       "o[k()]?.().E.A;",
-      missing("_methodOf(_hold(o), _take()[k()])") + &read("_take()()") + ".A;",
+      missing_method("o, (object, isCall, key)=>isCall ? object[key]?.() : object[key], k()")
+        + &read("_take()")
+        + ".A;",
+    ),
+    (
+      "o[k()]?.(...k, 1).E.A;",
+      skipped("_start(o, k()), _take()[_key()]?.(...(_called(), k), 1)") + &read("_take()") + ".A;",
+    ),
+    (
+      "o[0]?.(1).E.A;",
+      skipped("_start(o), _take()[0]?.((_called(), 1))") + &read("_take()") + ".A;",
+    ),
+    (
+      "(o?.m)?.(1).E.A;",
+      missing("o") + &skipped("_start(_take()), _take().m?.((_called(), 1))") + &read("_take()") + ".A;",
     ),
     ("k?.().E.A;", missing("k") + &read("_take()()") + ".A;"),
     // The call needs the object of the last member.
     (
       "(o?.n.E.A)();",
       format!(
-        "({}_methodOf(_hold({}), _take().A))();",
-        missing("o"),
+        "({}{}).A();",
+        missing("o").replace("void 0", "_none"),
+        read("_take().n")
+      ),
+    ),
+    (
+      "(o?.n.E.A[k()])(1);",
+      format!(
+        "_hold({}{}.A)[_take() === _none || k()](1);",
+        missing("o").replace("void 0", "_none"),
         read("_take().n")
       ),
     ),
   ] {
     let js = run(&format!("{namespace} {code}"));
     assert!(js.contains(&format!("\n{output}\n")), "{code}\n{js}");
-    let table = if output.contains(", k") {
+    let table = if output.contains("_enumOf(_take(), k") || output.contains("_enumOf(o, k") {
       "_addEnums(N, { __proto__: null, E: { __proto__: null, A: 42 }, G: { __proto__: null, A: 7 } });"
     } else {
       "_addEnums(N, { __proto__: null, E: { __proto__: null, A: 42 } });"
@@ -3263,11 +3338,21 @@ fn test_constant_enums_of_unknown_objects() {
     // The file only has the functions and variables that it uses.
     assert_eq!(output.contains("_take"), js.contains("var _link;"), "{code}\n{js}");
     assert_eq!(output.contains("_hold"), js.contains("function _hold"), "{code}\n{js}");
-    assert_eq!(
-      output.contains("_methodOf"),
-      js.contains("function _methodOf"),
-      "{code}\n{js}"
-    );
+    for name in [
+      "_called",
+      "_isMissing",
+      "_isMissingMethod",
+      "_isSkipped",
+      "_key",
+      "_start",
+    ] {
+      assert_eq!(
+        output.contains(&format!("{name}(")),
+        js.contains(&format!("function {name}(")),
+        "{name}\n{code}\n{js}"
+      );
+    }
+    assert_eq!(output.contains("_none"), js.contains("var _none = "), "{code}\n{js}");
     assert!(!js.contains("function _keepEnums"), "{code}\n{js}");
   }
   let table = "{ __proto__: null, E: { __proto__: null, A: 1 } });";
@@ -3316,27 +3401,32 @@ fn test_constant_enums_of_unknown_objects() {
       "namespace N { export function self(this: unknown) { return this } export const enum E { A = 1 } } N.self();",
       "_addEnums(N, TABLE",
     ),
-    // A derived class has the constants of its base class, which it finds itself.
+    // A derived class has the constants of its base class, whose value it keeps.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} f(M);",
-      "class M extends N { static{ _inheritEnums(this); } }",
+      "class M extends (_base = N) { static{ _inheritEnums(this, _base); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(class extends N {});",
-      "f(class extends N { static{ _inheritEnums(this); } });",
+      "f(class extends (_base = N) { static{ _inheritEnums(this, _base); } });",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } const B = N; class M extends B {} f(M);",
-      "class M extends B { static{ _inheritEnums(this); } }",
+      "class M extends (_base = B) { static{ _inheritEnums(this, _base); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (k as any) {}",
-      "class M extends k { static{ _inheritEnums(this); } }",
+      "class M extends (_base = k) { static{ _inheritEnums(this, _base); } }",
+    ),
+    // The assignment must not give a name to the base class.
+    (
+      "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (class extends N {}) {}",
+      "class M extends (_base1 = (0, class extends (_base = N) { static{ _inheritEnums(this, _base); } })) { static{ _inheritEnums(this, _base1); } }",
     ),
     // The own constants of a derived class come next to the ones of its base class.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} namespace M { export const enum E { B = 1 } } f(M); o.E.B;",
-      "class M extends N { static{ _inheritEnums(this, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
+      "class M extends (_base = N) { static{ _inheritEnums(this, _base, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
     ),
     // An enum without code in its values stays in one statement.
     (
@@ -3372,11 +3462,11 @@ fn test_constant_enums_of_unknown_objects() {
     );
   }
   let js = run(
-    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6, _hold = 7, _isMissing = 8, _take = 9, _enumOfKey = 10; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.()[k()].A;",
+    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6, _hold = 7, _isMissing = 8, _take = 9, _enumOfKey = 10; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.(1)[k()].A;",
   );
   assert!(js.contains("_addEnums1(N, "), "{js}");
   assert!(
-    js.contains("_isMissing1(_methodOf1(_hold1(o), _take1().m)) ? void 0 : _enumOf1(_take1()(), k(), \"A\").A;"),
+    js.contains("_isSkipped(_start(o), _take1().m?.((_called(), 1))) ? void 0 : _enumOf1(_take1(), k(), \"A\").A;"),
     "{js}"
   );
   assert!(js.contains("return _enumOfKey1(object, enums, name, member);"), "{js}");
@@ -3412,31 +3502,35 @@ fn test_constant_enums_of_unknown_methods() {
     assert!(!js.starts_with("error"), "{js}");
     js
   };
-  let call = |method: &str, args: &str| {
-    format!("_isMissing(_methodOf({method})) ? void 0 : _enumOf(_take()({args}), \"E\", \"A\").A;")
-  };
+  let call = |method: &str, args: &str| format!("{method}({args}) ? void 0 : _enumOf(_take(), \"E\", \"A\").A;");
   for (code, output) in [
     (
       "class C { #m() { return o } r() { return this.#m?.().E.A } }",
-      call("_hold(this), _take().#m", ""),
+      call(
+        "_isMissingMethod",
+        "this, (object, isCall)=>isCall ? object.#m?.() : object.#m",
+      ),
     ),
     (
       "class C { static #m = () => o; static r() { return C.#m?.(1).E.A } }",
-      call("_hold(C), _take().#m", "1"),
+      call("_isSkipped", "_start(C), _take().#m?.((_called(), 1))"),
     ),
     // `super` is no value, and its methods run with `this`.
     (
       "class C extends k { r() { return super.m?.().E.A } }",
-      call("this, super.m", ""),
+      call(
+        "_isMissingMethod",
+        "this, (object, isCall)=>isCall ? super.m?.() : super.m",
+      ),
     ),
     (
       "class C extends k { static r() { return super[k()]?.(1).E.A } }",
-      call("this, super[k()]", "1"),
+      call("_isSkipped", "_start(this, k()), super[_key()]?.((_called(), 1))"),
     ),
     // The object and the arguments can wait.
     (
       "async function g() { (await o).m?.(await k).E.A }",
-      call("_hold(await o), _take().m", "await k"),
+      call("_isSkipped", "_start(await o), _take().m?.((_called(), await k))"),
     ),
   ] {
     let js = run(code, Default::default());
@@ -3447,16 +3541,26 @@ fn test_constant_enums_of_unknown_methods() {
   // A decorator can return another class, which has the constants, too.
   let code = "class B {} namespace B { export const enum E { A = 1 } } @k class C extends B {} f(C); o.E.A;";
   for (decorators, decorator) in [
-    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, true)"),
+    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, ()=>_base)"),
     (
       DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
       "_keepEnums(k)",
     ),
-    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, true)"),
+    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, ()=>_base)"),
   ] {
     let js = run(code, decorators);
     assert!(js.contains(decorator), "{js}");
+    assert!(js.contains("extends (_base = B)"), "{js}");
   }
+  // A decorator keeps its object.
+  let js = run(
+    "@o.d class C extends B {} f(C); o.E.A; class B {} namespace B { export const enum E { A = 1 } }",
+    DecoratorsTranspileOption::None,
+  );
+  assert!(
+    js.contains("@_keepEnums(_methodOf(_hold(o), _take().d), void 0, ()=>_base)"),
+    "{js}"
+  );
   let js = run("@k class C {} f(C); o.E.A;", DecoratorsTranspileOption::None);
   assert!(!js.contains("_keepEnums"), "{js}");
 }
@@ -3473,7 +3577,12 @@ fn test_constant_enums_of_scripts() {
   // The only variable of a script. Its name depends on the text.
   let variable = |js: &str| {
     let name = js.strip_prefix("var ").and_then(|js| js.split(' ').next());
-    let name = name.filter(|name| name.starts_with("_constants_"));
+    // The scripts find the table of another one by this name.
+    let is_shared = |name: &str| {
+      let hash = name.strip_prefix("_constants_");
+      hash.is_some_and(|hash| hash.len() == 16 && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
+    };
+    let name = name.filter(|name| is_shared(name));
     name.unwrap_or_else(|| panic!("{js}")).to_string()
   };
   let namespace = "namespace N { export const enum E { A = 1 } export import F = E; export const t = 0 } f(N);";
@@ -3486,7 +3595,8 @@ fn test_constant_enums_of_scripts() {
     format!("if (\"{object}\" in scope) {{"),
     format!("{object}._addEnums(N, {{"),
     format!("\n{object}._enumOf(o, \"E\", \"A\").A;\n"),
-    format!("\n{object}._isMissing({object}._methodOf({object}._hold(o), {object}._take().m)) ? void 0 : "),
+    format!("\n{object}._isMissingMethod(o, (object, isCall)=>isCall ? object.m?.() : object.m) ? void 0 : "),
+    "for(const name in scope)".into(),
     "\n})(this);\n".into(),
   ] {
     assert!(js.contains(&expected), "{expected}\n{js}");
@@ -6403,12 +6513,21 @@ fn test_annotations_stay_with_their_code() {
           ..Default::default()
         },
       );
+      let is_strict = module_kind == ModuleKind::Cjs && code.contains("import ");
+      let expected = if is_strict {
+        format!("\"use strict\";\n{expected}")
+      } else {
+        expected.into()
+      };
       assert_eq!(expected, js, "{code}");
     }
   }
   // Another statement can become the first one.
   let js = run("a.ts", "/*#__PURE__*/ f(); import 'x'; export = 1;", Default::default());
-  assert_eq!("require(\"x\");\n/*#__PURE__*/ f();\nmodule.exports = 1;\n", js);
+  assert_eq!(
+    "\"use strict\";\nrequire(\"x\");\n/*#__PURE__*/ f();\nmodule.exports = 1;\n",
+    js
+  );
   // The key of a decorated field keeps its annotation, and so does its value.
   let js = run(
     "a.ts",
@@ -7323,8 +7442,26 @@ fn test_names_of_declarations() {
       "(function(N_2) { function N() {} N_2.N = N; })(N || (N = {}));",
     ),
     (
+      "enum E { A = 1, B = f(() => { class E {} return [E.name, A]; }) }",
+      "(function(E_1) { E_1[E_1[\"A\"] = 1] = \"A\"; E_1[E_1[\"B\"] = f(()=>{ class E { } return [ E.name, E_1.A ]; })] = \"B\"; })(E);",
+    ),
+    // The code never uses both of them in the same place.
+    (
       "enum E { A = f(() => { class E {} return E.name; }) }",
-      "(function(E_1) { E_1[E_1[\"A\"] = f(()=>{ class E { } return E.name; })] = \"A\"; })(E);",
+      "(function(E) { E[E[\"A\"] = f(()=>{ class E { } return E.name; })] = \"A\"; })(E);",
+    ),
+    (
+      "namespace N { { let N = 1; f(N); } try {} catch (N) {} for (let N of []) f(N); export const v = [(N) => N, class N {}, function N() {}]; }",
+      "(function(N) { { let N = 1; f(N); } try {} catch (N) {} for (let N of [])f(N); N.v = [ (N)=>N, class N { }, function N() {} ]; })",
+    ),
+    (
+      "namespace N { export const v = 1; if (v) { var N = v; } }",
+      "(function(N_1) { N_1.v = 1; if (N_1.v) { var N = N_1.v; } })",
+    ),
+    // The new name is no other one that the code could use.
+    (
+      "namespace N { export class N {} export const v = eval('N_1'); } globalThis.N_2 = 1;",
+      "(function(N_3) { class N { } N_3.N = N; N_3.v = eval('N_1'); })",
     ),
     (
       "namespace N { export const v = 1; export const w = v; }",
@@ -7333,11 +7470,20 @@ fn test_names_of_declarations() {
     // A global with the same name in other code.
     (
       "declare const E: any; namespace N { enum E { A = 1 } eval('E'); } typeof E;",
-      "(function(N) { let E = /*#__PURE__*/ function(E) { E[E[\"A\"] = 1] = \"A\"; return E; }({}); eval('E'); })(N || (N = {})); typeof E;",
+      "(function(N) { let E = {}; (function(E) { E[E[\"A\"] = 1] = \"A\"; })(E); eval('E'); })(N || (N = {})); typeof E;",
     ),
     (
       "f(C); { class C {} C.name; } for (let i = 0; i < 1; i++) g(i); typeof i;",
       "f(C); { class C { } C.name; }for(let i = 0; i < 1; i++)g(i); typeof i;",
+    ),
+    // SWC adds a number to one of two names, but not one that leads to another name of the source.
+    (
+      "declare const C1: any; function C() {} function f() { class C1 {} return C1.name; } typeof C1;",
+      "function C() {} function f() { class C1 { } return C1.name; } typeof C1;",
+    ),
+    (
+      "declare const N1: any; namespace N { const N1 = 1; eval('N1'); } typeof N1;",
+      "(function(N) { const N1 = 1; eval('N1'); })(N || (N = {})); typeof N1;",
     ),
     // A second declaration cannot rely on the object of the first one.
     (
@@ -7431,11 +7577,13 @@ fn test_aliases_with_direct_eval() {
     "const a = (0, eval)('k'); import k = K.b; export = [a, k];",
     "const a = globalThis.eval('k'); import k = K.b; export = [a, k];",
     "const a = eval?.('k'); import k = K.b; export = [a, k];",
-    "function eval(v: any) {} const a = eval('k'); import k = K.b; export = [a, k];",
   ] {
     let js = run(code);
     assert!(js.contains("const k = K.b;"), "{js}");
   }
+  // The code of a module is strict.
+  let js = run("function eval(v: any) {} const a = eval('k'); import k = K.b; export = [a, k];");
+  assert!(js.contains("not allowed in strict mode"), "{js}");
 }
 
 #[test]

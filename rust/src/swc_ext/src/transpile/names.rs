@@ -21,8 +21,10 @@ use swc_atoms::Atom;
 use swc_common::{DUMMY_SP, SyntaxContext};
 use swc_ecma_ast::*;
 use swc_ecma_transforms_base::helpers::HELPERS;
+use swc_ecma_transforms_base::hygiene::Config;
+use swc_ecma_transforms_base::rename::{Renamer, renamer};
 use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
-use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::jsx::has_use_strict;
 use crate::type_only::{HoistedVars, value_expr};
@@ -57,6 +59,8 @@ pub(super) struct HostNames {
   evaluated: HashSet<Atom>,
   has_direct_eval: bool,
   has_with: bool,
+  /// The names with a number at the end, such as `C1`. Hygiene would also use them for a second `C`.
+  numbered: HashSet<Atom>,
   /// The names of properties.
   properties: HashSet<Atom>,
   original: HashSet<Id>,
@@ -71,6 +75,9 @@ impl Visit for HostNames {
   }
 
   fn visit_ident(&mut self, id: &Ident) {
+    if is_numbered(&id.sym) {
+      self.numbered.insert(id.sym.clone());
+    }
     if id.sym.starts_with('_') {
       self.original.insert(id.to_id());
       self.names.insert(id.sym.clone());
@@ -107,16 +114,56 @@ impl Visit for HostNames {
   }
 
   fn visit_str(&mut self, value: &Str) {
-    read_names(&value.value.to_string_lossy(), &mut self.evaluated);
+    self.read_text(&value.value.to_string_lossy());
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {
-    read_names(&element.raw, &mut self.evaluated);
+    self.read_text(&element.raw);
   }
 
   fn visit_with_stmt(&mut self, stmt: &WithStmt) {
     self.has_with = true;
     stmt.visit_children_with(self);
+  }
+}
+
+/// Whether a name ends with a number that hygiene can add to another name.
+fn is_numbered(name: &str) -> bool {
+  name.ends_with(|c: char| c.is_ascii_digit())
+}
+
+/// The pass of SWC that gives each variable its own name, but without the names that the source uses for something else.
+struct Hygiene<'a>(&'a HashSet<Atom>);
+
+impl Renamer for Hygiene<'_> {
+  type Target = Atom;
+
+  const MANGLE: bool = false;
+  const RESET_N: bool = true;
+
+  fn new_name_for(&self, id: &Id, n: &mut usize) -> Atom {
+    loop {
+      let number = *n;
+      *n += 1;
+      if number == 0 {
+        return id.0.clone();
+      }
+      let name = Atom::from(format!("{}{number}", id.0));
+      if !self.0.contains(&name) {
+        return name;
+      }
+    }
+  }
+}
+
+/// Names are different now, so that nothing needs their contexts.
+struct WithoutContexts;
+
+impl VisitMut for WithoutContexts {
+  noop_visit_mut_type!();
+
+  fn visit_mut_ident(&mut self, id: &mut Ident) {
+    id.ctxt = SyntaxContext::empty();
   }
 }
 
@@ -224,6 +271,19 @@ impl HostNames {
       self.evaluated.clear();
     }
     self.names.extend(self.evaluated.iter().cloned());
+  }
+
+  fn read_text(&mut self, text: &str) {
+    read_names(text, &mut self.evaluated);
+    let words = text.split(|c| !Ident::is_valid_continue(c));
+    let numbered = words.filter(|word| is_numbered(word) && Ident::verify_symbol(word).is_ok());
+    self.numbered.extend(numbered.map(Atom::from));
+  }
+
+  /// Gives each variable its own name.
+  pub fn separate(&self, program: &mut Program) {
+    program.mutate(renamer(Config::hygiene_default(), Hygiene(&self.numbered)));
+    program.visit_mut_with(&mut WithoutContexts);
   }
 
   /// The names in strings that code of the file can use.

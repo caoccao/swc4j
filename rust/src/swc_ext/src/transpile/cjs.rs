@@ -25,6 +25,8 @@ use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
+use super::es_decorators::use_strict;
+use super::jsx::has_use_strict;
 use super::namespaces::define_property;
 use super::output_syntax::{check_import, check_module_source, check_named_export};
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
@@ -165,11 +167,15 @@ const WRAPPER_NAMES: &[&str] = &["exports", "module", "require", "__filename", "
 /// Finish conversion after type stripping, before JSX chooses its loader.
 /// Empty imports and re-exports load only for side effects. Other runtime ES
 /// declarations require a module transform that this transpiler does not run.
+/// The code of a module is strict, but the body of the CommonJS wrapper needs
+/// a directive for that. `is_strict` tells that the source is a module.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn to_commonjs_script(
   module: Module,
   source: &ParsedSourceInner,
   mut references: HashSet<&'static str>,
   directives: usize,
+  is_strict: bool,
   unresolved: SyntaxContext,
   elements: &HashMap<SyntaxContext, (Span, bool)>,
 ) -> Result<Script, ParseDiagnosticsError> {
@@ -263,7 +269,12 @@ pub(crate) fn to_commonjs_script(
     diagnostics.sort_by_key(|diagnostic| diagnostic.range().start);
     return Err(ParseDiagnosticsError(diagnostics));
   }
-  let position = directives.min(body.len());
+  let mut position = directives.min(body.len());
+  let is_empty = body.is_empty() && loads.is_empty();
+  if is_strict && !is_empty && !has_use_strict(&body[..position]) {
+    body.insert(position, use_strict());
+    position += 1;
+  }
   body.splice(position..position, loads);
   super::var_decl_imports::guard_directive(body.get_mut(position));
   Ok(Script {

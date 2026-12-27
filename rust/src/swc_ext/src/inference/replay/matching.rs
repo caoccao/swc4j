@@ -17,7 +17,7 @@
 
 //! Matches the type of an argument with the type of its parameter, and chooses the type argument.
 
-use super::nodes::{MappedNode, Node, NodeId, Reduction, Replay, TupleElement};
+use super::nodes::{MappedNode, Node, NodeId, Reduction, Replay, ReplayParameter, TupleElement};
 use super::relations::{Relation, tuple_ends, tuple_length};
 
 /// How good the source of a type argument is. The best one has no flag.
@@ -28,10 +28,12 @@ const MAPPED_KEYS: u16 = 1 << 5;
 /// The priority if nothing matched.
 const NOTHING: u16 = 1 << 11;
 
-/// What the argument tells about a type parameter.
+/// What the arguments tell about a type parameter.
 #[derive(Default)]
 pub(super) struct Inferred {
   pub candidates: Vec<NodeId>,
+  /// Whether one of them comes from a part of an argument.
+  has_parts: bool,
   priority: Option<u16>,
 }
 
@@ -39,6 +41,8 @@ pub(super) struct Inferred {
 struct Match {
   /// The best priority of the last part.
   found: u16,
+  /// The type of the parameter.
+  place: NodeId,
   priority: u16,
 }
 
@@ -47,6 +51,7 @@ impl Replay {
   pub fn match_argument(&mut self, source: NodeId, target: NodeId) -> Option<()> {
     let mut state = Match {
       found: NOTHING,
+      place: target,
       priority: 0,
     };
     self.match_types(&mut state, source, target)
@@ -93,7 +98,9 @@ impl Replay {
       Node::Member(..) => None,
       Node::NoInfer(_) => Some(()),
       Node::Parameter(index) => {
-        self.add_candidate(state, index, source);
+        if !self.has_skipped(source) {
+          self.add_candidate(state, index, source);
+        }
         Some(())
       }
       Node::Union(targets) => self.match_members(state, source, &targets),
@@ -102,6 +109,17 @@ impl Replay {
           for source in sources {
             self.match_types(state, source, target)?;
           }
+          Some(())
+        }
+        Node::Plain(ty) if matches!(self.nodes[target], Node::Mapped(_)) && !ty.is_nullish() => {
+          // The type argument has the members of the interface for the primitive value.
+          let unknown = self.add(Node::Opaque(usize::MAX));
+          let saved = state.priority;
+          state.priority |= REVERSED;
+          for index in 0..self.params.len() {
+            self.add_candidate(state, index, unknown);
+          }
+          state.priority = saved;
           Some(())
         }
         // A primitive value has the members of its interface, none of which is generic here.
@@ -135,6 +153,15 @@ impl Replay {
       inferred.candidates.push(source);
     }
     state.found = state.found.min(state.priority);
+    let has_parameter = |ty: &NodeId| self.nodes[*ty] == Node::Parameter(index);
+    let is_whole = has_parameter(&state.place)
+      || match &self.nodes[state.place] {
+        Node::Intersection(types) | Node::Union(types) => types.iter().any(|ty| {
+          has_parameter(ty) || matches!(&self.nodes[*ty], Node::Intersection(types) if types.iter().any(has_parameter))
+        }),
+        _ => false,
+      };
+    self.inferred[index].has_parts |= !is_whole;
   }
 
   /// Matches the parts that are the same, and returns the other ones.
@@ -271,6 +298,17 @@ impl Replay {
         let keys = self.mapped_keys(mapped);
         self.match_mapped(state, source, mapped, keys)
       }
+      (
+        Node::Array { .. } | Node::Tuple { .. },
+        Node::Picked {
+          is_optional,
+          list,
+          mapped,
+        },
+      ) => {
+        let list = self.picked_list(list, mapped)?;
+        self.match_picked(state, source, list, is_optional)
+      }
       (Node::Array { element, .. }, Node::Array { element: target, .. }) => self.match_types(state, element, target),
       (
         Node::Tuple {
@@ -330,6 +368,38 @@ impl Replay {
     }
   }
 
+  /// Matches a list with the members of another one, e.g. for `Readonly<NoInfer<[T]>>`. Its methods have the type of all
+  /// elements.
+  fn match_picked(&mut self, state: &mut Match, source: NodeId, list: NodeId, is_optional: bool) -> Option<()> {
+    let is_mutable = |replay: &Self, ty: NodeId| match &replay.nodes[ty] {
+      Node::Array { is_readonly, .. } | Node::Tuple { is_readonly, .. } => !is_readonly,
+      _ => false,
+    };
+    let elements = |replay: &Self, ty: NodeId| match &replay.nodes[ty] {
+      Node::Tuple { elements, .. } => Some(elements.clone()),
+      _ => None,
+    };
+    let (sources, targets) = (elements(self, source), elements(self, list));
+    let (is_mutable, is_other_mutable) = (is_mutable(self, source), is_mutable(self, list));
+    let count = |elements: &Option<Vec<TupleElement>>| elements.as_ref().map_or(0, Vec::len);
+    // The length of a list is also a member.
+    let has_other_length = targets.as_deref().is_some_and(|targets| {
+      let (required, limit) = tuple_length(targets);
+      count(&sources) < required || limit == Some(required) && count(&sources) > required
+    });
+    // Nothing matches if each of the two types has a member that the other one does not have.
+    let has_missing = !is_optional && (is_other_mutable && !is_mutable || has_other_length);
+    let has_more = is_mutable && !is_other_mutable || count(&sources) > count(&targets);
+    if has_missing && has_more {
+      return Some(());
+    }
+    for (source, target) in sources.iter().flatten().zip(targets.iter().flatten()) {
+      self.match_types(state, source.ty, target.ty)?;
+    }
+    let (element, target) = (self.element(source)?, self.element(list)?);
+    self.match_types(state, element, target)
+  }
+
   fn match_tuples(&mut self, state: &mut Match, elements: &[TupleElement], targets: &[TupleElement]) -> Option<()> {
     let (_, limit) = tuple_length(elements);
     let limit = limit?;
@@ -371,6 +441,9 @@ impl Replay {
         let Node::Parameter(index) = self.nodes[object] else {
           return None;
         };
+        if self.has_skipped(source) {
+          return Some(());
+        }
         if let Some(object) = self.reversed(source, mapped)? {
           let saved = state.priority;
           state.priority |= REVERSED;
@@ -467,12 +540,50 @@ impl Replay {
       }
       candidates = others;
     }
+    if !self.keeps_literals(index)? {
+      for ty in &mut candidates {
+        *ty = self.widened_literal(*ty)?;
+      }
+    }
     let ty = self.common_type(&candidates)?;
     let ty = self.widen(ty)?;
     match constraint {
       Some(constraint) if !self.is_related(ty, constraint, Relation::Assignable)? => Some(constraint),
       _ => Some(ty),
     }
+  }
+
+  /// Whether the type argument can be a literal type such as `1`.
+  fn keeps_literals(&mut self, index: usize) -> Option<bool> {
+    let ReplayParameter {
+      constraint,
+      is_const,
+      is_result,
+    } = self.params[index];
+    if is_const || is_result || self.inferred[index].has_parts {
+      return Some(true);
+    }
+    let Some(constraint) = constraint else {
+      return Some(false);
+    };
+    let types = self.members(constraint);
+    Some(
+      types
+        .iter()
+        .any(|ty| matches!(self.nodes[*ty], Node::Keys(_) | Node::Plain(_))),
+    )
+  }
+
+  /// The type with a wider one for each literal in it.
+  fn widened_literal(&mut self, id: NodeId) -> Option<NodeId> {
+    let mut types = vec![];
+    for ty in self.members(id) {
+      types.push(match self.nodes[ty].clone() {
+        Node::Plain(literal) if literal.is_unit() && !literal.is_nullish() => self.plain(literal.base())?,
+        _ => ty,
+      });
+    }
+    self.union(&types, Reduction::Literal)
   }
 
   /// The first type that accepts all other ones.

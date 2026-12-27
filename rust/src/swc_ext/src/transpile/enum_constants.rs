@@ -89,6 +89,7 @@ pub(super) fn inline_constants(
     enums: hidden,
     helpers: &mut helpers,
     is_legacy: matches!(decorators, DecoratorsTranspileOption::LegacyTypeScript { .. }),
+    names,
     text: &source.text,
     values,
   };
@@ -202,7 +203,7 @@ impl Inliner<'_> {
       && self.needs_condition(skip_assertions(callee))
       && let Some(helpers) = self.helpers.as_deref_mut()
     {
-      helpers.bind(callee);
+      helpers.bind_call(callee);
     }
     callee.visit_mut_with(self);
   }
@@ -326,6 +327,7 @@ struct HiddenMembers<'a> {
   enums: &'a HiddenEnums,
   helpers: &'a mut ConstantHelpers,
   is_legacy: bool,
+  names: &'a mut HashSet<Atom>,
   text: &'a str,
   values: Vec<Expr>,
 }
@@ -348,18 +350,22 @@ impl HiddenMembers<'_> {
   /// return another class, which then needs the same enums. They run before the static code, unless they are legacy ones.
   fn add_to_class(&mut self, id: Option<&Ident>, class: &mut Class) {
     let mut table = id.and_then(|id| self.table(id));
-    let is_derived = self.enums.derived.contains(&class.span);
-    if table.is_none() && !is_derived {
+    let base = if self.enums.derived.contains(&class.span) {
+      self.keep_base(class)
+    } else {
+      None
+    };
+    if table.is_none() && base.is_none() {
       return;
     }
-    let is_decorated = self.decorate(class, &mut table, is_derived);
+    let is_decorated = self.decorate(class, &mut table, base.as_ref());
     if is_decorated && !self.is_legacy {
       return;
     }
-    let args = std::iter::once(ThisExpr { span: DUMMY_SP }.into()).chain(table);
-    // Only a class with a base class needs to look for it.
-    let add = if is_derived { "_inheritEnums" } else { "_addEnums" };
-    let entry = self.helpers.call(add, args);
+    // Only a class with a base class needs its enums.
+    let add = if base.is_some() { "_inheritEnums" } else { "_addEnums" };
+    let class_value = std::iter::once(ThisExpr { span: DUMMY_SP }.into());
+    let entry = self.helpers.call(add, class_value.chain(base).chain(table));
     let block = StaticBlock {
       span: DUMMY_SP,
       body: BlockStmt {
@@ -370,7 +376,34 @@ impl HiddenMembers<'_> {
     class.body.insert(0, ClassMember::StaticBlock(block));
   }
 
-  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, mut is_derived: bool) -> bool {
+  /// Keeps the value of the base class, because the class itself only leads to it with functions that other code can change.
+  fn keep_base(&mut self, class: &mut Class) -> Option<Expr> {
+    let base = self.helpers.base(self.names);
+    let target = SimpleAssignTarget::try_from(Box::new(base.clone())).ok()?;
+    let value = class.super_class.take()?;
+    let is_unnamed = match skip_assertions(&value) {
+      Expr::Arrow(_) => true,
+      Expr::Class(class) => class.ident.is_none(),
+      Expr::Fn(function) => function.ident.is_none(),
+      _ => false,
+    };
+    let value = if is_unnamed {
+      // The assignment would give it a name.
+      Expr::from(SeqExpr {
+        span: DUMMY_SP,
+        exprs: vec![Number::from(0).into(), value],
+      })
+      .wrap_with_paren()
+      .into()
+    } else {
+      value
+    };
+    let assign = value.make_assign_to(AssignOp::Assign, target.into());
+    class.super_class = Some(assign.wrap_with_paren().into());
+    Some(base)
+  }
+
+  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, base: Option<&Expr>) -> bool {
     if self.is_legacy {
       for decorator in legacy_class_decorators(class) {
         *decorator = self.helpers.call("_keepEnums", [decorator.take()]);
@@ -378,15 +411,21 @@ impl HiddenMembers<'_> {
       return true;
     }
     // The last decorator runs first. The check of the output reports the invalid ones.
+    let mut base = base.cloned();
     let text = self.text;
     let decorators = class.decorators.iter_mut().rev();
     for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
       self.helpers.bind(&mut decorator.expr);
       let mut args = vec![*decorator.expr.take()];
       args.extend(table.take());
-      if std::mem::take(&mut is_derived) {
+      if let Some(base) = base.take() {
         args.resize_with(2, || *Expr::undefined(DUMMY_SP));
-        args.push(Lit::from(true).into());
+        // The decorator starts before the base class has a value.
+        let get_base = ArrowExpr {
+          body: Box::new(ArrowFunctionBody::Expr(base.into())),
+          ..Default::default()
+        };
+        args.push(get_base.into());
       }
       *decorator.expr = self.helpers.call("_keepEnums", args);
       decorator.span = DUMMY_SP;

@@ -30,7 +30,6 @@ use swc_ecma_ast::{
 };
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::{HELPERS, Helpers, inject_helpers};
-use swc_ecma_transforms_base::hygiene::hygiene;
 use swc_ecma_transforms_react as react;
 use swc_ecma_transforms_typescript::typescript;
 use swc_ecma_utils::is_maybe_branch_directive;
@@ -814,11 +813,11 @@ fn run_passes(
     ));
   }
   if !syntax.enums.is_empty() {
-    let has_setters = super::enums::Setters::exist(&program);
+    let setters = super::enums::Setters::find(&program, scope.global);
     program.visit_mut_with(&mut super::enums::EnumObjects {
       enums: &syntax.enums,
       entries: enum_entries,
-      has_setters,
+      setters,
       unresolved,
     });
   }
@@ -904,6 +903,7 @@ fn run_passes(
       source,
       references,
       directives,
+      !global || source.is_forced_module,
       unresolved,
       &jsx_syntax.calls,
     )?);
@@ -994,7 +994,8 @@ fn run_passes(
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
   block_functions.unite(&mut program);
   host_names.hide_globals(&mut program);
-  program.mutate((fixer(Some(comments)), hygiene()));
+  program.mutate(fixer(Some(comments)));
+  host_names.separate(&mut program);
   if has_names {
     super::namespaces::BuiltInNames::update(&mut program);
   }

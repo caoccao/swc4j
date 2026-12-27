@@ -288,7 +288,7 @@ impl<'a> Symbols<'a> {
       return ty;
     }
     let members = ty.members().iter().map(|ty| match self.waited_value(ty) {
-      Some(WaitingValue::Uninferred(ty)) => Some(ty),
+      Some(WaitingValue::Uninferred(ty)) => Some(self.without_barrier(ty)),
       _ => Some(ty.clone()),
     });
     Type::union(members).unwrap_or(ty)

@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use swc_atoms::Atom;
 use swc_common::{Span, SyntaxContext};
 use swc_ecma_ast::*;
-use swc_ecma_utils::IdentRenamer;
+use swc_ecma_utils::{IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 /// The parameter of the function for a namespace or an enum. SWC keeps the position of the body of a namespace, and it
@@ -47,23 +47,54 @@ fn parameter<'f>(function: &'f Function, blocks: &HashMap<Span, usize>) -> Optio
   (is_namespace || id.span.is_dummy() && id.ctxt != SyntaxContext::empty()).then_some(id)
 }
 
-/// Finds the parameters that need another name.
+/// A part of the code with its own declarations.
+#[derive(Default)]
+struct Scope {
+  /// The declarations with the name of a parameter around them.
+  declared: Vec<Id>,
+  /// Whether a `var` in a block of this scope is a variable of the scope.
+  has_vars: bool,
+  /// The parameters that the code uses.
+  used: HashSet<Id>,
+}
+
+/// Finds the parameters that need another name, because code uses them where another declaration has the same name.
 struct Parameters<'a> {
   blocks: &'a HashMap<Span, usize>,
-  /// The parameters with the name of another declaration in their functions.
   found: HashSet<Id>,
-  names: HashSet<Atom>,
   /// The parameters of the functions around the current node, by their names.
   open: HashMap<Atom, Vec<SyntaxContext>>,
+  scopes: Vec<Scope>,
 }
 
 impl Parameters<'_> {
-  fn declare(&mut self, id: &Ident) {
-    for ctxt in self.open.get(&id.sym).into_iter().flatten().rev() {
-      // The parameters further outside have the same conflict already.
-      if *ctxt != id.ctxt && !self.found.insert((id.sym.clone(), *ctxt)) {
-        break;
-      }
+  fn is_open(&self, name: &Atom) -> bool {
+    self.open.get(name).is_some_and(|open| !open.is_empty())
+  }
+
+  fn declare(&mut self, id: Id, is_var: bool) {
+    if self.is_open(&id.0)
+      && let Some(scope) = self.scopes.iter_mut().rfind(|scope| scope.has_vars || !is_var)
+    {
+      scope.declared.push(id);
+    }
+  }
+
+  fn with_scope(&mut self, has_vars: bool, ids: impl IntoIterator<Item = Id>, visit: impl FnOnce(&mut Self)) {
+    self.scopes.push(Scope {
+      has_vars,
+      ..Default::default()
+    });
+    ids.into_iter().for_each(|id| self.declare(id, false));
+    visit(self);
+    let Some(scope) = self.scopes.pop() else { return };
+    for (name, ctxt) in scope.declared {
+      let open = self.open.get(&name).into_iter().flatten();
+      let others = open.filter(|open| **open != ctxt).map(|open| (name.clone(), *open));
+      self.found.extend(others.filter(|id| scope.used.contains(id)));
+    }
+    if let Some(parent) = self.scopes.last_mut() {
+      parent.used.extend(scope.used);
     }
   }
 }
@@ -71,44 +102,126 @@ impl Parameters<'_> {
 impl Visit for Parameters<'_> {
   noop_visit_type!();
 
-  fn visit_binding_ident(&mut self, id: &BindingIdent) {
-    self.declare(id);
-    id.visit_children_with(self);
+  fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+    self.with_scope(true, find_pat_ids(&arrow.params), |this| {
+      arrow.visit_children_with(this)
+    });
+  }
+
+  fn visit_block_stmt(&mut self, block: &BlockStmt) {
+    self.with_scope(false, [], |this| block.visit_children_with(this));
+  }
+
+  fn visit_catch_clause(&mut self, clause: &CatchClause) {
+    self.with_scope(false, find_pat_ids(&clause.param), |this| {
+      clause.visit_children_with(this)
+    });
   }
 
   fn visit_class_decl(&mut self, class: &ClassDecl) {
-    self.declare(&class.ident);
+    self.declare(class.ident.to_id(), false);
     class.visit_children_with(self);
   }
 
   fn visit_class_expr(&mut self, class: &ClassExpr) {
-    class.ident.iter().for_each(|id| self.declare(id));
-    class.visit_children_with(self);
+    let id = class.ident.as_ref().map(Ident::to_id);
+    self.with_scope(false, id, |this| class.visit_children_with(this));
+  }
+
+  fn visit_constructor(&mut self, constructor: &Constructor) {
+    self.with_scope(true, find_pat_ids(&constructor.params), |this| {
+      constructor.visit_children_with(this)
+    });
   }
 
   fn visit_fn_decl(&mut self, function: &FnDecl) {
-    self.declare(&function.ident);
+    self.declare(function.ident.to_id(), false);
+    // Code that is not strict can also use it outside of a block.
+    self.declare(function.ident.to_id(), true);
     function.visit_children_with(self);
   }
 
   fn visit_fn_expr(&mut self, function: &FnExpr) {
-    function.ident.iter().for_each(|id| self.declare(id));
-    function.visit_children_with(self);
+    let id = function.ident.as_ref().map(Ident::to_id);
+    self.with_scope(false, id, |this| function.visit_children_with(this));
+  }
+
+  fn visit_for_in_stmt(&mut self, stmt: &ForInStmt) {
+    self.with_scope(false, [], |this| stmt.visit_children_with(this));
+  }
+
+  fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
+    self.with_scope(false, [], |this| stmt.visit_children_with(this));
+  }
+
+  fn visit_for_stmt(&mut self, stmt: &ForStmt) {
+    self.with_scope(false, [], |this| stmt.visit_children_with(this));
   }
 
   fn visit_function(&mut self, function: &Function) {
-    let Some(id) = parameter(function, self.blocks) else {
-      return function.visit_children_with(self);
-    };
-    self.open.entry(id.sym.clone()).or_default().push(id.ctxt);
-    function.visit_children_with(self);
-    if let Some(open) = self.open.get_mut(&id.sym) {
+    let generated = parameter(function, self.blocks);
+    if let Some(id) = generated {
+      self.open.entry(id.sym.clone()).or_default().push(id.ctxt);
+    }
+    self.with_scope(true, find_pat_ids(&function.params), |this| {
+      function.visit_children_with(this)
+    });
+    if let Some(id) = generated
+      && let Some(open) = self.open.get_mut(&id.sym)
+    {
       open.pop();
     }
   }
 
   fn visit_ident(&mut self, id: &Ident) {
-    self.names.insert(id.sym.clone());
+    if self.is_open(&id.sym)
+      && let Some(scope) = self.scopes.last_mut()
+    {
+      scope.used.insert(id.to_id());
+    }
+  }
+
+  fn visit_static_block(&mut self, block: &StaticBlock) {
+    self.with_scope(true, [], |this| block.visit_children_with(this));
+  }
+
+  fn visit_var_decl(&mut self, variable: &VarDecl) {
+    let is_var = variable.kind == VarDeclKind::Var;
+    for id in find_pat_ids::<_, Id>(&variable.decls) {
+      self.declare(id, is_var);
+    }
+    variable.visit_children_with(self);
+  }
+}
+
+/// All names that code can use, also with `eval("N_1")` or as properties of the global object.
+#[derive(Default)]
+struct UsedNames(HashSet<Atom>);
+
+impl UsedNames {
+  fn add_text(&mut self, text: &str) {
+    let words = text.split(|c| !Ident::is_valid_continue(c));
+    self.0.extend(words.map(Atom::from));
+  }
+}
+
+impl Visit for UsedNames {
+  noop_visit_type!();
+
+  fn visit_ident(&mut self, id: &Ident) {
+    self.0.insert(id.sym.clone());
+  }
+
+  fn visit_ident_name(&mut self, name: &IdentName) {
+    self.0.insert(name.sym.clone());
+  }
+
+  fn visit_str(&mut self, text: &Str) {
+    self.add_text(&text.value.to_string_lossy());
+  }
+
+  fn visit_tpl_element(&mut self, element: &TplElement) {
+    self.add_text(&element.raw);
   }
 }
 
@@ -136,13 +249,13 @@ impl VisitMut for NewNames<'_> {
   }
 }
 
-/// Changes the names of the generated parameters that are also the names of other declarations in the same function.
+/// Changes the names of the generated parameters that are also the names of other declarations where the code uses them.
 pub(super) fn rename_parameters(program: &mut Program, blocks: &HashMap<Span, usize>) {
   let mut parameters = Parameters {
     blocks,
     found: HashSet::new(),
-    names: HashSet::new(),
     open: HashMap::new(),
+    scopes: vec![],
   };
   program.visit_with(&mut parameters);
   if parameters.found.is_empty() {
@@ -150,7 +263,9 @@ pub(super) fn rename_parameters(program: &mut Program, blocks: &HashMap<Span, us
   }
   let mut found: Vec<_> = parameters.found.into_iter().collect();
   found.sort_unstable();
-  let mut names = parameters.names;
+  let mut names = UsedNames::default();
+  program.visit_with(&mut names);
+  let mut names = names.0;
   let mut suffixes: HashMap<Atom, usize> = HashMap::new();
   let new_names = found.into_iter().map(|id| {
     // SWC adds a number to a name itself.
@@ -234,11 +349,6 @@ pub(super) fn shared_globals(program: &Program) -> Vec<Id> {
   let mut names = Names::default();
   program.visit_with(&mut names);
   let locals: HashSet<_> = names.declared.iter().map(|(name, _)| name).collect();
-  // The new name of another declaration could be the one of a global then.
-  let is_numbered = |name: &Atom| {
-    let start = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    start.len() < name.len() && locals.contains(&Atom::from(start))
-  };
   let is_shared = |id: &&Id| {
     let (name, ctxt) = id;
     *ctxt != SyntaxContext::empty()
@@ -247,7 +357,6 @@ pub(super) fn shared_globals(program: &Program) -> Vec<Id> {
       && !matches!(&**name, "exports" | "module" | "require")
       // Generated code can be in the scope of a declaration.
       && !names.generated.contains(*id)
-      && !is_numbered(name)
   };
   names.used.iter().filter(is_shared).cloned().collect()
 }

@@ -103,6 +103,8 @@ pub(super) enum Node {
   Plain(Type),
   /// A function type without parameters and its result.
   Signature(NodeId),
+  /// A method while TypeScript skips it. The types with this one tell nothing about the type parameters.
+  Skipped,
   Tuple {
     elements: Vec<TupleElement>,
     is_literal: bool,
@@ -114,6 +116,8 @@ pub(super) enum Node {
 
 pub(super) struct ObjectNode {
   pub is_literal: bool,
+  /// Whether each property can be missing, as with `Partial`.
+  pub is_partial: bool,
   pub is_readonly: bool,
   pub props: Vec<(Atom, NodeId)>,
 }
@@ -121,6 +125,8 @@ pub(super) struct ObjectNode {
 pub(super) struct ReplayParameter {
   pub constraint: Option<NodeId>,
   pub is_const: bool,
+  /// Whether the result of the call can be the type parameter itself.
+  pub is_result: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -133,8 +139,8 @@ pub(super) enum Reduction {
 /// What TypeScript does right now, which decides what the places of the functions say.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Step {
-  /// It makes the type of the argument.
-  Create,
+  /// It makes the type of the argument with this position.
+  Create(usize),
   /// It compares types while the call has no signature.
   Compare,
   /// The call is complete.
@@ -154,8 +160,12 @@ pub(super) struct Replay {
   /// The parts of the intersections that are unions now. Their type arguments go into these parts.
   origins: HashMap<NodeId, Vec<NodeId>>,
   pub params: Vec<ReplayParameter>,
-  /// The type of the parameter that is the place of the argument.
-  pub place: NodeId,
+  /// The types of the annotations with members, by their addresses and scopes.
+  pub parts: HashMap<(usize, usize), NodeId>,
+  /// The types of the parameters that are the places of the arguments.
+  pub places: Vec<NodeId>,
+  /// Whether TypeScript skips the methods, which could need something from their places.
+  pub skips_methods: bool,
   pub step: Step,
   steps: usize,
 }
@@ -172,8 +182,10 @@ impl Default for Replay {
       objects: vec![],
       origins: HashMap::new(),
       params: vec![],
-      place: 0,
-      step: Step::Create,
+      parts: HashMap::new(),
+      places: vec![],
+      skips_methods: false,
+      step: Step::Create(0),
       steps: MAX_STEPS,
     }
   }
@@ -218,10 +230,30 @@ impl Replay {
   pub fn object(&mut self, props: Vec<(Atom, NodeId)>, is_literal: bool, is_readonly: bool) -> NodeId {
     self.objects.push(ObjectNode {
       is_literal,
+      is_partial: false,
       is_readonly,
       props,
     });
     self.add(Node::Object(self.objects.len() - 1))
+  }
+
+  fn set_partial(&mut self, object: NodeId, is_partial: bool) {
+    if let Node::Object(index) = self.nodes[object] {
+      self.objects[index].is_partial = is_partial;
+    }
+  }
+
+  /// A list that code can change, or one that it cannot change.
+  pub fn with_readonly(&mut self, list: NodeId, is_readonly: bool) -> Option<NodeId> {
+    match self.nodes[list].clone() {
+      Node::Array { element, .. } => Some(self.array(element, is_readonly)),
+      Node::Tuple { elements, .. } => Some(self.add(Node::Tuple {
+        elements,
+        is_literal: false,
+        is_readonly,
+      })),
+      _ => None,
+    }
   }
 
   pub fn is_list(&self, id: NodeId) -> bool {
@@ -241,8 +273,21 @@ impl Replay {
         | Node::Object(_)
         | Node::Picked { .. }
         | Node::Signature(_)
+        | Node::Skipped
         | Node::Tuple { .. }
     )
+  }
+
+  /// Whether a literal has a method that TypeScript skips.
+  pub fn has_skipped(&self, id: NodeId) -> bool {
+    match &self.nodes[id] {
+      Node::Array { element, .. } => self.has_skipped(*element),
+      Node::Object(index) => self.objects[*index].props.iter().any(|(_, ty)| self.has_skipped(*ty)),
+      Node::Skipped => true,
+      Node::Tuple { elements, .. } => elements.iter().any(|element| self.has_skipped(element.ty)),
+      Node::Union(types) => types.iter().any(|ty| self.has_skipped(*ty)),
+      _ => false,
+    }
   }
 
   pub fn is_nullish(&self, id: NodeId) -> bool {
@@ -279,6 +324,7 @@ impl Replay {
       }
       Node::Object(index) => self.objects[*index].props.iter().any(|(_, ty)| is_generic(ty)),
       Node::Parameter(_) => true,
+      Node::Picked { list, .. } => is_generic(list),
       Node::Tuple { elements, .. } => elements.iter().any(|element| is_generic(&element.ty)),
       _ => false,
     }
@@ -542,6 +588,11 @@ impl Replay {
         let object = self.instantiate(mapped.object, args)?;
         self.mapped(MappedNode { object, ..mapped }, args)
       }
+      Node::Member(object, index) => {
+        let object = self.instantiate(object, args)?;
+        let result = self.map_union(object, |symbols, ty| symbols.member(ty, index).map(Some));
+        result?
+      }
       Node::NoInfer(ty) => {
         let ty = self.instantiate(ty, args)?;
         Some(self.no_infer(ty))
@@ -551,9 +602,25 @@ impl Replay {
         for (_, ty) in &mut props {
           *ty = self.instantiate(*ty, args)?;
         }
-        Some(self.object(props, false, self.objects[index].is_readonly))
+        let is_partial = self.objects[index].is_partial;
+        let object = self.object(props, false, self.objects[index].is_readonly);
+        self.set_partial(object, is_partial);
+        Some(object)
       }
       Node::Parameter(index) => Some(args[index]),
+      Node::Picked {
+        is_optional,
+        list,
+        mapped,
+      } => {
+        let list = self.instantiate(list, args)?;
+        let object = self.instantiate(mapped.object, args)?;
+        Some(self.add(Node::Picked {
+          is_optional,
+          list,
+          mapped: MappedNode { object, ..mapped },
+        }))
+      }
       Node::Signature(ty) => {
         let ty = self.instantiate(ty, args)?;
         Some(self.add(Node::Signature(ty)))
@@ -585,7 +652,7 @@ impl Replay {
   }
 
   /// `NoInfer<T>`, which is `T` for a type that cannot tell anything.
-  fn no_infer(&mut self, id: NodeId) -> NodeId {
+  pub fn no_infer(&mut self, id: NodeId) -> NodeId {
     let is_plain = |ty: &NodeId| {
       matches!(
         self.nodes[*ty],
@@ -603,12 +670,16 @@ impl Replay {
   }
 
   /// A mapped type whose object has its type arguments.
-  fn mapped(&mut self, mapped: MappedNode, args: &[NodeId]) -> Option<NodeId> {
+  pub fn mapped(&mut self, mapped: MappedNode, args: &[NodeId]) -> Option<NodeId> {
     if let Node::NoInfer(object) = self.nodes[mapped.object]
       && !self.is_generic(object)
     {
-      // This has the members of the list, but it is no list itself.
-      return self.picked(mapped, object);
+      return match self.nodes[object] {
+        // This has the members of the list, but it is no list itself.
+        Node::Array { .. } | Node::Picked { .. } | Node::Tuple { .. } => self.picked(mapped, object),
+        _ if mapped.keys == MappedKeys::All => self.mapped_member(mapped, object),
+        _ => None,
+      };
     }
     if let MappedKeys::Given(keys) = mapped.keys {
       let keys = self.instantiate(keys, args)?;
@@ -628,8 +699,16 @@ impl Replay {
     result?
   }
 
+  /// The list whose members are in such an object. `Readonly<NoInfer<T[]>>` takes the ones of `readonly T[]`.
+  pub fn picked_list(&mut self, list: NodeId, mapped: MappedNode) -> Option<NodeId> {
+    match (mapped.readonly, &self.nodes[mapped.object]) {
+      (Some(is_readonly), Node::NoInfer(_)) => self.with_readonly(list, is_readonly),
+      _ => Some(list),
+    }
+  }
+
   /// The object with the members of a list or of another such object.
-  fn picked(&mut self, mapped: MappedNode, object: NodeId) -> Option<NodeId> {
+  pub fn picked(&mut self, mapped: MappedNode, object: NodeId) -> Option<NodeId> {
     let (is_optional, list) = match self.nodes[object] {
       Node::Array { .. } | Node::Tuple { .. } => (false, object),
       Node::Picked { is_optional, list, .. } => (is_optional, list),
@@ -675,9 +754,15 @@ impl Replay {
         let types: Vec<_> = types.collect::<Option<_>>()?;
         self.intersection(&types)
       }
-      Node::Object(index) if mapped.optional != Some(true) => {
-        let props = self.objects[index].props.clone();
-        Some(self.object(props, false, is_readonly(self.objects[index].is_readonly)))
+      Node::Object(index) => {
+        let mut props = self.objects[index].props.clone();
+        let is_partial = self.objects[index].is_partial;
+        for (_, ty) in &mut props {
+          *ty = self.mapped_value(mapped, *ty, is_partial)?;
+        }
+        let object = self.object(props, false, is_readonly(self.objects[index].is_readonly));
+        self.set_partial(object, mapped.optional.unwrap_or(is_partial));
+        Some(object)
       }
       Node::Empty | Node::Function(_) | Node::Hollow(_) | Node::Signature(_) | Node::Unknown => {
         Some(self.add(Node::Hollow(MappedNode { object, ..mapped })))
@@ -749,21 +834,14 @@ impl Replay {
         let Some(object) = self.base_constraint(object)? else {
           return Some(None);
         };
-        let has_list = self.members(object).into_iter().any(|ty| self.is_list(ty));
-        match (index, self.nodes[object].clone()) {
-          (Some(_), Node::Array { element, .. }) => Some(Some(element)),
-          (Some(index), Node::Tuple { elements, .. }) => {
-            let (start, _) = tuple_ends(&elements);
-            let element = elements
-              .get(index.min(start))
-              .filter(|_| elements.len() <= start + 1 || index < start)?;
-            Some(Some(element.ty))
+        let mut types = vec![];
+        for ty in self.members(object) {
+          match self.member_constraint(ty, index)? {
+            Some(ty) => types.push(ty),
+            None => return Some(None),
           }
-          (_, Node::Any | Node::Intersection(_) | Node::Object(_)) => None,
-          // No other type has a member that matters here.
-          _ if !has_list => Some(None),
-          _ => None,
         }
+        self.union(&types, Reduction::Literal).map(Some)
       }
       Node::NoInfer(ty) => self.base_constraint(ty),
       Node::Parameter(index) => match self.params[index].constraint {
@@ -781,6 +859,59 @@ impl Replay {
         self.union(&constraints, Reduction::Literal).map(Some)
       }
       _ => Some(Some(id)),
+    }
+  }
+
+  /// The type of a member of a type argument.
+  fn member(&mut self, object: NodeId, index: Option<usize>) -> Option<NodeId> {
+    match (index, self.nodes[object].clone()) {
+      (_, Node::Mapped(_) | Node::Parameter(_)) => Some(self.add(Node::Member(object, index))),
+      (_, Node::NoInfer(object)) => {
+        let ty = self.member(object, index)?;
+        Some(self.no_infer(ty))
+      }
+      (Some(_), Node::Array { element, .. }) => Some(element),
+      (Some(index), Node::Picked { is_optional, list, .. }) => {
+        let ty = self.member(list, Some(index))?;
+        if !is_optional {
+          return Some(ty);
+        }
+        let undefined = self.undefined();
+        self.union(&[ty, undefined], Reduction::Literal)
+      }
+      (Some(index), Node::Tuple { elements, .. }) => {
+        let (start, end) = tuple_ends(&elements);
+        match elements.get(index.min(start)) {
+          Some(element) if index < start || end == 0 => Some(element.ty),
+          Some(_) => None,
+          None => Some(self.undefined()),
+        }
+      }
+      // These types have no such member.
+      (
+        Some(_),
+        Node::Empty | Node::Function(_) | Node::Hollow(_) | Node::NonPrimitive | Node::Signature(_) | Node::Unknown,
+      ) => Some(self.add(Node::Unknown)),
+      _ => None,
+    }
+  }
+
+  /// The type of a member of a constraint. The inner result is none if it has no such member that matters.
+  #[allow(clippy::option_option)]
+  fn member_constraint(&mut self, object: NodeId, index: Option<usize>) -> Option<Option<NodeId>> {
+    match (index, self.nodes[object].clone()) {
+      (Some(_), Node::Array { element, .. }) => self.base_constraint(element),
+      (Some(index), Node::Tuple { elements, .. }) => {
+        let (start, _) = tuple_ends(&elements);
+        let element = elements
+          .get(index.min(start))
+          .filter(|_| elements.len() <= start + 1 || index < start)?;
+        self.base_constraint(element.ty)
+      }
+      (None, Node::Array { .. } | Node::Tuple { .. }) | (_, Node::Any | Node::Intersection(_) | Node::Object(_)) => {
+        None
+      }
+      _ => Some(None),
     }
   }
 
@@ -830,9 +961,7 @@ impl Replay {
     self.spend()?;
     match self.nodes[id].clone() {
       Node::Array {
-        element,
-        is_literal: true,
-        is_readonly,
+        element, is_readonly, ..
       } => {
         let element = self.widen(element)?;
         Some(self.array(element, is_readonly))
@@ -846,8 +975,8 @@ impl Replay {
       }
       Node::Tuple {
         mut elements,
-        is_literal: true,
         is_readonly,
+        ..
       } => {
         for element in &mut elements {
           element.ty = self.widen(element.ty)?;

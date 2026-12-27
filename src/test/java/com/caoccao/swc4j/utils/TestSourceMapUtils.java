@@ -114,29 +114,31 @@ public class TestSourceMapUtils extends BaseTestSuite {
             for (String semi : List.of("", ";")) {
                 var output = swc4j.transpile("const a = 1;\nimport 'm'" + semi + "\nexport = a;", options);
                 var map = SourceMapUtils.of(output.getSourceMap());
-                for (int line : new int[]{0, 2}) {
+                // The source has nothing for the directive in the first line.
+                assertThat(output.getCode()).startsWith("\"use strict\";\n");
+                for (int line : new int[]{1, 3}) {
                     var position = map.getNode(line, 0).originalPosition;
-                    assertThat(position.line).isEqualTo(line == 0 ? 1 : 2);
+                    assertThat(position.line).isEqualTo(line == 1 ? 1 : 2);
                     assertThat(position.column).isZero();
                 }
-                assertThat(map.getNode(0, "require(".length()).originalPosition.column).isEqualTo(7);
-                assertThat(map.getNode(2, "module.exports = ".length()).originalPosition.column).isEqualTo(9);
+                assertThat(map.getNode(1, "require(".length()).originalPosition.column).isEqualTo(7);
+                assertThat(map.getNode(3, "module.exports = ".length()).originalPosition.column).isEqualTo(9);
             }
             for (String name : List.of("foo", "__proto__")) {
                 String alias = "export import " + name + " = require('m');";
                 var output = swc4j.transpile(alias, options);
                 var map = SourceMapUtils.of(output.getSourceMap());
-                assertThat(map.getNode(0, output.getCode().indexOf("require")).originalPosition.column).isEqualTo(alias.indexOf("require"));
-                for (int line : new int[]{0, 1}) {
+                var lines = output.getCode().split("\n");
+                assertThat(map.getNode(1, lines[1].indexOf("require")).originalPosition.column).isEqualTo(alias.indexOf("require"));
+                for (int line : new int[]{1, 2}) {
                     var position = map.getNode(line, 0).originalPosition;
                     assertThat(position.line).isZero();
                     assertThat(position.column).isZero();
                 }
                 if (name.equals("__proto__")) {
-                    var lines = output.getCode().split("\n");
-                    assertThat(map.getNode(1, lines[1].indexOf('"')).originalPosition.column).isEqualTo(alias.indexOf(name));
-                    assertThat(lines[2]).isEqualTo("  __proto__: null,");
-                    assertThat(map.getNode(3, lines[3].indexOf(name)).originalPosition.column).isEqualTo(alias.indexOf(name));
+                    assertThat(map.getNode(2, lines[2].indexOf('"')).originalPosition.column).isEqualTo(alias.indexOf(name));
+                    assertThat(lines[3]).isEqualTo("  __proto__: null,");
+                    assertThat(map.getNode(4, lines[4].indexOf(name)).originalPosition.column).isEqualTo(alias.indexOf(name));
                 }
             }
         }

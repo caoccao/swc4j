@@ -88,6 +88,7 @@ mod super_properties;
 mod suspended;
 mod transform;
 
+pub(super) use function::use_strict;
 pub(super) use helpers::{Helper, UsedHelpers};
 pub(super) use legacy_scopes::legacy_class_decorators;
 pub(super) use scan::is_lowered;
