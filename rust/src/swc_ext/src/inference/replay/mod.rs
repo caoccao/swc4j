@@ -24,7 +24,7 @@
 //! * While it matches this type with the parameter, there is no place. So the literal type is lost.
 //! * After the call has its type arguments, the place has them, too. This keeps the literal type.
 //!
-//! So this follows all steps of TypeScript, but only for literals, functions with a single result, calls such as `(() => [1])()`,
+//! So this follows all steps of TypeScript, but only for literals, functions with literal results, calls such as `(() => [1])()`,
 //! and variables with a simple type, and for the types that matter here. For all other ones, it has no result, and the rules
 //! of the other modules apply.
 
@@ -34,4 +34,4 @@ mod matching;
 mod nodes;
 mod relations;
 
-pub(super) use arguments::{ReplayArgument, ReplayCall, ReplayPlace, returns_part, without_const_assertion};
+pub(super) use arguments::{ReplayArgument, ReplayCall, ReplayPlace, without_const_assertion};

@@ -22,6 +22,7 @@ use swc_atoms::Atom;
 use super::nodes::{MappedKeys, MappedNode, MemberName, Node, NodeId, Reduction, Replay, Step, TupleElement};
 use super::relations::{Relation, tuple_ends};
 use crate::inference::library_has_member;
+use crate::inference::types::Type;
 
 /// An element of an array literal.
 #[derive(Clone, Copy, PartialEq)]
@@ -54,6 +55,8 @@ impl ElementPosition {
 
 #[derive(PartialEq)]
 pub(super) enum LiteralKind {
+  /// Conditional arms or distinct returns sharing one contextual type.
+  Alternatives(Vec<usize>),
   Array(Vec<ArrayPart>),
   /// The immediate call of a function, whose result has the place of the call.
   Call(usize),
@@ -90,7 +93,13 @@ pub(super) enum Returned {
 pub(super) struct ArgumentFunction {
   /// The address of its body.
   pub address: usize,
+  /// The signature that receives the result and the types of its unannotated defaults.
+  pub signature: usize,
+  pub defaults: Vec<(usize, Type)>,
+  /// The last parameter gives the element type of a rest array.
+  pub has_rest: bool,
   pub is_async: bool,
+  pub is_generator: bool,
   is_checked: bool,
   /// Whether it is a method, whose parameters TypeScript compares in both directions.
   pub is_bivariant: bool,
@@ -110,10 +119,14 @@ pub(super) struct ArgumentFunction {
 
 impl ArgumentFunction {
   /// The result can already be known from another reading of the program.
-  pub fn new(address: usize, literal: usize, returned: Returned, result: Option<NodeId>) -> Self {
+  pub fn new(address: usize, signature: usize, literal: usize, returned: Returned, result: Option<NodeId>) -> Self {
     Self {
       address,
+      signature,
+      defaults: vec![],
+      has_rest: false,
       is_async: false,
+      is_generator: false,
       is_checked: false,
       is_bivariant: false,
       is_method: false,
@@ -144,6 +157,16 @@ impl Replay {
   pub fn create(&mut self, literal: usize) -> Option<NodeId> {
     self.spend()?;
     match &self.literals[literal].kind {
+      LiteralKind::Alternatives(parts) => {
+        let types = parts.clone().into_iter().map(|part| self.create(part));
+        let types = types.collect::<Option<Vec<_>>>()?;
+        // Leave distinct scalar alternatives to the normal return inference, which
+        // tracks freshness separately for every member of the union.
+        if types.iter().any(|ty| matches!(self.nodes[*ty], Node::Plain(_))) && types.iter().any(|ty| *ty != types[0]) {
+          return None;
+        }
+        self.union(&types, Reduction::Subtype)
+      }
       LiteralKind::Array(elements) => {
         let elements = elements.clone();
         self.create_array(literal, &elements)
@@ -201,6 +224,7 @@ impl Replay {
       return false;
     }
     match &literal.kind {
+      LiteralKind::Alternatives(parts) => parts.iter().any(|part| self.has_method(*part)),
       LiteralKind::Array(elements) => {
         let mut elements = elements.iter().filter(|element| !element.is_spread);
         elements.any(|element| self.has_method(element.literal))
@@ -435,6 +459,7 @@ impl Replay {
       LiteralKind::Call(function) => {
         let place = self.place(parent, for_signature)?;
         return match place {
+          Some(place) if self.functions[function].is_generator => self.yield_place(place),
           Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
           place => Some(place),
         };
@@ -442,6 +467,7 @@ impl Replay {
       LiteralKind::Function(function) => {
         let place = self.place_of_result(parent)?;
         return match place {
+          Some(place) if self.functions[function].is_generator => self.yield_place(place),
           Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
           place => Some(place),
         };
@@ -615,10 +641,44 @@ impl Replay {
     result.map(Some)
   }
 
+  /// After inference, a type intersected with its own NoInfer wrapper is the same context.
+  fn without_barrier(&self, ty: NodeId) -> NodeId {
+    let inner = |id| match self.nodes[id] {
+      Node::NoInfer(ty) => ty,
+      _ => id,
+    };
+    if let Node::Intersection(types) = &self.nodes[ty]
+      && let Some(&first) = types.first()
+      && types.iter().all(|other| inner(*other) == inner(first))
+    {
+      return inner(first);
+    }
+    inner(ty)
+  }
+
+  /// Only iterable alternatives give a context to a yield expression.
+  #[allow(clippy::option_option)]
+  fn yield_place(&mut self, place: NodeId) -> Option<Option<NodeId>> {
+    let mut elements = vec![];
+    for ty in self.members(place) {
+      let ty = self.without_barrier(ty);
+      match self.nodes[ty] {
+        Node::Array { .. } | Node::Tuple { .. } => elements.push(self.element(ty)?),
+        Node::Generator { yielded, .. } | Node::Iterable(yielded) => elements.push(yielded),
+        _ => {}
+      }
+    }
+    if elements.is_empty() {
+      return Some(None);
+    }
+    self.union(&elements, Reduction::Literal).map(Some)
+  }
+
   /// The place of what an async function returns, which is the value of a promise or the value itself.
   pub fn awaited_place(&mut self, place: NodeId) -> Option<NodeId> {
     let mut types = vec![];
     for ty in self.members(place) {
+      let ty = self.without_barrier(ty);
       types.push(match self.nodes[ty] {
         Node::Promise(ty) if !matches!(self.nodes[ty], Node::Promise(_) | Node::Union(_)) => ty,
         _ => ty,
@@ -629,7 +689,7 @@ impl Replay {
     }
     // The type of an awaited type parameter is a type of its own.
     for ty in &mut types {
-      if self.is_generic(*ty) && !matches!(self.nodes[*ty], Node::Awaited(_)) {
+      if matches!(self.nodes[*ty], Node::Parameter(_) | Node::Member(..)) {
         *ty = self.add(Node::Awaited(*ty));
       }
     }
@@ -843,7 +903,9 @@ impl Replay {
       let mut signatures = vec![];
       for ty in own {
         match self.nodes[ty] {
-          Node::Function(function) if self.functions[function].params.len() >= required => {
+          Node::Function(function)
+            if self.functions[function].has_rest || self.functions[function].params.len() >= required =>
+          {
             signatures.push(PlaceSignature::Function(function));
           }
           Node::Signature(result) if required == 0 => signatures.push(PlaceSignature::Result(result)),
@@ -863,7 +925,7 @@ impl Replay {
       match first {
         PlaceSignature::Function(function) => {
           let function = &self.functions[*function];
-          Some((function.params.clone(), function.required))
+          Some((function.params.clone(), function.required, function.has_rest))
         }
         _ => None,
       }
@@ -898,7 +960,12 @@ impl Replay {
         // This is the type of a variable with this value, too.
         let result = self.create(part)?;
         let result = self.widen(result)?;
-        return self.set_result(function, result);
+        if !matches!(self.literals[part].kind, LiteralKind::Alternatives(_))
+          || !matches!(self.nodes[result], Node::Plain(_))
+        {
+          return self.set_result(function, result);
+        }
+        result
       }
       Returned::Value(value) => value,
     };
@@ -906,11 +973,17 @@ impl Replay {
       LiteralKind::Call(_) => PlaceSignature::None,
       _ => self.place_signature(literal)?,
     };
-    let place = match signature {
-      // The function is its own place, whose result is the value. This is no promise.
-      PlaceSignature::Function(place) if place == function && self.functions[function].is_async => None,
-      PlaceSignature::Function(place) if place == function => return self.set_result(function, value),
-      signature => self.result_of_signature(&signature)?,
+    // A union of signatures can itself contain this function. Its own result keeps
+    // the literal unless the function first wraps it in a promise.
+    let own = |ty: &PlaceSignature| matches!(ty, PlaceSignature::Function(index) if *index == function);
+    let is_own = own(&signature) || matches!(&signature, PlaceSignature::Union(types) if types.iter().any(own));
+    let place = if is_own {
+      if !self.functions[function].is_async {
+        return self.set_result(function, value);
+      }
+      None
+    } else {
+      self.result_of_signature(&signature)?
     };
     let place = match place {
       Some(place) if self.functions[function].is_async => self.place_in_promise(place)?,
@@ -925,7 +998,13 @@ impl Replay {
   }
 
   fn set_result(&mut self, function: usize, mut result: NodeId) -> Option<NodeId> {
-    if self.functions[function].is_async {
+    if self.functions[function].is_generator {
+      let is_async = self.functions[function].is_async;
+      result = self.add(Node::Generator {
+        yielded: result,
+        is_async,
+      });
+    } else if self.functions[function].is_async {
       // The function waits for a promise that it returns.
       let value = |ty: NodeId| match self.nodes[ty] {
         Node::Promise(value) => value,

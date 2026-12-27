@@ -815,7 +815,7 @@ fn run_passes(
   }
   if !syntax.enums.is_empty() {
     let is_script = scope.global && options.module_kind != Some(ModuleKind::Esm);
-    let setters = super::enums::Setters::find(&program, is_script);
+    let setters = super::enums::Definitions::find(&program, is_script);
     program.visit_mut_with(&mut super::enums::EnumObjects {
       enums: &syntax.enums,
       entries: enum_entries,
@@ -827,7 +827,7 @@ fn run_passes(
     program.visit_mut_with(&mut super::namespace_members::NamespaceMembers::new(&syntax));
   }
   if !syntax.enums.is_empty() || !syntax.blocks.is_empty() {
-    super::local_names::rename_parameters(&mut program, &syntax.blocks);
+    super::local_names::rename_parameters(&mut program, &syntax.blocks, host_names.numbered());
   }
   if kind == ModuleKind::Esm {
     // Only exports with a value are left now.

@@ -3047,9 +3047,6 @@ fn test_constant_enums_decided_by_types() {
 #[test]
 fn test_enums_with_calculated_members() {
   let pure = "/*#__PURE__*/ function(C)";
-  let early = |variable: &str| {
-    format!("{variable} = /*#__PURE__*/ (()=>((function(C) {{ C[C[\"A\"] = 1] = \"A\"; }})(C || (C = {{}})), C))();")
-  };
   let calculated = "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));";
   let pure_enum = format!("var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}(C || {{}});");
   for (code, expected) in [
@@ -3122,16 +3119,16 @@ fn test_enums_with_calculated_members() {
     // The descriptor can inherit a setter.
     (
       "Object.defineProperty(f(), \"A\", {}); enum C { A = 1 }",
-      early("var C"),
+      calculated.into(),
     ),
     (
       "Object.defineProperty(f(), \"A\", { get() {}, __proto__: g }); enum C { A = 1 }",
       calculated.into(),
     ),
-    // No descriptor can have both a value and a setter.
+    // A spread can run arbitrary code.
     (
       "Object.defineProperty(f(), \"A\", { ...g, value: 1 }); enum C { A = 1 }",
-      pure_enum.clone(),
+      calculated.into(),
     ),
     (
       "Object.defineProperty(f(), \"A\", { __proto__: null, get() {} }); enum C { A = 1 }",
@@ -3142,7 +3139,10 @@ fn test_enums_with_calculated_members() {
       "f()[`define\\u0050roperty`](f(), \"A\", g); enum C { A = 1 }",
       calculated.into(),
     ),
-    ("f()[`${g}Property`](f(), \"A\", g); enum C { A = 1 }", early("var C")),
+    (
+      "f()[`${g}Property`](f(), \"A\", g); enum C { A = 1 }",
+      calculated.into(),
+    ),
     (
       "f()[\"def\" + `ine${\"Property\"}`](f(), \"A\", g); enum C { A = 1 }",
       calculated.into(),
@@ -3151,18 +3151,18 @@ fn test_enums_with_calculated_members() {
     ("eval(\"1\"); enum C { A = 1 }", calculated.into()),
     ("(0, eval)(g); enum C { A = 1 }", calculated.into()),
     ("globalThis[\"ev\" + \"al\"](g); enum C { A = 1 }", calculated.into()),
-    ("new Function(g)(); enum C { A = 1 }", early("var C")),
-    ("g.constructor(\"return 1\")(); enum C { A = 1 }", early("var C")),
-    ("Reflect.get(f(), g); enum C { A = 1 }", early("var C")),
+    ("new Function(g)(); enum C { A = 1 }", calculated.into()),
+    ("g.constructor(\"return 1\")(); enum C { A = 1 }", calculated.into()),
+    ("Reflect.get(f(), g); enum C { A = 1 }", calculated.into()),
     (
       "Object.getOwnPropertyDescriptors(f()); enum C { A = 1 }",
-      early("var C"),
+      calculated.into(),
     ),
-    // Only the running program knows the function. Tools can still remove an enum that nothing uses.
-    ("f()[g()](f(), \"A\", {}); enum C { A = 1 }", early("var C")),
+    // An unknown function might install a setter that observes the writes.
+    ("f()[g()](f(), \"A\", {}); enum C { A = 1 }", calculated.into()),
     (
       "const { [g()]: h } = f(); export enum C { A = 1 }",
-      early("export var C"),
+      format!("export {calculated}"),
     ),
     (
       "f()[g()](f(), \"A\", {}); function h() { enum C { A = 1 } }",
@@ -3441,29 +3441,29 @@ fn test_constant_enums_of_unknown_objects() {
     // A derived class has the constants of its base class, whose value it keeps.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} f(M);",
-      "class M extends _extend(N, 1) { static{ _inheritEnums(this, 1); } }",
+      "class M extends (_base = _extend(N), _take()) { static{ _inheritEnums(this, _base); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(class extends N {});",
-      "f(class extends _extend(N, 1) { static{ _inheritEnums(this, 1); } });",
+      "f(class extends (_base = _extend(N), _take()) { static{ _inheritEnums(this, _base); } });",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } const B = N; class M extends B {} f(M);",
-      "class M extends _extend(B, 1) { static{ _inheritEnums(this, 1); } }",
+      "class M extends (_base = _extend(B), _take()) { static{ _inheritEnums(this, _base); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (k as any) {}",
-      "class M extends _extend(k, 1) { static{ _inheritEnums(this, 1); } }",
+      "class M extends (_base = _extend(k), _take()) { static{ _inheritEnums(this, _base); } }",
     ),
     // The base class has no name.
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (class extends N {}) {}",
-      "class M extends _extend(class extends _extend(N, 1) { static{ _inheritEnums(this, 1); } }, 2) { static{ _inheritEnums(this, 2); } }",
+      "class M extends (_base1 = _extend(class extends (_base = _extend(N), _take()) { static{ _inheritEnums(this, _base); } }), _take()) { static{ _inheritEnums(this, _base1); } }",
     ),
     // The own constants of a derived class come next to the ones of its base class.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} namespace M { export const enum E { B = 1 } } f(M); o.E.B;",
-      "class M extends _extend(N, 1) { static{ _inheritEnums(this, 1, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
+      "class M extends (_base = _extend(N), _take()) { static{ _inheritEnums(this, _base, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
     ),
     // An enum without code in its values stays in one statement.
     (
@@ -3618,11 +3618,8 @@ fn test_constant_enums_of_unknown_methods() {
     // A parameter has no place for a variable.
     (
       "function g(x = o.m?.(eval(\"1\")).E.A) {}",
-      call(
-        "_isMissingCall",
-        "o, (_target, _call)=>_target.m?.((_call(), eval(\"1\")))",
-      )
-      .replace(".A;", ".A) {}"),
+      r#"_isMissing(_methodOf(_hold(o), _take().m, true)) ? void 0 : _enumOf(_take()(eval("1")), "E", "A").A) {}"#
+        .into(),
     ),
   ] {
     let js = run(code, Default::default());
@@ -3631,19 +3628,30 @@ fn test_constant_enums_of_unknown_methods() {
   }
   let js = run("class C { static r = o.E.A; [o.E.A]() {} }", Default::default());
   assert_eq!(2, js.matches("_enumOf(o, \"E\", \"A\").A").count(), "{js}");
+  // Keep the rest of the parameter outside the local scope of the class.
+  let js = run(
+    "class B {} namespace B { export const enum E { A = 1 } } function g(x = (eval('var a=1'), class extends B {})) { return x } f(g()); o.E.A;",
+    Default::default(),
+  );
+  let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
+  assert!(
+    text.contains("function g(x = (eval('var a=1'), (()=>{ var _base;"),
+    "{js}"
+  );
+  assert!(!js.contains("_bases") && !js.contains("_takeBase"), "{js}");
   // A decorator can return another class, which has the constants, too.
   let code = "class B {} namespace B { export const enum E { A = 1 } } @k class C extends B {} f(C); o.E.A;";
   for (decorators, decorator) in [
-    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, 1)"),
+    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, ()=>_base)"),
     (
       DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
       "_keepEnums(k)",
     ),
-    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, 1)"),
+    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, ()=>_base)"),
   ] {
     let js = run(code, decorators);
     assert!(js.contains(decorator), "{js}");
-    assert!(js.contains("extends _extend(B, 1)"), "{js}");
+    assert!(js.contains("extends (_base = _extend(B), _take())"), "{js}");
   }
   // A decorator keeps its object.
   let js = run(
@@ -3651,7 +3659,7 @@ fn test_constant_enums_of_unknown_methods() {
     DecoratorsTranspileOption::None,
   );
   assert!(
-    js.contains("@_keepEnums(_methodOf(_hold(o), _take().d), void 0, 1)"),
+    js.contains("@_keepEnums(_methodOf(_hold(o), _take().d), void 0, ()=>_base)"),
     "{js}"
   );
   let js = run("@k class C {} f(C); o.E.A;", DecoratorsTranspileOption::None);

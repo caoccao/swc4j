@@ -543,6 +543,8 @@ impl Replay {
           is_readonly,
         })))
       }
+      // Mapping the methods preserves the types of their results.
+      Node::Generator { .. } | Node::Promise(_) => Some(Some(source)),
       // Without members, there is no object.
       Node::Empty | Node::Function(_) | Node::Hollow(_) | Node::NonPrimitive => Some(None),
       _ => None,

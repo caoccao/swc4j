@@ -17,30 +17,54 @@
 //! The texts in a program, which can be names of its variables and properties.
 
 use swc_ecma_ast::*;
+use swc_ecma_utils::number::ToJsString;
 
 use crate::inference::skip_assertions;
 
-/// The text of a string, also with several parts. A number counts as its text.
-pub(super) fn constant_text(expr: &Expr) -> Option<String> {
+enum Constant {
+  Number(f64),
+  Text(String),
+}
+
+impl Constant {
+  fn text(self) -> String {
+    match self {
+      Self::Number(value) => value.to_js_string(),
+      Self::Text(text) => text,
+    }
+  }
+
+  fn add(self, right: Self) -> Self {
+    match (self, right) {
+      (Self::Number(a), Self::Number(b)) => Self::Number(a + b),
+      (left, right) => Self::Text(left.text() + &right.text()),
+    }
+  }
+}
+
+/// Keep additions numeric until a string operand makes them concatenations.
+fn constant(expr: &Expr) -> Option<Constant> {
   match skip_assertions(expr) {
     Expr::Bin(bin) if bin.op == BinaryOp::Add => {
-      let mut parts = vec![constant_text(&bin.right)?];
+      let mut parts = vec![constant(&bin.right)?];
       let mut left = &*bin.left;
       while let Expr::Bin(bin) = skip_assertions(left)
         && bin.op == BinaryOp::Add
       {
-        parts.push(constant_text(&bin.right)?);
+        parts.push(constant(&bin.right)?);
         left = &bin.left;
       }
-      parts.push(constant_text(left)?);
-      parts.reverse();
-      Some(parts.concat())
+      Some(parts.into_iter().rev().fold(constant(left)?, Constant::add))
     }
-    Expr::Lit(Lit::Num(number)) => Some(number.value.to_string()),
-    Expr::Lit(Lit::Str(text)) => Some(text.value.to_string_lossy().into_owned()),
-    Expr::Tpl(template) => template_text(template),
+    Expr::Lit(Lit::Num(number)) => Some(Constant::Number(number.value)),
+    Expr::Lit(Lit::Str(text)) => Some(Constant::Text(text.value.to_string_lossy().into_owned())),
+    Expr::Tpl(template) => template_text(template).map(Constant::Text),
     _ => None,
   }
+}
+
+pub(super) fn constant_text(expr: &Expr) -> Option<String> {
+  constant(expr).map(Constant::text)
 }
 
 /// The text of a template without other values.
@@ -63,37 +87,33 @@ pub(super) fn split_texts(bin: &BinExpr) -> (Vec<String>, Vec<&Expr>) {
   }
   let mut texts = vec![];
   let mut others = vec![];
-  // The parts of the current text, from its end.
-  let mut parts = vec![];
-  let mut finish = |parts: &mut Vec<String>| {
-    parts.reverse();
-    if !parts.is_empty() {
-      texts.push(std::mem::take(parts).concat());
-    }
-  };
-  let mut rest = Some(bin);
-  while let Some(bin) = rest {
-    let left = match skip_assertions(&bin.left) {
-      Expr::Bin(left) if left.op == BinaryOp::Add => {
-        rest = Some(left);
-        None
+  let mut parts = vec![&*bin.right];
+  let mut left = &*bin.left;
+  while let Expr::Bin(bin) = skip_assertions(left)
+    && bin.op == BinaryOp::Add
+  {
+    parts.push(&bin.right);
+    left = &bin.left;
+  }
+  parts.push(left);
+  let mut current: Option<Constant> = None;
+  for part in parts.into_iter().rev() {
+    match constant(part) {
+      Some(right) => {
+        current = Some(match current {
+          Some(left) => left.add(right),
+          None => right,
+        })
       }
-      left => {
-        rest = None;
-        Some(left)
-      }
-    };
-    for part in std::iter::once(&*bin.right).chain(left) {
-      match constant_text(part) {
-        Some(text) => parts.push(text),
-        None => {
-          finish(&mut parts);
-          others.push(part);
-        }
+      None => {
+        texts.extend(current.take().map(Constant::text));
+        others.push(part);
+        // After an unknown operand the known suffix may be concatenated as text.
+        current = Some(Constant::Text(String::new()));
       }
     }
   }
-  finish(&mut parts);
+  texts.extend(current.map(Constant::text));
   (texts, others)
 }
 

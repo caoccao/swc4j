@@ -110,7 +110,8 @@ impl<'a> Symbols<'a> {
         return self.is_assignable(&source, target).filter(|result| *result);
       }
     }
-    if source.is_same(target) {
+    // A type parameter belongs to a union that contains it, even before its argument is known.
+    if source.is_same(target) || matches!(source, Type::Parameter(_)) && target.members().contains(source) {
       let is_unclear = |ty: &Type| self.inference.unclear.contains(ty);
       return (!source.members().iter().any(is_unclear)).then_some(true);
     }

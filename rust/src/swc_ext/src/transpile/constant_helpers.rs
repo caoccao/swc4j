@@ -40,9 +40,8 @@ use super::names::{reserve, reserve_from};
 use super::optional_chains::CallVariable;
 
 /// The variables and functions of the file `enum_constants.js`.
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 17] = [
   "_addEnums",
-  "_bases",
   "_constants",
   "_enumOf",
   "_enumOfKey",
@@ -59,16 +58,14 @@ const NAMES: [&str; 19] = [
   "_none",
   "_start",
   "_take",
-  "_takeBase",
 ];
 
 /// The functions and what they need, except for `_constants`.
-const NEEDED: [(&str, &str); 10] = [
+const NEEDED: [(&str, &str); 9] = [
   ("_enumOf", "_enumOfKey"),
-  ("_extend", "_bases"),
+  ("_extend", "_link"),
   ("_hold", "_link"),
   ("_inheritEnums", "_addEnums"),
-  ("_inheritEnums", "_takeBase"),
   ("_isMissingMethod", "_isMissingCall"),
   ("_keepEnums", "_addEnums"),
   ("_keepEnums", "_inheritEnums"),
@@ -108,11 +105,9 @@ pub(super) struct ConstantHelpers {
   has_global_call: bool,
   /// The name of the parameter for the key of an optional call.
   pub key: Atom,
-  /// The number of the last class with a base class that is not known.
-  last_place: usize,
   names: HashMap<&'static str, Atom>,
   /// The variable of a script.
-  script: Option<Atom>,
+  pub script: Option<Atom>,
   /// The name of the parameter for the object of an optional call.
   pub target: Atom,
   used: HashSet<&'static str>,
@@ -144,7 +139,6 @@ impl ConstantHelpers {
       has_function_call: false,
       has_global_call: false,
       key: reserve(names, "_key"),
-      last_place: 0,
       names: own_names,
       script,
       target: reserve(names, "_target"),
@@ -166,12 +160,6 @@ impl ConstantHelpers {
       Some(script) => ident(script).make_member(name.into()).into(),
       None => ident(&self.names[name]).into(),
     }
-  }
-
-  /// The number of a class with a base class that is not known.
-  pub fn next_place(&mut self) -> Expr {
-    self.last_place += 1;
-    Number::from(self.last_place).into()
   }
 
   /// The variable for optional calls in code that is in no function.
@@ -212,7 +200,7 @@ impl ConstantHelpers {
     let is_script = self.script.is_some();
     let mut functions = vec![];
     if self.has_global_call {
-      functions.push(call_variable(&self.call));
+      functions.push(temporary(&self.call));
     }
     let mut wrapper = vec![];
     for stmt in CODE.iter() {
@@ -239,8 +227,8 @@ impl ConstantHelpers {
   }
 }
 
-/// The declaration of the variable that tells whether an optional call runs.
-pub(super) fn call_variable(name: &Atom) -> Stmt {
+/// A temporary for an optional call or the enum table of a base class.
+pub(super) fn temporary(name: &Atom) -> Stmt {
   let variable = VarDeclarator {
     span: DUMMY_SP,
     name: ident(name).into(),

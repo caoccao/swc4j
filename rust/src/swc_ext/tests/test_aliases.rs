@@ -26755,6 +26755,88 @@ fn test_alias_keys_of_functions_in_lists() {
   }
 }
 
+/// A call supplies a context to the parts of its argument, even across a return, await or yield.
+#[test]
+fn test_alias_keys_of_contextual_results() {
+  for (parameter, argument, expected) in [
+    ("<const T>(x:T)", "(async()=>await 1)()", "Promise<number>"),
+    ("<T>(x:T|(()=>T))", "(async()=>()=>1)()", "Promise<() => number>"),
+    ("<T>(x:T|[T])", "(async()=>[1])()", "Promise<[number]>"),
+    ("<T>(x:T|[T])", "(()=>b ? [()=>1] : [()=>1])()", "() => number"),
+    (
+      "<T>(x:T|[T])",
+      "(()=>{if(b)return [()=>1];return [()=>1]})()",
+      "() => number",
+    ),
+    ("<T>(x:Readonly<T>)", "(()=>{const q=0;return [1]})()", "[number]"),
+    (
+      "<const T>(x:T|[T])",
+      "(function*(){yield [1]})()",
+      "Generator<readonly [1], void, unknown>",
+    ),
+    (
+      "<const T>(x:T)",
+      "(function*(){yield [1]})()",
+      "Generator<number[], void, unknown>",
+    ),
+    (
+      "<T>(x:T & Partial<T>)",
+      "(function*(){yield ()=>1})()",
+      "Generator<() => 1, void, unknown>",
+    ),
+    (
+      "<T>(x:T|[T])",
+      "[function*(){yield ()=>1}]",
+      "() => Generator<() => 1, void, unknown>",
+    ),
+    (
+      "<T>(x:(()=>T)[])",
+      "[async function*(){yield ()=>1}]",
+      "AsyncGenerator<() => 1, void, unknown>",
+    ),
+    ("<T>(x:T|[T])", "[async()=>await (()=>1)]", "() => Promise<() => 1>"),
+    ("<const T>(x:(()=>T)[])", "[()=>b ? 1 : 1]", "number"),
+    (
+      "<const T>(x:T & Readonly<T>)",
+      "[(v=0)=>1]",
+      "readonly [(v?: number) => 1]",
+    ),
+    (
+      "<const T>(x:T & Readonly<T>)",
+      "[(...v:number[])=>1]",
+      "readonly [(...v:number[]) => 1]",
+    ),
+    (
+      "<T>(x:T|[T])",
+      "[()=>{void 0;return [()=>1,()=>2]}]",
+      "() => (() => number)[]",
+    ),
+    ("<T>(x:T|[T,T?])", "[()=>1,()=>1]", "() => number"),
+    (
+      "<T>(x:T|[T,T?])",
+      "[function(){return 1},function(){return 1}]",
+      "() => number",
+    ),
+    ("<T>(x:T|[T,T?])", "[function(){return 1},()=>1]", "() => 1"),
+    ("<T>(x:T|[T,T?])", "[()=>1,function(){return 1}]", "() => 1"),
+    (
+      "<const T>(x:T|T[])",
+      "[()=>()=>1,function(){return ()=>1}]",
+      "() => () => 1",
+    ),
+  ] {
+    let code =
+      format!("declare const b:boolean; declare function f{parameter}:T; function get(){{return f({argument})}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+  // Comparing the catch methods requires comparing Promise<U | T> with a second instance of the same type.
+  assert_condition(
+    "declare function f<T>(x:Readonly<T>):T; const r=f((async()=>[1])())",
+    "typeof r extends { catch: <U = never>(onrejected?: ((reason: any) => U | PromiseLike<U>) | null) => Promise<[number] | U> }",
+    true,
+  );
+}
+
 /// What a function returns in `(() => [1])()` goes where the call goes. An annotation and a parameter without a type stop that.
 #[test]
 fn test_alias_keys_of_immediate_calls() {

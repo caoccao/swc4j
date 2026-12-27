@@ -1080,8 +1080,21 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testCommonJsEnumEvaluationScopes() throws Exception {
+        assertCommonJsResults(List.of(
+                List.of("declare const N_1:number; (globalThis as any)['N_'+(0+1)]=74; namespace N { const N=1; export const value=eval('N_'+(0+1))===74 } export = N.value;", "true"),
+                List.of("declare const N_1:number; (globalThis as any).N_1=74; namespace N { const N=1; export const value=eval(['N',1].join('_')) } export = N.value;", "74"),
+                List.of("class N{} namespace N { export const enum E { A=42 } export const v=1 } const P=new Proxy(class {},{getPrototypeOf(){throw Error()}}); function make(b:any){function key(){if(b!==P)make(P);return 'x'}return class extends b {[key()](){}}} function read(x:ID<typeof N>){return x.E.A} export = [read(make(N)),read(N)];", "[42,42]"),
+                List.of("class N{} namespace N { export const enum E { A=42 } export const v=1 } function read(x:ID<typeof N>){return x.E.A} function make(C=class extends N {}){return C} class X{D=class extends N {}} export = [read(make()),make().name,read(new X().D),new X().D.name];", "[42,\"C\",42,\"D\"]")));
+    }
+
+    @Test
     public void testCommonJsEnumsOfChangedPrototypesAtRuntime() throws Exception {
         assertCommonJsResults(List.of(
+                List.of("let seen=\"\";(Object.prototype as any).set=()=>{seen=typeof E}; Object.defineProperty(Object.prototype, \"A\", {[\"__proto__\"]:null} as any); enum E{A=1} export = seen;", "\"object\""),
+                List.of("let seen=\"\"; Object.defineProperty(Object.prototype, \"A\", {get enumerable(){delete (this as any).value;return true},value:true,set(v){seen=typeof E}}); enum E{A=1} export = seen;", "\"object\""),
+                List.of("let seen=\"\";const k=[\"define\",\"Property\"].join(\"\");const g=Reflect.get; g(Object,k)(Object.prototype,\"A\",{set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),
+                List.of("let seen=\"\";const g=(()=>0).constructor as any;g(\"return Object['define' + 'Property']\")()(Object.prototype,\"A\",{set(){seen=typeof E}}); enum E{A=1} export = seen;", "\"object\""),
                 List.of("let seen=\"\"; Object.defineProperty(globalThis.Object.prototype,\"A\",{set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),
                 List.of("let seen=\"\"; Object.defineProperty(globalThis.Object.prototype,\"1\",{set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),
                 List.of("let seen=\"\"; Object.defineProperty(Object.prototype,\"A\",{set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),
@@ -2818,6 +2831,9 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("var _constants_shared=1;", "namespace N { export const enum E { A=42 } export const v=1 } function read(x:ID<typeof N>){return x.E.A} var result=[read(N),_constants_shared].join()", "42,1"),
                 List.of(";", "var log:Loose[]=[]; enum E {A=1} var first=E; enum E {B=2} var result=[E===first,E.A,E.B,E[2]].join()", "true,1,2,B"),
                 List.of("var E:Loose=null;", "var result:Loose; { enum E {A=(log=typeof E,1)} result=[E.A,log].join() } var log:Loose", "1,object"),
+                // V8 can force strict mode. Compare the scope of eval with the same argument in a direct call.
+                List.of("function direct(y=eval('var a=1;1'),z=eval('typeof a')){return [z,eval('typeof a')].join()}", "namespace N { export const enum E { A=42 } export const v=1 } var calls=0; function read(x:Loose,y=x.m?.(eval('var a=1;++calls')).E.A,z=eval('typeof a')){return [y,[z,eval('typeof a')].join()===direct()]} var result=[N.v,read({n:9,m(){return {E:{A:this.n}}}}),read({})[0],calls].join()", "1,9,true,,1"),
+                List.of(";", "namespace N { export const enum E { A=42 } export const v=1 } const iter=Array.prototype[Symbol.iterator]; var count=0; Array.prototype[Symbol.iterator]=function(){count++;return iter.call(this)}; function read(o:Loose,x=o.m?.(eval('1')).E.A){return x} var result=[read({m(){return N}}),count].join()", "42,0"),
                 // With its own declaration of the enum, the second script has the value itself.
                 List.of("namespace N { export const enum E { A = 42 } export const x = 1 }", "declare namespace N { const enum E { A = 42 } const x: number } function read(x: typeof N) { return x.E.A } var result = read(N)", "42"))) {
             int count = row.size() - 1;

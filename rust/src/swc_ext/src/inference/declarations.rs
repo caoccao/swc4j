@@ -552,6 +552,7 @@ fn is_literal(expr: &Expr) -> bool {
 /// Whether a value can only be one of several literals.
 fn has_only_literals(expr: &Expr) -> bool {
   match expr.unwrap_parens() {
+    Expr::Await(value) => has_only_literals(&value.arg),
     Expr::Cond(cond) => has_only_literals(&cond.cons) && has_only_literals(&cond.alt),
     expr => is_literal(expr),
   }
@@ -4035,7 +4036,7 @@ impl<'a> Symbols<'a> {
     let mut types = vec![];
     for value in returns {
       // A type parameter such as `const T` only keeps the literals in an array or an object that the function returns.
-      let expected = if has_const_place && (is_literal(value) || is_called && has_only_literals(value)) {
+      let expected = if has_const_place && has_only_literals(value) {
         None
       } else {
         expected.clone()

@@ -272,6 +272,16 @@ impl Replay {
       }
       (Node::Empty | Node::Hollow(_), Node::Empty | Node::Hollow(_)) => Some(true),
       (Node::Opaque, Node::Opaque) | (Node::Unresolved(_), _) | (_, Node::Unresolved(_)) => None,
+      (
+        Node::Generator {
+          yielded: source,
+          is_async,
+        },
+        Node::Generator {
+          yielded: target,
+          is_async: other,
+        },
+      ) if is_async == other => self.is_related(*source, *target, Relation::Identity),
       (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, Relation::Identity),
       // Two of them can only be equal if they have the same index, which was the first question.
       _ => Some(false),
@@ -342,8 +352,15 @@ impl Replay {
         self.is_related(element, other, relation)
       }
       (Node::Function(_) | Node::Signature(_), Node::Function(_) | Node::Signature(_)) => {
-        let (params, required) = self.parameters(&first);
-        let (others, _) = self.parameters(&second);
+        let (mut params, required, rest) = self.parameters(&first);
+        let (mut others, other_required, other_rest) = self.parameters(&second);
+        // A rest array supplies its element type at every remaining position.
+        if rest {
+          params.resize(others.len().max(params.len()), *params.last()?);
+        }
+        if other_rest {
+          others.resize(params.len().max(others.len()), *others.last()?);
+        }
         let count = if relation == Relation::StrictSubtype {
           params.len()
         } else {
@@ -355,7 +372,6 @@ impl Replay {
         if !self.is_accepting(&params, &others, &second, relation)? {
           return Some(false);
         }
-        let (_, other_required) = self.parameters(&second);
         // `(v?: T) => void` accepts the same values as `(v: T) => void`, but it comes after it in a strict order.
         for index in required..other_required.min(params.len()) {
           if relation == Relation::StrictSubtype && self.is_related(params[index], others[index], relation)? {
@@ -425,6 +441,16 @@ impl Replay {
         let element = self.element(source)?;
         self.is_related(element, *other, relation)
       }
+      (
+        Node::Generator {
+          yielded: source,
+          is_async,
+        },
+        Node::Generator {
+          yielded: target,
+          is_async: other,
+        },
+      ) if is_async == other => self.is_related(*source, *target, relation),
       (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, relation),
       (Node::Function(_) | Node::Object(_) | Node::Promise(_) | Node::Signature(_), Node::Iterable(_)) => Some(false),
       (Node::Picked { .. }, _) | (_, Node::Iterable(_) | Node::Picked { .. }) => None,
@@ -600,10 +626,13 @@ impl Replay {
   }
 
   /// The parameters of a function type, and the number of the ones that a call needs.
-  fn parameters(&self, function: &Node) -> (Vec<NodeId>, usize) {
+  fn parameters(&self, function: &Node) -> (Vec<NodeId>, usize, bool) {
     match function {
-      Node::Function(index) => (self.functions[*index].params.clone(), self.functions[*index].required),
-      _ => (vec![], 0),
+      Node::Function(index) => {
+        let function = &self.functions[*index];
+        (function.params.clone(), function.required, function.has_rest)
+      }
+      _ => (vec![], 0, false),
     }
   }
 

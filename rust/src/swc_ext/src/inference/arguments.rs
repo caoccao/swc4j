@@ -34,7 +34,7 @@ use super::declarations::{
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
 use super::relations::any;
-use super::replay::{ReplayArgument, ReplayCall, ReplayPlace, returns_part, without_const_assertion};
+use super::replay::{ReplayArgument, ReplayCall, ReplayPlace, without_const_assertion};
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -413,7 +413,10 @@ impl<'a> Symbols<'a> {
       });
     }
     // The other rules know the types of values without any parts.
-    if !arguments.iter().any(|argument| has_list(argument.expr)) {
+    if !arguments
+      .iter()
+      .any(|argument| self.has_list(call.site.block, argument.expr))
+    {
       return None;
     }
     let params: Vec<_> = indexes.iter().map(|index| &call.type_params.params[*index]).collect();
@@ -2109,12 +2112,38 @@ impl Visit for Calls {
   }
 }
 
-/// Whether a value is a literal with parts or a function, so that its type can depend on the time when something reads it.
-fn has_list(expr: &Expr) -> bool {
-  match without_const_assertion(expr).0 {
-    Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) => true,
-    call @ (Expr::Call(_) | Expr::OptChain(_)) => returns_part(call, has_list),
-    _ => false,
+impl<'a> Symbols<'a> {
+  /// Immediate calls supply the same context to each returned expression, including in longer blocks.
+  fn has_list(&mut self, block: usize, expr: &'a Expr) -> bool {
+    let value = without_const_assertion(expr).0;
+    let callee = match value {
+      Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) => return true,
+      Expr::Await(value) => return self.has_list(block, &value.arg),
+      Expr::Cond(cond) => return self.has_list(block, &cond.cons) || self.has_list(block, &cond.alt),
+      Expr::Call(call) => call.callee.as_expr(),
+      Expr::OptChain(chain) => chain.base.as_call().map(|call| &call.callee),
+      _ => return false,
+    };
+    let Some(body) = callee.and_then(|expr| super::calls::called_function(expr)) else {
+      return false;
+    };
+    if body.return_type().is_some() {
+      return false;
+    }
+    self.read_function(block, body);
+    let Some(flow) = self.flow.functions.get(&body.address()) else {
+      return false;
+    };
+    let values = if body.is_generator() {
+      flow
+        .yields
+        .iter()
+        .filter_map(|value| value.expr.arg.as_deref())
+        .collect()
+    } else {
+      flow.returns.clone()
+    };
+    values.iter().any(|expr| self.has_list(block, expr))
   }
 }
 

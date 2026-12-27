@@ -27,14 +27,8 @@
 //! })(N || (N = {}));
 //! ```
 //!
-//! If only the running program knows whether there is such a setter, tools can still remove an enum that nothing uses. The
-//! setter can give the variable another value, which it keeps:
-//!
-//! ```js
-//! var N = /*#__PURE__*/ (() => ((function(N) {
-//!   N[N["A"] = 1] = "A";
-//! })(N || (N = {})), N))();
-//! ```
+//! A possible setter also makes the writes observable when the enum itself is unused. Only keep SWC's
+//! pure annotation when the writes and the member initializers are both inert.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,28 +49,18 @@ pub(super) struct EnumObjects<'a> {
   /// The calls that have to run as soon as the object of an enum exists, with the object as the first argument.
   pub entries: HashMap<Span, Expr>,
   /// Whether the prototype of all objects can have setters.
-  pub setters: Setters,
+  pub setters: bool,
   pub unresolved: SyntaxContext,
-}
-
-/// Whether the prototype of all objects can have a setter with the name of a member.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Setters {
-  None,
-  /// The code uses properties with names that only the running program knows.
-  Possible,
-  /// The code uses the functions that define a setter, or it is a script, which other scripts can prepare.
-  Expected,
 }
 
 /// Finds the functions that define a setter. Too many expressions lead to the prototype of all objects, so that the object
 /// that they get does not matter.
-pub(super) struct Definitions(Setters);
+pub(super) struct Definitions(bool);
 
 /// Whether a property with this descriptor can have a setter.
-fn setters_of(descriptor: &Expr) -> Setters {
+fn can_have_setter(descriptor: &Expr) -> bool {
   let Expr::Object(descriptor) = skip_assertions(descriptor) else {
-    return Setters::Expected;
+    return true;
   };
   let name = |name: &PropName| match name {
     PropName::BigInt(_) | PropName::Num(_) => Some(String::new()),
@@ -84,42 +68,43 @@ fn setters_of(descriptor: &Expr) -> Setters {
     PropName::Ident(id) => Some(id.sym.to_string()),
     PropName::Str(text) => Some(text.value.to_string_lossy().into_owned()),
   };
-  let mut is_expected = false;
-  let mut is_possible = true;
+  let mut has_data = false;
+  let mut inherits = true;
   for prop in &descriptor.props {
-    let (name, value) = match prop {
-      PropOrSpread::Prop(prop) => match &**prop {
-        Prop::Assign(_) => (None, None),
-        Prop::Getter(getter) => (name(&getter.key), None),
-        Prop::KeyValue(prop) => (name(&prop.key), Some(&prop.value)),
-        Prop::Method(method) => (name(&method.key), None),
-        Prop::Setter(setter) => (name(&setter.key), None),
-        Prop::Shorthand(id) => (Some(id.sym.to_string()), None),
-      },
-      PropOrSpread::Spread(_) => (None, None),
+    let PropOrSpread::Prop(prop) = prop else {
+      return true;
     };
-    match name.as_deref() {
-      // No property can have both a value and a setter.
-      Some("value" | "writable") => return Setters::None,
-      Some("__proto__") if value.is_some_and(|value| matches!(skip_assertions(value), Expr::Lit(Lit::Null(_)))) => {
-        is_possible = false;
+    let key = match &**prop {
+      // The runtime reads enumerable and configurable before value and writable. A getter
+      // can delete either data field before that check.
+      Prop::Getter(_) | Prop::Assign(_) => return true,
+      Prop::KeyValue(prop) => {
+        let key = name(&prop.key);
+        if key.as_deref() == Some("__proto__") && !prop.key.is_computed() {
+          if !matches!(skip_assertions(&prop.value), Expr::Lit(Lit::Null(_))) {
+            return true;
+          }
+          inherits = false;
+        }
+        key
       }
-      Some("__proto__" | "set") | None => is_expected = true,
+      Prop::Method(method) => name(&method.key),
+      Prop::Setter(setter) => name(&setter.key),
+      Prop::Shorthand(id) => Some(id.sym.to_string()),
+    };
+    match key.as_deref() {
+      Some("value" | "writable") => has_data = true,
+      Some("set") | None => return true,
       _ => {}
     }
   }
-  // The prototype of the descriptor can have the setter.
-  match (is_expected, is_possible) {
-    (true, _) => Setters::Expected,
-    (false, true) => Setters::Possible,
-    (false, false) => Setters::None,
-  }
+  inherits && !has_data
 }
 
-impl Setters {
+impl Definitions {
   /// The code of a module can only know its own setters. A script shares its objects with the other scripts.
-  pub fn find(code: &impl VisitWith<Definitions>, is_script: bool) -> Self {
-    let mut definitions = Definitions(if is_script { Self::Expected } else { Self::None });
+  pub fn find(code: &impl VisitWith<Self>, is_script: bool) -> bool {
+    let mut definitions = Self(is_script);
     if !is_script {
       code.visit_with(&mut definitions);
     }
@@ -133,22 +118,18 @@ fn is_unknown_name(key: &Expr) -> bool {
 }
 
 impl Definitions {
-  fn add(&mut self, setters: Setters) {
-    self.0 = self.0.max(setters);
-  }
-
   fn add_text(&mut self, text: &str) {
     // The code in a string can have an escape sequence in a name.
     let has_name = |text: &str| {
       let names = ["__defineSetter__", "defineProperties", "defineProperty"];
       names.iter().any(|name| text.contains(name))
     };
-    if text == "eval" || has_name(text) || text.contains('\\') && has_name(&unescaped(text)) {
-      // The code in a string can do everything, and it can use the variable of the enum.
-      self.add(Setters::Expected);
-    } else if text == "Function" || text.contains("getOwnPropertyDescriptors") {
-      // The descriptors have the functions without their names.
-      self.add(Setters::Possible);
+    if matches!(text, "eval" | "Function")
+      || has_name(text)
+      || text.contains('\\') && has_name(&unescaped(text))
+      || text.contains("getOwnPropertyDescriptors")
+    {
+      self.0 = true;
     }
   }
 }
@@ -163,23 +144,14 @@ impl Visit for Definitions {
   fn visit_call_expr(&mut self, call: &CallExpr) {
     let callee = call.callee.as_expr().map(|callee| skip_assertions(callee));
     if let Some(Expr::Member(member)) = callee
-      && let Some(name) = written_name(&member.prop)
+      && written_name(&member.prop).as_deref() == Some("defineProperty")
+      && !matches!(skip_assertions(&member.obj), Expr::Ident(id) if id.sym == "Reflect")
+      && let [_, _, descriptor] = &*call.args
+      && call.args.iter().all(|arg| arg.spread.is_none())
     {
-      let is_reflect = matches!(skip_assertions(&member.obj), Expr::Ident(id) if id.sym == "Reflect");
-      match &*name {
-        "defineProperty" if !is_reflect && call.args.iter().all(|arg| arg.spread.is_none()) => {
-          if let [_, _, descriptor] = &*call.args {
-            self.add(setters_of(&descriptor.expr));
-            member.obj.visit_with(self);
-            return call.args.visit_with(self);
-          }
-        }
-        // `Reflect.get(Object, name)` is `Object[name]`, and `f.constructor(code)` is `Function(code)`.
-        "constructor" | "get" if (name == "constructor" || is_reflect) && !call.args.is_empty() => {
-          self.add(Setters::Possible);
-        }
-        _ => {}
-      }
+      self.0 |= can_have_setter(&descriptor.expr);
+      member.obj.visit_with(self);
+      return call.args.visit_with(self);
     }
     call.visit_children_with(self);
   }
@@ -193,7 +165,7 @@ impl Visit for Definitions {
 
   fn visit_computed_prop_name(&mut self, name: &ComputedPropName) {
     if is_unknown_name(&name.expr) {
-      self.add(Setters::Possible);
+      self.0 = true;
     }
     name.visit_children_with(self);
   }
@@ -212,7 +184,27 @@ impl Visit for Definitions {
     self.add_text(&name.sym);
   }
 
+  fn visit_object_pat_prop(&mut self, prop: &ObjectPatProp) {
+    // Both operations can be extracted, renamed, bound, or called through another alias.
+    let key = match prop {
+      ObjectPatProp::Assign(assign) => Some(assign.key.sym.clone()),
+      ObjectPatProp::KeyValue(pair) => match crate::symbols::member_name(&pair.key) {
+        crate::symbols::MemberName::Known(name) => Some(name),
+        _ => None,
+      },
+      ObjectPatProp::Rest(_) => None,
+    };
+    if matches!(key.as_deref(), Some("get" | "constructor")) {
+      self.0 = true;
+    }
+    prop.visit_children_with(self);
+  }
+
   fn visit_member_expr(&mut self, member: &MemberExpr) {
+    // The receiver may be an alias of Reflect or a function whose constructor is Function.
+    if matches!(written_name(&member.prop).as_deref(), Some("get" | "constructor")) {
+      self.0 = true;
+    }
     // The key of `N[N["A"] = 1] = "A"` is the value of a member.
     if let MemberProp::Computed(key) = &member.prop
       && let Expr::Assign(assign) = &*key.expr
@@ -282,28 +274,6 @@ fn without_result(call: &mut CallExpr) {
   }
 }
 
-/// Give the variable its value before the call, but keep the enum in one expression that tools can remove.
-fn assign_early(name: Ident, call: &mut CallExpr) {
-  let span = std::mem::replace(&mut call.span, DUMMY_SP);
-  if let Some(arg) = call.args.first_mut() {
-    *arg.expr = enum_object(name.clone());
-  }
-  without_result(call);
-  let value = SeqExpr {
-    span: DUMMY_SP,
-    exprs: vec![Expr::from(call.take()).into(), name.into()],
-  };
-  let function = ArrowExpr {
-    body: Box::new(ArrowFunctionBody::Expr(value.wrap_with_paren().into())),
-    ..Default::default()
-  };
-  *call = CallExpr {
-    span,
-    callee: Expr::from(function).wrap_with_paren().as_callee(),
-    ..Default::default()
-  };
-}
-
 /// The name of the enum in its function.
 fn object(function: &Function) -> Option<Ident> {
   let param = function.params.first()?;
@@ -318,7 +288,7 @@ impl EnumObjects<'_> {
     };
     let stmts = function.body.iter().flat_map(|body| &body.stmts);
     let mut stmts = stmts.filter_map(|stmt| stmt.as_expr());
-    self.setters == Setters::Expected || stmts.any(|stmt| self.value_runs_code(&stmt.expr, &object.to_id()))
+    self.setters || stmts.any(|stmt| self.value_runs_code(&stmt.expr, &object.to_id()))
   }
 
   /// The value in `N["A"] = "a"`, or in the assignment that is the key of `N[N["A"] = 1] = "A"`.
@@ -379,16 +349,7 @@ impl EnumObjects<'_> {
     self.add_entry(variable.span, init);
     let (function, _) = parts(init)?;
     if !self.runs_code(function) {
-      if self.setters == Setters::None {
-        return None;
-      }
-      // An assignment in the value of a `let` would be too early.
-      if variable.kind == VarDeclKind::Var
-        && let Some(call) = init.as_mut_call().filter(|call| call.span.is_pure())
-      {
-        assign_early(name, call);
-        return None;
-      }
+      return None;
     }
     let (_, arg) = parts(init)?;
     *arg = enum_object(name);

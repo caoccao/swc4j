@@ -110,6 +110,11 @@ pub(super) enum Node {
   },
   /// A type without parts, e.g. `string`, `1` or `null`.
   Plain(Type),
+  /// A generator that yields values without consuming input or returning a final value.
+  Generator {
+    yielded: NodeId,
+    is_async: bool,
+  },
   /// `Promise<T>`
   Promise(NodeId),
   /// A function type without parameters and its result.
@@ -312,6 +317,7 @@ impl Replay {
         | Node::Mapped(_)
         | Node::Object(_)
         | Node::Picked { .. }
+        | Node::Generator { .. }
         | Node::Promise(_)
         | Node::Signature(_)
         | Node::Skipped
@@ -324,7 +330,7 @@ impl Replay {
     match &self.nodes[id] {
       Node::Array { element, .. } => self.has_skipped(*element),
       Node::Object(index) => self.objects[*index].props.iter().any(|(_, ty)| self.has_skipped(*ty)),
-      Node::Promise(ty) => self.has_skipped(*ty),
+      Node::Generator { yielded: ty, .. } | Node::Promise(ty) => self.has_skipped(*ty),
       Node::Skipped => true,
       Node::Tuple { elements, .. } => elements.iter().any(|element| self.has_skipped(element.ty)),
       Node::Union(types) => types.iter().any(|ty| self.has_skipped(*ty)),
@@ -363,6 +369,7 @@ impl Replay {
       | Node::Keys(ty)
       | Node::Member(ty, _)
       | Node::NoInfer(ty)
+      | Node::Generator { yielded: ty, .. }
       | Node::Promise(ty)
       | Node::Signature(ty) => is_generic(ty),
       Node::Mapped(mapped) => {
@@ -744,7 +751,9 @@ impl Replay {
         }
         // `object` has no members.
         Node::NonPrimitive => Some(self.add(Node::Hollow(mapped))),
-        Node::Object(_) if self.has_all_keys(keys, mapped.object) => self.mapped_member(mapped, mapped.object),
+        Node::Generator { .. } | Node::Promise(_) | Node::Object(_) if self.has_all_keys(keys, mapped.object) => {
+          self.mapped_member(mapped, mapped.object)
+        }
         Node::Parameter(_) => Some(self.add(Node::Mapped(MappedNode {
           keys: MappedKeys::Given(keys),
           ..mapped
@@ -859,7 +868,7 @@ impl Replay {
       Node::Empty | Node::Function(_) | Node::Hollow(_) | Node::Signature(_) | Node::Unknown => {
         Some(self.add(Node::Hollow(MappedNode { object, ..mapped })))
       }
-      Node::Never | Node::NonPrimitive | Node::Plain(_) => Some(object),
+      Node::Never | Node::NonPrimitive | Node::Plain(_) | Node::Generator { .. } | Node::Promise(_) => Some(object),
       Node::Picked { .. } => self.picked(MappedNode { object, ..mapped }, object),
       Node::Mapped(_) | Node::Parameter(_) => Some(self.add(Node::Mapped(MappedNode { object, ..mapped }))),
       _ => None,

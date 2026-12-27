@@ -44,9 +44,6 @@ var _constants = class Table extends class {
   }
 };
 
-// The base classes of the classes that did not run their first code yet, each with the number of its place in the file.
-var _bases;
-
 // The object in the middle of an optional chain, which the next expression takes at once.
 var _link;
 
@@ -91,13 +88,11 @@ function _enumOfKey(object, enums, key, member) {
   return value;
 }
 
-// Keeps the base class of a class for `_takeBase()`. A class that fails leaves its base behind, so the number of them has a
-// limit, which the stack does not reach.
-function _extend(base, place) {
-  const count = _bases ? _bases.count + 1 : 1;
-  const isFull = count > 10000;
-  _bases = { __proto__: null, base, count: isFull ? 1 : count, outer: isFull ? void 0 : _bases, place };
-  return base;
+// Save only the enum table in the current evaluation. The extends expression takes the base back immediately,
+// before validation, computed keys or decorators can run user code.
+function _extend(base) {
+  _link = base;
+  return _constants?.get(base);
 }
 
 // Keeps an object for `_take()`.
@@ -106,8 +101,7 @@ function _hold(object) {
 }
 
 // Adds the enums of the base class to a class, and its own ones. A function can create a class before its module runs.
-function _inheritEnums(object, place, enums) {
-  const known = _constants?.get(_takeBase(object, place));
+function _inheritEnums(object, known, enums) {
   if (known && !_constants.get(object)) _constants.set(object, { __proto__: known });
   if (enums) _addEnums(object, enums);
 }
@@ -163,10 +157,10 @@ function _isSkipped(call, value) {
 
 // Returns a class decorator after which the class still has its enums, also if the decorator returns another class. If the
 // other class existed before, all code that knows it still finds its own values.
-function _keepEnums(decorator, enums, place) {
+function _keepEnums(decorator, enums, base) {
   return typeof decorator !== "function" ? decorator : (...args) => {
     const object = args[0];
-    if (place) _inheritEnums(object, place, enums);
+    if (base) _inheritEnums(object, base(), enums);
     else if (enums) _addEnums(object, enums);
     const count = _constants?.count();
     const result = args.length === 1 ? decorator(object) : decorator(object, args[1]);
@@ -185,11 +179,19 @@ function _keepEnums(decorator, enums, place) {
   };
 }
 
-// Returns a function that calls a decorator with its object, or a missing decorator.
-function _methodOf(object, method) {
+// Bind just the callee when the arguments must stay in the surrounding code. Decorators always have two arguments.
+function _methodOf(object, method, variable) {
   if (method === null || method === void 0) return method;
+  // The arguments object has its own iterator. A rest array would run a replacement on Array.prototype.
+  function forward(call) {
+    return function() {
+      return call(arguments);
+    };
+  }
   // No constructor can return another value.
-  if (typeof object !== "function" && typeof object !== "object") return (value, context) => method.call(object, value, context);
+  if (typeof object !== "function" && typeof object !== "object") {
+    return variable ? forward(args => method.call(object, ...args)) : (value, context) => method.call(object, value, context);
+  }
   return new class extends class {
     constructor() {
       return object;
@@ -201,7 +203,7 @@ function _methodOf(object, method) {
   } {
     constructor() {
       super();
-      return (value, context) => super.method(value, context);
+      return variable ? forward(args => super.method(...args)) : (value, context) => super.method(value, context);
     }
   }();
 }
@@ -217,33 +219,6 @@ function _take() {
   const object = _link;
   _link = void 0;
   return object;
-}
-
-// Returns the base class of a class. A key of the class can create it again with another base, also without success. Only the
-// prototypes of the class tell which one is its own, and `instanceof` finds them without a function that other code can change.
-function _takeBase(object, place) {
-  const isBase = (base, object) => {
-    if (typeof base !== "function" && typeof base !== "object" || base === null) return false;
-    const type = function() {};
-    type.prototype = base;
-    return object instanceof type;
-  };
-  const find = (entry) => {
-    while (entry && entry.place !== place) entry = entry.outer;
-    return entry;
-  };
-  let found = find(_bases);
-  if (find(found?.outer)) {
-    let entry = found;
-    found = void 0;
-    for (; entry; entry = find(entry.outer)) {
-      if (isBase(entry.base, object) && (!found || isBase(found.base, entry.base))) found = entry;
-    }
-  }
-  if (!found) return void 0;
-  found.place = 0;
-  while (_bases?.place === 0) _bases = _bases.outer;
-  return found.base;
 }
 
 // All names of a script are global, so it has the functions in one variable, whose name depends on the text of the script. The

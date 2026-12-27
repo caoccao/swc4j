@@ -228,6 +228,17 @@ impl ConstantHelpers {
       }
       test
     } else {
+      // A parameter or field initializer has no body-local variable. Bind only the method,
+      // leaving direct eval and the other arguments in their original environment.
+      if let OptChainBase::Call(call) = &mut *chain.base
+        && self.call_variable == CallVariable::None
+        && FunctionCode::is_in(&call.args)
+        && self.bind(&mut call.callee, true)
+      {
+        let bound = std::mem::replace(&mut *call.callee, self.call("_take", []));
+        *expr = without_chain(chain);
+        return Some(self.call("_isMissing", [bound]));
+      }
       if let OptChainBase::Call(call) = &mut *chain.base
         && let Some(method) = method_of(&mut call.callee)
       {
@@ -365,19 +376,22 @@ impl ConstantHelpers {
     *callee = member.into();
   }
 
-  /// Replaces a decorator by a function that knows the object of the method.
-  pub fn bind(&mut self, decorator: &mut Expr) {
-    strip_assertions(decorator);
-    let object = match decorator {
+  /// Keep the receiver of a decorator or an optional call whose arguments must stay in place.
+  pub fn bind(&mut self, callee: &mut Expr, is_call: bool) -> bool {
+    strip_assertions(callee);
+    let object = match callee {
       Expr::Member(member) => {
         let object = std::mem::replace(&mut *member.obj, self.call("_take", []));
         self.call("_hold", [object])
       }
       Expr::SuperProp(_) => ThisExpr { span: DUMMY_SP }.into(),
-      _ => return,
+      _ => return false,
     };
-    let method = decorator.take();
-    *decorator = self.call("_methodOf", [object, method]);
+    let args = [object, callee.take()]
+      .into_iter()
+      .chain(is_call.then(|| Expr::from(true)));
+    *callee = self.call("_methodOf", args);
+    true
   }
 }
 

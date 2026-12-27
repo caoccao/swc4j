@@ -266,7 +266,7 @@ impl VisitMut for NewNames<'_> {
 }
 
 /// Changes the names of the generated parameters that are also the names of other declarations where the code uses them.
-pub(super) fn rename_parameters(program: &mut Program, blocks: &HashMap<Span, usize>) {
+pub(super) fn rename_parameters(program: &mut Program, blocks: &HashMap<Span, usize>, numbered: &HashSet<Atom>) {
   let mut parameters = Parameters {
     blocks,
     found: HashSet::new(),
@@ -289,7 +289,8 @@ pub(super) fn rename_parameters(program: &mut Program, blocks: &HashMap<Span, us
     let name = loop {
       *suffix += 1;
       let name = Atom::from(format!("{}_{suffix}", id.0));
-      if names.insert(name.clone()) {
+      // Ambient declarations may already have disappeared from the program.
+      if !numbered.contains(&name) && names.insert(name.clone()) {
         break name;
       }
     };

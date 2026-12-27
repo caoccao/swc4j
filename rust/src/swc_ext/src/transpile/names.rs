@@ -248,6 +248,11 @@ impl HostNames {
     program.visit_mut_with(&mut WithoutContexts);
   }
 
+  /// Names with numeric suffixes reserved before type erasure.
+  pub fn numbered(&self) -> &HashSet<Atom> {
+    &self.numbered
+  }
+
   /// The names in strings that code of the file can use.
   pub fn evaluated(&self) -> &HashSet<Atom> {
     &self.evaluated

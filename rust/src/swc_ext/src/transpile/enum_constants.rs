@@ -39,8 +39,9 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{ExprFactory, StmtLike};
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
-use super::constant_helpers::{ConstantHelpers, call_variable};
+use super::constant_helpers::{ConstantHelpers, temporary};
 use super::es_decorators::legacy_class_decorators;
+use super::names::reserve_from;
 use super::namespaces::key_value;
 use super::optional_chains::{CallVariable, asserted_value, is_chain, is_chain_in_parens, part_before, without_chain};
 use super::output_syntax::is_es_decorator;
@@ -86,6 +87,11 @@ pub(super) fn inline_constants(
   };
   let (values, shared) = shared_values(hidden, &mut helpers, names);
   let mut members = HiddenMembers {
+    bases: vec![],
+    global: true,
+    in_parameter: false,
+    names,
+    next_base: 0,
     entries: HashMap::new(),
     enums: hidden,
     helpers: &mut helpers,
@@ -93,10 +99,12 @@ pub(super) fn inline_constants(
     text: &source.text,
     values,
   };
-  module.visit_mut_with(&mut DerivedClasses(&mut members));
+  module.visit_mut_with(&mut members);
   members.add_to(&mut module.body);
   let entries = members.entries;
+  let bases = members.bases;
   let mut added = helpers.declarations();
+  added.extend(bases.into_iter().map(ModuleItem::from));
   added.extend(shared);
   insert_first(&mut module.body, added);
   Ok(entries)
@@ -263,7 +271,7 @@ impl Inliner<'_> {
     self.visit_in(CallVariable::Function, |this| body.visit_mut_with(this));
     let has_call = is_needed(self, previous);
     let helpers = self.helpers.as_deref().filter(|_| has_call)?;
-    Some(call_variable(&helpers.call))
+    Some(temporary(&helpers.call))
   }
 
   fn visit_function_body(&mut self, body: &mut Option<FunctionBody>) {
@@ -418,6 +426,12 @@ impl VisitMut for Inliner<'_> {
 
 /// Keeps the values as soon as their object exists.
 struct HiddenMembers<'a> {
+  /// One temporary per derived class, in the function that evaluates it.
+  bases: Vec<Stmt>,
+  global: bool,
+  in_parameter: bool,
+  names: &'a mut HashSet<Atom>,
+  next_base: usize,
   /// The code for enums, by their positions.
   entries: HashMap<Span, Expr>,
   enums: &'a HiddenEnums,
@@ -471,13 +485,27 @@ impl HiddenMembers<'_> {
     class.body.insert(0, ClassMember::StaticBlock(block));
   }
 
-  /// Keeps the base class for the first code of a class, because the class itself only leads to it with functions that other
-  /// code can change. Returns the number that tells which class it is.
+  /// Keep the enum table in the invocation that evaluates the class. A computed key can reenter,
+  /// suspend or throw. No pending record should retain the constructor if the static block never runs.
   fn keep_base(&mut self, class: &mut Class) -> Option<Expr> {
     let base = class.super_class.take()?;
-    let place = self.helpers.next_place();
-    class.super_class = Some(self.helpers.call("_extend", [*base, place.clone()]).into());
-    Some(place)
+    let name = reserve_from(self.names, "_base", &mut self.next_base);
+    let place = if let Some(script) = self.helpers.script.as_ref().filter(|_| self.global) {
+      SimpleAssignTarget::Member(Ident::new_no_ctxt(script.clone(), DUMMY_SP).make_member(name.into()))
+    } else {
+      self.bases.push(temporary(&name));
+      SimpleAssignTarget::Ident(Ident::new_no_ctxt(name, DUMMY_SP).into())
+    };
+    let save = self
+      .helpers
+      .call("_extend", [*base])
+      .make_assign_to(AssignOp::Assign, place.clone().into());
+    let value = SeqExpr {
+      span: DUMMY_SP,
+      exprs: vec![save.into(), self.helpers.call("_take", []).into()],
+    };
+    class.super_class = Some(value.wrap_with_paren().into());
+    Some(*Box::<Expr>::from(place))
   }
 
   fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, place: Option<&Expr>) -> bool {
@@ -492,12 +520,19 @@ impl HiddenMembers<'_> {
     let text = self.text;
     let decorators = class.decorators.iter_mut().rev();
     for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
-      self.helpers.bind(&mut decorator.expr);
+      self.helpers.bind(&mut decorator.expr, false);
       let mut args = vec![*decorator.expr.take()];
       args.extend(table.take());
       if let Some(place) = place.take() {
         args.resize_with(2, || *Expr::undefined(DUMMY_SP));
-        args.push(place);
+        // The decorator expression can run before the extends expression.
+        args.push(
+          ArrowExpr {
+            body: Box::new(ArrowFunctionBody::Expr(place.into())),
+            ..Default::default()
+          }
+          .into(),
+        );
       }
       *decorator.expr = self.helpers.call("_keepEnums", args);
       decorator.span = DUMMY_SP;
@@ -532,9 +567,6 @@ impl HiddenMembers<'_> {
     let mut functions = vec![];
     for item in items.iter_mut() {
       match declaration_mut(item) {
-        Some(Decl::Class(class)) if self.enums.owners.contains_key(&class.ident.span) => {
-          self.add_to_class(Some(&class.ident), &mut class.class);
-        }
         Some(Decl::Fn(function)) => functions.extend(self.entry(&function.ident)),
         Some(Decl::TsEnum(enumeration)) => {
           let entry = self.entry(&enumeration.id);
@@ -551,25 +583,188 @@ impl HiddenMembers<'_> {
     let functions = functions.into_iter().map(|entry| entry.into_stmt().into());
     insert_first(items, functions.collect());
   }
+
+  fn parameters(&mut self, params: &mut impl VisitMutWith<Self>) {
+    let outer = std::mem::replace(&mut self.in_parameter, true);
+    params.visit_mut_with(self);
+    self.in_parameter = outer;
+  }
+
+  fn local(&mut self, code: &mut impl VisitMutWith<Self>) -> Vec<Stmt> {
+    let outer = std::mem::take(&mut self.bases);
+    let global = std::mem::take(&mut self.global);
+    let in_parameter = std::mem::take(&mut self.in_parameter);
+    code.visit_mut_with(self);
+    self.in_parameter = in_parameter;
+    self.global = global;
+    std::mem::replace(&mut self.bases, outer)
+  }
+
+  /// A field or a default initializer can run again before the first evaluation completes.
+  fn initializer(&mut self, value: &mut Expr, name: Option<Atom>) {
+    // A parameter may also contain a direct eval. Give just the class an invocation of its own.
+    if self.in_parameter && !matches!(skip_assertions(value), Expr::Class(_)) {
+      return value.visit_mut_with(self);
+    }
+    let mut stmts = self.local(value);
+    if stmts.is_empty() {
+      return;
+    }
+    let mut result = value.take();
+    if let Some(name) = name
+      && matches!(skip_assertions(&result), Expr::Class(class) if class.ident.is_none())
+    {
+      // Preserve the name supplied by the initializer without introducing a class binding.
+      let key = Str::from(name);
+      let prop = Prop::KeyValue(KeyValueProp {
+        key: PropName::Computed(ComputedPropName {
+          span: DUMMY_SP,
+          expr: key.clone().into(),
+        }),
+        value: result.into(),
+      });
+      result = ObjectLit {
+        span: DUMMY_SP,
+        props: vec![prop.into()],
+      }
+      .computed_member(key)
+      .into();
+    }
+    stmts.push(
+      ReturnStmt {
+        span: DUMMY_SP,
+        arg: Some(result.into()),
+      }
+      .into(),
+    );
+    *value = ArrowExpr {
+      body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+      ..Default::default()
+    }
+    .wrap_with_paren()
+    .as_call(DUMMY_SP, vec![]);
+  }
 }
 
-/// Adds the enums of the base classes to all classes that are no declaration of a namespace.
-struct DerivedClasses<'h, 'a>(&'h mut HiddenMembers<'a>);
+fn field_name(key: &PropName) -> Option<Atom> {
+  match crate::symbols::member_name(key) {
+    crate::symbols::MemberName::Known(name) => Some(name),
+    _ => None,
+  }
+}
 
-impl VisitMut for DerivedClasses<'_, '_> {
+impl VisitMut for HiddenMembers<'_> {
   noop_visit_mut_type!();
+
+  fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+    self.parameters(&mut arrow.params);
+    match &mut *arrow.body {
+      ArrowFunctionBody::Expr(value) => {
+        let mut stmts = self.local(value);
+        if !stmts.is_empty() {
+          stmts.push(
+            ReturnStmt {
+              span: DUMMY_SP,
+              arg: Some(value.take()),
+            }
+            .into(),
+          );
+          *arrow.body = ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts });
+        }
+      }
+      ArrowFunctionBody::FunctionBody(body) => body.visit_mut_with(self),
+    }
+  }
+
+  fn visit_mut_assign_pat(&mut self, pat: &mut AssignPat) {
+    if !self.in_parameter {
+      return pat.visit_mut_children_with(self);
+    }
+    pat.left.visit_mut_with(self);
+    self.initializer(&mut pat.right, pat.left.as_ident().map(|id| id.sym.clone()));
+  }
+
+  fn visit_mut_assign_pat_prop(&mut self, prop: &mut AssignPatProp) {
+    if !self.in_parameter {
+      return prop.visit_mut_children_with(self);
+    }
+    if let Some(value) = &mut prop.value {
+      self.initializer(value, Some(prop.key.sym.clone()));
+    }
+  }
+
+  fn visit_mut_auto_accessor(&mut self, accessor: &mut AutoAccessor) {
+    accessor.decorators.visit_mut_with(self);
+    accessor.key.visit_mut_with(self);
+    if let Some(value) = &mut accessor.value {
+      let name = match &accessor.key {
+        Key::Private(key) => Some(format!("#{}", key.name).into()),
+        Key::Public(key) => field_name(key),
+      };
+      self.initializer(value, name);
+    }
+  }
 
   fn visit_mut_class_decl(&mut self, class: &mut ClassDecl) {
     class.class.visit_mut_children_with(self);
-    // The other ones get all of their enums at once.
-    if !self.0.enums.owners.contains_key(&class.ident.span) {
-      self.0.add_to_class(None, &mut class.class);
-    }
+    self.add_to_class(Some(&class.ident), &mut class.class);
   }
 
   fn visit_mut_class_expr(&mut self, class: &mut ClassExpr) {
     class.class.visit_mut_children_with(self);
-    self.0.add_to_class(None, &mut class.class);
+    self.add_to_class(None, &mut class.class);
+  }
+
+  fn visit_mut_class_prop(&mut self, prop: &mut ClassProp) {
+    prop.decorators.visit_mut_with(self);
+    prop.key.visit_mut_with(self);
+    if let Some(value) = &mut prop.value {
+      self.initializer(value, field_name(&prop.key));
+    }
+  }
+
+  fn visit_mut_private_prop(&mut self, prop: &mut PrivateProp) {
+    prop.decorators.visit_mut_with(self);
+    if let Some(value) = &mut prop.value {
+      self.initializer(value, Some(format!("#{}", prop.key.name).into()));
+    }
+  }
+
+  fn visit_mut_constructor(&mut self, constructor: &mut Constructor) {
+    self.parameters(&mut constructor.params);
+    constructor.body.visit_mut_with(self);
+  }
+
+  fn visit_mut_param(&mut self, param: &mut Param) {
+    param.decorators.visit_mut_with(self);
+    self.parameters(&mut param.pat);
+  }
+
+  fn visit_mut_static_block(&mut self, block: &mut StaticBlock) {
+    let variables = self.local(&mut block.body.stmts);
+    insert_first(&mut block.body.stmts, variables);
+  }
+
+  fn visit_mut_expr(&mut self, expr: &mut Expr) {
+    if self.in_parameter && expr.is_class() {
+      self.initializer(expr, None);
+    } else {
+      expr.visit_mut_children_with(self);
+    }
+  }
+
+  fn visit_mut_key_value_prop(&mut self, prop: &mut KeyValueProp) {
+    prop.key.visit_mut_with(self);
+    if self.in_parameter {
+      self.initializer(&mut prop.value, field_name(&prop.key));
+    } else {
+      prop.value.visit_mut_with(self);
+    }
+  }
+
+  fn visit_mut_function_body(&mut self, body: &mut FunctionBody) {
+    let variables = self.local(&mut body.stmts);
+    insert_first(&mut body.stmts, variables);
   }
 }
 
