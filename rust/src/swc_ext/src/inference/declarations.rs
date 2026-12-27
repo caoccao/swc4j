@@ -271,7 +271,12 @@ impl<'a> Parameter<'a> {
       annotation: annotation.as_ref().map(|annotation| &*annotation.type_ann),
       initializer: None,
       inferred: None,
-      is_optional: id.is_some_and(|id| id.optional),
+      is_optional: match param {
+        TsFnParam::Array(pat) => pat.optional,
+        TsFnParam::Object(pat) => pat.optional,
+        TsFnParam::Ident(id) => id.optional,
+        TsFnParam::Rest(_) => false,
+      },
       is_rest: param.is_rest(),
     }
   }
@@ -553,6 +558,7 @@ fn is_literal(expr: &Expr) -> bool {
 fn has_only_literals(expr: &Expr) -> bool {
   match expr.unwrap_parens() {
     Expr::Await(value) => has_only_literals(&value.arg),
+    Expr::Seq(seq) => seq.exprs.last().is_some_and(|value| has_only_literals(value)),
     Expr::Cond(cond) => has_only_literals(&cond.cons) && has_only_literals(&cond.alt),
     expr => is_literal(expr),
   }
@@ -4005,7 +4011,7 @@ impl<'a> Symbols<'a> {
 
   /// The type that follows from the `return` statements of a function. `is_called` tells that the function itself has no place,
   /// so that the type of a single literal becomes wider.
-  fn returned_value(
+  pub(super) fn returned_value(
     &mut self,
     block: usize,
     body: FunctionBody<'a>,

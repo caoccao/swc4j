@@ -58,7 +58,7 @@ pub(super) struct HostNames {
   /// The names in the strings of a file with a direct `eval()`, which can use them. With a `with` statement, these are
   /// also the names of all properties.
   evaluated: HashSet<Atom>,
-  has_direct_eval: bool,
+  pub has_direct_eval: bool,
   has_with: bool,
   /// The names with a number at the end, such as `C1`. Hygiene would also use them for a second `C`.
   numbered: HashSet<Atom>,

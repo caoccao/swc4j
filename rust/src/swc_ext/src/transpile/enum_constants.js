@@ -1,6 +1,5 @@
-// The functions that the output needs to read constant enums of objects without a known type. Each file gets its own names for
-// them. Other code can change or remove each function of the engine, or run code of its own when something reads it. So this
-// file has no global name, and it uses the syntax of the language instead of such a function.
+// Each file has its own helpers. The enum table needs no globals or built-in methods.
+// Forwarding arguments and recovering an object key that converts to a symbol use the built-ins described below.
 //
 // A constructor can return any object, which is `this` in the class that extends it. This gives a function or a private field
 // an object without `call()` or a property.
@@ -92,7 +91,21 @@ function _enumOfKey(object, enums, key, member) {
 // before validation, computed keys or decorators can run user code.
 function _extend(base) {
   _link = base;
-  return _constants?.get(base);
+  // Only the closure can read the table, and it releases it after installing the inherited enums.
+  let known = _constants?.get(base);
+  return object => {
+    if (known && !_constants.get(object)) _constants.set(object, { __proto__: known });
+    known = void 0;
+  };
+}
+
+// A computed field supplies its key once for all instances. Let the engine convert an object
+// with the string hint. Only an object that converts to a symbol needs symbol enumeration.
+function _fieldKey(value) {
+  if (typeof value === "symbol" || typeof value === "string") return value;
+  const object = { __proto__: null, [value]: 0 };
+  for (const key in object) return key;
+  return ({}).constructor.getOwnPropertySymbols(object)[0];
 }
 
 // Keeps an object for `_take()`.
@@ -101,8 +114,8 @@ function _hold(object) {
 }
 
 // Adds the enums of the base class to a class, and its own ones. A function can create a class before its module runs.
-function _inheritEnums(object, known, enums) {
-  if (known && !_constants.get(object)) _constants.set(object, { __proto__: known });
+function _inheritEnums(object, inherit, enums) {
+  inherit(object);
   if (enums) _addEnums(object, enums);
 }
 
@@ -182,15 +195,12 @@ function _keepEnums(decorator, enums, base) {
 // Bind just the callee when the arguments must stay in the surrounding code. Decorators always have two arguments.
 function _methodOf(object, method, variable) {
   if (method === null || method === void 0) return method;
-  // The arguments object has its own iterator. A rest array would run a replacement on Array.prototype.
-  function forward(call) {
+  // Invoke the method itself, even if it has its own call or apply property. The arguments
+  // are already evaluated. Applying an array-like object does not iterate a source spread twice.
+  if (variable || typeof object !== "function" && typeof object !== "object") {
     return function() {
-      return call(arguments);
+      return (function() {}).apply.call(method, object, arguments);
     };
-  }
-  // No constructor can return another value.
-  if (typeof object !== "function" && typeof object !== "object") {
-    return variable ? forward(args => method.call(object, ...args)) : (value, context) => method.call(object, value, context);
   }
   return new class extends class {
     constructor() {
@@ -203,7 +213,7 @@ function _methodOf(object, method, variable) {
   } {
     constructor() {
       super();
-      return variable ? forward(args => super.method(...args)) : (value, context) => super.method(value, context);
+      return (value, context) => super.method(value, context);
     }
   }();
 }
@@ -234,6 +244,7 @@ function _take() {
       _addEnums: _addEnums,
       _enumOf: _enumOf,
       _extend: _extend,
+      _fieldKey: _fieldKey,
       _hold: _hold,
       _inheritEnums: _inheritEnums,
       _isMissing: _isMissing,

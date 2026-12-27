@@ -60,6 +60,11 @@ pub(super) enum LiteralKind {
   Array(Vec<ArrayPart>),
   /// The immediate call of a function, whose result has the place of the call.
   Call(usize),
+  /// A default is checked against the parameter type it supplied, independently of the outer list.
+  Default {
+    input: Option<NodeId>,
+    tuple: bool,
+  },
   Function(usize),
   Object(Vec<(Atom, usize)>),
   /// Any other value and its type.
@@ -73,6 +78,8 @@ pub(super) struct ArgumentLiteral {
   pub is_asserted: bool,
   /// Whether it is also a part of such an assertion, so that its type never widens.
   pub is_regular: bool,
+  /// A yield* expression contributes the delegated elements.
+  pub is_delegate: bool,
   /// Whether it is a variable or a member of one instead of a literal.
   pub is_variable: bool,
   pub kind: LiteralKind,
@@ -99,7 +106,7 @@ pub(super) struct ArgumentFunction {
   /// The last parameter gives the element type of a rest array.
   pub has_rest: bool,
   pub is_async: bool,
-  pub is_generator: bool,
+  pub completion: Option<NodeId>,
   is_checked: bool,
   /// Whether it is a method, whose parameters TypeScript compares in both directions.
   pub is_bivariant: bool,
@@ -126,7 +133,7 @@ impl ArgumentFunction {
       defaults: vec![],
       has_rest: false,
       is_async: false,
-      is_generator: false,
+      completion: None,
       is_checked: false,
       is_bivariant: false,
       is_method: false,
@@ -158,13 +165,20 @@ impl Replay {
     self.spend()?;
     match &self.literals[literal].kind {
       LiteralKind::Alternatives(parts) => {
-        let types = parts.clone().into_iter().map(|part| self.create(part));
+        let types = parts.clone().into_iter().map(|part| {
+          let ty = self.create(part)?;
+          if self.literals[part].is_delegate {
+            let yielded = match self.nodes[ty] {
+              Node::Generator { yielded, .. } => yielded,
+              _ => self.element(ty)?,
+            };
+            self.check_delegate(part, yielded)?;
+            Some(yielded)
+          } else {
+            Some(ty)
+          }
+        });
         let types = types.collect::<Option<Vec<_>>>()?;
-        // Leave distinct scalar alternatives to the normal return inference, which
-        // tracks freshness separately for every member of the union.
-        if types.iter().any(|ty| matches!(self.nodes[*ty], Node::Plain(_))) && types.iter().any(|ty| *ty != types[0]) {
-          return None;
-        }
         self.union(&types, Reduction::Subtype)
       }
       LiteralKind::Array(elements) => {
@@ -212,6 +226,7 @@ impl Replay {
         }
         Some(self.object(types, true, is_const))
       }
+      LiteralKind::Default { .. } => None,
       LiteralKind::Value(ty) => Some(*ty),
     }
   }
@@ -229,10 +244,12 @@ impl Replay {
         let mut elements = elements.iter().filter(|element| !element.is_spread);
         elements.any(|element| self.has_method(element.literal))
       }
-      LiteralKind::Call(_) => false,
+      LiteralKind::Call(_) | LiteralKind::Default { .. } => false,
       LiteralKind::Function(function) => {
         let function = &self.functions[*function];
-        function.is_method || matches!(function.returned, Returned::Part(part) if self.has_method(part))
+        function.is_method
+          || !function.defaults.is_empty()
+          || matches!(function.returned, Returned::Part(part) if self.has_method(part))
       }
       LiteralKind::Object(props) => props.iter().any(|(_, value)| self.has_method(*value)),
       LiteralKind::Value(_) => false,
@@ -242,7 +259,11 @@ impl Replay {
   fn create_array(&mut self, literal: usize, elements: &[ArrayPart]) -> Option<NodeId> {
     let is_const = self.is_const(literal)?;
     let place = self.place_of_members(literal, false)?;
+    let pattern = self.literals[literal]
+      .parent
+      .is_some_and(|(parent, _)| matches!(self.literals[parent].kind, LiteralKind::Default { tuple: true, .. }));
     let is_tuple = is_const
+      || pattern
       || match place {
         Some(place) => self.has_tuple(place)?,
         None => false,
@@ -334,13 +355,37 @@ impl Replay {
   }
 
   /// The type of a value in a literal, which widens unless its place keeps it.
-  fn create_part(&mut self, literal: usize) -> Option<NodeId> {
+  pub fn create_part(&mut self, literal: usize) -> Option<NodeId> {
     let ty = self.create(literal)?;
-    if !matches!(self.nodes[ty], Node::Plain(_)) || self.literals[literal].is_regular || self.is_const(literal)? {
+    if !matches!(self.nodes[ty], Node::Plain(_) | Node::Union(_)) || self.is_const(literal)? {
+      return Some(ty);
+    }
+    // A const container keeps the completed conditional even though its arms only get the element type.
+    if matches!(self.literals[literal].kind, LiteralKind::Alternatives(_))
+      && let Some((parent, _)) = self.literals[literal].parent
+      && self.is_const(parent)?
+    {
       return Some(ty);
     }
     let place = self.place(literal, false)?;
-    self.placed_literal(ty, place)
+    let mut members = self.members(ty);
+    for member in &mut members {
+      if !self.is_fixed(literal, *member) {
+        *member = self.placed_literal(*member, place)?;
+      }
+    }
+    self.union(&members, Reduction::Literal)
+  }
+
+  /// Equal occurrences share a node. A fixed occurrence keeps the literal when the union collapses,
+  /// without affecting a fresh occurrence in a different expression.
+  fn is_fixed(&self, literal: usize, ty: NodeId) -> bool {
+    let literal = &self.literals[literal];
+    match &literal.kind {
+      LiteralKind::Alternatives(parts) => parts.iter().any(|part| self.is_fixed(*part, ty)),
+      LiteralKind::Value(value) => literal.is_regular && self.members(*value).contains(&ty),
+      _ => literal.is_regular,
+    }
   }
 
   /// Whether a list in a place is a tuple.
@@ -394,10 +439,15 @@ impl Replay {
     while let Some(part) = current {
       self.spend()?;
       let literal_part = &self.literals[part];
-      if matches!(literal_part.kind, LiteralKind::Function(_))
-        || part != literal && matches!(literal_part.kind, LiteralKind::Call(_))
+      if matches!(
+        literal_part.kind,
+        LiteralKind::Function(_) | LiteralKind::Alternatives(_) | LiteralKind::Default { .. }
+      ) || part != literal && matches!(literal_part.kind, LiteralKind::Call(_))
       {
         // The code of a function has its own place.
+        return Some(false);
+      }
+      if literal_part.is_delegate {
         return Some(false);
       }
       if literal_part.is_asserted {
@@ -456,18 +506,21 @@ impl Replay {
       });
     };
     match self.literals[parent].kind {
-      LiteralKind::Call(function) => {
-        let place = self.place(parent, for_signature)?;
-        return match place {
-          Some(place) if self.functions[function].is_generator => self.yield_place(place),
-          Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
-          place => Some(place),
+      LiteralKind::Alternatives(_) => return self.place(parent, for_signature),
+      LiteralKind::Default { input, .. } => return Some(if matches!(self.step, Step::Finish) { input } else { None }),
+      LiteralKind::Call(function) | LiteralKind::Function(function) => {
+        let place = match self.literals[parent].kind {
+          LiteralKind::Call(_) => self.place(parent, for_signature)?,
+          _ => self.place_of_result(parent)?,
         };
-      }
-      LiteralKind::Function(function) => {
-        let place = self.place_of_result(parent)?;
+        if self.literals[parent].is_delegate {
+          // The outer generator already supplied the place of the delegated element.
+          return Some(place);
+        }
         return match place {
-          Some(place) if self.functions[function].is_generator => self.yield_place(place),
+          Some(place) if self.functions[function].completion.is_some() => {
+            self.yield_place(place, self.functions[function].is_async)
+          }
           Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
           place => Some(place),
         };
@@ -656,15 +709,56 @@ impl Replay {
     inner(ty)
   }
 
+  /// Comparing the iterator of a delegate can require its signatures before inference finishes.
+  fn check_delegate(&mut self, part: usize, yielded: NodeId) -> Option<()> {
+    let (parent, _) = self.literals[part].parent?;
+    let (function, place) = match self.literals[parent].kind {
+      LiteralKind::Call(function) => (function, self.place(parent, false)?),
+      LiteralKind::Function(function) => (function, self.place_of_result(parent)?),
+      _ => return None,
+    };
+    let Some(place) = place else { return Some(()) };
+    let is_async = self.functions[function].is_async;
+    for ty in self.members(place) {
+      let compare = match self.nodes[self.without_barrier(ty)] {
+        Node::Array { .. } | Node::Tuple { .. } => is_async,
+        Node::Iterable { is_async: true, .. } => true,
+        Node::Iterable { is_generator, .. } if is_async => !is_generator,
+        Node::Iterable { .. } => matches!(self.nodes[yielded], Node::Function(_)),
+        _ => false,
+      };
+      if compare {
+        return self.infer_results(yielded, yielded);
+      }
+    }
+    Some(())
+  }
+
   /// Only iterable alternatives give a context to a yield expression.
   #[allow(clippy::option_option)]
-  fn yield_place(&mut self, place: NodeId) -> Option<Option<NodeId>> {
+  fn yield_place(&mut self, place: NodeId, is_async: bool) -> Option<Option<NodeId>> {
     let mut elements = vec![];
     for ty in self.members(place) {
       let ty = self.without_barrier(ty);
       match self.nodes[ty] {
-        Node::Array { .. } | Node::Tuple { .. } => elements.push(self.element(ty)?),
-        Node::Generator { yielded, .. } | Node::Iterable(yielded) => elements.push(yielded),
+        Node::Array { .. } | Node::Tuple { .. } if !is_async => elements.push(self.element(ty)?),
+        // An async generator also accepts a synchronous iterator as a yield context. Matching
+        // the whole argument against that iterator still requires the same protocol.
+        Node::Iterable {
+          element,
+          is_async: false,
+          is_generator: true,
+        } => elements.push(element),
+        Node::Generator {
+          yielded,
+          is_async: other,
+          ..
+        }
+        | Node::Iterable {
+          element: yielded,
+          is_async: other,
+          ..
+        } if other == is_async => elements.push(yielded),
         _ => {}
       }
     }
@@ -713,6 +807,9 @@ impl Replay {
     let Some(place) = self.place(literal, for_signature)? else {
       return Some(None);
     };
+    if self.literals[literal].is_delegate {
+      return Some(matches!(self.step, Step::Finish).then(|| self.array(place, false)));
+    }
     self.map_union(place, |symbols, ty| {
       if matches!(symbols.nodes[ty], Node::Mapped(_)) {
         return Some(Some(ty));
@@ -748,7 +845,7 @@ impl Replay {
               places.extend(self.element_place(ty, position)?);
             }
             Node::Array { .. } | Node::Picked { .. } | Node::Tuple { .. } => others.push(ty),
-            Node::Iterable(_) => iterables.push(ty),
+            Node::Iterable { is_async: false, .. } => iterables.push(ty),
             Node::Mapped(_) => places.extend(self.element_place(ty, position)?),
             _ => {}
           }
@@ -768,7 +865,11 @@ impl Replay {
         }
         self.common_place(places)
       }
-      Node::Iterable(ty) => Some(Some(ty)),
+      Node::Iterable {
+        element,
+        is_async: false,
+        ..
+      } => Some(Some(element)),
       Node::Mapped(_) if position.has_name() => self.member_of_mapped(id, MemberName::Index(index)).map(Some),
       Node::Picked { list, is_optional, .. } => {
         // The object has the elements at the start by their names, and all of them by a number.
@@ -960,8 +1061,17 @@ impl Replay {
         // This is the type of a variable with this value, too.
         let result = self.create(part)?;
         let result = self.widen(result)?;
+        // Distinct scalar returns keep their individual freshness until the caller uses them.
+        // Leave these to ordinary flow inference. Mixed unions already have contextual list shapes.
+        if matches!(self.literals[part].kind, LiteralKind::Alternatives(_))
+          && let Node::Union(types) = &self.nodes[result]
+          && types.iter().all(|ty| matches!(self.nodes[*ty], Node::Plain(_)))
+        {
+          return None;
+        }
         if !matches!(self.literals[part].kind, LiteralKind::Alternatives(_))
           || !matches!(self.nodes[result], Node::Plain(_))
+          || self.is_fixed(part, result)
         {
           return self.set_result(function, result);
         }
@@ -998,9 +1108,10 @@ impl Replay {
   }
 
   fn set_result(&mut self, function: usize, mut result: NodeId) -> Option<NodeId> {
-    if self.functions[function].is_generator {
+    if let Some(returned) = self.functions[function].completion {
       let is_async = self.functions[function].is_async;
       result = self.add(Node::Generator {
+        returned,
         yielded: result,
         is_async,
       });

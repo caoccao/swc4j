@@ -275,13 +275,18 @@ impl Replay {
       (
         Node::Generator {
           yielded: source,
+          returned,
           is_async,
         },
         Node::Generator {
           yielded: target,
+          returned: end,
           is_async: other,
         },
-      ) if is_async == other => self.is_related(*source, *target, Relation::Identity),
+      ) if is_async == other => Some(
+        self.is_related(*source, *target, Relation::Identity)?
+          && self.is_related(*returned, *end, Relation::Identity)?,
+      ),
       (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, Relation::Identity),
       // Two of them can only be equal if they have the same index, which was the first question.
       _ => Some(false),
@@ -437,23 +442,41 @@ impl Replay {
         let (element, other) = (self.element(source)?, self.element(*list)?);
         self.is_related(element, other, relation)
       }
-      (Node::Array { .. } | Node::Tuple { .. }, Node::Iterable(other)) => {
+      (
+        Node::Generator { yielded, is_async, .. },
+        Node::Iterable {
+          element,
+          is_async: other,
+          ..
+        },
+      ) if is_async == other => self.is_related(*yielded, *element, relation),
+      (
+        Node::Array { .. } | Node::Tuple { .. },
+        Node::Iterable {
+          element: other,
+          is_async: false,
+          is_generator: false,
+        },
+      ) => {
         let element = self.element(source)?;
         self.is_related(element, *other, relation)
       }
       (
         Node::Generator {
           yielded: source,
+          returned,
           is_async,
         },
         Node::Generator {
           yielded: target,
+          returned: end,
           is_async: other,
         },
-      ) if is_async == other => self.is_related(*source, *target, relation),
+      ) if is_async == other => {
+        Some(self.is_related(*source, *target, relation)? && self.is_related(*returned, *end, relation)?)
+      }
       (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, relation),
-      (Node::Function(_) | Node::Object(_) | Node::Promise(_) | Node::Signature(_), Node::Iterable(_)) => Some(false),
-      (Node::Picked { .. }, _) | (_, Node::Iterable(_) | Node::Picked { .. }) => None,
+      (Node::Picked { .. }, _) | (_, Node::Picked { .. }) => None,
       // They have different members.
       _ => Some(false),
     }
@@ -508,7 +531,7 @@ impl Replay {
 
   /// Looks for type parameters in a type that has none here, but this needs the results of functions. TypeScript only reads the
   /// result of the source if the one of the target can have type parameters.
-  fn infer_results(&mut self, source: NodeId, target: NodeId) -> Option<()> {
+  pub(super) fn infer_results(&mut self, source: NodeId, target: NodeId) -> Option<()> {
     self.spend()?;
     if !self.can_have_parameters(target) {
       return Some(());
@@ -541,6 +564,13 @@ impl Replay {
         }
       }
       (first @ (Node::Function(_) | Node::Signature(_)), second @ (Node::Function(_) | Node::Signature(_))) => {
+        if let (Node::Function(left), Node::Function(right)) = (&first, &second) {
+          let params = self.functions[*left].params.clone();
+          let targets = self.functions[*right].params.clone();
+          for (param, other) in params.into_iter().zip(targets) {
+            self.infer_results(other, param)?;
+          }
+        }
         let target = self.result(&second)?;
         if self.can_have_parameters(target) {
           let source = self.result(&first)?;
@@ -559,7 +589,8 @@ impl Replay {
           }
         }
       }
-      (Node::Promise(source), Node::Promise(target)) => self.infer_results(source, target)?,
+      (Node::Generator { yielded: source, .. }, Node::Generator { yielded: target, .. })
+      | (Node::Promise(source), Node::Promise(target)) => self.infer_results(source, target)?,
       _ => {}
     }
     Some(())
@@ -569,7 +600,9 @@ impl Replay {
   fn can_have_parameters(&self, id: NodeId) -> bool {
     let is_possible = |ty: &NodeId| self.can_have_parameters(*ty);
     match &self.nodes[id] {
-      Node::Array { element, .. } | Node::Promise(element) => is_possible(element),
+      Node::Array { element, .. } | Node::Generator { yielded: element, .. } | Node::Promise(element) => {
+        is_possible(element)
+      }
       Node::Function(_)
       | Node::Hollow(_)
       | Node::Mapped(_)

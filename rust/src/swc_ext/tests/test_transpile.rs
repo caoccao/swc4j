@@ -3158,6 +3158,26 @@ fn test_enums_with_calculated_members() {
       "Object.getOwnPropertyDescriptors(f()); enum C { A = 1 }",
       calculated.into(),
     ),
+    // A definition function can be obtained indirectly. None of these writes is pure.
+    (
+      "Object.getOwnPropertyDescriptor(Object,k).value; enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "const {getOwnPropertyDescriptor:d}=Reflect; enum C { A = 1 }",
+      calculated.into(),
+    ),
+    ("Reflect['g'+'et'](Object,k); enum C { A = 1 }", calculated.into()),
+    ("const {['g'+'et']:read}=Reflect; enum C { A = 1 }", calculated.into()),
+    ("const {[`constr${'uctor'}`]:F}=f; enum C { A = 1 }", calculated.into()),
+    (
+      "const p={f(){return super.get(Object,k)}}; enum C { A = 1 }",
+      calculated.into(),
+    ),
+    (
+      "const p={f(){return super['g'+'et'](Object,k)}}; enum C { A = 1 }",
+      calculated.into(),
+    ),
     // An unknown function might install a setter that observes the writes.
     ("f()[g()](f(), \"A\", {}); enum C { A = 1 }", calculated.into()),
     (
@@ -3635,7 +3655,7 @@ fn test_constant_enums_of_unknown_methods() {
   );
   let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
   assert!(
-    text.contains("function g(x = (eval('var a=1'), (()=>{ var _base;"),
+    text.contains("function g(x = (eval('var a=1'), (()=>{ var _constants_"),
     "{js}"
   );
   assert!(!js.contains("_bases") && !js.contains("_takeBase"), "{js}");

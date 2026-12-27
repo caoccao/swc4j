@@ -40,12 +40,13 @@ use super::names::{reserve, reserve_from};
 use super::optional_chains::CallVariable;
 
 /// The variables and functions of the file `enum_constants.js`.
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
   "_addEnums",
   "_constants",
   "_enumOf",
   "_enumOfKey",
   "_extend",
+  "_fieldKey",
   "_hold",
   "_inheritEnums",
   "_isMissing",
@@ -120,14 +121,25 @@ fn ident(name: &Atom) -> Ident {
 }
 
 /// A number for the text of a script.
-fn hash(text: &str) -> u64 {
+pub(super) fn hash(text: &str) -> u64 {
   let add = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
   text.bytes().fold(0xcbf2_9ce4_8422_2325, add)
 }
 
+/// Keep temporary names visible to dynamic eval inside the reserved 16-digit range.
+pub(super) fn reserve_helper(names: &mut HashSet<Atom>, next: &mut u64) -> Atom {
+  loop {
+    let name = Atom::from(format!("_constants_{next:016x}"));
+    *next = next.wrapping_add(1);
+    if names.insert(name.clone()) {
+      return name;
+    }
+  }
+}
+
 impl ConstantHelpers {
   pub fn new(names: &mut HashSet<Atom>, script: Option<&str>) -> Self {
-    let script = script.map(|text| reserve(names, &format!("_constants_{:016x}", hash(text))));
+    let script = script.map(|text| reserve_helper(names, &mut hash(text)));
     let own_names = match &script {
       // The code of the functions is in a function of its own.
       Some(name) => HashMap::from([(SCRIPT, name.clone()), (SHARED.0, SHARED.1.into())]),

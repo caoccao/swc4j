@@ -498,6 +498,30 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     }
 
     @Test
+    public void testCommonJsConstantEnumsOfClassInitializers() throws Exception {
+        String prefix = "class N {} namespace N {export const enum E {A=42} export const v=1} function read(x:ID<typeof N>){return x.E.A} ";
+        String global = "const k=['_','base'].join(''); (globalThis as any)[k]={E:{A:9}}; ";
+        assertCommonJsResults(List.of(
+                List.of(prefix + global + "function make(code:string){class C extends N {} eval(code);return read(C)} export = [make(k+'.E.A=7'),(globalThis as any)[k].E.A]", "[42,7]"),
+                List.of(prefix + global + "function make(code:string){const C=class extends (0 as number,N) {};eval(code);return read(N)} export = [make(k+'.E.A=7'),(globalThis as any)[k].E.A]", "[42,7]"),
+                List.of(prefix + "const k=Symbol('key');let calls=0;class D { [(calls++,k)]=class extends N {} } export = [new D()[k].name,new D()[k].name,calls,read(N)]", "[\"[key]\",\"[key]\",1,42]"),
+                List.of(prefix + "let calls=0; const k={toString(){++calls;return 'X'}}; function base(){return N} class D { [k as any]=class extends base() {static n=this.name} } export = [new D().X.name,new D().X.n,calls,read(new D().X)]", "[\"X\",\"X\",1,42]"),
+                List.of(prefix + "const B=N; const classes:any[]=[]; for(const key of ['A','B']) classes.push(class { [key]=class extends B {} }); export = [new classes[0]().A.name,new classes[1]().B.name,read(N)]", "[\"A\",\"B\",42]"),
+                List.of(prefix + "let calls=0;function f(o={[(calls++,'X')]:class extends N {static n=this.name}}){return [o.X.name,o.X.n,calls,read(N)]} export = f()", "[\"X\",\"X\",1,42]"),
+                List.of(prefix + "let X:any;function f(x=(X??=class extends (0 as number,N) {static n=this.name})){return x.n} export = [f(),X.name,read(X),(X={n:7},f())]", "[\"X\",\"X\",42,7]"),
+                List.of(prefix + "function f(o={__proto__:class extends (0 as number,N) {}}){return [Object.getPrototypeOf(o).name,read(N)]} export = f()", "[\"\",42]")));
+    }
+
+    @Test
+    public void testCommonJsConstantEnumsOfContextualResults() throws Exception {
+        String prefix = "namespace N {export const enum E {A=42} export const enum G {A=7}} ";
+        assertCommonJsResults(List.of(
+                List.of(prefix + "declare function f<T>(x:T):T; function get(b:boolean){return f([async()=>b?1:1 as const])} export = N[null! as (ReturnType<typeof get> extends (()=>Promise<1>)[]?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T|Iterable<T>):T; function get(){return f((function*(){yield [1]})())} export = N[null! as (ReturnType<typeof get> extends number[]?'E':'G')].A", "42"),
+                List.of(prefix + "declare function f<T>(x:T|[T]):T; function get(){return f([(v=1)=>v,()=>1])} export = N[null! as (ReturnType<typeof get>['length'] extends 2?'E':'G')].A", "42")));
+    }
+
+    @Test
     public void testCommonJsConstantEnumsOfDerivedClassesAtRuntime() throws Exception {
         assertCommonJsResults(List.of(
                 List.of("namespace P { export class N {} export namespace N { export const enum E { A=42 } } } let calls=0; const Base=P.N; Object.defineProperty(P,\"N\",{get(){calls++;return Base}}); class D extends P.N {} function read(x:ID<typeof P.N>){return x.E.A} export = [calls,read(D)].join()", "\"1,42\""),
@@ -731,6 +755,15 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
                 List.of("const out:Loose[]=[]; const log=(...a:Loose[])=>{out.push(a.map(String).join())}; let c=0; const k=()=>{log(\"key\");return {toString(){log(\"ts\"+c++);return \"m\"}} as Loose}; namespace N { export const enum E { A=42, B=\"b\" } export const v=1 } function read(x:Loose):Loose{return x.m?.(...[]).E.A} const o={get m():Loose{try{read({get m(){throw Error()}})}catch{} return ()=>N}}; try{log(\"v\",read(o))}catch(e){log((e as Error).name)}; log(typeof N); export = out;", "[\"v,42\",\"object\"]"),
                 List.of("const out:Loose[]=[]; const log=(...a:Loose[])=>{out.push(a.map(String).join())}; let c=0; const k=()=>{log(\"key\");return {toString(){log(\"ts\"+c++);return \"m\"}} as Loose}; namespace N { export const enum E { A=42, B=\"b\" } export const v=1 } function read(x:Loose):Loose{return x.m?.(...[]).E.A} const o={get m():Loose{try{read({get m(){return ()=>{throw Error()}}})}catch{} return ()=>undefined}}; try{log(\"v\",read(o))}catch(e){log((e as Error).name)}; log(typeof N); export = out;", "[\"TypeError\",\"object\"]"),
                 List.of("const out:Loose[]=[]; const log=(...a:Loose[])=>{out.push(a.map(String).join())}; let c=0; const k=()=>{log(\"key\");return {toString(){log(\"ts\"+c++);return \"m\"}} as Loose}; namespace N { export const enum E { A=42, B=\"b\" } export const v=1 } function read(x:Loose):Loose{return x.m?.(...[]).E.A} const o={get m():Loose{try{read({get m(){return ()=>undefined}})}catch{} return ()=>N}}; try{log(\"v\",read(o))}catch(e){log((e as Error).name)}; log(typeof N); export = out;", "[\"v,42\",\"object\"]")));
+    }
+
+    @Test
+    public void testCommonJsConstantEnumsOfOptionalCallArguments() throws Exception {
+        String prefix = "namespace N {export const enum E {A=42} export const v=1} let count=0; function f(x:Loose,y=x.m?.(eval('++count')).E.A){return y} ";
+        assertCommonJsResults(List.of(
+                List.of(prefix + "(Number.prototype as any).m={call(){return N}}; let result; try{f(1)}catch(e){result=e.name} export = [result,count,f({}),count]", "[\"TypeError\",1,null,1]"),
+                List.of(prefix + "const m=Object.assign(function(this:number){return {E:{A:this}}},{call(){return N}}); (Number.prototype as any).m=m; export = [f(9),count]", "[9,1]"),
+                List.of(prefix + "const it=Object.getPrototypeOf([][Symbol.iterator]()); const next=it.next; it.next=()=>{throw Error()}; const r=f({m(...args:any[]){return {E:{A:args.length}}}}); it.next=next; export = [r,count,N.v]", "[1,1,1]")));
     }
 
     @Test
@@ -1091,6 +1124,8 @@ public class TestSwc4jTranspileOptions extends BaseTestSuite {
     @Test
     public void testCommonJsEnumsOfChangedPrototypesAtRuntime() throws Exception {
         assertCommonJsResults(List.of(
+                List.of("let seen=''; const k=['define','Property'].join(''); Object.getOwnPropertyDescriptor(Object,k)!.value(Object.prototype,'1',{set(){seen=typeof E}}); enum E{A=1} export = seen", "\"object\""),
+                List.of("let seen=''; const k=['define','Property'].join(''); const o={__proto__:Reflect,f(){return super['g'+'et'](Object,k)}}; o.f()(Object.prototype,'A',{set(){seen=typeof E}}); enum E{A=1} export = seen", "\"object\""),
                 List.of("let seen=\"\";(Object.prototype as any).set=()=>{seen=typeof E}; Object.defineProperty(Object.prototype, \"A\", {[\"__proto__\"]:null} as any); enum E{A=1} export = seen;", "\"object\""),
                 List.of("let seen=\"\"; Object.defineProperty(Object.prototype, \"A\", {get enumerable(){delete (this as any).value;return true},value:true,set(v){seen=typeof E}}); enum E{A=1} export = seen;", "\"object\""),
                 List.of("let seen=\"\";const k=[\"define\",\"Property\"].join(\"\");const g=Reflect.get; g(Object,k)(Object.prototype,\"A\",{set(){seen=typeof E}}); enum E {A=1} export = seen;", "\"object\""),

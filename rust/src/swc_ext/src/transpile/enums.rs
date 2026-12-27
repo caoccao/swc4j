@@ -112,12 +112,12 @@ impl Definitions {
   }
 }
 
-/// Whether only the running program knows the name of a property.
-fn is_unknown_name(key: &Expr) -> bool {
-  !matches!(key, Expr::Lit(_)) && constant_text(key).is_none()
-}
-
 impl Definitions {
+  /// An alias can extract Reflect.get or a function constructor with any of the property syntaxes.
+  fn read_key(&mut self, name: &str) {
+    self.0 |= matches!(name, "get" | "constructor");
+  }
+
   fn add_text(&mut self, text: &str) {
     // The code in a string can have an escape sequence in a name.
     let has_name = |text: &str| {
@@ -127,7 +127,7 @@ impl Definitions {
     if matches!(text, "eval" | "Function")
       || has_name(text)
       || text.contains('\\') && has_name(&unescaped(text))
-      || text.contains("getOwnPropertyDescriptors")
+      || text.contains("getOwnPropertyDescriptor")
     {
       self.0 = true;
     }
@@ -164,7 +164,10 @@ impl Visit for Definitions {
   }
 
   fn visit_computed_prop_name(&mut self, name: &ComputedPropName) {
-    if is_unknown_name(&name.expr) {
+    if let Some(key) = constant_text(&name.expr) {
+      self.read_key(&key);
+      self.add_text(&key);
+    } else if !name.expr.is_lit() {
       self.0 = true;
     }
     name.visit_children_with(self);
@@ -185,25 +188,28 @@ impl Visit for Definitions {
   }
 
   fn visit_object_pat_prop(&mut self, prop: &ObjectPatProp) {
-    // Both operations can be extracted, renamed, bound, or called through another alias.
-    let key = match prop {
-      ObjectPatProp::Assign(assign) => Some(assign.key.sym.clone()),
-      ObjectPatProp::KeyValue(pair) => match crate::symbols::member_name(&pair.key) {
-        crate::symbols::MemberName::Known(name) => Some(name),
-        _ => None,
+    match prop {
+      ObjectPatProp::Assign(assign) => self.read_key(&assign.key.sym),
+      ObjectPatProp::KeyValue(pair) => match &pair.key {
+        PropName::Ident(id) => self.read_key(&id.sym),
+        PropName::Str(text) => self.read_key(&text.value.to_string_lossy()),
+        _ => {}
       },
-      ObjectPatProp::Rest(_) => None,
-    };
-    if matches!(key.as_deref(), Some("get" | "constructor")) {
-      self.0 = true;
+      _ => {}
     }
     prop.visit_children_with(self);
   }
 
+  fn visit_super_prop_expr(&mut self, member: &SuperPropExpr) {
+    if let SuperProp::Ident(id) = &member.prop {
+      self.read_key(&id.sym);
+    }
+    member.visit_children_with(self);
+  }
+
   fn visit_member_expr(&mut self, member: &MemberExpr) {
-    // The receiver may be an alias of Reflect or a function whose constructor is Function.
-    if matches!(written_name(&member.prop).as_deref(), Some("get" | "constructor")) {
-      self.0 = true;
+    if let MemberProp::Ident(id) = &member.prop {
+      self.read_key(&id.sym);
     }
     // The key of `N[N["A"] = 1] = "A"` is the value of a member.
     if let MemberProp::Computed(key) = &member.prop

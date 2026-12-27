@@ -350,7 +350,36 @@ impl Replay {
         }
         Some(())
       }
-      (Node::Array { .. } | Node::Tuple { .. }, Node::Iterable(target)) => {
+      (
+        Node::Generator { yielded, is_async, .. },
+        Node::Iterable {
+          element,
+          is_async: other,
+          ..
+        },
+      ) if is_async == other => self.match_types(state, yielded, element),
+      // Comparing next() with an async iterator checks the synchronous result before
+      // falling back to the whole generator as a candidate.
+      (
+        Node::Generator {
+          yielded,
+          is_async: false,
+          ..
+        },
+        Node::Iterable {
+          is_generator: true,
+          is_async: true,
+          ..
+        },
+      ) => self.infer_results(yielded, yielded),
+      (
+        Node::Array { .. } | Node::Tuple { .. },
+        Node::Iterable {
+          element: target,
+          is_async: false,
+          is_generator: false,
+        },
+      ) => {
         let element = self.element(source)?;
         self.match_types(state, element, target)
       }

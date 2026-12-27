@@ -26837,6 +26837,171 @@ fn test_alias_keys_of_contextual_results() {
   );
 }
 
+/// Check both directions so an overly narrow signature fails as well as a widened one.
+#[test]
+fn test_alias_keys_of_conditional_results() {
+  for (parameter, argument, expected) in [
+    (
+      "<T>(x:T)",
+      "[async()=>{if(b)return 1;return 1 as const}]",
+      "(() => Promise<1>)[]",
+    ),
+    ("<T>(x:T)", "[async()=>b ? 1 as const : 1]", "(() => Promise<1>)[]"),
+    ("<T>(x:T)", "[async()=>b ? 1 : 1]", "(() => Promise<number>)[]"),
+    ("<const T>(x:T)", "[b ? [1] : [2]]", "readonly [number[]]"),
+    ("<const T>(x:T)", "[[1]]", "readonly [readonly [1]]"),
+    ("<const T>(x:T[])", "[b ? [1] : 1]", "number | readonly [1]"),
+    ("<T>(x:T & Readonly<T>)", "(()=>b ? [1] : 1)()", "[number] | 1"),
+    (
+      "<T>(x:T & Readonly<T>)",
+      "(()=>{if(b)return [1];return []})()",
+      "[number] | []",
+    ),
+    (
+      "<T>(x:T & Readonly<T>)",
+      "(async()=>b ? await [1] : await await [1])()",
+      "Promise<[number]>",
+    ),
+    (
+      "<const T>(x:T & Readonly<T>)",
+      "(async()=>b ? [1] : Promise.resolve([1]))()",
+      "Promise<number[] | readonly [1]>",
+    ),
+    ("<const T>(x:T)", "(()=>{return (effect(),1)})()", "number"),
+    (
+      "<T>(x:T & Readonly<T>)",
+      "(async()=>await (effect(),[()=>1]))()",
+      "Promise<[() => 1]>",
+    ),
+    (
+      "<T>(x:T|(()=>T))",
+      "(async()=>await Promise.resolve(()=>1))()",
+      "Promise<() => number>",
+    ),
+    (
+      "<T>(x:T|(()=>T))",
+      "(async()=>await Promise.resolve(():1=>1))()",
+      "Promise<() => 1>",
+    ),
+  ] {
+    let code = format!(
+      "declare const b:boolean; declare function effect():void; declare function f{parameter}:T; function get(){{return f({argument})}}"
+    );
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
+fn test_alias_keys_of_contextual_generators() {
+  for (parameter, argument, expected) in [
+    (
+      "<const T>(x:T|[T])",
+      "(async function*(){yield [1]})()",
+      "AsyncGenerator<number[], void, unknown>",
+    ),
+    (
+      "<const T>(x:T|[T])",
+      "(function*(){yield [1];yield 1})()",
+      "Generator<readonly [1] | 1, void, unknown>",
+    ),
+    ("<T>(x:T|Iterable<T>)", "(function*(){yield [1]})()", "number[]"),
+    (
+      "<T>(x:T|AsyncIterable<T>)",
+      "(async function*(){yield ()=>1})()",
+      "() => 1",
+    ),
+    ("<T>(x:T|Generator<T>)", "(function*(){yield ()=>1})()", "() => 1"),
+    (
+      "<const T>(x:T|Generator<T>)",
+      "(async function*(){yield [1]})()",
+      "AsyncGenerator<readonly [1], void, unknown>",
+    ),
+    (
+      "<T>(x:T|AsyncGenerator<T>)",
+      "(async function*(){yield ()=>1})()",
+      "() => 1",
+    ),
+    (
+      "<T>(x:T)",
+      "(function*(){yield* [()=>1]})()",
+      "Generator<() => 1, void, unknown>",
+    ),
+    (
+      "<T>(x:T)",
+      "(function*(){yield* (function*(){yield ()=>1;return 0})()})()",
+      "Generator<() => 1, void, unknown>",
+    ),
+    (
+      "<T>(x:T|Iterable<T>)",
+      "(function*(){yield* [()=>1]})()",
+      "() => number",
+    ),
+    (
+      "<T>(x:T|AsyncGenerator<T>)",
+      "(function*(){yield [()=>1]})()",
+      "Generator<(() => number)[], void, unknown>",
+    ),
+    (
+      "<const T>(x:T|Iterable<T>)",
+      "(function*(){yield* [[()=>1]]})()",
+      "(() => 1)[]",
+    ),
+    (
+      "<T>(x:T)",
+      "(async function*(){yield ()=>1;return 0})()",
+      "AsyncGenerator<() => 1, number, unknown>",
+    ),
+    (
+      "<T>(x:T)",
+      "(function*(){yield ()=>1;return})()",
+      "Generator<() => 1, void, unknown>",
+    ),
+    (
+      "<T>(x:T & Readonly<T>)",
+      "[function*(){yield ()=>1}]",
+      "[() => Generator<() => number, void, unknown>]",
+    ),
+  ] {
+    let code = format!("declare function f{parameter}:T; function get(){{return f({argument})}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
+#[test]
+fn test_alias_keys_of_callback_parameters() {
+  for (parameter, argument, expected) in [
+    (
+      "<T>(x:T & Readonly<T>)",
+      "[(v=()=>1)=>1]",
+      "[(v?: () => number) => number]",
+    ),
+    (
+      "<T>(x:T|[T])",
+      "[(v=true)=>v,()=>1]",
+      "[(v?:boolean) => boolean, () => 1]",
+    ),
+    ("<T>(x:T[])", "[(v=()=>1)=>v]", "(v?: () => 1) => () => 1"),
+    ("<T>(x:T[])", "[([v]=[1])=>1]", "(arg?: [number]) => 1"),
+    ("<T>(x:T[])", "[({v}={v:1})=>v]", "({v}?: {v:number}) => number"),
+    (
+      "<const T>(x:T & Readonly<T>)",
+      "[(...v:[1,2])=>true]",
+      "readonly [(a:1,b:2) => true]",
+    ),
+    ("<T>(x:T|[T])", "[(v=1)=>v,()=>1]", "[(v?:number) => number, () => 1]"),
+    ("<T>(x:T|[T])", "[()=>1,(v=1)=>v]", "[() => 1, (v?:number) => number]"),
+    ("<T>(x:T|[T,T?])", "[(v=1)=>1,()=>1]", "(v?:number) => 1"),
+    (
+      "<const T>(x:T & Readonly<T>)",
+      "[(v=1 as const)=>1,(w=[1])=>2]",
+      "readonly [(v?:1) => 1, (w?:number[]) => 2]",
+    ),
+  ] {
+    let code = format!("declare function f{parameter}:T; function get(){{return f({argument})}}");
+    assert_type(&code, "ReturnType<typeof get>", expected);
+  }
+}
+
 /// What a function returns in `(() => [1])()` goes where the call goes. An annotation and a parameter without a type stop that.
 #[test]
 fn test_alias_keys_of_immediate_calls() {

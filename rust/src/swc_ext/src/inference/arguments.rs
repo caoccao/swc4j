@@ -2113,13 +2113,29 @@ impl Visit for Calls {
 }
 
 impl<'a> Symbols<'a> {
+  /// The callback that the library wraps in a promise, unless an annotation supplies its type.
+  pub(super) fn resolved_callback(&mut self, block: usize, expr: &'a Expr) -> Option<&'a Expr> {
+    let Expr::Call(call) = expr else { return None };
+    let [arg] = call.args.as_slice() else { return None };
+    if call.type_args.is_some()
+      || arg.spread.is_some()
+      || !matches!(arg.expr.unwrap_parens(), Expr::Arrow(_) | Expr::Fn(_))
+    {
+      return None;
+    }
+    let ty = self.expression_type(block, call.callee.as_expr()?)?;
+    matches!(ty, Type::Global(name) if name == "Promise.resolve").then_some(&arg.expr)
+  }
+
   /// Immediate calls supply the same context to each returned expression, including in longer blocks.
   fn has_list(&mut self, block: usize, expr: &'a Expr) -> bool {
     let value = without_const_assertion(expr).0;
     let callee = match value {
       Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) => return true,
       Expr::Await(value) => return self.has_list(block, &value.arg),
+      Expr::Seq(seq) => return seq.exprs.last().is_some_and(|value| self.has_list(block, value)),
       Expr::Cond(cond) => return self.has_list(block, &cond.cons) || self.has_list(block, &cond.alt),
+      Expr::Call(_) if self.resolved_callback(block, value).is_some() => return true,
       Expr::Call(call) => call.callee.as_expr(),
       Expr::OptChain(chain) => chain.base.as_call().map(|call| &call.callee),
       _ => return false,

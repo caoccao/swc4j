@@ -87,8 +87,12 @@ pub(super) enum Node {
   /// A mapped type without members, e.g. `Partial<() => void>`.
   Hollow(MappedNode),
   Intersection(Vec<NodeId>),
-  /// `Iterable<T>`
-  Iterable(NodeId),
+  /// Context from an iterable or generator annotation with a single type argument.
+  Iterable {
+    element: NodeId,
+    is_async: bool,
+    is_generator: bool,
+  },
   /// `keyof T`
   Keys(NodeId),
   Mapped(MappedNode),
@@ -110,9 +114,10 @@ pub(super) enum Node {
   },
   /// A type without parts, e.g. `string`, `1` or `null`.
   Plain(Type),
-  /// A generator that yields values without consuming input or returning a final value.
+  /// The independent yield and completion types of a generator with no contextual next argument.
   Generator {
     yielded: NodeId,
+    returned: NodeId,
     is_async: bool,
   },
   /// `Promise<T>`
@@ -168,6 +173,8 @@ pub(super) enum Step {
 pub(super) struct Replay {
   /// The parameters of the functions in the arguments.
   pub bound: HashSet<Id>,
+  /// The types seen inside a function after its parameter defaults have run.
+  pub locals: HashMap<Id, NodeId>,
   pub functions: Vec<ArgumentFunction>,
   /// Whether each type has a type parameter.
   generic: Vec<bool>,
@@ -200,6 +207,7 @@ impl Default for Replay {
   fn default() -> Self {
     Self {
       bound: HashSet::new(),
+      locals: HashMap::new(),
       fresh: HashSet::new(),
       functions: vec![],
       generic: vec![],
@@ -313,7 +321,7 @@ impl Replay {
         | Node::Empty
         | Node::Function(_)
         | Node::Hollow(_)
-        | Node::Iterable(_)
+        | Node::Iterable { .. }
         | Node::Mapped(_)
         | Node::Object(_)
         | Node::Picked { .. }
@@ -365,7 +373,7 @@ impl Replay {
       Node::Array { element, .. } => is_generic(element),
       Node::Intersection(types) | Node::Union(types) => types.iter().any(is_generic),
       Node::Awaited(ty)
-      | Node::Iterable(ty)
+      | Node::Iterable { element: ty, .. }
       | Node::Keys(ty)
       | Node::Member(ty, _)
       | Node::NoInfer(ty)
@@ -633,9 +641,17 @@ impl Replay {
         let types = self.instantiate_all(&types, args)?;
         self.intersection(&types)
       }
-      Node::Iterable(ty) => {
-        let ty = self.instantiate(ty, args)?;
-        Some(self.add(Node::Iterable(ty)))
+      Node::Iterable {
+        element,
+        is_async,
+        is_generator,
+      } => {
+        let element = self.instantiate(element, args)?;
+        Some(self.add(Node::Iterable {
+          element,
+          is_async,
+          is_generator,
+        }))
       }
       Node::Keys(ty) => {
         let ty = self.instantiate(ty, args)?;
