@@ -25,7 +25,7 @@
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::annotations::{checked_types, is_constraint, is_intersection, without_parens};
+use super::annotations::{checked_types, is_constraint, is_intersection, key_operand, without_parens};
 use super::calls::{used_names, uses_any};
 use super::candidates::{Candidate, Candidates};
 use super::declarations::{
@@ -34,7 +34,7 @@ use super::declarations::{
 use super::lists::{Element, ElementKind, Part};
 use super::overloads::{Argument, CallReceiver, CallSite, Skipped, is_context_sensitive, is_sensitive_function};
 use super::relations::any;
-use super::replay::{ReplayArgument, ReplayCall, ReplayPlace};
+use super::replay::{ReplayArgument, ReplayCall, ReplayPlace, returns_part, without_const_assertion};
 use super::signatures::SignatureKind;
 use super::substitution::{WaitingType, WaitingValue};
 use super::types::{Literal, MAX_TYPES, Type};
@@ -390,6 +390,15 @@ impl<'a> Symbols<'a> {
       .iter()
       .map(|name| call.names.iter().position(|other| other == name));
     let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
+    // The constraint of another type parameter also compares the type arguments, unless it only has the keys.
+    let is_compared = |param: &TsTypeParam| match param.constraint.as_deref() {
+      Some(constraint) => uses_any(constraint, names) && key_operand(constraint).is_none(),
+      None => false,
+    };
+    let mut others = call.type_params.params.iter().enumerate();
+    if others.any(|(index, param)| !indexes.contains(&index) && is_compared(param)) {
+      return None;
+    }
     let mut arguments = vec![];
     for place in group {
       let Some(Argument::Expr(expr)) = call.arg(place.index) else {
@@ -2100,21 +2109,11 @@ impl Visit for Calls {
   }
 }
 
-/// Whether a literal has a list, or a function in another part of it.
+/// Whether a value is a literal with parts or a function, so that its type can depend on the time when something reads it.
 fn has_list(expr: &Expr) -> bool {
-  match expr.unwrap_parens() {
-    Expr::Array(_) => true,
-    Expr::Arrow(arrow) => match &*arrow.body {
-      ArrowFunctionBody::Expr(value) => has_list(value) || is_function(value),
-      ArrowFunctionBody::FunctionBody(_) => false,
-    },
-    Expr::Object(object) => object.props.iter().any(|prop| match prop {
-      PropOrSpread::Prop(prop) => match &**prop {
-        Prop::KeyValue(pair) => has_list(&pair.value) || is_function(&pair.value),
-        prop => prop.is_method(),
-      },
-      PropOrSpread::Spread(_) => false,
-    }),
+  match without_const_assertion(expr).0 {
+    Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) => true,
+    call @ (Expr::Call(_) | Expr::OptChain(_)) => returns_part(call, has_list),
     _ => false,
   }
 }

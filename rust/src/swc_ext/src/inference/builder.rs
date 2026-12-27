@@ -30,6 +30,7 @@ use swc_common::Span;
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::calls::called_function;
 use super::contexts::{Call, Destination};
 use super::declarations::{Field, FunctionBody, Shape, Value};
 use super::flow::{
@@ -1024,7 +1025,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         self.expression_for(&e.arg, destination);
       }
       Expr::Bin(_) => self.binary(expr, destination),
-      Expr::Call(call) => self.call(call),
+      Expr::Call(call) => self.call(call, destination),
       Expr::Class(class) => self.class(&class.class, None, true),
       Expr::Cond(cond) => self.conditional(cond, destination),
       Expr::Fn(function) => {
@@ -1047,7 +1048,7 @@ impl<'s, 'a> Builder<'s, 'a> {
         self.arguments(Some(&new.callee), args, new.type_args.as_deref(), true);
       }
       Expr::Object(object) => self.object(object, destination),
-      Expr::OptChain(chain) => self.optional_chain(chain),
+      Expr::OptChain(chain) => self.optional_chain(chain, destination),
       Expr::Paren(e) => self.expression_for(&e.expr, destination),
       Expr::Seq(seq) => {
         for (index, expr) in seq.exprs.iter().enumerate() {
@@ -1304,8 +1305,11 @@ impl<'s, 'a> Builder<'s, 'a> {
   }
 
   #[inline(never)]
-  fn call(&mut self, call: &'a CallExpr) {
+  fn call(&mut self, call: &'a CallExpr, destination: Option<Rc<Destination<'a>>>) {
     self.annotations(call.type_args.as_deref());
+    if let Callee::Expr(callee) = &call.callee {
+      self.called_place(callee, destination);
+    }
     let function = match &call.callee {
       Callee::Expr(callee) => match callee.unwrap_parens() {
         Expr::Arrow(arrow) if !arrow.is_async && !arrow.is_generator => Some(FunctionBody::Arrow(arrow)),
@@ -1333,6 +1337,14 @@ impl<'s, 'a> Builder<'s, 'a> {
       && matches!(name.sym.as_str(), "push" | "unshift")
     {
       self.mutation(obj, Mutation::Call(obj, &call.args));
+    }
+  }
+
+  /// What a function returns that a call makes at once goes where the call goes.
+  fn called_place(&mut self, callee: &'a Expr, destination: Option<Rc<Destination<'a>>>) {
+    if let (Some(destination), Some(body)) = (destination, called_function(callee)) {
+      let place = (self.block, destination);
+      self.symbols.flow.called_places.insert(body.address(), place);
     }
   }
 
@@ -1455,7 +1467,10 @@ impl<'s, 'a> Builder<'s, 'a> {
 
   /// The rest of an optional chain might not run.
   #[inline(never)]
-  fn optional_chain(&mut self, chain: &'a OptChainExpr) {
+  fn optional_chain(&mut self, chain: &'a OptChainExpr, destination: Option<Rc<Destination<'a>>>) {
+    if let OptChainBase::Call(call) = &*chain.base {
+      self.called_place(&call.callee, destination);
+    }
     if let OptChainBase::Member(member) = &*chain.base {
       self.record(member);
       self.operands_of(member);

@@ -19,6 +19,7 @@
 
 use swc_atoms::Atom;
 
+use super::matching::without_pairs;
 use super::nodes::{MappedKeys, MappedNode, Node, NodeId, Reduction, Replay, TupleElement};
 use crate::inference::types::{Literal, Type};
 
@@ -92,12 +93,28 @@ impl Replay {
       }
       Node::Intersection(types) => {
         for ty in types {
-          if !self.is_related(source, *ty, relation)? {
+          // A list has none of the optional properties of an object, which is enough next to another type.
+          let is_optional =
+            self.is_list(source) && matches!(self.nodes[*ty], Node::Object(index) if self.objects[index].is_partial);
+          if !is_optional && !self.is_related(source, *ty, relation)? {
             return Some(false);
           }
         }
         for ty in types {
           self.compare_members(source, *ty)?;
+        }
+        // TypeScript also compares the properties of the intersection itself.
+        if let Node::Object(index) = first {
+          for (name, ty) in self.objects[index].props.clone() {
+            let others = types.iter().filter_map(|ty| self.own_property(*ty, &name));
+            let others: Vec<_> = others.collect();
+            if others.len() > 1 {
+              let other = self.intersection(&others)?;
+              if !self.is_related(ty, other, relation)? {
+                return Some(false);
+              }
+            }
+          }
         }
         return Some(true);
       }
@@ -120,7 +137,7 @@ impl Replay {
       (Node::Unknown, _) => Some(false),
       (Node::Plain(ty), Node::Empty | Node::Hollow(_)) => Some(!ty.is_nullish()),
       (Node::Plain(_), _) | (_, Node::Plain(_)) => Some(false),
-      (Node::Opaque(_), _) | (_, Node::Opaque(_)) => None,
+      (Node::Opaque | Node::Unresolved(_), _) | (_, Node::Opaque | Node::Unresolved(_)) => None,
       (_, Node::Empty | Node::Hollow(_)) => Some(true),
       (Node::NonPrimitive, _) => Some(false),
       // `Readonly<T>` has the members of `T`, and the other way round.
@@ -216,9 +233,10 @@ impl Replay {
         self.is_related(source, target, Relation::Identity)
       }
       (Node::Object(source), Node::Object(target)) => {
-        let is_partial = self.objects[*source].is_partial != self.objects[*target].is_partial;
-        let (source, target) = (self.objects[*source].props.clone(), self.objects[*target].props.clone());
-        if source.len() != target.len() || is_partial {
+        let (source, target) = (&self.objects[*source], &self.objects[*target]);
+        let has_same_modifiers = source.is_partial == target.is_partial && source.is_readonly == target.is_readonly;
+        let (source, target) = (source.props.clone(), target.props.clone());
+        if source.len() != target.len() || !has_same_modifiers {
           return Some(false);
         }
         for (name, ty) in source {
@@ -253,7 +271,8 @@ impl Replay {
         Some(true)
       }
       (Node::Empty | Node::Hollow(_), Node::Empty | Node::Hollow(_)) => Some(true),
-      (Node::Opaque(_), Node::Opaque(_)) => None,
+      (Node::Opaque, Node::Opaque) | (Node::Unresolved(_), _) | (_, Node::Unresolved(_)) => None,
+      (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, Relation::Identity),
       // Two of them can only be equal if they have the same index, which was the first question.
       _ => Some(false),
     }
@@ -333,8 +352,15 @@ impl Replay {
         if count > others.len() {
           return Some(false);
         }
-        if params.iter().zip(&others).any(|(param, other)| param != other) {
-          return None;
+        if !self.is_accepting(&params, &others, &second, relation)? {
+          return Some(false);
+        }
+        let (_, other_required) = self.parameters(&second);
+        // `(v?: T) => void` accepts the same values as `(v: T) => void`, but it comes after it in a strict order.
+        for index in required..other_required.min(params.len()) {
+          if relation == Relation::StrictSubtype && self.is_related(params[index], others[index], relation)? {
+            return Some(false);
+          }
         }
         // TypeScript asks the target first.
         let target = self.result(&second)?;
@@ -374,6 +400,9 @@ impl Replay {
           mapped,
         },
       ) => {
+        if !self.is_list(*list) {
+          return self.is_list_of_union(source, *list, relation);
+        }
         let list = &self.picked_list(*list, *mapped)?;
         // Only a list that code can change has some of the methods.
         if *is_readonly && !is_optional && self.is_mutable_list(*list)? {
@@ -396,6 +425,8 @@ impl Replay {
         let element = self.element(source)?;
         self.is_related(element, *other, relation)
       }
+      (Node::Promise(source), Node::Promise(target)) => self.is_related(*source, *target, relation),
+      (Node::Function(_) | Node::Object(_) | Node::Promise(_) | Node::Signature(_), Node::Iterable(_)) => Some(false),
       (Node::Picked { .. }, _) | (_, Node::Iterable(_) | Node::Picked { .. }) => None,
       // They have different members.
       _ => Some(false),
@@ -408,38 +439,31 @@ impl Replay {
     others: &[TupleElement],
     relation: Relation,
   ) -> Option<bool> {
-    let (required, limit) = tuple_length(elements);
+    let (_, limit) = tuple_length(elements);
     let (other_required, other_limit) = tuple_length(others);
-    if required < other_required && limit.is_some_and(|limit| limit < other_required) {
-      return Some(false);
-    }
-    if let Some(other_limit) = other_limit
-      && limit.is_none_or(|limit| limit > other_limit)
+    if limit.is_some_and(|limit| limit < other_required)
+      || other_limit.is_some_and(|other| limit.is_none_or(|limit| limit > other))
     {
       return Some(false);
     }
-    limit?;
     let (start, end) = tuple_ends(others);
     for (index, element) in elements.iter().enumerate() {
-      let other = if index < start {
-        &others[index]
-      } else if elements.len() - index <= end {
-        &others[others.len() - (elements.len() - index)]
+      let position = if other_limit.is_some() || index < start {
+        index
       } else {
-        &others[start]
+        others.len() - 1 - end.min(elements.len() - 1 - index)
       };
-      if element.is_optional && !other.is_optional && !other.is_rest {
-        return Some(false);
-      }
-      if !self.is_related(element.ty, other.ty, relation)? {
+      let other = &others[position];
+      let is_required = |element: &TupleElement| !element.is_optional && !element.is_rest;
+      if is_required(other) && !is_required(element) || !self.is_related(element.ty, other.ty, relation)? {
         return Some(false);
       }
     }
-    Some(elements.len() >= other_required)
+    Some(true)
   }
 
   /// Compares all members of two lists, such as the method `map()`. If code can only change one of the lists, these are methods
-  /// of two interfaces. TypeScript then matches their types with each other, which needs the results of all functions.
+  /// of two interfaces. TypeScript then infers the type parameters of `map<U>()` from the other method.
   fn compare_members(&mut self, source: NodeId, target: NodeId) -> Option<()> {
     let is_readonly = |node: &Node| match node {
       Node::Array { is_readonly, .. } | Node::Tuple { is_readonly, .. } => Some(*is_readonly),
@@ -453,39 +477,126 @@ impl Replay {
     if first == second {
       return self.is_related(element, other, Relation::Assignable).map(|_| ());
     }
-    self.compare_results(element, other)
+    self.infer_results(other, element)
   }
 
-  /// Asks for the results of the functions that are in the same places of two types.
-  fn compare_results(&mut self, source: NodeId, target: NodeId) -> Option<()> {
+  /// Looks for type parameters in a type that has none here, but this needs the results of functions. TypeScript only reads the
+  /// result of the source if the one of the target can have type parameters.
+  fn infer_results(&mut self, source: NodeId, target: NodeId) -> Option<()> {
     self.spend()?;
+    if !self.can_have_parameters(target) {
+      return Some(());
+    }
     match (self.nodes[source].clone(), self.nodes[target].clone()) {
+      (_, Node::Union(targets)) => {
+        let mut pairs = vec![];
+        let sources = self.members(source);
+        for target in &targets {
+          for source in &sources {
+            if self.is_related(*source, *target, Relation::Identity)? {
+              self.infer_results(*source, *target)?;
+              pairs.push((*source, *target));
+            }
+          }
+        }
+        let (mut others, targets) = without_pairs(sources.clone(), targets, &pairs);
+        if others.is_empty() {
+          others = sources;
+        }
+        for target in targets {
+          for source in &others {
+            self.infer_results(*source, target)?;
+          }
+        }
+      }
+      (Node::Union(sources), _) => {
+        for source in sources {
+          self.infer_results(source, target)?;
+        }
+      }
       (first @ (Node::Function(_) | Node::Signature(_)), second @ (Node::Function(_) | Node::Signature(_))) => {
-        let (source, target) = (self.result(&first)?, self.result(&second)?);
-        self.compare_results(source, target)?;
+        let target = self.result(&second)?;
+        if self.can_have_parameters(target) {
+          let source = self.result(&first)?;
+          self.infer_results(source, target)?;
+        }
       }
       (Node::Array { .. } | Node::Tuple { .. }, Node::Array { .. } | Node::Tuple { .. }) => {
         let (source, target) = (self.element(source)?, self.element(target)?);
-        self.compare_results(source, target)?;
+        self.infer_results(source, target)?;
       }
       (Node::Object(source), Node::Object(target)) => {
-        for (name, ty) in self.objects[source].props.clone() {
-          let mut props = self.objects[target].props.iter();
-          if let Some(other) = props.find(|(key, _)| *key == name).map(|(_, ty)| *ty) {
-            self.compare_results(ty, other)?;
+        let source = self.objects[source].props.clone();
+        for (name, ty) in self.objects[target].props.clone() {
+          if let Some((_, other)) = source.iter().find(|(key, _)| *key == name) {
+            self.infer_results(*other, ty)?;
           }
         }
       }
-      (Node::Union(_), _) | (_, Node::Union(_)) => {
-        for source in self.members(source) {
-          for target in self.members(target) {
-            self.compare_results(source, target)?;
-          }
-        }
-      }
+      (Node::Promise(source), Node::Promise(target)) => self.infer_results(source, target)?,
       _ => {}
     }
     Some(())
+  }
+
+  /// Whether TypeScript looks for type parameters in a type. Only the types without own declarations cannot have any.
+  fn can_have_parameters(&self, id: NodeId) -> bool {
+    let is_possible = |ty: &NodeId| self.can_have_parameters(*ty);
+    match &self.nodes[id] {
+      Node::Array { element, .. } | Node::Promise(element) => is_possible(element),
+      Node::Function(_)
+      | Node::Hollow(_)
+      | Node::Mapped(_)
+      | Node::Object(_)
+      | Node::Picked { .. }
+      | Node::Signature(_)
+      | Node::Unresolved(_) => true,
+      Node::Intersection(types) | Node::Union(types) => types.iter().any(is_possible),
+      Node::Tuple { elements, .. } => elements.iter().any(|element| is_possible(&element.ty)),
+      _ => false,
+    }
+  }
+
+  /// Whether a list has the members that several lists have in common, e.g. for `Pick<T[] | [1], keyof (T[] | [1])>`.
+  fn is_list_of_union(&mut self, source: NodeId, id: NodeId, relation: Relation) -> Option<bool> {
+    let all = self.common_element(id)?;
+    let is_mutable = self.is_mutable_list(source)?;
+    let lists = self.members(id);
+    let mut others = vec![];
+    let mut has_mutable_members = true;
+    for list in &lists {
+      others.push(self.element(*list)?);
+      has_mutable_members = has_mutable_members && self.is_mutable_list(*list)?;
+    }
+    if has_mutable_members && !is_mutable {
+      return Some(false);
+    }
+    let element = self.element(source)?;
+    if !self.is_related(element, all, relation)? {
+      return Some(false);
+    }
+    // Each method has to be one of the methods of the lists.
+    for (list, other) in lists.iter().zip(others) {
+      if self.is_related(element, other, relation)? {
+        self.compare_members(source, *list)?;
+        return Some(true);
+      }
+    }
+    Some(false)
+  }
+
+  /// Whether the parameters of a function accept everything that another function type accepts.
+  fn is_accepting(&mut self, params: &[NodeId], others: &[NodeId], target: &Node, relation: Relation) -> Option<bool> {
+    let is_bivariant = matches!(target, Node::Function(index) if self.functions[*index].is_bivariant);
+    for (param, other) in params.iter().zip(others) {
+      let is_accepted = param == other
+        || is_bivariant && self.is_related(*param, *other, relation)?
+        || self.is_related(*other, *param, relation)?;
+      if !is_accepted {
+        return Some(false);
+      }
+    }
+    Some(true)
   }
 
   /// The parameters of a function type, and the number of the ones that a call needs.
@@ -505,11 +616,28 @@ impl Replay {
     }
   }
 
+  /// Whether no list can have the lengths of all these tuples.
+  fn has_no_length(&self, types: &[NodeId]) -> bool {
+    let lengths = types.iter().filter_map(|ty| match &self.nodes[*ty] {
+      Node::Tuple { elements, .. } => {
+        let (required, limit) = tuple_length(elements);
+        Some((required, limit?))
+      }
+      _ => None,
+    });
+    let common = lengths.reduce(|left, right| (left.0.max(right.0), left.1.min(right.1)));
+    common.is_some_and(|(required, limit)| required > limit)
+  }
+
   /// Whether code can change a list with this type. This is also so for a type parameter with such a constraint.
   pub fn is_mutable_list(&mut self, id: NodeId) -> Option<bool> {
     match self.nodes[id].clone() {
       Node::Any => Some(false),
       Node::Intersection(types) => {
+        // TypeScript asks whether code can use the type as such a list, which is always so for `never`.
+        if self.has_no_length(&types) {
+          return Some(true);
+        }
         for ty in types {
           if self.is_mutable_list(ty)? {
             return Some(true);
@@ -569,7 +697,7 @@ impl Replay {
         }
         Some(false)
       }
-      Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => {
+      Node::Awaited(_) | Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => {
         let Some(constraint) = self.base_constraint(place)? else {
           return Some(false);
         };

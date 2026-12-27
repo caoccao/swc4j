@@ -17,9 +17,10 @@
 
 //! The types that a replay knows. Two equal types have the same index, as in TypeScript.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_atoms::Atom;
+use swc_ecma_ast::Id;
 
 use super::literals::{ArgumentFunction, ArgumentLiteral};
 use super::matching::Inferred;
@@ -63,8 +64,16 @@ pub(super) struct MappedNode {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum MemberName {
+  Index(usize),
+  Name(Atom),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Node {
   Any,
+  /// The type of `await` for a value of a type parameter.
+  Awaited(NodeId),
   /// `is_literal` tells that it is the type of an array literal.
   Array {
     element: NodeId,
@@ -83,15 +92,15 @@ pub(super) enum Node {
   /// `keyof T`
   Keys(NodeId),
   Mapped(MappedNode),
-  /// `T[0]` with a type parameter or a mapped type for one. Without an index, it is a member with another name.
-  Member(NodeId, Option<usize>),
+  /// `T[0]` or `T["a"]` with a type parameter or a mapped type for one.
+  Member(NodeId, MemberName),
   Never,
   NoInfer(NodeId),
   NonPrimitive,
   /// An object literal, or an object type with properties. Each one has its own type.
   Object(usize),
-  /// The result of the function with this address, about which the replay knows nothing.
-  Opaque(usize),
+  /// The members of the interface for a primitive value, about which the replay knows nothing.
+  Opaque,
   Parameter(usize),
   /// The object that `Pick` makes of a list, or another mapped type of such an object.
   Picked {
@@ -101,6 +110,8 @@ pub(super) enum Node {
   },
   /// A type without parts, e.g. `string`, `1` or `null`.
   Plain(Type),
+  /// `Promise<T>`
+  Promise(NodeId),
   /// A function type without parameters and its result.
   Signature(NodeId),
   /// A method while TypeScript skips it. The types with this one tell nothing about the type parameters.
@@ -112,6 +123,8 @@ pub(super) enum Node {
   },
   Union(Vec<NodeId>),
   Unknown,
+  /// A mapped type about which the replay knows nothing.
+  Unresolved(MappedNode),
 }
 
 pub(super) struct ObjectNode {
@@ -148,11 +161,17 @@ pub(super) enum Step {
 }
 
 pub(super) struct Replay {
+  /// The parameters of the functions in the arguments.
+  pub bound: HashSet<Id>,
   pub functions: Vec<ArgumentFunction>,
   /// Whether each type has a type parameter.
   generic: Vec<bool>,
+  /// The literal types of the other values.
+  pub fresh: HashSet<NodeId>,
   indexes: HashMap<Node, NodeId>,
   pub inferred: Vec<Inferred>,
+  /// The types of the engine for the function types that values have.
+  pub known_functions: HashMap<NodeId, Type>,
   /// The parts of the argument. The first one is the argument.
   pub literals: Vec<ArgumentLiteral>,
   pub nodes: Vec<Node>,
@@ -164,6 +183,8 @@ pub(super) struct Replay {
   pub parts: HashMap<(usize, usize), NodeId>,
   /// The types of the parameters that are the places of the arguments.
   pub places: Vec<NodeId>,
+  /// The literal types of values with `as const`, which never widen.
+  pub regular: HashSet<NodeId>,
   /// Whether TypeScript skips the methods, which could need something from their places.
   pub skips_methods: bool,
   pub step: Step,
@@ -173,10 +194,13 @@ pub(super) struct Replay {
 impl Default for Replay {
   fn default() -> Self {
     Self {
+      bound: HashSet::new(),
+      fresh: HashSet::new(),
       functions: vec![],
       generic: vec![],
       indexes: HashMap::new(),
       inferred: vec![],
+      known_functions: HashMap::new(),
       literals: vec![],
       nodes: vec![],
       objects: vec![],
@@ -184,6 +208,7 @@ impl Default for Replay {
       params: vec![],
       parts: HashMap::new(),
       places: vec![],
+      regular: HashSet::new(),
       skips_methods: false,
       step: Step::Create(0),
       steps: MAX_STEPS,
@@ -213,6 +238,21 @@ impl Replay {
     self.nodes.push(node.clone());
     self.indexes.insert(node, id);
     id
+  }
+
+  /// Remembers the literal types in the type of a variable, which never widen.
+  pub fn keep_literals(&mut self, id: NodeId) -> Option<()> {
+    self.spend()?;
+    match self.nodes[id].clone() {
+      Node::Array { element, .. } => self.keep_literals(element),
+      Node::Plain(ty) if ty.is_unit() => {
+        self.regular.insert(id);
+        Some(())
+      }
+      Node::Tuple { elements, .. } => elements.iter().try_for_each(|element| self.keep_literals(element.ty)),
+      Node::Union(types) => types.iter().try_for_each(|ty| self.keep_literals(*ty)),
+      _ => Some(()),
+    }
   }
 
   pub fn undefined(&mut self) -> NodeId {
@@ -272,6 +312,7 @@ impl Replay {
         | Node::Mapped(_)
         | Node::Object(_)
         | Node::Picked { .. }
+        | Node::Promise(_)
         | Node::Signature(_)
         | Node::Skipped
         | Node::Tuple { .. }
@@ -283,6 +324,7 @@ impl Replay {
     match &self.nodes[id] {
       Node::Array { element, .. } => self.has_skipped(*element),
       Node::Object(index) => self.objects[*index].props.iter().any(|(_, ty)| self.has_skipped(*ty)),
+      Node::Promise(ty) => self.has_skipped(*ty),
       Node::Skipped => true,
       Node::Tuple { elements, .. } => elements.iter().any(|element| self.has_skipped(element.ty)),
       Node::Union(types) => types.iter().any(|ty| self.has_skipped(*ty)),
@@ -316,9 +358,13 @@ impl Replay {
     match node {
       Node::Array { element, .. } => is_generic(element),
       Node::Intersection(types) | Node::Union(types) => types.iter().any(is_generic),
-      Node::Iterable(ty) | Node::Keys(ty) | Node::Member(ty, _) | Node::NoInfer(ty) | Node::Signature(ty) => {
-        is_generic(ty)
-      }
+      Node::Awaited(ty)
+      | Node::Iterable(ty)
+      | Node::Keys(ty)
+      | Node::Member(ty, _)
+      | Node::NoInfer(ty)
+      | Node::Promise(ty)
+      | Node::Signature(ty) => is_generic(ty),
       Node::Mapped(mapped) => {
         is_generic(&mapped.object) || matches!(&mapped.keys, MappedKeys::Given(keys) if is_generic(keys))
       }
@@ -572,6 +618,10 @@ impl Replay {
         let element = self.instantiate(element, args)?;
         Some(self.array(element, is_readonly))
       }
+      Node::Awaited(ty) => {
+        let ty = self.instantiate(ty, args)?;
+        self.awaited_place(ty)
+      }
       Node::Intersection(types) => {
         let types = self.instantiate_all(&types, args)?;
         self.intersection(&types)
@@ -590,7 +640,7 @@ impl Replay {
       }
       Node::Member(object, index) => {
         let object = self.instantiate(object, args)?;
-        let result = self.map_union(object, |symbols, ty| symbols.member(ty, index).map(Some));
+        let result = self.map_union(object, |symbols, ty| symbols.member(ty, &index).map(Some));
         result?
       }
       Node::NoInfer(ty) => {
@@ -620,6 +670,10 @@ impl Replay {
           list,
           mapped: MappedNode { object, ..mapped },
         }))
+      }
+      Node::Promise(ty) => {
+        let ty = self.instantiate(ty, args)?;
+        Some(self.add(Node::Promise(ty)))
       }
       Node::Signature(ty) => {
         let ty = self.instantiate(ty, args)?;
@@ -688,15 +742,48 @@ impl Replay {
         Node::Function(_) | Node::Hollow(_) | Node::Signature(_) | Node::Unknown => {
           Some(self.add(Node::Hollow(mapped)))
         }
+        // `object` has no members.
+        Node::NonPrimitive => Some(self.add(Node::Hollow(mapped))),
+        Node::Object(_) if self.has_all_keys(keys, mapped.object) => self.mapped_member(mapped, mapped.object),
         Node::Parameter(_) => Some(self.add(Node::Mapped(MappedNode {
           keys: MappedKeys::Given(keys),
           ..mapped
         }))),
-        _ => None,
+        // This only has the members that all lists have.
+        Node::Union(ref types)
+          if self.nodes[keys] == Node::Keys(mapped.object)
+            && mapped.optional.is_none()
+            && types.iter().all(|ty| self.is_list(*ty)) =>
+        {
+          Some(self.add(Node::Picked {
+            is_optional: false,
+            list: mapped.object,
+            mapped,
+          }))
+        }
+        _ => Some(self.add(Node::Unresolved(mapped))),
       };
     }
     let result = self.map_union(mapped.object, |symbols, ty| symbols.mapped_member(mapped, ty).map(Some));
     result?
+  }
+
+  /// Whether these are the keys of an object, or of another one with the same properties.
+  fn has_all_keys(&self, keys: NodeId, object: NodeId) -> bool {
+    let Node::Keys(other) = self.nodes[keys] else {
+      return false;
+    };
+    let names = |id: NodeId| match self.nodes[id] {
+      Node::Object(index) => Some(
+        self.objects[index]
+          .props
+          .iter()
+          .map(|(name, _)| name)
+          .collect::<Vec<_>>(),
+      ),
+      _ => None,
+    };
+    other == object || names(other).is_some() && names(other) == names(object)
   }
 
   /// The list whose members are in such an object. `Readonly<NoInfer<T[]>>` takes the ones of `readonly T[]`.
@@ -711,6 +798,11 @@ impl Replay {
   pub fn picked(&mut self, mapped: MappedNode, object: NodeId) -> Option<NodeId> {
     let (is_optional, list) = match self.nodes[object] {
       Node::Array { .. } | Node::Tuple { .. } => (false, object),
+      Node::Picked {
+        is_optional,
+        list,
+        mapped,
+      } if self.is_list(list) => (is_optional, self.picked_list(list, mapped)?),
       Node::Picked { is_optional, list, .. } => (is_optional, list),
       _ => return None,
     };
@@ -836,13 +928,17 @@ impl Replay {
         };
         let mut types = vec![];
         for ty in self.members(object) {
-          match self.member_constraint(ty, index)? {
+          match self.member_constraint(ty, &index)? {
             Some(ty) => types.push(ty),
             None => return Some(None),
           }
         }
         self.union(&types, Reduction::Literal).map(Some)
       }
+      Node::Awaited(ty) => match self.base_constraint(ty)? {
+        Some(ty) => self.awaited_place(ty).map(Some),
+        None => Some(None),
+      },
       Node::NoInfer(ty) => self.base_constraint(ty),
       Node::Parameter(index) => match self.params[index].constraint {
         Some(constraint) => self.base_constraint(constraint),
@@ -863,54 +959,72 @@ impl Replay {
   }
 
   /// The type of a member of a type argument.
-  fn member(&mut self, object: NodeId, index: Option<usize>) -> Option<NodeId> {
-    match (index, self.nodes[object].clone()) {
-      (_, Node::Mapped(_) | Node::Parameter(_)) => Some(self.add(Node::Member(object, index))),
+  fn member(&mut self, object: NodeId, name: &MemberName) -> Option<NodeId> {
+    match (name, self.nodes[object].clone()) {
+      (_, Node::Mapped(_) | Node::Parameter(_)) => Some(self.add(Node::Member(object, name.clone()))),
       (_, Node::NoInfer(object)) => {
-        let ty = self.member(object, index)?;
+        let ty = self.member(object, name)?;
         Some(self.no_infer(ty))
       }
-      (Some(_), Node::Array { element, .. }) => Some(element),
-      (Some(index), Node::Picked { is_optional, list, .. }) => {
-        let ty = self.member(list, Some(index))?;
+      (MemberName::Name(name), Node::Object(index)) => {
+        let is_partial = self.objects[index].is_partial;
+        match self.own_property(object, name) {
+          Some(ty) if is_partial => {
+            let undefined = self.undefined();
+            self.union(&[ty, undefined], Reduction::Literal)
+          }
+          Some(ty) => Some(ty),
+          None => Some(self.add(Node::Unknown)),
+        }
+      }
+      (MemberName::Index(_), Node::Array { element, .. }) => Some(element),
+      (MemberName::Index(_), Node::Picked { list, .. }) if !self.is_list(list) => self.common_element(list),
+      (MemberName::Index(_), Node::Picked { is_optional, list, .. }) => {
+        let ty = self.member(list, name)?;
         if !is_optional {
           return Some(ty);
         }
         let undefined = self.undefined();
         self.union(&[ty, undefined], Reduction::Literal)
       }
-      (Some(index), Node::Tuple { elements, .. }) => {
+      (MemberName::Index(index), Node::Tuple { elements, .. }) => {
         let (start, end) = tuple_ends(&elements);
-        match elements.get(index.min(start)) {
-          Some(element) if index < start || end == 0 => Some(element.ty),
+        match elements.get(start.min(*index)) {
+          Some(element) if *index < start || end == 0 => Some(element.ty),
           Some(_) => None,
           None => Some(self.undefined()),
         }
       }
       // These types have no such member.
       (
-        Some(_),
+        MemberName::Index(_),
         Node::Empty | Node::Function(_) | Node::Hollow(_) | Node::NonPrimitive | Node::Signature(_) | Node::Unknown,
-      ) => Some(self.add(Node::Unknown)),
+      )
+      | (MemberName::Name(_), Node::Empty | Node::Hollow(_) | Node::NonPrimitive | Node::Unknown) => {
+        Some(self.add(Node::Unknown))
+      }
       _ => None,
     }
   }
 
   /// The type of a member of a constraint. The inner result is none if it has no such member that matters.
   #[allow(clippy::option_option)]
-  fn member_constraint(&mut self, object: NodeId, index: Option<usize>) -> Option<Option<NodeId>> {
-    match (index, self.nodes[object].clone()) {
-      (Some(_), Node::Array { element, .. }) => self.base_constraint(element),
-      (Some(index), Node::Tuple { elements, .. }) => {
+  fn member_constraint(&mut self, object: NodeId, name: &MemberName) -> Option<Option<NodeId>> {
+    match (name, self.nodes[object].clone()) {
+      (MemberName::Index(_), Node::Array { element, .. }) => self.base_constraint(element),
+      (MemberName::Index(index), Node::Tuple { elements, .. }) => {
         let (start, _) = tuple_ends(&elements);
         let element = elements
-          .get(index.min(start))
-          .filter(|_| elements.len() <= start + 1 || index < start)?;
+          .get(start.min(*index))
+          .filter(|_| elements.len() <= start + 1 || *index < start)?;
         self.base_constraint(element.ty)
       }
-      (None, Node::Array { .. } | Node::Tuple { .. }) | (_, Node::Any | Node::Intersection(_) | Node::Object(_)) => {
-        None
-      }
+      (MemberName::Name(name), Node::Object(_)) => match self.own_property(object, name) {
+        Some(ty) => self.base_constraint(ty),
+        None => Some(None),
+      },
+      (MemberName::Name(_), Node::Array { .. } | Node::Tuple { .. })
+      | (_, Node::Any | Node::Intersection(_) | Node::Object(_)) => None,
       _ => Some(None),
     }
   }
@@ -920,7 +1034,9 @@ impl Replay {
     self.spend()?;
     let unknown = self.add(Node::Unknown);
     let ty = match self.nodes[id] {
-      Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => self.base_constraint(id)?.unwrap_or(unknown),
+      Node::Awaited(_) | Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => {
+        self.base_constraint(id)?.unwrap_or(unknown)
+      }
       _ => id,
     };
     match self.nodes[ty].clone() {
@@ -994,6 +1110,17 @@ impl Replay {
       }
       _ => Some(id),
     }
+  }
+
+  /// The type of all elements of several lists. There is none if all of them are tuples, whose elements have names in common.
+  pub fn common_element(&mut self, id: NodeId) -> Option<NodeId> {
+    let lists = self.members(id);
+    if lists.iter().all(|ty| matches!(self.nodes[*ty], Node::Tuple { .. })) {
+      return None;
+    }
+    let elements = lists.iter().map(|list| self.element(*list));
+    let elements: Vec<_> = elements.collect::<Option<_>>()?;
+    self.union(&elements, Reduction::Literal)
   }
 
   /// The type of all elements of a list.

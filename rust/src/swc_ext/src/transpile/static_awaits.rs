@@ -31,6 +31,7 @@ use swc_ecma_utils::{ExprFactory, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
 use super::names::{read_names, reserve_from};
+use super::texts::{split_texts, template_text};
 
 /// `static x = (() => await)();`
 pub(super) struct StaticAwaits {
@@ -221,6 +222,12 @@ impl Names {
 impl Visit for Names {
   noop_visit_type!();
 
+  fn visit_bin_expr(&mut self, bin: &BinExpr) {
+    let (texts, others) = split_texts(bin);
+    texts.iter().for_each(|text| read_names(text, &mut self.0));
+    others.into_iter().for_each(|other| other.visit_with(self));
+  }
+
   fn visit_ident(&mut self, id: &Ident) {
     self.0.insert(id.sym.clone());
   }
@@ -228,6 +235,13 @@ impl Visit for Names {
   /// A direct `eval()` can use the names in it.
   fn visit_str(&mut self, value: &Str) {
     read_names(&value.value.to_string_lossy(), &mut self.0);
+  }
+
+  fn visit_tpl(&mut self, template: &Tpl) {
+    if let Some(text) = template_text(template) {
+      read_names(&text, &mut self.0);
+    }
+    template.visit_children_with(self);
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {

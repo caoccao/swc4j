@@ -19,13 +19,44 @@
 
 use swc_atoms::Atom;
 
-use super::nodes::{MappedKeys, MappedNode, Node, NodeId, Reduction, Replay, Step, TupleElement};
-use super::relations::tuple_ends;
+use super::nodes::{MappedKeys, MappedNode, MemberName, Node, NodeId, Reduction, Replay, Step, TupleElement};
+use super::relations::{Relation, tuple_ends};
 use crate::inference::library_has_member;
+
+/// An element of an array literal.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ArrayPart {
+  pub is_spread: bool,
+  pub literal: usize,
+}
+
+/// Where an element is in its literal.
+#[derive(Clone, Copy)]
+struct ElementPosition {
+  count: usize,
+  /// The first and the last spread element.
+  first: Option<usize>,
+  index: usize,
+  last: Option<usize>,
+}
+
+impl ElementPosition {
+  /// Whether nothing before the element can move it.
+  fn is_known(&self) -> bool {
+    self.first.is_none_or(|first| self.index < first)
+  }
+
+  /// Whether TypeScript looks for a member with this index. It also does that if the first element is a spread one.
+  fn has_name(&self) -> bool {
+    self.is_known() || self.first == Some(0)
+  }
+}
 
 #[derive(PartialEq)]
 pub(super) enum LiteralKind {
-  Array(Vec<usize>),
+  Array(Vec<ArrayPart>),
+  /// The immediate call of a function, whose result has the place of the call.
+  Call(usize),
   Function(usize),
   Object(Vec<(Atom, usize)>),
   /// Any other value and its type.
@@ -35,6 +66,12 @@ pub(super) enum LiteralKind {
 pub(super) struct ArgumentLiteral {
   /// The position of the argument in the call.
   pub argument: usize,
+  /// Whether `as const` stands around it.
+  pub is_asserted: bool,
+  /// Whether it is also a part of such an assertion, so that its type never widens.
+  pub is_regular: bool,
+  /// Whether it is a variable or a member of one instead of a literal.
+  pub is_variable: bool,
   pub kind: LiteralKind,
   /// The literal around this one, and the position in it.
   pub parent: Option<(usize, usize)>,
@@ -53,9 +90,14 @@ pub(super) enum Returned {
 pub(super) struct ArgumentFunction {
   /// The address of its body.
   pub address: usize,
+  pub is_async: bool,
   is_checked: bool,
+  /// Whether it is a method, whose parameters TypeScript compares in both directions.
+  pub is_bivariant: bool,
   /// Whether it is no arrow function, so that it could use the `this` of its place.
   pub is_method: bool,
+  /// Whether the result has `as const`.
+  pub is_regular: bool,
   is_resolving: bool,
   literal: usize,
   /// The types of the parameters. A call needs the first ones.
@@ -71,8 +113,11 @@ impl ArgumentFunction {
   pub fn new(address: usize, literal: usize, returned: Returned, result: Option<NodeId>) -> Self {
     Self {
       address,
+      is_async: false,
       is_checked: false,
+      is_bivariant: false,
       is_method: false,
+      is_regular: false,
       is_resolving: false,
       literal,
       params: vec![],
@@ -86,8 +131,12 @@ impl ArgumentFunction {
 /// The signature that the place of a function has.
 enum PlaceSignature {
   Function(usize),
+  /// The signatures of an intersection, which TypeScript makes a single one of.
+  Intersection(Vec<PlaceSignature>),
   None,
   Result(NodeId),
+  /// The same for a union.
+  Union(Vec<PlaceSignature>),
 }
 
 impl Replay {
@@ -99,13 +148,23 @@ impl Replay {
         let elements = elements.clone();
         self.create_array(literal, &elements)
       }
+      LiteralKind::Call(function) => {
+        let function = *function;
+        // The call has nothing that TypeScript could skip.
+        let skips_methods = std::mem::take(&mut self.skips_methods);
+        let ty = self.ask(function)?;
+        self.skips_methods = skips_methods;
+        Some(ty)
+      }
       LiteralKind::Function(function) => {
         let function = *function;
         if self.skips_methods && self.has_method(literal) {
           // The result of an arrow function with a method in it can still say something about the other parts of the result.
           if let Returned::Part(part) = self.functions[function].returned
             && !self.functions[function].is_method
-            && matches!(self.place_signature(literal)?, PlaceSignature::Result(place) if self.is_generic(place))
+            && let signature = self.place_signature(literal)?
+            && let Some(place) = self.result_of_signature(&signature)?
+            && self.is_generic(place)
           {
             self.create(part)?;
           }
@@ -136,8 +195,17 @@ impl Replay {
 
   /// Whether a part of the argument has a method.
   pub fn has_method(&self, literal: usize) -> bool {
-    match &self.literals[literal].kind {
-      LiteralKind::Array(elements) => elements.iter().any(|element| self.has_method(*element)),
+    let literal = &self.literals[literal];
+    // TypeScript does not look into these literals.
+    if literal.is_asserted {
+      return false;
+    }
+    match &literal.kind {
+      LiteralKind::Array(elements) => {
+        let mut elements = elements.iter().filter(|element| !element.is_spread);
+        elements.any(|element| self.has_method(element.literal))
+      }
+      LiteralKind::Call(_) => false,
       LiteralKind::Function(function) => {
         let function = &self.functions[*function];
         function.is_method || matches!(function.returned, Returned::Part(part) if self.has_method(part))
@@ -147,7 +215,7 @@ impl Replay {
     }
   }
 
-  fn create_array(&mut self, literal: usize, elements: &[usize]) -> Option<NodeId> {
+  fn create_array(&mut self, literal: usize, elements: &[ArrayPart]) -> Option<NodeId> {
     let is_const = self.is_const(literal)?;
     let place = self.place_of_members(literal, false)?;
     let is_tuple = is_const
@@ -156,8 +224,29 @@ impl Replay {
         None => false,
       };
     let mut types = vec![];
+    let mut parts = vec![];
     for element in elements {
-      types.push(self.create_part(*element)?);
+      if !element.is_spread {
+        let ty = self.create_part(element.literal)?;
+        types.push(ty);
+        parts.push(TupleElement {
+          is_optional: false,
+          is_rest: false,
+          ty,
+        });
+        continue;
+      }
+      let list = self.create(element.literal)?;
+      types.push(self.element(list)?);
+      match self.nodes[list].clone() {
+        Node::Array { element, .. } => parts.push(TupleElement {
+          is_optional: false,
+          is_rest: true,
+          ty: element,
+        }),
+        Node::Tuple { elements, .. } => parts.extend(elements),
+        _ => return None,
+      }
     }
     if !is_tuple {
       let element = self.union(&types, Reduction::Subtype)?;
@@ -173,13 +262,17 @@ impl Replay {
     for place in place.map(|place| self.members(place)).into_iter().flatten() {
       is_mutable = is_mutable || self.is_mutable_list(place)?;
     }
-    let elements = types.into_iter().map(|ty| TupleElement {
-      is_optional: false,
-      is_rest: false,
-      ty,
-    });
-    let elements: Vec<_> = elements.collect();
+    let elements = self.with_single_rest(parts)?;
     let is_readonly = is_const && !is_mutable;
+    if let [TupleElement { is_rest: true, ty, .. }] = *elements {
+      // Only a rest element is a list without a known length.
+      self.array(ty, is_readonly);
+      return Some(self.add(Node::Array {
+        element: ty,
+        is_literal: true,
+        is_readonly,
+      }));
+    }
     self.add(Node::Tuple {
       elements: elements.clone(),
       is_literal: false,
@@ -192,10 +285,34 @@ impl Replay {
     }))
   }
 
+  /// A tuple has at most one rest element, which also takes the elements between it and the last one of the others.
+  fn with_single_rest(&mut self, mut elements: Vec<TupleElement>) -> Option<Vec<TupleElement>> {
+    // An element before one that is always there cannot be missing.
+    let is_required = |element: &TupleElement| !element.is_optional && !element.is_rest;
+    let last = elements.iter().rposition(is_required).unwrap_or(0);
+    for element in &mut elements[..last] {
+      if element.is_optional {
+        return None;
+      }
+    }
+    let first = elements.iter().position(|element| element.is_rest);
+    let last = elements
+      .iter()
+      .rposition(|element| element.is_optional || element.is_rest);
+    if let (Some(first), Some(last)) = (first, last)
+      && first < last
+    {
+      let types: Vec<_> = elements[first..=last].iter().map(|element| element.ty).collect();
+      elements[first].ty = self.union(&types, Reduction::Literal)?;
+      elements.drain(first + 1..=last);
+    }
+    Some(elements)
+  }
+
   /// The type of a value in a literal, which widens unless its place keeps it.
   fn create_part(&mut self, literal: usize) -> Option<NodeId> {
     let ty = self.create(literal)?;
-    if !matches!(self.nodes[ty], Node::Plain(_)) || self.is_const(literal)? {
+    if !matches!(self.nodes[ty], Node::Plain(_)) || self.literals[literal].is_regular || self.is_const(literal)? {
       return Some(ty);
     }
     let place = self.place(literal, false)?;
@@ -240,6 +357,7 @@ impl Replay {
           _ => Some(false),
         }
       }
+      Node::Picked { list, .. } if !self.is_list(list) => self.common_element(list).map(|_| false),
       Node::Picked { list, .. } => self.has_first_member(list),
       Node::Tuple { elements, .. } => Some(elements.first().is_some_and(|element| !element.is_rest)),
       _ => Some(false),
@@ -249,13 +367,24 @@ impl Replay {
   /// Whether the literal is one as with `as const`.
   fn is_const(&mut self, literal: usize) -> Option<bool> {
     let mut current = Some(literal);
-    while let Some(literal) = current {
+    while let Some(part) = current {
       self.spend()?;
-      if matches!(self.literals[literal].kind, LiteralKind::Function(_)) {
+      let literal_part = &self.literals[part];
+      if matches!(literal_part.kind, LiteralKind::Function(_))
+        || part != literal && matches!(literal_part.kind, LiteralKind::Call(_))
+      {
         // The code of a function has its own place.
         return Some(false);
       }
-      if let Some(place) = self.place(literal, false)?
+      if literal_part.is_asserted {
+        return Some(true);
+      }
+      let literal = part;
+      // Only a literal can have such a place of its own.
+      let is_valid =
+        !self.literals[literal].is_variable && !matches!(self.literals[literal].kind, LiteralKind::Call(_));
+      if is_valid
+        && let Some(place) = self.place(literal, false)?
         && self.is_const_place(place)
       {
         return Some(true);
@@ -276,7 +405,7 @@ impl Replay {
           _ => false,
         }
       }
-      Node::Member(ty, _) | Node::NoInfer(ty) => self.is_const_place(ty),
+      Node::Awaited(ty) | Node::Member(ty, _) | Node::NoInfer(ty) => self.is_const_place(ty),
       Node::Parameter(index) => self.params[index].is_const,
       _ => false,
     }
@@ -302,34 +431,44 @@ impl Replay {
         }
       });
     };
-    if matches!(self.literals[parent].kind, LiteralKind::Function(_)) {
-      return self.place_of_result(parent);
+    match self.literals[parent].kind {
+      LiteralKind::Call(function) => {
+        let place = self.place(parent, for_signature)?;
+        return match place {
+          Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
+          place => Some(place),
+        };
+      }
+      LiteralKind::Function(function) => {
+        let place = self.place_of_result(parent)?;
+        return match place {
+          Some(place) if self.functions[function].is_async => self.awaited_place(place).map(Some),
+          place => Some(place),
+        };
+      }
+      _ => {}
     }
     let Some(place) = self.place_of_members(parent, for_signature)? else {
       return Some(None);
     };
     match &self.literals[parent].kind {
-      LiteralKind::Array(_) => {
-        let place = self.map_union(place, |symbols, ty| symbols.element_place(ty, index))?;
+      LiteralKind::Array(elements) => {
+        if elements[index].is_spread {
+          return Some(None);
+        }
+        let position = ElementPosition {
+          count: elements.len(),
+          first: elements.iter().position(|element| element.is_spread),
+          index,
+          last: elements.iter().rposition(|element| element.is_spread),
+        };
+        let place = self.map_union(place, |symbols, ty| symbols.element_place(ty, position))?;
         self.place_so_far(place, for_signature)
       }
       LiteralKind::Object(props) => {
         let name = props[index].0.clone();
-        let props = props.iter().filter(|(_, part)| self.is_unit_literal(*part));
-        let units: Vec<_> = props.map(|(name, _)| name.clone()).collect();
-        let is_other_object = |ty: &NodeId| match &self.nodes[*ty] {
-          // A property with a literal type can exclude some of the objects.
-          Node::Object(index) => {
-            let mut props = self.objects[*index].props.iter();
-            props.any(|(name, ty)| units.contains(name) && self.has_unit(*ty))
-          }
-          _ => false,
-        };
-        let is_object = |ty: &&NodeId| matches!(self.nodes[**ty], Node::Object(_));
-        let types = self.members(place);
-        if types.iter().filter(is_object).count() > 1 && types.iter().any(is_other_object) {
-          return None;
-        }
+        let props = props.clone();
+        let place = self.discriminated(place, &props)?;
         let place = self.map_union(place, |symbols, ty| symbols.member_place(ty, &name))?;
         self.place_so_far(place, for_signature)
       }
@@ -337,8 +476,55 @@ impl Replay {
     }
   }
 
-  fn is_unit_literal(&self, literal: usize) -> bool {
-    matches!(self.literals[literal].kind, LiteralKind::Value(ty) if self.has_unit(ty))
+  /// The members of a union that an object literal can have. A property with a literal type excludes some of the objects.
+  fn discriminated(&mut self, place: NodeId, props: &[(Atom, usize)]) -> Option<NodeId> {
+    let types = self.members(place);
+    let objects = types.iter().filter(|ty| matches!(self.nodes[**ty], Node::Object(_)));
+    if objects.count() < 2 {
+      return Some(place);
+    }
+    let mut is_included: Vec<_> = types
+      .iter()
+      .map(|ty| !matches!(self.nodes[*ty], Node::Plain(_)))
+      .collect();
+    for (name, value) in props {
+      let LiteralKind::Value(value) = self.literals[*value].kind else {
+        continue;
+      };
+      let others: Vec<_> = types.iter().map(|ty| self.own_property(*ty, name)).collect();
+      if !self.has_unit(value) || !others.iter().flatten().any(|ty| self.has_unit(*ty)) {
+        continue;
+      }
+      let mut is_match = vec![None; types.len()];
+      for index in 0..types.len() {
+        if is_included[index]
+          && let Some(other) = others[index]
+        {
+          is_match[index] = Some(self.is_related(value, other, Relation::Assignable)?);
+        }
+      }
+      // Without any match, the property says nothing.
+      if is_match.contains(&Some(true)) {
+        for (is_included, is_match) in is_included.iter_mut().zip(is_match) {
+          *is_included &= is_match != Some(false);
+        }
+      }
+    }
+    let included = types.iter().zip(is_included).filter(|(_, is_included)| *is_included);
+    let included: Vec<_> = included.map(|(ty, _)| *ty).collect();
+    if included.is_empty() {
+      return Some(place);
+    }
+    self.union(&included, Reduction::None)
+  }
+
+  /// The type of a property of an object.
+  pub fn own_property(&self, id: NodeId, name: &Atom) -> Option<NodeId> {
+    let Node::Object(index) = self.nodes[id] else {
+      return None;
+    };
+    let mut props = self.objects[index].props.iter();
+    props.find(|(key, _)| key == name).map(|(_, ty)| *ty)
   }
 
   fn has_unit(&self, id: NodeId) -> bool {
@@ -372,7 +558,9 @@ impl Replay {
         let types: Vec<_> = types.collect::<Option<_>>()?;
         self.intersection(&types)
       }
-      Node::Keys(_) | Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => self.instantiate(id, args),
+      Node::Awaited(_) | Node::Keys(_) | Node::Member(..) | Node::NoInfer(_) | Node::Parameter(_) => {
+        self.instantiate(id, args)
+      }
       Node::Union(types) => {
         let types = types.into_iter().map(|ty| self.instantiate_parameters(ty, args));
         let types: Vec<_> = types.collect::<Option<_>>()?;
@@ -385,12 +573,77 @@ impl Replay {
   /// The place of what a function returns.
   #[allow(clippy::option_option)]
   fn place_of_result(&mut self, literal: usize) -> Option<Option<NodeId>> {
-    match self.place_signature(literal)? {
-      // The function can be its own place after the call has its type arguments.
-      PlaceSignature::Function(place) if self.functions[place].is_resolving => Some(None),
-      PlaceSignature::Function(place) => self.ask(place).map(Some),
-      PlaceSignature::None => Some(None),
-      PlaceSignature::Result(place) => Some(Some(place)),
+    let signature = self.place_signature(literal)?;
+    // The function can be its own place after the call has its type arguments.
+    if self.is_resolving(&signature) {
+      return Some(None);
+    }
+    self.result_of_signature(&signature)
+  }
+
+  fn is_resolving(&self, signature: &PlaceSignature) -> bool {
+    match signature {
+      PlaceSignature::Function(function) => self.functions[*function].is_resolving,
+      PlaceSignature::Intersection(signatures) | PlaceSignature::Union(signatures) => {
+        signatures.iter().any(|signature| self.is_resolving(signature))
+      }
+      PlaceSignature::None | PlaceSignature::Result(_) => false,
+    }
+  }
+
+  #[allow(clippy::option_option)]
+  fn result_of_signature(&mut self, signature: &PlaceSignature) -> Option<Option<NodeId>> {
+    let (signatures, is_union) = match signature {
+      PlaceSignature::Function(function) => return self.ask(*function).map(Some),
+      PlaceSignature::Intersection(signatures) => (signatures, false),
+      PlaceSignature::None => return Some(None),
+      PlaceSignature::Result(place) => return Some(Some(*place)),
+      PlaceSignature::Union(signatures) => (signatures, true),
+    };
+    let mut results = vec![];
+    for signature in signatures {
+      results.extend(self.result_of_signature(signature)?);
+    }
+    if !is_union {
+      return self.intersection(&results).map(Some);
+    }
+    // A type that a comparison does not know stays, too, which rarely makes a difference.
+    let result = match self.union(&results, Reduction::Subtype) {
+      Some(result) => Some(result),
+      None => self.union(&results, Reduction::Literal),
+    };
+    result.map(Some)
+  }
+
+  /// The place of what an async function returns, which is the value of a promise or the value itself.
+  pub fn awaited_place(&mut self, place: NodeId) -> Option<NodeId> {
+    let mut types = vec![];
+    for ty in self.members(place) {
+      types.push(match self.nodes[ty] {
+        Node::Promise(ty) if !matches!(self.nodes[ty], Node::Promise(_) | Node::Union(_)) => ty,
+        _ => ty,
+      });
+    }
+    if types.iter().any(|ty| matches!(self.nodes[*ty], Node::Promise(_))) {
+      return None;
+    }
+    // The type of an awaited type parameter is a type of its own.
+    for ty in &mut types {
+      if self.is_generic(*ty) && !matches!(self.nodes[*ty], Node::Awaited(_)) {
+        *ty = self.add(Node::Awaited(*ty));
+      }
+    }
+    self.union(&types, Reduction::Literal)
+  }
+
+  /// The place of a literal type that an async function returns. Only a promise keeps it.
+  #[allow(clippy::option_option)]
+  fn place_in_promise(&self, place: NodeId) -> Option<Option<NodeId>> {
+    match &self.nodes[place] {
+      Node::Promise(ty) => Some(Some(*ty)),
+      Node::Intersection(_) => None,
+      Node::Union(types) if types.iter().any(|ty| matches!(self.nodes[*ty], Node::Promise(_))) => None,
+      _ => Some(None),
     }
   }
 
@@ -409,11 +662,21 @@ impl Replay {
   }
 
   #[allow(clippy::option_option)]
-  fn element_place(&mut self, id: NodeId, index: usize) -> Option<Option<NodeId>> {
+  fn element_place(&mut self, id: NodeId, position: ElementPosition) -> Option<Option<NodeId>> {
+    let index = position.index;
     match self.nodes[id].clone() {
       Node::Any => Some(Some(id)),
       Node::Array { element, .. } => Some(Some(element)),
+      Node::Intersection(_) | Node::Picked { .. } if !position.has_name() => None,
+      Node::Picked { list, .. } if !self.is_list(list) => self.common_element(list).map(Some),
       Node::Intersection(types) => {
+        // Only a single tuple counts the elements around a spread one.
+        let position = ElementPosition {
+          count: index + 1,
+          first: None,
+          index,
+          last: None,
+        };
         let mut places = vec![];
         let mut iterables = vec![];
         let mut others = vec![];
@@ -422,17 +685,17 @@ impl Replay {
           match self.nodes[ty] {
             Node::Array { .. } | Node::Picked { .. } | Node::Tuple { .. } if self.has_member(ty, index) => {
               has_member = true;
-              places.extend(self.element_place(ty, index)?);
+              places.extend(self.element_place(ty, position)?);
             }
             Node::Array { .. } | Node::Picked { .. } | Node::Tuple { .. } => others.push(ty),
             Node::Iterable(_) => iterables.push(ty),
-            Node::Mapped(_) => places.extend(self.element_place(ty, index)?),
+            Node::Mapped(_) => places.extend(self.element_place(ty, position)?),
             _ => {}
           }
         }
         // The type of all elements only counts if no part has a member with this name.
         for ty in others.into_iter().filter(|_| !has_member) {
-          places.extend(match self.element_place(ty, index)? {
+          places.extend(match self.element_place(ty, position)? {
             None if self.is_list(ty) => Some(self.element(ty)?),
             place => place,
           });
@@ -441,14 +704,22 @@ impl Replay {
           if !more.is_empty() {
             return None;
           }
-          return self.element_place(*iterable, index);
+          return self.element_place(*iterable, position);
         }
         self.common_place(places)
       }
       Node::Iterable(ty) => Some(Some(ty)),
-      Node::Mapped(_) => self.member_of_mapped(id, Some(index)).map(Some),
+      Node::Mapped(_) if position.has_name() => self.member_of_mapped(id, MemberName::Index(index)).map(Some),
       Node::Picked { list, is_optional, .. } => {
-        let place = self.element_place(list, index)?;
+        // The object has the elements at the start by their names, and all of them by a number.
+        let known = match &self.nodes[list] {
+          Node::Tuple { elements, .. } if index < tuple_ends(elements).0 => Some(elements[index].ty),
+          _ => None,
+        };
+        let place = match known {
+          Some(place) => Some(place),
+          None => Some(self.element(list)?),
+        };
         match place {
           Some(place) if is_optional => {
             let undefined = self.undefined();
@@ -458,12 +729,27 @@ impl Replay {
         }
       }
       Node::Tuple { elements, .. } => {
-        let (start, _) = tuple_ends(&elements);
-        let element = elements.get(index.min(start));
-        if elements.len() > start + 1 && index >= start {
-          return None;
+        let (start, end) = tuple_ends(&elements);
+        if position.is_known() && index < start {
+          return Some(Some(elements[index].ty));
         }
-        Some(element.map(|element| element.ty))
+        let offset = match position.last {
+          Some(last) if index <= last => 0,
+          _ => position.count - index,
+        };
+        let end = if offset > 0 && start < elements.len() { end } else { 0 };
+        if offset > 0 && offset <= end {
+          return Some(Some(elements[elements.len() - offset].ty));
+        }
+        // The element can be each of the other ones.
+        let from = position.first.map_or(start, |first| start.min(first));
+        let skipped = position.last.map_or(end, |last| end.min(position.count - last));
+        let types = elements.get(from..elements.len() - skipped).unwrap_or_default();
+        let types: Vec<_> = types.iter().map(|element| element.ty).collect();
+        if types.is_empty() {
+          return Some(None);
+        }
+        self.union(&types, Reduction::None).map(Some)
       }
       _ => Some(None),
     }
@@ -514,7 +800,7 @@ impl Replay {
         }
         self.common_place(places)
       }
-      Node::Mapped(_) => self.member_of_mapped(id, None).map(Some),
+      Node::Mapped(_) => self.member_of_mapped(id, MemberName::Name(name.clone())).map(Some),
       Node::Object(index) => {
         let mut props = self.objects[index].props.iter();
         Some(props.find(|(key, _)| key == name).map(|(_, ty)| *ty))
@@ -525,12 +811,12 @@ impl Replay {
   }
 
   /// The type of a member of a mapped type for a type parameter, e.g. `T[0] | undefined` for `Partial<T>`.
-  fn member_of_mapped(&mut self, id: NodeId, index: Option<usize>) -> Option<NodeId> {
+  fn member_of_mapped(&mut self, id: NodeId, name: MemberName) -> Option<NodeId> {
     let Node::Mapped(outer) = self.nodes[id] else {
       return None;
     };
     let is_optional = self.is_optional_mapping(outer);
-    let member = self.add(Node::Member(outer.object, index));
+    let member = self.add(Node::Member(outer.object, name));
     if !is_optional {
       return Some(member);
     }
@@ -565,23 +851,24 @@ impl Replay {
         }
       }
       if signatures.len() > 1 {
-        // TypeScript makes a single signature of them.
-        let mut results = vec![];
-        for signature in signatures {
-          results.push(match signature {
-            PlaceSignature::Function(function) => self.ask(function)?,
-            PlaceSignature::None => return None,
-            PlaceSignature::Result(result) => result,
-          });
-        }
-        signatures = vec![PlaceSignature::Result(self.intersection(&results)?)];
+        signatures = vec![PlaceSignature::Intersection(signatures)];
       }
       found.extend(signatures);
     }
-    let parameters = |signature: &PlaceSignature| match signature {
-      PlaceSignature::Function(function) => self.functions[*function].params.clone(),
-      _ => vec![],
+    let parameters = |signature: &PlaceSignature| {
+      let first = match signature {
+        PlaceSignature::Intersection(signatures) => signatures.first()?,
+        signature => signature,
+      };
+      match first {
+        PlaceSignature::Function(function) => {
+          let function = &self.functions[*function];
+          Some((function.params.clone(), function.required))
+        }
+        _ => None,
+      }
     };
+    let parameters = |signature: &PlaceSignature| parameters(signature).unwrap_or_default();
     if found
       .iter()
       .any(|signature| parameters(signature) != parameters(&found[0]))
@@ -592,22 +879,7 @@ impl Replay {
     match found.len() {
       0 => Some(PlaceSignature::None),
       1 => found.pop(),
-      _ => {
-        let mut results = vec![];
-        for signature in found {
-          match signature {
-            PlaceSignature::Function(function) => results.push(self.ask(function)?),
-            PlaceSignature::Result(result) => results.push(result),
-            PlaceSignature::None => {}
-          }
-        }
-        // A type that a comparison does not know stays, too, which rarely makes a difference.
-        let result = match self.union(&results, Reduction::Subtype) {
-          Some(result) => Some(result),
-          None => self.union(&results, Reduction::Literal),
-        };
-        result.map(PlaceSignature::Result)
-      }
+      _ => Some(PlaceSignature::Union(found)),
     }
   }
 
@@ -626,28 +898,43 @@ impl Replay {
         // This is the type of a variable with this value, too.
         let result = self.create(part)?;
         let result = self.widen(result)?;
-        self.functions[function].is_resolving = false;
-        self.functions[function].result = Some(result);
-        return Some(result);
+        return self.set_result(function, result);
       }
       Returned::Value(value) => value,
     };
-    let signature = self.place_signature(literal)?;
-    if matches!(self.nodes[value], Node::Opaque(_))
-      && let PlaceSignature::Result(place) = signature
-      && self.nodes[place] != Node::Unknown
-    {
-      return None;
-    }
-    let result = match signature {
-      PlaceSignature::Function(place) if place == function => value,
-      PlaceSignature::Function(place) => {
-        let place = self.ask(place)?;
-        self.placed_literal(value, Some(place))?
-      }
-      PlaceSignature::None => self.placed_literal(value, None)?,
-      PlaceSignature::Result(place) => self.placed_literal(value, Some(place))?,
+    let signature = match self.literals[literal].kind {
+      LiteralKind::Call(_) => PlaceSignature::None,
+      _ => self.place_signature(literal)?,
     };
+    let place = match signature {
+      // The function is its own place, whose result is the value. This is no promise.
+      PlaceSignature::Function(place) if place == function && self.functions[function].is_async => None,
+      PlaceSignature::Function(place) if place == function => return self.set_result(function, value),
+      signature => self.result_of_signature(&signature)?,
+    };
+    let place = match place {
+      Some(place) if self.functions[function].is_async => self.place_in_promise(place)?,
+      place => place,
+    };
+    let result = if self.functions[function].is_regular {
+      value
+    } else {
+      self.placed_literal(value, place)?
+    };
+    self.set_result(function, result)
+  }
+
+  fn set_result(&mut self, function: usize, mut result: NodeId) -> Option<NodeId> {
+    if self.functions[function].is_async {
+      // The function waits for a promise that it returns.
+      let value = |ty: NodeId| match self.nodes[ty] {
+        Node::Promise(value) => value,
+        _ => ty,
+      };
+      let values: Vec<_> = self.members(result).into_iter().map(value).collect();
+      let value = self.union(&values, Reduction::Literal)?;
+      result = self.add(Node::Promise(value));
+    }
     self.functions[function].is_resolving = false;
     self.functions[function].result = Some(result);
     Some(result)

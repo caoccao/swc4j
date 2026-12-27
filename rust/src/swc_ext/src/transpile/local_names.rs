@@ -35,6 +35,8 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::{IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type, noop_visit_type};
 
+use super::texts::{read_words, split_texts, template_text};
+
 /// The parameter of the function for a namespace or an enum. SWC keeps the position of the body of a namespace, and it
 /// generates the parameter of an enum.
 fn parameter<'f>(function: &'f Function, blocks: &HashMap<Span, usize>) -> Option<&'f BindingIdent> {
@@ -200,13 +202,20 @@ struct UsedNames(HashSet<Atom>);
 
 impl UsedNames {
   fn add_text(&mut self, text: &str) {
-    let words = text.split(|c| !Ident::is_valid_continue(c));
-    self.0.extend(words.map(Atom::from));
+    read_words(text, |word| {
+      self.0.insert(word.into());
+    });
   }
 }
 
 impl Visit for UsedNames {
   noop_visit_type!();
+
+  fn visit_bin_expr(&mut self, bin: &BinExpr) {
+    let (texts, others) = split_texts(bin);
+    texts.iter().for_each(|text| self.add_text(text));
+    others.into_iter().for_each(|other| other.visit_with(self));
+  }
 
   fn visit_ident(&mut self, id: &Ident) {
     self.0.insert(id.sym.clone());
@@ -218,6 +227,13 @@ impl Visit for UsedNames {
 
   fn visit_str(&mut self, text: &Str) {
     self.add_text(&text.value.to_string_lossy());
+  }
+
+  fn visit_tpl(&mut self, template: &Tpl) {
+    if let Some(text) = template_text(template) {
+      self.add_text(&text);
+    }
+    template.visit_children_with(self);
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {

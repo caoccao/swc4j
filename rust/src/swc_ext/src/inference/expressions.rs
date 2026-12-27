@@ -103,10 +103,11 @@ impl<'a> Symbols<'a> {
       expr,
       Expr::Array(_) | Expr::Lit(_) | Expr::Object(_) | Expr::Tpl(_) | Expr::Unary(_)
     );
-    if is_literal
+    if (is_literal || matches!(expr, Expr::Member(_)))
       && !context.is_constant
       && let Some(Some(expected)) = &context.expected
       && self.is_const_place(expected)
+      && (is_literal || self.is_enum_member(block, expr))
     {
       let context = Context {
         expected: context.expected.clone(),
@@ -143,6 +144,14 @@ impl<'a> Symbols<'a> {
       }
       _ => ty,
     }
+  }
+
+  /// Whether an expression such as `E.A` names a member of an enum, which TypeScript also accepts with `as const`.
+  pub(super) fn is_enum_member(&mut self, block: usize, expr: &'a Expr) -> bool {
+    let Expr::Member(member) = expr else { return false };
+    let object = member.obj.unwrap_parens();
+    let is_name = matches!(object, Expr::Ident(_) | Expr::Member(_));
+    is_name && matches!(self.expression_type(block, object), Some(Type::Object(scope)) if self.inference.is_enum(scope))
   }
 
   /// Whether a place has the type of a type parameter such as `const T`, also with other types as in `T & {}` or `[...T]`.
@@ -696,6 +705,9 @@ impl<'a> Symbols<'a> {
       }
       callee => self.expression_type(block, callee)?,
     };
+    if let Some(result) = self.immediate_result(block, &call.callee, context) {
+      return Some(result);
+    }
     // An early end of the chain in front of the call has the value `undefined`, too.
     let is_missing = ty.members().iter().any(Type::is_nullish);
     let callee = self.non_nullish(&ty)?;

@@ -21,7 +21,7 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::contexts::{Call, is_callback};
-use super::declarations::{Parameter, Shape, Signature};
+use super::declarations::{FunctionBody, Parameter, Shape, Signature};
 use super::expressions::Context;
 use super::library::returns_list;
 use super::overloads::{CallReceiver, CallSite, Selection};
@@ -147,9 +147,21 @@ pub(super) fn uses_any(ty: &TsType, names: &[Id]) -> bool {
   !names.is_empty() && !used_names(ty, names).is_empty()
 }
 
+/// The function that a call such as `(() => 1)()` makes and calls.
+pub(super) fn called_function(callee: &Expr) -> Option<FunctionBody<'_>> {
+  match callee.unwrap_parens() {
+    Expr::Arrow(arrow) => Some(FunctionBody::Arrow(arrow)),
+    Expr::Fn(function) => Some(FunctionBody::Function(&function.function)),
+    _ => None,
+  }
+}
+
 impl<'a> Symbols<'a> {
   pub(super) fn call(&mut self, block: usize, call: Call<'a>, context: &Context) -> Option<Type> {
     let callee = call.callee;
+    if let Some(result) = self.immediate_result(block, callee, context) {
+      return Some(result);
+    }
     let ty = if let Expr::Member(member) = callee.unwrap_parens()
       && (member.prop.is_ident_with("bind") || member.prop.is_computed())
     {
@@ -162,6 +174,15 @@ impl<'a> Symbols<'a> {
       self.expression_type(block, callee)?
     };
     self.call_type(block, &ty, call, context)
+  }
+
+  /// The result of a call such as `(() => [1])()` in a place that asks for something.
+  pub(super) fn immediate_result(&mut self, block: usize, callee: &'a Expr, context: &Context) -> Option<Type> {
+    let expected = context.expected.clone()?;
+    let body = called_function(callee).filter(|body| body.return_type().is_none() && !body.is_generator())?;
+    let result = self.called_result(block, body, expected)?;
+    // The arguments tell its own type parameters.
+    (body.type_params().is_none() || self.nested_parameters(&result).is_empty()).then_some(result)
   }
 
   /// The result of a call of a function with this type.

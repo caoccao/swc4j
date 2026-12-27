@@ -20,20 +20,20 @@
 //! member can already use the variable. The same applies to a setter of `Object.prototype` that gets the value of a member.
 //!
 //! ```js
-//! var N = N || {}; // enum N { A = 1, B = f() }
+//! var N; // enum N { A = 1, B = f() }
 //! (function(N) {
 //!   N[N["A"] = 1] = "A";
 //!   N[N["B"] = f()] = "B";
-//! })(N);
+//! })(N || (N = {}));
 //! ```
 //!
-//! If only the running program knows whether there is such a setter, tools can still remove an enum that nothing uses:
+//! If only the running program knows whether there is such a setter, tools can still remove an enum that nothing uses. The
+//! setter can give the variable another value, which it keeps:
 //!
 //! ```js
-//! var N = /*#__PURE__*/ (() => function(N) {
+//! var N = /*#__PURE__*/ (() => ((function(N) {
 //!   N[N["A"] = 1] = "A";
-//!   return N;
-//! }(N || (N = {})))();
+//! })(N || (N = {})), N))();
 //! ```
 
 use std::collections::{HashMap, HashSet};
@@ -44,7 +44,7 @@ use swc_ecma_ast::*;
 use swc_ecma_utils::ExprFactory;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
-use super::names::is_direct_eval;
+use super::texts::{constant_text, split_texts, template_text, unescaped};
 use crate::inference::skip_assertions;
 use crate::symbols::written_name;
 
@@ -71,87 +71,59 @@ pub(super) enum Setters {
 
 /// Finds the functions that define a setter. Too many expressions lead to the prototype of all objects, so that the object
 /// that they get does not matter.
-#[derive(Default)]
-pub(super) struct Definitions {
-  /// Whether there is a call that defines a property without a setter of its own.
-  has_properties: bool,
-  /// Whether the code uses the name `set` for more than a call. All descriptors could inherit this property.
-  has_set: bool,
-  has_setters: bool,
-  has_unknown_names: bool,
-}
+pub(super) struct Definitions(Setters);
 
-/// The text of a string, also with several parts.
-fn constant_text(expr: &Expr) -> Option<String> {
-  match skip_assertions(expr) {
-    Expr::Bin(bin) if bin.op == BinaryOp::Add => {
-      let mut parts = vec![constant_text(&bin.right)?];
-      let mut left = &*bin.left;
-      while let Expr::Bin(bin) = skip_assertions(left)
-        && bin.op == BinaryOp::Add
-      {
-        parts.push(constant_text(&bin.right)?);
-        left = &bin.left;
-      }
-      parts.push(constant_text(left)?);
-      parts.reverse();
-      Some(parts.concat())
-    }
-    Expr::Lit(Lit::Str(text)) => Some(text.value.to_string_lossy().into_owned()),
-    Expr::Tpl(template) if template.exprs.is_empty() => {
-      let texts = template.quasis.iter();
-      Some(
-        texts
-          .filter_map(|text| Some(text.cooked.as_ref()?.to_string_lossy()))
-          .collect(),
-      )
-    }
-    _ => None,
-  }
-}
-
-/// Whether a property with this descriptor has no setter for sure.
-fn has_no_setter(descriptor: &Expr) -> bool {
+/// Whether a property with this descriptor can have a setter.
+fn setters_of(descriptor: &Expr) -> Setters {
   let Expr::Object(descriptor) = skip_assertions(descriptor) else {
-    return false;
+    return Setters::Expected;
   };
-  let is_other_name = |name: &PropName| match name {
-    PropName::BigInt(_) | PropName::Num(_) => true,
-    PropName::Computed(_) => false,
-    PropName::Ident(id) => id.sym != "set" && id.sym != "__proto__",
-    PropName::Str(text) => text.value != *"set" && text.value != *"__proto__",
+  let name = |name: &PropName| match name {
+    PropName::BigInt(_) | PropName::Num(_) => Some(String::new()),
+    PropName::Computed(key) => constant_text(&key.expr),
+    PropName::Ident(id) => Some(id.sym.to_string()),
+    PropName::Str(text) => Some(text.value.to_string_lossy().into_owned()),
   };
-  descriptor.props.iter().all(|prop| match prop {
-    PropOrSpread::Prop(prop) => match &**prop {
-      Prop::Assign(_) => false,
-      Prop::Getter(getter) => is_other_name(&getter.key),
-      Prop::KeyValue(value) => is_other_name(&value.key),
-      Prop::Method(method) => is_other_name(&method.key),
-      Prop::Setter(setter) => is_other_name(&setter.key),
-      Prop::Shorthand(id) => id.sym != "set",
-    },
-    PropOrSpread::Spread(_) => false,
-  })
+  let mut is_expected = false;
+  let mut is_possible = true;
+  for prop in &descriptor.props {
+    let (name, value) = match prop {
+      PropOrSpread::Prop(prop) => match &**prop {
+        Prop::Assign(_) => (None, None),
+        Prop::Getter(getter) => (name(&getter.key), None),
+        Prop::KeyValue(prop) => (name(&prop.key), Some(&prop.value)),
+        Prop::Method(method) => (name(&method.key), None),
+        Prop::Setter(setter) => (name(&setter.key), None),
+        Prop::Shorthand(id) => (Some(id.sym.to_string()), None),
+      },
+      PropOrSpread::Spread(_) => (None, None),
+    };
+    match name.as_deref() {
+      // No property can have both a value and a setter.
+      Some("value" | "writable") => return Setters::None,
+      Some("__proto__") if value.is_some_and(|value| matches!(skip_assertions(value), Expr::Lit(Lit::Null(_)))) => {
+        is_possible = false;
+      }
+      Some("__proto__" | "set") | None => is_expected = true,
+      _ => {}
+    }
+  }
+  // The prototype of the descriptor can have the setter.
+  match (is_expected, is_possible) {
+    (true, _) => Setters::Expected,
+    (false, true) => Setters::Possible,
+    (false, false) => Setters::None,
+  }
 }
 
 impl Setters {
   /// The code of a module can only know its own setters. A script shares its objects with the other scripts.
   pub fn find(code: &impl VisitWith<Definitions>, is_script: bool) -> Self {
-    let mut definitions = Definitions::default();
-    code.visit_with(&mut definitions);
-    let Definitions {
-      has_properties,
-      has_set,
-      has_setters,
-      has_unknown_names,
-    } = definitions;
-    if is_script || has_setters || has_properties && has_set {
-      Self::Expected
-    } else if has_unknown_names {
-      Self::Possible
-    } else {
-      Self::None
+    let mut definitions = Definitions(if is_script { Self::Expected } else { Self::None });
+    if !is_script {
+      code.visit_with(&mut definitions);
     }
+    definitions.0
   }
 }
 
@@ -161,80 +133,83 @@ fn is_unknown_name(key: &Expr) -> bool {
 }
 
 impl Definitions {
-  fn add(&mut self, text: &str) {
-    self.has_set |= text == "set";
-    self.has_setters |= ["__defineSetter__", "defineProperties", "defineProperty"]
-      .iter()
-      .any(|name| text.contains(name));
+  fn add(&mut self, setters: Setters) {
+    self.0 = self.0.max(setters);
+  }
+
+  fn add_text(&mut self, text: &str) {
+    // The code in a string can have an escape sequence in a name.
+    let has_name = |text: &str| {
+      let names = ["__defineSetter__", "defineProperties", "defineProperty"];
+      names.iter().any(|name| text.contains(name))
+    };
+    if text == "eval" || has_name(text) || text.contains('\\') && has_name(&unescaped(text)) {
+      // The code in a string can do everything, and it can use the variable of the enum.
+      self.add(Setters::Expected);
+    } else if text == "Function" || text.contains("getOwnPropertyDescriptors") {
+      // The descriptors have the functions without their names.
+      self.add(Setters::Possible);
+    }
   }
 }
 
 impl Visit for Definitions {
   fn visit_bin_expr(&mut self, bin: &BinExpr) {
-    if bin.op == BinaryOp::Add {
-      let mut parts = String::new();
-      let mut left = bin;
-      // Only the outer one of several additions has the whole text.
-      loop {
-        match constant_text(&left.right) {
-          Some(text) => parts.insert_str(0, &text),
-          None => {
-            self.add(&std::mem::take(&mut parts));
-            left.right.visit_with(self);
-          }
-        }
-        match skip_assertions(&left.left) {
-          Expr::Bin(bin) if bin.op == BinaryOp::Add => left = bin,
-          _ => break,
-        }
-      }
-      match constant_text(&left.left) {
-        Some(text) => parts.insert_str(0, &text),
-        None => left.left.visit_with(self),
-      }
-      return self.add(&parts);
-    }
-    bin.visit_children_with(self);
+    let (texts, others) = split_texts(bin);
+    texts.iter().for_each(|text| self.add_text(text));
+    others.into_iter().for_each(|other| other.visit_with(self));
   }
 
   fn visit_call_expr(&mut self, call: &CallExpr) {
-    // The code in a string can also use the variable of the enum.
-    self.has_setters |= is_direct_eval(call)
-      && call
-        .args
-        .first()
-        .is_some_and(|code| constant_text(&code.expr).is_none());
-    if let Some(member) = call.callee.as_expr().and_then(|callee| callee.as_member())
+    let callee = call.callee.as_expr().map(|callee| skip_assertions(callee));
+    if let Some(Expr::Member(member)) = callee
       && let Some(name) = written_name(&member.prop)
     {
-      let is_known = match &*name {
-        "defineProperty" => match &*call.args {
-          [_, _, descriptor] => call.args.iter().all(|arg| arg.spread.is_none()) && has_no_setter(&descriptor.expr),
-          _ => false,
-        },
-        "set" => true,
-        _ => false,
-      };
-      if is_known {
-        self.has_properties |= name == "defineProperty";
-        member.obj.visit_with(self);
-        return call.args.visit_with(self);
+      let is_reflect = matches!(skip_assertions(&member.obj), Expr::Ident(id) if id.sym == "Reflect");
+      match &*name {
+        "defineProperty" if !is_reflect && call.args.iter().all(|arg| arg.spread.is_none()) => {
+          if let [_, _, descriptor] = &*call.args {
+            self.add(setters_of(&descriptor.expr));
+            member.obj.visit_with(self);
+            return call.args.visit_with(self);
+          }
+        }
+        // `Reflect.get(Object, name)` is `Object[name]`, and `f.constructor(code)` is `Function(code)`.
+        "constructor" | "get" if (name == "constructor" || is_reflect) && !call.args.is_empty() => {
+          self.add(Setters::Possible);
+        }
+        _ => {}
       }
     }
     call.visit_children_with(self);
   }
 
+  fn visit_class(&mut self, class: &Class) {
+    // The functions for constant enums define no setter.
+    if !class.span.is_dummy() {
+      class.visit_children_with(self);
+    }
+  }
+
   fn visit_computed_prop_name(&mut self, name: &ComputedPropName) {
-    self.has_unknown_names |= is_unknown_name(&name.expr);
+    if is_unknown_name(&name.expr) {
+      self.add(Setters::Possible);
+    }
     name.visit_children_with(self);
   }
 
+  fn visit_fn_decl(&mut self, function: &FnDecl) {
+    if !function.function.span.is_dummy() {
+      function.visit_children_with(self);
+    }
+  }
+
   fn visit_ident(&mut self, id: &Ident) {
-    self.add(&id.sym);
+    self.add_text(&id.sym);
   }
 
   fn visit_ident_name(&mut self, name: &IdentName) {
-    self.add(&name.sym);
+    self.add_text(&name.sym);
   }
 
   fn visit_member_expr(&mut self, member: &MemberExpr) {
@@ -251,11 +226,18 @@ impl Visit for Definitions {
   }
 
   fn visit_str(&mut self, text: &Str) {
-    self.add(&text.value.to_string_lossy());
+    self.add_text(&text.value.to_string_lossy());
+  }
+
+  fn visit_tpl(&mut self, template: &Tpl) {
+    if let Some(text) = template_text(template) {
+      return self.add_text(&text);
+    }
+    template.visit_children_with(self);
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {
-    self.add(&element.raw);
+    self.add_text(&element.raw);
   }
 }
 
@@ -283,25 +265,36 @@ fn mark_impure(call: &mut Expr) {
   }
 }
 
-/// The object of an enum for its function: `N || (N = {})` instead of `N`, `N || {}` or `{}`.
-fn with_object(name: Ident, value: Expr) -> Expr {
-  let create = ObjectLit::default().make_assign_to(AssignOp::Assign, name.into());
-  let value = match value {
-    Expr::Object(_) => return create,
-    Expr::Bin(bin) if bin.right.is_object() => *bin.left,
-    value => value,
-  };
-  value.make_bin(BinaryOp::LogicalOr, create.wrap_with_paren())
+/// The object of an enum for its function, as in TypeScript.
+fn enum_object(name: Ident) -> Expr {
+  let create = ObjectLit::default().make_assign_to(AssignOp::Assign, name.clone().into());
+  Expr::from(name).make_bin(BinaryOp::LogicalOr, create.wrap_with_paren())
+}
+
+/// `N` instead of the result of the function, which does not know the assignments to the variable.
+fn without_result(call: &mut CallExpr) {
+  if let Some(function) = call.callee.as_mut_expr().and_then(|callee| match &mut **callee {
+    Expr::Paren(paren) => paren.expr.as_mut_fn_expr(),
+    callee => callee.as_mut_fn_expr(),
+  }) && let Some(body) = &mut function.function.body
+  {
+    body.stmts.retain(|stmt| !stmt.is_return_stmt());
+  }
 }
 
 /// Give the variable its value before the call, but keep the enum in one expression that tools can remove.
 fn assign_early(name: Ident, call: &mut CallExpr) {
   let span = std::mem::replace(&mut call.span, DUMMY_SP);
   if let Some(arg) = call.args.first_mut() {
-    *arg.expr = with_object(name, *arg.expr.take());
+    *arg.expr = enum_object(name.clone());
   }
+  without_result(call);
+  let value = SeqExpr {
+    span: DUMMY_SP,
+    exprs: vec![Expr::from(call.take()).into(), name.into()],
+  };
   let function = ArrowExpr {
-    body: Box::new(ArrowFunctionBody::Expr(Expr::from(call.take()).into())),
+    body: Box::new(ArrowFunctionBody::Expr(value.wrap_with_paren().into())),
     ..Default::default()
   };
   *call = CallExpr {
@@ -397,12 +390,10 @@ impl EnumObjects<'_> {
         return None;
       }
     }
-    let (function, arg) = parts(init)?;
-    let object = std::mem::replace(arg, name.into());
-    if let Some(body) = &mut function.body {
-      body.stmts.retain(|stmt| !stmt.is_return_stmt());
-    }
-    let mut call = std::mem::replace(&mut **init, object);
+    let (_, arg) = parts(init)?;
+    *arg = enum_object(name);
+    let mut call = *declarator.init.take()?;
+    call.as_mut_call().into_iter().for_each(without_result);
     mark_impure(&mut call);
     Some(call.into_stmt())
   }
@@ -427,7 +418,7 @@ impl VisitMut for EnumObjects<'_> {
       && let Expr::Ident(id) = arg
     {
       // SWC expects that the object of an earlier declaration still exists.
-      *arg = with_object(id.clone(), arg.take());
+      *arg = enum_object(id.take());
     }
   }
 

@@ -549,6 +549,14 @@ fn is_literal(expr: &Expr) -> bool {
   }
 }
 
+/// Whether a value can only be one of several literals.
+fn has_only_literals(expr: &Expr) -> bool {
+  match expr.unwrap_parens() {
+    Expr::Cond(cond) => has_only_literals(&cond.cons) && has_only_literals(&cond.alt),
+    expr => is_literal(expr),
+  }
+}
+
 /// The name of a parameter that also declares a property.
 pub(crate) fn parameter_name(param: &TsParamProp) -> Option<&BindingIdent> {
   match &param.param {
@@ -3964,7 +3972,24 @@ impl<'a> Symbols<'a> {
   /// An async function or a generator keeps its wrapper even when an inner type is unknown.
   fn returned_type(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
     self.read_function(block, body);
-    let mut result = self.returned_value(block, body);
+    // The place of the function also tells what its result should be.
+    let context = self.contextual_result(block, body);
+    let result = self.returned_value(block, body, context, false);
+    self.wrapped_result(block, body, result)
+  }
+
+  /// The result of a function that a call makes at once. The place of the call asks for the value that the function returns.
+  pub(super) fn called_result(&mut self, block: usize, body: FunctionBody<'a>, expected: Option<Type>) -> Option<Type> {
+    if let Some(ty) = self.inference.settled_results.get(&body.address()) {
+      return Some(ty.clone());
+    }
+    self.read_function(block, body);
+    let context = self.called_context(body, expected);
+    let result = self.returned_value(block, body, context, true);
+    self.wrapped_result(block, body, result)
+  }
+
+  fn wrapped_result(&mut self, block: usize, body: FunctionBody<'a>, mut result: Option<Type>) -> Option<Type> {
     if body.is_async() {
       result = result.and_then(|ty| self.awaited_result(&ty));
     }
@@ -3977,8 +4002,15 @@ impl<'a> Symbols<'a> {
     }
   }
 
-  /// The type that follows from the `return` statements of a function.
-  fn returned_value(&mut self, block: usize, body: FunctionBody<'a>) -> Option<Type> {
+  /// The type that follows from the `return` statements of a function. `is_called` tells that the function itself has no place,
+  /// so that the type of a single literal becomes wider.
+  fn returned_value(
+    &mut self,
+    block: usize,
+    body: FunctionBody<'a>,
+    context: ResultContext,
+    is_called: bool,
+  ) -> Option<Type> {
     let flow = self.flow.functions.get(&body.address())?;
     let (end, returns_nothing, returns) = (flow.end, flow.returns_nothing, flow.returns.clone());
     let is_arrow_expr = matches!(body, FunctionBody::Arrow(arrow) if arrow.body.is_expr());
@@ -3995,8 +4027,6 @@ impl<'a> Symbols<'a> {
         Type::never()
       });
     }
-    // The place of the function also tells what its result should be.
-    let context = self.contextual_result(block, body);
     let expected = match &context {
       ResultContext::None | ResultContext::Own => None,
       ResultContext::Type(ty) => Some(ty.clone()),
@@ -4005,7 +4035,7 @@ impl<'a> Symbols<'a> {
     let mut types = vec![];
     for value in returns {
       // A type parameter such as `const T` only keeps the literals in an array or an object that the function returns.
-      let expected = if has_const_place && is_literal(value) {
+      let expected = if has_const_place && (is_literal(value) || is_called && has_only_literals(value)) {
         None
       } else {
         expected.clone()
@@ -4018,6 +4048,7 @@ impl<'a> Symbols<'a> {
     let ty = self.union_of_results(types)?;
     let ty = match context {
       ResultContext::None => self.returned_literal_type(ty, None),
+      _ if is_called => self.returned_literal_type(ty, None),
       ResultContext::Own if ty.is_unit() => ty.fix(),
       ResultContext::Own => ty,
       // A single literal can become wider or not.

@@ -2273,6 +2273,14 @@ fn test_script_aliases() {
       assert!(js.contains(expected), "{code}\n{js}");
     }
   }
+  // Such a file is always a module, whatever its code is.
+  for (name, media_type) in [("a.mts", MediaType::Mts), ("a.cts", MediaType::Cts)] {
+    let run = |code: &str| transpile(name, media_type, code, Default::default());
+    let js = run("namespace N {export const k=1} import V=N.k;");
+    assert!(!js.contains(" V = "), "{name}\n{js}");
+    let js = run("namespace N {export const k=1} import V=N.k; V;");
+    assert!(js.contains("const V = N.k;"), "{name}\n{js}");
+  }
 }
 
 #[test]
@@ -3039,9 +3047,11 @@ fn test_constant_enums_decided_by_types() {
 #[test]
 fn test_enums_with_calculated_members() {
   let pure = "/*#__PURE__*/ function(C)";
-  let early = |variable: &str, object: &str| {
-    format!("{variable} = /*#__PURE__*/ (()=>(function(C) {{ C[C[\"A\"] = 1] = \"A\"; return C; }})({object}))();")
+  let early = |variable: &str| {
+    format!("{variable} = /*#__PURE__*/ (()=>((function(C) {{ C[C[\"A\"] = 1] = \"A\"; }})(C || (C = {{}})), C))();")
   };
+  let calculated = "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));";
+  let pure_enum = format!("var C = {pure} {{ C[C[\"A\"] = 1] = \"A\"; return C; }}(C || {{}});");
   for (code, expected) in [
     (
       "enum C { A, B = A + 1, D = -1, F = NaN }",
@@ -3055,81 +3065,112 @@ fn test_enums_with_calculated_members() {
     ),
     (
       "enum C { A = f(), B = A }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; C[C[\"B\"] = C.A] = \"B\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = f()] = \"A\"; C[C[\"B\"] = C.A] = \"B\"; })(C || (C = {}));".into(),
     ),
     (
       "export enum C { A = f() }",
-      "export var C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C);".into(),
+      "export var C; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C || (C = {}));".into(),
     ),
     // The name can be an accessor of the global object.
     (
       "enum C { A = 1, B = x }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; C[C[\"B\"] = x] = \"B\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; C[C[\"B\"] = x] = \"B\"; })(C || (C = {}));".into(),
     ),
     (
       "enum C { A = `${f()}` }",
-      "var C = C || {}; (function(C) { C[\"A\"] = `${f()}`; })(C);".into(),
+      "var C; (function(C) { C[\"A\"] = `${f()}`; })(C || (C = {}));".into(),
     ),
     // An assignment also runs the code before it and a setter.
     (
       "enum C { A = f().x = 3 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = f().x = 3] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = f().x = 3] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "enum C { A = o[\"x\"] ||= 3 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = o[\"x\"] ||= 3] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = o[\"x\"] ||= 3] = \"A\"; })(C || (C = {}));".into(),
     ),
     // This is no number.
     (
       "const NaN = { valueOf() { return 1 } }; enum C { A = +NaN }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = +NaN] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = +NaN] = \"A\"; })(C || (C = {}));".into(),
     ),
     // A setter of all objects can use the variable, too.
     (
       "Object.defineProperty(Object.prototype, \"A\", { set() {} }); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "Object.prototype[\"__defineSetter__\"](\"A\", g); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "const x = \"__defineSetter__\"; Object.prototype[x](\"A\", g); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "Reflect[\"define\" + \"Property\"](f(), \"A\", g); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "f({}, \"A\", {}, Object.defineProperty(f(), \"A\", g)); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     (
       "Object.defineProperty({}, \"A\", {}, h()); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     // The descriptor can inherit a setter.
     (
-      "f().set = g; Object.defineProperty(f(), \"A\", {}); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "Object.defineProperty(f(), \"A\", {}); enum C { A = 1 }",
+      early("var C"),
+    ),
+    (
+      "Object.defineProperty(f(), \"A\", { get() {}, __proto__: g }); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    // No descriptor can have both a value and a setter.
+    (
+      "Object.defineProperty(f(), \"A\", { ...g, value: 1 }); enum C { A = 1 }",
+      pure_enum.clone(),
+    ),
+    (
+      "Object.defineProperty(f(), \"A\", { __proto__: null, get() {} }); enum C { A = 1 }",
+      pure_enum.clone(),
+    ),
+    // The text of a name can have several parts and escape sequences.
+    (
+      "f()[`define\\u0050roperty`](f(), \"A\", g); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    ("f()[`${g}Property`](f(), \"A\", g); enum C { A = 1 }", early("var C")),
+    (
+      "f()[\"def\" + `ine${\"Property\"}`](f(), \"A\", g); enum C { A = 1 }",
+      calculated.into(),
+    ),
+    // The code in a string can do everything, also with the variable of the enum.
+    ("eval(\"1\"); enum C { A = 1 }", calculated.into()),
+    ("(0, eval)(g); enum C { A = 1 }", calculated.into()),
+    ("globalThis[\"ev\" + \"al\"](g); enum C { A = 1 }", calculated.into()),
+    ("new Function(g)(); enum C { A = 1 }", early("var C")),
+    ("g.constructor(\"return 1\")(); enum C { A = 1 }", early("var C")),
+    ("Reflect.get(f(), g); enum C { A = 1 }", early("var C")),
+    (
+      "Object.getOwnPropertyDescriptors(f()); enum C { A = 1 }",
+      early("var C"),
     ),
     // Only the running program knows the function. Tools can still remove an enum that nothing uses.
-    (
-      "f()[g()](f(), \"A\", {}); enum C { A = 1 }",
-      early("var C", "C || (C = {})"),
-    ),
+    ("f()[g()](f(), \"A\", {}); enum C { A = 1 }", early("var C")),
     (
       "const { [g()]: h } = f(); export enum C { A = 1 }",
-      early("export var C", "C = {}"),
+      early("export var C"),
     ),
     (
       "f()[g()](f(), \"A\", {}); function h() { enum C { A = 1 } }",
-      "function h() { let C = {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C); }".into(),
+      "function h() { let C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {})); }".into(),
     ),
     (
       "const { defineProperty: define } = Object; define(f(), \"A\", g); enum C { A = 1 }",
-      "var C = C || {}; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C);".into(),
+      "var C; (function(C) { C[C[\"A\"] = 1] = \"A\"; })(C || (C = {}));".into(),
     ),
     // These properties have no setter.
     (
@@ -3145,15 +3186,15 @@ fn test_enums_with_calculated_members() {
     ),
     (
       "namespace N { enum C { A = f() } g(C) }",
-      "let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C); g(C);".into(),
+      "let C; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C || (C = {})); g(C);".into(),
     ),
     (
       "function g() { enum C { A = f() } return C }",
-      "let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C); return C;".into(),
+      "let C; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C || (C = {})); return C;".into(),
     ),
     (
       "switch (1) { case 1: enum C { A = f() } }",
-      "case 1: let C = {}; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C);".into(),
+      "case 1: let C; (function(C) { C[C[\"A\"] = f()] = \"A\"; })(C || (C = {}));".into(),
     ),
   ] {
     let code = format!("{code} export {{}};");
@@ -3238,7 +3279,7 @@ fn test_constant_enums_of_unknown_objects() {
     "namespace N { export const enum E { A = 42, B } export const enum G { A = 7 } export const t = 0 } f(N);";
   let missing = |value: &str| format!("_isMissing({value}) ? void 0 : ");
   let missing_method = |args: &str| format!("_isMissingMethod({args}) ? void 0 : ");
-  let skipped = |args: &str| format!("_isSkipped({args}) ? void 0 : ");
+  let missing_call = |args: &str| format!("_isMissingCall({args}) ? void 0 : ");
   let read = |object: &str| format!("_enumOf({object}, \"E\", \"A\")");
   for (code, output) in [
     ("o.E.A;", read("o") + ".A;"),
@@ -3284,29 +3325,29 @@ fn test_constant_enums_of_unknown_objects() {
     // A method keeps its object, and the code reads both of them once.
     (
       "o.m?.().E.A;",
-      missing_method("o, (object, isCall)=>isCall ? object.m?.() : object.m") + &read("_take()") + ".A;",
+      missing_method("o, (_target, _call)=>_call ? _target.m?.(..._call()) : _target.m") + &read("_take()") + ".A;",
     ),
     (
       "(o.m satisfies unknown)?.(1).E.A;",
-      skipped("_start(o), _take().m?.((_called(), 1))") + &read("_take()") + ".A;",
+      missing_call("o, (_target, _call)=>_target.m?.((_call(), 1))") + &read("_take()") + ".A;",
     ),
     (
       "o[k()]?.().E.A;",
-      missing_method("o, (object, isCall, key)=>isCall ? object[key]?.() : object[key], k()")
+      missing_method("o, (_target, _call, _key)=>_call ? _target[_key]?.(..._call()) : _target[_key], k()")
         + &read("_take()")
         + ".A;",
     ),
     (
       "o[k()]?.(...k, 1).E.A;",
-      skipped("_start(o, k()), _take()[_key()]?.(...(_called(), k), 1)") + &read("_take()") + ".A;",
+      missing_call("o, (_target, _call, _key)=>_target[_key]?.(...(_call(), k), 1), k()") + &read("_take()") + ".A;",
     ),
     (
       "o[0]?.(1).E.A;",
-      skipped("_start(o), _take()[0]?.((_called(), 1))") + &read("_take()") + ".A;",
+      missing_call("o, (_target, _call)=>_target[0]?.((_call(), 1))") + &read("_take()") + ".A;",
     ),
     (
       "(o?.m)?.(1).E.A;",
-      missing("o") + &skipped("_start(_take()), _take().m?.((_called(), 1))") + &read("_take()") + ".A;",
+      missing("o") + &missing_call("_take(), (_target, _call)=>_target.m?.((_call(), 1))") + &read("_take()") + ".A;",
     ),
     ("k?.().E.A;", missing("k") + &read("_take()()") + ".A;"),
     // The call needs the object of the last member.
@@ -3338,14 +3379,10 @@ fn test_constant_enums_of_unknown_objects() {
     // The file only has the functions and variables that it uses.
     assert_eq!(output.contains("_take"), js.contains("var _link;"), "{code}\n{js}");
     assert_eq!(output.contains("_hold"), js.contains("function _hold"), "{code}\n{js}");
-    for name in [
-      "_called",
-      "_isMissing",
-      "_isMissingMethod",
-      "_isSkipped",
-      "_key",
-      "_start",
-    ] {
+    // A call without arguments can be one with a list.
+    let has_call = output.contains("_isMissingCall(") || output.contains("_isMissingMethod(");
+    assert_eq!(has_call, js.contains("function _isMissingCall("), "{code}\n{js}");
+    for name in ["_extend", "_isMissing", "_isMissingMethod", "_isSkipped", "_start"] {
       assert_eq!(
         output.contains(&format!("{name}(")),
         js.contains(&format!("function {name}(")),
@@ -3374,11 +3411,11 @@ fn test_constant_enums_of_unknown_objects() {
     ),
     (
       "enum N { X } namespace N { export const enum E { A = 1 } } f(N);",
-      "var N = N || {}; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = 0] = \"X\"; })(N);",
+      "var N; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = 0] = \"X\"; })(N || (N = {}));",
     ),
     (
       "enum N { X = f(N) } namespace N { export const enum E { A = 1 } }",
-      "var N = N || {}; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = f(N)] = \"X\"; })(N);",
+      "var N; (function(N) { _addEnums(N, TABLE N[N[\"X\"] = f(N)] = \"X\"; })(N || (N = {}));",
     ),
     // A function exists before all other statements.
     (
@@ -3404,29 +3441,29 @@ fn test_constant_enums_of_unknown_objects() {
     // A derived class has the constants of its base class, whose value it keeps.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} f(M);",
-      "class M extends (_base = N) { static{ _inheritEnums(this, _base); } }",
+      "class M extends _extend(N, 1) { static{ _inheritEnums(this, 1); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(class extends N {});",
-      "f(class extends (_base = N) { static{ _inheritEnums(this, _base); } });",
+      "f(class extends _extend(N, 1) { static{ _inheritEnums(this, 1); } });",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } const B = N; class M extends B {} f(M);",
-      "class M extends (_base = B) { static{ _inheritEnums(this, _base); } }",
+      "class M extends _extend(B, 1) { static{ _inheritEnums(this, 1); } }",
     ),
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (k as any) {}",
-      "class M extends (_base = k) { static{ _inheritEnums(this, _base); } }",
+      "class M extends _extend(k, 1) { static{ _inheritEnums(this, 1); } }",
     ),
-    // The assignment must not give a name to the base class.
+    // The base class has no name.
     (
       "class N {} namespace N { export const enum E { A = 1 } } f(N); class M extends (class extends N {}) {}",
-      "class M extends (_base1 = (0, class extends (_base = N) { static{ _inheritEnums(this, _base); } })) { static{ _inheritEnums(this, _base1); } }",
+      "class M extends _extend(class extends _extend(N, 1) { static{ _inheritEnums(this, 1); } }, 2) { static{ _inheritEnums(this, 2); } }",
     ),
     // The own constants of a derived class come next to the ones of its base class.
     (
       "class N {} namespace N { export const enum E { A = 1 } } class M extends N {} namespace M { export const enum E { B = 1 } } f(M); o.E.B;",
-      "class M extends (_base = N) { static{ _inheritEnums(this, _base, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
+      "class M extends _extend(N, 1) { static{ _inheritEnums(this, 1, { __proto__: null, E: { __proto__: null, B: 1 } }); } }",
     ),
     // An enum without code in its values stays in one statement.
     (
@@ -3462,11 +3499,13 @@ fn test_constant_enums_of_unknown_objects() {
     );
   }
   let js = run(
-    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6, _hold = 7, _isMissing = 8, _take = 9, _enumOfKey = 10; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.(1)[k()].A;",
+    "const _enumOf = 1, _constants = 2, _enum = 3, _addEnums = 4, _link = 5, _methodOf = 6, _hold = 7, _isMissing = 8, _take = 9, _enumOfKey = 10, _target = 11; namespace N { export const enum E { A = 1 } export const t = 0 } f(N); o.m?.(1)[k()].A;",
   );
   assert!(js.contains("_addEnums1(N, "), "{js}");
   assert!(
-    js.contains("_isSkipped(_start(o), _take1().m?.((_called(), 1))) ? void 0 : _enumOf1(_take1(), k(), \"A\").A;"),
+    js.contains(
+      "_isMissingCall(o, (_target1, _call)=>_target1.m?.((_call(), 1))) ? void 0 : _enumOf1(_take1(), k(), \"A\").A;"
+    ),
     "{js}"
   );
   assert!(js.contains("return _enumOfKey1(object, enums, name, member);"), "{js}");
@@ -3508,49 +3547,103 @@ fn test_constant_enums_of_unknown_methods() {
       "class C { #m() { return o } r() { return this.#m?.().E.A } }",
       call(
         "_isMissingMethod",
-        "this, (object, isCall)=>isCall ? object.#m?.() : object.#m",
+        "this, (_target, _call)=>_call ? _target.#m?.(..._call()) : _target.#m",
       ),
     ),
     (
       "class C { static #m = () => o; static r() { return C.#m?.(1).E.A } }",
-      call("_isSkipped", "_start(C), _take().#m?.((_called(), 1))"),
+      call("_isMissingCall", "C, (_target, _call)=>_target.#m?.((_call(), 1))"),
     ),
     // `super` is no value, and its methods run with `this`.
     (
       "class C extends k { r() { return super.m?.().E.A } }",
       call(
         "_isMissingMethod",
-        "this, (object, isCall)=>isCall ? super.m?.() : super.m",
+        "this, (_target, _call)=>_call ? super.m?.(..._call()) : super.m",
       ),
     ),
     (
       "class C extends k { static r() { return super[k()]?.(1).E.A } }",
-      call("_isSkipped", "_start(this, k()), super[_key()]?.((_called(), 1))"),
+      call(
+        "_isMissingCall",
+        "this, (_target, _call, _key)=>super[_key]?.((_call(), 1)), k()",
+      ),
     ),
-    // The object and the arguments can wait.
     (
-      "async function g() { (await o).m?.(await k).E.A }",
-      call("_isSkipped", "_start(await o), _take().m?.((_called(), await k))"),
+      "async function g() { (await o).m?.(1).E.A }",
+      call("_isMissingCall", "await o, (_target, _call)=>_target.m?.((_call(), 1))"),
+    ),
+    // Arguments that wait stay in their function, which has the variable of the call.
+    (
+      "async function g() { 'use strict'; o[k()]?.(await k).E.A }",
+      "'use strict'; var _call; ".to_string()
+        + &call(
+          "_isSkipped",
+          "_call = _start(o, k()), _take()[_call.key]?.((_call.isCalled = true, await k))",
+        ),
+    ),
+    (
+      "const g = async () => o.m?.(...await k).E.A;",
+      "const g = async ()=>{ var _call; return ".to_string()
+        + &call(
+          "_isSkipped",
+          "_call = _start(o), _take().m?.(...(_call.isCalled = true, await k))",
+        ),
+    ),
+    (
+      "function* g() { return o.m?.(class { [yield] = 1 }).E.A }",
+      "function* g() { var _call; return ".to_string()
+        + &call(
+          "_isSkipped",
+          "_call = _start(o), _take().m?.((_call.isCalled = true, class { [yield] = 1; }))",
+        ),
+    ),
+    (
+      "function g() { return o.m?.(async () => await k, eval(\"var x\")).E.A }",
+      "function g() { var _call; return ".to_string()
+        + &call(
+          "_isSkipped",
+          "_call = _start(o), _take().m?.((_call.isCalled = true, async ()=>await k), eval(\"var x\"))",
+        ),
+    ),
+    (
+      "await o.m?.(await k).E.A;",
+      call(
+        "_isSkipped",
+        "_call = _start(o), _take().m?.((_call.isCalled = true, await k))",
+      )
+      .replace("_isSkipped", "await (_isSkipped")
+      .replace(".A;", ".A);"),
+    ),
+    // A parameter has no place for a variable.
+    (
+      "function g(x = o.m?.(eval(\"1\")).E.A) {}",
+      call(
+        "_isMissingCall",
+        "o, (_target, _call)=>_target.m?.((_call(), eval(\"1\")))",
+      )
+      .replace(".A;", ".A) {}"),
     ),
   ] {
     let js = run(code, Default::default());
-    assert!(js.contains(&output), "{code}\n{js}");
+    let text = js.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains(&output), "{code}\n{js}");
   }
   let js = run("class C { static r = o.E.A; [o.E.A]() {} }", Default::default());
   assert_eq!(2, js.matches("_enumOf(o, \"E\", \"A\").A").count(), "{js}");
   // A decorator can return another class, which has the constants, too.
   let code = "class B {} namespace B { export const enum E { A = 1 } } @k class C extends B {} f(C); o.E.A;";
   for (decorators, decorator) in [
-    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, ()=>_base)"),
+    (DecoratorsTranspileOption::Ecma, "_keepEnums(k, void 0, 1)"),
     (
       DecoratorsTranspileOption::LegacyTypeScript { emit_metadata: false },
       "_keepEnums(k)",
     ),
-    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, ()=>_base)"),
+    (DecoratorsTranspileOption::None, "_keepEnums(k, void 0, 1)"),
   ] {
     let js = run(code, decorators);
     assert!(js.contains(decorator), "{js}");
-    assert!(js.contains("extends (_base = B)"), "{js}");
+    assert!(js.contains("extends _extend(B, 1)"), "{js}");
   }
   // A decorator keeps its object.
   let js = run(
@@ -3558,7 +3651,7 @@ fn test_constant_enums_of_unknown_methods() {
     DecoratorsTranspileOption::None,
   );
   assert!(
-    js.contains("@_keepEnums(_methodOf(_hold(o), _take().d), void 0, ()=>_base)"),
+    js.contains("@_keepEnums(_methodOf(_hold(o), _take().d), void 0, 1)"),
     "{js}"
   );
   let js = run("@k class C {} f(C); o.E.A;", DecoratorsTranspileOption::None);
@@ -3574,10 +3667,10 @@ fn test_constant_enums_of_scripts() {
     assert!(!js.starts_with("error"), "{js}");
     js
   };
-  // The only variable of a script. Its name depends on the text.
+  // The variable of a script. Its name depends on the text. The scripts have another one for their table.
   let variable = |js: &str| {
-    let name = js.strip_prefix("var ").and_then(|js| js.split(' ').next());
-    // The scripts find the table of another one by this name.
+    let name = js.strip_prefix("var _constants_shared_3;\nvar ");
+    let name = name.and_then(|js| js.split(' ').next());
     let is_shared = |name: &str| {
       let hash = name.strip_prefix("_constants_");
       hash.is_some_and(|hash| hash.len() == 16 && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
@@ -3591,13 +3684,14 @@ fn test_constant_enums_of_scripts() {
   ));
   let object = variable(&js);
   for expected in [
-    format!("var {object} = {object}?._addEnums ? {object} : ((scope)=>{{\n  var _constants = "),
-    format!("if (\"{object}\" in scope) {{"),
+    format!("var {object} = {object}?._addEnums ? {object} : (()=>{{\n  var _constants = "),
+    "\n  _constants = _constants_shared_3 ??= _constants;\n".into(),
     format!("{object}._addEnums(N, {{"),
     format!("\n{object}._enumOf(o, \"E\", \"A\").A;\n"),
-    format!("\n{object}._isMissingMethod(o, (object, isCall)=>isCall ? object.m?.() : object.m) ? void 0 : "),
-    "for(const name in scope)".into(),
-    "\n})(this);\n".into(),
+    format!(
+      "\n{object}._isMissingMethod(o, (_target, _call)=>_call ? _target.m?.(..._call()) : _target.m) ? void 0 : "
+    ),
+    "\n})();\n".into(),
   ] {
     assert!(js.contains(&expected), "{expected}\n{js}");
   }
@@ -3610,7 +3704,7 @@ fn test_constant_enums_of_scripts() {
   };
   assert_eq!(
     vec!["var N;"],
-    js.lines().skip(1).filter(is_declaration).collect::<Vec<_>>(),
+    js.lines().skip(2).filter(is_declaration).collect::<Vec<_>>(),
     "{js}"
   );
   // The variable also has the values that two names share.
@@ -3639,6 +3733,22 @@ fn test_constant_enums_of_scripts() {
   ] {
     let js = run(code);
     assert!(js.contains(&format!("{}._enumOf(", variable(&js))), "{code}\n{js}");
+  }
+  // A file that is a module for another reason than its code has functions of its own, and its enums are no global variables.
+  let code = format!("declare const o: Missing, f: Missing; {namespace} enum G {{ A = 1 }} o.E.A;");
+  let as_module = TranspileOptions {
+    module_kind: Some(ModuleKind::Esm),
+    ..Default::default()
+  };
+  for (name, media_type, options) in [
+    ("a.mts", MediaType::Mts, TranspileOptions::default()),
+    ("a.cts", MediaType::Cts, TranspileOptions::default()),
+    ("a.ts", MediaType::TypeScript, as_module),
+  ] {
+    let js = transpile(name, media_type, &code, options);
+    assert!(js.contains("var _constants = class Table "), "{name}\n{js}");
+    assert!(js.contains("\n_enumOf(o, \"E\", \"A\").A;"), "{name}\n{js}");
+    assert!(js.contains("var G = /*#__PURE__*/ function(G) {"), "{name}\n{js}");
   }
 }
 
@@ -7443,12 +7553,12 @@ fn test_names_of_declarations() {
     ),
     (
       "enum E { A = 1, B = f(() => { class E {} return [E.name, A]; }) }",
-      "(function(E_1) { E_1[E_1[\"A\"] = 1] = \"A\"; E_1[E_1[\"B\"] = f(()=>{ class E { } return [ E.name, E_1.A ]; })] = \"B\"; })(E);",
+      "(function(E_1) { E_1[E_1[\"A\"] = 1] = \"A\"; E_1[E_1[\"B\"] = f(()=>{ class E { } return [ E.name, E_1.A ]; })] = \"B\"; })(E || (E = {}));",
     ),
     // The code never uses both of them in the same place.
     (
       "enum E { A = f(() => { class E {} return E.name; }) }",
-      "(function(E) { E[E[\"A\"] = f(()=>{ class E { } return E.name; })] = \"A\"; })(E);",
+      "(function(E) { E[E[\"A\"] = f(()=>{ class E { } return E.name; })] = \"A\"; })(E || (E = {}));",
     ),
     (
       "namespace N { { let N = 1; f(N); } try {} catch (N) {} for (let N of []) f(N); export const v = [(N) => N, class N {}, function N() {}]; }",
@@ -7464,13 +7574,21 @@ fn test_names_of_declarations() {
       "(function(N_3) { class N { } N_3.N = N; N_3.v = eval('N_1'); })",
     ),
     (
+      "namespace N { export class N {} export const v = eval('N\\\\u005f1' + `(N_\\x32, 'N_' + 3)`); } globalThis['N' + '_4'] = 1;",
+      "(function(N_3) { class N { }",
+    ),
+    (
+      "namespace N { export class N {} } globalThis['N' + '_1'] = f(`N_\\x32`, eval('\"N_\\\\u0033\"')); f('N_' + 4, `N_${'5'}`);",
+      "(function(N_6) { class N { }",
+    ),
+    (
       "namespace N { export const v = 1; export const w = v; }",
       "(function(N) { N.v = 1; N.w = N.v; })(N || (N = {}));",
     ),
     // A global with the same name in other code.
     (
       "declare const E: any; namespace N { enum E { A = 1 } eval('E'); } typeof E;",
-      "(function(N) { let E = {}; (function(E) { E[E[\"A\"] = 1] = \"A\"; })(E); eval('E'); })(N || (N = {})); typeof E;",
+      "(function(N) { let E; (function(E) { E[E[\"A\"] = 1] = \"A\"; })(E || (E = {})); eval('E'); })(N || (N = {})); typeof E;",
     ),
     (
       "f(C); { class C {} C.name; } for (let i = 0; i < 1; i++) g(i); typeof i;",

@@ -259,6 +259,8 @@ type Mentions = HashMap<(usize, Id, Part), Vec<Node>>;
 
 pub(crate) struct Graph<'a> {
   pub steps: Vec<Step<'a>>,
+  /// Where the results of functions such as the one in `(() => [1])()` go, by the addresses of the functions, and their scopes.
+  pub called_places: HashMap<usize, (usize, Rc<Destination<'a>>)>,
   /// The addresses of `this` in constructors and static blocks, but not in the functions there.
   pub constructing: HashSet<usize>,
   pub containers: Vec<Container>,
@@ -317,6 +319,7 @@ impl Default for Graph<'_> {
       ended: vec![],
       functions: HashMap::new(),
       function_expressions: HashSet::new(),
+      called_places: HashMap::new(),
       function_places: HashMap::new(),
       operands: None,
       generators: HashMap::new(),

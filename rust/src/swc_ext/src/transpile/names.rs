@@ -27,6 +27,7 @@ use swc_ecma_utils::{ExprFactory, IdentRenamer, find_pat_ids};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_mut_type};
 
 use super::jsx::has_use_strict;
+use super::texts::{read_words, split_texts, template_text};
 use crate::type_only::{HoistedVars, value_expr};
 
 pub(super) fn reserve(names: &mut HashSet<Atom>, name: &str) -> Atom {
@@ -69,6 +70,12 @@ pub(super) struct HostNames {
 }
 
 impl Visit for HostNames {
+  fn visit_bin_expr(&mut self, bin: &BinExpr) {
+    let (texts, others) = split_texts(bin);
+    texts.iter().for_each(|text| self.read_text(text));
+    others.into_iter().for_each(|other| other.visit_with(self));
+  }
+
   fn visit_call_expr(&mut self, call: &CallExpr) {
     self.has_direct_eval |= is_direct_eval(call);
     call.visit_children_with(self);
@@ -115,6 +122,13 @@ impl Visit for HostNames {
 
   fn visit_str(&mut self, value: &Str) {
     self.read_text(&value.value.to_string_lossy());
+  }
+
+  fn visit_tpl(&mut self, template: &Tpl) {
+    if let Some(text) = template_text(template) {
+      self.read_text(&text);
+    }
+    template.visit_children_with(self);
   }
 
   fn visit_tpl_element(&mut self, element: &TplElement) {
@@ -167,67 +181,13 @@ impl VisitMut for WithoutContexts {
   }
 }
 
-/// Adds the names in a string that generated names can have, too. An escape sequence can be a part of a name, or of a
-/// string in the code of an `eval()`.
+/// Adds the names in a string that generated names can have, too.
 pub(super) fn read_names(text: &str, names: &mut HashSet<Atom>) {
-  let mut add = |text: &str| {
-    let words = text.split(|c| !Ident::is_valid_continue(c));
-    names.extend(words.filter(|word| word.starts_with('_')).map(Atom::from));
-  };
-  add(text);
-  if text.contains('\\') {
-    add(&unescaped(text));
-  }
-}
-
-/// Reads the number at the end of a reversed text.
-fn take_digits(rest: &mut Vec<char>, radix: u32, count: usize) -> Option<u32> {
-  let mut code = None;
-  for _ in 0..count {
-    let Some(digit) = rest.last().and_then(|c| c.to_digit(radix)) else {
-      break;
-    };
-    rest.pop();
-    // This is larger than any character.
-    code = Some((code.unwrap_or(0) * radix + digit).min(0x11_0000));
-  }
-  code
-}
-
-/// The text without its escape sequences, and also without the ones that they make.
-fn unescaped(text: &str) -> String {
-  let mut rest: Vec<char> = text.chars().rev().collect();
-  let mut result = String::with_capacity(text.len());
-  while let Some(c) = rest.pop() {
-    if c != '\\' {
-      result.push(c);
-      continue;
+  read_words(text, |word| {
+    if word.starts_with('_') {
+      names.insert(word.into());
     }
-    let Some(c) = rest.pop() else { break };
-    let code = match c {
-      '0'..='7' => {
-        rest.push(c);
-        take_digits(&mut rest, 8, 3)
-      }
-      'u' if rest.last() == Some(&'{') => {
-        rest.pop();
-        let code = take_digits(&mut rest, 16, usize::MAX);
-        rest.pop_if(|c| *c == '}');
-        code
-      }
-      'u' => take_digits(&mut rest, 16, 4),
-      'x' => take_digits(&mut rest, 16, 2),
-      'b' | 'f' | 'n' | 'r' | 't' | 'v' => None,
-      '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
-        rest.pop_if(|next| c == '\r' && *next == '\n');
-        continue;
-      }
-      c => Some(c.into()),
-    };
-    // Anything else ends a name. The result can start the next escape sequence.
-    rest.push(code.and_then(char::from_u32).unwrap_or(' '));
-  }
-  result
+  });
 }
 
 /// Names, by the part before the digits at their end.
@@ -275,9 +235,11 @@ impl HostNames {
 
   fn read_text(&mut self, text: &str) {
     read_names(text, &mut self.evaluated);
-    let words = text.split(|c| !Ident::is_valid_continue(c));
-    let numbered = words.filter(|word| is_numbered(word) && Ident::verify_symbol(word).is_ok());
-    self.numbered.extend(numbered.map(Atom::from));
+    read_words(text, |word| {
+      if is_numbered(word) && Ident::verify_symbol(word).is_ok() {
+        self.numbered.insert(word.into());
+      }
+    });
   }
 
   /// Gives each variable its own name.

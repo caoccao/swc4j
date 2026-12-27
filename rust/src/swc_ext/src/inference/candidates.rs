@@ -843,7 +843,7 @@ impl<'a> Symbols<'a> {
     names
   }
 
-  fn nested_parameters(&mut self, ty: &Type) -> Vec<Id> {
+  pub(super) fn nested_parameters(&mut self, ty: &Type) -> Vec<Id> {
     match ty {
       Type::Function(function) => {
         let origin = self.inference.other_origins.get(ty).cloned();
@@ -2015,6 +2015,16 @@ impl<'a> Symbols<'a> {
     let targets = self.list_elements(target)?;
     let is_open = |element: &Element| element.ty.iter().any(has_spread);
     if !is_target_tuple && !targets.iter().any(is_open) {
+      let is_readonly = |scope| self.inference.shapes.get(&scope).is_some_and(|shape| shape.is_readonly);
+      // The code can change a literal if this place has such an array.
+      let is_literal = self.inference.shapes.get(&source).is_some_and(|shape| shape.is_literal);
+      if is_source_tuple && !is_literal && is_readonly(source) && !is_readonly(target) {
+        // A tuple such as `readonly [1]` has a first element, but not the methods that change the array.
+        let elements = self.list_elements(source)?;
+        if elements.iter().any(|element| element.kind == ElementKind::Required) {
+          return Some(());
+        }
+      }
       let (from, to) = (
         self.element(&Type::Object(source)),
         self.element(&Type::Object(target))?,
@@ -2023,6 +2033,24 @@ impl<'a> Symbols<'a> {
       return Some(());
     }
     let sources = self.list_elements(source)?;
+    if is_target_tuple && !targets.iter().any(is_open) {
+      let required = |elements: &[Element]| {
+        let is_required = |element: &&Element| element.kind == ElementKind::Required;
+        elements.iter().filter(is_required).count()
+      };
+      let is_related = if is_source_tuple {
+        // The lists have to be able to have the same length.
+        let is_longer = !targets.iter().any(is_rest) && (sources.iter().any(is_rest) || sources.len() > targets.len());
+        required(&targets) <= required(&sources) && !is_longer
+      } else {
+        // An array has methods that change it, and a tuple such as `readonly [T]` has a first element.
+        let is_readonly = |scope| self.inference.shapes.get(&scope).is_some_and(|shape| shape.is_readonly);
+        required(&targets) == 0 || is_readonly(source) || !is_readonly(target)
+      };
+      if !is_related {
+        return Some(());
+      }
+    }
     let is_alike = |(source, target): (&Element, &Element)| {
       is_rest(source) == is_rest(target) && is_spread(source) == is_spread(target)
     };

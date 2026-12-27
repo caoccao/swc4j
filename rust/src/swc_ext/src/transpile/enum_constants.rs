@@ -36,16 +36,16 @@ use swc_atoms::Atom;
 use swc_common::util::take::Take;
 use swc_common::{DUMMY_SP, Span};
 use swc_ecma_ast::*;
-use swc_ecma_utils::ExprFactory;
+use swc_ecma_utils::{ExprFactory, StmtLike};
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
-use super::DecoratorsTranspileOption;
-use super::constant_helpers::ConstantHelpers;
+use super::constant_helpers::{ConstantHelpers, call_variable};
 use super::es_decorators::legacy_class_decorators;
 use super::namespaces::key_value;
-use super::optional_chains::{asserted_value, is_chain, is_chain_in_parens, part_before, without_chain};
+use super::optional_chains::{CallVariable, asserted_value, is_chain, is_chain_in_parens, part_before, without_chain};
 use super::output_syntax::is_es_decorator;
 use super::var_decl_imports::guard_directive;
+use super::{DecoratorsTranspileOption, ModuleKind, TranspileOptions};
 use crate::diagnostics::{DiagnosticKind, ParseDiagnostic, ParseDiagnosticsError, span_to_range};
 use crate::inference::skip_assertions;
 use crate::parse::ParsedSourceInner;
@@ -59,7 +59,7 @@ pub(super) fn inline_constants(
   module: &mut Module,
   constants: &EnumConstants,
   names: &mut HashSet<Atom>,
-  decorators: &DecoratorsTranspileOption,
+  options: &TranspileOptions,
   source: &ParsedSourceInner,
 ) -> Result<HashMap<Span, Expr>, ParseDiagnosticsError> {
   if let Some(span) = constants.unresolved {
@@ -73,7 +73,8 @@ pub(super) fn inline_constants(
   let hidden = &constants.hidden;
   let has_reads = !hidden.reads.is_empty();
   let mut helpers = has_reads.then(|| {
-    let script = hidden.is_shared.then(|| &*source.text);
+    // The options can ask for a module, although its code has no import and no export.
+    let script = (hidden.is_shared && options.module_kind != Some(ModuleKind::Esm)).then(|| &*source.text);
     ConstantHelpers::new(names, script)
   });
   if !constants.literals.is_empty() || !constants.erased.is_empty() || has_reads {
@@ -88,8 +89,7 @@ pub(super) fn inline_constants(
     entries: HashMap::new(),
     enums: hidden,
     helpers: &mut helpers,
-    is_legacy: matches!(decorators, DecoratorsTranspileOption::LegacyTypeScript { .. }),
-    names,
+    is_legacy: matches!(options.decorators, DecoratorsTranspileOption::LegacyTypeScript { .. }),
     text: &source.text,
     values,
   };
@@ -239,8 +239,73 @@ impl Inliner<'_> {
   }
 }
 
+impl Inliner<'_> {
+  /// Visit a part of the code with another place for the variable of an optional call.
+  fn visit_in<T>(&mut self, place: CallVariable, visit: impl FnOnce(&mut Self) -> T) -> T {
+    let previous = self
+      .helpers
+      .as_deref_mut()
+      .map(|helpers| std::mem::replace(&mut helpers.call_variable, place));
+    let result = visit(self);
+    if let (Some(helpers), Some(previous)) = (self.helpers.as_deref_mut(), previous) {
+      helpers.call_variable = previous;
+    }
+    result
+  }
+
+  /// Visit the body of a function, and return the variable that its code needs.
+  fn visit_body(&mut self, body: &mut impl VisitMutWith<Self>) -> Option<Stmt> {
+    let is_needed = |this: &mut Self, value: bool| {
+      let helpers = this.helpers.as_deref_mut();
+      helpers.is_some_and(|helpers| std::mem::replace(&mut helpers.has_function_call, value))
+    };
+    let previous = is_needed(self, false);
+    self.visit_in(CallVariable::Function, |this| body.visit_mut_with(this));
+    let has_call = is_needed(self, previous);
+    let helpers = self.helpers.as_deref().filter(|_| has_call)?;
+    Some(call_variable(&helpers.call))
+  }
+
+  fn visit_function_body(&mut self, body: &mut Option<FunctionBody>) {
+    if let Some(body) = body
+      && let Some(variable) = self.visit_body(&mut body.stmts)
+    {
+      insert_first(&mut body.stmts, vec![variable]);
+    }
+  }
+}
+
 impl VisitMut for Inliner<'_> {
   noop_visit_mut_type!();
+
+  fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+    self.visit_in(CallVariable::None, |this| arrow.params.visit_mut_with(this));
+    match &mut *arrow.body {
+      ArrowFunctionBody::Expr(value) => {
+        if let Some(variable) = self.visit_body(value) {
+          let result = ReturnStmt {
+            span: DUMMY_SP,
+            arg: Some(value.take()),
+          };
+          *arrow.body = ArrowFunctionBody::FunctionBody(FunctionBody {
+            span: DUMMY_SP,
+            stmts: vec![variable, result.into()],
+          });
+        }
+      }
+      ArrowFunctionBody::FunctionBody(body) => {
+        if let Some(variable) = self.visit_body(&mut body.stmts) {
+          insert_first(&mut body.stmts, vec![variable]);
+        }
+      }
+    }
+  }
+
+  fn visit_mut_auto_accessor(&mut self, accessor: &mut AutoAccessor) {
+    accessor.decorators.visit_mut_with(self);
+    accessor.key.visit_mut_with(self);
+    self.visit_in(CallVariable::None, |this| accessor.value.visit_mut_with(this));
+  }
 
   fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
     match &mut call.callee {
@@ -248,6 +313,17 @@ impl VisitMut for Inliner<'_> {
       callee => callee.visit_mut_with(self),
     }
     call.args.visit_mut_with(self);
+  }
+
+  fn visit_mut_class_prop(&mut self, property: &mut ClassProp) {
+    property.decorators.visit_mut_with(self);
+    property.key.visit_mut_with(self);
+    self.visit_in(CallVariable::None, |this| property.value.visit_mut_with(this));
+  }
+
+  fn visit_mut_constructor(&mut self, constructor: &mut Constructor) {
+    self.visit_in(CallVariable::None, |this| constructor.params.visit_mut_with(this));
+    self.visit_function_body(&mut constructor.body);
   }
 
   fn visit_mut_expr(&mut self, expr: &mut Expr) {
@@ -277,6 +353,26 @@ impl VisitMut for Inliner<'_> {
       };
       let args = [*member.obj.take(), name, Str::from(enum_member.clone()).into()];
       *expr = helpers.call("_enumOf", args);
+    }
+  }
+
+  fn visit_mut_function(&mut self, function: &mut Function) {
+    function.decorators.visit_mut_with(self);
+    for param in &mut function.params {
+      param.decorators.visit_mut_with(self);
+      self.visit_in(CallVariable::None, |this| param.pat.visit_mut_with(this));
+    }
+    self.visit_function_body(&mut function.body);
+  }
+
+  fn visit_mut_private_prop(&mut self, property: &mut PrivateProp) {
+    property.decorators.visit_mut_with(self);
+    self.visit_in(CallVariable::None, |this| property.value.visit_mut_with(this));
+  }
+
+  fn visit_mut_static_block(&mut self, block: &mut StaticBlock) {
+    if let Some(variable) = self.visit_body(&mut block.body.stmts) {
+      block.body.stmts.insert(0, variable);
     }
   }
 
@@ -316,7 +412,7 @@ impl VisitMut for Inliner<'_> {
       })) => !self.constants.erased.contains(&decl.id.span),
       _ => true,
     });
-    body.visit_mut_children_with(self);
+    self.visit_in(CallVariable::None, |this| body.visit_mut_children_with(this));
   }
 }
 
@@ -327,7 +423,6 @@ struct HiddenMembers<'a> {
   enums: &'a HiddenEnums,
   helpers: &'a mut ConstantHelpers,
   is_legacy: bool,
-  names: &'a mut HashSet<Atom>,
   text: &'a str,
   values: Vec<Expr>,
 }
@@ -350,22 +445,22 @@ impl HiddenMembers<'_> {
   /// return another class, which then needs the same enums. They run before the static code, unless they are legacy ones.
   fn add_to_class(&mut self, id: Option<&Ident>, class: &mut Class) {
     let mut table = id.and_then(|id| self.table(id));
-    let base = if self.enums.derived.contains(&class.span) {
+    let place = if self.enums.derived.contains(&class.span) {
       self.keep_base(class)
     } else {
       None
     };
-    if table.is_none() && base.is_none() {
+    if table.is_none() && place.is_none() {
       return;
     }
-    let is_decorated = self.decorate(class, &mut table, base.as_ref());
+    let is_decorated = self.decorate(class, &mut table, place.as_ref());
     if is_decorated && !self.is_legacy {
       return;
     }
     // Only a class with a base class needs its enums.
-    let add = if base.is_some() { "_inheritEnums" } else { "_addEnums" };
+    let add = if place.is_some() { "_inheritEnums" } else { "_addEnums" };
     let class_value = std::iter::once(ThisExpr { span: DUMMY_SP }.into());
-    let entry = self.helpers.call(add, class_value.chain(base).chain(table));
+    let entry = self.helpers.call(add, class_value.chain(place).chain(table));
     let block = StaticBlock {
       span: DUMMY_SP,
       body: BlockStmt {
@@ -376,34 +471,16 @@ impl HiddenMembers<'_> {
     class.body.insert(0, ClassMember::StaticBlock(block));
   }
 
-  /// Keeps the value of the base class, because the class itself only leads to it with functions that other code can change.
+  /// Keeps the base class for the first code of a class, because the class itself only leads to it with functions that other
+  /// code can change. Returns the number that tells which class it is.
   fn keep_base(&mut self, class: &mut Class) -> Option<Expr> {
-    let base = self.helpers.base(self.names);
-    let target = SimpleAssignTarget::try_from(Box::new(base.clone())).ok()?;
-    let value = class.super_class.take()?;
-    let is_unnamed = match skip_assertions(&value) {
-      Expr::Arrow(_) => true,
-      Expr::Class(class) => class.ident.is_none(),
-      Expr::Fn(function) => function.ident.is_none(),
-      _ => false,
-    };
-    let value = if is_unnamed {
-      // The assignment would give it a name.
-      Expr::from(SeqExpr {
-        span: DUMMY_SP,
-        exprs: vec![Number::from(0).into(), value],
-      })
-      .wrap_with_paren()
-      .into()
-    } else {
-      value
-    };
-    let assign = value.make_assign_to(AssignOp::Assign, target.into());
-    class.super_class = Some(assign.wrap_with_paren().into());
-    Some(base)
+    let base = class.super_class.take()?;
+    let place = self.helpers.next_place();
+    class.super_class = Some(self.helpers.call("_extend", [*base, place.clone()]).into());
+    Some(place)
   }
 
-  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, base: Option<&Expr>) -> bool {
+  fn decorate(&mut self, class: &mut Class, table: &mut Option<Expr>, place: Option<&Expr>) -> bool {
     if self.is_legacy {
       for decorator in legacy_class_decorators(class) {
         *decorator = self.helpers.call("_keepEnums", [decorator.take()]);
@@ -411,21 +488,16 @@ impl HiddenMembers<'_> {
       return true;
     }
     // The last decorator runs first. The check of the output reports the invalid ones.
-    let mut base = base.cloned();
+    let mut place = place.cloned();
     let text = self.text;
     let decorators = class.decorators.iter_mut().rev();
     for decorator in decorators.filter(|decorator| is_es_decorator(decorator, text)) {
       self.helpers.bind(&mut decorator.expr);
       let mut args = vec![*decorator.expr.take()];
       args.extend(table.take());
-      if let Some(base) = base.take() {
+      if let Some(place) = place.take() {
         args.resize_with(2, || *Expr::undefined(DUMMY_SP));
-        // The decorator starts before the base class has a value.
-        let get_base = ArrowExpr {
-          body: Box::new(ArrowFunctionBody::Expr(base.into())),
-          ..Default::default()
-        };
-        args.push(get_base.into());
+        args.push(place);
       }
       *decorator.expr = self.helpers.call("_keepEnums", args);
       decorator.span = DUMMY_SP;
@@ -534,8 +606,11 @@ fn declaration_mut(item: &mut ModuleItem) -> Option<&mut Decl> {
 }
 
 /// Add statements before all others, but after the directives.
-fn insert_first(items: &mut Vec<ModuleItem>, added: Vec<ModuleItem>) {
-  let is_directive = |item: &&ModuleItem| matches!(item, ModuleItem::Stmt(Stmt::Expr(stmt)) if matches!(&*stmt.expr, Expr::Lit(Lit::Str(_))));
+fn insert_first<T: StmtLike>(items: &mut Vec<T>, added: Vec<T>) {
+  let is_directive = |item: &&T| {
+    let stmt = item.as_stmt().and_then(Stmt::as_expr);
+    stmt.is_some_and(|stmt| matches!(&*stmt.expr, Expr::Lit(Lit::Str(_))))
+  };
   let start = items.iter().take_while(is_directive).count();
   items.splice(start..start, added);
 }

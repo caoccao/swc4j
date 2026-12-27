@@ -23,8 +23,10 @@ use std::rc::Rc;
 use swc_atoms::Atom;
 use swc_ecma_ast::*;
 
-use super::calls::ordered_functions;
-use super::declarations::{Field, FunctionBody, Kind, Names, Parameter, Property, Shape, Signature};
+use super::calls::{called_function, ordered_functions};
+use super::declarations::{
+  Field, FunctionBody, Kind, Names, Parameter, Property, Shape, Signature, pattern_annotation,
+};
 use super::flow::address;
 use super::indexes::Indexes;
 use super::lists::Tail;
@@ -185,6 +187,16 @@ fn has_call(destination: &Destination) -> bool {
   }
 }
 
+/// Whether an argument belongs to a parameter without a type in `((v) => v)(1)`, which gets the type of the argument.
+fn takes_anything(call: &Call, index: usize) -> bool {
+  let params = called_function(call.callee)
+    .map(|body| body.params())
+    .unwrap_or_default();
+  params
+    .get(index)
+    .is_some_and(|param| !param.is_rest() && pattern_annotation(param).is_none())
+}
+
 /// Whether a pattern has a default value, also for one of its parts.
 fn has_defaults(pat: &Pat) -> bool {
   match pat {
@@ -224,6 +236,7 @@ impl<'a> Symbols<'a> {
   pub(super) fn destination_type(&mut self, block: usize, destination: &Destination<'a>) -> Option<Option<Type>> {
     match destination {
       Destination::Annotation(annotation) => Some(self.type_of(block, annotation)),
+      Destination::Argument(call, index) if takes_anything(call, *index) => None,
       Destination::Argument(call, index) => {
         let ty = self.argument_type(block, *call, *index, TypeArguments::Own);
         Some(ty.filter(|ty| !has_parameter(ty)))
@@ -237,6 +250,10 @@ impl<'a> Symbols<'a> {
       },
       Destination::Awaited(place) => {
         let ty = self.destination_type(block, place)?;
+        // The awaited type of a type parameter has no members.
+        if ty.is_none() && self.function_place(block, place).is_some_and(|place| place.is_own) {
+          return None;
+        }
         let ty = ty.and_then(|ty| self.awaited_type(&ty));
         let promise = self.library_type(&"PromiseLike".into(), std::slice::from_ref(&ty));
         Some(Type::union([ty, promise]))
@@ -254,6 +271,9 @@ impl<'a> Symbols<'a> {
           return Some(None);
         };
         self.part_of_destination(ty, |symbols, ty| symbols.property_of_destination(ty, &name))
+      }
+      Destination::Returned(body) if let Some((block, place)) = self.called_place(*body) => {
+        self.destination_type(block, &place)
       }
       Destination::Returned(body) => match self.placed_result(block, *body) {
         ResultContext::None | ResultContext::Own => None,
@@ -311,6 +331,8 @@ impl<'a> Symbols<'a> {
       }
     };
     let (outer, ty) = match destination {
+      // The parameter gets the type of the function itself.
+      Destination::Argument(call, index) if takes_anything(call, *index) => (true, None),
       Destination::Argument(call, index) => {
         let callee = self.expression_type(block, call.callee).map(|ty| ty.without_nullish());
         let ty = match callee {
@@ -321,6 +343,7 @@ impl<'a> Symbols<'a> {
         };
         return Some(place(self, ty, false));
       }
+      Destination::Awaited(outer) if self.function_place(block, outer)?.is_own => (true, None),
       Destination::Element(outer, index) => {
         let outer = self.function_place(block, outer)?;
         let ty = self.part_of_destination(outer.ty, |symbols, ty| symbols.element_of_destination(ty, *index));
@@ -335,6 +358,9 @@ impl<'a> Symbols<'a> {
           _ => Some(None),
         };
         (outer.is_own, ty)
+      }
+      Destination::Returned(body) if let Some((block, place)) = self.called_place(*body) => {
+        return self.function_place(block, &place);
       }
       Destination::Returned(body) => match self.placed_result(block, *body) {
         ResultContext::None if self.passes_result(*body) => (true, None),
@@ -361,6 +387,20 @@ impl<'a> Symbols<'a> {
       None if outer => Some(place(self, Some(Type::Unknown), true)),
       None => None,
     }
+  }
+
+  /// The place of what a function returns that a call makes at once. An annotation is a place of its own.
+  fn called_place(&self, body: FunctionBody<'a>) -> Option<(usize, Rc<Destination<'a>>)> {
+    if body.return_type().is_some() || body.is_generator() {
+      return None;
+    }
+    let (block, place) = self.flow.called_places.get(&body.address())?.clone();
+    let place = if body.is_async() {
+      Destination::Awaited(place).into()
+    } else {
+      place
+    };
+    Some((block, place))
   }
 
   /// Whether a function of the library returns the values of a callback, e.g. `map()`.
@@ -407,6 +447,11 @@ impl<'a> Symbols<'a> {
   pub(super) fn contextual_result(&mut self, block: usize, body: FunctionBody<'a>) -> ResultContext {
     let context = self.contextual_type(block, body);
     self.awaited_context(body, context)
+  }
+
+  /// The same for a function that a call makes at once, where the place of the call asks for a value.
+  pub(super) fn called_context(&mut self, body: FunctionBody<'a>, expected: Option<Type>) -> ResultContext {
+    self.awaited_context(body, ResultContext::Type(expected))
   }
 
   /// The same for the functions in such a value, which have their own time for a look at the place.

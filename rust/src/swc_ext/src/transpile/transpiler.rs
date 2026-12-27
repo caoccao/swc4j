@@ -521,7 +521,7 @@ fn run_passes(
   let script = program.is_script();
   // An unexported internal alias alone does not make a script an external TypeScript module.
   // Classify the original program before any pass can add or remove a module declaration.
-  let global = script
+  let has_global_names = script
     || program.as_module().is_some_and(|module| {
       module.body.iter().all(|item| match item {
         ModuleItem::Stmt(_) => true,
@@ -531,6 +531,7 @@ fn run_passes(
         _ => false,
       }) && !super::output_syntax::has_import_meta(&program)
     });
+  let global = has_global_names && !source.is_forced_module;
   if !source.scope_analysis && options.jsx.is_none() && !source.media_type.is_declaration() {
     marks.resolve(&mut program);
   }
@@ -670,7 +671,7 @@ fn run_passes(
     Default::default()
   };
   let enum_entries =
-    super::enum_constants::inline_constants(module, &constants, &mut host_names.names, &options.decorators, source)?;
+    super::enum_constants::inline_constants(module, &constants, &mut host_names.names, options, source)?;
   let script_aliases = has_assignments && scope.global;
   if script_aliases || !merged_types.is_empty() {
     module.visit_mut_with(&mut AliasReferences {
@@ -813,7 +814,8 @@ fn run_passes(
     ));
   }
   if !syntax.enums.is_empty() {
-    let setters = super::enums::Setters::find(&program, scope.global);
+    let is_script = scope.global && options.module_kind != Some(ModuleKind::Esm);
+    let setters = super::enums::Setters::find(&program, is_script);
     program.visit_mut_with(&mut super::enums::EnumObjects {
       enums: &syntax.enums,
       entries: enum_entries,
@@ -903,7 +905,7 @@ fn run_passes(
       source,
       references,
       directives,
-      !global || source.is_forced_module,
+      !global,
       unresolved,
       &jsx_syntax.calls,
     )?);

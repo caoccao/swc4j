@@ -23,6 +23,8 @@ use super::relations::{Relation, tuple_ends, tuple_length};
 /// How good the source of a type argument is. The best one has no flag.
 const ONLY_PARAMETER: u16 = 1 << 0;
 const REVERSED: u16 = 1 << 3;
+/// The same if TypeScript skips a method in the source.
+const PARTLY_REVERSED: u16 = 1 << 4;
 const MAPPED_KEYS: u16 = 1 << 5;
 
 /// The priority if nothing matched.
@@ -95,7 +97,8 @@ impl Replay {
     }
     match self.nodes[target].clone() {
       Node::Intersection(targets) => self.match_parts(state, source, &targets),
-      Node::Member(..) => None,
+      // A key tells about the object.
+      Node::Keys(_) | Node::Member(..) => None,
       Node::NoInfer(_) => Some(()),
       Node::Parameter(index) => {
         if !self.has_skipped(source) {
@@ -113,7 +116,7 @@ impl Replay {
         }
         Node::Plain(ty) if matches!(self.nodes[target], Node::Mapped(_)) && !ty.is_nullish() => {
           // The type argument has the members of the interface for the primitive value.
-          let unknown = self.add(Node::Opaque(usize::MAX));
+          let unknown = self.add(Node::Opaque);
           let saved = state.priority;
           state.priority |= REVERSED;
           for index in 0..self.params.len() {
@@ -124,7 +127,7 @@ impl Replay {
         }
         // A primitive value has the members of its interface, none of which is generic here.
         Node::Never | Node::Plain(_) | Node::Unknown => Some(()),
-        Node::Opaque(_) => None,
+        Node::Opaque | Node::Unresolved(_) => None,
         Node::Any => None,
         _ => self.match_objects(state, source, target),
       },
@@ -309,7 +312,8 @@ impl Replay {
         let list = self.picked_list(list, mapped)?;
         self.match_picked(state, source, list, is_optional)
       }
-      (Node::Array { element, .. }, Node::Array { element: target, .. }) => self.match_types(state, element, target),
+      (Node::Array { element, .. }, Node::Array { element: target, .. })
+      | (Node::Promise(element), Node::Promise(target)) => self.match_types(state, element, target),
       (
         Node::Tuple {
           elements, is_readonly, ..
@@ -401,34 +405,46 @@ impl Replay {
   }
 
   fn match_tuples(&mut self, state: &mut Match, elements: &[TupleElement], targets: &[TupleElement]) -> Option<()> {
-    let (_, limit) = tuple_length(elements);
-    let limit = limit?;
+    let (own_required, limit) = tuple_length(elements);
     let (required, other_limit) = tuple_length(targets);
-    if required > limit || other_limit.is_some_and(|other| other < limit) {
+    if required > own_required || other_limit.is_some_and(|other| limit.is_none_or(|limit| limit > other)) {
       return Some(());
     }
-    let (start, end) = tuple_ends(targets);
-    if other_limit.is_some() {
+    let is_alike = |(element, target): (&TupleElement, &TupleElement)| element.is_rest == target.is_rest;
+    if elements.len() == targets.len() && elements.iter().zip(targets).all(is_alike) {
       for (element, target) in elements.iter().zip(targets) {
         self.match_types(state, element.ty, target.ty)?;
       }
       return Some(());
     }
-    if targets.len() - start - end != 1 {
-      return None;
-    }
-    let start = start.min(limit);
-    let end = end.min(limit - start);
+    let (own_start, own_end) = tuple_ends(elements);
+    let (start, end) = tuple_ends(targets);
+    let start = start.min(own_start);
+    // Without a rest element, all elements count for the start.
+    let own_end = if limit.is_some() { elements.len() } else { own_end };
+    let end = if other_limit.is_some() { 0 } else { end };
+    let end = end.min(own_end).min(elements.len() - start);
     for (element, target) in elements[..start].iter().zip(targets) {
       self.match_types(state, element.ty, target.ty)?;
     }
-    let rest: Vec<_> = elements[start..limit - end].iter().map(|element| element.ty).collect();
-    if !rest.is_empty() {
-      let rest = self.union(&rest, Reduction::Literal)?;
-      self.match_types(state, rest, targets[targets.len() - end - 1].ty)?;
+    let between = &elements[start..elements.len() - end];
+    let middle = &targets[start..targets.len() - end];
+    match (between, middle) {
+      // Each element in the middle can have the type of the rest element.
+      ([rest], targets) if rest.is_rest => {
+        for target in targets {
+          self.match_types(state, rest.ty, target.ty)?;
+        }
+      }
+      ([_, ..], [target]) if target.is_rest => {
+        let types: Vec<_> = between.iter().map(|element| element.ty).collect();
+        let ty = self.union(&types, Reduction::Literal)?;
+        self.match_types(state, ty, target.ty)?;
+      }
+      _ => {}
     }
-    for index in 0..end {
-      let (element, target) = (elements[limit - index - 1], targets[targets.len() - index - 1]);
+    for index in 1..=end {
+      let (element, target) = (elements[elements.len() - index], targets[targets.len() - index]);
       self.match_types(state, element.ty, target.ty)?;
     }
     Some(())
@@ -441,12 +457,13 @@ impl Replay {
         let Node::Parameter(index) = self.nodes[object] else {
           return None;
         };
-        if self.has_skipped(source) {
+        let is_partial = self.has_skipped(source);
+        if is_partial && !self.has_inferable_part(source) {
           return Some(());
         }
         if let Some(object) = self.reversed(source, mapped)? {
           let saved = state.priority;
-          state.priority |= REVERSED;
+          state.priority |= if is_partial { PARTLY_REVERSED } else { REVERSED };
           self.add_candidate(state, index, object);
           state.priority = saved;
         }
@@ -468,11 +485,26 @@ impl Replay {
     }
   }
 
+  /// Whether a part of a literal has no method that TypeScript skips.
+  fn has_inferable_part(&self, id: NodeId) -> bool {
+    match &self.nodes[id] {
+      Node::Object(index) => self.objects[*index]
+        .props
+        .iter()
+        .any(|(_, ty)| self.has_inferable_part(*ty)),
+      Node::Tuple { elements, .. } => elements.iter().any(|element| self.has_inferable_part(element.ty)),
+      _ => !self.has_skipped(id),
+    }
+  }
+
   /// The object from which a mapped type makes the source.
   #[allow(clippy::option_option)]
   fn reversed(&mut self, source: NodeId, mapped: MappedNode) -> Option<Option<NodeId>> {
     let is_optional = self.is_optional_mapping(mapped);
     let value = |replay: &mut Self, ty: NodeId| {
+      if replay.has_skipped(ty) {
+        return Some(replay.add(Node::Unknown));
+      }
       if !is_optional || replay.is_undefined(ty) {
         return Some(ty);
       }
@@ -579,7 +611,14 @@ impl Replay {
     let mut types = vec![];
     for ty in self.members(id) {
       types.push(match self.nodes[ty].clone() {
-        Node::Plain(literal) if literal.is_unit() && !literal.is_nullish() => self.plain(literal.base())?,
+        Node::Plain(literal) if literal.is_unit() && !literal.is_nullish() => {
+          match (self.fresh.contains(&ty), self.regular.contains(&ty)) {
+            (false, true) => ty,
+            // TypeScript has two types for such a literal, but the replay has only one.
+            (true, true) => return None,
+            _ => self.plain(literal.base())?,
+          }
+        }
         _ => ty,
       });
     }
@@ -628,7 +667,8 @@ impl Replay {
   }
 }
 
-fn without_pairs(
+/// The types without the ones that matched each other.
+pub(super) fn without_pairs(
   mut sources: Vec<NodeId>,
   mut targets: Vec<NodeId>,
   pairs: &[(NodeId, NodeId)],

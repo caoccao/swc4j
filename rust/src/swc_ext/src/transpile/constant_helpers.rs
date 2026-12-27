@@ -37,46 +37,51 @@ use swc_ecma_utils::{DropSpan, ExprFactory};
 use swc_ecma_visit::{VisitMut, VisitMutWith, noop_visit_mut_type};
 
 use super::names::{reserve, reserve_from};
+use super::optional_chains::CallVariable;
 
 /// The variables and functions of the file `enum_constants.js`.
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
   "_addEnums",
-  "_call",
-  "_called",
+  "_bases",
   "_constants",
   "_enumOf",
   "_enumOfKey",
+  "_extend",
   "_hold",
   "_inheritEnums",
   "_isMissing",
+  "_isMissingCall",
   "_isMissingMethod",
   "_isSkipped",
   "_keepEnums",
-  "_key",
   "_link",
   "_methodOf",
   "_none",
   "_start",
   "_take",
+  "_takeBase",
 ];
 
 /// The functions and what they need, except for `_constants`.
-const NEEDED: [(&str, &str); 8] = [
+const NEEDED: [(&str, &str); 10] = [
   ("_enumOf", "_enumOfKey"),
+  ("_extend", "_bases"),
   ("_hold", "_link"),
   ("_inheritEnums", "_addEnums"),
+  ("_inheritEnums", "_takeBase"),
+  ("_isMissingMethod", "_isMissingCall"),
   ("_keepEnums", "_addEnums"),
   ("_keepEnums", "_inheritEnums"),
-  ("_start", "_call"),
   ("_start", "_link"),
   ("_take", "_link"),
 ];
 
-/// The variable for the value of a base class.
-const BASE: &str = "_base";
-
 /// The variable of a script.
 const SCRIPT: &str = "_script";
+
+/// The variable of all scripts for the table, in the code of the functions and in the output. Another version of the table
+/// needs another name.
+const SHARED: (&str, &str) = ("_shared", "_constants_shared_3");
 
 /// The property for the values that several places of a script use.
 const VALUES: &str = "values";
@@ -93,13 +98,23 @@ static CODE: LazyLock<Vec<Stmt>> = LazyLock::new(|| {
 
 /// The names of the functions in one file, and the ones that its code uses.
 pub(super) struct ConstantHelpers {
-  /// The variables of a module for the values of base classes.
-  bases: Vec<Ident>,
-  /// The number after the last one of these variables.
-  next_base: usize,
+  /// The name of the function or of the variable that tells whether an optional call runs.
+  pub call: Atom,
+  /// The place for the variable in the current code.
+  pub call_variable: CallVariable,
+  /// Whether the body of the current function needs the variable.
+  pub has_function_call: bool,
+  /// Whether code outside of functions needs it.
+  has_global_call: bool,
+  /// The name of the parameter for the key of an optional call.
+  pub key: Atom,
+  /// The number of the last class with a base class that is not known.
+  last_place: usize,
   names: HashMap<&'static str, Atom>,
   /// The variable of a script.
   script: Option<Atom>,
+  /// The name of the parameter for the object of an optional call.
+  pub target: Atom,
   used: HashSet<&'static str>,
   /// The values that several places of a script use.
   values: Vec<Expr>,
@@ -120,14 +135,19 @@ impl ConstantHelpers {
     let script = script.map(|text| reserve(names, &format!("_constants_{:016x}", hash(text))));
     let own_names = match &script {
       // The code of the functions is in a function of its own.
-      Some(name) => HashMap::from([(SCRIPT, name.clone())]),
+      Some(name) => HashMap::from([(SCRIPT, name.clone()), (SHARED.0, SHARED.1.into())]),
       None => NAMES.iter().map(|name| (*name, reserve(names, name))).collect(),
     };
     Self {
-      bases: vec![],
+      call: reserve(names, "_call"),
+      call_variable: CallVariable::Global,
+      has_function_call: false,
+      has_global_call: false,
+      key: reserve(names, "_key"),
+      last_place: 0,
       names: own_names,
-      next_base: 0,
       script,
+      target: reserve(names, "_target"),
       used: HashSet::new(),
       values: vec![],
     }
@@ -148,16 +168,23 @@ impl ConstantHelpers {
     }
   }
 
-  /// A variable for the value of a base class, which the code of the class can read later.
-  pub fn base(&mut self, names: &mut HashSet<Atom>) -> Expr {
-    if let Some(script) = &self.script {
-      let name = format!("{BASE}{}", self.next_base);
-      self.next_base += 1;
-      return ident(script).make_member(IdentName::new(name.into(), DUMMY_SP)).into();
+  /// The number of a class with a base class that is not known.
+  pub fn next_place(&mut self) -> Expr {
+    self.last_place += 1;
+    Number::from(self.last_place).into()
+  }
+
+  /// The variable for optional calls in code that is in no function.
+  pub fn global_call(&mut self) -> Expr {
+    match &self.script {
+      Some(script) => ident(script)
+        .make_member(IdentName::new(self.call.clone(), DUMMY_SP))
+        .into(),
+      None => {
+        self.has_global_call = true;
+        ident(&self.call).into()
+      }
     }
-    let name = ident(&reserve_from(names, BASE, &mut self.next_base));
-    self.bases.push(name.clone());
-    name.into()
   }
 
   /// The expressions for the values that several places use, and the declarations of these values.
@@ -184,42 +211,47 @@ impl ConstantHelpers {
   pub fn declarations(&mut self) -> Vec<ModuleItem> {
     let is_script = self.script.is_some();
     let mut functions = vec![];
-    if !self.bases.is_empty() {
-      let decls = std::mem::take(&mut self.bases).into_iter().map(|name| VarDeclarator {
-        span: DUMMY_SP,
-        name: name.into(),
-        init: None,
-        definite: false,
-      });
-      let decl = VarDecl {
-        decls: decls.collect(),
-        ..Default::default()
-      };
-      functions.push(Stmt::Decl(decl.into()));
+    if self.has_global_call {
+      functions.push(call_variable(&self.call));
     }
-    let mut wrapper = None;
+    let mut wrapper = vec![];
     for stmt in CODE.iter() {
       match stmt {
-        Stmt::Block(block) => wrapper = block.stmts.first().filter(|_| is_script).cloned(),
+        Stmt::Block(block) if is_script => wrapper = block.stmts.clone(),
+        Stmt::Block(_) => {}
         _ if is_script || declared_name(stmt).is_none_or(|name| self.is_needed(name)) => functions.push(stmt.clone()),
         _ => {}
       }
     }
-    let mut stmts = match wrapper {
-      Some(mut wrapper) => {
-        wrapper.visit_mut_with(&mut Functions(functions));
-        vec![wrapper]
-      }
-      None => functions,
+    let mut stmts = if is_script {
+      wrapper.visit_mut_with(&mut Functions(functions));
+      wrapper
+    } else {
+      functions
     };
     stmts.visit_mut_with(&mut FileNames(self));
     stmts.into_iter().map(ModuleItem::from).collect()
   }
 
   fn is_needed(&self, name: &str) -> bool {
-    let is_part = |(function, part): &(&str, &str)| *part == name && self.used.contains(function);
+    let is_part = |(function, part): &(&str, &str)| *part == name && self.is_needed(function);
     name == "_constants" || self.used.contains(name) || NEEDED.iter().any(is_part)
   }
+}
+
+/// The declaration of the variable that tells whether an optional call runs.
+pub(super) fn call_variable(name: &Atom) -> Stmt {
+  let variable = VarDeclarator {
+    span: DUMMY_SP,
+    name: ident(name).into(),
+    init: None,
+    definite: false,
+  };
+  let decl = VarDecl {
+    decls: vec![variable],
+    ..Default::default()
+  };
+  Stmt::Decl(decl.into())
 }
 
 /// The name of a function or of a variable.
