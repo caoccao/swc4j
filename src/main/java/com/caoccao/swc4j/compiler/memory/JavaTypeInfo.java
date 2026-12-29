@@ -14,18 +14,17 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.memory;
 
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.utils.ClassResolver;
-import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Stores metadata about an imported Java type (class, interface, or enum).
@@ -52,6 +51,10 @@ public final class JavaTypeInfo {
     private final Map<String, FieldInfo> fields;
     private final String internalName;
     private final Map<String, List<MethodInfo>> methods;
+    /**
+     * The methods of an interface that a class does not need to implement.
+     */
+    private final Set<MethodInfo> optionalMethods = new HashSet<>();
     private final String packageName;
     private final List<JavaTypeInfo> parentTypeInfos;
     private final JavaType type;
@@ -61,6 +64,10 @@ public final class JavaTypeInfo {
      */
     private ClassResolver classResolver;
     private boolean declaredInTypeScript;
+    /**
+     * False if the type can only be used in its own namespace.
+     */
+    private boolean exported = true;
 
     /**
      * Constructs a JavaTypeInfo for a class type.
@@ -86,10 +93,10 @@ public final class JavaTypeInfo {
         this.packageName = packageName;
         this.internalName = internalName;
         this.type = type;
-        this.methods = new HashMap<>();
-        this.fields = new HashMap<>();
+        this.methods = new LinkedHashMap<>();
+        this.fields = new LinkedHashMap<>();
         this.parentTypeInfos = new ArrayList<>();
-        this.enumValues = new HashMap<>();
+        this.enumValues = new LinkedHashMap<>();
         this.classResolver = new ClassResolver(null);
     }
 
@@ -111,6 +118,15 @@ public final class JavaTypeInfo {
      */
     public void addMethod(String methodName, MethodInfo methodInfo) {
         methods.computeIfAbsent(methodName, k -> new ArrayList<>()).add(methodInfo);
+    }
+
+    /**
+     * Mark a method of an interface as optional.
+     *
+     * @param methodInfo the method
+     */
+    public void addOptionalMethod(MethodInfo methodInfo) {
+        optionalMethods.add(methodInfo);
     }
 
     /**
@@ -167,49 +183,6 @@ public final class JavaTypeInfo {
      */
     public String getInternalName() {
         return internalName;
-    }
-
-    /**
-     * Gets the best matching method for the given method name and argument types.
-     * Uses a scoring system to evaluate all candidates and returns the one with the highest score.
-     *
-     * @param methodName the method name
-     * @param argTypes   the argument types (JVM descriptors like "I", "D", "Ljava/lang/String;")
-     * @return the best matching method, or null if not found
-     */
-    public MethodInfo getMethod(String methodName, List<String> argTypes) {
-        List<MethodInfo> overloads = methods.get(methodName);
-        if (overloads == null || overloads.isEmpty()) {
-            return null;
-        }
-
-        MethodInfo bestMethod = null;
-        double bestScore = -1.0;
-
-        // Evaluate all candidates and pick the one with the highest score
-        for (MethodInfo method : overloads) {
-            double score = scoreMethod(method, argTypes);
-            if (score > bestScore) {
-                bestScore = score;
-                bestMethod = method;
-            }
-        }
-
-        // Only return if the score is positive (some match was found)
-        return bestScore > 0.0 ? bestMethod : null;
-    }
-
-    /**
-     * Gets the first method with the given name.
-     * This is a fallback when exact type information is not available.
-     * Prefer using {@code getMethod(String, List<String>)} for proper overload resolution.
-     *
-     * @param methodName the method name
-     * @return the first method, or null if not found
-     */
-    public MethodInfo getMethod(String methodName) {
-        List<MethodInfo> overloads = methods.get(methodName);
-        return overloads != null && !overloads.isEmpty() ? overloads.get(0) : null;
     }
 
     /**
@@ -342,6 +315,15 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Check if the type can be used outside of its namespace.
+     *
+     * @return true if it can be used
+     */
+    public boolean isExported() {
+        return exported;
+    }
+
+    /**
      * Checks if this type is an interface.
      *
      * @return true if this is an interface type
@@ -351,69 +333,13 @@ public final class JavaTypeInfo {
     }
 
     /**
-     * Scores a method based on how well the argument types match the parameter types.
-     * Returns a normalized score from 0.0 to 1.0.
-     * Higher scores indicate better matches.
+     * Tell if a class does not need to implement a method of the interface.
      *
-     * @param method   the method to score
-     * @param argTypes the argument types
-     * @return normalized score from 0.0 to 1.0
+     * @param methodInfo the method
+     * @return true if the method belongs to an optional member
      */
-    private double scoreMethod(MethodInfo method, List<String> argTypes) {
-        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(method.descriptor());
-
-        // Handle varargs methods
-        if (method.isVarArgs() && !paramTypes.isEmpty()) {
-            // For varargs, the last parameter is an array type
-            // We need at least (paramTypes.size() - 1) arguments
-            if (argTypes.size() < paramTypes.size() - 1) {
-                return 0.0; // Not enough arguments
-            }
-
-            // Score regular parameters
-            double totalScore = 0.0;
-            int regularParamCount = paramTypes.size() - 1;
-
-            for (int i = 0; i < regularParamCount; i++) {
-                totalScore += ScoreUtils.scoreDescriptorMatch(argTypes.get(i), paramTypes.get(i));
-            }
-
-            // Score varargs parameters
-            String varargType = paramTypes.get(paramTypes.size() - 1);
-            // Vararg type is an array, get the component type
-            String componentType = varargType.startsWith(ConstantJavaType.ARRAY_PREFIX) ? varargType.substring(1) : varargType;
-
-            for (int i = regularParamCount; i < argTypes.size(); i++) {
-                // Varargs match gets a slightly lower score (0.95 * actual score)
-                totalScore += 0.95 * ScoreUtils.scoreDescriptorMatch(argTypes.get(i), componentType);
-            }
-
-            // Handle case with no arguments (all varargs)
-            if (argTypes.isEmpty()) {
-                return 0.95; // Slightly lower than exact match since it's varargs
-            }
-
-            // Average score across all parameters
-            return totalScore / argTypes.size();
-        } else {
-            // Regular method: must have exact argument count
-            if (argTypes.size() != paramTypes.size()) {
-                return 0.0;
-            }
-
-            // Handle methods with no parameters (perfect match)
-            if (argTypes.isEmpty()) {
-                return 1.0;
-            }
-
-            double totalScore = 0.0;
-            for (int i = 0; i < argTypes.size(); i++) {
-                totalScore += ScoreUtils.scoreDescriptorMatch(argTypes.get(i), paramTypes.get(i));
-            }
-
-            // Average score across all parameters
-            return totalScore / argTypes.size();
-        }
+    public boolean isOptionalMethod(MethodInfo methodInfo) {
+        return optionalMethods.contains(methodInfo);
     }
 
     /**
@@ -444,4 +370,12 @@ public final class JavaTypeInfo {
         enumValues.putAll(memberOrdinals);
     }
 
+    /**
+     * Set if the type can be used outside of its namespace.
+     *
+     * @param exported true if it can be used
+     */
+    public void setExported(boolean exported) {
+        this.exported = exported;
+    }
 }

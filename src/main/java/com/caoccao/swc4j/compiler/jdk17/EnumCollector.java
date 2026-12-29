@@ -17,18 +17,17 @@
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstDecl;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstModuleItem;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsEnumMemberId;
-import com.caoccao.swc4j.ast.module.Swc4jAstExportDecl;
-import com.caoccao.swc4j.ast.module.Swc4jAstTsModuleBlock;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstTsModuleDecl;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsEnumMember;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.memory.FieldInfo;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.LinkedHashMap;
@@ -50,6 +49,12 @@ public final class EnumCollector {
         this.compiler = compiler;
     }
 
+    private static void addMethod(
+            JavaTypeInfo typeInfo, String name, String paramDescriptor, String returnDescriptor, boolean isStatic) {
+        typeInfo.addMethod(name, new MethodInfo(
+                name, "(" + paramDescriptor + ")" + returnDescriptor, returnDescriptor, isStatic, false));
+    }
+
     /**
      * Converts a TypeScript enum member name to the Java enum constant naming convention.
      * <p>
@@ -63,74 +68,16 @@ public final class EnumCollector {
     }
 
     /**
-     * Collects enum declarations from module items and registers them in the enum registry.
+     * Collect an enum with its members and its methods.
      *
-     * @param items          the list of module items to process
-     * @param currentPackage the current package context
-     * @throws Swc4jByteCodeCompilerException if collection fails
+     * @param declaration the declaration
+     * @param enumDecl    the enum
+     * @throws Swc4jByteCodeCompilerException if two members have the same Java name
      */
-    public void collectFromModuleItems(List<ISwc4jAstModuleItem> items, String currentPackage)
+    public void collect(DeclarationCollector.Declaration declaration, Swc4jAstTsEnumDecl enumDecl)
             throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstModuleItem item : items) {
-            if (item instanceof Swc4jAstTsModuleDecl moduleDecl) {
-                String moduleName = getModuleName(moduleDecl);
-                String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                if (moduleDecl.getBody().isPresent() && moduleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                    collectFromModuleItems(block.getBody(), newPackage);
-                }
-            } else if (item instanceof Swc4jAstExportDecl exportDecl) {
-                ISwc4jAstDecl decl = exportDecl.getDecl();
-                if (decl instanceof Swc4jAstTsEnumDecl enumDecl) {
-                    processEnumDecl(enumDecl, currentPackage);
-                } else if (decl instanceof Swc4jAstTsModuleDecl tsModuleDecl) {
-                    String moduleName = getModuleName(tsModuleDecl);
-                    String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                    if (tsModuleDecl.getBody().isPresent() && tsModuleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                        collectFromModuleItems(block.getBody(), newPackage);
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Collects enum declarations from statements and registers them in the enum registry.
-     *
-     * @param stmts          the list of statements to process
-     * @param currentPackage the current package context
-     * @throws Swc4jByteCodeCompilerException if collection fails
-     */
-    public void collectFromStmts(List<ISwc4jAstStmt> stmts, String currentPackage)
-            throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstStmt stmt : stmts) {
-            if (stmt instanceof Swc4jAstTsEnumDecl enumDecl) {
-                processEnumDecl(enumDecl, currentPackage);
-            } else if (stmt instanceof Swc4jAstTsModuleDecl moduleDecl) {
-                String moduleName = getModuleName(moduleDecl);
-                String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                if (moduleDecl.getBody().isPresent() && moduleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                    collectFromModuleItems(block.getBody(), newPackage);
-                }
-            }
-        }
-    }
-
-    private String getModuleName(Swc4jAstTsModuleDecl moduleDecl) {
-        return moduleDecl.getId().toString();
-    }
-
-    private void processEnumDecl(Swc4jAstTsEnumDecl enumDecl, String currentPackage)
-            throws Swc4jByteCodeCompilerException {
-        if (enumDecl.isDeclare()) {
-            return; // Skip ambient declarations
-        }
-
         String enumName = enumDecl.getId().getSym();
-        String qualifiedName = currentPackage.isEmpty() ? enumName : currentPackage + "." + enumName;
-
+        String qualifiedName = declaration.getQualifiedName(enumName);
         List<Swc4jAstTsEnumMember> members = enumDecl.getMembers();
         Map<String, Integer> memberOrdinals = new LinkedHashMap<>();
 
@@ -169,7 +116,18 @@ public final class EnumCollector {
 
         // Register the simple name as an alias in the scoped type registry
         // This allows the enum to be referenced by its simple name within its declaration scope
-        compiler.getMemory().getScopedTypeAliasRegistry().registerAlias(enumName, qualifiedName);
+        enumTypeInfo.setExported(declaration.isExported());
+        enumTypeInfo.addParentTypeInfo(new JavaTypeInfo("Enum", "java.lang", ConstantJavaType.JAVA_LANG_ENUM));
+        boolean isStringEnum = !members.isEmpty() && members.get(0).getInit()
+                .map(init -> AstUtils.stripParentheses(init) instanceof Swc4jAstStr).orElse(false);
+        String valueDescriptor = isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
+        addMethod(enumTypeInfo, "fromValue", valueDescriptor, enumDescriptor, true);
+        addMethod(enumTypeInfo, ConstantJavaMethod.METHOD_GET_VALUE, "", valueDescriptor, false);
+        addMethod(enumTypeInfo, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaType.LJAVA_LANG_STRING, enumDescriptor, true);
+        addMethod(enumTypeInfo, ConstantJavaMethod.METHOD_VALUES, "", ConstantJavaType.ARRAY_PREFIX + enumDescriptor, true);
+        if (declaration.isExported()) {
+            compiler.getMemory().getScopedTypeAliasRegistry().registerAlias(enumName, qualifiedName);
+        }
+        compiler.getMemory().getScopedTypeAliasRegistry().registerAlias(qualifiedName, qualifiedName);
     }
-
 }

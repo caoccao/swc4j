@@ -16,31 +16,46 @@
 
 package com.caoccao.swc4j.compiler.asm;
 
-
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.IntFunction;
 
 /**
  * Helper class to build method bytecode.
  */
 public class CodeBuilder {
     /**
-     * The minimum operand stack depth reserved for every generated method.
-     * <p>
-     * It keeps a margin for opcodes that the stack map data flow analysis may not model.
+     * The type of null, which has no descriptor.
      */
-    public static final int MIN_MAX_STACK = 10;
-    private final List<Byte> code = new ArrayList<>(4096);
+    public static final String TYPE_NULL = "null";
+    private final ByteList code = new ByteList(4096);
     private final List<ClassWriter.ExceptionTableEntry> exceptionTable = new ArrayList<>();
     private final List<ClassWriter.LineNumberEntry> lineNumbers = new ArrayList<>(1024);
+    /**
+     * Offsets of branches that do not fit into the two bytes of the instruction, by the position of these
+     * two bytes. {@link CodeLayout} replaces such a branch with a longer one.
+     */
+    private final Map<Integer, Integer> farOffsets = new HashMap<>();
+    private final OperandTracker operandTracker;
     private int currentLine = -1;
-    private int lastPopPosition = -1;
-    private int lastTerminalPosition = -1;
 
     /**
-     * Constructs a new CodeBuilder.
+     * Constructs a new CodeBuilder for code whose stack is known to its generator.
      */
     public CodeBuilder() {
+        operandTracker = null;
+    }
+
+    /**
+     * Constructs a new CodeBuilder that follows the operand stack.
+     *
+     * @param constantPool the constant pool of the class
+     * @param localTypes   the descriptors of the local variables by their slot, null for an unknown slot
+     */
+    public CodeBuilder(ClassWriter.ConstantPool constantPool, IntFunction<String> localTypes) {
+        operandTracker = new OperandTracker(code, farOffsets, constantPool, localTypes);
     }
 
     /**
@@ -115,25 +130,11 @@ public class CodeBuilder {
     }
 
     /**
-     * Append bytes from another code segment.
-     *
-     * @param bytes the bytes to append
-     * @return this CodeBuilder
-     */
-    public CodeBuilder append(byte[] bytes) {
-        for (byte b : bytes) {
-            code.add(b);
-        }
-        return this;
-    }
-
-    /**
      * Returns object reference from method (areturn).
      *
      * @return this CodeBuilder
      */
     public CodeBuilder areturn() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xB0)); // areturn
         return this;
     }
@@ -175,7 +176,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder athrow() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xBF)); // athrow
         return this;
     }
@@ -201,6 +201,17 @@ public class CodeBuilder {
     }
 
     /**
+     * Start an exception handler, whose stack holds the exception only.
+     *
+     * @param exceptionDescriptor the descriptor of the exception
+     */
+    public void beginHandler(String exceptionDescriptor) {
+        if (operandTracker != null) {
+            operandTracker.enterHandler(exceptionDescriptor);
+        }
+    }
+
+    /**
      * Pushes byte value onto stack (bipush).
      *
      * @param value the byte value (-128 to 127)
@@ -213,6 +224,39 @@ public class CodeBuilder {
         code.add((byte) (0x10)); // bipush
         code.add((byte) (value));
         return this;
+    }
+
+    /**
+     * Get the final code of a method. Instructions that cannot be reached are dropped.
+     *
+     * @param isStatic       true if the method has no receiver
+     * @param className      the internal name of the class
+     * @param methodName     the name of the method
+     * @param descriptor     the descriptor of the method
+     * @param maxLocals      the number of slots of the local variables if it is larger than the number of the used ones
+     * @param constantPool   the constant pool of the class
+     * @param classHierarchy the class hierarchy
+     * @return the code, which must not run over its end
+     */
+    public MethodCode build(
+            boolean isStatic,
+            String className,
+            String methodName,
+            String descriptor,
+            int maxLocals,
+            ClassWriter.ConstantPool constantPool,
+            ClassHierarchy classHierarchy) {
+        CodeLayout.Result layout = new CodeLayout(code, farOffsets, exceptionTable, constantPool).layOut(lineNumbers);
+        Frame initialFrame = StackMapProcessor.createInitialFrame(isStatic, className, methodName, descriptor);
+        StackMapProcessor stackMapProcessor = new StackMapProcessor(
+                layout.code(), initialFrame, layout.exceptionTable(), constantPool, classHierarchy);
+        return new MethodCode(
+                layout.code().toByteArray(),
+                stackMapProcessor.getMaxStack(),
+                Math.max(maxLocals, stackMapProcessor.getMaxLocals()),
+                stackMapProcessor.getStackMapTable(),
+                layout.exceptionTable(),
+                layout.lineNumbers());
     }
 
     /**
@@ -246,26 +290,6 @@ public class CodeBuilder {
         code.add((byte) (classRefIndex >> 8)); // high byte
         code.add((byte) (classRefIndex & 0xFF)); // low byte
         return this;
-    }
-
-    /**
-     * Computes the maximum operand stack depth required by the emitted bytecode.
-     * <p>
-     * The depth is derived from the same data flow analysis that computes the stack map frames,
-     * so it stays in sync with what the verifier sees. The result is never lower than
-     * {@link #MIN_MAX_STACK}, which keeps a small margin for opcodes the analysis may not model.
-     *
-     * @param maxLocals    the maximum number of local variables
-     * @param isStatic     whether the method is static
-     * @param className    the class name for 'this' reference type
-     * @param descriptor   the method descriptor
-     * @param constantPool the constant pool for resolving types
-     * @return the maximum operand stack depth in JVM slots
-     */
-    public int computeMaxStack(int maxLocals, boolean isStatic, String className, String descriptor, ClassWriter.ConstantPool constantPool) {
-        byte[] bytecode = toByteArray();
-        StackMapProcessor generator = new StackMapProcessor(bytecode, maxLocals, isStatic, className, descriptor, constantPool, exceptionTable);
-        return Math.max(MIN_MAX_STACK, generator.computeMaxStack());
     }
 
     /**
@@ -329,6 +353,16 @@ public class CodeBuilder {
     }
 
     /**
+     * Compares two doubles and pushes 1 if one of them is NaN.
+     *
+     * @return this CodeBuilder instance for method chaining
+     */
+    public CodeBuilder dcmpg() {
+        code.add((byte) (0x98)); // dcmpg
+        return this;
+    }
+
+    /**
      * Compares double (dcmpl).
      *
      * @return this CodeBuilder
@@ -363,6 +397,23 @@ public class CodeBuilder {
     public CodeBuilder ddiv() {
         code.add((byte) (0x6F)); // ddiv
         return this;
+    }
+
+    /**
+     * Pop values from the operand stack until it has a depth again.
+     *
+     * @param depth the depth, see {@link #getStackDepth()}
+     */
+    public void discardTo(int depth) {
+        List<VerificationType> stack = operandTracker.getStack();
+        while (stack.size() > depth) {
+            if (stack.get(stack.size() - 1).isCategory2()) {
+                pop2();
+            } else {
+                pop();
+            }
+            stack = operandTracker.getStack();
+        }
     }
 
     /**
@@ -418,7 +469,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder dreturn() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xAF)); // dreturn
         return this;
     }
@@ -511,17 +561,6 @@ public class CodeBuilder {
     }
 
     /**
-     * Emit a raw byte (for placeholders).
-     *
-     * @param value the byte value
-     * @return this CodeBuilder
-     */
-    public CodeBuilder emitByte(int value) {
-        code.add((byte) value);
-        return this;
-    }
-
-    /**
      * Emits a local variable instruction, using the wide form when the index does not fit a byte.
      *
      * @param opcode the opcode of the instruction
@@ -595,6 +634,16 @@ public class CodeBuilder {
      */
     public CodeBuilder fastore() {
         code.add((byte) (0x51)); // fastore
+        return this;
+    }
+
+    /**
+     * Compares two floats and pushes 1 if one of them is NaN.
+     *
+     * @return this CodeBuilder instance for method chaining
+     */
+    public CodeBuilder fcmpg() {
+        code.add((byte) (0x96)); // fcmpg
         return this;
     }
 
@@ -694,7 +743,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder freturn() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xAE)); // freturn
         return this;
     }
@@ -731,41 +779,6 @@ public class CodeBuilder {
     }
 
     /**
-     * Generates StackMapTable entries for methods with branch instructions.
-     * Uses bytecode analysis to compute verification frames.
-     *
-     * @param maxLocals    the maximum number of local variables
-     * @param isStatic     whether the method is static
-     * @param className    the class name for 'this' reference type
-     * @param descriptor   the method descriptor
-     * @param constantPool the constant pool for resolving types
-     * @return list of stack map entries, or null if not needed
-     */
-    public List<ClassWriter.StackMapEntry> generateStackMapTable(int maxLocals, boolean isStatic, String className, String descriptor, ClassWriter.ConstantPool constantPool) {
-        byte[] bytecode = toByteArray();
-        StackMapProcessor generator = new StackMapProcessor(bytecode, maxLocals, isStatic, className, descriptor, constantPool, exceptionTable);
-        return generator.generate();
-    }
-
-    /**
-     * Get a copy of bytes from start (inclusive) to end (exclusive).
-     *
-     * @param start start offset
-     * @param end   end offset
-     * @return byte array
-     */
-    public byte[] getBytes(int start, int end) {
-        if (start < 0 || end > code.size() || start > end) {
-            throw new IllegalArgumentException("Invalid range: " + start + " to " + end);
-        }
-        byte[] bytes = new byte[end - start];
-        for (int i = 0; i < bytes.length; i++) {
-            bytes[i] = code.get(start + i);
-        }
-        return bytes;
-    }
-
-    /**
      * Gets the current bytecode offset.
      *
      * @return the current offset
@@ -775,30 +788,35 @@ public class CodeBuilder {
     }
 
     /**
-     * Get the exception table entries for this code builder.
-     *
-     * @return the list of exception table entries
-     */
-    public List<ClassWriter.ExceptionTableEntry> getExceptionTable() {
-        return exceptionTable;
-    }
-
-    /**
-     * Gets the line number table entries.
-     *
-     * @return the list of line number entries
-     */
-    public List<ClassWriter.LineNumberEntry> getLineNumbers() {
-        return lineNumbers;
-    }
-
-    /**
      * Gets the current bytecode offset.
      *
      * @return the current offset
      */
     public int getOffset() {
         return code.size();
+    }
+
+    /**
+     * Get the number of values on the operand stack. A long or a double is one value.
+     *
+     * @return the number of values
+     */
+    public int getStackDepth() {
+        return operandTracker.getStack().size();
+    }
+
+    /**
+     * Get the type of the value at the top of the operand stack.
+     *
+     * @return the descriptor, {@link #TYPE_NULL} for null, or null if the stack is empty or not followed
+     */
+    public String getTopType() {
+        List<VerificationType> stack = operandTracker == null ? List.of() : operandTracker.getStack();
+        if (stack.isEmpty()) {
+            return null;
+        }
+        VerificationType type = stack.get(stack.size() - 1);
+        return type == VerificationType.NULL ? TYPE_NULL : type.toDescriptor();
     }
 
     /**
@@ -833,7 +851,7 @@ public class CodeBuilder {
      */
     public CodeBuilder gotoLabel(int offset) {
         code.add((byte) (0xA7)); // goto
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -846,7 +864,7 @@ public class CodeBuilder {
     public CodeBuilder goto_(int targetOffset) {
         int gotoOffset = getOffset(); // save offset before adding opcode
         code.add((byte) (0xA7)); // goto
-        writeShort(targetOffset - gotoOffset); // calculate offset from goto opcode position
+        writeBranchOffset(targetOffset - gotoOffset); // calculate offset from goto opcode position
         return this;
     }
 
@@ -1018,7 +1036,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_acmpeq(int offset) {
         code.add((byte) (0xA5)); // if_acmpeq
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1030,7 +1048,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_acmpne(int offset) {
         code.add((byte) (0xA6)); // if_acmpne
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1042,7 +1060,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmpeq(int offset) {
         code.add((byte) (0x9F)); // if_icmpeq
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1054,7 +1072,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmpge(int offset) {
         code.add((byte) (0xA2)); // if_icmpge
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1066,7 +1084,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmpgt(int offset) {
         code.add((byte) (0xA3)); // if_icmpgt
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1078,7 +1096,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmple(int offset) {
         code.add((byte) (0xA4)); // if_icmple
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1090,7 +1108,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmplt(int offset) {
         code.add((byte) (0xA1)); // if_icmplt
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1102,7 +1120,7 @@ public class CodeBuilder {
      */
     public CodeBuilder if_icmpne(int offset) {
         code.add((byte) (0xA0)); // if_icmpne
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1114,7 +1132,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifeq(int offset) {
         code.add((byte) (0x99)); // ifeq
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1126,7 +1144,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifge(int offset) {
         code.add((byte) (0x9C)); // ifge
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1138,7 +1156,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifgt(int offset) {
         code.add((byte) (0x9D)); // ifgt
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1150,7 +1168,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifle(int offset) {
         code.add((byte) (0x9E)); // ifle
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1162,7 +1180,7 @@ public class CodeBuilder {
      */
     public CodeBuilder iflt(int offset) {
         code.add((byte) (0x9B)); // iflt
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1174,7 +1192,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifne(int offset) {
         code.add((byte) (0x9A)); // ifne
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1186,7 +1204,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifnonnull(int offset) {
         code.add((byte) (0xC7)); // ifnonnull
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1198,7 +1216,7 @@ public class CodeBuilder {
      */
     public CodeBuilder ifnull(int offset) {
         code.add((byte) (0xC6)); // ifnull
-        writeShort(offset);
+        writeBranchOffset(offset);
         return this;
     }
 
@@ -1356,30 +1374,27 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder ireturn() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xAC)); // ireturn
         return this;
     }
 
     /**
-     * Checks if the last instruction emitted was a pop or pop2.
+     * Check if the execution of the method can run over the end of the code.
      *
-     * @return true if the most recently emitted instruction was pop or pop2
+     * @param constantPool the constant pool of the class
+     * @return true if a return is missing
      */
-    public boolean isLastInstructionPop() {
-        return !code.isEmpty() && lastPopPosition == code.size() - 1;
+    public boolean isEndReachable(ClassWriter.ConstantPool constantPool) {
+        return new CodeLayout(code, farOffsets, exceptionTable, constantPool).isEndReachable();
     }
 
     /**
-     * Checks if the last instruction emitted was a return or an athrow.
-     * <p>
-     * The position is tracked rather than derived from the last byte, which may well be the operand
-     * of another instruction that happens to have the value of a return opcode.
+     * Check if the next instruction can be reached from the instructions that are emitted so far.
      *
-     * @return true if the most recently emitted instruction ends the method
+     * @return false after a return, a throw or an unconditional jump, unless a branch leads to this place
      */
-    public boolean isLastInstructionTerminal() {
-        return !code.isEmpty() && lastTerminalPosition == code.size() - 1;
+    public boolean isReachable() {
+        return operandTracker == null || operandTracker.isReachable();
     }
 
     /**
@@ -1631,38 +1646,22 @@ public class CodeBuilder {
     }
 
     /**
-     * lookupswitch instruction for sparse case values.
+     * Emit a lookupswitch instruction. Its targets are set with {@link #patchSwitch(int, int, int)}.
      *
-     * @param defaultOffset offset to default label
-     * @param matchOffsets  array of [key, offset] pairs, must be sorted by key
-     * @return this CodeBuilder
+     * @param keys the keys in ascending order
+     * @return the offset of the instruction
      */
-    public CodeBuilder lookupswitch(int defaultOffset, int[][] matchOffsets) {
-        int lookupSwitchStart = code.size();
-        code.add((byte) (0xAB)); // lookupswitch opcode
-
-        // Add padding to align to 4-byte boundary
-        int padding = (4 - ((lookupSwitchStart + 1) % 4)) % 4;
-        for (int i = 0; i < padding; i++) {
-            code.add((byte) 0);
+    public int lookupswitch(int[] keys) {
+        int switchPc = code.size();
+        code.add((byte) 0xAB); // lookupswitch
+        writeSwitchPadding();
+        writeInt(0); // the default offset
+        writeInt(keys.length);
+        for (int key : keys) {
+            writeInt(key);
+            writeInt(0);
         }
-
-        // Write default offset
-        writeInt(defaultOffset - lookupSwitchStart);
-
-        // Write npairs
-        writeInt(matchOffsets.length);
-
-        // Write match-offset pairs (must be sorted by match value)
-        for (int[] pair : matchOffsets) {
-            if (pair.length != 2) {
-                throw new IllegalArgumentException("Each match-offset pair must have exactly 2 elements");
-            }
-            writeInt(pair[0]); // match value (key)
-            writeInt(pair[1] - lookupSwitchStart); // offset
-        }
-
-        return this;
+        return switchPc;
     }
 
     /**
@@ -1691,7 +1690,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder lreturn() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xAD)); // lreturn
         return this;
     }
@@ -1792,24 +1790,6 @@ public class CodeBuilder {
     }
 
     /**
-     * Patches a sequence of bytes at the specified position.
-     * This is used for complex instructions like switch that need
-     * to be rewritten after target offsets are known.
-     *
-     * @param position the byte position where patching starts
-     * @param bytes    the bytes to write
-     */
-    public void patchBytes(int position, byte[] bytes) {
-        if (position < 0 || position + bytes.length > code.size()) {
-            throw new IllegalArgumentException(
-                    "Patch position out of bounds: " + position + " + " + bytes.length + " > " + code.size());
-        }
-        for (int i = 0; i < bytes.length; i++) {
-            code.set(position + i, bytes[i]);
-        }
-    }
-
-    /**
      * Patches a 32-bit signed offset at the specified position.
      * This is used for wide branching instructions like goto_w.
      *
@@ -1820,10 +1800,10 @@ public class CodeBuilder {
         if (position < 0 || position + 3 >= code.size()) {
             throw new IllegalArgumentException("Invalid position: " + position);
         }
-        code.set(position, (byte) ((offset >> 24) & 0xFF));
-        code.set(position + 1, (byte) ((offset >> 16) & 0xFF));
-        code.set(position + 2, (byte) ((offset >> 8) & 0xFF));
-        code.set(position + 3, (byte) (offset & 0xFF));
+        setInt(position, offset);
+        if (operandTracker != null) {
+            operandTracker.setTarget(position - 1, position - 1 + offset);
+        }
     }
 
     /**
@@ -1838,9 +1818,31 @@ public class CodeBuilder {
         if (position < 0 || position + 1 >= code.size()) {
             throw new IllegalArgumentException("Invalid position: " + position);
         }
-        // Write the 16-bit offset in big-endian format
-        code.set(position, (byte) ((offset >> 8) & 0xFF));
-        code.set(position + 1, (byte) (offset & 0xFF));
+        setBranchOffset(position, offset);
+        if (operandTracker != null) {
+            operandTracker.setTarget(position - 1, position - 1 + offset);
+        }
+    }
+
+    /**
+     * Patch one target of a switch instruction.
+     *
+     * @param switchPc the offset of the switch instruction
+     * @param entry    the index of the key of a lookupswitch or of the value of a tableswitch, -1 for the default
+     * @param target   the offset of the target
+     */
+    public void patchSwitch(int switchPc, int entry, int target) {
+        int data = InstructionReader.getSwitchData(switchPc);
+        int position;
+        if (entry < 0) {
+            position = data;
+        } else {
+            position = code.getUnsigned(switchPc) == 0xAA ? data + 12 + 4 * entry : data + 12 + 8 * entry;
+        }
+        setInt(position, target - switchPc);
+        if (operandTracker != null) {
+            operandTracker.setTarget(switchPc, target);
+        }
     }
 
     /**
@@ -1849,7 +1851,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder pop() {
-        lastPopPosition = code.size();
         code.add((byte) (0x57)); // pop
         return this;
     }
@@ -1860,7 +1861,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder pop2() {
-        lastPopPosition = code.size();
         code.add((byte) (0x58)); // pop2
         return this;
     }
@@ -1895,7 +1895,6 @@ public class CodeBuilder {
      * @return this CodeBuilder
      */
     public CodeBuilder returnVoid() {
-        lastTerminalPosition = code.size();
         code.add((byte) (0xB1)); // return
         return this;
     }
@@ -1918,6 +1917,23 @@ public class CodeBuilder {
     public CodeBuilder sastore() {
         code.add((byte) (0x56)); // sastore
         return this;
+    }
+
+    private void setBranchOffset(int position, int offset) {
+        code.set(position, (byte) (offset >> 8));
+        code.set(position + 1, (byte) offset);
+        if (offset == (short) offset) {
+            farOffsets.remove(position);
+        } else {
+            farOffsets.put(position, offset);
+        }
+    }
+
+    private void setInt(int position, int value) {
+        code.set(position, (byte) (value >> 24));
+        code.set(position + 1, (byte) (value >> 16));
+        code.set(position + 2, (byte) (value >> 8));
+        code.set(position + 3, (byte) value);
     }
 
     /**
@@ -1958,82 +1974,41 @@ public class CodeBuilder {
     }
 
     /**
-     * tableswitch instruction for dense case values.
+     * Emit a tableswitch instruction. Its targets are set with {@link #patchSwitch(int, int, int)}.
      *
-     * @param defaultOffset offset to default label
-     * @param low           minimum case value
-     * @param high          maximum case value
-     * @param jumpOffsets   array of jump offsets for each case from low to high
-     * @return this CodeBuilder
+     * @param low  the lowest value
+     * @param high the highest value
+     * @return the offset of the instruction
      */
-    public CodeBuilder tableswitch(int defaultOffset, int low, int high, int[] jumpOffsets) {
-        if (jumpOffsets.length != (high - low + 1)) {
-            throw new IllegalArgumentException(
-                    "jumpOffsets length must equal (high - low + 1): expected " +
-                            (high - low + 1) + " but got " + jumpOffsets.length);
-        }
-
-        int tableSwitchStart = code.size();
-        code.add((byte) (0xAA)); // tableswitch opcode
-
-        // Add padding to align to 4-byte boundary
-        int padding = (4 - ((tableSwitchStart + 1) % 4)) % 4;
-        for (int i = 0; i < padding; i++) {
-            code.add((byte) 0);
-        }
-
-        // Write default offset
-        writeInt(defaultOffset - tableSwitchStart);
-
-        // Write low and high
+    public int tableswitch(int low, int high) {
+        int switchPc = code.size();
+        code.add((byte) 0xAA); // tableswitch
+        writeSwitchPadding();
+        writeInt(0); // the default offset
         writeInt(low);
         writeInt(high);
-
-        // Write jump offsets
-        for (int offset : jumpOffsets) {
-            writeInt(offset - tableSwitchStart);
+        for (int i = low; i <= high; i++) {
+            writeInt(0);
         }
-
-        return this;
+        return switchPc;
     }
 
-    /**
-     * Converts the code to a byte array.
-     *
-     * @return the bytecode as a byte array
-     */
-    public byte[] toByteArray() {
-        byte[] bytes = new byte[code.size()];
-        for (int i = 0; i < code.size(); i++) {
-            bytes[i] = code.get(i);
-        }
-        return bytes;
-    }
-
-    /**
-     * Truncate the code to the specified offset.
-     * Warning: This discards all bytes after the offset.
-     *
-     * @param offset the offset to truncate to
-     */
-    public void truncate(int offset) {
-        if (offset < 0 || offset > code.size()) {
-            throw new IllegalArgumentException("Offset out of bounds: " + offset);
-        }
-        while (code.size() > offset) {
-            code.remove(code.size() - 1);
-        }
+    private void writeBranchOffset(int offset) {
+        writeShort(0);
+        setBranchOffset(code.size() - 2, offset);
     }
 
     private void writeInt(int value) {
-        code.add((byte) ((value >> 24) & 0xFF));
-        code.add((byte) ((value >> 16) & 0xFF));
-        code.add((byte) ((value >> 8) & 0xFF));
-        code.add((byte) (value & 0xFF));
+        code.addInt(value);
     }
 
     private void writeShort(int value) {
-        code.add((byte) ((value >> 8) & 0xFF));
-        code.add((byte) (value & 0xFF));
+        code.addShort(value);
+    }
+
+    private void writeSwitchPadding() {
+        while (code.size() % 4 != 0) {
+            code.add((byte) 0);
+        }
     }
 }

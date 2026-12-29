@@ -16,9 +16,12 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
 
@@ -34,17 +37,34 @@ public class CompilationContext {
     private final Stack<Boolean> captureThisOverrides;
     private final Map<String, CapturedVariable> capturedVariables;
     private final Stack<String> classStack;
+    private final Stack<CleanupScope> cleanupScopes;
     private final Stack<LoopLabelInfo> continueLabels;
     private final Map<String, GenericTypeInfo> genericTypeInfoMap;
-    private final Stack<Map<String, String>> inferredTypesScopes;
-    private final Set<Swc4jAstBlockStmt> inlineExecutingFinallyBlocks;
     private final LocalVariableTable localVariableTable;
-    private final Stack<Swc4jAstBlockStmt> pendingFinallyBlocks;
     private final Stack<String> pendingLabelNames;
+    /**
+     * The declarations of the variables that a nested function and another place share, because they are
+     * changed after their initialization.
+     */
+    private final Set<ISwc4jAst> sharedDeclarations;
+    /**
+     * Those of the shared variables that a nested function captures before their declaration.
+     */
+    private final Set<ISwc4jAst> earlyDeclarations;
     private final Stack<TypeParameterScope> typeParameterScopes;
-    private final IdentityHashMap<Swc4jAstBlockStmt, UsingResourceInfo> usingResourceMap;
     private int classExprCounter;
-    private int tempIdCounter;
+    /**
+     * The class that this and private names belong to inside of a lambda class.
+     */
+    private String lexicalClassInternalName;
+    /**
+     * True if the function returns undefined, but its interface wants an object.
+     */
+    private boolean returningUndefined;
+    /**
+     * True if there is no this, for example in a static method.
+     */
+    private boolean staticContext;
 
     /**
      * Constructs a new CompilationContext with empty state.
@@ -54,19 +74,62 @@ public class CompilationContext {
         capturedVariables = new HashMap<>();
         arrayElementTypes = new HashMap<>();
         classStack = new Stack<>();
+        cleanupScopes = new Stack<>();
         continueLabels = new Stack<>();
-        inlineExecutingFinallyBlocks = new HashSet<>();
-        pendingFinallyBlocks = new Stack<>();
         genericTypeInfoMap = new HashMap<>();
-        inferredTypesScopes = new Stack<>();
-        inferredTypesScopes.push(new HashMap<>()); // Base scope
         localVariableTable = new LocalVariableTable();
+        sharedDeclarations = Collections.newSetFromMap(new IdentityHashMap<>());
+        earlyDeclarations = Collections.newSetFromMap(new IdentityHashMap<>());
         typeParameterScopes = new Stack<>();
-        usingResourceMap = new IdentityHashMap<>();
         captureThisOverrides = new Stack<>();
         classExprCounter = 0;
         pendingLabelNames = new Stack<>();
-        tempIdCounter = 0;
+    }
+
+    private static <T> List<T> removeFrom(List<T> list, int index) {
+        List<T> tail = list.subList(index, list.size());
+        List<T> removed = new ArrayList<>(tail);
+        tail.clear();
+        return removed;
+    }
+
+    /**
+     * Create a protected region that starts here. It is not entered yet.
+     *
+     * @param finallyBlock the finally block, or null
+     * @param resourceSlot the slot of the resource to close, or null
+     * @return the region
+     */
+    public CleanupScope createCleanupScope(Swc4jAstBlockStmt finallyBlock, Integer resourceSlot) {
+        return new CleanupScope(
+                finallyBlock, resourceSlot, breakLabels.size(), continueLabels.size(),
+                localVariableTable.getScopes());
+    }
+
+    /**
+     * Enter a class whose this and private names are used, which is not the current class in a lambda.
+     *
+     * @param internalName the internal name of the class
+     * @param isStatic     true if there is no this
+     */
+    public void enterClass(String internalName, boolean isStatic) {
+        classStack.push(internalName);
+        lexicalClassInternalName = internalName;
+        staticContext = isStatic;
+    }
+
+    /**
+     * Take the class and the type parameters of the context around a nested function.
+     *
+     * @param outerContext  the context around the function
+     * @param internalName  the internal name of the class that the function becomes
+     * @param staticContext true if the function has no this
+     */
+    public void enterNestedFunction(CompilationContext outerContext, String internalName, boolean staticContext) {
+        classStack.push(internalName);
+        lexicalClassInternalName = outerContext.getLexicalClassInternalName();
+        typeParameterScopes.addAll(outerContext.typeParameterScopes);
+        this.staticContext = staticContext;
     }
 
     /**
@@ -77,7 +140,6 @@ public class CompilationContext {
     public Map<String, String> getArrayElementTypes() {
         return arrayElementTypes;
     }
-
 
     /**
      * Get a captured variable by name.
@@ -99,15 +161,36 @@ public class CompilationContext {
     }
 
     /**
+     * Get the number of the protected regions around the current place.
+     *
+     * @return the number
+     */
+    public int getCleanupDepth() {
+        return cleanupScopes.size();
+    }
+
+    /**
+     * Get a protected region around the current place.
+     *
+     * @param depth 0 for the outermost region
+     * @return the region
+     */
+    public CleanupScope getCleanupScope(int depth) {
+        return cleanupScopes.get(depth);
+    }
+
+    /**
      * Gets the current break label (innermost loop).
      *
      * @return the current break label, or null if not in a loop
      */
     public LoopLabelInfo getCurrentBreakLabel() {
-        if (breakLabels.isEmpty()) {
-            return null;
+        for (int i = breakLabels.size() - 1; i >= 0; i--) {
+            if (!breakLabels.get(i).isNamedOnly()) {
+                return breakLabels.get(i);
+            }
         }
-        return breakLabels.peek();
+        return null;
     }
 
     /**
@@ -142,30 +225,19 @@ public class CompilationContext {
     }
 
     /**
-     * Get an inferred type by name, searching from innermost to outermost scope.
+     * Get the type of a variable of the function or of the functions around it.
      *
-     * @param name         the variable name
-     * @param defaultValue the default value if not found
-     * @return the inferred type, or defaultValue if not found in any scope
+     * @param name         the name of the variable
+     * @param defaultValue the value if there is no such variable in the current scope
+     * @return the type of the variable
      */
     public String getInferredType(String name, String defaultValue) {
-        for (int i = inferredTypesScopes.size() - 1; i >= 0; i--) {
-            String type = inferredTypesScopes.get(i).get(name);
-            if (type != null) {
-                return type;
-            }
+        LocalVariable localVariable = localVariableTable.getVariable(name);
+        if (localVariable != null) {
+            return localVariable.type();
         }
-        return defaultValue;
-    }
-
-    /**
-     * Get the current (innermost) inferred types scope.
-     * Use this for putting new types into the current scope.
-     *
-     * @return the current inferred types map
-     */
-    public Map<String, String> getInferredTypes() {
-        return inferredTypesScopes.peek();
+        CapturedVariable capturedVariable = capturedVariables.get(name);
+        return capturedVariable == null ? defaultValue : capturedVariable.originalType();
     }
 
     /**
@@ -201,67 +273,21 @@ public class CompilationContext {
     }
 
     /**
+     * Get the class that this and private names belong to.
+     *
+     * @return the internal name of the class, or null outside of a class
+     */
+    public String getLexicalClassInternalName() {
+        return lexicalClassInternalName != null ? lexicalClassInternalName : getCurrentClassInternalName();
+    }
+
+    /**
      * Gets the local variable table for tracking variables and their slots.
      *
      * @return the local variable table
      */
     public LocalVariableTable getLocalVariableTable() {
         return localVariableTable;
-    }
-
-    /**
-     * Get the next unique temp variable ID.
-     * Used for generating unique temp variable names in nested patterns.
-     *
-     * @return the next unique ID
-     */
-    public int getNextTempId() {
-        return tempIdCounter++;
-    }
-
-    /**
-     * Get all pending finally blocks from innermost to outermost.
-     * These blocks need to be executed before a return or throw.
-     *
-     * @return list of finally blocks in execution order (innermost first)
-     */
-    public List<Swc4jAstBlockStmt> getPendingFinallyBlocks() {
-        return new ArrayList<>(pendingFinallyBlocks);
-    }
-
-    /**
-     * Get the pending finally blocks that are not currently being executed inline.
-     * This allows nested finally blocks inside inline finally execution to still run.
-     *
-     * @return list of finally blocks excluding those being executed inline
-     */
-    public List<Swc4jAstBlockStmt> getPendingFinallyBlocksExcludingInline() {
-        List<Swc4jAstBlockStmt> result = new ArrayList<>();
-        for (Swc4jAstBlockStmt block : pendingFinallyBlocks) {
-            if (!inlineExecutingFinallyBlocks.contains(block)) {
-                result.add(block);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Get using resource info for a sentinel finally block.
-     *
-     * @param sentinel the sentinel block to look up
-     * @return the using resource info, or null if not a using resource sentinel
-     */
-    public UsingResourceInfo getUsingResourceInfo(Swc4jAstBlockStmt sentinel) {
-        return usingResourceMap.get(sentinel);
-    }
-
-    /**
-     * Check if there are any pending finally blocks.
-     *
-     * @return true if there are pending finally blocks
-     */
-    public boolean hasPendingFinallyBlocks() {
-        return !pendingFinallyBlocks.isEmpty();
     }
 
     /**
@@ -275,13 +301,41 @@ public class CompilationContext {
     }
 
     /**
-     * Check if a specific finally block is currently being executed inline.
+     * Check if a nested function captures a variable before its declaration.
      *
-     * @param block the finally block to check
-     * @return true if this specific block is being executed inline
+     * @param declaration the declaration of the variable
+     * @return true if the holder has to exist at the start of the block
      */
-    public boolean isFinallyBlockInlineExecuting(Swc4jAstBlockStmt block) {
-        return inlineExecutingFinallyBlocks.contains(block);
+    public boolean isEarlyDeclaration(ISwc4jAst declaration) {
+        return earlyDeclarations.contains(declaration);
+    }
+
+    /**
+     * Tell if a return without a value returns null.
+     *
+     * @return true in an arrow function that returns undefined although its interface wants an object
+     */
+    public boolean isReturningUndefined() {
+        return returningUndefined;
+    }
+
+    /**
+     * Check if a variable needs a holder that it shares with nested functions.
+     *
+     * @param declaration the declaration of the variable
+     * @return true if it needs a holder
+     */
+    public boolean isSharedDeclaration(ISwc4jAst declaration) {
+        return sharedDeclarations.contains(declaration);
+    }
+
+    /**
+     * Check if there is no this.
+     *
+     * @return true in a static method, a static initializer and in an arrow function inside of them
+     */
+    public boolean isStaticContext() {
+        return staticContext;
     }
 
     /**
@@ -297,16 +351,6 @@ public class CompilationContext {
             }
         }
         return false;
-    }
-
-    /**
-     * Mark a finally block as being executed inline.
-     * Call this before generating finally block code inline for a return/break/continue.
-     *
-     * @param block the finally block being executed inline
-     */
-    public void markFinallyBlockAsInlineExecuting(Swc4jAstBlockStmt block) {
-        inlineExecutingFinallyBlocks.add(block);
     }
 
     /**
@@ -341,32 +385,18 @@ public class CompilationContext {
     }
 
     /**
+     * Leave the innermost protected region.
+     */
+    public void popCleanupScope() {
+        cleanupScopes.pop();
+    }
+
+    /**
      * Pops the current continue label from the stack.
      */
     public void popContinueLabel() {
         if (!continueLabels.isEmpty()) {
             continueLabels.pop();
-        }
-    }
-
-    /**
-     * Pop the current finally block from the pending stack.
-     * Call this when exiting a try-finally block normally.
-     */
-    public void popFinallyBlock() {
-        if (!pendingFinallyBlocks.isEmpty()) {
-            pendingFinallyBlocks.pop();
-        }
-    }
-
-    /**
-     * Pop the current inferred types scope from the stack.
-     * Call this when exiting a scope (e.g., arrow function body analysis).
-     * Note: The base scope is never popped.
-     */
-    public void popInferredTypesScope() {
-        if (inferredTypesScopes.size() > 1) {
-            inferredTypesScopes.pop();
         }
     }
 
@@ -395,9 +425,10 @@ public class CompilationContext {
     /**
      * Pushes a break label onto the stack.
      *
-     * @param labelInfo the loop label information
+     * @param labelInfo the break label info
      */
     public void pushBreakLabel(LoopLabelInfo labelInfo) {
+        labelInfo.setCleanupDepth(cleanupScopes.size());
         breakLabels.push(labelInfo);
     }
 
@@ -421,35 +452,22 @@ public class CompilationContext {
     }
 
     /**
+     * Enter a protected region.
+     *
+     * @param cleanupScope the region
+     */
+    public void pushCleanupScope(CleanupScope cleanupScope) {
+        cleanupScopes.push(cleanupScope);
+    }
+
+    /**
      * Pushes a continue label onto the stack.
      *
-     * @param labelInfo the loop label information
+     * @param labelInfo the continue label info
      */
     public void pushContinueLabel(LoopLabelInfo labelInfo) {
+        labelInfo.setCleanupDepth(cleanupScopes.size());
         continueLabels.push(labelInfo);
-    }
-
-    /**
-     * Push a finally block onto the pending stack.
-     * Call this when entering a try-finally block.
-     *
-     * @param finallyBlock the finally block to execute before returns
-     */
-    public void pushFinallyBlock(Swc4jAstBlockStmt finallyBlock) {
-        pendingFinallyBlocks.push(finallyBlock);
-    }
-
-    /**
-     * Push a new inferred types scope onto the stack.
-     * Call this when entering a new scope that may have its own type bindings
-     * (e.g., arrow function parameter types for return type inference).
-     *
-     * @return the new scope map, which can be populated with type bindings
-     */
-    public Map<String, String> pushInferredTypesScope() {
-        Map<String, String> newScope = new HashMap<>();
-        inferredTypesScopes.push(newScope);
-        return newScope;
     }
 
     /**
@@ -474,16 +492,6 @@ public class CompilationContext {
     }
 
     /**
-     * Register a using resource sentinel block with its resource info.
-     *
-     * @param sentinel the sentinel block pushed onto pendingFinallyBlocks
-     * @param info     the using resource information
-     */
-    public void registerUsingResource(Swc4jAstBlockStmt sentinel, UsingResourceInfo info) {
-        usingResourceMap.put(sentinel, info);
-    }
-
-    /**
      * Resets the compilation context to its initial state.
      */
     public void reset() {
@@ -502,30 +510,20 @@ public class CompilationContext {
         arrayElementTypes.clear();
         continueLabels.clear();
         genericTypeInfoMap.clear();
-        pendingFinallyBlocks.clear();
         // Clear all inferred types scopes and reset to a single base scope
-        inferredTypesScopes.clear();
-        inferredTypesScopes.push(new HashMap<>());
         localVariableTable.reset(isStatic);
         classExprCounter = 0;
-        tempIdCounter = 0;
-        inlineExecutingFinallyBlocks.clear();
-        usingResourceMap.clear();
         // A label or a captured this left behind by a method that failed to compile must not leak
         // into the next method of the same class
         pendingLabelNames.clear();
         captureThisOverrides.clear();
+        cleanupScopes.clear();
+        sharedDeclarations.clear();
+        earlyDeclarations.clear();
+        lexicalClassInternalName = null;
+        returningUndefined = false;
+        staticContext = isStatic;
         // Note: classStack and typeParameterScopes are NOT cleared - class context persists across method resets
-    }
-
-    /**
-     * Fully reset the compilation context including the class stack and type parameter scopes.
-     * Call this when starting a completely new compilation.
-     */
-    public void resetAll() {
-        reset(false);
-        classStack.clear();
-        typeParameterScopes.clear();
     }
 
     /**
@@ -547,21 +545,61 @@ public class CompilationContext {
     }
 
     /**
-     * Unmark a finally block as being executed inline.
-     * Call this after generating finally block code inline.
+     * Run an action as if the current place was the start of a protected region.
      *
-     * @param block the finally block that finished inline execution
+     * @param depth  the depth of the region, 0 for the outermost one
+     * @param action the action
+     * @param <E>    the type of the exception
+     * @throws E the exception of the action
      */
-    public void unmarkFinallyBlockAsInlineExecuting(Swc4jAstBlockStmt block) {
-        inlineExecutingFinallyBlocks.remove(block);
+    public <E extends Exception> void runBeforeCleanupScope(int depth, CleanupAction<E> action) throws E {
+        CleanupScope cleanupScope = cleanupScopes.get(depth);
+        List<CleanupScope> innerCleanupScopes = removeFrom(cleanupScopes, depth);
+        List<LoopLabelInfo> innerBreakLabels = removeFrom(breakLabels, cleanupScope.getBreakLabelCount());
+        List<LoopLabelInfo> innerContinueLabels = removeFrom(continueLabels, cleanupScope.getContinueLabelCount());
+        LocalVariableTable.Scopes currentScopes = localVariableTable.getScopes();
+        localVariableTable.setScopes(cleanupScope.getLocalVariableScopes());
+        try {
+            action.run();
+        } finally {
+            localVariableTable.setScopes(currentScopes);
+            continueLabels.addAll(innerContinueLabels);
+            breakLabels.addAll(innerBreakLabels);
+            cleanupScopes.addAll(innerCleanupScopes);
+        }
     }
 
     /**
-     * Unregister a using resource sentinel block.
+     * Set if a return without a value returns null.
      *
-     * @param sentinel the sentinel block to unregister
+     * @param returningUndefined true if the function returns undefined although its interface wants an object
      */
-    public void unregisterUsingResource(Swc4jAstBlockStmt sentinel) {
-        usingResourceMap.remove(sentinel);
+    public void setReturningUndefined(boolean returningUndefined) {
+        this.returningUndefined = returningUndefined;
+    }
+
+    /**
+     * Set the declarations of the variables that need a holder.
+     *
+     * @param declarations the declarations
+     */
+    public void setSharedDeclarations(BindingAnalyzer.SharedDeclarations declarations) {
+        sharedDeclarations.addAll(declarations.declarations());
+        earlyDeclarations.addAll(declarations.earlyDeclarations());
+    }
+
+    /**
+     * An action that can fail.
+     *
+     * @param <E> the type of the exception
+     */
+    @FunctionalInterface
+    public interface CleanupAction<E extends Exception> {
+        /**
+         * Run the action.
+         *
+         * @throws E if it fails
+         */
+        void run() throws E;
     }
 }

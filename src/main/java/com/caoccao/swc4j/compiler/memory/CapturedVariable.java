@@ -25,17 +25,24 @@ package com.caoccao.swc4j.compiler.memory;
  * @param type         the JVM type descriptor (e.g., "I", "Ljava/lang/String;", or "[I" for holder)
  * @param isHolder     true if this capture is via a holder array (for mutable captures)
  * @param originalType the original variable type before holder wrapping (e.g., "I" for int)
+ * @param isMutable    true if the variable can be assigned
  */
-public record CapturedVariable(String name, String fieldName, String type, boolean isHolder, String originalType) {
+public record CapturedVariable(
+        String name,
+        String fieldName,
+        String type,
+        boolean isHolder,
+        String originalType,
+        boolean isMutable) {
 
     /**
      * Creates a simple captured variable (backward compatible constructor).
      *
      * @param name      the variable name in source code
-     * @param fieldName the field name in the lambda class
+     * @param fieldName the field name in the lambda class, null if the value is the lambda itself
      * @param type      the JVM type descriptor
      */
     public CapturedVariable(String name, String fieldName, String type) {
-        this(name, fieldName, type, false, type);
+        this(name, fieldName, type, false, type, false);
     }
 }

@@ -19,7 +19,6 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstUsingDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -29,9 +28,8 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.memory.CleanupScope;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
-import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
-import com.caoccao.swc4j.compiler.memory.UsingResourceInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -48,7 +46,6 @@ public final class UsingResourceUtils {
             ByteCodeCompiler compiler,
             CodeBuilder code, ClassWriter classWriter, int resourceSlot, int primaryExcSlot) {
         var cp = classWriter.getConstantPool();
-        CompilationContext context = compiler.getMemory().getCompilationContext();
 
         // aload <resource>
         code.aload(resourceSlot);
@@ -72,16 +69,14 @@ public final class UsingResourceUtils {
         // catch (Throwable suppressed) { primaryExc.addSuppressed(suppressed) }
         int catchClosePc = code.getCurrentOffset();
 
-        // Allocate temp for suppressed exception
-        String suppressedTempName = "$suppressedException$" + resourceSlot;
-        context.getLocalVariableTable().allocateVariable(suppressedTempName, ConstantJavaType.LJAVA_LANG_THROWABLE);
-        LocalVariable suppressedExc = context.getLocalVariableTable().getVariable(suppressedTempName);
-
+        code.beginHandler(ConstantJavaType.LJAVA_LANG_THROWABLE);
+        int suppressedSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.LJAVA_LANG_THROWABLE);
         // astore <suppressed>
-        code.astore(suppressedExc.index());
+        code.astore(suppressedSlot);
         // aload <primaryExc>; aload <suppressed>; invokevirtual addSuppressed
         code.aload(primaryExcSlot);
-        code.aload(suppressedExc.index());
+        code.aload(suppressedSlot);
         int addSuppressedRef = cp.addMethodRef(
                 ConstantJavaType.JAVA_LANG_THROWABLE, "addSuppressed", "(Ljava/lang/Throwable;)V");
         code.invokevirtual(addSuppressedRef);
@@ -119,117 +114,48 @@ public final class UsingResourceUtils {
         String varName = bindingIdent.getId().getSym();
         String varType = compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit());
         validateAutoCloseableType(compiler, varType, declarator);
-        LocalVariable localVar = context.getLocalVariableTable().getVariable(varName);
+        LocalVariable localVar = context.getLocalVariableTable().enterDeclaration(bindingIdent);
         if (localVar == null) {
-            // Try to re-add from allVariables (pre-allocated by VariableAnalyzer in a different scope instance)
-            localVar = context.getLocalVariableTable().addExistingVariableToCurrentScope(varName, varType);
+            localVar = compiler.getVariableAnalyzer().declareVariable(bindingIdent, varType, false);
         }
-        if (localVar == null) {
-            // Allocate fresh if not pre-allocated
-            context.getLocalVariableTable().allocateVariable(varName, varType, false);
-            context.getInferredTypes().put(varName, varType);
-            localVar = context.getLocalVariableTable().getVariable(varName);
-        }
-
-        // Generate initializer expression and store in local variable
         if (declarator.getInit().isPresent()) {
-            var init = declarator.getInit().get();
-            ReturnTypeInfo varTypeInfo = ReturnTypeInfo.of(sourceCode, declarator, localVar.type(), null);
-            compiler.getExpressionProcessor().generate(code, classWriter, init, varTypeInfo);
-            code.astore(localVar.index());
+            compiler.getExpressionProcessor().generateValue(code, classWriter, declarator.getInit().get(), varType);
+            VariableUtils.storeInitialValue(code, classWriter, localVar);
         } else {
-            // No initializer — store null
-            code.aconst_null();
-            code.astore(localVar.index());
+            VariableUtils.storeDefaultValue(code, classWriter, localVar);
         }
 
-        // Create sentinel block and register in context
-        Swc4jAstBlockStmt sentinel = Swc4jAstBlockStmt.create();
-        UsingResourceInfo resourceInfo = new UsingResourceInfo(localVar.index(), localVar.type(), varName);
-        context.registerUsingResource(sentinel, resourceInfo);
-
-        // Push sentinel as a finally block
-        context.pushFinallyBlock(sentinel);
-
-        // Record try block start
+        // The rest of the block is protected
+        CleanupScope cleanupScope = context.createCleanupScope(null, localVar.index());
+        context.pushCleanupScope(cleanupScope);
         int tryStartPc = code.getCurrentOffset();
-
-        // Generate try body: next declarator or remaining statements
-        boolean tryEndsWithTerminal = false;
         if (idx + 1 < decls.size()) {
-            // More declarators — recurse
             generateDeclaratorChain(compiler, code, classWriter, decls, idx + 1, remainingStmts, returnTypeInfo);
-            // We can't easily detect terminal from recursive chain, assume non-terminal
-            // The terminal check is handled by the individual statement generation
         } else {
-            // Last declarator — generate remaining statements using list-aware generate
-            // which handles nested using declarations properly
             compiler.getStatementProcessor().generate(code, classWriter, remainingStmts, returnTypeInfo);
-            for (ISwc4jAstStmt s : remainingStmts) {
-                if (ControlFlowUtils.isTerminalStatement(s)) {
-                    tryEndsWithTerminal = true;
-                    break;
-                }
-            }
         }
-
-        // Pop the finally block from context
-        context.popFinallyBlock();
-
-        // Record try block end
         int tryEndPc = code.getCurrentOffset();
+        context.popCleanupScope();
 
-        // If there's actual code to protect, generate the try-finally pattern
-        if (tryStartPc < tryEndPc) {
-            // Normal path: close resource (only if try block doesn't end with terminal)
-            int gotoOffsetPos = -1;
-            int gotoOpcodePos = -1;
-            if (!tryEndsWithTerminal) {
-                generateInlineClose(code, classWriter, localVar.index());
-                // goto after exception handler
-                code.gotoLabel(0); // placeholder
-                gotoOffsetPos = code.getCurrentOffset() - 2;
-                gotoOpcodePos = code.getCurrentOffset() - 3;
-            }
-
-            // Exception handler: catch all exceptions, close resource with suppression, rethrow
-            int handlerPc = code.getCurrentOffset();
-
-            // Allocate temp variable for primary exception
-            String tempName = "$usingException$" + System.identityHashCode(declarator);
-            context.getLocalVariableTable().allocateVariable(tempName, ConstantJavaType.LJAVA_LANG_THROWABLE);
-            LocalVariable tempException = context.getLocalVariableTable().getVariable(tempName);
-
-            // Store primary exception
-            code.astore(tempException.index());
-
-            // Close resource with suppression (if close() throws, addSuppressed to primary)
-            generateCloseWithSuppression(compiler, code, classWriter, localVar.index(), tempException.index());
-
-            // Rethrow primary exception
-            code.aload(tempException.index());
-            code.athrow();
-
-            // After handler
-            int afterHandlerPc = code.getCurrentOffset();
-
-            // Patch goto offset
-            if (gotoOffsetPos != -1) {
-                int gotoOffset = afterHandlerPc - gotoOpcodePos;
-                code.patchShort(gotoOffsetPos, gotoOffset);
-            }
-
-            // Add exception table entry (catch_type=0 for catch-all)
-            code.addExceptionHandler(tryStartPc, tryEndPc, handlerPc, 0);
-        } else {
-            // Empty try body — just close the resource on the normal path
-            if (!tryEndsWithTerminal) {
-                generateInlineClose(code, classWriter, localVar.index());
-            }
+        // Normal path: close the resource
+        List<Integer> endBranches = List.of();
+        if (code.isReachable()) {
+            generateInlineClose(code, classWriter, localVar.index());
+            endBranches = CodeGeneratorUtils.generateGoto(code);
         }
-
-        // Unregister the sentinel
-        context.unregisterUsingResource(sentinel);
+        if (!cleanupScope.getProtectedRanges(tryStartPc, tryEndPc).isEmpty()) {
+            // Exception path: close the resource and continue with the exception
+            int handlerPc = code.getCurrentOffset();
+            code.beginHandler(ConstantJavaType.LJAVA_LANG_THROWABLE);
+            int exceptionSlot = context.getLocalVariableTable().allocateTemporary(ConstantJavaType.LJAVA_LANG_THROWABLE);
+            code.astore(exceptionSlot);
+            // If close() throws, its exception is added to the primary one
+            generateCloseWithSuppression(compiler, code, classWriter, localVar.index(), exceptionSlot);
+            code.aload(exceptionSlot);
+            code.athrow();
+            CleanupUtils.addExceptionHandlers(code, cleanupScope, tryStartPc, tryEndPc, handlerPc, 0);
+        }
+        CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
     /**
@@ -310,31 +236,16 @@ public final class UsingResourceUtils {
         if (ConstantJavaType.JAVA_LANG_AUTOCLOSEABLE.equals(internalName)) {
             return;
         }
-        // Try to look up in the scoped Java type registry
-        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
-        if (typeInfo != null) {
-            if (!typeInfo.isAssignableTo(ConstantJavaType.LJAVA_LANG_AUTOCLOSEABLE)) {
-                throw new Swc4jByteCodeCompilerException(sourceCode, declarator,
-                        "Resource type '" + TypeConversionUtils.descriptorToQualifiedName(varType)
-                                + "' does not implement java.lang.AutoCloseable. "
-                                + "The 'using' declaration requires resources that implement AutoCloseable.");
-            }
-            return;
-        }
-        // Not in registry — try Java reflection as fallback for standard library types
-        try {
-            Class<?> clazz = compiler.getMemory().getClassResolver()
-                    .resolve(TypeConversionUtils.descriptorToQualifiedName(varType));
-            if (!AutoCloseable.class.isAssignableFrom(clazz)) {
-                throw new Swc4jByteCodeCompilerException(sourceCode, declarator,
-                        "Resource type '" + TypeConversionUtils.descriptorToQualifiedName(varType)
-                                + "' does not implement java.lang.AutoCloseable. "
-                                + "The 'using' declaration requires resources that implement AutoCloseable.");
-            }
-        } catch (ClassNotFoundException e) {
+        if (!ClassHierarchyUtils.isKnown(compiler, internalName)) {
             throw new Swc4jByteCodeCompilerException(sourceCode, declarator,
                     "Resource type '" + TypeConversionUtils.descriptorToQualifiedName(varType)
                             + "' could not be resolved. "
+                            + "The 'using' declaration requires resources that implement AutoCloseable.");
+        }
+        if (!ClassHierarchyUtils.isAssignable(compiler, varType, ConstantJavaType.LJAVA_LANG_AUTOCLOSEABLE)) {
+            throw new Swc4jByteCodeCompilerException(sourceCode, declarator,
+                    "Resource type '" + TypeConversionUtils.descriptorToQualifiedName(varType)
+                            + "' does not implement java.lang.AutoCloseable. "
                             + "The 'using' declaration requires resources that implement AutoCloseable.");
         }
     }

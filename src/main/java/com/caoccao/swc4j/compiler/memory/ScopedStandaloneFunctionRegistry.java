@@ -105,15 +105,6 @@ public final class ScopedStandaloneFunctionRegistry {
     }
 
     /**
-     * Checks if there are any standalone functions in the current scope.
-     *
-     * @return true if there are functions
-     */
-    public boolean hasFunctions() {
-        return !scopeStack.peek().functionsByPackage.isEmpty();
-    }
-
-    /**
      * Sets the dummy class name for a package in the current scope.
      *
      * @param packageName    the package name

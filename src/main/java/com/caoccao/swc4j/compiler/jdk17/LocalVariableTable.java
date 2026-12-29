@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 
 import java.util.*;
@@ -27,9 +27,21 @@ import java.util.*;
 public class LocalVariableTable {
     // All allocated variables for maxLocals calculation
     private final List<LocalVariable> allVariables;
+    /**
+     * The variables by their declarations, because several variables can have the same name.
+     */
+    private final Map<ISwc4jAst, LocalVariable> declaredVariables = new IdentityHashMap<>();
     // List of scope maps - index 0 is outermost, last index is innermost (current) scope
     // Variables are looked up from innermost to outermost - no copying needed
     private final List<Map<String, LocalVariable>> scopes;
+    /**
+     * The descriptors of the slots, with those of the holders and of the temporary variables.
+     */
+    private final Map<Integer, String> typesByIndex = new HashMap<>();
+    /**
+     * The variables of var declarations in nested blocks, which exist from the start of the function on.
+     */
+    private final List<LocalVariable> hoistedVariables = new ArrayList<>();
     private int nextIndex; // 0 is reserved for 'this'
 
     /**
@@ -44,28 +56,6 @@ public class LocalVariableTable {
     }
 
     /**
-     * Adds an existing variable to the current scope.
-     *
-     * @param name the variable name
-     * @param type the JVM type descriptor
-     * @return the local variable, or null if not found
-     */
-    public LocalVariable addExistingVariableToCurrentScope(String name, String type) {
-        // Find matching variable from allVariables (reverse order for shadowing)
-        for (int i = allVariables.size() - 1; i >= 0; i--) {
-            LocalVariable var = allVariables.get(i);
-            if (var.name().equals(name) && var.type().equals(type)) {
-                LocalVariable existing = getVariable(name);
-                if (existing == null || existing.index() != var.index()) {
-                    scopes.get(scopes.size() - 1).put(name, var);
-                    return var;
-                }
-            }
-        }
-        return null;
-    }
-
-    /**
      * Allocate a holder slot for a mutable captured variable and update the variable record.
      *
      * @param name the variable name
@@ -73,7 +63,7 @@ public class LocalVariableTable {
      */
     public int allocateHolderForVariable(String name) {
         LocalVariable existing = getVariable(name);
-        if (existing == null || !existing.mutable()) {
+        if (existing == null) {
             return -1;
         }
 
@@ -84,7 +74,21 @@ public class LocalVariableTable {
         // Create new LocalVariable with holder info and update all references
         LocalVariable updated = existing.withHolder(holderIndex);
         updateVariable(name, updated);
+        typesByIndex.put(holderIndex, updated.getHolderType());
         return holderIndex;
+    }
+
+    /**
+     * Allocate a slot for a value of the compiler. It has no name, so it cannot hide a variable.
+     *
+     * @param type the descriptor of the value
+     * @return the slot
+     */
+    public int allocateTemporary(String type) {
+        int index = nextIndex;
+        typesByIndex.put(index, type);
+        nextIndex += (type.equals(ConstantJavaType.ABBR_DOUBLE) || type.equals(ConstantJavaType.ABBR_LONG)) ? 2 : 1;
+        return index;
     }
 
     /**
@@ -111,9 +115,69 @@ public class LocalVariableTable {
         LocalVariable var = new LocalVariable(name, type, index, mutable);
         scopes.get(scopes.size() - 1).put(name, var);
         allVariables.add(var);
+        typesByIndex.put(index, type);
         // Doubles and longs take 2 slots
         nextIndex += (type.equals(ConstantJavaType.ABBR_DOUBLE) || type.equals(ConstantJavaType.ABBR_LONG)) ? 2 : 1;
         return index;
+    }
+
+    /**
+     * Allocate a variable for a declaration and add it to the current scope.
+     *
+     * @param declaration the declaration
+     * @param name        the name
+     * @param type        the descriptor
+     * @param mutable     true if the variable can be assigned
+     * @param needsHolder true if the variable is shared with nested functions
+     * @return the variable
+     */
+    public LocalVariable declareVariable(
+            ISwc4jAst declaration, String name, String type, boolean mutable, boolean needsHolder) {
+        allocateVariable(name, type, mutable);
+        if (needsHolder) {
+            allocateHolderForVariable(name);
+        }
+        LocalVariable localVariable = getVariable(name);
+        declaredVariables.put(declaration, localVariable);
+        return localVariable;
+    }
+
+    /**
+     * Add the variable of a declaration to the current scope.
+     *
+     * @param declaration the declaration
+     * @return the variable, or null if it is not declared yet
+     */
+    public LocalVariable enterDeclaration(ISwc4jAst declaration) {
+        LocalVariable localVariable = declaredVariables.get(declaration);
+        if (localVariable != null) {
+            scopes.get(scopes.size() - 1).put(localVariable.name(), localVariable);
+        }
+        return localVariable;
+    }
+
+    /**
+     * Add the variable of a var declaration to the scope of the function.
+     *
+     * @param declaration   the declaration
+     * @param localVariable the variable, or null to use the one with the name
+     * @param name          the name
+     * @return the variable, or null if the function has none with the name yet
+     */
+    public LocalVariable enterFunctionDeclaration(ISwc4jAst declaration, LocalVariable localVariable, String name) {
+        Map<String, LocalVariable> functionScope = scopes.get(0);
+        if (localVariable == null) {
+            localVariable = functionScope.get(name);
+        } else {
+            functionScope.put(name, localVariable);
+            if (scopes.size() > 1 || localVariable.needsHolder()) {
+                hoistedVariables.add(localVariable);
+            }
+        }
+        if (localVariable != null) {
+            declaredVariables.put(declaration, localVariable);
+        }
+        return localVariable;
     }
 
     /**
@@ -142,12 +206,40 @@ public class LocalVariableTable {
     }
 
     /**
+     * Get the variables that have to be initialized at the start of the function.
+     *
+     * @return the variables of var declarations in nested blocks
+     */
+    public List<LocalVariable> getHoistedVariables() {
+        return hoistedVariables;
+    }
+
+    /**
      * Gets the maximum number of local variable slots needed.
      *
      * @return the max locals count
      */
     public int getMaxLocals() {
         return nextIndex;
+    }
+
+    /**
+     * Get the names that are visible now.
+     *
+     * @return the scopes, which are not a copy, so later declarations are visible in them, too
+     */
+    public Scopes getScopes() {
+        return new Scopes(List.copyOf(scopes));
+    }
+
+    /**
+     * Get the descriptor of the value in a slot. Every slot belongs to one variable only.
+     *
+     * @param index the slot
+     * @return the descriptor, or null if no variable has the slot
+     */
+    public String getTypeByIndex(int index) {
+        return typesByIndex.get(index);
     }
 
     /**
@@ -192,8 +284,21 @@ public class LocalVariableTable {
     public void reset(boolean isStatic) {
         allVariables.clear();
         scopes.clear();
+        typesByIndex.clear();
+        declaredVariables.clear();
+        hoistedVariables.clear();
         scopes.add(new HashMap<>());
         nextIndex = isStatic ? 0 : 1;
+    }
+
+    /**
+     * Set the names that are visible.
+     *
+     * @param newScopes the scopes from {@link #getScopes()}
+     */
+    public void setScopes(Scopes newScopes) {
+        scopes.clear();
+        scopes.addAll(newScopes.scopes);
     }
 
     /**
@@ -218,6 +323,17 @@ public class LocalVariableTable {
                     allVariables.get(i).index() == updated.index()) {
                 allVariables.set(i, updated);
             }
+        }
+    }
+
+    /**
+     * The visible names.
+     */
+    public static final class Scopes {
+        private final List<Map<String, LocalVariable>> scopes;
+
+        private Scopes(List<Map<String, LocalVariable>> scopes) {
+            this.scopes = scopes;
         }
     }
 }

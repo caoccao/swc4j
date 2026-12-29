@@ -20,6 +20,7 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstThrowStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -63,7 +64,8 @@ public final class ThrowStatementProcessor extends BaseAstProcessor<Swc4jAstThro
 
         // Generate code to evaluate the exception expression
         // This pushes the exception object onto the stack
-        compiler.getExpressionProcessor().generate(code, classWriter, throwStmt.getArg(), null);
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, throwStmt.getArg(), ConstantJavaType.LJAVA_LANG_THROWABLE);
 
         // Throw the exception
         code.athrow();

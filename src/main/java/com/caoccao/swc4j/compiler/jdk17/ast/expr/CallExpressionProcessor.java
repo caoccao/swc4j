@@ -17,56 +17,103 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstSuper;
-import com.caoccao.swc4j.ast.expr.*;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstSuperPropExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsInstantiation;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsNonNullExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstCallee;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr.*;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Main processor for call expressions, delegates to specialized processors.
  */
 public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCallExpr> {
-    private final CallExpressionForArrayProcessor arrayGenerator;
-    private final CallExpressionForArrayListProcessor arrayListGenerator;
-    private final CallExpressionForArrayStaticProcessor arrayStaticGenerator;
-    private final CallExpressionForClassProcessor classProcessor;
-    private final CallExpressionForFunctionalInterfaceProcessor functionalInterfaceGenerator;
-    private final CallExpressionForIIFEProcessor iifeGenerator;
-    private final CallExpressionForJsonStaticProcessor jsonStaticGenerator;
-    private final CallExpressionForStringProcessor stringGenerator;
-    private final CallExpressionForSuperConstructorProcessor superConstructorGenerator;
-    private final CallExpressionForSuperMethodProcessor superMethodGenerator;
-    private final CallExpressionForThisConstructorProcessor thisConstructorGenerator;
+    private final CallExpressionForArrayStaticProcessor arrayStaticProcessor;
+    private final CallExpressionForFunctionalInterfaceProcessor functionalInterfaceProcessor;
+    private final CallExpressionForIIFEProcessor iifeProcessor;
+    private final CallExpressionForJsonStaticProcessor jsonStaticProcessor;
+    private final CallExpressionForMemberProcessor memberProcessor;
+    private final CallExpressionForSuperConstructorProcessor superConstructorProcessor;
+    private final CallExpressionForSuperMethodProcessor superMethodProcessor;
+    private final CallExpressionForThisConstructorProcessor thisConstructorProcessor;
 
     /**
-     * Constructs a processor with the specified compiler.
+     * Constructs a new CallExpressionProcessor.
      *
-     * @param compiler the bytecode compiler
+     * @param compiler the bytecode compiler instance
      */
     public CallExpressionProcessor(ByteCodeCompiler compiler) {
         super(compiler);
-        arrayGenerator = new CallExpressionForArrayProcessor(compiler);
-        arrayListGenerator = new CallExpressionForArrayListProcessor(compiler);
-        arrayStaticGenerator = new CallExpressionForArrayStaticProcessor(compiler);
-        classProcessor = new CallExpressionForClassProcessor(compiler);
-        functionalInterfaceGenerator = new CallExpressionForFunctionalInterfaceProcessor(compiler);
-        iifeGenerator = new CallExpressionForIIFEProcessor(compiler);
-        jsonStaticGenerator = new CallExpressionForJsonStaticProcessor(compiler);
-        stringGenerator = new CallExpressionForStringProcessor(compiler);
-        superConstructorGenerator = new CallExpressionForSuperConstructorProcessor(compiler);
-        superMethodGenerator = new CallExpressionForSuperMethodProcessor(compiler);
-        thisConstructorGenerator = new CallExpressionForThisConstructorProcessor(compiler);
+        arrayStaticProcessor = new CallExpressionForArrayStaticProcessor(compiler);
+        functionalInterfaceProcessor = new CallExpressionForFunctionalInterfaceProcessor(compiler);
+        iifeProcessor = new CallExpressionForIIFEProcessor(compiler, functionalInterfaceProcessor);
+        jsonStaticProcessor = new CallExpressionForJsonStaticProcessor(compiler);
+        memberProcessor = new CallExpressionForMemberProcessor(compiler, functionalInterfaceProcessor);
+        superConstructorProcessor = new CallExpressionForSuperConstructorProcessor(compiler);
+        superMethodProcessor = new CallExpressionForSuperMethodProcessor(compiler);
+        thisConstructorProcessor = new CallExpressionForThisConstructorProcessor(compiler);
+    }
+
+    private static ISwc4jAst getCallee(Swc4jAstCallExpr callExpr) {
+        ISwc4jAst callee = callExpr.getCallee();
+        while (true) {
+            if (callee instanceof Swc4jAstTsInstantiation tsInstantiation) {
+                callee = tsInstantiation.getExpr();
+            } else if (callee instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
+                callee = tsNonNullExpr.getExpr();
+            } else if (callee instanceof ISwc4jAstExpr expr && AstUtils.stripParentheses(expr) != expr
+                    && !isImmediatelyInvoked(expr)) {
+                callee = AstUtils.stripParentheses(expr);
+            } else {
+                return callee;
+            }
+        }
+    }
+
+    private static boolean isImmediatelyInvoked(ISwc4jAstExpr callee) {
+        return AstUtils.extractArrowExpr(callee) != null || AstUtils.extractFunctionExpr(callee) != null;
+    }
+
+    /**
+     * Find the standalone function that a call refers to.
+     *
+     * @param ast    the call
+     * @param callee the called expression
+     * @param args   the arguments
+     * @return the function, or null if the callee is no name of a function
+     * @throws Swc4jByteCodeCompilerException if the function does not take the arguments
+     */
+    private MemberResolver.ResolvedMethod findFunction(
+            ISwc4jAst ast, ISwc4jAstExpr callee, List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
+        if (!(callee instanceof Swc4jAstIdent ident)
+                || compiler.getMemory().getCompilationContext().getInferredType(ident.getSym(), null) != null
+                || !CallUtils.hasFunction(compiler, ident.getSym())) {
+            return null;
+        }
+        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, args, "function calls");
+        MemberResolver.ResolvedMethod function = CallUtils.findFunction(compiler, ast, ident.getSym(), argTypes);
+        if (function == null) {
+            throw CallUtils.getNotFoundException(compiler, ast, ident.getSym(), argTypes);
+        }
+        return function;
     }
 
     @Override
@@ -75,130 +122,153 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
             ClassWriter classWriter,
             Swc4jAstCallExpr callExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var callee = callExpr.getCallee();
-        ISwc4jAst calleeAst = callee;
-        if (calleeAst instanceof Swc4jAstTsInstantiation instantiation) {
-            if (instantiation.getExpr() instanceof ISwc4jAstCallee) {
-                ISwc4jAstCallee innerCallee = instantiation.getExpr();
-                callExpr.setCallee(innerCallee);
-                callee = innerCallee;
-            }
-        }
-
-        // Handle super() constructor calls
+        ISwc4jAst callee = getCallee(callExpr);
         if (callee instanceof Swc4jAstSuper) {
-            superConstructorGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle this() constructor calls
-        if (callee instanceof Swc4jAstThisExpr) {
-            thisConstructorGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle super.method() calls
-        if (callee instanceof Swc4jAstSuperPropExpr) {
-            superMethodGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle IIFE
-        if (callee instanceof ISwc4jAstExpr calleeExpr
-                && (AstUtils.extractArrowExpr(calleeExpr) != null || AstUtils.extractFunctionExpr(calleeExpr) != null)) {
-            iifeGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle direct calls to functional interface variables
-        if (isFunctionalInterfaceCall(callee)) {
-            functionalInterfaceGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle Array.from(), Array.of(), etc.
-        if (callee instanceof Swc4jAstMemberExpr arrayStaticMember
-                && arrayStaticMember.getObj() instanceof Swc4jAstIdent arrayStaticId
-                && ConstantJavaType.TYPE_ALIAS_ARRAY.equals(arrayStaticId.getSym())) {
-            arrayStaticGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle JSON.stringify(), JSON.parse()
-        if (callee instanceof Swc4jAstMemberExpr jsonStaticMember
-                && jsonStaticMember.getObj() instanceof Swc4jAstIdent jsonStaticId
-                && isBuiltinJsonGlobal(jsonStaticId)) {
-            jsonStaticGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-            return;
-        }
-
-        // Handle method calls on arrays, strings, Java classes, TypeScript classes, etc.
-        if (callee instanceof Swc4jAstMemberExpr memberExpr) {
-            String objType = compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj());
-
-            // Check if this is an explicitly imported Java class
-            boolean isImportedJavaClass = false;
-            if (objType != null && objType.startsWith("L") && objType.endsWith(";")) {
-                String internalName = TypeConversionUtils.descriptorToInternalName(objType);
-                var javaTypeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
-                if (javaTypeInfo != null && !javaTypeInfo.isDeclaredInTypeScript()
-                        && !javaTypeInfo.getMethods().isEmpty()) {
-                    isImportedJavaClass = true;
-                }
+            superConstructorProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+        } else if (callee instanceof Swc4jAstThisExpr) {
+            thisConstructorProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+        } else if (callee instanceof Swc4jAstSuperPropExpr) {
+            superMethodProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+        } else if (isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_ARRAY)) {
+            arrayStaticProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+        } else if (isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_JSON)) {
+            jsonStaticProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+        } else if (callee instanceof ISwc4jAstExpr calleeExpr) {
+            if (isImmediatelyInvoked(calleeExpr)) {
+                iifeProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
+            } else {
+                generateCall(code, classWriter, callExpr, calleeExpr, callExpr.getArgs());
             }
-
-            if (isImportedJavaClass) {
-                classProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
-                return;
-            } else if (objType != null && objType.startsWith(ConstantJavaType.ARRAY_PREFIX)) {
-                arrayGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-                return;
-            } else if (ConstantJavaType.LJAVA_UTIL_ARRAYLIST.equals(objType)) {
-                arrayListGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-                return;
-            } else if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
-                stringGenerator.generate(code, classWriter, callExpr, returnTypeInfo);
-                return;
-            } else if (objType != null && objType.startsWith("L") && objType.endsWith(";")) {
-                classProcessor.generate(code, classWriter, callExpr, returnTypeInfo);
-                return;
-            }
+        } else {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Call expression not yet supported");
         }
-        throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Call expression not yet supported");
     }
 
-    private boolean isBuiltinJsonGlobal(Swc4jAstIdent ident) {
-        if (!ConstantJavaType.TYPE_ALIAS_JSON.equals(ident.getSym())) {
+    /**
+     * Generate a call of a method, a standalone function, or a function that is a value.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param ast         the call
+     * @param callee      the called expression
+     * @param args        the arguments
+     * @throws Swc4jByteCodeCompilerException if the callee cannot be called with the arguments
+     */
+    public void generateCall(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            ISwc4jAstExpr callee,
+            List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
+        if (callee instanceof Swc4jAstMemberExpr memberExpr) {
+            memberProcessor.generate(code, classWriter, ast, memberExpr, args, false);
+            return;
+        }
+        MemberResolver.ResolvedMethod function = findFunction(ast, callee, args);
+        if (function != null) {
+            CallUtils.generateCall(compiler, code, classWriter, args,
+                    CallUtils.inferArgumentTypes(compiler, args, "function calls"), function);
+            return;
+        }
+        String functionType = getFunctionType(ast, callee);
+        compiler.getExpressionProcessor().generateValue(code, classWriter, callee, functionType);
+        functionalInterfaceProcessor.generateCall(code, classWriter, ast, functionType, args);
+    }
+
+    private String getFunctionType(ISwc4jAst ast, ISwc4jAstExpr callee) throws Swc4jByteCodeCompilerException {
+        String type = compiler.getTypeResolver().inferTypeFromExpr(callee);
+        if (functionalInterfaceProcessor.getReturnType(type) == null) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), ast, callee instanceof Swc4jAstIdent ident
+                    ? "Function not found: " + ident.getSym()
+                    : "Call expression not yet supported: the type of the callee is " + type);
+        }
+        return type;
+    }
+
+    /**
+     * Get the processor for the functions that are values.
+     *
+     * @return the processor
+     */
+    public CallExpressionForFunctionalInterfaceProcessor getFunctionalInterfaceProcessor() {
+        return functionalInterfaceProcessor;
+    }
+
+    /**
+     * Get the processor for the calls of members.
+     *
+     * @return the processor
+     */
+    public CallExpressionForMemberProcessor getMemberProcessor() {
+        return memberProcessor;
+    }
+
+    /**
+     * Infer the type of the result of a call.
+     *
+     * @param callExpr the call
+     * @return the descriptor
+     * @throws Swc4jByteCodeCompilerException if the callee cannot be called with the arguments
+     */
+    public String inferType(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+        ISwc4jAst callee = getCallee(callExpr);
+        if (callee instanceof Swc4jAstSuper || callee instanceof Swc4jAstThisExpr) {
+            return ConstantJavaType.ABBR_VOID;
+        }
+        if (callee instanceof Swc4jAstSuperPropExpr) {
+            return superMethodProcessor.inferType(callExpr);
+        }
+        if (isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_ARRAY)) {
+            return isStaticMethod(callee, ConstantJavaMethod.METHOD_IS_ARRAY)
+                    ? ConstantJavaType.ABBR_BOOLEAN : ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
+        }
+        if (isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_JSON)) {
+            return isStaticMethod(callee, ConstantJavaMethod.METHOD_STRINGIFY)
+                    ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        if (!(callee instanceof ISwc4jAstExpr calleeExpr)) {
+            return ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        return isImmediatelyInvoked(calleeExpr)
+                ? iifeProcessor.inferType(callExpr) : inferType(callExpr, calleeExpr, callExpr.getArgs());
+    }
+
+    /**
+     * Infer the type of the result of a call of a method, a standalone function, or a function that is a value.
+     *
+     * @param ast    the call
+     * @param callee the called expression
+     * @param args   the arguments
+     * @return the descriptor
+     * @throws Swc4jByteCodeCompilerException if the callee cannot be called with the arguments
+     */
+    public String inferType(ISwc4jAst ast, ISwc4jAstExpr callee, List<Swc4jAstExprOrSpread> args)
+            throws Swc4jByteCodeCompilerException {
+        if (callee instanceof Swc4jAstMemberExpr memberExpr) {
+            return memberProcessor.inferType(ast, memberExpr, args);
+        }
+        MemberResolver.ResolvedMethod function = findFunction(ast, callee, args);
+        return function != null
+                ? function.methodInfo().returnType()
+                : functionalInterfaceProcessor.getReturnType(getFunctionType(ast, callee));
+    }
+
+    /**
+     * Tell if a call is one of a method of a global object, which no declaration hides.
+     */
+    private boolean isStaticCall(ISwc4jAst callee, String objectName) {
+        if (!(callee instanceof Swc4jAstMemberExpr memberExpr) || !(memberExpr.getObj() instanceof Swc4jAstIdent ident)
+                || !objectName.equals(ident.getSym())) {
             return false;
         }
         var memory = compiler.getMemory();
-        // Respect local and class/type alias shadowing before treating JSON as the built-in global.
-        if (memory.getCompilationContext().getLocalVariableTable().getVariable(ident.getSym()) != null) {
-            return false;
-        }
-        if (memory.getScopedJavaTypeRegistry().resolve(ident.getSym()) != null) {
-            return false;
-        }
-        return memory.getScopedTypeAliasRegistry().resolve(ident.getSym()) == null;
+        return memory.getCompilationContext().getInferredType(objectName, null) == null
+                && memory.getScopedJavaTypeRegistry().resolve(objectName) == null
+                && memory.getScopedTypeAliasRegistry().resolve(objectName) == null;
     }
 
-    private boolean isFunctionalInterfaceCall(ISwc4jAstCallee callee) {
-        if (!(callee instanceof Swc4jAstIdent ident)) {
-            return false;
-        }
-        String varName = ident.getSym();
-        var context = compiler.getMemory().getCompilationContext();
-        String varType = context.getInferredTypes().get(varName);
-        if (varType == null) {
-            LocalVariable localVar = context.getLocalVariableTable().getVariable(varName);
-            if (localVar != null) {
-                varType = localVar.type();
-            }
-        }
-        if (varType == null || !varType.startsWith("L") || !varType.endsWith(";")) {
-            return false;
-        }
-        String interfaceName = TypeConversionUtils.descriptorToInternalName(varType);
-        return compiler.getMemory().getScopedFunctionalInterfaceRegistry().isFunctionalInterface(interfaceName);
+    private boolean isStaticMethod(ISwc4jAst callee, String methodName) {
+        return callee instanceof Swc4jAstMemberExpr memberExpr
+                && methodName.equals(compiler.getTypeResolver().extractMemberExprPropName(memberExpr));
     }
 }

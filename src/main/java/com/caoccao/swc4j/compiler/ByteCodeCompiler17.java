@@ -16,11 +16,22 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstDecl;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstProgram;
 import com.caoccao.swc4j.ast.program.Swc4jAstModule;
 import com.caoccao.swc4j.ast.program.Swc4jAstScript;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
+import com.caoccao.swc4j.compiler.jdk17.DeclarationCollector;
+import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * JDK 17+ implementation of the bytecode compiler.
@@ -33,6 +44,20 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
      */
     ByteCodeCompiler17(ByteCodeCompilerOptions options) {
         super(options);
+    }
+
+    /**
+     * Collect the types and the signatures of the whole program before any code is generated, so that the order of
+     * the declarations does not matter.
+     */
+    private void collect(List<? extends ISwc4jAst> nodes, String packagePrefix) throws Swc4jByteCodeCompilerException {
+        importDeclProcessor.processImports(nodes);
+        List<DeclarationCollector.Declaration> declarations = DeclarationCollector.collect(nodes, packagePrefix);
+        registerTypes(declarations);
+        typeAliasCollector.collect(declarations);
+        functionDeclarationProcessor.collect(declarations);
+        tsInterfaceCollector.collect(declarations);
+        classCollector.collect(declarations);
     }
 
     @Override
@@ -49,36 +74,12 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         memory.getScopedSourceCode().setSourceCode(code);
         try {
             if (program instanceof Swc4jAstModule module) {
-                // First pass: process imports
-                importDeclProcessor.processImports(module.getBody());
-                // Second pass: collect type aliases and type declarations
-                typeAliasCollector.collectFromModuleItems(module.getBody());
-                classCollector.collectFromModuleItems(module.getBody(), packagePrefix);
-                enumCollector.collectFromModuleItems(module.getBody(), packagePrefix);
-                tsInterfaceCollector.collectFromModuleItems(module.getBody(), packagePrefix);
-                // Collect standalone functions
-                functionDeclarationProcessor.collectFromModuleItems(module.getBody(), packagePrefix);
-                // Determine dummy class names after all class names are known
-                functionDeclarationProcessor.determineDummyClassNames();
-                // Third pass: generate bytecode for classes/enums
+                collect(module.getBody(), packagePrefix);
                 moduleItemProcessor.generate(null, null, module.getBody(), null);
-                // Generate bytecode for standalone functions
                 functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
             } else if (program instanceof Swc4jAstScript script) {
-                // First pass: process imports (scripts typically don't have imports, but support it anyway)
-                importDeclProcessor.processImports(script.getBody());
-                // Second pass: collect type aliases and type declarations
-                typeAliasCollector.collectFromStmts(script.getBody());
-                classCollector.collectFromStmts(script.getBody(), packagePrefix);
-                enumCollector.collectFromStmts(script.getBody(), packagePrefix);
-                tsInterfaceCollector.collectFromStmts(script.getBody(), packagePrefix);
-                // Collect standalone functions
-                functionDeclarationProcessor.collectFromStmts(script.getBody(), packagePrefix);
-                // Determine dummy class names after all class names are known
-                functionDeclarationProcessor.determineDummyClassNames();
-                // Third pass: generate bytecode for classes/enums
+                collect(script.getBody(), packagePrefix);
                 stmtProcessor.generate(null, null, script.getBody(), null);
-                // Generate bytecode for standalone functions
                 functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
             }
         } finally {
@@ -87,6 +88,34 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
             // Exit package prefix scope if it was entered
             if (packagePrefix != null && !packagePrefix.isEmpty()) {
                 memory.getScopedPackage().exitScope();
+            }
+        }
+    }
+
+    private void registerTypes(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+        Map<String, ISwc4jAstDecl> decls = new HashMap<>();
+        for (DeclarationCollector.Declaration declaration : declarations) {
+            ISwc4jAstDecl decl = declaration.decl();
+            String name;
+            if (decl instanceof Swc4jAstClassDecl classDecl) {
+                name = classDecl.getIdent().getSym();
+                classCollector.registerType(declaration, name, JavaType.CLASS);
+            } else if (decl instanceof Swc4jAstTsInterfaceDecl tsInterfaceDecl && !tsInterfaceDecl.isDeclare()) {
+                name = tsInterfaceDecl.getId().getSym();
+                classCollector.registerType(declaration, name, JavaType.INTERFACE);
+            } else if (decl instanceof Swc4jAstTsEnumDecl tsEnumDecl && !tsEnumDecl.isDeclare()) {
+                name = tsEnumDecl.getId().getSym();
+                enumCollector.collect(declaration, tsEnumDecl);
+            } else {
+                continue;
+            }
+            String qualifiedName = declaration.getQualifiedName(name);
+            ISwc4jAstDecl otherDecl = decls.put(qualifiedName, decl);
+            if (otherDecl != null) {
+                // Both declarations would become the same class file
+                throw new Swc4jByteCodeCompilerException(memory.getScopedSourceCode().getSourceCode(), decl,
+                        "Duplicate declaration of " + qualifiedName + ", which is declared at line "
+                                + otherDecl.getSpan().getLine() + " already");
             }
         }
     }

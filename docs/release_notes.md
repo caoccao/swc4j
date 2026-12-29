@@ -8,7 +8,7 @@
 * Upgraded ES decorators to the current version of the proposal, as in TypeScript 5
 * Changed legacy decorators and their metadata to the behavior of TypeScript 5
 * Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`
-* Fixed bugs in token values, spans, the syntax tree after HTML-style comments, error messages, plugins, the sanitizer, TypeScript CommonJS output, `varDeclImports` and the precompile JSX transform
+* Fixed bugs in token values, spans, the syntax tree after HTML-style comments, error messages, plugins, the sanitizer, TypeScript CommonJS output, `varDeclImports`, the precompile JSX transform and the code generation of the bytecode compiler
 * See [Migrate from v2 to v3](migration/migrate_from_v2_to_v3.md) for the migration steps and all changes
 
 ## 2.4.0

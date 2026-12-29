@@ -14,18 +14,19 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Generates bytecode for this() constructor calls (constructor chaining).
@@ -33,9 +34,9 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
  */
 public final class CallExpressionForThisConstructorProcessor extends BaseAstProcessor<Swc4jAstCallExpr> {
     /**
-     * Constructs a processor with the specified compiler.
+     * Constructs a new CallExpressionForThisConstructorProcessor.
      *
-     * @param compiler the bytecode compiler
+     * @param compiler the bytecode compiler instance
      */
     public CallExpressionForThisConstructorProcessor(ByteCodeCompiler compiler) {
         super(compiler);
@@ -47,36 +48,15 @@ public final class CallExpressionForThisConstructorProcessor extends BaseAstProc
             ClassWriter classWriter,
             Swc4jAstCallExpr callExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        // Get the current class
-        String currentClassInternalName = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
-        if (currentClassInternalName == null) {
+        String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
+        if (currentClass == null || !currentClass.equals(classWriter.getClassName())) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "this() call outside of class context");
         }
-
-        // Load 'this' reference
+        String owner = currentClass;
+        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, callExpr.getArgs(), "this() constructor calls");
+        MemberResolver.ResolvedMethod constructor =
+                CallUtils.findConstructor(compiler, callExpr, owner, callExpr.getArgs(), argTypes);
         code.aload(0);
-
-        // Infer argument types and generate argument bytecode
-        var args = callExpr.getArgs();
-        StringBuilder paramDescriptors = new StringBuilder();
-        for (var arg : args) {
-            if (arg.getSpread().isPresent()) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not yet supported in this() constructor calls");
-            }
-            compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-            String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-            if (argType == null) {
-                argType = ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            paramDescriptors.append(argType);
-        }
-
-        String methodDescriptor = "(" + paramDescriptors + ")V";
-
-        // Generate invokespecial to call another constructor of this class
-        int ctorRef = cp.addMethodRef(currentClassInternalName, ConstantJavaMethod.METHOD_INIT, methodDescriptor);
-        code.invokespecial(ctorRef);
+        CallUtils.generateCall(compiler, code, classWriter, callExpr.getArgs(), argTypes, constructor);
     }
-
 }

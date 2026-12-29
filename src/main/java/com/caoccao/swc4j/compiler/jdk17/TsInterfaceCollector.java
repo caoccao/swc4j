@@ -14,16 +14,12 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.*;
-import com.caoccao.swc4j.ast.module.Swc4jAstExportDecl;
-import com.caoccao.swc4j.ast.module.Swc4jAstTsModuleBlock;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstTsModuleDecl;
 import com.caoccao.swc4j.ast.ts.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
@@ -31,11 +27,17 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 import com.caoccao.swc4j.utils.StringUtils;
 
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Collects interface declarations and registers them in the scoped type registries.
@@ -53,56 +55,56 @@ public final class TsInterfaceCollector {
         this.compiler = compiler;
     }
 
-    /**
-     * Collects interface declarations from module items.
-     *
-     * @param items          the module items to process
-     * @param currentPackage the current package name
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
-     */
-    public void collectFromModuleItems(List<ISwc4jAstModuleItem> items, String currentPackage) throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstModuleItem item : items) {
-            if (item instanceof Swc4jAstTsModuleDecl moduleDecl) {
-                String moduleName = getModuleName(moduleDecl);
-                String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                if (moduleDecl.getBody().isPresent() && moduleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                    collectFromModuleItems(block.getBody(), newPackage);
-                }
-            } else if (item instanceof Swc4jAstExportDecl exportDecl) {
-                ISwc4jAstDecl decl = exportDecl.getDecl();
-                if (decl instanceof Swc4jAstTsInterfaceDecl interfaceDecl) {
-                    processInterfaceDecl(interfaceDecl, currentPackage);
-                } else if (decl instanceof Swc4jAstTsModuleDecl tsModuleDecl) {
-                    String moduleName = getModuleName(tsModuleDecl);
-                    String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                    if (tsModuleDecl.getBody().isPresent() && tsModuleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                        collectFromModuleItems(block.getBody(), newPackage);
-                    }
-                }
+    private static void addMethod(JavaTypeInfo typeInfo, MethodInfo methodInfo, boolean isOptional) {
+        // Different types can erase to the same descriptor
+        if (typeInfo.getMethodOverloads(methodInfo.methodName()).stream()
+                .noneMatch(otherMethodInfo -> otherMethodInfo.descriptor().equals(methodInfo.descriptor()))) {
+            typeInfo.addMethod(methodInfo.methodName(), methodInfo);
+            if (isOptional) {
+                typeInfo.addOptionalMethod(methodInfo);
             }
         }
     }
 
     /**
-     * Collects interface declarations from statements.
+     * Collect the methods of the interfaces of a program, whose types are registered already.
      *
-     * @param stmts          the statements to process
-     * @param currentPackage the current package name
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param declarations the declarations
+     * @throws Swc4jByteCodeCompilerException if a type is unknown
      */
-    public void collectFromStmts(List<ISwc4jAstStmt> stmts, String currentPackage) throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstStmt stmt : stmts) {
-            if (stmt instanceof Swc4jAstTsInterfaceDecl interfaceDecl) {
-                processInterfaceDecl(interfaceDecl, currentPackage);
-            } else if (stmt instanceof Swc4jAstTsModuleDecl moduleDecl) {
-                String moduleName = getModuleName(moduleDecl);
-                String newPackage = currentPackage.isEmpty() ? moduleName : currentPackage + "." + moduleName;
-
-                if (moduleDecl.getBody().isPresent() && moduleDecl.getBody().get() instanceof Swc4jAstTsModuleBlock block) {
-                    collectFromModuleItems(block.getBody(), newPackage);
+    public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+        List<JavaTypeInfo> typeInfos = new ArrayList<>();
+        for (DeclarationCollector.Declaration declaration : declarations) {
+            if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl interfaceDecl && !interfaceDecl.isDeclare()) {
+                JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                        declaration.getQualifiedName(interfaceDecl.getId().getSym()).replace('.', '/'));
+                compiler.getMemory().getScopedPackage().enterPackage(declaration.packageName());
+                try {
+                    processInterfaceDecl(interfaceDecl, typeInfo);
+                } finally {
+                    compiler.getMemory().getScopedPackage().exitScope();
                 }
+                typeInfos.add(typeInfo);
+            }
+        }
+        for (JavaTypeInfo typeInfo : typeInfos) {
+            registerFunctionalInterface(typeInfo);
+        }
+    }
+
+    private void collectMethods(JavaTypeInfo typeInfo, List<MethodInfo> methodInfos) {
+        if (typeInfo.isDeclaredInTypeScript()) {
+            typeInfo.getMethods().values().stream().flatMap(List::stream)
+                    .filter(methodInfo -> !typeInfo.isOptionalMethod(methodInfo)).forEach(methodInfos::add);
+            for (JavaTypeInfo parentTypeInfo : typeInfo.getParentTypeInfos()) {
+                collectMethods(parentTypeInfo, methodInfos);
+            }
+        } else {
+            Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(
+                    typeInfo.getInternalName().replace('/', '.'));
+            if (clazz != null) {
+                Arrays.stream(clazz.getMethods()).filter(method -> Modifier.isAbstract(method.getModifiers()))
+                        .map(MemberResolver::toMethodInfo).forEach(methodInfos::add);
             }
         }
     }
@@ -123,10 +125,6 @@ public final class TsInterfaceCollector {
             return "is" + StringUtils.capitalize(propName);
         }
         return ConstantJavaMethod.METHOD_GET + StringUtils.capitalize(propName);
-    }
-
-    private String getModuleName(Swc4jAstTsModuleDecl moduleDecl) {
-        return moduleDecl.getId().toString();
     }
 
     /**
@@ -160,8 +158,8 @@ public final class TsInterfaceCollector {
         // Register getter method
         String getterName = getGetterName(propName, descriptor);
         String getterDescriptor = "()" + descriptor;
-        MethodInfo getterInfo = new MethodInfo(getterName, getterDescriptor, descriptor, false, false);
-        typeInfo.addMethod(getterName, getterInfo);
+        MethodInfo getterInfo = new MethodInfo(getterName, getterDescriptor, descriptor, false, false, true, MemberAccess.PUBLIC);
+        addMethod(typeInfo, getterInfo, false);
     }
 
     /**
@@ -195,36 +193,19 @@ public final class TsInterfaceCollector {
 
         // Register getter method: get(KeyType key): ValueType
         String getterDescriptor = "(" + keyDescriptor + ")" + valueDescriptor;
-        MethodInfo getterInfo = new MethodInfo(ConstantJavaMethod.METHOD_GET, getterDescriptor, valueDescriptor, false, false);
-        typeInfo.addMethod(ConstantJavaMethod.METHOD_GET, getterInfo);
+        MethodInfo getterInfo = new MethodInfo(ConstantJavaMethod.METHOD_GET, getterDescriptor, valueDescriptor, false, false, true, MemberAccess.PUBLIC);
+        addMethod(typeInfo, getterInfo, false);
 
         // Register setter method (if not readonly): set(KeyType key, ValueType value): void
         if (!indexSig.isReadonly()) {
             String setterDescriptor = "(" + keyDescriptor + valueDescriptor + ")V";
-            MethodInfo setterInfo = new MethodInfo(ConstantJavaMethod.METHOD_SET, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false);
-            typeInfo.addMethod(ConstantJavaMethod.METHOD_SET, setterInfo);
+            MethodInfo setterInfo = new MethodInfo(ConstantJavaMethod.METHOD_SET, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false, true, MemberAccess.PUBLIC);
+            addMethod(typeInfo, setterInfo, false);
         }
     }
 
-    /**
-     * Processes an interface declaration and registers it in both registries.
-     *
-     * @param interfaceDecl  the interface declaration to process
-     * @param currentPackage the current package name
-     */
-    private void processInterfaceDecl(Swc4jAstTsInterfaceDecl interfaceDecl, String currentPackage) throws Swc4jByteCodeCompilerException {
-        if (interfaceDecl.isDeclare()) {
-            return; // Skip ambient declarations
-        }
-
-        String interfaceName = interfaceDecl.getId().getSym();
-        String qualifiedName = currentPackage.isEmpty() ? interfaceName : currentPackage + "." + interfaceName;
-        String internalName = qualifiedName.replace('.', '/');
-
-        // Create JavaTypeInfo for this interface
-        JavaTypeInfo typeInfo = new JavaTypeInfo(interfaceName, currentPackage, internalName, JavaType.INTERFACE);
-        typeInfo.setDeclaredInTypeScript(true);
-
+    private void processInterfaceDecl(Swc4jAstTsInterfaceDecl interfaceDecl, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
         // Process extends clause
         for (Swc4jAstTsExprWithTypeArgs extendsExpr : interfaceDecl.getExtends()) {
             JavaTypeInfo parentInfo = resolveParentTypeInfo(extendsExpr.getExpr());
@@ -260,6 +241,12 @@ public final class TsInterfaceCollector {
                     processSetterSignature(setter, typeInfo);
                 } else if (element instanceof Swc4jAstTsIndexSignature indexSig) {
                     processIndexSignature(indexSig, typeInfo);
+                } else if (element instanceof Swc4jAstTsCallSignatureDecl callSig) {
+                    processSignature("call", callSig.getParams(), callSig.getTypeAnn(),
+                            ConstantJavaType.ABBR_VOID, false, typeInfo);
+                } else if (element instanceof Swc4jAstTsConstructSignatureDecl constructSig) {
+                    processSignature("create", constructSig.getParams(), constructSig.getTypeAnn(),
+                            ConstantJavaType.LJAVA_LANG_OBJECT, false, typeInfo);
                 }
             }
         } finally {
@@ -268,11 +255,6 @@ public final class TsInterfaceCollector {
             }
         }
 
-        // Register the interface in the scoped type registry
-        compiler.getMemory().getScopedJavaTypeRegistry().registerInterface(qualifiedName, typeInfo);
-
-        // Register the simple name as an alias in the scoped type alias registry
-        compiler.getMemory().getScopedTypeAliasRegistry().registerAlias(interfaceName, qualifiedName);
     }
 
     /**
@@ -281,33 +263,10 @@ public final class TsInterfaceCollector {
      * @param method   the method signature
      * @param typeInfo the JavaTypeInfo to register the method in
      */
-    private void processMethodSignature(Swc4jAstTsMethodSignature method, JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
-        String methodName = getPropertyName(method.getKey());
-
-        // Build method descriptor
-        StringBuilder paramDescriptors = new StringBuilder("(");
-        for (ISwc4jAstTsFnParam param : method.getParams()) {
-            String paramType = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    paramType = compiler.getTypeResolver().mapTsTypeToDescriptor(
-                            bindingIdent.getTypeAnn().get().getTypeAnn());
-                }
-            }
-            paramDescriptors.append(paramType);
-        }
-        paramDescriptors.append(")");
-
-        // Get return type
-        String returnType = ConstantJavaType.ABBR_VOID; // Default to void
-        if (method.getTypeAnn().isPresent()) {
-            returnType = compiler.getTypeResolver().mapTsTypeToDescriptor(
-                    method.getTypeAnn().get().getTypeAnn());
-        }
-
-        String fullDescriptor = paramDescriptors + returnType;
-        MethodInfo methodInfo = new MethodInfo(methodName, fullDescriptor, returnType, false, false);
-        typeInfo.addMethod(methodName, methodInfo);
+    private void processMethodSignature(Swc4jAstTsMethodSignature method, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
+        processSignature(getPropertyName(method.getKey()), method.getParams(), method.getTypeAnn(),
+                ConstantJavaType.ABBR_VOID, method.isOptional(), typeInfo);
     }
 
     /**
@@ -328,15 +287,15 @@ public final class TsInterfaceCollector {
         // Register getter method
         String getterName = getGetterName(propName, descriptor);
         String getterDescriptor = "()" + descriptor;
-        MethodInfo getterInfo = new MethodInfo(getterName, getterDescriptor, descriptor, false, false);
-        typeInfo.addMethod(getterName, getterInfo);
+        MethodInfo getterInfo = new MethodInfo(getterName, getterDescriptor, descriptor, false, false, true, MemberAccess.PUBLIC);
+        addMethod(typeInfo, getterInfo, prop.isOptional());
 
         // Register setter method (if not readonly)
         if (!prop.isReadonly()) {
             String setterName = ConstantJavaMethod.METHOD_SET + StringUtils.capitalize(propName);
             String setterDescriptor = "(" + descriptor + ")V";
-            MethodInfo setterInfo = new MethodInfo(setterName, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false);
-            typeInfo.addMethod(setterName, setterInfo);
+            MethodInfo setterInfo = new MethodInfo(setterName, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false, true, MemberAccess.PUBLIC);
+            addMethod(typeInfo, setterInfo, prop.isOptional());
         }
     }
 
@@ -362,8 +321,41 @@ public final class TsInterfaceCollector {
         // Register setter method
         String setterName = ConstantJavaMethod.METHOD_SET + StringUtils.capitalize(propName);
         String setterDescriptor = "(" + descriptor + ")V";
-        MethodInfo setterInfo = new MethodInfo(setterName, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false);
-        typeInfo.addMethod(setterName, setterInfo);
+        MethodInfo setterInfo = new MethodInfo(setterName, setterDescriptor, ConstantJavaType.ABBR_VOID, false, false, true, MemberAccess.PUBLIC);
+        addMethod(typeInfo, setterInfo, false);
+    }
+
+    private void processSignature(
+            String name,
+            List<ISwc4jAstTsFnParam> params,
+            Optional<Swc4jAstTsTypeAnn> typeAnn,
+            String defaultReturnType,
+            boolean isOptional,
+            JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
+        StringBuilder descriptor = new StringBuilder("(");
+        for (ISwc4jAstTsFnParam param : params) {
+            descriptor.append(param instanceof Swc4jAstBindingIdent bindingIdent && bindingIdent.getTypeAnn().isPresent()
+                    ? compiler.getTypeResolver().mapTsTypeToDescriptor(bindingIdent.getTypeAnn().get().getTypeAnn())
+                    : ConstantJavaType.LJAVA_LANG_OBJECT);
+        }
+        String returnType = typeAnn.isPresent()
+                ? compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.get().getTypeAnn()) : defaultReturnType;
+        addMethod(typeInfo, new MethodInfo(
+                name, descriptor.append(')').append(returnType).toString(), returnType,
+                false, false, true, MemberAccess.PUBLIC), isOptional);
+    }
+
+    /**
+     * Register an interface with one method that is not optional, so that arrow functions can implement it.
+     */
+    private void registerFunctionalInterface(JavaTypeInfo typeInfo) {
+        List<MethodInfo> methodInfos = new ArrayList<>();
+        collectMethods(typeInfo, methodInfos);
+        if (methodInfos.size() == 1) {
+            MethodInfo methodInfo = methodInfos.get(0);
+            compiler.getMemory().getScopedFunctionalInterfaceRegistry().register(typeInfo.getInternalName(),
+                    methodInfo.methodName(), ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()), methodInfo.returnType());
+        }
     }
 
     /**

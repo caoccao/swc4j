@@ -25,9 +25,10 @@ This feature provides a compiler that:
 - Abstract classes and methods
 - Constructors with parameter properties (`constructor(public x: int)`)
 - Constructor overloading and chaining (`this(...)`)
+- A class without a constructor has the constructors of its superclass, as in TypeScript
 - Method overloading (same name, different parameter types/arity)
 - Static fields, methods, and static initialization blocks
-- Private methods and fields (ES2022 `#method` syntax)
+- Private methods and fields (ES2022 `#method` syntax), which can have the name of another member
 - Class fields with initializers
 - Access modifiers (`public`, `private`, `protected`)
 - Generics (basic support)
@@ -35,12 +36,13 @@ This feature provides a compiler that:
 - Cross-namespace class instantiation with qualified names (`new com.math.Adder()`)
 
 **Functions:**
-- Standalone functions (compiled to static methods in a default `$` class)
+- Standalone functions (compiled to static methods in a default `$` class), which other functions and classes can call by name
 - Method parameters with type annotations
-- Default parameter values (compiled to method overloads)
+- Default parameter values (compiled to method overloads), which can use the parameters before them. A declared overload wins over a compiled one
 - Varargs parameters
 - Recursion and mutual recursion
-- Arrow functions and closures
+- Arrow functions and closures, which share the captured variables and parameters with their surroundings. Each iteration of a loop has variables of its own
+- Arrow functions without a type implement an interface of `java.util.function` that fits, or a generated one if there is none
 
 **Type System:**
 - Type inference for variables and expressions
@@ -60,12 +62,12 @@ This feature provides a compiler that:
 - `throw`
 
 **Expressions:**
-- Arithmetic operators (`+`, `-`, `*`, `/`, `%`)
+- Arithmetic operators (`+`, `-`, `*`, `/`, `%`, `**`)
 - Comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`, `===`, `!==`)
-- Logical operators (`&&`, `||`, `!`)
+- Logical operators (`&&`, `||`, `!`, `??`)
 - Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`)
 - Unary operators (`-`, `+`, `!`, `~`, `++`, `--`)
-- Assignment operators (`=`, `+=`, `-=`, `*=`, `/=`, etc.)
+- Assignment operators (`=`, `+=`, `-=`, `*=`, `/=`, `**=`, `<<=`, `&&=`, `||=`, `??=`, etc.) for variables, fields, array and list elements, and map entries
 - Conditional (ternary) operator (`? :`)
 - String concatenation
 - Template literals
@@ -87,9 +89,9 @@ This feature provides a compiler that:
 
 **TypeScript-Specific:**
 - TypeScript interfaces compiled to Java interfaces
-- Interface property declarations generate abstract getter/setter methods
+- Interface property declarations generate abstract getter/setter methods. A public field with the name of the property implements them
 - Interface extends (single and multiple)
-- TypeScript enums compiled to Java enums
+- TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`
 - `using` declarations (resource management)
 - Destructuring patterns (array, object, rest)
 
@@ -305,20 +307,29 @@ Specialized processors for each AST node type:
 - Decimal literals → `double`
 - String literals → `String`
 - Boolean literals → `boolean`
-- `null` → `Object`
-- Variables → lookup in inferred types map
+- `null` → the type of the surroundings, or `Object` for a variable or a return value
+- Variables → declared type, or type of the initializer
+- Conditional expressions, `&&`, `||` and `??` → common type of the operands
+- Optional chains → type of the last member, with the wrapper type for a primitive, because the chain can be `null`
+- Arrow functions → functional interface
 - `new` expressions → class type
 - Method calls → return type from registry or reflection
 
 **Type Conversions:**
 - Explicit annotations override inference (e.g., `const a: float = 123.456`)
 - Automatic boxing/unboxing for wrapper types
-- Primitive widening conversions (int → long, float → double)
+- Primitive conversions to the type of the variable, the parameter or the return value, e.g. `let a: int = 5; a *= 2.5` sets `a` to `12`
+- Narrow types wrap at their width, e.g. `127` of type `byte` becomes `-128` after `++`
+- Elements of lists and entries of maps have the type `Object`. The compiler converts them where a type is known, e.g. `let x: int = a[0]`, and calculates with their types at runtime, e.g. in `a[0] += 2`
 - String concatenation via `StringBuilder`
+
+**Conditions:** `if`, loops, `!`, `&&`, `||` and `? :` follow JavaScript. `null`, `0`, `NaN`, `""` and `false` are false, also as wrapper types.
+
+**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. The size of a Java array such as `int[]` is fixed.
 
 ## Testing
 
-The compiler has 259 test files covering:
+The compiler has 275 test files covering:
 
 | Category | Count | Covers |
 |----------|-------|--------|
@@ -342,14 +353,18 @@ See the [Bytecode Compiler tutorials](tutorials/README.md) for a progressive gui
 If you get a compilation exception:
 - **"Unresolved type"**: Import the type with `import { X } from 'java.pkg'` or register it in `typeAliasMap`
 - **"Cannot infer return type"**: Add an explicit return type annotation to the method
-- **"Method not found"**: Check parameter types match the method signature
+- **"Method not found"** or **"Constructor not found"**: Check parameter types match the method signature. All arguments have to fit
+- **"has to return a value on every path"**: Add the missing `return` or `throw`
+- **"is not abstract and does not implement"**: Implement the methods of the interface or of the abstract superclass
+- **"is not accessible here"**: A private or protected member of another class is used
+- **"Duplicate declaration"**: Two classes, interfaces or enums of a namespace have the same name
+- **"cannot be converted to"**: Use a cast with `as`, or a variable of a fitting type
+- **"it is not mutable"**: A `const` variable is assigned
+- **"but the limit is"**: Split the method. The class file format allows 65,535 bytes of code and 255 parameter slots per method
 
 ### VerifyError
 
-If you get a `VerifyError` at runtime:
-- Incorrect bytecode generation (wrong instruction sequence)
-- Type mismatch (e.g., trying to `freturn` when method returns `int`)
-- Stack imbalance (wrong max stack size)
+The compiler checks the types of all values and calculates the stack map frames itself. If you get a `VerifyError`, it is a bug of the compiler. Please report it with the TypeScript code.
 
 ### ClassCastException
 

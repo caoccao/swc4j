@@ -1,0 +1,2037 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler;
+
+import org.assertj.core.api.Assertions;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.lang.reflect.Constructor;
+import java.util.Arrays;
+
+/**
+ * Tests for classes, members and the resolution of names in compiled programs.
+ */
+public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultArgumentsAndOverloads(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(x: int): int {
+                      return x;
+                    }
+                    g(x: int, y: int = 1): int {
+                      return x+y;
+                    }
+                    f(): int {
+                      return this.g(3);
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(a: int, b: int = a+1, c: int = a+b): int {
+                      return a+b+c
+                    }
+                    f(): int {
+                      return this.g(2)-this.g(1, 1)+3
+                    }
+                  }
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(a: long, b: double = a, c: long = 2): long {
+                      return a+c
+                    }
+                    f(): long {
+                      return this.g(1)
+                    }
+                  }
+                }""")).isEqualTo(3L);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static g(a: int = 2): int {
+                      return a
+                    }
+                    f(): int {
+                      return Test.g()
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    constructor(public a: int = 3, b: int = a) {}
+                    f(): int {
+                      return this.a
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    v: int = 4;
+                    g(x: int = this.v): int {
+                      return x
+                    }
+                    f(): int {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { IntSupplier } from "java.util.function";
+                namespace n {
+                  export class Test {
+                    g(x: int, h: IntSupplier = () => x+1): int {
+                      return h()
+                    }
+                    f(): int {
+                      return this.g(6)
+                    }
+                  }
+                }""")).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultArgumentsOfEarlierParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(x: int, y: int = x+1): int {
+                      return y;
+                    }
+                    f(): int {
+                      return this.g(3)
+                    }
+                  }
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDuplicateDeclarations(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return 1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return 2
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return 1
+                    }
+                  }
+                  export class Test {
+                    g(): int {
+                      return 2
+                    }
+                  }
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testEnumMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum State {
+                    A = 2, B = 4
+                  }
+                  export class Test {
+                    f(): int {
+                      return State.B.getValue()
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum State {
+                    A = 2, B = 4
+                  }
+                  export class Test {
+                    f(): int {
+                      let s: State = State.B;
+                      return s.getValue()
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum State {
+                    A = 2, B = 4
+                  }
+                  export class Test {
+                    f(): int {
+                      return State.B.ordinal()
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum E {
+                    A, B, C
+                  }
+                  export class Test {
+                    f(): int {
+                      let s: int = 0;
+                      for (const e of E.values()) {
+                        s += e.ordinal()
+                      }
+                      return s-1
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum E {
+                    A = "a", B = "b"
+                  }
+                  export class Test {
+                    f(): String {
+                      return E.fromValue("b").name()
+                    }
+                  }
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum E {
+                    A = "a", B = "b"
+                  }
+                  export class Test {
+                    f(): String {
+                      return E.valueOf("B").getValue()
+                    }
+                  }
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum E {
+                    A = 1, B = 3
+                  }
+                  export class Test {
+                    g(e: E): int {
+                      switch (e) {
+                        case E.A: return 1;
+                        case E.B: return 3;
+                        default: return 0
+                      }
+                    }
+                    f(): int {
+                      return this.g(E.B)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export enum E {
+                    A = 1, B = 3
+                  }
+                  export class Test {
+                    g(e: E): int {
+                      switch (e) {
+                        case E.A: return 1;
+                        default: return 0
+                      }
+                    }
+                    f(): int {
+                      return this.g(null)
+                    }
+                  }
+                }""")).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFieldsOfOtherInstances(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Acc {
+                    constructor(public x: int) {}
+                  }
+                  export class Test {
+                    f(): int {
+                      let a: Acc = new Acc(2);
+                      a.x = 3;
+                      return a.x;
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Parent {
+                    x: int = 2;
+                  }
+                  export class Test extends Parent {
+                    f(): int {
+                      this.x = 4;
+                      return this.x;
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    constructor(public x: int, protected y: int = 2) {}
+                    s(): int {
+                      return this.x+this.y
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new P(10).s()
+                    }
+                  }
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    v: int;
+                    constructor(x: int) {
+                      this.v = x
+                    }
+                  }
+                  export class C extends P {
+                    constructor() {
+                      super(4);
+                      this.v = this.v+5
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new C().v
+                    }
+                  }
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class C {
+                    v: int = 1;
+                    constructor(a: int) {
+                      this.v = a
+                    }
+                    static of(): C {
+                      return new C(11)
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return C.of().v
+                    }
+                  }
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class L {
+                    next: L = null;
+                    constructor(public v: int) {}
+                  }
+                  export class Test {
+                    f(): int {
+                      const a: L = new L(1);
+                      a.next = new L(2);
+                      a.next.next = new L(3);
+                      let s: int = 0;
+                      let c: L = a;
+                      while (c != null) {
+                        s += c.v;
+                        c = c.next
+                      }
+                      return s
+                    }
+                  }
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class L {
+                    next: L = null;
+                    constructor(public v: int) {}
+                  }
+                  export class Test {
+                    f(): int {
+                      const a: L = new L(1);
+                      a.next = new L(2);
+                      a.next.v += 3;
+                      return a.next?.v+(a.next.next?.v ?? 1)
+                    }
+                  }
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    a: int[] = [1, 2];
+                    f(): int {
+                      this.a[0] += 9;
+                      this.a[1] = this.a[0]++;
+                      return this.a[1]*2
+                    }
+                  }
+                }""")).isEqualTo(20);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    static c: int = 3
+                  }
+                  export class Test extends P {
+                    f(): int {
+                      return Test.c
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    static c(): int {
+                      return 4
+                    }
+                  }
+                  export class Test extends P {
+                    f(): int {
+                      return Test.c()
+                    }
+                  }
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testForwardedConstructors(JdkVersion jdkVersion) throws Exception {
+        Class<?> clazz = compile(jdkVersion, """
+                namespace n {
+                  export class Parent {
+                    constructor(public x: int, y: int = 1) {}
+                    private constructor(z: String) {}
+                  }
+                  export class Test extends Parent {
+                    v: int = 3;
+                    f(): int {
+                      return this.x + this.v;
+                    }
+                  }
+                }""", false).getClass("n.Test");
+        Assertions.assertThat(Arrays.stream(clazz.getDeclaredConstructors()).map(Constructor::toString))
+                .containsExactlyInAnyOrder("public n.Test(int)", "public n.Test(int,int)");
+        Object test = clazz.getConstructor(int.class).newInstance(4);
+        Assertions.assertThat(clazz.getMethod("f").invoke(test)).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGenericsAndTypeAliases(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    id<T>(x: T): T {
+                      return x
+                    }
+                    f(): int {
+                      return this.id(3)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Box<T> {
+                    constructor(public v: T) {}
+                    get(): T {
+                      return this.v
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      return new Box("s").get()
+                    }
+                  }
+                }""")).isEqualTo("s");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Box<T extends Number> {
+                    v: T;
+                    constructor(v: T) {
+                      this.v = v
+                    }
+                    get(): T {
+                      return this.v
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new Box(7).get().intValue()
+                    }
+                  }
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const g = <T>(x: T): T => x;
+                  return g(3)
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  type Id = int;
+                  export class Test {
+                    g(x: Id): Id {
+                      return x+1
+                    }
+                    f(): int {
+                      return this.g(3)
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  type S = String;
+                  export class Test {
+                    f(): int {
+                      let s: S = "hello";
+                      return s.length
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int|null = 3;
+                  return x
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let x: String|null = "a";
+                  return x
+                }""")).isEqualTo("a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInaccessibleMembers(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Parent {
+                    private x: int = 2;
+                  }
+                  export class Test extends Parent {
+                    f(): int {
+                      return this.x;
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Parent {
+                    private g(): int {
+                      return 1;
+                    }
+                  }
+                  export class Test extends Parent {
+                    f(): int {
+                      return this.g();
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class A {
+                    private x: int = 1;
+                    sum(o: A): int {
+                      return this.x+o.x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new A().sum(new A())
+                    }
+                  }
+                }""")).isEqualTo(3);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class A {
+                    private x: int = 1
+                  }
+                  export class Test {
+                    f(): int {
+                      const a: A = new A();
+                      a.x = 2;
+                      return 1
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class A {
+                    private x: int = 1
+                  }
+                  export class Test {
+                    f(): int {
+                      const a: A = new A();
+                      a.x++;
+                      return 1
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class A {
+                    private static x(): int {
+                      return 1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return A.x()
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    private g(): int {
+                      return 1
+                    }
+                    f(): int {
+                      return new P().h()
+                    }
+                  }
+                  export class P {
+                    h(): int {
+                      return new Test().g()
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    protected v: int = 4
+                  }
+                  export class Test extends P {
+                    f(): int {
+                      return this.v
+                    }
+                  }
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInferredReturnTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(b: boolean) {
+                      if (b) {
+                        let r: int = 1;
+                        return r
+                      } else {
+                        let r: String = "s";
+                        return 2
+                      }
+                    }
+                    f(): int {
+                      return this.g(true)
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(b: boolean) {
+                      if (b) {
+                        const r = 1;
+                        return r
+                      }
+                      return 1.5
+                    }
+                    f(): double {
+                      return this.g(false)
+                    }
+                  }
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g() {
+                      const h = () => {
+                        const k = () => {
+                          return "s"
+                        };
+                        return 3
+                      };
+                      return h()
+                    }
+                    f(): int {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g() {
+                      for (const x of [1, 2]) {
+                        if (x == 2)return x
+                      }
+                      return 0
+                    }
+                    f(): Object {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g() {
+                      try {
+                        const q: int = 7;
+                        return q
+                      } catch (e) {
+                        return 0
+                      } finally {}
+                    }
+                    f(): int {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(b: boolean) {
+                      if (b)return null;
+                      return "n"
+                    }
+                    f(): Object {
+                      return this.g(false)
+                    }
+                  }
+                }""")).isEqualTo("n");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g() {
+                      return this.h()+1
+                    }
+                    h() {
+                      return this.k()+1
+                    }
+                    k() {
+                      return 3
+                    }
+                    f(): int {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInheritedConstructors(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    constructor(x: int) {
+                      this.v = x
+                    }
+                    v: int = 1;
+                  }
+                  export class C extends P {
+                    w: int = this.v+1;
+                  }
+                  export class Test {
+                    f(): int {
+                      let c: C = new C(3);
+                      return c.v+c.w
+                    }
+                  }
+                }""")).isEqualTo(7);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class P {
+                    constructor(x: int) {}
+                  }
+                  export class C extends P {
+                    constructor() {}
+                  }
+                  export class Test {
+                    f(): int {
+                      return 1
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class C {
+                    v: int;
+                    constructor(x: int) {
+                      let y: int = x+1;
+                      this.v = y;
+                    }
+                  }
+                  export class D extends C {
+                    constructor(a: int) {
+                      const b: int = a*2;
+                      super(b);
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new D(2).v
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class C {
+                    constructor(public a: int) {}
+                  }
+                  export class D extends C {
+                    constructor() {
+                      this(5)
+                    }
+                    constructor(b: int) {
+                      super(b+1)
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new D().a
+                    }
+                  }
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class A {
+                    constructor(protected x: int) {}
+                  }
+                  export class Test extends A {
+                    constructor() {
+                      const g = (): int => 10;
+                      super(g()+1)
+                    }
+                    f(): int {
+                      return this.x
+                    }
+                  }
+                }""")).isEqualTo(11);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInheritedImplementations(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int, y: int): int
+                  }
+                  export class C implements I {
+                    a(x: int): int {
+                      return x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.a(3, 9)
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(): int
+                  }
+                  export abstract class B implements I {}
+                  export class C extends B {
+                    a(): int {
+                      return 3
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.a()
+                    }
+                  }
+                }""")).isEqualTo(3);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export interface I {
+                    a(): int
+                  }
+                  export abstract class B implements I {}
+                  export class C extends B {}
+                  export class Test {
+                    f(): int {
+                      return 1
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(): int
+                  }
+                  export class B {
+                    a(): int {
+                      return 3
+                    }
+                  }
+                  export class C extends B implements I {}
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.a()
+                    }
+                  }
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInterfaceImplementation(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export interface Action {
+                    g(): int;
+                  }
+                  export class Test implements Action {
+                    f(): int {
+                      let a: Action = this;
+                      return a.g()
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export abstract class P {
+                    abstract g(): String;
+                    h(): String {
+                      return this.g()
+                    }
+                  }
+                  export class C extends P {
+                    g(): String {
+                      return "P"
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      return new C().h()
+                    }
+                  }
+                }""")).isEqualTo("P");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export abstract class P {
+                    abstract g(): String;
+                  }
+                  export class C extends P {}
+                  export class Test {
+                    f(): String {
+                      return ""
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Comparator } from "java.util";
+                namespace n {
+                  export class C implements Comparator {
+                    compare(a: Integer, b: Integer): int {
+                      return b-a
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      let c: Comparator = new C();
+                      return c.compare(2, 5)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    name: String
+                  }
+                  export class C implements I {
+                    name: String = "x"
+                  }
+                  export class Test {
+                    f(): String {
+                      let i: I = new C();
+                      return i.getName()
+                    }
+                  }
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    g(x: Object): Object
+                  }
+                  export class C implements I {
+                    g(x: Integer): Integer {
+                      return x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      let i: I = new C();
+                      return i.g(3)
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    b?: String
+                  }
+                  export class C implements I {
+                    b: String = null;
+                    a(x: int): int {
+                      return x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.a(4)
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface A {
+                    a(): int
+                  }
+                  export interface B extends A {
+                    b(): int
+                  }
+                  export class C implements B {
+                    a(): int {
+                      return 1
+                    }
+                    b(): int {
+                      return 3
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const x: B = new C();
+                      return x.a()+x.b()
+                    }
+                  }
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInterfaceProperties(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    x: int;
+                    readonly y: boolean
+                  }
+                  export class C implements I {
+                    constructor(public x: int, public y: boolean) {}
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C(1, true);
+                      i.setX(5);
+                      return i.isY()?i.getX(): 0
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I<T> {
+                    v: T;
+                    get(k: T): T
+                  }
+                  export class C implements I<String> {
+                    v: String = "v";
+                    get(k: String): String {
+                      return this.v+k
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      const i: I<String >= new C();
+                      return i.get("") as String
+                    }
+                  }
+                }""")).isEqualTo("v");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    readonly name: String
+                  }
+                  export class C implements I {
+                    get name(): String {
+                      return "g"
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      const i: I = new C();
+                      return i.getName()
+                    }
+                  }
+                }""")).isEqualTo("g");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    v: int
+                  }
+                  export class C implements I {
+                    w: int = 0;
+                    get v(): int {
+                      return this.w
+                    }
+                    set v(x: int) {
+                      this.w = x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      i.setV(5);
+                      return i.getV()
+                    }
+                  }
+                }""")).isEqualTo(6);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export interface I {
+                    v: int
+                  }
+                  export class C implements I {}
+                  export class Test {
+                    f(): int {
+                      return 1
+                    }
+                  }
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testJavaInterop(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    toString(): String {
+                      return "Test"
+                    }
+                    f(): String {
+                      return `${this}`
+                    }
+                  }
+                }""")).isEqualTo("Test");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { ArrayList } from "java.util";
+                namespace n {
+                  export class L extends ArrayList {
+                    addTwo(): void {
+                      this.add(1);
+                      this.add(2)
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      let l: L = new L();
+                      l.addTwo();
+                      return l.size()
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { RuntimeException } from "java.lang";
+                namespace n {
+                  export class E extends RuntimeException {
+                    constructor(m: String) {
+                      super(m)
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      try {
+                        throw new E("m")
+                      } catch (e: RuntimeException) {
+                        return e.getMessage()
+                      }
+                    }
+                  }
+                }""")).isEqualTo("m");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Math } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return Math.max(1, 3)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Math } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): double {
+                      return Math.max(1, 3.0)
+                    }
+                  }
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Math } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): double {
+                      let i: int = 4;
+                      return Math.sqrt(i)
+                    }
+                  }
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { StringBuilder } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): String {
+                      return new StringBuilder().append("a").append("b").append("c").toString()
+                    }
+                  }
+                }""")).isEqualTo("abc");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { HashMap } from "java.util";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      const m: HashMap = new HashMap();
+                      m.put("a", 1);
+                      m.put("b", 2);
+                      return m.size()
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { HashMap } from "java.util";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      const m: HashMap = new HashMap();
+                      m.put("a", 1);
+                      m["b"] = 2;
+                      return m.get("b")
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { ArrayList, List } from "java.util";
+                namespace n {
+                  export class Test {
+                    g(l: List): int {
+                      return l.size()+l.length
+                    }
+                    f(): int {
+                      const l: ArrayList = new ArrayList();
+                      l.add(1);
+                      l[1] = 2;
+                      return this.g(l)-1
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Thread } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): String {
+                      const t: Thread = new Thread(() => {}, "T1");
+                      return t.getName()
+                    }
+                  }
+                }""")).isEqualTo("T1");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Callable } from "java.util.concurrent";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      const c: Callable = () => 5;
+                      return c.call()
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Collections, ArrayList, Comparator } from "java.util";
+                namespace n {
+                  export class Test {
+                    f(): String {
+                      const l: ArrayList = new ArrayList();
+                      l.add("a");
+                      l.add("b");
+                      const c: Comparator = (x: String, y: String): int => y.compareTo(x);
+                      Collections.sort(l, c);
+                      return l.get(0)+","+l.get(1)
+                    }
+                  }
+                }""")).isEqualTo("b,a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMethodSelection(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    g(x: String, y: int): int {
+                      return y;
+                    }
+                    f(): int {
+                      return this.g(1, 2)
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    g(x: int, y: int): int {
+                      return y;
+                    }
+                    f(): int {
+                      return this.g("bad", 2)
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                import { Math } from "java.lang";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return Math.max("bad", 2)
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Collections, ArrayList } from "java.util";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      let x: ArrayList = new ArrayList();
+                      Collections.reverse(x);
+                      return 1
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Collections, ArrayList } from "java.util";
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      let x: ArrayList = new ArrayList();
+                      Collections.sort(x);
+                      return 1
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Parent {
+                    g(): int {
+                      return 3;
+                    }
+                  }
+                  export class Acc extends Parent {}
+                  export class Test {
+                    run(a: Parent): int {
+                      return a.g()
+                    }
+                    f(): int {
+                      let a: Acc = new Acc();
+                      return this.run(a)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(a: Object[]): int {
+                      return a.length
+                    }
+                    f(): int {
+                      const s: String[] = ["a"];
+                      return this.g(s)
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static g(b: int, ...a: Object[]): int {
+                      return a.length
+                    }
+                    f(): int {
+                      return Test.g(1, "x", 2)
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(x: int): String {
+                      return "int"
+                    }
+                    g(x: double): String {
+                      return "double"
+                    }
+                    g(x: String): String {
+                      return "s"
+                    }
+                    f(): String {
+                      return this.g(1)
+                    }
+                  }
+                }""")).isEqualTo("int");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(x: int): String {
+                      return "int"
+                    }
+                    g(x: double): String {
+                      return "double"
+                    }
+                    f(): String {
+                      return this.g(1.5)
+                    }
+                  }
+                }""")).isEqualTo("double");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class A {}
+                  export class B extends A {}
+                  export class Test {
+                    g(x: Object): String {
+                      return "o"
+                    }
+                    g(x: B): String {
+                      return "b"
+                    }
+                    f(): String {
+                      return this.g(new A())
+                    }
+                  }
+                }""")).isEqualTo("o");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class A {}
+                  export class B extends A {}
+                  export class Test {
+                    g(x: A): String {
+                      return "a"
+                    }
+                    g(x: B): String {
+                      return "b"
+                    }
+                    f(): String {
+                      return this.g(new B())
+                    }
+                  }
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(...a: int[]): int {
+                      let s: int = 0;
+                      for (const i of a) {
+                        s += i
+                      }
+                      return s
+                    }
+                    f(): int {
+                      return this.g(1, 2, 3)+this.g()
+                    }
+                  }
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(s: String, ...a: String[]): String {
+                      return a.join(s)
+                    }
+                    f(): String {
+                      return this.g("-", "a", "b")
+                    }
+                  }
+                }""")).isEqualTo("a-b");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return this.g(null)
+                    }
+                    g(x: String): int {
+                      return x == null?1: 2
+                    }
+                  }
+                }""")).isEqualTo(1);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return this.nope()
+                    }
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      return this.nope
+                    }
+                  }
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNamesOfGeneratedClasses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test$Lambda$1 {
+                    v: int = 2
+                  }
+                  export class Test$Lambda$2 {
+                    v: int = 1
+                  }
+                  export class Test {
+                    f(): int {
+                      const g = (): int => 2;
+                      return g()+new Test$Lambda$1().v+new Test$Lambda$2().v
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$1", """
+                export class $ {
+                  v: int = 1
+                }
+                export function g(): int {
+                  return 2+new $().v
+                }
+                export class T {}
+                export function f(): int {
+                  return g()
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNamespaces(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  class Acc {
+                    x: int = 3
+                  }
+                  export class Test {
+                    f(): int {
+                      let a: Acc = new Acc();
+                      return a.x;
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  class Acc {
+                    g(): int {
+                      return 3;
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      let a: Acc = new Acc();
+                      return a.g();
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export class Counter {
+                  x: int = 2;
+                  next(): int {
+                    return this.x
+                  }
+                }
+                export function f(): int {
+                  let a: Counter = new Counter();
+                  return a.next()
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "Test", """
+                export class Counter {
+                  x: int = 2;
+                  next(): int {
+                    return this.x
+                  }
+                }
+                export class Test {
+                  f(): int {
+                    let a: Counter = new Counter();
+                    return a.next()
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  class Hid {
+                    v(): int {
+                      return 8
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new Hid().v()
+                    }
+                  }
+                }""")).isEqualTo(8);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  class Hid {
+                    v(): int {
+                      return 8
+                    }
+                  }
+                }
+                namespace m {
+                  export class Test {
+                    f(): int {
+                      return new Hid().v()
+                    }
+                  }
+                }""");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class A {
+                    static v: int = 1
+                  }
+                  export namespace o {
+                    export class A {
+                      static v: int = 2
+                    }
+                    export class T {
+                      g(): int {
+                        return A.v
+                      }
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      return new o.T().g()
+                    }
+                  }
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOptionalInterfaceMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    b?: String;
+                    c?(x: int): int
+                  }
+                  export class C implements I {
+                    a(x: int): int {
+                      return x+1
+                    }
+                  }
+                  export class Test {
+                    f(): Object {
+                      const i: I = new C();
+                      return i.getB()
+                    }
+                  }
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    b?: String;
+                    c?(x: int): int
+                  }
+                  export class C implements I {
+                    a(x: int): int {
+                      return x+1
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.c(1)
+                    }
+                  }
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    c?(x: int): int
+                  }
+                  export class C implements I {
+                    a(x: int): int {
+                      return x+1
+                    }
+                    c(x: int): int {
+                      return x
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = new C();
+                      return i.c(7)
+                    }
+                  }
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    c?(x: int): int
+                  }
+                  export class Test {
+                    f(): int {
+                      const i: I = (x: int): int => x+1;
+                      return i(2)
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export interface I {
+                    a(x: int): int;
+                    c?(x: int): String
+                  }
+                  export class Test {
+                    f(): Object {
+                      const i: I = (x: int): int => x+1;
+                      return i.c(2)
+                    }
+                  }
+                }""")).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsForDefaultArguments(JdkVersion jdkVersion) throws Exception {
+        Class<?> clazz = compile(jdkVersion, """
+                export function f(x: int, y: int = x, z: long = x + y): long {
+                  return x * 100 + y * 10 + z;
+                }""", false).getClass("$");
+        Assertions.assertThat(clazz.getMethod("f", int.class).invoke(null, 1)).isEqualTo(112L);
+        Assertions.assertThat(clazz.getMethod("f", int.class, int.class).invoke(null, 1, 2)).isEqualTo(123L);
+        Assertions.assertThat(clazz.getMethod("f", int.class, int.class, long.class).invoke(null, 1, 2, 9L)).isEqualTo(129L);
+        assertNotCompilable(jdkVersion, "export function f(x: int = 1, y: int): int { return y }");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testPrivateNames(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    #x: int = 2;
+                    x: int = 1;
+                    f(): int {
+                      return this.#x+this.x
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    #g(): int {
+                      return 2;
+                    }
+                    g(): int {
+                      return 1;
+                    }
+                    f(): int {
+                      return this.#g()+this.g()
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static #n: int = 4;
+                    static #inc(): int {
+                      return ++Test.#n
+                    }
+                    f(): int {
+                      return Test.#inc()
+                    }
+                  }
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    #a: int = 1;
+                    add(o: Test): int {
+                      return this.#a+o.#a+1
+                    }
+                    f(): int {
+                      return this.add(new Test())
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    #p: int = 5;
+                    #g(): int {
+                      return this.#p
+                    }
+                    f(): int {
+                      const h = (): int => this.#g();
+                      return h()
+                    }
+                  }
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStandaloneFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function g(x: int): int {
+                  return x+1
+                }
+                export function f(): int {
+                  return g(3)
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(x: int = 2): int {
+                  return x == 0?1: x*f(x-1)
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.$", """
+                namespace n {
+                  export function g(x: int): int {
+                    return x+1
+                  }
+                  export function f(): int {
+                    return g(3)
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function a(x: int): int {
+                  return b(x)*2
+                }
+                function b(x: int): int {
+                  return x+1
+                }
+                export function f(): int {
+                  return a(2)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function fact(n: int): int {
+                  if (n <= 1)return 1;
+                  return n*fact(n-1)
+                }
+                export function f(): int {
+                  return fact(5)
+                }""")).isEqualTo(120);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function g(x: int): String {
+                  return "i"+x
+                }
+                export function g(x: String): String {
+                  return "s"+x
+                }
+                export function f(): String {
+                  return g("1")
+                }""")).isEqualTo("s1");
+        assertNotCompilable(jdkVersion, """
+                export function g(x: int): int {
+                  return x
+                }
+                export function f(): int {
+                  return g("a")
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export class C {
+                  static s: int = 1;
+                  m(): int {
+                    return h()+C.s
+                  }
+                }
+                export function h(): int {
+                  return 2
+                }
+                export function f(): int {
+                  return new C().m()
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStaticInitializers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "A", """
+                class A {
+                  static x: long = 2;
+                  static f(): long {
+                    return A.x;
+                  }
+                }""")).isEqualTo(2L);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static x: Integer = 2;
+                    static f(): Integer {
+                      return Test.x
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static x: double = 2;
+                    static f(): double {
+                      return Test.x
+                    }
+                  }
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static a: int = 10;
+                    static b: int = Test.a*2;
+                    static c: int;
+                    static {
+                      Test.c = Test.a+Test.b;
+                    }
+                    f(): int {
+                      return Test.c
+                    }
+                  }
+                }""")).isEqualTo(30);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStaticThis(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static x: int = 1;
+                    static f(): int {
+                      return this.x
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static x: int = 1;
+                    static f(): int {
+                      this.x = 3;
+                      return Test.x;
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static g(): int {
+                      return 2;
+                    }
+                    static f(): int {
+                      return this.g();
+                    }
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static g(): int {
+                      return 5
+                    }
+                    static h(): int {
+                      return this.g()+Test.g()
+                    }
+                    f(): int {
+                      return Test.h()
+                    }
+                  }
+                }""")).isEqualTo(10);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { Runnable } from "java.lang";
+                namespace n {
+                  export class Test {
+                    static c: int = 0;
+                    static g(): int {
+                      const r: Runnable = () => {
+                        this.c++
+                      };
+                      r.run();
+                      return this.c
+                    }
+                    f(): int {
+                      return Test.g()
+                    }
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSuperMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class P {
+                    g(): int {
+                      return 2
+                    }
+                  }
+                  export class Test extends P {
+                    g(): int {
+                      return super.g()+3
+                    }
+                    f(): int {
+                      return this.g()
+                    }
+                  }
+                }""")).isEqualTo(5);
+        assertNotCompilable(jdkVersion, """
+                namespace n {
+                  export class Test {
+                    f(): int {
+                      const g = (): int => super.hashCode();
+                      return g()
+                    }
+                  }
+                }""");
+    }
+}

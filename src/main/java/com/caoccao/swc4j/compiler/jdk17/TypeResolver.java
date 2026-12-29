@@ -14,33 +14,31 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
-import com.caoccao.swc4j.ast.clazz.Swc4jAstSuper;
 import com.caoccao.swc4j.ast.expr.*;
 import com.caoccao.swc4j.ast.expr.lit.*;
 import com.caoccao.swc4j.ast.interfaces.*;
 import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
-import com.caoccao.swc4j.ast.stmt.*;
 import com.caoccao.swc4j.ast.ts.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaField;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
-import com.caoccao.swc4j.compiler.memory.FieldInfo;
+import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MemberAccess;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -62,47 +60,6 @@ public final class TypeResolver {
      */
     public TypeResolver(ByteCodeCompiler compiler) {
         this.compiler = compiler;
-    }
-
-    /**
-     * Find the common type between two types for conditional expressions.
-     * Implements JVM type widening rules.
-     * <p>
-     * Note: For reference types, we conservatively return Object to ensure
-     * compatibility with StackMapTable verification, since the stack map
-     * generator cannot track precise reference types.
-     *
-     * @param type1 first type descriptor
-     * @param type2 second type descriptor
-     * @return common type that can represent both types
-     */
-    public static String findCommonType(String type1, String type2) {
-        // Handle null types (e.g., null literal)
-        if (type1 == null && type2 == null) {
-            return null;
-        }
-        if (type1 == null) {
-            // null with any type -> Object (for stackmap compatibility)
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        }
-        if (type2 == null) {
-            // any type with null -> Object (for stackmap compatibility)
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        }
-
-        // Same type - no conversion needed
-        if (type1.equals(type2)) {
-            return type1;
-        }
-
-        // Both primitives - use numeric widening
-        if (TypeConversionUtils.isPrimitiveType(type1) && TypeConversionUtils.isPrimitiveType(type2)) {
-            return getWidenedType(type1, type2);
-        }
-
-        // One primitive, one reference - result is Object
-        // (either boxing the primitive or finding common supertype)
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
     }
 
     private static String getPrimitiveType(String type) {
@@ -355,7 +312,7 @@ public final class TypeResolver {
         }
 
         // Fall back to type inference from return statements (including nested ones)
-        String returnType = inferReturnTypeFromBlock(functionBody);
+        String returnType = inferReturnType(functionBody);
         if (returnType != null) {
             // If type is ConstantJavaType.ABBR_VOID (void), return void type info
             if (ConstantJavaType.ABBR_VOID.equals(returnType)) {
@@ -384,30 +341,6 @@ public final class TypeResolver {
     }
 
     /**
-     * Collects every return statement of a node, without descending into a nested function, arrow
-     * function or class, whose returns belong to that inner body instead.
-     *
-     * @param node        the node to walk
-     * @param returnStmts the collected return statements
-     */
-    private void collectReturnStmts(ISwc4jAst node, List<Swc4jAstReturnStmt> returnStmts) {
-        if (node instanceof Swc4jAstReturnStmt returnStmt) {
-            returnStmts.add(returnStmt);
-            return;
-        }
-        if (node instanceof Swc4jAstArrowExpr
-                || node instanceof Swc4jAstFnExpr
-                || node instanceof Swc4jAstFnDecl
-                || node instanceof Swc4jAstClassExpr
-                || node instanceof Swc4jAstClassDecl) {
-            return;
-        }
-        for (ISwc4jAst child : node.getChildNodes()) {
-            collectReturnStmts(child, returnStmts);
-        }
-    }
-
-    /**
      * Creates a ReturnTypeInfo from a JVM type descriptor.
      *
      * @param descriptor the JVM type descriptor (e.g., "I", "Ljava/lang/String;")
@@ -430,22 +363,6 @@ public final class TypeResolver {
             case ConstantJavaType.LJAVA_LANG_STRING -> new ReturnTypeInfo(ReturnType.STRING, 0, descriptor, null);
             default -> new ReturnTypeInfo(ReturnType.OBJECT, 0, descriptor, null);
         };
-    }
-
-    /**
-     * Extracts an arrow expression from a potentially parenthesized expression (IIFE pattern).
-     *
-     * @param expr the expression to check
-     * @return the arrow expression if found, null otherwise
-     */
-    private Swc4jAstArrowExpr extractArrowFromIIFE(ISwc4jAstExpr expr) {
-        if (expr instanceof Swc4jAstArrowExpr arrow) {
-            return arrow;
-        }
-        if (expr instanceof Swc4jAstParenExpr parenExpr) {
-            return extractArrowFromIIFE(parenExpr.getExpr());
-        }
-        return null;
     }
 
     /**
@@ -562,24 +479,6 @@ public final class TypeResolver {
     }
 
     /**
-     * Extract super property name string.
-     *
-     * @param superPropExpr the super property expression
-     * @return the property name string, or null if dynamic
-     */
-    public String extractSuperPropExprPropName(Swc4jAstSuperPropExpr superPropExpr) {
-        if (superPropExpr.getProp() instanceof Swc4jAstIdentName identName) {
-            return identName.getSym();
-        }
-        if (superPropExpr.getProp() instanceof Swc4jAstComputedPropName computedProp) {
-            if (computedProp.getExpr() instanceof Swc4jAstStr str) {
-                return str.getValue();
-            }
-        }
-        return null;
-    }
-
-    /**
      * Extract type string.
      *
      * @param bindingIdent the binding ident
@@ -597,20 +496,6 @@ public final class TypeResolver {
             return mapTsTypeToDescriptor(tsType);
         }
 
-        if (init.isPresent() && init.get() instanceof Swc4jAstNewExpr newExpr) {
-            ISwc4jAstExpr callee = newExpr.getCallee();
-            Swc4jAstClassExpr classExpr = null;
-            if (callee instanceof Swc4jAstClassExpr directClassExpr) {
-                classExpr = directClassExpr;
-            } else if (callee instanceof Swc4jAstParenExpr parenExpr && parenExpr.getExpr() instanceof Swc4jAstClassExpr parenClassExpr) {
-                classExpr = parenClassExpr;
-            }
-            if (classExpr != null) {
-                var info = ClassExprUtils.prepareClassExpr(compiler, classExpr);
-                return "L" + info.internalName() + ";";
-            }
-        }
-
         // Type inference from initializer
         if (init.isPresent()) {
             String type = inferTypeFromExpr(init.get());
@@ -622,122 +507,87 @@ public final class TypeResolver {
     }
 
     /**
-     * Recursively finds return type in a statement.
+     * Get an interface with one method for a function type. Equal function types share the interface.
      *
-     * @param stmt the statement to analyze
-     * @return the return type descriptor, or null if no return found
+     * @param paramTypes the types of the parameters
+     * @param returnType the type of the result
+     * @return the descriptor of the interface
+     * @throws Swc4jByteCodeCompilerException if the interface cannot be generated
      */
-    private String findReturnTypeInStmt(ISwc4jAstStmt stmt)
+    public String generateFunctionalInterface(List<String> paramTypes, String returnType)
             throws Swc4jByteCodeCompilerException {
-        if (stmt instanceof Swc4jAstReturnStmt returnStmt) {
-            if (returnStmt.getArg().isPresent()) {
-                String type = inferTypeFromExpr(returnStmt.getArg().get());
-                // If inferTypeFromExpr returns null (e.g., for null literals),
-                // default to Object type since null is compatible with any reference type
-                if (type == null) {
-                    return ConstantJavaType.LJAVA_LANG_OBJECT;
-                }
-                return type;
+        String methodName = "call";
+        String methodDescriptor = "(" + String.join("", paramTypes) + ")" + returnType;
+        var interfaceNames = compiler.getMemory().getFunctionInterfaceNames();
+        String interfaceName = interfaceNames.get(methodDescriptor);
+        if (interfaceName == null) {
+            String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
+            do {
+                String simpleName = "$Fn$" + compiler.getMemory().getNextFnInterfaceCounter();
+                interfaceName = currentClass == null ? simpleName : currentClass + "/" + simpleName;
+            } while (compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(interfaceName) != null);
+            interfaceNames.put(methodDescriptor, interfaceName);
+            try {
+                ClassWriter classWriter = new ClassWriter(interfaceName, ConstantJavaType.JAVA_LANG_OBJECT);
+                classWriter.setAccessFlags(0x0601);  // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+                classWriter.addAbstractMethod(methodName, methodDescriptor);
+                compiler.getMemory().getByteCodeMap().put(interfaceName.replace('/', '.'), classWriter.toByteArray());
+            } catch (IOException | IllegalStateException e) {
+                throw new Swc4jByteCodeCompilerException(
+                        getSourceCode(), null, "Failed to generate functional interface: " + e.getMessage(), e);
             }
-            return ConstantJavaType.ABBR_VOID; // void return
-        } else if (stmt instanceof Swc4jAstBlockStmt innerBlock) {
-            return inferReturnTypeFromBlock(innerBlock);
-        } else if (stmt instanceof Swc4jAstIfStmt ifStmt) {
-            // For if statements, we need to find the common type from both branches
-            String consType = null;
-            String altType = null;
-
-            // Check consequent - handle both block and single statement
-            ISwc4jAstStmt cons = ifStmt.getCons();
-            if (cons instanceof Swc4jAstBlockStmt consBlock) {
-                consType = inferReturnTypeFromBlock(consBlock);
-            } else {
-                consType = findReturnTypeInStmt(cons);
-            }
-
-            // Check alternate if present - handle both block and single statement
-            if (ifStmt.getAlt().isPresent()) {
-                ISwc4jAstStmt alt = ifStmt.getAlt().get();
-                if (alt instanceof Swc4jAstBlockStmt altBlock) {
-                    altType = inferReturnTypeFromBlock(altBlock);
-                } else {
-                    altType = findReturnTypeInStmt(alt);
-                }
-            }
-
-            // If both branches have returns, find their common type
-            if (consType != null && altType != null) {
-                return findCommonType(consType, altType);
-            }
-
-            // If only one branch has a return, use that type
-            if (consType != null) {
-                return consType;
-            }
-            return altType;
+            compiler.getMemory().getScopedFunctionalInterfaceRegistry()
+                    .register(interfaceName, methodName, paramTypes, returnType);
+            JavaTypeInfo typeInfo = new JavaTypeInfo(interfaceName, "", interfaceName, JavaType.INTERFACE);
+            typeInfo.setDeclaredInTypeScript(true);
+            typeInfo.addMethod(methodName, new MethodInfo(
+                    methodName, methodDescriptor, returnType, false, false, true, MemberAccess.PUBLIC));
+            compiler.getMemory().getScopedJavaTypeRegistry().registerClass(interfaceName, typeInfo);
         }
-        return null;
+        return "L" + interfaceName + ";";
     }
 
     /**
-     * Generate a custom functional interface for a TsFnType.
-     * The interface has a single abstract method named "call".
+     * Get the type that can hold the values of two types.
      *
-     * @param fnType the function type AST node
-     * @return the descriptor for the generated interface (e.g., "Lcom/A/$Fn$1;")
+     * @param type1 the first type, or null for a null
+     * @param type2 the second type, or null for a null
+     * @return the common type, or null if both are null
      */
-    private String generateFunctionalInterface(Swc4jAstTsFnType fnType) throws Swc4jByteCodeCompilerException {
-        // Generate interface name
-        String currentClass = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
-        int counter = compiler.getMemory().getNextFnInterfaceCounter();
-        String interfaceName;
-        if (currentClass != null) {
-            interfaceName = currentClass + "/$Fn$" + counter;
-        } else {
-            interfaceName = "$Fn$" + counter;
+    public String getCommonType(String type1, String type2) {
+        if (type1 == null || type2 == null) {
+            String type = type1 == null ? type2 : type1;
+            return type == null ? null : TypeConversionUtils.getWrapperType(type);
         }
-
-        // Build parameter types
-        List<String> paramTypes = new ArrayList<>();
-        for (ISwc4jAstTsFnParam param : fnType.getParams()) {
-            // ISwc4jAstTsFnParam implementations (BindingIdent, ArrayPat, etc.) also implement ISwc4jAstPat
-            if (param instanceof ISwc4jAstPat pat) {
-                paramTypes.add(extractParameterType(pat));
-            } else {
-                paramTypes.add(ConstantJavaType.LJAVA_LANG_OBJECT);
-            }
+        if (type1.equals(type2)) {
+            return type1;
         }
-
-        // Get return type
-        String returnType = mapTsTypeToDescriptor(fnType.getTypeAnn().getTypeAnn());
-
-        // Build method descriptor
-        StringBuilder descriptor = new StringBuilder("(");
-        for (String paramType : paramTypes) {
-            descriptor.append(paramType);
+        if (ConstantJavaType.ABBR_VOID.equals(type1) || ConstantJavaType.ABBR_VOID.equals(type2)) {
+            return ConstantJavaType.LJAVA_LANG_OBJECT;
         }
-        descriptor.append(")").append(returnType);
-
-        // Generate interface bytecode
-        try {
-            ClassWriter classWriter = new ClassWriter(interfaceName, ConstantJavaType.JAVA_LANG_OBJECT);
-            classWriter.setAccessFlags(0x0601);  // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
-            classWriter.addAbstractMethod("call", descriptor.toString());
-            byte[] bytecode = classWriter.toByteArray();
-            compiler.getMemory().getByteCodeMap().put(interfaceName.replace('/', '.'), bytecode);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to generate functional interface", e);
+        boolean isPrimitive1 = TypeConversionUtils.isPrimitiveType(type1);
+        boolean isPrimitive2 = TypeConversionUtils.isPrimitiveType(type2);
+        if (isPrimitive1 && isPrimitive2 && !ConstantJavaType.ABBR_BOOLEAN.equals(type1)
+                && !ConstantJavaType.ABBR_BOOLEAN.equals(type2)) {
+            return getWidenedType(type1, type2);
         }
-
-        // Register the interface so ArrowExpressionProcessor can look up parameter types
-        compiler.getMemory().getScopedFunctionalInterfaceRegistry().register(
-                interfaceName,
-                "call",
-                paramTypes,
-                returnType
-        );
-
-        return "L" + interfaceName + ";";
+        String wrapperType1 = TypeConversionUtils.getWrapperType(type1);
+        String wrapperType2 = TypeConversionUtils.getWrapperType(type2);
+        if (wrapperType1.equals(wrapperType2)) {
+            return wrapperType1; // The primitive cannot hold a null
+        }
+        if (ClassHierarchyUtils.isAssignable(compiler, wrapperType1, wrapperType2)) {
+            return wrapperType2;
+        }
+        if (ClassHierarchyUtils.isAssignable(compiler, wrapperType2, wrapperType1)) {
+            return wrapperType1;
+        }
+        if (!TypeConversionUtils.isObjectDescriptor(wrapperType1) || !TypeConversionUtils.isObjectDescriptor(wrapperType2)) {
+            return ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        return "L" + ClassHierarchyUtils.getCommonSuperClass(compiler,
+                TypeConversionUtils.descriptorToInternalName(wrapperType1),
+                TypeConversionUtils.descriptorToInternalName(wrapperType2)) + ";";
     }
 
     private String getSourceCode() {
@@ -776,33 +626,23 @@ public final class TypeResolver {
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public String inferArrayElementType(Swc4jAstArrayLit arrayLit) throws Swc4jByteCodeCompilerException {
-        if (arrayLit == null) {
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        }
         String elementType = null;
-        for (var elemOpt : arrayLit.getElems()) {
-            if (!elemOpt.isPresent()) {
+        boolean hasNull = false;
+        for (var elem : arrayLit.getElems()) {
+            if (elem.isEmpty()) {
                 continue;
             }
-            var elem = elemOpt.get();
-            if (elem.getSpread().isPresent()) {
+            if (elem.get().getSpread().isPresent()) {
                 return ConstantJavaType.LJAVA_LANG_OBJECT;
             }
-            ISwc4jAstExpr elemExpr = elem.getExpr();
-            String exprType = inferTypeFromExpr(elemExpr);
-            if (exprType == null) {
-                continue;
-            }
-            if (elementType == null) {
-                elementType = exprType;
-            } else {
-                elementType = findCommonType(elementType, exprType);
-            }
-            if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(elementType)) {
-                return elementType;
-            }
+            String type = inferTypeFromExpr(elem.get().getExpr());
+            hasNull |= type == null;
+            elementType = getCommonType(elementType == null ? type : elementType, type == null ? elementType : type);
         }
-        return elementType != null ? elementType : ConstantJavaType.LJAVA_LANG_OBJECT;
+        if (elementType == null) {
+            return ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        return hasNull ? TypeConversionUtils.getWrapperType(elementType) : elementType;
     }
 
     /**
@@ -876,921 +716,99 @@ public final class TypeResolver {
     }
 
     /**
-     * Infers the return type from a block statement or a function body by analyzing return statements.
-     *
-     * @param ast the block statement or the function body to analyze
-     * @return the inferred return type descriptor, or null if no return found
+     * Infer the type that holds the values of all return statements. A function that returns an int on one path and
+     * a double on another one returns a double.
      */
-    private String inferReturnTypeFromBlock(ISwc4jAst ast)
-            throws Swc4jByteCodeCompilerException {
-        // Every return statement of the block counts, wherever it sits: inside a loop, a switch, a
-        // try or a labeled statement. Their types are unified, so a method that returns an int on
-        // one path and a double on another is inferred as double rather than as whatever the first
-        // return happens to be.
-        List<Swc4jAstReturnStmt> returnStmts = new ArrayList<>();
-        collectReturnStmts(ast, returnStmts);
+    private String inferReturnType(Swc4jAstFunctionBody functionBody) throws Swc4jByteCodeCompilerException {
         String returnType = null;
-        boolean hasValueReturn = false;
-        for (Swc4jAstReturnStmt returnStmt : returnStmts) {
-            if (returnStmt.getArg().isEmpty()) {
-                if (!hasValueReturn && returnType == null) {
-                    returnType = ConstantJavaType.ABBR_VOID;
-                }
-                continue;
+        for (String type : compiler.getVariableAnalyzer().inferReturnTypes(functionBody)) {
+            // A null has any reference type
+            String valueType = type == null ? ConstantJavaType.LJAVA_LANG_OBJECT : type;
+            if (returnType == null || ConstantJavaType.ABBR_VOID.equals(returnType)) {
+                returnType = valueType;
+            } else if (!ConstantJavaType.ABBR_VOID.equals(valueType)) {
+                returnType = getCommonType(returnType, valueType);
             }
-            String type = inferTypeFromExpr(returnStmt.getArg().get());
-            // If inferTypeFromExpr returns null (e.g., for null literals),
-            // default to Object type since null is compatible with any reference type
-            if (type == null) {
-                type = ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            returnType = hasValueReturn ? findCommonType(returnType, type) : type;
-            hasValueReturn = true;
         }
         return returnType;
     }
 
     /**
-     * Infer type from expr string.
+     * Infer the type of the value that an expression leaves on the stack without a type hint.
      *
-     * @param expr the expr
-     * @return the string
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param expr the expression
+     * @return the descriptor, or null for a null, which has the type of its surroundings
+     * @throws Swc4jByteCodeCompilerException if a type is unknown
      */
-    public String inferTypeFromExpr(
-            ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        if (expr instanceof Swc4jAstCondExpr condExpr) {
-            // Conditional expression: infer type from both branches and find common type
-            String consType = inferTypeFromExpr(condExpr.getCons());
-            String altType = inferTypeFromExpr(condExpr.getAlt());
-            return findCommonType(consType, altType);
-        } else if (expr instanceof Swc4jAstTsAsExpr asExpr) {
-            // Explicit type cast - return the cast target type
-            var tsType = asExpr.getTypeAnn();
-            if (tsType instanceof Swc4jAstTsTypeRef typeRef) {
-                ISwc4jAstTsEntityName entityName = typeRef.getTypeName();
-                if (entityName instanceof Swc4jAstIdent ident) {
-                    String typeName = ident.getSym();
-                    return mapTypeNameToDescriptor(typeName);
-                }
-            }
-            // If we can't determine the cast type, fall back to inferring from the expression
-            return inferTypeFromExpr(asExpr.getExpr());
-        } else if (expr instanceof Swc4jAstTsTypeAssertion typeAssertion) {
-            return mapTsTypeToDescriptor(typeAssertion.getTypeAnn());
-        } else if (expr instanceof Swc4jAstTsSatisfiesExpr satisfiesExpr) {
-            return mapTsTypeToDescriptor(satisfiesExpr.getTypeAnn());
-        } else if (expr instanceof Swc4jAstTsNonNullExpr nonNullExpr) {
-            return inferTypeFromExpr(nonNullExpr.getExpr());
-        } else if (expr instanceof Swc4jAstTsConstAssertion constAssertion) {
-            return inferTypeFromExpr(constAssertion.getExpr());
-        } else if (expr instanceof Swc4jAstTsInstantiation instantiation) {
-            return inferTypeFromExpr(instantiation.getExpr());
-        } else if (expr instanceof Swc4jAstNewExpr newExpr) {
-            // Constructor call - infer type from the callee (class name)
-            ISwc4jAstExpr callee = newExpr.getCallee();
-            if (callee instanceof Swc4jAstClassExpr classExpr) {
-                var info = ClassExprUtils.prepareClassExpr(compiler, classExpr);
-                return "L" + info.internalName() + ";";
-            }
-            if (callee instanceof Swc4jAstParenExpr parenExpr && parenExpr.getExpr() instanceof Swc4jAstClassExpr classExpr) {
-                var info = ClassExprUtils.prepareClassExpr(compiler, classExpr);
-                return "L" + info.internalName() + ";";
-            }
-            if (callee instanceof Swc4jAstIdent ident) {
-                String className = ident.getSym();
-                // Resolve the class name using type alias registry
-                String resolvedType = compiler.getMemory().getScopedTypeAliasRegistry().resolve(className);
-                if (resolvedType != null) {
-                    // Convert qualified name to descriptor: com.example.Foo -> Lcom/example/Foo;
-                    return "L" + resolvedType.replace('.', '/') + ";";
-                }
-                // If not found in type alias registry, assume it's a class in the current package
-                return mapTypeNameToDescriptor(className);
-            }
-            // Handle qualified names like new com.math.Adder()
-            String qualifiedName = AstUtils.extractQualifiedName(callee);
-            if (qualifiedName != null) {
-                return "L" + qualifiedName.replace('.', '/') + ";";
-            }
-            // If we can't determine the constructor type, return Object
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
+    public String inferTypeFromExpr(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        if (expr instanceof Swc4jAstParenExpr parenExpr) {
+            return inferTypeFromExpr(parenExpr.getExpr());
+        } else if (expr instanceof Swc4jAstNull) {
+            return null;
         } else if (expr instanceof Swc4jAstNumber number) {
-            double value = number.getValue();
-            if (value == Math.floor(value) && !Double.isInfinite(value) && !Double.isNaN(value)) {
-                // An integral literal that does not fit an int is a long, otherwise the value would
-                // silently be truncated
-                return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE
-                        ? ConstantJavaType.ABBR_INTEGER
-                        : ConstantJavaType.ABBR_LONG;
-            }
-            return ConstantJavaType.ABBR_DOUBLE;
+            return compiler.getNumberLiteralProcessor().inferType(number, false);
         } else if (expr instanceof Swc4jAstBool) {
             return ConstantJavaType.ABBR_BOOLEAN;
         } else if (expr instanceof Swc4jAstBigInt) {
             return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-        } else if (expr instanceof Swc4jAstNull) {
-            // null has no specific type - it's compatible with any reference type
-            // Return null to indicate that the type should be determined by context
-            return null;
-        } else if (expr instanceof Swc4jAstThisExpr) {
-            // 'this' refers to the current class instance
-            String currentClass = context.getCurrentClassInternalName();
-            if (currentClass != null) {
-                return "L" + currentClass + ";";
-            }
-            // Fallback to Object if no current class is set
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        } else if (expr instanceof Swc4jAstSuperPropExpr superPropExpr) {
-            String propName = extractSuperPropExprPropName(superPropExpr);
-            if (propName == null) {
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            String currentClassName = context.getCurrentClassInternalName();
-            if (currentClassName == null) {
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            String superClassInternalName = ClassHierarchyUtils.resolveSuperClassInternalName(compiler, currentClassName);
-            if (superClassInternalName == null) {
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            JavaTypeInfo superTypeInfo = resolveTypeInfoByInternalName(superClassInternalName);
-            if (superTypeInfo == null) {
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
-            }
-            FieldInfo fieldInfo = lookupFieldInHierarchy(superTypeInfo, propName);
-            if (fieldInfo != null) {
-                return fieldInfo.descriptor();
-            }
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
+        } else if (expr instanceof Swc4jAstStr || expr instanceof Swc4jAstTpl) {
+            return ConstantJavaType.LJAVA_LANG_STRING;
+        } else if (expr instanceof Swc4jAstRegex) {
+            return ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN;
         } else if (expr instanceof Swc4jAstArrayLit) {
-            // Array literal - maps to ArrayList
             return ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
         } else if (expr instanceof Swc4jAstObjectLit) {
-            // Object literal - maps to LinkedHashMap
             return ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP;
-        } else if (expr instanceof Swc4jAstMemberExpr memberExpr) {
-            // Handle this.field access for instance fields
-            if (memberExpr.getObj() instanceof Swc4jAstThisExpr && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                String fieldName = propIdent.getSym();
-                String currentClassName = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
-
-                if (currentClassName != null) {
-                    // Look up the field in the class registry - try qualified name first, then simple name
-                    String qualifiedName = currentClassName.replace('/', '.');
-                    JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(qualifiedName);
-                    if (typeInfo == null) {
-                        // Try simple name
-                        int lastSlash = currentClassName.lastIndexOf('/');
-                        String simpleName = lastSlash >= 0 ? currentClassName.substring(lastSlash + 1) : currentClassName;
-                        typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(simpleName);
-                    }
-
-                    if (typeInfo != null) {
-                        // Look up field in current class or parent classes
-                        FieldInfo fieldInfo = lookupFieldInHierarchy(typeInfo, fieldName);
-                        if (fieldInfo != null) {
-                            return fieldInfo.descriptor();
-                        }
-                    }
-                }
-            }
-
-            // Handle this.#field access for ES2022 private fields
-            if (memberExpr.getObj() instanceof Swc4jAstThisExpr && memberExpr.getProp() instanceof Swc4jAstPrivateName privateName) {
-                String fieldName = privateName.getName(); // Name without # prefix
-                String currentClassName = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
-
-                if (currentClassName != null) {
-                    String qualifiedName = currentClassName.replace('/', '.');
-                    JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(qualifiedName);
-                    if (typeInfo == null) {
-                        int lastSlash = currentClassName.lastIndexOf('/');
-                        String simpleName = lastSlash >= 0 ? currentClassName.substring(lastSlash + 1) : currentClassName;
-                        typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(simpleName);
-                    }
-
-                    if (typeInfo != null) {
-                        FieldInfo fieldInfo = typeInfo.getField(fieldName);
-                        if (fieldInfo != null) {
-                            return fieldInfo.descriptor();
-                        }
-                    }
-                }
-            }
-
-            // Handle ClassName.staticField access (this covers enum member access such as Color.Green)
-            if (memberExpr.getObj() instanceof Swc4jAstIdent classIdent && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                String className = classIdent.getSym();
-                String fieldName = propIdent.getSym();
-
-                // Try to resolve the class
-                JavaTypeInfo typeInfo = compiler.getMemory().resolveJavaType(className);
-                if (typeInfo != null) {
-                    FieldInfo fieldInfo = typeInfo.getField(fieldName);
-                    if (fieldInfo != null && fieldInfo.isStatic()) {
-                        return fieldInfo.descriptor();
-                    }
-                }
-            }
-
-            // Handle ClassName.#staticField access for ES2022 static private fields
-            if (memberExpr.getObj() instanceof Swc4jAstIdent classIdent && memberExpr.getProp() instanceof Swc4jAstPrivateName privateName) {
-                String className = classIdent.getSym();
-                String fieldName = privateName.getName(); // Name without # prefix
-
-                // Try to resolve the class
-                JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(className);
-                if (typeInfo != null) {
-                    FieldInfo fieldInfo = typeInfo.getField(fieldName);
-                    if (fieldInfo != null && fieldInfo.isStatic()) {
-                        return fieldInfo.descriptor();
-                    }
-                }
-            }
-
-            // Member expression - handle array-like properties
-            String objType = inferTypeFromExpr(memberExpr.getObj());
-
-            if (objType != null && objType.startsWith(ConstantJavaType.ARRAY_PREFIX)) {
-                // Java array operations
-                if (memberExpr.getProp() instanceof Swc4jAstComputedPropName) {
-                    // arr[index] returns the element type
-                    return TypeConversionUtils.getArrayElementType(objType);
-                }
-                if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String propName = propIdent.getSym();
-                    if (ConstantJavaMethod.METHOD_LENGTH.equals(propName)) {
-                        return ConstantJavaType.ABBR_INTEGER; // arr.length returns int
-                    }
-                }
-            } else if (ConstantJavaType.LJAVA_UTIL_ARRAYLIST.equals(objType)) {
-                // ArrayList operations
-                if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String propName = propIdent.getSym();
-                    if (ConstantJavaMethod.METHOD_LENGTH.equals(propName)) {
-                        return ConstantJavaType.ABBR_INTEGER; // arr.length returns int
-                    }
-                }
-            } else if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
-                // String operations
-                if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String propName = propIdent.getSym();
-                    if (ConstantJavaMethod.METHOD_LENGTH.equals(propName)) {
-                        return ConstantJavaType.ABBR_INTEGER; // str.length returns int
-                    }
-                }
-            } else if (ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(objType)) {
-                // LinkedHashMap operations (object literal member access)
-                // map.get() returns Object
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else if (ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY.equals(objType)) {
-                // TemplateStringsArray operations (for raw string access in tagged templates)
-                if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String propName = propIdent.getSym();
-                    if (ConstantJavaField.FIELD_RAW.equals(propName)) {
-                        return ConstantJavaType.ARRAY_LJAVA_LANG_STRING; // raw field is String[]
-                    } else if (ConstantJavaMethod.METHOD_LENGTH.equals(propName)) {
-                        return ConstantJavaType.ABBR_INTEGER; // length field is int
-                    }
-                }
-            }
-
-            // General case: Handle field access on any custom class type (chained member access)
-            // This handles cases like obj.field where obj is any expression returning a custom class type
-            if (TypeConversionUtils.isObjectDescriptor(objType) && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                String fieldName = propIdent.getSym();
-
-                // Extract the class name from the descriptor
-                String className = TypeConversionUtils.descriptorToInternalName(objType);
-                String qualifiedName = TypeConversionUtils.descriptorToQualifiedName(objType);
-
-                // Try to resolve the class in the type registry
-                JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(qualifiedName);
-                if (typeInfo == null) {
-                    // Try simple name
-                    int lastSlash = className.lastIndexOf('/');
-                    String simpleName = lastSlash >= 0 ? className.substring(lastSlash + 1) : className;
-                    typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(simpleName);
-                }
-
-                if (typeInfo != null) {
-                    // Look up field in class hierarchy
-                    FieldInfo fieldInfo = lookupFieldInHierarchy(typeInfo, fieldName);
-                    if (fieldInfo != null) {
-                        return fieldInfo.descriptor();
-                    }
-                }
-            }
-
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        } else if (expr instanceof Swc4jAstStr) {
-            return ConstantJavaType.LJAVA_LANG_STRING;
-        } else if (expr instanceof Swc4jAstTpl) {
-            // Template literal always returns String
-            return ConstantJavaType.LJAVA_LANG_STRING;
-        } else if (expr instanceof Swc4jAstTaggedTpl) {
-            // Tagged template - return type depends on the tag function
-            // For now, return null to let method resolution handle it
-            return null;
-        } else if (expr instanceof Swc4jAstAssignExpr assignExpr) {
-            // Assignment expression result is the type of the left operand (the variable being assigned to)
-            // because the right operand is converted to the left operand's type before storing
-            var left = assignExpr.getLeft();
-            if (left instanceof Swc4jAstBindingIdent bindingIdent) {
-                String varName = bindingIdent.getId().getSym();
-                return context.getInferredType(varName, ConstantJavaType.LJAVA_LANG_OBJECT);
-            }
-            // For other left-hand side types (member expressions, etc.), fall back to right operand type
-            return inferTypeFromExpr(assignExpr.getRight());
         } else if (expr instanceof Swc4jAstIdent ident) {
-            return context.getInferredType(ident.getSym(), ConstantJavaType.LJAVA_LANG_OBJECT);
+            return compiler.getMemory().getCompilationContext()
+                    .getInferredType(ident.getSym(), ConstantJavaType.LJAVA_LANG_OBJECT);
+        } else if (expr instanceof Swc4jAstThisExpr) {
+            return ThisUtils.getThisType(compiler);
+        } else if (expr instanceof Swc4jAstMemberExpr || expr instanceof Swc4jAstSuperPropExpr) {
+            ValueLocation location = ValueLocation.of(compiler, expr);
+            return location == null ? ConstantJavaType.LJAVA_LANG_OBJECT : location.getType();
+        } else if (expr instanceof Swc4jAstCallExpr callExpr) {
+            return compiler.getCallExpressionProcessor().inferType(callExpr);
+        } else if (expr instanceof Swc4jAstOptChainExpr optChainExpr) {
+            return compiler.getOptionalChainExpressionProcessor().inferType(optChainExpr);
+        } else if (expr instanceof Swc4jAstNewExpr newExpr) {
+            return "L" + compiler.getNewExpressionProcessor().getInternalName(newExpr) + ";";
+        } else if (expr instanceof Swc4jAstAssignExpr assignExpr) {
+            return compiler.getAssignExpressionProcessor().inferType(assignExpr);
         } else if (expr instanceof Swc4jAstUpdateExpr updateExpr) {
-            // Update expression (++/--) returns the type of the operand
-            return inferTypeFromExpr(updateExpr.getArg());
+            return compiler.getUpdateExpressionProcessor().inferType(updateExpr);
         } else if (expr instanceof Swc4jAstBinExpr binExpr) {
-            switch (binExpr.getOp()) {
-                case Add -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // String concatenation - if either operand is String, result is String
-                    if (ConstantJavaType.LJAVA_LANG_STRING.equals(leftType) || ConstantJavaType.LJAVA_LANG_STRING.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_LANG_STRING;
-                    }
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Numeric addition - use type widening rules
-                    return getWidenedType(leftType, rightType);
-                }
-                case Sub -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Numeric subtraction - use type widening rules
-                    return getWidenedType(leftType, rightType);
-                }
-                case Mul -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Numeric multiplication - use type widening rules
-                    return getWidenedType(leftType, rightType);
-                }
-                case Div -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Numeric division - use type widening rules
-                    return getWidenedType(leftType, rightType);
-                }
-                case Mod -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Numeric modulo - use type widening rules
-                    return getWidenedType(leftType, rightType);
-                }
-                case Exp -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    // BigInteger exponentiation - if base is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Exponentiation always returns double (Math.pow returns double)
-                    return ConstantJavaType.ABBR_DOUBLE;
-                }
-                case LShift -> {
-                    // Left shift returns the type of the left operand (int or long)
-                    // For JavaScript semantics, we convert to int (ToInt32), but JVM supports both
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger shift - if left is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Get primitive type
-                    String primitiveType = getPrimitiveType(leftType);
-                    // If long, keep as long; otherwise, convert to int (JavaScript ToInt32)
-                    if (ConstantJavaType.ABBR_LONG.equals(primitiveType)) {
-                        return ConstantJavaType.ABBR_LONG;
-                    }
-                    return ConstantJavaType.ABBR_INTEGER;
-                }
-                case RShift -> {
-                    // Right shift returns the type of the left operand (int or long)
-                    // Same semantics as left shift
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger shift - if left is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Get primitive type
-                    String primitiveType = getPrimitiveType(leftType);
-                    // If long, keep as long; otherwise, convert to int (JavaScript ToInt32)
-                    if (ConstantJavaType.ABBR_LONG.equals(primitiveType)) {
-                        return ConstantJavaType.ABBR_LONG;
-                    }
-                    return ConstantJavaType.ABBR_INTEGER;
-                }
-                case ZeroFillRShift -> {
-                    // Zero-fill right shift returns the type of the left operand (int or long)
-                    // Same semantics as other shift operations
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger shift - if left is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Get primitive type
-                    String primitiveType = getPrimitiveType(leftType);
-                    // If long, keep as long; otherwise, convert to int (JavaScript ToInt32)
-                    if (ConstantJavaType.ABBR_LONG.equals(primitiveType)) {
-                        return ConstantJavaType.ABBR_LONG;
-                    }
-                    return ConstantJavaType.ABBR_INTEGER;
-                }
-                case BitAnd -> {
-                    // Bitwise AND uses type widening - result is wider of the two operand types
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Use type widening rules (int & long → long, etc.)
-                    return getWidenedType(leftType, rightType);
-                }
-                case BitOr -> {
-                    // Bitwise OR uses type widening - result is wider of the two operand types
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Use type widening rules (int | long → long, etc.)
-                    return getWidenedType(leftType, rightType);
-                }
-                case BitXor -> {
-                    // Bitwise XOR uses type widening - result is wider of the two operand types
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    // Handle null types - default to Object for null literals
-                    if (leftType == null) leftType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    if (rightType == null) rightType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    // BigInteger operations - if either operand is BigInteger, result is BigInteger
-                    if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(leftType) || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(rightType)) {
-                        return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
-                    }
-                    // Use type widening rules (int ^ long → long, etc.)
-                    return getWidenedType(leftType, rightType);
-                }
-                case EqEq, EqEqEq, NotEq, NotEqEq, Lt, LtEq, Gt, GtEq, LogicalAnd, LogicalOr, InstanceOf, In -> {
-                    // Equality, inequality, relational comparisons, logical operations, instanceof, and in return boolean
-                    return ConstantJavaType.ABBR_BOOLEAN;
-                }
-                case NullishCoalescing -> {
-                    String leftType = inferTypeFromExpr(binExpr.getLeft());
-                    String rightType = inferTypeFromExpr(binExpr.getRight());
-                    if (leftType == null) {
-                        return rightType;
-                    }
-                    if (rightType == null) {
-                        return leftType;
-                    }
-                    if (leftType.equals(rightType)) {
-                        return leftType;
-                    }
-                    if (TypeConversionUtils.isPrimitiveType(leftType)
-                            && TypeConversionUtils.isPrimitiveType(rightType)) {
-                        return getWidenedType(leftType, rightType);
-                    }
-                    return ConstantJavaType.LJAVA_LANG_OBJECT;
-                }
-            }
+            return compiler.getBinaryExpressionProcessor().inferType(binExpr);
         } else if (expr instanceof Swc4jAstUnaryExpr unaryExpr) {
-            switch (unaryExpr.getOp()) {
-                case Bang, Delete -> {
-                    return ConstantJavaType.ABBR_BOOLEAN;
-                }
-                case TypeOf -> {
-                    return ConstantJavaType.LJAVA_LANG_STRING;
-                }
-                case Void -> {
-                    return ConstantJavaType.LJAVA_LANG_OBJECT;
-                }
-                case Minus -> {
-                    // -2147483648 parses as the negation of the literal 2147483648, which does not
-                    // fit an int on its own, so the negated value is what decides the type
-                    if (unaryExpr.getArg() instanceof Swc4jAstNumber number) {
-                        double negated = -number.getValue();
-                        if (negated == Math.floor(negated) && !Double.isInfinite(negated) && !Double.isNaN(negated)) {
-                            return negated >= Integer.MIN_VALUE && negated <= Integer.MAX_VALUE
-                                    ? ConstantJavaType.ABBR_INTEGER
-                                    : ConstantJavaType.ABBR_LONG;
-                        }
-                        return ConstantJavaType.ABBR_DOUBLE;
-                    }
-                    return inferTypeFromExpr(unaryExpr.getArg());
-                }
-                default -> {
-                    // For unary expressions, infer type from the argument
-                    return inferTypeFromExpr(unaryExpr.getArg());
-                }
-            }
-        } else if (expr instanceof Swc4jAstParenExpr parenExpr) {
-            // For parenthesized expressions, infer type from the inner expression
-            return inferTypeFromExpr(parenExpr.getExpr());
-        } else if (expr instanceof Swc4jAstOptChainExpr) {
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        } else if (expr instanceof Swc4jAstFnExpr) {
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
+            return compiler.getUnaryExpressionProcessor().inferType(unaryExpr);
+        } else if (expr instanceof Swc4jAstCondExpr condExpr) {
+            return compiler.getConditionalExpressionProcessor().inferType(condExpr);
+        } else if (expr instanceof Swc4jAstSeqExpr seqExpr) {
+            var exprs = seqExpr.getExprs();
+            return exprs.isEmpty() ? ConstantJavaType.ABBR_VOID : inferTypeFromExpr(exprs.get(exprs.size() - 1));
+        } else if (expr instanceof Swc4jAstArrowExpr arrowExpr) {
+            return compiler.getArrowExpressionProcessor().getInterfaceDescriptor(arrowExpr);
+        } else if (expr instanceof Swc4jAstFnExpr fnExpr) {
+            return compiler.getArrowExpressionProcessor().getInterfaceDescriptor(
+                    compiler.getFunctionExpressionProcessor().toArrowExpr(fnExpr));
         } else if (expr instanceof Swc4jAstClassExpr) {
             return ConstantJavaType.LJAVA_LANG_CLASS;
-        } else if (expr instanceof Swc4jAstCallExpr callExpr) {
-            // For call expressions, try to infer the return type
-
-            // super() and this() constructor calls always return void
-            if (callExpr.getCallee() instanceof Swc4jAstSuper
-                    || callExpr.getCallee() instanceof Swc4jAstThisExpr) {
-                return ConstantJavaType.ABBR_VOID;
-            }
-
-            // Handle direct calls to functional interface variables (e.g., factorial(n - 1))
-            if (callExpr.getCallee() instanceof Swc4jAstIdent ident) {
-                String varName = ident.getSym();
-
-                // Get the type of the variable (context is already available at method scope)
-                String varType = context.getInferredTypes().get(varName);
-                if (varType == null) {
-                    var localVar = context.getLocalVariableTable().getVariable(varName);
-                    if (localVar != null) {
-                        varType = localVar.type();
-                    }
-                }
-
-                if (TypeConversionUtils.isObjectDescriptor(varType)) {
-                    // Get return type from functional interface using reflection
-                    String returnType = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getReturnType(varType);
-                    if (returnType != null) {
-                        return returnType;
-                    }
-                }
-            }
-
-            // Handle super.method() calls
-            if (callExpr.getCallee() instanceof Swc4jAstSuperPropExpr superPropExpr) {
-                if (superPropExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String methodName = propIdent.getSym();
-
-                    // Get the current class and resolve its superclass
-                    String currentClassName = compiler.getMemory().getCompilationContext().getCurrentClassInternalName();
-                    if (currentClassName != null) {
-                        String superClassInternalName = compiler.getMemory().getScopedJavaTypeRegistry()
-                                .resolveSuperClass(currentClassName.replace('/', '.'));
-                        if (superClassInternalName == null) {
-                            // Try simple name
-                            int lastSlash = currentClassName.lastIndexOf('/');
-                            String simpleName = lastSlash >= 0 ? currentClassName.substring(lastSlash + 1) : currentClassName;
-                            superClassInternalName = compiler.getMemory().getScopedJavaTypeRegistry().resolveSuperClass(simpleName);
-                        }
-
-                        if (superClassInternalName != null) {
-                            // Look up method return type from the superclass
-                            String superQualifiedName = superClassInternalName.replace('/', '.');
-                            String returnType = compiler.getMemory().getScopedJavaTypeRegistry()
-                                    .resolveClassMethodReturnType(superQualifiedName, methodName, "()");
-                            if (returnType == null) {
-                                // Try simple name
-                                int lastSlash = superClassInternalName.lastIndexOf('/');
-                                String simpleName = lastSlash >= 0 ? superClassInternalName.substring(lastSlash + 1) : superClassInternalName;
-                                returnType = compiler.getMemory().getScopedJavaTypeRegistry()
-                                        .resolveClassMethodReturnType(simpleName, methodName, "()");
-                            }
-                            if (returnType != null) {
-                                return returnType;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (callExpr.getCallee() instanceof Swc4jAstMemberExpr memberExpr) {
-                if (memberExpr.getObj() instanceof Swc4jAstIdent objIdent
-                        && ConstantJavaType.TYPE_ALIAS_ARRAY.equals(objIdent.getSym())
-                        && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                    String methodName = propIdent.getSym();
-                    switch (methodName) {
-                        case ConstantJavaMethod.METHOD_IS_ARRAY -> {
-                            return ConstantJavaType.ABBR_BOOLEAN;
-                        }
-                        case ConstantJavaMethod.METHOD_FROM, ConstantJavaMethod.METHOD_OF -> {
-                            return ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
-                        }
-                    }
-                }
-                if (memberExpr.getObj() instanceof Swc4jAstIdent jsonIdent
-                        && isBuiltinJsonGlobal(jsonIdent)
-                        && memberExpr.getProp() instanceof Swc4jAstIdentName jsonPropIdent) {
-                    String jsonMethodName = jsonPropIdent.getSym();
-                    switch (jsonMethodName) {
-                        case ConstantJavaMethod.METHOD_STRINGIFY -> {
-                            return ConstantJavaType.LJAVA_LANG_STRING;
-                        }
-                        case ConstantJavaMethod.METHOD_PARSE -> {
-                            return ConstantJavaType.LJAVA_LANG_OBJECT;
-                        }
-                    }
-                }
-                String objType = inferTypeFromExpr(memberExpr.getObj());
-
-                // Check if the object is a Java class identifier
-                if (memberExpr.getObj() instanceof Swc4jAstIdent objIdent) {
-                    String className = objIdent.getSym();
-                    var javaClassInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(className);
-                    if (javaClassInfo != null && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                        String methodName = propIdent.getSym();
-                        var methodInfo = javaClassInfo.getMethod(methodName);
-                        if (methodInfo != null) {
-                            return methodInfo.returnType();
-                        }
-                    }
-                }
-
-                // ArrayList methods
-                if (ConstantJavaType.LJAVA_UTIL_ARRAYLIST.equals(objType)) {
-                    if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                        String methodName = propIdent.getSym();
-                        // Methods that return ArrayList
-                        switch (methodName) {
-                            case ConstantJavaMethod.METHOD_CONCAT, ConstantJavaMethod.METHOD_REVERSE,
-                                 ConstantJavaMethod.METHOD_SORT, ConstantJavaMethod.METHOD_SLICE,
-                                 ConstantJavaMethod.METHOD_SPLICE, ConstantJavaMethod.METHOD_FILL,
-                                 ConstantJavaMethod.METHOD_COPY_WITHIN, ConstantJavaMethod.METHOD_TO_REVERSED,
-                                 ConstantJavaMethod.METHOD_TO_SORTED, ConstantJavaMethod.METHOD_WITH,
-                                 ConstantJavaMethod.METHOD_TO_SPLICED, ConstantJavaMethod.METHOD_MAP,
-                                 ConstantJavaMethod.METHOD_FILTER, ConstantJavaMethod.METHOD_FLAT,
-                                 ConstantJavaMethod.METHOD_FLAT_MAP,
-                                 ConstantJavaMethod.METHOD_KEYS, ConstantJavaMethod.METHOD_VALUES,
-                                 ConstantJavaMethod.METHOD_ENTRIES -> {
-                                return ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
-                            }
-                            case ConstantJavaMethod.METHOD_PUSH, ConstantJavaMethod.METHOD_UNSHIFT,
-                                 ConstantJavaMethod.METHOD_FOR_EACH -> {
-                                return ConstantJavaType.ABBR_VOID;
-                            }
-                            case ConstantJavaMethod.METHOD_FIND, ConstantJavaMethod.METHOD_REDUCE,
-                                 ConstantJavaMethod.METHOD_REDUCE_RIGHT -> {
-                                return ConstantJavaType.LJAVA_LANG_OBJECT;
-                            }
-                            case ConstantJavaMethod.METHOD_JOIN, ConstantJavaMethod.METHOD_TO_STRING,
-                                 ConstantJavaMethod.METHOD_TO_LOCALE_STRING -> {
-                                return ConstantJavaType.LJAVA_LANG_STRING;
-                            }
-                            case ConstantJavaMethod.METHOD_INDEX_OF, ConstantJavaMethod.METHOD_LAST_INDEX_OF,
-                                 ConstantJavaMethod.METHOD_FIND_INDEX -> {
-                                return ConstantJavaType.ABBR_INTEGER;
-                            }
-                            case ConstantJavaMethod.METHOD_INCLUDES, ConstantJavaMethod.METHOD_SOME,
-                                 ConstantJavaMethod.METHOD_EVERY -> {
-                                return ConstantJavaType.ABBR_BOOLEAN;
-                            }
-                            case ConstantJavaMethod.METHOD_POP, ConstantJavaMethod.METHOD_SHIFT -> {
-                                return ConstantJavaType.LJAVA_LANG_OBJECT;
-                            }
-                        }
-                    }
-                }
-
-                // Java array methods
-                if (objType != null && objType.startsWith(ConstantJavaType.ARRAY_PREFIX)) {
-                    if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                        String methodName = propIdent.getSym();
-                        String elementType = TypeConversionUtils.getArrayElementType(objType);
-                        switch (methodName) {
-                            case ConstantJavaMethod.METHOD_REVERSE, ConstantJavaMethod.METHOD_SORT,
-                                 ConstantJavaMethod.METHOD_FILL -> {
-                                // Methods that mutate and return the same array type
-                                return objType;
-                            }
-                            case ConstantJavaMethod.METHOD_TO_REVERSED, ConstantJavaMethod.METHOD_TO_SORTED -> {
-                                // Methods that return a new array of the same type
-                                return objType;
-                            }
-                            case ConstantJavaMethod.METHOD_JOIN, ConstantJavaMethod.METHOD_TO_STRING -> {
-                                return ConstantJavaType.LJAVA_LANG_STRING;
-                            }
-                            case ConstantJavaMethod.METHOD_INDEX_OF, ConstantJavaMethod.METHOD_LAST_INDEX_OF -> {
-                                return ConstantJavaType.ABBR_INTEGER;
-                            }
-                            case ConstantJavaMethod.METHOD_INCLUDES -> {
-                                return ConstantJavaType.ABBR_BOOLEAN;
-                            }
-                        }
-                    }
-                }
-
-                // String methods
-                if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
-                    if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                        String methodName = propIdent.getSym();
-                        return switch (methodName) {
-                            // String return types
-                            case ConstantJavaMethod.METHOD_CHAR_AT, ConstantJavaMethod.METHOD_SUBSTRING,
-                                 ConstantJavaMethod.METHOD_SLICE, ConstantJavaMethod.METHOD_SUBSTR,
-                                 ConstantJavaMethod.METHOD_TO_LOWER_CASE, ConstantJavaMethod.METHOD_TO_UPPER_CASE,
-                                 ConstantJavaMethod.METHOD_TRIM,
-                                 ConstantJavaMethod.METHOD_TRIM_START, ConstantJavaMethod.METHOD_TRIM_LEFT,
-                                 ConstantJavaMethod.METHOD_TRIM_END, ConstantJavaMethod.METHOD_TRIM_RIGHT,
-                                 ConstantJavaMethod.METHOD_CONCAT,
-                                 ConstantJavaMethod.METHOD_REPEAT, ConstantJavaMethod.METHOD_REPLACE,
-                                 ConstantJavaMethod.METHOD_REPLACE_ALL, ConstantJavaMethod.METHOD_PAD_START,
-                                 ConstantJavaMethod.METHOD_PAD_END -> ConstantJavaType.LJAVA_LANG_STRING;
-                            // int return types
-                            case ConstantJavaMethod.METHOD_INDEX_OF, ConstantJavaMethod.METHOD_LAST_INDEX_OF,
-                                 ConstantJavaMethod.METHOD_CHAR_CODE_AT, ConstantJavaMethod.METHOD_CODE_POINT_AT,
-                                 ConstantJavaMethod.METHOD_SEARCH -> ConstantJavaType.ABBR_INTEGER;
-                            // boolean return types
-                            case ConstantJavaMethod.METHOD_STARTS_WITH, ConstantJavaMethod.METHOD_ENDS_WITH,
-                                 ConstantJavaMethod.METHOD_INCLUDES, ConstantJavaMethod.METHOD_TEST ->
-                                    ConstantJavaType.ABBR_BOOLEAN;
-                            // ArrayList return type (split, match, matchAll)
-                            case ConstantJavaMethod.METHOD_SPLIT, ConstantJavaMethod.METHOD_MATCH,
-                                 ConstantJavaMethod.METHOD_MATCH_ALL -> ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
-                            default -> ConstantJavaType.LJAVA_LANG_OBJECT;
-                        };
-                    }
-                }
-
-                // Check if it's an object method call (Java or TypeScript class)
-                if (TypeConversionUtils.isObjectDescriptor(objType)) {
-                    String qualifiedClassName = TypeConversionUtils.descriptorToQualifiedName(objType);
-                    String methodName = null;
-
-                    // Handle public methods (IdentName) and private methods (PrivateName)
-                    if (memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
-                        methodName = propIdent.getSym();
-                    } else if (memberExpr.getProp() instanceof Swc4jAstPrivateName privateName) {
-                        // ES2022 private method (#method) - name without # prefix
-                        methodName = privateName.getName();
-                    }
-
-                    if (methodName != null) {
-                        // Build parameter descriptor from call arguments
-                        StringBuilder paramDescriptors = new StringBuilder();
-                        for (var arg : callExpr.getArgs()) {
-                            if (arg.getSpread().isPresent()) {
-                                throw new Swc4jByteCodeCompilerException(getSourceCode(), arg.getExpr(),
-                                        "Spread arguments not supported in class method calls");
-                            }
-                            String argType = inferTypeFromExpr(arg.getExpr());
-                            if (argType == null) {
-                                argType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                            }
-                            paramDescriptors.append(argType);
-                        }
-                        String paramDescriptor = "(" + paramDescriptors + ")";
-                        // Use the registry which falls back to reflection for Java types
-                        String returnType = compiler.getMemory().getScopedJavaTypeRegistry()
-                                .resolveClassMethodReturnType(qualifiedClassName, methodName, paramDescriptor);
-                        if (returnType != null) {
-                            return returnType;
-                        }
-                        // Try resolving via full method descriptor on the class hierarchy.
-                        // This handles inherited methods where call-site arg types differ
-                        // from the declared param types in the parent Java class.
-                        String fullDescriptor = compiler.getMemory().getScopedJavaTypeRegistry()
-                                .resolveFullMethodDescriptor(qualifiedClassName, methodName, paramDescriptor);
-                        if (fullDescriptor != null) {
-                            return fullDescriptor.substring(fullDescriptor.indexOf(')') + 1);
-                        }
-                        // For non-Java types, require explicit annotation
-                        if (!objType.startsWith(ConstantJavaType.LJAVA_) && !objType.startsWith(ConstantJavaType.LJAVAX_)) {
-                            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr,
-                                    "Cannot infer return type for method call " + qualifiedClassName + "." + methodName +
-                                            ". Please add explicit return type annotation to the method.");
-                        }
-                    }
-                }
-            }
-
-            // Handle IIFE (Immediately Invoked Function Expression)
-            // Pattern: ((x: int): int => x * 2)(5)
-            var callee = callExpr.getCallee();
-            if (callee instanceof ISwc4jAstExpr calleeExpr) {
-                var arrowExpr = extractArrowFromIIFE(calleeExpr);
-                if (arrowExpr != null) {
-                    // Check for explicit return type annotation
-                    if (arrowExpr.getReturnType().isPresent()) {
-                        return mapTsTypeToDescriptor(arrowExpr.getReturnType().get().getTypeAnn());
-                    }
-
-                    // Infer from arrow body
-                    var body = arrowExpr.getBody();
-                    if (body instanceof ISwc4jAstExpr bodyExpr) {
-                        // Expression body - infer from expression
-                        return inferTypeFromExpr(bodyExpr);
-                    } else if (body instanceof Swc4jAstFunctionBody functionBody) {
-                        // Block body - analyze return statements
-                        String returnType = inferReturnTypeFromBlock(functionBody);
-                        if (returnType != null) {
-                            return returnType;
-                        }
-                    }
-                    // Default to Object if we can't infer
-                    return ConstantJavaType.LJAVA_LANG_OBJECT;
-                }
-            }
-
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        } else if (expr instanceof Swc4jAstSeqExpr seqExpr) {
-            // Sequence expression returns the type of the last expression
-            var exprs = seqExpr.getExprs();
-            if (!exprs.isEmpty()) {
-                return inferTypeFromExpr(exprs.get(exprs.size() - 1));
-            }
-            return ConstantJavaType.ABBR_VOID; // Empty sequence - void
+        } else if (expr instanceof Swc4jAstTaggedTpl taggedTpl) {
+            return compiler.getTaggedTemplateLiteralProcessor().inferType(taggedTpl);
+        } else if (expr instanceof Swc4jAstTsAsExpr tsAsExpr) {
+            return mapTsTypeToDescriptor(tsAsExpr.getTypeAnn());
+        } else if (expr instanceof Swc4jAstTsTypeAssertion tsTypeAssertion) {
+            return mapTsTypeToDescriptor(tsTypeAssertion.getTypeAnn());
+        } else if (expr instanceof Swc4jAstTsSatisfiesExpr tsSatisfiesExpr) {
+            return mapTsTypeToDescriptor(tsSatisfiesExpr.getTypeAnn());
+        } else if (expr instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
+            return inferTypeFromExpr(tsNonNullExpr.getExpr());
+        } else if (expr instanceof Swc4jAstTsConstAssertion tsConstAssertion) {
+            return inferTypeFromExpr(tsConstAssertion.getExpr());
+        } else if (expr instanceof Swc4jAstTsInstantiation tsInstantiation) {
+            return inferTypeFromExpr(tsInstantiation.getExpr());
         }
         return ConstantJavaType.LJAVA_LANG_OBJECT;
-    }
-
-    private boolean isBuiltinJsonGlobal(Swc4jAstIdent ident) {
-        if (!ConstantJavaType.TYPE_ALIAS_JSON.equals(ident.getSym())) {
-            return false;
-        }
-        var memory = compiler.getMemory();
-        if (memory.getCompilationContext().getLocalVariableTable().getVariable(ident.getSym()) != null) {
-            return false;
-        }
-        if (memory.getScopedJavaTypeRegistry().resolve(ident.getSym()) != null) {
-            return false;
-        }
-        return memory.getScopedTypeAliasRegistry().resolve(ident.getSym()) == null;
-    }
-
-    /**
-     * Looks up a field in the class hierarchy, starting from the given class and traversing up to parent classes.
-     *
-     * @param typeInfo  the starting class type info
-     * @param fieldName the field name to look up
-     * @return the field info, or null if not found
-     */
-    private FieldInfo lookupFieldInHierarchy(JavaTypeInfo typeInfo, String fieldName) {
-        // First check in current class
-        FieldInfo fieldInfo = typeInfo.getField(fieldName);
-        if (fieldInfo != null) {
-            return fieldInfo;
-        }
-
-        // Check in parent classes
-        for (JavaTypeInfo parentInfo : typeInfo.getParentTypeInfos()) {
-            fieldInfo = lookupFieldInHierarchy(parentInfo, fieldName);
-            if (fieldInfo != null) {
-                return fieldInfo;
-            }
-        }
-
-        return null;
     }
 
     private String mapImportTypeToDescriptor(Swc4jAstTsImportType importType) throws Swc4jByteCodeCompilerException {
@@ -1976,7 +994,12 @@ public final class TypeResolver {
         } else if (tsType instanceof Swc4jAstTsFnType fnType) {
             // Function type syntax: (a: int, b: int) => int
             // Generate a custom functional interface at compile time
-            return generateFunctionalInterface(fnType);
+            List<String> paramTypes = new ArrayList<>();
+            for (ISwc4jAstTsFnParam param : fnType.getParams()) {
+                paramTypes.add(param instanceof ISwc4jAstPat pat
+                        ? extractParameterType(pat) : ConstantJavaType.LJAVA_LANG_OBJECT);
+            }
+            return generateFunctionalInterface(paramTypes, mapTsTypeToDescriptor(fnType.getTypeAnn().getTypeAnn()));
         }
         // Default to Object for unknown types
         return ConstantJavaType.LJAVA_LANG_OBJECT;
@@ -2005,7 +1028,11 @@ public final class TypeResolver {
             }
         }
 
-        // Resolve type alias first
+        // A declared class wins, which can be in the default package or in the current namespace
+        JavaTypeInfo typeInfo = compiler.getMemory().resolveJavaType(typeName);
+        if (typeInfo != null) {
+            return "L" + typeInfo.getInternalName() + ";";
+        }
         String resolvedType = compiler.getMemory().getScopedTypeAliasRegistry().resolve(typeName);
         if (resolvedType == null) {
             resolvedType = typeName;
@@ -2062,13 +1089,9 @@ public final class TypeResolver {
                 return mapTypeNameToDescriptor(qualifiedName);
             }
             CompilationContext context = compiler.getMemory().getCompilationContext();
-            String inferredType = context.getInferredTypes().get(qualifiedName);
+            String inferredType = context.getInferredType(qualifiedName, null);
             if (inferredType != null) {
                 return inferredType;
-            }
-            var localVariable = context.getLocalVariableTable().getVariable(qualifiedName);
-            if (localVariable != null) {
-                return localVariable.type();
             }
             String resolvedAlias = compiler.getMemory().getScopedTypeAliasRegistry().resolve(qualifiedName);
             if (resolvedAlias != null) {
@@ -2092,7 +1115,11 @@ public final class TypeResolver {
             if (descriptor == null) {
                 descriptor = candidateDescriptor;
             } else {
-                descriptor = findCommonType(descriptor, candidateDescriptor);
+                // A primitive type holds its own values only, any other mix is an object
+                descriptor = descriptor.equals(candidateDescriptor) ? descriptor
+                        : TypeConversionUtils.isPrimitiveType(descriptor)
+                        && TypeConversionUtils.isPrimitiveType(candidateDescriptor)
+                        ? getWidenedType(descriptor, candidateDescriptor) : ConstantJavaType.LJAVA_LANG_OBJECT;
             }
             if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(descriptor)) {
                 break;
@@ -2232,7 +1259,6 @@ public final class TypeResolver {
             return typeName;
         }
 
-
         // Try to find the enum in the registry by checking if any member exists
         // We use a dummy member name since we just want to know if the enum exists
         for (String qualifiedName : compiler.getMemory().getScopedJavaTypeRegistry().getAllEnumNames()) {
@@ -2248,16 +1274,5 @@ public final class TypeResolver {
         }
 
         return typeName;
-    }
-
-    private JavaTypeInfo resolveTypeInfoByInternalName(String internalName) {
-        String qualifiedName = internalName.replace('/', '.');
-        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(qualifiedName);
-        if (typeInfo == null) {
-            int lastSlash = internalName.lastIndexOf('/');
-            String simpleName = lastSlash >= 0 ? internalName.substring(lastSlash + 1) : internalName;
-            typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(simpleName);
-        }
-        return typeInfo;
     }
 }

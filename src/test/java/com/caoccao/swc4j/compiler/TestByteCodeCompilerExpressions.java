@@ -1,0 +1,1458 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler;
+
+import org.assertj.core.api.Assertions;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.math.BigInteger;
+
+/**
+ * Tests for operators, assignments and conversions in compiled programs.
+ */
+public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAddition(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int = 1;
+                  let b: int = 2;
+                  return a+ +b
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return 1.5+"2"
+                }""")).isEqualTo("1.52");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return 1+1+1+9+"a"
+                }""")).isEqualTo("12a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "a"+1+2
+                }""")).isEqualTo("a12");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "a"+(1+2)
+                }""")).isEqualTo("a3");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let b: Boolean = true;
+                  return "x"+b
+                }""")).isEqualTo("xtrue");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let c: char = "c";
+                  return c+"x"
+                }""")).isEqualTo("cx");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let c: char = "c";
+                  return c+1
+                }""")).isEqualTo(100);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let o: Object = "5";
+                  return o+1
+                }""")).isEqualTo("51");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let o: Object = 5;
+                  return o+1
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let o: Object = 5;
+                  return o+1
+                }""")).isEqualTo("51");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let o: Object = 5;
+                  let n: int = o-1;
+                  return n
+                }""")).isEqualTo(4);
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let s: String = "a";
+                  return s*2
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testArraysOfReferences(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let a: Integer[] = [5];
+                  return a[0]
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a: Object[] = [1];
+                  return a[0]
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let a: Integer[] = [null];
+                  let b: Integer = 3;
+                  a[0] = b;
+                  return a[0]
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: Integer[] = [4, 5];
+                  return a[0]+a[1]
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a: Integer[] = [null];
+                  return a[0]
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[][] = [[1, 2], [3, 4]];
+                  return a[1][0]*a[1][1]
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let a: String[][] = [["a", "b"]];
+                  return a[0][1]
+                }""")).isEqualTo("b");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAssignmentsAsValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  x += x++ +10;
+                  return x
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [1, 2, 3];
+                  let i: int = 1;
+                  return a[i]
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [1, 2, 3];
+                  a[1] = a[2] = 4;
+                  return a[1]
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let a: int[] = [1, 2, 3];
+                  let l: long = a[1] = 4;
+                  return l
+                }""")).isEqualTo(4L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [1, 2];
+                  let x = a[1] = 4;
+                  return x
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 9;
+                  {
+                    let y: int = x;
+                    x = y
+                  }
+                  return x
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = (1, 2, 10);
+                  return x
+                }""")).isEqualTo(10);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  (x) = 3;
+                  return x
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  (x)++;
+                  return x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int;
+                  let b: int;
+                  a = b = 3;
+                  return a+b
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "";
+                  s = 5;
+                  return s
+                }""")).isEqualTo("5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBigIntegers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): BigInteger {
+                  let b: BigInteger = 5n;
+                  b += 6;
+                  return b
+                }""")).isEqualTo(new BigInteger("11"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): BigInteger {
+                  let b: BigInteger = 5n;
+                  b++;
+                  return b
+                }""")).isEqualTo(new BigInteger("6"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return 5n<6n
+                }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBoxedIndices(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [7];
+                  let x: Integer = 0;
+                  return a[x]
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [7];
+                  let x: Integer = 0;
+                  a[x] = 5;
+                  return a[0]
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [7];
+                  let x: Integer = 0;
+                  a[x]++;
+                  return a[0]
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: Integer = 2;
+                  let a: int[] = [0, 1, 2];
+                  return a[i]
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: long = 1;
+                  let a: int[] = [4, 5];
+                  return a[i]
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testComparisonsOfBoxedValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let a: Integer = 1000;
+                  let b: Integer = 1000;
+                  return a == b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let a: Integer = 5;
+                  let b: long = 5;
+                  return a == b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let a: Integer = null;
+                  return a == 3
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let a: Integer = 4;
+                  return a>3
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let a = [4];
+                  return a[0]>3
+                }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testComparisonsWithNaN(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: double = 0.0;
+                  return (x/x)<1
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: float = 0;
+                  let v: float = x/x;
+                  return v <= x
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: double = 0;
+                  return x< x/x
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: double = 0;
+                  return x <= x/x
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: double = 0;
+                  let n: double = x/x;
+                  return n == n
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: double = 0;
+                  let n: double = x/x;
+                  return n != n
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: float = 0;
+                  let n: float = x/x;
+                  return n >= n
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: double = 0;
+                  let n: double = x/x;
+                  if (n<1 || n >= 1)return 1;
+                  return 2
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCompoundAssignmentsOfMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "A", """
+                class A {
+                  x: int = 5;
+                  f(): int {
+                    this.x += 2;
+                    return this.x;
+                  }
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "A", """
+                class A {
+                  static x: int = 5;
+                  static f(): int {
+                    A.x *= 2;
+                    return A.x;
+                  }
+                }""")).isEqualTo(10);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [5];
+                  a[0] += 2;
+                  return a[0]
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [5];
+                  a[0] += 2;
+                  return a[0]
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = {x: 5};
+                  a.x += 2;
+                  return a.x
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Parent {
+                    x: int = 2;
+                  }
+                  export class Test extends Parent {
+                    f(): int {
+                      super.x += 4;
+                      return super.x;
+                    }
+                  }
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [1, 2, 3];
+                  let i: int = 0;
+                  a[i++] += 6;
+                  return a[0]*i
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [1, 2, 3];
+                  let i: int = 0;
+                  a[i++] = a[i++]+a[i++]+8;
+                  return a[0]
+                }""")).isEqualTo(13);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let a: long[] = [1, 2];
+                  a[0] += 6;
+                  return a[0]
+                }""")).isEqualTo(7L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  let a: double[] = [5];
+                  a[0] /= 2;
+                  return a[0]
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: short[] = [1, 2];
+                  a[1]++;
+                  return a[1]
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: byte[] = [127];
+                  a[0]++;
+                  return a[0]
+                }""")).isEqualTo(-128);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [1, 2];
+                  a[1] *= 4;
+                  return a[1]
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [5];
+                  a[0] *= 0.5;
+                  return a[0]
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = ["a"];
+                  a[0] += 1;
+                  return a[0]
+                }""")).isEqualTo("a1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {x: 1};
+                  m["x"] += 2;
+                  return m.x
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {x: 1};
+                  m.x++;
+                  return m.x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {x: 1};
+                  return m.x++
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {x: 1};
+                  return ++m.x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let m = {a: {b: 4}};
+                  m.a.b += 6;
+                  return m.a.b
+                }""")).isEqualTo(10);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [[1, 5]];
+                  return a[0][1]
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a = [[1, 5]];
+                  a[0][1] = 9;
+                  return a[0][1]
+                }""")).isEqualTo(9);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCompoundAssignmentsOfMixedTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int = 5;
+                  a *= 2.5;
+                  return a
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int = 5;
+                  a /= 1.5;
+                  return a
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCompoundAssignmentsOfNarrowAndBoxedVariables(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): byte {
+                  let a: byte = 3;
+                  a += 2;
+                  return a
+                }""")).isEqualTo((byte) 5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): short {
+                  let a: short = 3;
+                  a *= 2;
+                  return a
+                }""")).isEqualTo((short) 6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let x: Integer = 3;
+                  x += 2;
+                  return x
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    let a: Integer = 3;
+                    a += 4;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let i: Integer = null;
+                  return "x"+i
+                }""")).isEqualTo("xnull");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: Integer = 1;
+                  i += 2;
+                  return i
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let i: Integer = 1;
+                  return ++i
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let i: Integer = 1;
+                  return i++
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let l: Long = 1;
+                  l += 2;
+                  return l
+                }""")).isEqualTo(3L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): char {
+                  let c: char = "a";
+                  c += 1;
+                  return c
+                }""")).isEqualTo('b');
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let b: boolean = true;
+                  b &= false;
+                  return b
+                }""")).isEqualTo(false);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCompoundShifts(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let a: long = 3;
+                  a <<= 2;
+                  return a
+                }""")).isEqualTo(12L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: long = 16;
+                  x >>= 2;
+                  return x
+                }""")).isEqualTo(4L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: long = 16;
+                  x >>>= 2;
+                  return x
+                }""")).isEqualTo(4L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return -1>>5
+                }""")).isEqualTo(-1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return -1>>>1
+                }""")).isEqualTo(2147483647);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: long = 1;
+                  return x<<3
+                }""")).isEqualTo(8L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConditionalExpressions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return true?1: 2
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  let c: boolean = false;
+                  return c?1.5: 2
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let c: boolean = false;
+                  return c?1: 2.5
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let c: boolean = false;
+                  return c?1: null
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let c: boolean = true;
+                  let i: Integer = 4;
+                  return c?i: null
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConditions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: Boolean = false;
+                  if (x)return 1;
+                  return 0
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: Boolean = false;
+                  return x?1: 0
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: long = 0;
+                  return x?1: 0
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: String = null;
+                  if (x)return 1;
+                  return 0
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: double = 0;
+                  let v: double = x/x;
+                  if (v)return 1;
+                  return 0
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let s: String = "a";
+                  return !!s
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return !0
+                }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConversions(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let s: String = "a";
+                  return s
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): boolean {
+                  let s: int = 1;
+                  return s
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let s: Object[] = [1];
+                  return s
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  return 1
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): float {
+                  return 0.1
+                }""")).isEqualTo(0.1F);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): float {
+                  let f: float = 0.1;
+                  return f
+                }""")).isEqualTo(0.1F);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Long {
+                  return 5
+                }""")).isEqualTo(5L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Double {
+                  return 5
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return 5
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Byte {
+                  return 5
+                }""")).isEqualTo((byte) 5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): short {
+                  return -7
+                }""")).isEqualTo((short) -7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  return null
+                }""")).isNull();
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  return null
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const x: long = 7;
+                  return x as int
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  const x: int = 7;
+                  return x as double
+                }""")).isEqualTo(7.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const x: Object = "s";
+                  return x as String
+                }""")).isEqualTo("s");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const x: Object = 8;
+                  return x as int
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const x: Object = 8.9;
+                  return x as int
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const x = [1, 2, 3];
+                  let t: int = 0;
+                  for (const y of x)t += y;
+                  return t
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "n";
+                  return s!
+                }""")).isEqualTo("n");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConvertedReturnValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: int = 2;
+                  return x
+                }""")).isEqualTo(2L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: Integer = 2;
+                  return x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    g(): int {
+                      return 2;
+                    }
+                    f(): long {
+                      return this.g();
+                    }
+                  }
+                }""")).isEqualTo(2L);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    x: int = 5;
+                    f(): long {
+                      return this.x;
+                    }
+                  }
+                }""")).isEqualTo(5L);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    x: int = 3;
+                    f(): Integer {
+                      return this.x;
+                    }
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: Integer = null;
+                  return x ?? 3
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDiscardedValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    x+1;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    x>0?x++: x--;
+                  }
+                  return x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    x && x++;
+                  }
+                  return x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    let a: int[] = [1];
+                    a?.length;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    let a = [1];
+                    a[0] = 4;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    let a = {x: 1};
+                    a.x = 4;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (x>0) {
+                    let a: long[] = [1];
+                    a[0] = 3;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let v: long = 7;
+                  let a: int[] = [1, 2];
+                  a[0] = v;
+                  return a[0]
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    x: long = 2;
+                    f(): int {
+                      this.x = 3;
+                      return 4;
+                    }
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = [1, 2, 3];
+                  let k: int = 0;
+                  a[k++];
+                  return k+a.length-1
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = (null, 3);
+                  return x
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  let y: int = (null, x++, [1], x+3);
+                  return y
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  if ((null, true))x = 1;
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 5;
+                  (x, null, "a");
+                  return x
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  null;
+                  "a";
+                  1.5;
+                  5n;
+                  [x];
+                  ({a: x++});
+                  return x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  for (;i<1;null, i++) {}
+                  return i
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return (1, true)
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const a: int[] = [1, 2];
+                  return (a[0] = 3, a[0]+4)
+                }""")).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testErasedElements(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = [5];
+                  return a[0]
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = {x: 5};
+                  return a.x
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let a = ["hey"];
+                  return a[0]
+                }""")).isEqualTo("hey");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let a = {x: "hey"};
+                  return a.x
+                }""")).isEqualTo("hey");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = [1, 2];
+                  let x: int = a[0];
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = [1, 2];
+                  return a.pop()
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let o: Object = [1, 2];
+                  return o.length
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let o: Object = {k: 5};
+                  return o["k"]
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testExponentiation(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return 2**5
+                }""")).isEqualTo(32);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLogicalAssignments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  let y: int = 2;
+                  x ||= y++;
+                  return 10*x+y
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  let y: int = 1;
+                  x &&= y++;
+                  return x*10+y
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "a";
+                  let t: String = "b";
+                  s ??= t;
+                  return s
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 2;
+                  x **= 4;
+                  return x
+                }""")).isEqualTo(16);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let b: boolean = false;
+                  b ||= true;
+                  return b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: int[] = [0];
+                  a[0] ||= 3;
+                  return a[0]
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {};
+                  m.x ??= 4;
+                  return m.x
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let m = {x: 4};
+                  m.x ??= 5;
+                  return m.x
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 8;
+                  x ??= 4;
+                  return x
+                }""")).isEqualTo(8);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLogicalOperators(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  return x || 5
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  return x && 5
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "";
+                  return s || "d"
+                }""")).isEqualTo("d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = null;
+                  return s ?? "d"
+                }""")).isEqualTo("d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let s: Object = null;
+                  return s ?? 3
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 3;
+                  const y: int = x>2?x: 0;
+                  return y
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: Integer = null;
+                  return (x == null)?2: x
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 5;
+                  return x>3 && x<10?1: 0
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let x: int = 5;
+                  const b: boolean = x>3 && x<10;
+                  return b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let s: String = "a";
+                  const b: boolean = s && s.length>0;
+                  return b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  let s: String = "a";
+                  return !(s && s.length>0)
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let s: String = "a";
+                  return s && s
+                }""")).isEqualTo("a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMembersOfErasedObjects(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {a: {b: "b"}};
+                  return m.a["b"]
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {a: [1, 2, 3]};
+                  return m.a[2]
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const m = {a: [1, 2, 3]};
+                  return m.a.length
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {a: 1};
+                  return m.b
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const m = {"1": 2};
+                  return m["1"]
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNarrowIncrements(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: byte = 127;
+                  a++;
+                  return a
+                }""")).isEqualTo(-128);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: short = 32767;
+                  a++;
+                  return a
+                }""")).isEqualTo(-32768);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a: byte = 127;
+                  let b: int = ++a;
+                  return b
+                }""")).isEqualTo(-128);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNegativeLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  return -2
+                }""")).isEqualTo(-2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): float {
+                  return -2
+                }""")).isEqualTo(-2.0F);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  let d: double = -2;
+                  return d
+                }""")).isEqualTo(-2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  return -0.0
+                }""")).isEqualTo(-0.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 5;
+                  return -x
+                }""")).isEqualTo(-5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: int = 5;
+                  return -x
+                }""")).isEqualTo(-5L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: short = 5;
+                  return ~x
+                }""")).isEqualTo(-6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): float {
+                  return -1.5
+                }""")).isEqualTo(-1.5F);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  return -9223372036854775808
+                }""")).isEqualTo(Long.MIN_VALUE);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  return 9007199254740993
+                }""")).isEqualTo(9007199254740993L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOptionalChains(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let a: int[] = [2];
+                  return a?.[0]
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let a: String[] = ["ab"];
+                  return a?.[0]
+                }""")).isEqualTo("ab");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Integer {
+                  let x: String = "abc";
+                  return x?.length
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Tgt {
+                    g(): String {
+                      return "ok"
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      let a: Tgt = new Tgt();
+                      return a?.g()
+                    }
+                  }
+                }""")).isEqualTo("ok");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Acc {
+                    g(): void {}
+                  }
+                  export class Test {
+                    f(): int {
+                      let a: Acc = null;
+                      a?.g();
+                      return 1
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Acc {
+                    g(): void {}
+                  }
+                  export class Test {
+                    f(): int {
+                      let a: Acc = new Acc();
+                      a?.g();
+                      return 1
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let x: String = "a";
+                  return x?.toUpperCase()
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let x: String = null;
+                  return x?.trim()
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a: int[] = null;
+                  return a?.[0]
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a: int[] = [3];
+                  return a?.[0]
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let s: String = "ab";
+                  return s?.length
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = null;
+                  return `${s?.trim()}`
+                }""")).isEqualTo("null");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class L {
+                    next: L = null;
+                    v: int = 1
+                  }
+                  export class Test {
+                    f(): Object {
+                      return new L().next?.next?.v
+                    }
+                  }
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const a = [1, 2];
+                  return a?.length
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a = [1, 2];
+                  return a?.push(3)
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a: Object[] = null;
+                  return a?.indexOf(1)
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const s: String = "ab";
+                  return s?.charAt(1)?.toString()
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  const s: String = null;
+                  s?.charAt(i++);
+                  return i+1
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTaggedTemplates(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    t(s: String[], v: int): String {
+                      return s[0]+v+s[1]
+                    }
+                    f(): String {
+                      return this.t`x${1}y`
+                    }
+                  }
+                }""")).isEqualTo("x1y");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                namespace n {
+                  export class Test {
+                    static t(s: String[], v: int): String {
+                      return s[0]+v+s[1]
+                    }
+                    static r: String = Test.t`x${1}y`;
+                    f(): String {
+                      return Test.r
+                    }
+                  }
+                }""")).isEqualTo("x1y");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function t(s: String[], v: int): String {
+                  return s[0]+v+s[1]
+                }
+                export function f(): String {
+                  return t`x${1}y`
+                }""")).isEqualTo("x1y");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function t(s: String[], v: int): String {
+                  return s[0]+v+s[1]
+                }
+                export function f(): String {
+                  const g = (): String => t`x${1}y`;
+                  return g()
+                }""")).isEqualTo("x1y");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTypeOfAndVoid(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let a = [1];
+                  return typeof a[0]
+                }""")).isEqualTo("number");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return typeof null
+                }""")).isEqualTo("object");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return void 0
+                }""")).isNull();
+    }
+}

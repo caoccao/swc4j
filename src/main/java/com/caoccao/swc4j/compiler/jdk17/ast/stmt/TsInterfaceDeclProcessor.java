@@ -14,31 +14,25 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsFnParam;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsTypeElement;
-import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
 import com.caoccao.swc4j.ast.ts.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
-import com.caoccao.swc4j.utils.StringUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -107,22 +101,6 @@ public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsI
         return signature.toString();
     }
 
-    /**
-     * Collects the set of type parameter names from the interface declaration.
-     *
-     * @param interfaceDecl the interface declaration
-     * @return set of type parameter names
-     */
-    private Set<String> collectTypeParameterNames(Swc4jAstTsInterfaceDecl interfaceDecl) {
-        Set<String> names = new HashSet<>();
-        if (interfaceDecl.getTypeParams().isPresent()) {
-            for (Swc4jAstTsTypeParam param : interfaceDecl.getTypeParams().get().getParams()) {
-                names.add(param.getName().getSym());
-            }
-        }
-        return names;
-    }
-
     @Override
     public void generate(CodeBuilder code, ClassWriter classWriter, Swc4jAstTsInterfaceDecl tsInterfaceDecl, ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
@@ -143,9 +121,6 @@ public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsI
         // Set interface flags: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
         classWriter.setAccessFlags(INTERFACE_ACCESS_FLAGS);
 
-        // Collect type parameter names for this interface
-        Set<String> typeParamNames = collectTypeParameterNames(tsInterfaceDecl);
-
         // Build and set class signature for generic interfaces
         if (tsInterfaceDecl.getTypeParams().isPresent()) {
             String classSignature = buildClassSignature(tsInterfaceDecl.getTypeParams().get(), extendedInterfaces);
@@ -154,43 +129,14 @@ public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsI
             }
         }
 
-        // Track abstract methods to detect functional interfaces (SAM)
-        List<MethodInfo> abstractMethods = new ArrayList<>();
-
-        // Process body members
-        for (ISwc4jAstTsTypeElement element : tsInterfaceDecl.getBody().getBody()) {
-            if (element instanceof Swc4jAstTsPropertySignature prop) {
-                generatePropertyMethods(classWriter, prop, typeParamNames);
-                // Properties generate getters/setters, not SAM candidates
-            } else if (element instanceof Swc4jAstTsMethodSignature method) {
-                MethodInfo methodInfo = generateMethod(classWriter, method, typeParamNames);
-                abstractMethods.add(methodInfo);
-            } else if (element instanceof Swc4jAstTsGetterSignature getter) {
-                generateGetterSignature(classWriter, getter, typeParamNames);
-                // Getters/setters are not SAM candidates
-            } else if (element instanceof Swc4jAstTsSetterSignature setter) {
-                generateSetterSignature(classWriter, setter, typeParamNames);
-            } else if (element instanceof Swc4jAstTsIndexSignature indexSig) {
-                generateIndexSignature(classWriter, indexSig, typeParamNames);
-                // Index signatures are not SAM candidates
-            } else if (element instanceof Swc4jAstTsCallSignatureDecl callSig) {
-                MethodInfo methodInfo = generateCallSignature(classWriter, callSig, typeParamNames);
-                abstractMethods.add(methodInfo);
-            } else if (element instanceof Swc4jAstTsConstructSignatureDecl constructSig) {
-                MethodInfo methodInfo = generateConstructSignature(classWriter, constructSig, typeParamNames);
-                abstractMethods.add(methodInfo);
+        // The collector knows the methods of the members already
+        JavaTypeInfo typeInfo =
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalClassName);
+        for (List<MethodInfo> methodInfos : typeInfo.getMethods().values()) {
+            for (MethodInfo methodInfo : methodInfos) {
+                classWriter.addMethod(
+                        METHOD_ACCESS_FLAGS, methodInfo.methodName(), methodInfo.descriptor(), null, 0, 0);
             }
-        }
-
-        // Register as functional interface if it has exactly one abstract method (SAM)
-        if (abstractMethods.size() == 1) {
-            MethodInfo samMethod = abstractMethods.get(0);
-            compiler.getMemory().getScopedFunctionalInterfaceRegistry().register(
-                    internalClassName,
-                    samMethod.methodName(),
-                    samMethod.paramTypes(),
-                    samMethod.returnType()
-            );
         }
 
         try {
@@ -201,432 +147,6 @@ public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsI
         } catch (IOException e) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), tsInterfaceDecl, "Failed to generate bytecode for interface", e);
         }
-    }
-
-    /**
-     * Generates an abstract method for a call signature.
-     * Call signatures make interfaces callable (functional interfaces).
-     * The generated method is named "call" to match functional interface semantics.
-     * <p>
-     * Example: {@code (x: number): string} becomes {@code String call(int x)}
-     *
-     * @param classWriter    the class writer
-     * @param callSig        the call signature
-     * @param typeParamNames the set of type parameter names in scope
-     * @return MethodInfo for the generated method
-     */
-    private MethodInfo generateCallSignature(
-            ClassWriter classWriter,
-            Swc4jAstTsCallSignatureDecl callSig,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        // Build method descriptor
-        StringBuilder paramDescriptors = new StringBuilder("(");
-        List<String> paramTypes = new ArrayList<>();
-        for (ISwc4jAstTsFnParam param : callSig.getParams()) {
-            String paramType = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    ISwc4jAstTsType type = bindingIdent.getTypeAnn().get().getTypeAnn();
-                    if (isTypeParameter(type, typeParamNames)) {
-                        paramType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    } else {
-                        paramType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-                    }
-                }
-            }
-            paramTypes.add(paramType);
-            paramDescriptors.append(paramType);
-        }
-        paramDescriptors.append(")");
-
-        // Get return type
-        String returnType = ConstantJavaType.ABBR_VOID; // Default to void
-        if (callSig.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType type = callSig.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(type, typeParamNames)) {
-                returnType = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                returnType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-            }
-        }
-
-        String descriptor = paramDescriptors + returnType;
-
-        // Add abstract method named "call"
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                "call",
-                descriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-
-        return new MethodInfo("call", paramTypes, returnType, descriptor);
-    }
-
-    /**
-     * Generates an abstract factory method for a construct signature.
-     * Construct signatures represent constructor patterns.
-     * The generated method is named "create" to match factory pattern semantics.
-     * <p>
-     * Example: {@code new (name: string): Person} becomes {@code Person create(String name)}
-     *
-     * @param classWriter    the class writer
-     * @param constructSig   the construct signature
-     * @param typeParamNames the set of type parameter names in scope
-     * @return MethodInfo for the generated method
-     */
-    private MethodInfo generateConstructSignature(
-            ClassWriter classWriter,
-            Swc4jAstTsConstructSignatureDecl constructSig,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        // Build method descriptor
-        StringBuilder paramDescriptors = new StringBuilder("(");
-        List<String> paramTypes = new ArrayList<>();
-        for (ISwc4jAstTsFnParam param : constructSig.getParams()) {
-            String paramType = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    ISwc4jAstTsType type = bindingIdent.getTypeAnn().get().getTypeAnn();
-                    if (isTypeParameter(type, typeParamNames)) {
-                        paramType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    } else {
-                        paramType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-                    }
-                }
-            }
-            paramTypes.add(paramType);
-            paramDescriptors.append(paramType);
-        }
-        paramDescriptors.append(")");
-
-        // Get return type (the type being constructed)
-        String returnType = ConstantJavaType.LJAVA_LANG_OBJECT; // Default to Object
-        if (constructSig.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType type = constructSig.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(type, typeParamNames)) {
-                returnType = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                returnType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-            }
-        }
-
-        String descriptor = paramDescriptors + returnType;
-
-        // Add abstract method named "create"
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                "create",
-                descriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-
-        return new MethodInfo("create", paramTypes, returnType, descriptor);
-    }
-
-    /**
-     * Generates an abstract getter method for an explicit getter signature.
-     *
-     * @param classWriter    the class writer
-     * @param getter         the getter signature
-     * @param typeParamNames the set of type parameter names in scope
-     */
-    private void generateGetterSignature(
-            ClassWriter classWriter,
-            Swc4jAstTsGetterSignature getter,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        String propName = getPropertyName(getter.getKey());
-
-        // Get type descriptor (use Object for type parameters)
-        String descriptor = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-        if (getter.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType type = getter.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(type, typeParamNames)) {
-                descriptor = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                descriptor = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-            }
-        }
-
-        // Generate getter method with proper name
-        String getterName = getGetterName(propName, descriptor);
-        String getterDescriptor = "()" + descriptor;
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                getterName,
-                getterDescriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-    }
-
-    /**
-     * Generates abstract get/set methods for an index signature.
-     * Index signatures like {@code [key: string]: number} are translated to:
-     * - {@code Object get(String key)} - getter method
-     * - {@code void set(String key, double value)} - setter method (if not readonly)
-     *
-     * @param classWriter    the class writer
-     * @param indexSig       the index signature
-     * @param typeParamNames the set of type parameter names in scope
-     */
-    private void generateIndexSignature(
-            ClassWriter classWriter,
-            Swc4jAstTsIndexSignature indexSig,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        // Get key type from params (first parameter)
-        String keyDescriptor = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-        if (!indexSig.getParams().isEmpty()) {
-            ISwc4jAstTsFnParam param = indexSig.getParams().get(0);
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    ISwc4jAstTsType keyType = bindingIdent.getTypeAnn().get().getTypeAnn();
-                    if (isTypeParameter(keyType, typeParamNames)) {
-                        keyDescriptor = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    } else {
-                        keyDescriptor = compiler.getTypeResolver().mapTsTypeToDescriptor(keyType);
-                    }
-                }
-            }
-        }
-
-        // Get value type from typeAnn
-        String valueDescriptor = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-        if (indexSig.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType valueType = indexSig.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(valueType, typeParamNames)) {
-                valueDescriptor = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                valueDescriptor = compiler.getTypeResolver().mapTsTypeToDescriptor(valueType);
-            }
-        }
-
-        // Generate getter: Object get(KeyType key)
-        String getterDescriptor = "(" + keyDescriptor + ")" + valueDescriptor;
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                ConstantJavaMethod.METHOD_GET,
-                getterDescriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-
-        // Generate setter (if not readonly): void set(KeyType key, ValueType value)
-        if (!indexSig.isReadonly()) {
-            String setterDescriptor = "(" + keyDescriptor + valueDescriptor + ")V";
-            classWriter.addMethod(
-                    METHOD_ACCESS_FLAGS,
-                    ConstantJavaMethod.METHOD_SET,
-                    setterDescriptor,
-                    null, // No code for abstract methods
-                    0,    // max stack
-                    0     // max locals
-            );
-        }
-    }
-
-    /**
-     * Generates an abstract method for a method signature.
-     *
-     * @param classWriter    the class writer
-     * @param method         the method signature
-     * @param typeParamNames the set of type parameter names in scope
-     * @return MethodInfo for the generated method
-     */
-    private MethodInfo generateMethod(
-            ClassWriter classWriter,
-            Swc4jAstTsMethodSignature method,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        String methodName = getPropertyName(method.getKey());
-
-        // Build method descriptor
-        StringBuilder paramDescriptors = new StringBuilder("(");
-        List<String> paramTypes = new ArrayList<>();
-        for (ISwc4jAstTsFnParam param : method.getParams()) {
-            String paramType = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    ISwc4jAstTsType type = bindingIdent.getTypeAnn().get().getTypeAnn();
-                    if (isTypeParameter(type, typeParamNames)) {
-                        paramType = ConstantJavaType.LJAVA_LANG_OBJECT;
-                    } else {
-                        paramType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-                    }
-                }
-            }
-            paramTypes.add(paramType);
-            paramDescriptors.append(paramType);
-        }
-        paramDescriptors.append(")");
-
-        // Get return type
-        String returnType = ConstantJavaType.ABBR_VOID; // Default to void
-        if (method.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType type = method.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(type, typeParamNames)) {
-                returnType = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                returnType = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-            }
-        }
-
-        String descriptor = paramDescriptors + returnType;
-
-        // Add abstract method (no code)
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                methodName,
-                descriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-
-        return new MethodInfo(methodName, paramTypes, returnType, descriptor);
-    }
-
-    /**
-     * Generates getter and optional setter methods for a property signature.
-     *
-     * @param classWriter    the class writer
-     * @param prop           the property signature
-     * @param typeParamNames the set of type parameter names in scope
-     */
-    private void generatePropertyMethods(
-            ClassWriter classWriter,
-            Swc4jAstTsPropertySignature prop,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        String propName = getPropertyName(prop.getKey());
-
-        // Get type descriptor (use Object for type parameters)
-        String descriptor = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-        if (prop.getTypeAnn().isPresent()) {
-            ISwc4jAstTsType type = prop.getTypeAnn().get().getTypeAnn();
-            if (isTypeParameter(type, typeParamNames)) {
-                descriptor = ConstantJavaType.LJAVA_LANG_OBJECT;
-            } else {
-                descriptor = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-            }
-        }
-
-        // Generate getter
-        String getterName = getGetterName(propName, descriptor);
-        String getterDescriptor = "()" + descriptor;
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                getterName,
-                getterDescriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-
-        // Generate setter (if not readonly)
-        if (!prop.isReadonly()) {
-            String setterName = ConstantJavaMethod.METHOD_SET + StringUtils.capitalize(propName);
-            String setterDescriptor = "(" + descriptor + ")V";
-            classWriter.addMethod(
-                    METHOD_ACCESS_FLAGS,
-                    setterName,
-                    setterDescriptor,
-                    null, // No code for abstract methods
-                    0,    // max stack
-                    0     // max locals
-            );
-        }
-    }
-
-    /**
-     * Generates an abstract setter method for an explicit setter signature.
-     *
-     * @param classWriter    the class writer
-     * @param setter         the setter signature
-     * @param typeParamNames the set of type parameter names in scope
-     */
-    private void generateSetterSignature(
-            ClassWriter classWriter,
-            Swc4jAstTsSetterSignature setter,
-            Set<String> typeParamNames) throws Swc4jByteCodeCompilerException {
-        String propName = getPropertyName(setter.getKey());
-
-        // Get type descriptor from parameter (use Object for type parameters)
-        String descriptor = ConstantJavaType.LJAVA_LANG_OBJECT; // Default
-        ISwc4jAstTsFnParam param = setter.getParam();
-        if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-            if (bindingIdent.getTypeAnn().isPresent()) {
-                ISwc4jAstTsType type = bindingIdent.getTypeAnn().get().getTypeAnn();
-                if (isTypeParameter(type, typeParamNames)) {
-                    descriptor = ConstantJavaType.LJAVA_LANG_OBJECT;
-                } else {
-                    descriptor = compiler.getTypeResolver().mapTsTypeToDescriptor(type);
-                }
-            }
-        }
-
-        // Generate setter method
-        String setterName = ConstantJavaMethod.METHOD_SET + StringUtils.capitalize(propName);
-        String setterDescriptor = "(" + descriptor + ")V";
-        classWriter.addMethod(
-                METHOD_ACCESS_FLAGS,
-                setterName,
-                setterDescriptor,
-                null, // No code for abstract methods
-                0,    // max stack
-                0     // max locals
-        );
-    }
-
-    /**
-     * Gets the getter method name following Java naming conventions.
-     *
-     * @param propName   the property name
-     * @param descriptor the type descriptor
-     * @return the getter method name
-     */
-    private String getGetterName(String propName, String descriptor) {
-        if (ConstantJavaType.ABBR_BOOLEAN.equals(descriptor)) {
-            // Boolean: use 'is' prefix unless already prefixed
-            if (propName.startsWith("is") || propName.startsWith("has") || propName.startsWith("can")) {
-                return propName;
-            }
-            return "is" + StringUtils.capitalize(propName);
-        }
-        return ConstantJavaMethod.METHOD_GET + StringUtils.capitalize(propName);
-    }
-
-    /**
-     * Extracts property name from a key expression.
-     *
-     * @param key the key expression
-     * @return the property name
-     */
-    private String getPropertyName(ISwc4jAstExpr key) {
-        if (key instanceof Swc4jAstIdent ident) {
-            return ident.getSym();
-        }
-        return key.toString();
-    }
-
-    /**
-     * Checks if a TypeScript type is a type parameter reference.
-     *
-     * @param type           the TypeScript type
-     * @param typeParamNames the set of type parameter names in scope
-     * @return true if the type is a type parameter reference
-     */
-    private boolean isTypeParameter(ISwc4jAstTsType type, Set<String> typeParamNames) {
-        if (type instanceof Swc4jAstTsTypeRef typeRef) {
-            var typeName = typeRef.getTypeName();
-            if (typeName instanceof Swc4jAstIdent ident) {
-                return typeParamNames.contains(ident.getSym());
-            }
-        }
-        return false;
     }
 
     /**
@@ -707,17 +227,5 @@ public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsI
             }
         }
         return interfaceNames.toArray(new String[0]);
-    }
-
-    /**
-     * Record containing information about a method in an interface.
-     * Used to track abstract methods for functional interface detection.
-     *
-     * @param methodName       the method name
-     * @param paramTypes       list of parameter type descriptors
-     * @param returnType       return type descriptor
-     * @param methodDescriptor full method descriptor
-     */
-    private record MethodInfo(String methodName, List<String> paramTypes, String returnType, String methodDescriptor) {
     }
 }

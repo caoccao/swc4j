@@ -1,0 +1,205 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler.jdk17.ast.utils;
+
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+/**
+ * Converts the value at the top of the operand stack to the type of the place that takes it: a variable,
+ * a field, an element, an argument or a result.
+ */
+public final class ValueConversionUtils {
+    private ValueConversionUtils() {
+    }
+
+    private static boolean box(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
+        String wrapperType = TypeConversionUtils.getWrapperType(fromType);
+        String targetPrimitiveType = TypeConversionUtils.getPrimitiveType(toType);
+        if (TypeConversionUtils.isPrimitiveType(targetPrimitiveType)) {
+            // The place takes one wrapper type only, for example Long for an int
+            if (!convertPrimitive(code, fromType, targetPrimitiveType)) {
+                return false;
+            }
+            TypeConversionUtils.boxPrimitiveType(code, classWriter, targetPrimitiveType, toType);
+            return true;
+        }
+        if (ConstantJavaType.ABBR_CHARACTER.equals(fromType) && ConstantJavaType.LJAVA_LANG_STRING.equals(toType)) {
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
+                    ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.C__LJAVA_LANG_STRING));
+            return true;
+        }
+        if (!ClassHierarchyUtils.isAssignable(compiler, wrapperType, toType)) {
+            return false;
+        }
+        TypeConversionUtils.boxPrimitiveType(code, classWriter, fromType, wrapperType);
+        return true;
+    }
+
+    /**
+     * Convert a value.
+     *
+     * @param compiler    the compiler
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param ast         the AST node to report an error at
+     * @param fromType    the type of the value, null if it is not known
+     * @param toType      the type of the place, null for any type
+     * @throws Swc4jByteCodeCompilerException if the value does not fit
+     */
+    public static void convert(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            String fromType,
+            String toType) throws Swc4jByteCodeCompilerException {
+        if (fromType == null || toType == null || fromType.equals(toType) || ConstantJavaType.ABBR_VOID.equals(toType)) {
+            return;
+        }
+        boolean isConverted;
+        if (ConstantJavaType.ABBR_VOID.equals(fromType)) {
+            isConverted = false;
+        } else if (CodeBuilder.TYPE_NULL.equals(fromType)) {
+            isConverted = !TypeConversionUtils.isPrimitiveType(toType);
+        } else if (TypeConversionUtils.isPrimitiveType(fromType)) {
+            isConverted = TypeConversionUtils.isPrimitiveType(toType)
+                    ? convertPrimitive(code, fromType, toType)
+                    : box(compiler, code, classWriter, fromType, toType);
+        } else {
+            isConverted = TypeConversionUtils.isPrimitiveType(toType)
+                    ? unbox(compiler, code, classWriter, fromType, toType)
+                    : convertReference(compiler, code, classWriter, fromType, toType);
+        }
+        if (!isConverted) {
+            throw new Swc4jByteCodeCompilerException(
+                    compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
+                    "Type " + getTypeName(fromType) + " cannot be converted to " + getTypeName(toType));
+        }
+    }
+
+    private static boolean convertPrimitive(CodeBuilder code, String fromType, String toType) {
+        if (fromType.equals(toType)) {
+            return true;
+        }
+        if (ConstantJavaType.ABBR_BOOLEAN.equals(fromType) || ConstantJavaType.ABBR_BOOLEAN.equals(toType)) {
+            return false;
+        }
+        TypeConversionUtils.convertPrimitiveType(code, fromType, toType);
+        return true;
+    }
+
+    private static boolean convertReference(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
+        if (ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
+            return true;
+        }
+        String fromPrimitiveType = TypeConversionUtils.getPrimitiveType(fromType);
+        String toPrimitiveType = TypeConversionUtils.getPrimitiveType(toType);
+        if (TypeConversionUtils.isNumericPrimitive(fromPrimitiveType) && TypeConversionUtils.isNumericPrimitive(toPrimitiveType)) {
+            // From one wrapper of a number to another one
+            TypeConversionUtils.unboxWrapperType(code, classWriter, fromType);
+            TypeConversionUtils.convertPrimitiveType(code, fromPrimitiveType, toPrimitiveType);
+            TypeConversionUtils.boxPrimitiveType(code, classWriter, toPrimitiveType, toType);
+            return true;
+        }
+        if (!ClassHierarchyUtils.isAssignable(compiler, toType, fromType)
+                && !isOpenType(compiler, fromType) && !isOpenType(compiler, toType)) {
+            // No object has both types
+            return false;
+        }
+        code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));
+        return true;
+    }
+
+    private static String getTypeName(String type) {
+        return CodeBuilder.TYPE_NULL.equals(type) ? type : TypeConversionUtils.descriptorToTypeName(type);
+    }
+
+    /**
+     * Check if a type can have sub types that implement anything, or if nothing is known about it.
+     */
+    private static boolean isOpenType(ByteCodeCompiler compiler, String type) {
+        if (!TypeConversionUtils.isObjectDescriptor(type)) {
+            return false;
+        }
+        String internalName = TypeConversionUtils.descriptorToInternalName(type);
+        return ClassHierarchyUtils.isInterface(compiler, internalName)
+                || !ClassHierarchyUtils.isKnown(compiler, internalName);
+    }
+
+    private static boolean unbox(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
+        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(fromType) && ConstantJavaType.ABBR_BOOLEAN.equals(toType)) {
+            // The sign is -1, 0 or 1, whose lowest bit tells zero from the other numbers
+            code.invokevirtual(classWriter.getConstantPool().addMethodRef(
+                    ConstantJavaType.JAVA_MATH_BIGINTEGER, "signum", ConstantJavaDescriptor.__I));
+            code.iconst(1);
+            code.iand();
+            return true;
+        }
+        String primitiveType = TypeConversionUtils.getPrimitiveType(fromType);
+        if (TypeConversionUtils.isPrimitiveType(primitiveType)) {
+            if (!primitiveType.equals(toType) && (ConstantJavaType.ABBR_BOOLEAN.equals(primitiveType)
+                    || ConstantJavaType.ABBR_BOOLEAN.equals(toType))) {
+                return false;
+            }
+            TypeConversionUtils.unboxWrapperType(code, classWriter, fromType);
+            TypeConversionUtils.convertPrimitiveType(code, primitiveType, toType);
+            return true;
+        }
+        String wrapperType = TypeConversionUtils.getWrapperType(toType);
+        boolean isNumber = !ConstantJavaType.ABBR_BOOLEAN.equals(toType) && !ConstantJavaType.ABBR_CHARACTER.equals(toType);
+        if (isNumber && ClassHierarchyUtils.isAssignable(compiler, fromType, ConstantJavaType.LJAVA_LANG_NUMBER)) {
+            unboxNumber(code, classWriter, toType);
+            return true;
+        }
+        if (!ClassHierarchyUtils.isAssignable(compiler, wrapperType, fromType)) {
+            return false;
+        }
+        // The value has an erased type. A number may have another width than the place.
+        code.checkcast(classWriter.getConstantPool().addClass(
+                isNumber ? ConstantJavaType.JAVA_LANG_NUMBER : TypeConversionUtils.descriptorToInternalName(wrapperType)));
+        if (isNumber) {
+            unboxNumber(code, classWriter, toType);
+        } else {
+            TypeConversionUtils.unboxWrapperType(code, classWriter, wrapperType);
+        }
+        return true;
+    }
+
+    private static void unboxNumber(CodeBuilder code, ClassWriter classWriter, String toType) {
+        String methodName = switch (toType) {
+            case ConstantJavaType.ABBR_BYTE -> ConstantJavaMethod.METHOD_BYTE_VALUE;
+            case ConstantJavaType.ABBR_SHORT -> ConstantJavaMethod.METHOD_SHORT_VALUE;
+            case ConstantJavaType.ABBR_LONG -> ConstantJavaMethod.METHOD_LONG_VALUE;
+            case ConstantJavaType.ABBR_FLOAT -> ConstantJavaMethod.METHOD_FLOAT_VALUE;
+            case ConstantJavaType.ABBR_DOUBLE -> ConstantJavaMethod.METHOD_DOUBLE_VALUE;
+            default -> ConstantJavaMethod.METHOD_INT_VALUE;
+        };
+        code.invokevirtual(classWriter.getConstantPool().addMethodRef(
+                ConstantJavaType.JAVA_LANG_NUMBER, methodName, "()" + toType));
+    }
+}

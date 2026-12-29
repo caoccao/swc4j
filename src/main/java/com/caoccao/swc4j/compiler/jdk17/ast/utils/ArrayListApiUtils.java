@@ -17,9 +17,12 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.*;
 
 /**
@@ -60,25 +63,23 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Concatenate two ArrayLists into a new ArrayList.
-     * JavaScript equivalent: arr1.concat(arr2)
+     * JavaScript's Array.concat.
      *
-     * @param list1 the first ArrayList
-     * @param list2 the second ArrayList to concatenate
-     * @return a new ArrayList containing all elements from both lists
+     * @param list  the list
+     * @param items the arguments, whose lists are replaced by their elements
+     * @return the new list
      */
-    @SuppressWarnings("unchecked")
-    public static ArrayList<Object> concat(ArrayList<?> list1, ArrayList<?> list2) {
-        ArrayList<Object> result = new ArrayList<>();
-
-        if (list1 != null) {
-            result.addAll(list1);
+    public static ArrayList<Object> concat(ArrayList<?> list, Object[] items) {
+        ArrayList<Object> result = new ArrayList<>(list);
+        for (Object item : items) {
+            if (item instanceof List<?> itemList) {
+                result.addAll(itemList);
+            } else if (item != null && item.getClass().isArray()) {
+                result.addAll(ArrayStaticApiUtils.from(item));
+            } else {
+                result.add(item);
+            }
         }
-
-        if (list2 != null) {
-            result.addAll(list2);
-        }
-
         return result;
     }
 
@@ -612,17 +613,6 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Flatten nested arrays by one level.
-     * JavaScript equivalent: arr.flat()
-     *
-     * @param list the ArrayList to flatten
-     * @return a new ArrayList with all nested arrays flattened by one level
-     */
-    public static ArrayList<Object> flat(ArrayList<?> list) {
-        return flat(list, 1);
-    }
-
-    /**
      * Map and flatten one level.
      * JavaScript equivalent: arr.flatMap(callback)
      *
@@ -853,6 +843,53 @@ public final class ArrayListApiUtils {
     }
 
     /**
+     * Get an element.
+     *
+     * @param list  the list
+     * @param index the index
+     * @return the element, or null if there is none at the index
+     */
+    public static Object get(List<?> list, int index) {
+        return index >= 0 && index < list.size() ? list.get(index) : null;
+    }
+
+    /**
+     * JavaScript's Array.includes.
+     *
+     * @param list      the list
+     * @param value     the value
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
+     * @return true if the list has the value
+     */
+    public static boolean includes(ArrayList<?> list, Object value, int fromIndex) {
+        for (int i = toStartIndex(fromIndex, list.size()); i < list.size(); i++) {
+            Object element = list.get(i);
+            // Unlike indexOf, includes finds NaN
+            if (Objects.equals(element, value) || NumberApiUtils.isEqual(element, value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * JavaScript's Array.indexOf.
+     *
+     * @param list      the list
+     * @param value     the value
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
+     * @return the first index of the value, or -1
+     */
+    public static int indexOf(ArrayList<?> list, Object value, int fromIndex) {
+        for (int i = toStartIndex(fromIndex, list.size()); i < list.size(); i++) {
+            if (NumberApiUtils.isEqual(list.get(i), value)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Join ArrayList elements into a string with the specified separator.
      * JavaScript equivalent: arr.join(separator)
      *
@@ -899,6 +936,24 @@ public final class ArrayListApiUtils {
             result.add(i);
         }
         return result;
+    }
+
+    /**
+     * JavaScript's Array.lastIndexOf.
+     *
+     * @param list      the list
+     * @param value     the value
+     * @param fromIndex the index of the last element to compare, a negative one counts from the end
+     * @return the last index of the value, or -1
+     */
+    public static int lastIndexOf(ArrayList<?> list, Object value, int fromIndex) {
+        int start = fromIndex < 0 ? list.size() + fromIndex : Math.min(fromIndex, list.size() - 1);
+        for (int i = start; i >= 0; i--) {
+            if (NumberApiUtils.isEqual(list.get(i), value)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1032,6 +1087,38 @@ public final class ArrayListApiUtils {
             result.add(callback.applyAsDouble(toDouble(element)));
         }
         return result;
+    }
+
+    /**
+     * Get the pair of the key and the value of a map entry.
+     *
+     * @param entry the map entry
+     * @return the pair
+     */
+    public static List<Object> ofEntry(Map.Entry<?, ?> entry) {
+        return Arrays.asList(entry.getKey(), entry.getValue());
+    }
+
+    /**
+     * JavaScript's Array.pop.
+     *
+     * @param list the list
+     * @return the removed last element, or null if the list is empty
+     */
+    public static Object pop(ArrayList<?> list) {
+        return list.isEmpty() ? null : list.remove(list.size() - 1);
+    }
+
+    /**
+     * JavaScript's Array.push.
+     *
+     * @param list  the list
+     * @param items the new last elements
+     * @return the new length
+     */
+    public static int push(ArrayList<Object> list, Object[] items) {
+        Collections.addAll(list, items);
+        return list.size();
     }
 
     /**
@@ -1399,6 +1486,62 @@ public final class ArrayListApiUtils {
     }
 
     /**
+     * Copy the elements from an index to the end, as the rest element of a pattern does.
+     *
+     * @param list  the list
+     * @param start the index of the first element
+     * @return the copy, which is empty if there are no elements from the index on
+     */
+    public static ArrayList<Object> rest(List<?> list, int start) {
+        return list == null || start >= list.size()
+                ? new ArrayList<>()
+                : new ArrayList<>(list.subList(start, list.size()));
+    }
+
+    /**
+     * Set an element. A list that is too short grows with nulls.
+     *
+     * @param list  the list
+     * @param index the index
+     * @param value the element
+     */
+    public static void set(List<Object> list, int index, Object value) {
+        if (index < list.size()) {
+            list.set(index, value);
+        } else {
+            setLength(list, index);
+            list.add(value);
+        }
+    }
+
+    /**
+     * Set the length of a list. The list loses its last elements or grows with nulls.
+     *
+     * @param list   the list
+     * @param length the new length
+     */
+    public static void setLength(List<Object> list, int length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("Invalid array length " + length);
+        }
+        if (length < list.size()) {
+            list.subList(length, list.size()).clear();
+        } else if (length > list.size()) {
+            list.addAll(Collections.nCopies(length - list.size(), null));
+        }
+    }
+
+    /**
+     * JavaScript's Array.shift.
+     *
+     * @param list the list
+     * @return the removed first element, or null if the list is empty
+     */
+    public static Object shift(ArrayList<?> list) {
+        return list.isEmpty() ? null : list.remove(0);
+    }
+
+    /**
      * Extract a section of an ArrayList and return it as a new ArrayList.
      * JavaScript equivalent: arr.slice(start, end)
      *
@@ -1509,15 +1652,18 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Sort an ArrayList in place the way JavaScript sorts an array.
-     * JavaScript equivalent: arr.sort()
+     * JavaScript's Array.sort.
      *
-     * @param list the ArrayList to sort in place
+     * @param list     the list
+     * @param callback the comparison, or null for the default order
+     * @return the list
      */
-    public static void sort(List<Object> list) {
-        if (list != null) {
-            list.sort(defaultComparator());
-        }
+    public static ArrayList<Object> sort(ArrayList<Object> list, BiFunction<Object, Object, Object> callback) {
+        list.sort(callback == null ? defaultComparator() : (left, right) -> {
+            Object result = callback.apply(left, right);
+            return result == null ? 0 : (int) Math.signum(((Number) result).doubleValue());
+        });
+        return list;
     }
 
     /**
@@ -1531,7 +1677,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList containing the removed elements
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> splice(ArrayList<Object> list, int start, int deleteCount, ArrayList<?> items) {
+    public static ArrayList<Object> splice(ArrayList<Object> list, int start, int deleteCount, Object[] items) {
         if (list == null) {
             return new ArrayList<>();
         }
@@ -1551,9 +1697,7 @@ public final class ArrayListApiUtils {
         }
 
         // Insert new items at the position
-        if (items != null && !items.isEmpty()) {
-            list.addAll(actualStart, items);
-        }
+        list.addAll(actualStart, Arrays.asList(items));
 
         return removed;
     }
@@ -1629,22 +1773,14 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Create a sorted copy of the ArrayList without modifying the original.
-     * JavaScript equivalent: arr.toSorted() (ES2023)
+     * JavaScript's Array.toSorted.
      *
-     * @param list the ArrayList to sort
-     * @return a new ArrayList with elements in sorted order
+     * @param list     the list
+     * @param callback the comparison, or null for the default order
+     * @return the new list
      */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    public static ArrayList<Object> toSorted(ArrayList<?> list) {
-        if (list == null || list.isEmpty()) {
-            return new ArrayList<>();
-        }
-
-        // Create a copy of the list and sort the copy the way JavaScript does
-        ArrayList<Object> result = new ArrayList<>(list);
-        result.sort(defaultComparator());
-        return result;
+    public static ArrayList<Object> toSorted(ArrayList<?> list, BiFunction<Object, Object, Object> callback) {
+        return sort(new ArrayList<>(list), callback);
     }
 
     /**
@@ -1659,7 +1795,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList with the modifications applied
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> toSpliced(ArrayList<?> list, int start, int deleteCount, ArrayList<?> items) {
+    public static ArrayList<Object> toSpliced(ArrayList<?> list, int start, int deleteCount, Object[] items) {
         if (list == null) {
             return new ArrayList<>();
         }
@@ -1674,46 +1810,20 @@ public final class ArrayListApiUtils {
         return result;
     }
 
+    private static int toStartIndex(int index, int length) {
+        return index < 0 ? Math.max(0, length + index) : index;
+    }
+
     /**
-     * Applies the ++ or -- operator to a list element, in place.
-     * <p>
-     * The element keeps its own numeric type, so incrementing an element of a list of doubles
-     * yields a double, not an int.
+     * JavaScript's Array.unshift.
      *
-     * @param list      the list holding the element
-     * @param index     the index of the element
-     * @param increment true for ++, false for --
-     * @param prefix    true for a prefix operator, which evaluates to the new value, false for a
-     *                  postfix operator, which evaluates to the old value
-     * @return the value of the update expression
+     * @param list  the list
+     * @param items the new first elements
+     * @return the new length
      */
-    public static Object update(List<Object> list, int index, boolean increment, boolean prefix) {
-        Object oldValue = list.get(index);
-        int delta = increment ? 1 : -1;
-        Object newValue;
-        if (oldValue instanceof Integer value) {
-            newValue = value + delta;
-        } else if (oldValue instanceof Double value) {
-            newValue = value + delta;
-        } else if (oldValue instanceof Long value) {
-            newValue = value + delta;
-        } else if (oldValue instanceof Float value) {
-            newValue = value + delta;
-        } else if (oldValue instanceof Short value) {
-            newValue = (short) (value + delta);
-        } else if (oldValue instanceof Byte value) {
-            newValue = (byte) (value + delta);
-        } else if (oldValue instanceof Character value) {
-            newValue = (char) (value + delta);
-        } else if (oldValue instanceof Number value) {
-            newValue = value.doubleValue() + delta;
-        } else {
-            throw new IllegalArgumentException(
-                    "Cannot apply " + (increment ? "++" : "--") + " to element " + index + " of type " +
-                            (oldValue == null ? "null" : oldValue.getClass().getName()));
-        }
-        list.set(index, newValue);
-        return prefix ? newValue : oldValue;
+    public static int unshift(ArrayList<Object> list, Object[] items) {
+        list.addAll(0, Arrays.asList(items));
+        return list.size();
     }
 
     /**

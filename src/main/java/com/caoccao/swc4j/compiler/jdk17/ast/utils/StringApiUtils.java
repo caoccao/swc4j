@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
@@ -26,7 +25,6 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
@@ -98,62 +96,6 @@ public final class StringApiUtils {
                 int appendBoolean = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.Z__LJAVA_LANG_STRINGBUILDER);
                 code.invokevirtual(appendBoolean);
             }
-            case ConstantJavaType.LJAVA_LANG_CHARACTER -> {
-                // Unbox Character to char
-                int charValueRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_CHARACTER, ConstantJavaMethod.METHOD_CHAR_VALUE, ConstantJavaDescriptor.__C);
-                code.invokevirtual(charValueRef);
-                code.invokevirtual(appendChar);
-            }
-            case ConstantJavaType.LJAVA_LANG_BYTE, ConstantJavaType.LJAVA_LANG_SHORT,
-                 ConstantJavaType.LJAVA_LANG_INTEGER -> {
-                // Unbox to int, then append
-                String wrapperClass = TypeConversionUtils.descriptorToInternalName(operandType);
-                String methodName = switch (operandType) {
-                    case ConstantJavaType.LJAVA_LANG_BYTE -> ConstantJavaMethod.METHOD_BYTE_VALUE;
-                    case ConstantJavaType.LJAVA_LANG_SHORT -> ConstantJavaMethod.METHOD_SHORT_VALUE;
-                    case ConstantJavaType.LJAVA_LANG_INTEGER -> ConstantJavaMethod.METHOD_INT_VALUE;
-                    default ->
-                            throw new Swc4jByteCodeCompilerException(sourceCode, operand, "Unexpected type: " + operandType);
-                };
-                String returnType = switch (operandType) {
-                    case ConstantJavaType.LJAVA_LANG_BYTE -> ConstantJavaType.ABBR_BYTE;
-                    case ConstantJavaType.LJAVA_LANG_SHORT -> ConstantJavaType.ABBR_SHORT;
-                    case ConstantJavaType.LJAVA_LANG_INTEGER -> ConstantJavaType.ABBR_INTEGER;
-                    default ->
-                            throw new Swc4jByteCodeCompilerException(sourceCode, operand, "Unexpected type: " + operandType);
-                };
-                int unboxRef = cp.addMethodRef(wrapperClass, methodName, "()" + returnType);
-                code.invokevirtual(unboxRef);
-                code.invokevirtual(appendInt); // byte, short, int all use append(int)
-            }
-            case ConstantJavaType.LJAVA_LANG_LONG -> {
-                // Unbox Long to long
-                int longValueRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_LONG, ConstantJavaMethod.METHOD_LONG_VALUE, ConstantJavaDescriptor.__J);
-                code.invokevirtual(longValueRef);
-                int appendLong = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.J__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendLong);
-            }
-            case ConstantJavaType.LJAVA_LANG_FLOAT -> {
-                // Unbox Float to float
-                int floatValueRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_FLOAT, ConstantJavaMethod.METHOD_FLOAT_VALUE, ConstantJavaDescriptor.__F);
-                code.invokevirtual(floatValueRef);
-                int appendFloat = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.F__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendFloat);
-            }
-            case ConstantJavaType.LJAVA_LANG_DOUBLE -> {
-                // Unbox Double to double
-                int doubleValueRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_DOUBLE, ConstantJavaMethod.METHOD_DOUBLE_VALUE, ConstantJavaDescriptor.__D);
-                code.invokevirtual(doubleValueRef);
-                int appendDouble = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.D__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendDouble);
-            }
-            case ConstantJavaType.LJAVA_LANG_BOOLEAN -> {
-                // Unbox Boolean to boolean
-                int booleanValueRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_BOOLEAN, ConstantJavaMethod.METHOD_BOOLEAN_VALUE, ConstantJavaDescriptor.__Z);
-                code.invokevirtual(booleanValueRef);
-                int appendBoolean = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.Z__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendBoolean);
-            }
             default -> {
                 // For any other object type, use append(Object)
                 int appendObject = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/Object;)Ljava/lang/StringBuilder;");
@@ -193,6 +135,17 @@ public final class StringApiUtils {
     }
 
     /**
+     * Get the character that starts at an index, as the iteration of a string does.
+     *
+     * @param str   the string
+     * @param index the index
+     * @return one code unit, or two for a surrogate pair
+     */
+    public static String characterAt(String str, int index) {
+        return str.substring(index, index + Character.charCount(str.codePointAt(index)));
+    }
+
+    /**
      * Collect operands.
      *
      * @param compiler     the compiler
@@ -221,6 +174,62 @@ public final class StringApiUtils {
         String operandType = compiler.getTypeResolver().inferTypeFromExpr(expr);
         // If type is null (e.g., for null literal), default to Object
         operandTypes.add(operandType != null ? operandType : ConstantJavaType.LJAVA_LANG_OBJECT);
+    }
+
+    /**
+     * Convert the value on the stack to a string.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param type        the type of the value
+     */
+    public static void convertToString(CodeBuilder code, ClassWriter classWriter, String type) {
+        String parameterType = switch (type) {
+            case ConstantJavaType.ABBR_BYTE, ConstantJavaType.ABBR_SHORT -> ConstantJavaType.ABBR_INTEGER;
+            case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_CHARACTER, ConstantJavaType.ABBR_INTEGER,
+                    ConstantJavaType.ABBR_LONG, ConstantJavaType.ABBR_FLOAT, ConstantJavaType.ABBR_DOUBLE -> type;
+            default -> ConstantJavaType.LJAVA_LANG_OBJECT;
+        };
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
+                ConstantJavaMethod.METHOD_VALUE_OF, "(" + parameterType + ")" + ConstantJavaType.LJAVA_LANG_STRING));
+    }
+
+    /**
+     * JavaScript's String.endsWith.
+     *
+     * @param str    the string
+     * @param search the string to search for
+     * @param end    the position after the part of the string to search in
+     * @return true if the part ends with the search string
+     */
+    public static boolean endsWith(String str, String search, int end) {
+        return str.startsWith(search, toPosition(end, str) - search.length());
+    }
+
+    private static String expandReplacement(String str, int index, String search, String replacement) {
+        int dollar = replacement.indexOf('$');
+        if (dollar < 0) {
+            return replacement;
+        }
+        StringBuilder result = new StringBuilder();
+        int start = 0;
+        while (dollar >= 0 && dollar + 1 < replacement.length()) {
+            String part = switch (replacement.charAt(dollar + 1)) {
+                case '$' -> "$";
+                case '&' -> search;
+                case '`' -> str.substring(0, index);
+                case '\'' -> str.substring(index + search.length());
+                default -> null;
+            };
+            if (part == null) {
+                dollar = replacement.indexOf('$', dollar + 1);
+                continue;
+            }
+            result.append(replacement, start, dollar).append(part);
+            start = dollar + 2;
+            dollar = replacement.indexOf('$', start);
+        }
+        return result.append(replacement, start, replacement.length()).toString();
     }
 
     /**
@@ -279,6 +288,42 @@ public final class StringApiUtils {
 
         // Call toString()
         code.invokevirtual(toString);
+    }
+
+    /**
+     * JavaScript's String.includes.
+     *
+     * @param str       the string
+     * @param search    the string to search for
+     * @param fromIndex the position to start at
+     * @return true if the string has the search string at the position or after it
+     */
+    public static boolean includes(String str, String search, int fromIndex) {
+        return str.indexOf(search, toPosition(fromIndex, str)) >= 0;
+    }
+
+    /**
+     * JavaScript's String.indexOf.
+     *
+     * @param str       the string
+     * @param search    the string to search for
+     * @param fromIndex the position to start at
+     * @return the first index at the position or after it, or -1
+     */
+    public static int indexOf(String str, String search, int fromIndex) {
+        return str.indexOf(search, toPosition(fromIndex, str));
+    }
+
+    /**
+     * JavaScript's String.lastIndexOf.
+     *
+     * @param str       the string
+     * @param search    the string to search for
+     * @param fromIndex the position to start at
+     * @return the last index at the position or before it, or -1
+     */
+    public static int lastIndexOf(String str, String search, int fromIndex) {
+        return str.lastIndexOf(search, toPosition(fromIndex, str));
     }
 
     /**
@@ -440,7 +485,30 @@ public final class StringApiUtils {
             return str;
         }
 
-        return str.substring(0, index) + replacement + str.substring(index + search.length());
+        return str.substring(0, index) + expandReplacement(str, index, search, replacement)
+                + str.substring(index + search.length());
+    }
+
+    /**
+     * JavaScript's String.replaceAll.
+     *
+     * @param str         the string
+     * @param search      the string to search for
+     * @param replacement the replacement, which can have the patterns {@code $$}, {@code $&}, {@code $`} and {@code $'}
+     * @return the string with all matches replaced
+     */
+    public static String replaceAll(String str, String search, String replacement) {
+        StringBuilder result = new StringBuilder();
+        int start = 0;
+        int index = str.indexOf(search);
+        while (index >= 0) {
+            result.append(str, start, index).append(expandReplacement(str, index, search, replacement));
+            start = index + search.length();
+            // An empty search string matches between all characters
+            int nextIndex = Math.max(start, index + 1);
+            index = nextIndex > str.length() ? -1 : str.indexOf(search, nextIndex);
+        }
+        return result.append(str, start, str.length()).toString();
     }
 
     /**
@@ -512,65 +580,40 @@ public final class StringApiUtils {
     }
 
     /**
-     * Split string into ArrayList (JavaScript returns Array).
-     * Handles empty separator (split into characters) and limit.
+     * JavaScript's String.split.
      *
-     * @param str       the string to split
-     * @param separator the separator (empty string splits into chars)
-     * @return ArrayList of string parts
-     */
-    public static ArrayList<String> split(String str, String separator) {
-        return split(str, separator, -1);
-    }
-
-    /**
-     * Split string into ArrayList (JavaScript returns Array).
-     * Handles empty separator (split into characters) and limit.
-     *
-     * @param str       the string to split
-     * @param separator the separator (empty string splits into chars)
-     * @param limit     maximum number of splits (-1 for unlimited)
-     * @return ArrayList of string parts
+     * @param str       the string
+     * @param separator the separator, null leaves the string in one part
+     * @param limit     the maximum number of parts, a negative one is no limit
+     * @return the parts
      */
     public static ArrayList<String> split(String str, String separator, int limit) {
         ArrayList<String> result = new ArrayList<>();
-
-        if (str == null) {
+        if (str == null || limit == 0) {
             return result;
         }
-
-        // Empty separator - split into characters
-        if (separator != null && separator.isEmpty()) {
-            int count = (limit > 0) ? Math.min(limit, str.length()) : str.length();
-            for (int i = 0; i < count; i++) {
+        if (separator == null) {
+            result.add(str);
+        } else if (separator.isEmpty()) {
+            for (int i = 0; i < str.length(); i++) {
                 result.add(String.valueOf(str.charAt(i)));
             }
-            return result;
-        }
-
-        // Use Java's split, but escape regex metacharacters
-        String[] parts;
-        if (separator == null) {
-            // No separator - return array with whole string
-            result.add(str);
-            return result;
-        }
-
-        // Escape regex special characters in separator
-        String escapedSep = java.util.regex.Pattern.quote(separator);
-
-        // JavaScript limit is max number of elements, not max splits
-        // So we split without limit, then take only the first 'limit' elements.
-        // A negative Java limit keeps the trailing empty strings, which is what JavaScript does.
-        parts = str.split(escapedSep, -1);
-
-        if (limit > 0 && parts.length > limit) {
-            // Take only first 'limit' elements
-            result.addAll(Arrays.asList(parts).subList(0, limit));
         } else {
-            result.addAll(Arrays.asList(parts));
+            result.addAll(Arrays.asList(str.split(Pattern.quote(separator), -1)));
         }
-        return result;
+        return limit > 0 && result.size() > limit ? new ArrayList<>(result.subList(0, limit)) : result;
+    }
+
+    /**
+     * JavaScript's String.startsWith.
+     *
+     * @param str      the string
+     * @param search   the string to search for
+     * @param position the position to start at
+     * @return true if the string has the search string at the position
+     */
+    public static boolean startsWith(String str, String search, int position) {
+        return str.startsWith(search, toPosition(position, str));
     }
 
     /**
@@ -689,6 +732,10 @@ public final class StringApiUtils {
             // Invalid regex pattern - return false
             return false;
         }
+    }
+
+    private static int toPosition(int position, String str) {
+        return Math.max(0, Math.min(position, str.length()));
     }
 
     /**

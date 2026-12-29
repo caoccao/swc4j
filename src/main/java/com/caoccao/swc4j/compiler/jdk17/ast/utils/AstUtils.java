@@ -29,10 +29,8 @@ import com.caoccao.swc4j.ast.ts.Swc4jAstTsQualifiedName;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Utility class for AST-related operations.
@@ -40,37 +38,6 @@ import java.util.Set;
 public final class AstUtils {
 
     private AstUtils() {
-    }
-
-    /**
-     * Recursively collects all identifier names from an AST node.
-     *
-     * @param node        the AST node to collect identifiers from
-     * @param identifiers the set to collect identifier names into
-     */
-    public static void collectIdentifiers(Object node, Set<String> identifiers) {
-        if (node == null) {
-            return;
-        }
-        if (node instanceof Swc4jAstIdent ident) {
-            identifiers.add(ident.getSym());
-        } else if (node instanceof ISwc4jAst ast) {
-            for (var child : ast.getChildNodes()) {
-                collectIdentifiers(child, identifiers);
-            }
-        }
-    }
-
-    /**
-     * Collects all referenced identifiers from an expression or function body.
-     *
-     * @param arrowFunctionBody the function body or expression to collect identifiers from
-     * @return the set of referenced identifier names
-     */
-    public static Set<String> collectReferencedIdentifiers(ISwc4jAstArrowFunctionBody arrowFunctionBody) {
-        Set<String> identifiers = new HashSet<>();
-        collectIdentifiers(arrowFunctionBody, identifiers);
-        return identifiers;
     }
 
     /**
@@ -249,5 +216,19 @@ public final class AstUtils {
                 sourceCode,
                 superPropExpr,
                 "Computed super property expressions not yet supported");
+    }
+
+    /**
+     * Remove the parentheses around an expression. Unlike {@link ISwc4jAstExpr#unParenExpr()}, a sequence keeps all
+     * of its expressions, because the first ones can have side effects.
+     *
+     * @param expr the expression
+     * @return the expression in the parentheses
+     */
+    public static ISwc4jAstExpr stripParentheses(ISwc4jAstExpr expr) {
+        while (expr instanceof Swc4jAstParenExpr parenExpr) {
+            expr = parenExpr.getExpr();
+        }
+        return expr;
     }
 }

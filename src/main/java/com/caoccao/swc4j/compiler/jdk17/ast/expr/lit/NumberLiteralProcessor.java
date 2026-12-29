@@ -14,29 +14,30 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.lit;
 
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.math.BigDecimal;
 
 /**
  * The type Number literal processor.
  */
 public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumber> {
     /**
-     * Instantiates a new Number literal processor.
+     * Constructs a new NumberLiteralProcessor.
      *
-     * @param compiler the compiler
+     * @param compiler the bytecode compiler instance
      */
     public NumberLiteralProcessor(ByteCodeCompiler compiler) {
         super(compiler);
@@ -48,115 +49,80 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
             ClassWriter classWriter,
             Swc4jAstNumber number,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        double value = number.getValue();
+        generateNumber(code, classWriter, number, false, returnTypeInfo);
+    }
 
-        // Check if we need to convert to float or double based on return type
-        if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.FLOAT) {
-            float floatValue = (float) value;
-            if (floatValue == 0.0f || floatValue == 1.0f || floatValue == 2.0f) {
-                code.fconst(floatValue);
-            } else {
-                int floatIndex = cp.addFloat(floatValue);
-                code.ldc(floatIndex);
+    /**
+     * Generate a numeric literal with its sign. The wanted type decides how the value is represented, so that a
+     * double or a long gets the exact value.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param number         the literal
+     * @param isNegative     true if there is a minus before the literal
+     * @param returnTypeInfo the type that the value needs to have, or null
+     */
+    public void generateNumber(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstNumber number,
+            boolean isNegative,
+            ReturnTypeInfo returnTypeInfo) {
+        var cp = classWriter.getConstantPool();
+        String type = inferType(number, isNegative);
+        String targetType = returnTypeInfo == null
+                ? type : TypeConversionUtils.getPrimitiveType(TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
+        boolean isIntegral = !ConstantJavaType.ABBR_DOUBLE.equals(type);
+        if (ConstantJavaType.ABBR_FLOAT.equals(targetType) || ConstantJavaType.ABBR_DOUBLE.equals(targetType)
+                || ConstantJavaType.ABBR_LONG.equals(targetType) && isIntegral) {
+            type = targetType;
+        }
+        double value = isNegative ? -number.getValue() : number.getValue();
+        switch (type) {
+            case ConstantJavaType.ABBR_INTEGER -> CodeGeneratorUtils.loadInt(code, classWriter, (int) value);
+            case ConstantJavaType.ABBR_LONG -> {
+                BigDecimal exactValue = ConstantUtils.getNumber(number);
+                Long exactLong = exactValue == null
+                        ? null : ConstantUtils.toLong(isNegative ? exactValue.negate() : exactValue);
+                long longValue = exactLong == null ? (long) value : exactLong;
+                if (longValue == 0L || longValue == 1L) {
+                    code.lconst(longValue);
+                } else {
+                    code.ldc2_w(cp.addLong(longValue));
+                }
             }
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.DOUBLE) {
-            // Double value
-            if (value == 0.0 || value == 1.0) {
-                code.dconst(value);
-            } else {
-                int doubleIndex = cp.addDouble(value);
-                code.ldc2_w(doubleIndex);
+            case ConstantJavaType.ABBR_FLOAT -> {
+                float floatValue = (float) value;
+                // Negative zero has no instruction
+                if (Float.compare(floatValue, 0F) == 0 || floatValue == 1F || floatValue == 2F) {
+                    code.fconst(floatValue);
+                } else {
+                    code.ldc(cp.addFloat(floatValue));
+                }
             }
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.LONG) {
-            // Long value
-            long longValue = (long) value;
-            if (longValue == 0L || longValue == 1L) {
-                code.lconst(longValue);
-            } else {
-                int longIndex = cp.addLong(longValue);
-                code.ldc2_w(longIndex);
-            }
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_INTEGER.equals(returnTypeInfo.descriptor())) {
-            // Box integer to Integer
-            int intValue = (int) value;
-            code.iconst(intValue);
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_INTEGER, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.I__LJAVA_LANG_INTEGER);
-            code.invokestatic(valueOfRef);
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_BYTE.equals(returnTypeInfo.descriptor())) {
-            // Box byte to Byte
-            byte byteValue = (byte) value;
-            code.iconst(byteValue);
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_BYTE, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.B__LJAVA_LANG_BYTE);
-            code.invokestatic(valueOfRef);
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_SHORT.equals(returnTypeInfo.descriptor())) {
-            // Box short to Short
-            short shortValue = (short) value;
-            code.iconst(shortValue);
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_SHORT, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.S__LJAVA_LANG_SHORT);
-            code.invokestatic(valueOfRef);
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_LONG.equals(returnTypeInfo.descriptor())) {
-            // Box long to Long
-            long longValue = (long) value;
-            if (longValue == 0L || longValue == 1L) {
-                code.lconst(longValue);
-            } else {
-                int longIndex = cp.addLong(longValue);
-                code.ldc2_w(longIndex);
-            }
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_LONG, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.J__LJAVA_LANG_LONG);
-            code.invokestatic(valueOfRef);
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_FLOAT.equals(returnTypeInfo.descriptor())) {
-            // Box float to Float
-            float floatValue = (float) value;
-            if (floatValue == 0.0f || floatValue == 1.0f || floatValue == 2.0f) {
-                code.fconst(floatValue);
-            } else {
-                int floatIndex = cp.addFloat(floatValue);
-                code.ldc(floatIndex);
-            }
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_FLOAT, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.F__LJAVA_LANG_FLOAT);
-            code.invokestatic(valueOfRef);
-        } else if (returnTypeInfo != null && returnTypeInfo.type() == ReturnType.OBJECT
-                && ConstantJavaType.LJAVA_LANG_DOUBLE.equals(returnTypeInfo.descriptor())) {
-            // Box double to Double
-            if (value == 0.0 || value == 1.0) {
-                code.dconst(value);
-            } else {
-                int doubleIndex = cp.addDouble(value);
-                code.ldc2_w(doubleIndex);
-            }
-            int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_DOUBLE, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.D__LJAVA_LANG_DOUBLE);
-            code.invokestatic(valueOfRef);
-        } else if (value == Math.floor(value) && !Double.isInfinite(value) && !Double.isNaN(value)
-                && (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)) {
-            // An integral literal that does not fit an int is emitted as a long, which is the type
-            // that TypeResolver infers for it
-            int longIndex = cp.addLong((long) value);
-            code.ldc2_w(longIndex);
-        } else if (value == Math.floor(value) && !Double.isInfinite(value) && !Double.isNaN(value)) {
-            // Integer value - check if it fits in iconst/bipush/sipush range
-            int intValue = (int) value;
-            if (intValue >= Short.MIN_VALUE && intValue <= Short.MAX_VALUE) {
-                code.iconst(intValue);
-            } else {
-                // Value requires ldc
-                int intIndex = cp.addInteger(intValue);
-                code.ldc(intIndex);
-            }
-        } else {
-            // For double values
-            if (value == 0.0 || value == 1.0) {
-                code.dconst(value);
-            } else {
-                int doubleIndex = cp.addDouble(value);
-                code.ldc2_w(doubleIndex);
+            default -> {
+                if (Double.compare(value, 0D) == 0 || value == 1D) {
+                    code.dconst(value);
+                } else {
+                    code.ldc2_w(cp.addDouble(value));
+                }
             }
         }
+    }
+
+    /**
+     * Infer the type of a numeric literal with its sign. An integral number is an int if it fits, otherwise a long.
+     *
+     * @param number     the literal
+     * @param isNegative true if there is a minus before the literal
+     * @return the descriptor of int, long or double
+     */
+    public String inferType(Swc4jAstNumber number, boolean isNegative) {
+        double value = isNegative ? -number.getValue() : number.getValue();
+        if (value != Math.floor(value) || Math.abs(value) > 0x1p63 || Double.isNaN(value)) {
+            return ConstantJavaType.ABBR_DOUBLE;
+        }
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE
+                ? ConstantJavaType.ABBR_INTEGER : ConstantJavaType.ABBR_LONG;
     }
 }

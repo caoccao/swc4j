@@ -242,3 +242,15 @@ try {
   * A prop named `__proto__` is a prop. It set the prototype of the props
   * In CommonJS, a top-level binding of `require` conflicts with a generated JSX runtime load. Both automatic JSX and precompilation report the binding location when JSX survives type erasure
   * The calls had no positions in the source map. They have the positions of their JSX
+* Reworked the code generation of the [bytecode compiler](../typescript_to_jvm_bytecode.md). Many programs compiled, but the JVM rejected the class with a `VerifyError` or a `ClassFormatError`, or the program returned a wrong value
+  * `finally` blocks and `using` resources run once and from the inside out, also for `return`, `break` and `continue`. Only the blocks that a jump leaves run
+  * A `const` cannot be assigned, block scopes hide outer variables, and arrow functions share captured variables and parameters with their surroundings
+  * Compound assignments work on fields, elements, entries and narrow or boxed variables. `a.x += 1` assigned `1`. `&&=`, `||=`, `??=` and `**=` work, and `byte`, `short` and `char` wrap at their width
+  * Values are converted to the type of the variable, the parameter or the return value. Comparisons with `NaN` are false, and conditions accept every type
+  * `&&` and `||` return one of the operands unless both are boolean. Optional chains and conditional expressions have the common type of their results instead of `Object`
+  * `push()` and `unshift()` take all arguments and return the new length. `pop()` and `shift()` return `null` for an empty list. Searches in lists, arrays and strings respect their positions, `split()` its limit `0`, and `replace()` the patterns `$$`, `$&`, `` $` `` and `$'`
+  * Reading an absent element of a list returns `null`, and writing an element or `length` after the end extends the list. Both threw an exception
+  * A class without a constructor has the constructors of its superclass instead of one without parameters. If the superclass has none without parameters, `getConstructor()` throws `NoSuchMethodException`
+  * A class implements a property of an interface with a public field. A method that overrides an abstract one with other types gets a bridge method
+  * Standalone functions can call each other, a generated enum has its methods in TypeScript, and default arguments can use earlier parameters
+  * These programs are errors at compile time now: a function that can end without its return value, two types with the same name, a class that does not implement its interface, a call without a matching method or constructor, access to a private member of another class, incompatible types, and methods with more than 65,535 bytes of code or 255 parameter slots

@@ -34,11 +34,14 @@ public final class ArrayApiUtils {
      *
      * @param array the int array to modify (mutated in place)
      * @param value the value to fill
+     * @param start the first index to fill, a negative one counts from the end
+     * @param end   the index after the last one to fill, a negative one counts from the end
      * @return the modified array (same reference as input)
      */
-    public static int[] fill(int[] array, int value) {
+    public static int[] fill(int[] array, int value, int start, int end) {
         if (array != null) {
-            Arrays.fill(array, value);
+            int from = toBound(start, array.length);
+            Arrays.fill(array, from, Math.max(from, toBound(end, array.length)), value);
         }
         return array;
     }
@@ -49,11 +52,14 @@ public final class ArrayApiUtils {
      *
      * @param array the double array to modify (mutated in place)
      * @param value the value to fill
+     * @param start the first index to fill, a negative one counts from the end
+     * @param end   the index after the last one to fill, a negative one counts from the end
      * @return the modified array (same reference as input)
      */
-    public static double[] fill(double[] array, double value) {
+    public static double[] fill(double[] array, double value, int start, int end) {
         if (array != null) {
-            Arrays.fill(array, value);
+            int from = toBound(start, array.length);
+            Arrays.fill(array, from, Math.max(from, toBound(end, array.length)), value);
         }
         return array;
     }
@@ -64,11 +70,14 @@ public final class ArrayApiUtils {
      *
      * @param array the boolean array to modify (mutated in place)
      * @param value the value to fill
+     * @param start the first index to fill, a negative one counts from the end
+     * @param end   the index after the last one to fill, a negative one counts from the end
      * @return the modified array (same reference as input)
      */
-    public static boolean[] fill(boolean[] array, boolean value) {
+    public static boolean[] fill(boolean[] array, boolean value, int start, int end) {
         if (array != null) {
-            Arrays.fill(array, value);
+            int from = toBound(start, array.length);
+            Arrays.fill(array, from, Math.max(from, toBound(end, array.length)), value);
         }
         return array;
     }
@@ -79,11 +88,14 @@ public final class ArrayApiUtils {
      *
      * @param array the Object array to modify (mutated in place)
      * @param value the value to fill
+     * @param start the first index to fill, a negative one counts from the end
+     * @param end   the index after the last one to fill, a negative one counts from the end
      * @return the modified array (same reference as input)
      */
-    public static Object[] fill(Object[] array, Object value) {
+    public static Object[] fill(Object[] array, Object value, int start, int end) {
         if (array != null) {
-            Arrays.fill(array, value);
+            int from = toBound(start, array.length);
+            Arrays.fill(array, from, Math.max(from, toBound(end, array.length)), value);
         }
         return array;
     }
@@ -94,14 +106,15 @@ public final class ArrayApiUtils {
      *
      * @param array the int array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return true if the value exists in the array, false otherwise
      */
-    public static boolean includes(int[] array, int value) {
+    public static boolean includes(int[] array, int value, int fromIndex) {
         if (array == null) {
             return false;
         }
-        for (int element : array) {
-            if (element == value) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
+            if (array[i] == value) {
                 return true;
             }
         }
@@ -114,14 +127,15 @@ public final class ArrayApiUtils {
      *
      * @param array the double array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return true if the value exists in the array, false otherwise
      */
-    public static boolean includes(double[] array, double value) {
+    public static boolean includes(double[] array, double value, int fromIndex) {
         if (array == null) {
             return false;
         }
-        for (double element : array) {
-            if (Double.compare(element, value) == 0) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
+            if (Double.compare(array[i], value) == 0) {
                 return true;
             }
         }
@@ -134,14 +148,15 @@ public final class ArrayApiUtils {
      *
      * @param array the boolean array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return true if the value exists in the array, false otherwise
      */
-    public static boolean includes(boolean[] array, boolean value) {
+    public static boolean includes(boolean[] array, boolean value, int fromIndex) {
         if (array == null) {
             return false;
         }
-        for (boolean element : array) {
-            if (element == value) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
+            if (array[i] == value) {
                 return true;
             }
         }
@@ -154,14 +169,15 @@ public final class ArrayApiUtils {
      *
      * @param array the Object array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return true if the value exists in the array, false otherwise
      */
-    public static boolean includes(Object[] array, Object value) {
+    public static boolean includes(Object[] array, Object value, int fromIndex) {
         if (array == null) {
             return false;
         }
-        for (Object element : array) {
-            if (Objects.equals(element, value)) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
+            if (Objects.equals(array[i], value) || NumberApiUtils.isEqual(array[i], value)) {
                 return true;
             }
         }
@@ -174,13 +190,14 @@ public final class ArrayApiUtils {
      *
      * @param array the int array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the first occurrence, or -1 if not found
      */
-    public static int indexOf(int[] array, int value) {
+    public static int indexOf(int[] array, int value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = 0; i < array.length; i++) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
             if (array[i] == value) {
                 return i;
             }
@@ -194,13 +211,14 @@ public final class ArrayApiUtils {
      *
      * @param array the double array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the first occurrence, or -1 if not found
      */
-    public static int indexOf(double[] array, double value) {
+    public static int indexOf(double[] array, double value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = 0; i < array.length; i++) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
             if (Double.compare(array[i], value) == 0) {
                 return i;
             }
@@ -214,13 +232,14 @@ public final class ArrayApiUtils {
      *
      * @param array the boolean array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the first occurrence, or -1 if not found
      */
-    public static int indexOf(boolean[] array, boolean value) {
+    public static int indexOf(boolean[] array, boolean value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = 0; i < array.length; i++) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
             if (array[i] == value) {
                 return i;
             }
@@ -234,14 +253,15 @@ public final class ArrayApiUtils {
      *
      * @param array the Object array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the first occurrence, or -1 if not found
      */
-    public static int indexOf(Object[] array, Object value) {
+    public static int indexOf(Object[] array, Object value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = 0; i < array.length; i++) {
-            if (Objects.equals(array[i], value)) {
+        for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
+            if (NumberApiUtils.isEqual(array[i], value)) {
                 return i;
             }
         }
@@ -353,13 +373,15 @@ public final class ArrayApiUtils {
      *
      * @param array the int array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the last occurrence, or -1 if not found
      */
-    public static int lastIndexOf(int[] array, int value) {
+    public static int lastIndexOf(int[] array, int value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = array.length - 1; i >= 0; i--) {
+        int start = fromIndex < 0 ? array.length + fromIndex : Math.min(fromIndex, array.length - 1);
+        for (int i = start; i >= 0; i--) {
             if (array[i] == value) {
                 return i;
             }
@@ -373,13 +395,15 @@ public final class ArrayApiUtils {
      *
      * @param array the double array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the last occurrence, or -1 if not found
      */
-    public static int lastIndexOf(double[] array, double value) {
+    public static int lastIndexOf(double[] array, double value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = array.length - 1; i >= 0; i--) {
+        int start = fromIndex < 0 ? array.length + fromIndex : Math.min(fromIndex, array.length - 1);
+        for (int i = start; i >= 0; i--) {
             if (Double.compare(array[i], value) == 0) {
                 return i;
             }
@@ -393,13 +417,15 @@ public final class ArrayApiUtils {
      *
      * @param array the boolean array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the last occurrence, or -1 if not found
      */
-    public static int lastIndexOf(boolean[] array, boolean value) {
+    public static int lastIndexOf(boolean[] array, boolean value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = array.length - 1; i >= 0; i--) {
+        int start = fromIndex < 0 ? array.length + fromIndex : Math.min(fromIndex, array.length - 1);
+        for (int i = start; i >= 0; i--) {
             if (array[i] == value) {
                 return i;
             }
@@ -413,14 +439,16 @@ public final class ArrayApiUtils {
      *
      * @param array the Object array to search
      * @param value the value to find
+     * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the index of the last occurrence, or -1 if not found
      */
-    public static int lastIndexOf(Object[] array, Object value) {
+    public static int lastIndexOf(Object[] array, Object value, int fromIndex) {
         if (array == null) {
             return -1;
         }
-        for (int i = array.length - 1; i >= 0; i--) {
-            if (Objects.equals(array[i], value)) {
+        int start = fromIndex < 0 ? array.length + fromIndex : Math.min(fromIndex, array.length - 1);
+        for (int i = start; i >= 0; i--) {
+            if (NumberApiUtils.isEqual(array[i], value)) {
                 return i;
             }
         }
@@ -567,6 +595,13 @@ public final class ArrayApiUtils {
             });
         }
         return array;
+    }
+
+    /**
+     * Get an index in the bounds of an array.
+     */
+    private static int toBound(int index, int length) {
+        return index < 0 ? Math.max(0, length + index) : Math.min(index, length);
     }
 
     /**

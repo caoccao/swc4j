@@ -14,11 +14,10 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.lit;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -27,9 +26,13 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -53,143 +56,43 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
             ClassWriter classWriter,
             Swc4jAstArrayLit arrayLit,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        List<Swc4jAstExprOrSpread> elems = arrayLit.getElems().stream().flatMap(Optional::stream).toList();
+        String targetType = returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+        if (TypeConversionUtils.isArrayDescriptor(targetType)) {
+            for (Swc4jAstExprOrSpread elem : elems) {
+                if (elem.getSpread().isPresent()) {
+                    throw new Swc4jByteCodeCompilerException(getSourceCode(), elem,
+                            "Spread elements are not supported in Java arrays");
+                }
+            }
+            CodeGeneratorUtils.generateVarargsArray(
+                    compiler, code, classWriter, CallUtils.getExprs(elems), 0, TypeConversionUtils.getArrayElementType(targetType));
+            return;
+        }
         var cp = classWriter.getConstantPool();
-        // Check if we should generate a Java array or ArrayList
-        boolean isJavaArray = returnTypeInfo != null &&
-                returnTypeInfo.descriptor() != null &&
-                returnTypeInfo.descriptor().startsWith(ConstantJavaType.ARRAY_PREFIX);
-
-        if (isJavaArray) {
-            // Generate Java array
-            generateJavaArray(code, classWriter, arrayLit, returnTypeInfo.descriptor());
-        } else {
-            // Array literal - convert to ArrayList
-            int arrayListClass = cp.addClass(ConstantJavaType.JAVA_UTIL_ARRAYLIST);
-            int arrayListInit = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V);
-            int arrayListAdd = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST, ConstantJavaMethod.METHOD_ADD, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z);
-            int arrayListAddAll = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST, "addAll", "(Ljava/util/Collection;)Z");
-
-            // Create new ArrayList instance
-            code.newInstance(arrayListClass);
+        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_ARRAYLIST));
+        code.dup();
+        code.invokespecial(cp.addMethodRef(
+                ConstantJavaType.JAVA_UTIL_ARRAYLIST, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        for (Swc4jAstExprOrSpread elem : elems) {
             code.dup();
-            code.invokespecial(arrayListInit);
-
-            // Add each element to the list
-            for (var elemOpt : arrayLit.getElems()) {
-                if (elemOpt.isPresent()) {
-                    var elem = elemOpt.get();
-
-                    // Check if this is a spread element
-                    if (elem.getSpread().isPresent()) {
-                        // Spread element: ...array
-                        code.dup(); // Duplicate ArrayList reference
-                        ISwc4jAstExpr elemExpr = elem.getExpr();
-
-                        // Generate code for the spread expression (should be an array/collection)
-                        compiler.getExpressionProcessor().generate(code, classWriter, elemExpr, null);
-
-                        // Call ArrayList.addAll(Collection) to add all elements
-                        code.invokevirtual(arrayListAddAll);
-                        code.pop(); // Pop the boolean return value from addAll()
-                    } else {
-                        // Regular element
-                        code.dup(); // Duplicate ArrayList reference
-                        // Generate code for the element expression - ensure it's boxed
-                        ISwc4jAstExpr elemExpr = elem.getExpr();
-                        String elemType = compiler.getTypeResolver().inferTypeFromExpr(elemExpr);
-                        if (elemType == null) elemType = ConstantJavaType.LJAVA_LANG_OBJECT;
-
-                        compiler.getExpressionProcessor().generate(code, classWriter, elemExpr, null);
-
-                        // Box primitives to objects
-                        if (ConstantJavaType.ABBR_INTEGER.equals(elemType) || ConstantJavaType.ABBR_BOOLEAN.equals(elemType) || ConstantJavaType.ABBR_BYTE.equals(elemType) ||
-                                ConstantJavaType.ABBR_CHARACTER.equals(elemType) || ConstantJavaType.ABBR_SHORT.equals(elemType) || ConstantJavaType.ABBR_LONG.equals(elemType) ||
-                                ConstantJavaType.ABBR_FLOAT.equals(elemType) || ConstantJavaType.ABBR_DOUBLE.equals(elemType)) {
-                            TypeConversionUtils.boxPrimitiveType(code, classWriter, elemType, TypeConversionUtils.getWrapperType(elemType));
-                        }
-
-                        // Call ArrayList.add(Object)
-                        code.invokevirtual(arrayListAdd);
-                        code.pop(); // Pop the boolean return value from add()
-                    }
+            if (elem.getSpread().isPresent()) {
+                String type = compiler.getExpressionProcessor().generateValue(code, classWriter, elem.getExpr(), null);
+                if (!ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_COLLECTION)) {
+                    code.invokestatic(cp.addMethodRef(
+                            ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
+                            ConstantJavaMethod.METHOD_FROM,
+                            ConstantJavaDescriptor.DESCRIPTOR_LJAVA_LANG_OBJECT__LJAVA_UTIL_ARRAYLIST));
                 }
+                code.invokevirtual(cp.addMethodRef(
+                        ConstantJavaType.JAVA_UTIL_ARRAYLIST, "addAll", "(Ljava/util/Collection;)Z"));
+            } else {
+                compiler.getExpressionProcessor().generateValue(
+                        code, classWriter, elem.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST,
+                        ConstantJavaMethod.METHOD_ADD, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
             }
-            // ArrayList reference is now on top of stack
+            code.pop();
         }
-    }
-
-    private void generateJavaArray(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstArrayLit arrayLit,
-            String arrayDescriptor) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        // Extract element type from array descriptor (e.g., ConstantJavaType.ARRAY_I -> ConstantJavaType.ABBR_INTEGER, ConstantJavaType.ARRAY_LJAVA_LANG_STRING -> ConstantJavaType.LJAVA_LANG_STRING)
-        String elemType = TypeConversionUtils.getArrayElementType(arrayDescriptor);
-
-        // Count non-empty elements
-        int size = (int) arrayLit.getElems().stream().filter(Optional::isPresent).count();
-
-        // Create the array
-        code.iconst(size);
-
-        // Use newarray for primitive types, anewarray for reference types
-        switch (elemType) {
-            case ConstantJavaType.ABBR_BOOLEAN -> code.newarray(4);  // T_BOOLEAN
-            case ConstantJavaType.ABBR_CHARACTER -> code.newarray(5);  // T_CHAR
-            case ConstantJavaType.ABBR_FLOAT -> code.newarray(6);  // T_FLOAT
-            case ConstantJavaType.ABBR_DOUBLE -> code.newarray(7);  // T_DOUBLE
-            case ConstantJavaType.ABBR_BYTE -> code.newarray(8);  // T_BYTE
-            case ConstantJavaType.ABBR_SHORT -> code.newarray(9);  // T_SHORT
-            case ConstantJavaType.ABBR_INTEGER -> code.newarray(10); // T_INT
-            case ConstantJavaType.ABBR_LONG -> code.newarray(11); // T_LONG
-            default -> {
-                // Reference type array - use anewarray
-                String className = TypeConversionUtils.descriptorToInternalName(elemType);
-                int classIndex = cp.addClass(className);
-                code.anewarray(classIndex);
-            }
-        }
-
-        // Store elements in the array
-        int index = 0;
-        for (var elemOpt : arrayLit.getElems()) {
-            if (elemOpt.isPresent()) {
-                var elem = elemOpt.get();
-                ISwc4jAstExpr elemExpr = elem.getExpr();
-
-                code.dup();          // Duplicate array reference
-                code.iconst(index);  // Push index
-
-                // Generate the element value
-                String exprType = compiler.getTypeResolver().inferTypeFromExpr(elemExpr);
-                if (exprType == null) exprType = ConstantJavaType.LJAVA_LANG_OBJECT;
-
-                compiler.getExpressionProcessor().generate(code, classWriter, elemExpr, null);
-
-                // Unbox if needed
-                TypeConversionUtils.unboxWrapperType(code, classWriter, exprType);
-
-                // Convert to target type if needed
-                String exprPrimitive = TypeConversionUtils.getPrimitiveType(exprType);
-                TypeConversionUtils.convertPrimitiveType(code, exprPrimitive, elemType);
-
-                // Store in array using appropriate instruction
-                switch (elemType) {
-                    case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_BYTE ->
-                            code.bastore(); // boolean and byte use bastore
-                    case ConstantJavaType.ABBR_CHARACTER -> code.castore(); // char uses castore
-                    case ConstantJavaType.ABBR_SHORT -> code.sastore(); // short uses sastore
-                    case ConstantJavaType.ABBR_INTEGER -> code.iastore(); // int uses iastore
-                    case ConstantJavaType.ABBR_LONG -> code.lastore(); // long uses lastore
-                    case ConstantJavaType.ABBR_FLOAT -> code.fastore(); // float uses fastore
-                    case ConstantJavaType.ABBR_DOUBLE -> code.dastore(); // double uses dastore
-                    default -> code.aastore(); // reference types use aastore
-                }
-
-                index++;
-            }
-        }
-        // Array reference is now on top of stack
     }
 }

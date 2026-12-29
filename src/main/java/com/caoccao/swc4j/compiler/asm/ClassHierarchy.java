@@ -14,15 +14,19 @@
  * limitations under the License.
  */
 
-package com.caoccao.swc4j.compiler.memory;
+package com.caoccao.swc4j.compiler.asm;
 
 /**
- * Information about a resource declared in a {@code using} declaration.
- * Associated with a sentinel {@code Swc4jAstBlockStmt} in the pending finally blocks stack.
- *
- * @param resourceSlot the local variable slot index where the resource is stored
- * @param resourceType the JVM type descriptor of the resource
- * @param resourceName the variable name of the resource
+ * Answers questions about classes that may not be loadable yet, because they are being compiled.
  */
-public record UsingResourceInfo(int resourceSlot, String resourceType, String resourceName) {
+@FunctionalInterface
+public interface ClassHierarchy {
+    /**
+     * Get the most specific class that two classes have in common.
+     *
+     * @param internalName1 the internal name of the first class
+     * @param internalName2 the internal name of the second class
+     * @return the internal name of the common superclass, which is java/lang/Object for interfaces
+     */
+    String getCommonSuperClass(String internalName1, String internalName2);
 }

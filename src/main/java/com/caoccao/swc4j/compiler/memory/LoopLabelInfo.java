@@ -25,27 +25,19 @@ import java.util.List;
 public class LoopLabelInfo {
     private final String labelName; // null for unlabeled loops
     private final List<PatchInfo> patchPositions = new ArrayList<>();
-    private int targetOffset; // Bytecode offset to jump to (-1 if not yet determined)
+    private int cleanupDepth;
+    /**
+     * True if only a break with the name of the label refers to it.
+     */
+    private boolean namedOnly;
 
     /**
-     * Constructs a LoopLabelInfo with unknown target offset.
+     * Constructs a LoopLabelInfo.
      *
      * @param labelName the label name (null for unlabeled loops)
      */
     public LoopLabelInfo(String labelName) {
         this.labelName = labelName;
-        this.targetOffset = -1;
-    }
-
-    /**
-     * Constructs a LoopLabelInfo with a known target offset.
-     *
-     * @param labelName    the label name (null for unlabeled loops)
-     * @param targetOffset the bytecode offset to jump to
-     */
-    public LoopLabelInfo(String labelName, int targetOffset) {
-        this.labelName = labelName;
-        this.targetOffset = targetOffset;
     }
 
     /**
@@ -56,6 +48,15 @@ public class LoopLabelInfo {
      */
     public void addPatchPosition(int offsetPos, int opcodePos) {
         patchPositions.add(new PatchInfo(offsetPos, opcodePos));
+    }
+
+    /**
+     * Get the number of the protected regions around the target. A jump to the target leaves all others.
+     *
+     * @return the number
+     */
+    public int getCleanupDepth() {
+        return cleanupDepth;
     }
 
     /**
@@ -77,29 +78,29 @@ public class LoopLabelInfo {
     }
 
     /**
-     * Gets the target bytecode offset.
+     * Check if a break without a label does not refer to the target.
      *
-     * @return the target offset (-1 if not yet determined)
+     * @return true for a labeled statement that is no loop and no switch
      */
-    public int getTargetOffset() {
-        return targetOffset;
+    public boolean isNamedOnly() {
+        return namedOnly;
     }
 
     /**
-     * Checks if this is an unlabeled loop.
+     * Set the number of the protected regions around the target.
      *
-     * @return true if unlabeled
+     * @param cleanupDepth the number
      */
-    public boolean isUnlabeled() {
-        return labelName == null;
+    public void setCleanupDepth(int cleanupDepth) {
+        this.cleanupDepth = cleanupDepth;
     }
 
     /**
-     * Sets the target bytecode offset.
+     * Set if a break without a label does not refer to the target.
      *
-     * @param targetOffset the target offset
+     * @param namedOnly true for a labeled statement that is no loop and no switch
      */
-    public void setTargetOffset(int targetOffset) {
-        this.targetOffset = targetOffset;
+    public void setNamedOnly(boolean namedOnly) {
+        this.namedOnly = namedOnly;
     }
 }

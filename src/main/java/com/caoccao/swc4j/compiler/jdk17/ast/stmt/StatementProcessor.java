@@ -14,33 +14,28 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstUpdateExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
-import com.caoccao.swc4j.compiler.jdk17.ReturnType;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ControlFlowUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.UsingResourceUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
-import com.caoccao.swc4j.compiler.memory.UsingResourceInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * Main dispatcher for statement code generation.
@@ -54,17 +49,6 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
      */
     public StatementProcessor(ByteCodeCompiler compiler) {
         super(compiler);
-    }
-
-    /**
-     * Check if a block ends with a terminal statement.
-     */
-    private boolean blockEndsWithTerminal(Swc4jAstBlockStmt block) {
-        var stmts = block.getStmts();
-        if (stmts.isEmpty()) {
-            return false;
-        }
-        return ControlFlowUtils.isTerminalStatement(stmts.get(stmts.size() - 1));
     }
 
     /**
@@ -82,7 +66,6 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
             ClassWriter classWriter,
             ISwc4jAstStmt stmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
         if (compiler.getOptions().debug() && stmt.getSpan() != null) {
             code.setLineNumber(stmt.getSpan().getLine());
         }
@@ -90,7 +73,7 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
         if (stmt instanceof Swc4jAstVarDecl varDecl) {
             compiler.getVarDeclProcessor().generate(code, classWriter, varDecl, returnTypeInfo);
         } else if (stmt instanceof Swc4jAstExprStmt exprStmt) {
-            generateExprStmt(code, classWriter, exprStmt);
+            compiler.getExpressionProcessor().generateDiscarded(code, classWriter, exprStmt.getExpr());
         } else if (stmt instanceof Swc4jAstReturnStmt returnStmt) {
             generateReturnStmt(code, classWriter, returnStmt, returnTypeInfo);
         } else if (stmt instanceof Swc4jAstIfStmt ifStmt) {
@@ -149,6 +132,7 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
             ClassWriter classWriter,
             List<ISwc4jAstStmt> stmts,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        generateEarlyDeclarations(code, classWriter, stmts);
         for (int i = 0; i < stmts.size(); i++) {
             ISwc4jAstStmt stmt = stmts.get(i);
             if (stmt instanceof Swc4jAstUsingDecl usingDecl) {
@@ -159,8 +143,8 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
                 return; // UsingResourceUtils handles all remaining statements
             }
             generate(code, classWriter, stmt, returnTypeInfo);
-            if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                break;
+            if (!code.isReachable()) {
+                break; // No statement after this one can be executed
             }
         }
     }
@@ -169,7 +153,7 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
      * Generate bytecode for a block statement.
      *
      * @param code           the code builder
-     * @param cp             the constant pool
+     * @param classWriter    the class writer
      * @param blockStmt      the block statement
      * @param returnTypeInfo return type information
      * @throws Swc4jByteCodeCompilerException if code generation fails
@@ -189,50 +173,47 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
         }
     }
 
-    private void generateExprStmt(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstExprStmt exprStmt) throws Swc4jByteCodeCompilerException {
-        ISwc4jAstExpr expr = exprStmt.getExpr();
-        compiler.getExpressionProcessor().generate(code, classWriter, expr, null);
-
-        // Unwrap paren expressions to check the inner expression type
-        ISwc4jAstExpr unwrappedExpr = expr.unParenExpr();
-
-        // Expression statements discard their result. Pop any value left on the stack.
-        if (unwrappedExpr instanceof Swc4jAstAssignExpr || unwrappedExpr instanceof Swc4jAstUpdateExpr
-                || unwrappedExpr instanceof Swc4jAstCallExpr || unwrappedExpr instanceof Swc4jAstNewExpr) {
-            // Skip if the expression processor already popped the return value
-            // (e.g., array push/unshift processors handle their own pop internally)
-            if (code.isLastInstructionPop()) {
-                return;
-            }
-            String exprType = compiler.getTypeResolver().inferTypeFromExpr(unwrappedExpr);
-            if (exprType != null) {
-                TypeConversionUtils.popByType(code, exprType);
-            } else if (exprType == null && (unwrappedExpr instanceof Swc4jAstAssignExpr
-                    || unwrappedExpr instanceof Swc4jAstUpdateExpr)) {
-                // If type inference fails for assign/update, still pop since they always leave a value
-                code.pop();
+    /**
+     * Create the holders of the variables that a nested function captures before their declaration, for
+     * example of functions that call each other.
+     */
+    private void generateEarlyDeclarations(CodeBuilder code, ClassWriter classWriter, List<ISwc4jAstStmt> stmts) {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        for (ISwc4jAstStmt stmt : stmts) {
+            if (stmt instanceof Swc4jAstVarDecl varDecl) {
+                for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
+                    if (declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent
+                            && context.isEarlyDeclaration(bindingIdent)) {
+                        LocalVariable localVariable = context.getLocalVariableTable().enterDeclaration(bindingIdent);
+                        if (localVariable != null) {
+                            VariableUtils.storeDefaultValue(code, classWriter, localVariable);
+                        }
+                    }
+                }
             }
         }
     }
 
     /**
-     * Generate the appropriate return instruction based on return type.
+     * Generate a statement that has a scope of its own even if it is no block, such as the body of a loop.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param stmt           the statement
+     * @param returnTypeInfo the return type of the function
+     * @throws Swc4jByteCodeCompilerException if the statement cannot be generated
      */
-    private void generateReturnInstruction(CodeBuilder code, ReturnTypeInfo returnTypeInfo) {
-        if (returnTypeInfo != null) {
-            switch (returnTypeInfo.type()) {
-                case INT, BOOLEAN, BYTE, CHAR, SHORT -> code.ireturn();
-                case LONG -> code.lreturn();
-                case FLOAT -> code.freturn();
-                case DOUBLE -> code.dreturn();
-                case OBJECT, STRING -> code.areturn();
-                default -> code.areturn();
-            }
-        } else {
-            code.areturn();
+    public void generateInScope(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstStmt stmt,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        localVariableTable.enterScope();
+        try {
+            generate(code, classWriter, stmt, returnTypeInfo);
+        } finally {
+            localVariableTable.exitScope();
         }
     }
 
@@ -241,162 +222,35 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
             ClassWriter classWriter,
             Swc4jAstReturnStmt returnStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-
-        var context = compiler.getMemory().getCompilationContext();
-
-        // Get pending finally blocks (excluding those already being executed inline)
-        var pendingFinallyBlocks = context.getPendingFinallyBlocksExcludingInline();
-
-        if (returnStmt.getArg().isPresent()) {
-            // Generate the return value expression
-            compiler.getExpressionProcessor().generate(code, classWriter, returnStmt.getArg().get(),
-                    returnTypeInfo);
-            generateReturnValueBoxing(code, classWriter, returnStmt.getArg().get(), returnTypeInfo);
-
-            // If there are pending finally blocks, save return value and execute them
-            if (!pendingFinallyBlocks.isEmpty()) {
-                // Determine the return type descriptor
-                String returnType = Optional.ofNullable(returnTypeInfo)
-                        .map(TypeConversionUtils::getReturnDescriptor)
-                        .orElse(ConstantJavaType.LJAVA_LANG_OBJECT);
-
-                // Allocate temp variable to store return value
-                String tempName = "$returnValue$" + context.getNextTempId();
-                context.getLocalVariableTable().allocateVariable(tempName, returnType);
-                LocalVariable tempVar = context.getLocalVariableTable().getVariable(tempName);
-
-                // Store return value
-                storeByType(code, returnTypeInfo, tempVar.index());
-
-                // Execute pending finally blocks
-                for (Swc4jAstBlockStmt finallyBlock : pendingFinallyBlocks) {
-                    // Check if this is a using resource sentinel
-                    UsingResourceInfo usingInfo = context.getUsingResourceInfo(finallyBlock);
-                    if (usingInfo != null) {
-                        UsingResourceUtils.generateInlineClose(
-                                code, classWriter, usingInfo.resourceSlot());
-                        continue;
-                    }
-                    context.markFinallyBlockAsInlineExecuting(finallyBlock);
-                    try {
-                        for (ISwc4jAstStmt stmt : finallyBlock.getStmts()) {
-                            generate(code, classWriter, stmt, returnTypeInfo);
-                            // If finally has its own return/throw, that takes precedence
-                            if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                                return; // Finally's return/throw supersedes the original return
-                            }
-                        }
-                    } finally {
-                        context.unmarkFinallyBlockAsInlineExecuting(finallyBlock);
-                    }
-                }
-
-                // Load return value (only reached if no finally was terminal)
-                loadByType(code, returnTypeInfo, tempVar.index());
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        String returnType = returnTypeInfo == null
+                ? ConstantJavaType.ABBR_VOID : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+        boolean isVoid = ConstantJavaType.ABBR_VOID.equals(returnType);
+        if (returnStmt.getArg().isEmpty()) {
+            if (context.isReturningUndefined()) {
+                code.aconst_null();
+            } else if (!isVoid) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), returnStmt,
+                        "The function has to return a value of type " + TypeConversionUtils.descriptorToTypeName(returnType));
             }
-
-            // Generate the appropriate return instruction
-            generateReturnInstruction(code, returnTypeInfo);
+        } else if (isVoid) {
+            // The value of a void function is evaluated for its side effects
+            compiler.getExpressionProcessor().generateDiscarded(code, classWriter, returnStmt.getArg().get());
         } else {
-            // Void return - still need to execute finally blocks
-            for (Swc4jAstBlockStmt finallyBlock : pendingFinallyBlocks) {
-                // Check if this is a using resource sentinel
-                UsingResourceInfo usingInfo = context.getUsingResourceInfo(finallyBlock);
-                if (usingInfo != null) {
-                    UsingResourceUtils.generateInlineClose(
-                            code, classWriter, usingInfo.resourceSlot());
-                    continue;
-                }
-                context.markFinallyBlockAsInlineExecuting(finallyBlock);
-                try {
-                    for (ISwc4jAstStmt stmt : finallyBlock.getStmts()) {
-                        generate(code, classWriter, stmt, returnTypeInfo);
-                        if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                            return; // Finally's return/throw supersedes the original return
-                        }
-                    }
-                } finally {
-                    context.unmarkFinallyBlockAsInlineExecuting(finallyBlock);
-                }
-            }
-            code.returnVoid();
+            compiler.getExpressionProcessor().generate(code, classWriter, returnStmt.getArg().get(), returnTypeInfo);
+        }
+        if (isVoid) {
+            CleanupUtils.generateExit(compiler, code, classWriter, 0, returnTypeInfo, code::returnVoid);
+        } else if (context.getCleanupDepth() == 0) {
+            CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
+        } else {
+            // The value is ready before the finally blocks run
+            int returnSlot = context.getLocalVariableTable().allocateTemporary(returnType);
+            CodeGeneratorUtils.storeVariable(code, returnSlot, returnType);
+            CleanupUtils.generateExit(compiler, code, classWriter, 0, returnTypeInfo, () -> {
+                CodeGeneratorUtils.loadParameter(code, returnSlot, returnType);
+                CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
+            });
         }
     }
-
-    /**
-     * Boxes the value of a return statement when the method returns a reference type that the
-     * expression processors do not box for, such as Object or Number.
-     * <p>
-     * An expression processor boxes on its own when the expected type is the wrapper of the value,
-     * so those are left alone.
-     *
-     * @param code           the code builder
-     * @param classWriter    the class writer
-     * @param expr           the returned expression
-     * @param returnTypeInfo the declared return type
-     */
-    private void generateReturnValueBoxing(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            ISwc4jAstExpr expr,
-            ReturnTypeInfo returnTypeInfo) {
-        if (returnTypeInfo == null || returnTypeInfo.type() != ReturnType.OBJECT) {
-            return;
-        }
-        String expectedType = returnTypeInfo.descriptor();
-        if (!TypeConversionUtils.isObjectDescriptor(expectedType)) {
-            return;
-        }
-        String valueType;
-        try {
-            valueType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-        } catch (Swc4jByteCodeCompilerException e) {
-            // The type of the expression cannot be inferred, so it is not a primitive literal and
-            // there is nothing to box here
-            return;
-        }
-        if (valueType == null || !TypeConversionUtils.isPrimitiveType(valueType)) {
-            return;
-        }
-        if (!TypeConversionUtils.getPrimitiveType(expectedType).equals(expectedType)) {
-            // The expected type is a wrapper, which the expression processor boxes for itself
-            return;
-        }
-        TypeConversionUtils.boxPrimitiveType(code, classWriter, valueType, TypeConversionUtils.getWrapperType(valueType));
-    }
-
-    /**
-     * Load a value based on its type.
-     */
-    private void loadByType(CodeBuilder code, ReturnTypeInfo returnTypeInfo, int index) {
-        if (returnTypeInfo == null) {
-            code.aload(index);
-            return;
-        }
-        switch (returnTypeInfo.type()) {
-            case INT, BOOLEAN, BYTE, CHAR, SHORT -> code.iload(index);
-            case LONG -> code.lload(index);
-            case FLOAT -> code.fload(index);
-            case DOUBLE -> code.dload(index);
-            default -> code.aload(index);
-        }
-    }
-
-    /**
-     * Store a value based on its type.
-     */
-    private void storeByType(CodeBuilder code, ReturnTypeInfo returnTypeInfo, int index) {
-        if (returnTypeInfo == null) {
-            code.astore(index);
-            return;
-        }
-        switch (returnTypeInfo.type()) {
-            case INT, BOOLEAN, BYTE, CHAR, SHORT -> code.istore(index);
-            case LONG -> code.lstore(index);
-            case FLOAT -> code.fstore(index);
-            case DOUBLE -> code.dstore(index);
-            default -> code.astore(index);
-        }
-    }
-
 }

@@ -50,26 +50,36 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
             ClassWriter classWriter,
             Swc4jAstFnExpr fnExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        Swc4jAstFunction function = fnExpr.getFunction();
-        if (function.getBody().isEmpty()) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), fnExpr,
-                    "Function expressions require a body");
-        }
-        if (function.isAsync()) {
+        if (fnExpr.getFunction().isAsync()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), fnExpr,
                     "Async function expressions are not supported");
         }
-        if (function.isGenerator()) {
+        if (fnExpr.getFunction().isGenerator()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), fnExpr,
                     "Generator function expressions are not supported");
         }
+        Swc4jAstArrowExpr arrowExpr = toArrowExpr(fnExpr);
+        compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
+        compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr, returnTypeInfo);
+    }
 
+    /**
+     * Convert a function expression to an arrow function, which has no this of its own.
+     *
+     * @param fnExpr the function expression
+     * @return the arrow function
+     * @throws Swc4jByteCodeCompilerException if the function has no body
+     */
+    public Swc4jAstArrowExpr toArrowExpr(Swc4jAstFnExpr fnExpr) throws Swc4jByteCodeCompilerException {
+        Swc4jAstFunction function = fnExpr.getFunction();
+        if (function.getBody().isEmpty()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), fnExpr, "Function expressions require a body");
+        }
         List<ISwc4jAstPat> params = new ArrayList<>();
         for (Swc4jAstParam param : function.getParams()) {
             params.add(param.getPat());
         }
-
-        Swc4jAstArrowExpr arrowExpr = new Swc4jAstArrowExpr(
+        return new Swc4jAstArrowExpr(
                 function.getCtxt(),
                 params,
                 function.getBody().get(),
@@ -77,10 +87,6 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
                 function.isGenerator(),
                 function.getTypeParams().orElse(null),
                 function.getReturnType().orElse(null),
-                function.getSpan()
-        );
-
-        compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
-        compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr, returnTypeInfo);
+                function.getSpan());
     }
 }

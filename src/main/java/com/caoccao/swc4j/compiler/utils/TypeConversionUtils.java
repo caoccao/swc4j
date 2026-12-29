@@ -122,6 +122,14 @@ public final class TypeConversionUtils {
             default -> fromType;
         };
 
+        if (!ConstantJavaType.ABBR_INTEGER.equals(stackFromType)
+                && (ConstantJavaType.ABBR_BYTE.equals(toType) || ConstantJavaType.ABBR_CHARACTER.equals(toType)
+                || ConstantJavaType.ABBR_SHORT.equals(toType))) {
+            // Only an int can be narrowed further
+            convertPrimitiveType(code, stackFromType, ConstantJavaType.ABBR_INTEGER);
+            stackFromType = ConstantJavaType.ABBR_INTEGER;
+        }
+
         // Convert from stack type to target type
         switch (stackFromType) {
             case ConstantJavaType.ABBR_INTEGER -> {
@@ -155,36 +163,6 @@ public final class TypeConversionUtils {
                     case ConstantJavaType.ABBR_FLOAT -> code.d2f();
                 }
             }
-        }
-    }
-
-    /**
-     * Converts between types when needed, handling primitive conversions, boxing, unboxing,
-     * and reference type casting.
-     *
-     * @param code        the code builder
-     * @param classWriter the class writer
-     * @param fromType    the source type descriptor
-     * @param toType      the target type descriptor
-     */
-    public static void convertType(CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
-        if (fromType.equals(toType)) {
-            return;
-        }
-        var cp = classWriter.getConstantPool();
-        if (isPrimitiveType(fromType) && isPrimitiveType(toType)) {
-            convertPrimitiveType(code, fromType, toType);
-        } else if (isPrimitiveType(fromType) && !isPrimitiveType(toType)) {
-            String wrapperType = getWrapperType(fromType);
-            boxPrimitiveType(code, classWriter, fromType, wrapperType);
-        } else if (!isPrimitiveType(fromType) && isPrimitiveType(toType)) {
-            unboxWrapperType(code, classWriter, fromType);
-        } else if (fromType.startsWith(ConstantJavaType.DESCRIPTOR_PREFIX_REF)
-                && toType.startsWith(ConstantJavaType.DESCRIPTOR_PREFIX_REF)
-                && !fromType.equals(toType)) {
-            String toInternalName = descriptorToInternalName(toType);
-            int classIndex = cp.addClass(toInternalName);
-            code.checkcast(classIndex);
         }
     }
 
@@ -383,16 +361,6 @@ public final class TypeConversionUtils {
      */
     public static boolean isArrayDescriptor(String descriptor) {
         return descriptor != null && descriptor.startsWith(ConstantJavaType.ARRAY_PREFIX);
-    }
-
-    /**
-     * Checks if the given primitive type descriptor is an integer-category type (I, J, B, S, C).
-     *
-     * @param primitiveType the primitive type descriptor
-     * @return true if integer-category
-     */
-    public static boolean isIntegerPrimitive(String primitiveType) {
-        return INTEGER_PRIMITIVES.contains(primitiveType);
     }
 
     /**

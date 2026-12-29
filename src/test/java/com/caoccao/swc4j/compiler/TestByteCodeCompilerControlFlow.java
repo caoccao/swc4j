@@ -1,0 +1,852 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler;
+
+import org.assertj.core.api.Assertions;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+/**
+ * Tests for jumps, try statements and resources in compiled programs.
+ */
+public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCleanupOfExitedScopes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    while (true) {
+                      break;
+                    }
+                    x = x+1;
+                  } finally {
+                    x = x+10;
+                  }
+                  return x
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    for (let i: int = 0;i<2;i++) {
+                      continue;
+                    }
+                    x = x+1;
+                  } finally {
+                    x = x+10;
+                  }
+                  return x
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    switch (1) {
+                      case 1: break;
+                    }
+                    x = x+1;
+                  } finally {
+                    x = x+10;
+                  }
+                  return x
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                    }
+                  }
+                  export class Test {
+                    g(): int {
+                      using r: Res = new Res();
+                      while (true) {
+                        break;
+                      }
+                      return 4;
+                    }
+                    f(): int {
+                      this.g();
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCleanupOrder(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    try {
+                      return 2;
+                    } finally {
+                      x++;
+                    }
+                  } finally {
+                    return x;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    constructor(public v: int) {}
+                    close(): void {
+                      Res.x = Res.x*10+this.v;
+                    }
+                  }
+                  export class Test {
+                    g(): int {
+                      using r: Res = new Res(1);
+                      using s: Res = new Res(2);
+                      return 4;
+                    }
+                    f(): int {
+                      this.g();
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(21);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testEmptyTryBlocks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  try {} catch (e) {
+                    x = 2;
+                  }
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  try {} finally {
+                    x++;
+                  }
+                  return x
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testJumpsThroughFinallyBlocks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  outer: for (let i: int = 0;i<3;i++) {
+                    try {
+                      for (let j: int = 0;j<3;j++) {
+                        try {
+                          if (j == 1)continue outer;
+                          if (i == 2)break outer;
+                          x = x+1;
+                        } finally {
+                          x = x+10;
+                        }
+                      }
+                    } finally {
+                      x = x+0;
+                    }
+                  }
+                  return x+51
+                }""")).isEqualTo(103);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    try {
+                      try {
+                        throw new Error("a")
+                      } finally {
+                        x = x*10+1
+                      }
+                    } finally {
+                      x = x*10+2
+                    }
+                  } catch (e) {
+                    x = x*10+3
+                  } finally {
+                    x = x*10+4
+                  }
+                  return x
+                }""")).isEqualTo(1234);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  while (true) {
+                    try {
+                      i++;
+                      if (i<7)continue;
+                      return i
+                    } finally {
+                      if (i == 100)i = 0
+                    }
+                  }
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  do {
+                    try {
+                      i++;
+                      if (i == 5)break
+                    } finally {
+                      i = i+0
+                    }
+                  } while (i<10);
+                  return i
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  for (const c of "abc") {
+                    try {
+                      switch (c) {
+                        case "b": continue;
+                        default: x++
+                      }
+                    } finally {}
+                  }
+                  return x+1
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    x = 1;
+                  } catch (e) {
+                    x = 2
+                  } finally {
+                    x = x+41
+                  }
+                  return x
+                }""")).isEqualTo(42);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  try {
+                    return x
+                  } finally {
+                    x = 5;
+                    return 20
+                  }
+                }""")).isEqualTo(20);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): long {
+                  let x: long = 5;
+                  try {
+                    return x
+                  } finally {
+                    x = 9
+                  }
+                }""")).isEqualTo(5L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): double {
+                  let x: double = 2.5;
+                  try {
+                    try {
+                      return x
+                    } finally {
+                      x = 1
+                    }
+                  } finally {
+                    x = 3
+                  }
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let f: int = 0;
+                  for (let i: int = 0;i<2;i++) {
+                    try {
+                      f = f+1;
+                      try {
+                        if (i == 0)continue;
+                        f = f+2
+                      } finally {
+                        f = f+1
+                      }
+                    } catch (e) {
+                      f = 100
+                    } finally {
+                      f = f+1
+                    }
+                  }
+                  return f
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    throw new Error("a")
+                  } catch (e) {
+                    try {
+                      x = 1;
+                      throw new Error("b")
+                    } catch (e2) {
+                      x = x+1
+                    } finally {
+                      x = x+10
+                    }
+                  }
+                  return x
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "";
+                  try {
+                    s += "a";
+                    try {
+                      s += "b"
+                    } finally {
+                      s += "c"
+                    }
+                  } catch (e) {
+                    s += "x"
+                  } finally {
+                    s += "f"
+                  }
+                  return s
+                }""")).isEqualTo("abcf");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  lab: {
+                    let x: int = 5;
+                    if (x>3)break lab;
+                    return 1
+                  }
+                  return 6
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let s: int = 0;
+                  a: for (let i: int = 0;i<5;i++) {
+                    b: for (let j: int = 0;j<5;j++) {
+                      if (j == i)continue a;
+                      s++
+                    }
+                  }
+                  return s
+                }""")).isEqualTo(10);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLoopsAndSwitches(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 3;
+                  switch (x) {
+                    case 1: return 1;
+                    case 3: {
+                      let y: int = x;
+                      return y
+                    }
+                    default: throw new Error("x")
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  try {
+                    let a: int[] = [1];
+                    return a[3]
+                  } catch (e) {
+                    return -1
+                  }
+                }""")).isEqualTo(-1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  for (;;) {
+                    i++;
+                    if (i>2)break
+                  }
+                  return i
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  while (true) {
+                    return 9
+                  }
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  switch (x) {
+                    case 0: return 1;
+                    default: return 2
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  for (let i: int = 0;i<10;i++) {
+                    if (i%2 == 0)continue;
+                    if (i>7)break;
+                    n++
+                  }
+                  return n
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  if (true) {
+                    return 2
+                  } else {
+                    return x
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  if (false) {
+                    return 2
+                  }
+                  return 1
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let s: int = 0;
+                  for (let i: int = 0, j: int = 5;i<5;i++, j--) {
+                    s += j
+                  }
+                  return s
+                }""")).isEqualTo(15);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 0;
+                  let j: int = (i++, i++, i+1);
+                  return j
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let r: int = 0;
+                  for (let i: int = 0;i<3;i++)for (let j: int = 0;j<2;j++)r++;
+                  return r
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 100;
+                  while (--i>99);
+                  return i
+                }""")).isEqualTo(99);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMissingReturns(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let x: int = 0;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let x: int = 0;
+                  if (x>0)return 5;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  while (true) {
+                    break
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let x: int = 0;
+                  switch (x) {
+                    case 0: return 1
+                  }
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testResources(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class R implements AutoCloseable {
+                    static s: int = 0;
+                    constructor(public v: int) {}
+                    close(): void {
+                      R.s = R.s*10+this.v;
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      {
+                        using a: R = new R(1);
+                        using b: R = new R(2);
+                        {
+                          using c: R = new R(3);
+                        }
+                      }
+                      return R.s;
+                    }
+                  }
+                }""")).isEqualTo(321);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class R implements AutoCloseable {
+                    static s: int = 0;
+                    close(): void {
+                      R.s = R.s+1;
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      let k: int = 0;
+                      for (let i: int = 0;i<3;i++) {
+                        using a: R = new R();
+                        if (i == 1)continue;
+                        k = k+1
+                      }
+                      for (const i of [1, 2, 3]) {
+                        using b: R = new R();
+                        if (i == 2)break;
+                        k++
+                      }
+                      return R.s+k+4;
+                    }
+                  }
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class R implements AutoCloseable {
+                    static s: int = 0;
+                    close(): void {
+                      R.s = R.s+1;
+                    }
+                  }
+                  export class Test {
+                    g(b: boolean): int {
+                      using a: R = new R();
+                      if (b) {
+                        return 1
+                      } else {
+                        return 2
+                      }
+                    }
+                    f(): int {
+                      let x: int = this.g(true)+this.g(false);
+                      return R.s*4+x;
+                    }
+                  }
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class R implements AutoCloseable {
+                    close(): void {
+                      throw new Error("close");
+                    }
+                  }
+                  export class Test {
+                    f(): String {
+                      try {
+                        using a: R = new R();
+                      } catch (e: Error) {
+                        return e.getMessage()
+                      }
+                      return "none"
+                    }
+                  }
+                }""")).isEqualTo("close");
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class R implements AutoCloseable {
+                    static s: int = 0;
+                    close(): void {
+                      R.s++;
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      using n: R = null;
+                      try {
+                        using a: R = new R();
+                        return 3
+                      } finally {
+                        R.s = R.s+1
+                      }
+                    }
+                  }
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testResourcesInConstructorsAndArrowFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                    }
+                  }
+                  export class Test {
+                    constructor() {
+                      using r: Res = new Res();
+                    }
+                    f(): int {
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                import { IntSupplier } from 'java.util.function';
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                    }
+                  }
+                  export class Test {
+                    f(): int {
+                      const a: IntSupplier = (): int => {
+                        using r: Res = new Res();
+                        return 0;
+                      };
+                      a();
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                    }
+                  }
+                  export class Test {
+                    static {
+                      using r: Res = new Res();
+                    }
+                    f(): int {
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = -2147483648;
+                  switch (x) {
+                    case -2147483648: return 2;
+                    case 1: return 4;
+                    default: return 3;
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 1;
+                  switch (x) {
+                    case 1.5: return 2;
+                    default: return 3;
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 2147483647;
+                  switch (x) {
+                    case 2147483648: return 2;
+                    default: return 3;
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: String = null;
+                  switch (n) {
+                    case "a": return 1;
+                    default: return 2;
+                  }
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTerminalStatementsInTryBlocks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    if (x>0) {
+                      return 1
+                    } else {
+                      return 3
+                    }
+                  } catch (e) {
+                    return 2
+                  }
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let i: int = 2;
+                  try {
+                    if (i == 2)return 2;
+                    else return 1;
+                  } finally {
+                    i++;
+                  }
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    try {
+                      return 1;
+                    } finally {
+                      x++;
+                      throw new Error("bad");
+                    }
+                  } catch (e) {
+                    return x;
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testThrowingFinallyBlocks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  try {
+                    try {
+                      return 1;
+                    } catch (e) {
+                      x += 10;
+                    } finally {
+                      x++;
+                      throw new Error("bad");
+                    }
+                  } catch (e) {
+                    return x;
+                  }
+                  return -1
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                      throw new Error("close");
+                    }
+                  }
+                  export class Test {
+                    g(): int {
+                      using r: Res = new Res();
+                      return 4;
+                    }
+                    f(): int {
+                      try {
+                        this.g();
+                      } catch (e) {}
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVoidExits(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): void {
+                  let x: int = 0;
+                  if (x>0)return;
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): void {
+                  let x: int = 0;
+                  while (x>0) {
+                    return;
+                  }
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): void {
+                  let x: int = 0;
+                  try {
+                    x++;
+                  } catch (e) {
+                    return;
+                  }
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): void {
+                  let x: int = 0;
+                  try {
+                    x++;
+                  } finally {
+                    x++;
+                  }
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
+                import { AutoCloseable } from "java.lang";
+                namespace n {
+                  export class Res implements AutoCloseable {
+                    static x: int = 0;
+                    close(): void {
+                      Res.x = Res.x+1;
+                    }
+                  }
+                  export class Test {
+                    g(): void {
+                      using r: Res = new Res();
+                      Res.x = 2;
+                    }
+                    f(): int {
+                      this.g();
+                      return Res.x;
+                    }
+                  }
+                }""")).isEqualTo(3);
+    }
+}

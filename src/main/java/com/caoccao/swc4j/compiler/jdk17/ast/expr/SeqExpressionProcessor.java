@@ -17,13 +17,11 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstSeqExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -59,18 +57,10 @@ public final class SeqExpressionProcessor extends BaseAstProcessor<Swc4jAstSeqEx
 
         var exprs = seqExpr.getExprs();
         for (int i = 0; i < exprs.size(); i++) {
-            ISwc4jAstExpr expr = exprs.get(i);
-            boolean isLast = (i == exprs.size() - 1);
-
-            // Generate the expression
-            compiler.getExpressionProcessor().generate(code, classWriter, expr, isLast ? returnTypeInfo : null);
-
-            // Pop the result of non-last expressions (they're evaluated for side effects only)
-            if (!isLast) {
-                String exprType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-                if (exprType != null) {
-                    TypeConversionUtils.popByType(code, exprType);
-                }
+            if (i < exprs.size() - 1) {
+                compiler.getExpressionProcessor().generateDiscarded(code, classWriter, exprs.get(i));
+            } else {
+                compiler.getExpressionProcessor().generate(code, classWriter, exprs.get(i), returnTypeInfo);
             }
         }
     }

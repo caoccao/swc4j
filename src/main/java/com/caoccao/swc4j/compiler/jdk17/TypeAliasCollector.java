@@ -18,7 +18,6 @@ package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.*;
-import com.caoccao.swc4j.ast.module.Swc4jAstExportDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsTypeAliasDecl;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsQualifiedName;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeRef;
@@ -42,37 +41,25 @@ public final class TypeAliasCollector {
     }
 
     /**
-     * Collect from module items.
+     * Collect the type aliases of a program.
      *
-     * @param items the items
+     * @param declarations the declarations
      */
-    public void collectFromModuleItems(List<ISwc4jAstModuleItem> items) {
-        for (ISwc4jAstModuleItem item : items) {
-            if (item instanceof Swc4jAstExportDecl exportDecl) {
-                ISwc4jAstDecl decl = exportDecl.getDecl();
-                if (decl instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
-                    processTypeAlias(typeAliasDecl);
+    public void collect(List<DeclarationCollector.Declaration> declarations) {
+        for (DeclarationCollector.Declaration declaration : declarations) {
+            if (declaration.decl() instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
+                compiler.getMemory().getScopedPackage().enterPackage(declaration.packageName());
+                try {
+                    processTypeAlias(declaration, typeAliasDecl);
+                } finally {
+                    compiler.getMemory().getScopedPackage().exitScope();
                 }
-            } else if (item instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
-                processTypeAlias(typeAliasDecl);
             }
         }
     }
 
-    /**
-     * Collect from stmts.
-     *
-     * @param stmts the stmts
-     */
-    public void collectFromStmts(List<ISwc4jAstStmt> stmts) {
-        for (ISwc4jAstStmt stmt : stmts) {
-            if (stmt instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
-                processTypeAlias(typeAliasDecl);
-            }
-        }
-    }
-
-    private void processTypeAlias(Swc4jAstTsTypeAliasDecl typeAliasDecl) {
+    private void processTypeAlias(
+            DeclarationCollector.Declaration declaration, Swc4jAstTsTypeAliasDecl typeAliasDecl) {
         String aliasName = typeAliasDecl.getId().getSym();
         ISwc4jAstTsType typeAnn = typeAliasDecl.getTypeAnn();
 
@@ -86,6 +73,7 @@ public final class TypeAliasCollector {
                 resolvedType = targetType;
             }
             compiler.getMemory().getScopedTypeAliasRegistry().put(aliasName, resolvedType);
+            compiler.getMemory().getScopedTypeAliasRegistry().put(declaration.getQualifiedName(aliasName), resolvedType);
         }
     }
 

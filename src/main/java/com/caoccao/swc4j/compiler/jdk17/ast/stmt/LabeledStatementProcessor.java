@@ -106,6 +106,7 @@ public final class LabeledStatementProcessor extends BaseAstProcessor<Swc4jAstLa
         // Any other labeled statement, a labeled block in particular, is only a break target.
         // Push a break-only label, generate the body, and patch the breaks to the statement end.
         LoopLabelInfo breakLabel = new LoopLabelInfo(labelName);
+        breakLabel.setNamedOnly(true);
         context.pushBreakLabel(breakLabel);
         try {
             compiler.getStatementProcessor().generate(code, classWriter, body, returnTypeInfo);

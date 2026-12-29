@@ -166,6 +166,10 @@ public sealed abstract class ByteCodeCompiler permits
      */
     protected final MemberExpressionProcessor memberExpressionProcessor;
     /**
+     * Resolver for the fields, methods and constructors of classes.
+     */
+    protected final MemberResolver memberResolver;
+    /**
      * Memory manager for compilation state.
      */
     protected final ByteCodeCompilerMemory memory;
@@ -173,10 +177,6 @@ public sealed abstract class ByteCodeCompiler permits
      * Processor for module items.
      */
     protected final ModuleItemProcessor moduleItemProcessor;
-    /**
-     * Analyzer for mutable variable captures in closures.
-     */
-    protected final MutableCaptureAnalyzer mutableCaptureAnalyzer;
     /**
      * Processor for new expressions.
      */
@@ -385,8 +385,8 @@ public sealed abstract class ByteCodeCompiler permits
         importDeclProcessor = new ImportDeclProcessor(this);
         labeledStatementProcessor = new LabeledStatementProcessor(this);
         memberExpressionProcessor = new MemberExpressionProcessor(this);
+        memberResolver = new MemberResolver(this);
         moduleItemProcessor = new ModuleItemProcessor(this);
-        mutableCaptureAnalyzer = new MutableCaptureAnalyzer(this);
         newExpressionProcessor = new NewExpressionProcessor(this);
         nullLiteralProcessor = new NullLiteralProcessor(this);
         numberLiteralProcessor = new NumberLiteralProcessor(this);
@@ -735,6 +735,15 @@ public sealed abstract class ByteCodeCompiler permits
     }
 
     /**
+     * Gets the resolver for the members of classes.
+     *
+     * @return the member resolver
+     */
+    public MemberResolver getMemberResolver() {
+        return memberResolver;
+    }
+
+    /**
      * Gets the compiler memory.
      *
      * @return the compiler memory
@@ -750,15 +759,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public ModuleItemProcessor getModuleItemProcessor() {
         return moduleItemProcessor;
-    }
-
-    /**
-     * Gets the mutable capture analyzer.
-     *
-     * @return the mutable capture analyzer
-     */
-    public MutableCaptureAnalyzer getMutableCaptureAnalyzer() {
-        return mutableCaptureAnalyzer;
     }
 
     /**

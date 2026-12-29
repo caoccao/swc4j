@@ -14,22 +14,20 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
-import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstParamOrTsParamProp;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPropName;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
-import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
-import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.LoopLabelInfo;
 import com.caoccao.swc4j.compiler.memory.PatchInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -45,41 +43,6 @@ public final class CodeGeneratorUtils {
     }
 
     /**
-     * Adds a return instruction if the last bytecode is not already a return.
-     * For void methods, adds returnVoid(). For non-void methods, assumes the
-     * code generator has already added the appropriate return.
-     *
-     * @param code           the code builder
-     * @param returnTypeInfo the return type information
-     */
-    public static void addReturnIfNeeded(CodeBuilder code, ReturnTypeInfo returnTypeInfo) {
-        if (!code.isLastInstructionTerminal() && returnTypeInfo.type() == ReturnType.VOID) {
-            code.returnVoid();
-        }
-    }
-
-    /**
-     * Creates a ReturnTypeInfo from a type descriptor string.
-     *
-     * @param descriptor the type descriptor (e.g., "I", "Z", "Ljava/lang/String;")
-     * @return the corresponding ReturnTypeInfo
-     */
-    public static ReturnTypeInfo createReturnTypeInfoFromDescriptor(String descriptor) {
-        return switch (descriptor) {
-            case ConstantJavaType.ABBR_INTEGER -> new ReturnTypeInfo(ReturnType.INT, 1, null, null);
-            case ConstantJavaType.ABBR_BOOLEAN -> new ReturnTypeInfo(ReturnType.BOOLEAN, 1, null, null);
-            case ConstantJavaType.ABBR_BYTE -> new ReturnTypeInfo(ReturnType.BYTE, 1, null, null);
-            case ConstantJavaType.ABBR_CHARACTER -> new ReturnTypeInfo(ReturnType.CHAR, 1, null, null);
-            case ConstantJavaType.ABBR_SHORT -> new ReturnTypeInfo(ReturnType.SHORT, 1, null, null);
-            case ConstantJavaType.ABBR_LONG -> new ReturnTypeInfo(ReturnType.LONG, 2, null, null);
-            case ConstantJavaType.ABBR_FLOAT -> new ReturnTypeInfo(ReturnType.FLOAT, 1, null, null);
-            case ConstantJavaType.ABBR_DOUBLE -> new ReturnTypeInfo(ReturnType.DOUBLE, 2, null, null);
-            case ConstantJavaType.LJAVA_LANG_STRING -> new ReturnTypeInfo(ReturnType.STRING, 1, null, null);
-            default -> new ReturnTypeInfo(ReturnType.OBJECT, 1, descriptor, null);
-        };
-    }
-
-    /**
      * Emits a backward goto instruction to a previously-seen label, using a placeholder
      * followed by short offset patching.
      *
@@ -92,6 +55,21 @@ public final class CodeGeneratorUtils {
         int backwardGotoOpcodePos = code.getCurrentOffset() - 3;
         int backwardGotoOffset = targetLabel - backwardGotoOpcodePos;
         code.patchShort(backwardGotoOffsetPos, backwardGotoOffset);
+    }
+
+    /**
+     * Emit a jump if its place can be reached.
+     *
+     * @param code the code builder
+     * @return the branches to patch, see {@link #patchBranches(CodeBuilder, List)}
+     */
+    public static List<Integer> generateGoto(CodeBuilder code) {
+        if (!code.isReachable()) {
+            return List.of();
+        }
+        int gotoPc = code.getCurrentOffset();
+        code.gotoLabel(0);
+        return List.of(gotoPc);
     }
 
     /**
@@ -121,10 +99,8 @@ public final class CodeGeneratorUtils {
      * @param compiler      the bytecode compiler
      * @param code          the code builder
      * @param classWriter   the class writer (for constant pool access)
-     * @param args          the list of argument expressions
-     * @param argTypes      the inferred type descriptors for each argument
-     * @param startIndex    the index in {@code args} where varargs begin
-     * @param arrayType     the JVM type descriptor of the varargs array (e.g., {@code "[Ljava/lang/String;"})
+     * @param exprs         the list of argument expressions
+     * @param startIndex    the index in {@code exprs} where varargs begin
      * @param componentType the JVM type descriptor of the array component (e.g., {@code "Ljava/lang/String;"})
      * @throws Swc4jByteCodeCompilerException if code generation fails
      */
@@ -132,32 +108,40 @@ public final class CodeGeneratorUtils {
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
-            List<Swc4jAstExprOrSpread> args,
-            List<String> argTypes,
+            List<ISwc4jAstExpr> exprs,
             int startIndex,
-            String arrayType,
             String componentType) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        int varargCount = args.size() - startIndex;
-        code.iconst(varargCount);
-
-        if (TypeConversionUtils.isPrimitiveType(componentType)) {
-            code.newarray(TypeConversionUtils.getNewarrayTypeCode(componentType));
-        } else {
-            String internalName = TypeConversionUtils.descriptorToInternalName(componentType);
-            int classIndex = cp.addClass(internalName);
-            code.anewarray(classIndex);
-        }
-
+        int varargCount = exprs.size() - startIndex;
+        loadInt(code, classWriter, varargCount);
+        newArray(code, classWriter, componentType);
         for (int i = 0; i < varargCount; i++) {
             code.dup();
-            code.iconst(i);
-            Swc4jAstExprOrSpread arg = args.get(startIndex + i);
-            compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-            String argType = argTypes.get(startIndex + i);
-            TypeConversionUtils.convertType(code, classWriter, argType, componentType);
+            loadInt(code, classWriter, i);
+            compiler.getExpressionProcessor().generateValue(
+                    code, classWriter, exprs.get(startIndex + i), componentType);
             storeArrayElement(code, componentType);
         }
+    }
+
+    /**
+     * Get the pattern of a constructor parameter, which may be a parameter property.
+     *
+     * @param compiler the compiler
+     * @param param    the parameter
+     * @return the pattern
+     * @throws Swc4jByteCodeCompilerException if the parameter has no pattern
+     */
+    public static ISwc4jAstPat getConstructorPat(ByteCodeCompiler compiler, ISwc4jAstParamOrTsParamProp param)
+            throws Swc4jByteCodeCompilerException {
+        if (param instanceof Swc4jAstParam astParam) {
+            return astParam.getPat();
+        }
+        if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
+            return pat;
+        }
+        throw new Swc4jByteCodeCompilerException(
+                compiler.getMemory().getScopedSourceCode().getSourceCode(), param,
+                "Unsupported constructor parameter property pattern");
     }
 
     /**
@@ -174,22 +158,6 @@ public final class CodeGeneratorUtils {
     }
 
     /**
-     * Gets or allocates a temporary variable slot in the local variable table.
-     *
-     * @param context the compilation context
-     * @param name    the variable name
-     * @param type    the variable type descriptor
-     * @return the slot index
-     */
-    public static int getOrAllocateTempSlot(CompilationContext context, String name, String type) {
-        LocalVariable existing = context.getLocalVariableTable().getVariable(name);
-        if (existing != null) {
-            return existing.index();
-        }
-        return context.getLocalVariableTable().allocateVariable(name, type);
-    }
-
-    /**
      * Returns the number of local variable slots required for a type.
      *
      * @param type the type descriptor
@@ -200,24 +168,54 @@ public final class CodeGeneratorUtils {
     }
 
     /**
-     * Check if a bytecode opcode is a terminal instruction that ends a method.
-     * Terminal instructions include all return types and athrow.
+     * Load the element of the array and the index on the stack.
      *
-     * @param opcode the bytecode opcode
-     * @return true if the opcode is a terminal instruction
+     * @param code          the code builder
+     * @param componentType the type of the elements
      */
-    public static boolean isTerminalBytecode(int opcode) {
-        return switch (opcode) {
-            case 0xAC, // ireturn
-                 0xAD, // lreturn
-                 0xAE, // freturn
-                 0xAF, // dreturn
-                 0xB0, // areturn
-                 0xB1, // return (void)
-                 0xBF  // athrow
-                    -> true;
-            default -> false;
-        };
+    public static void loadArrayElement(CodeBuilder code, String componentType) {
+        switch (componentType) {
+            case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_BYTE -> code.baload();
+            case ConstantJavaType.ABBR_CHARACTER -> code.caload();
+            case ConstantJavaType.ABBR_SHORT -> code.saload();
+            case ConstantJavaType.ABBR_INTEGER -> code.iaload();
+            case ConstantJavaType.ABBR_LONG -> code.laload();
+            case ConstantJavaType.ABBR_FLOAT -> code.faload();
+            case ConstantJavaType.ABBR_DOUBLE -> code.daload();
+            default -> code.aaload();
+        }
+    }
+
+    /**
+     * Load zero, false or null.
+     *
+     * @param code the code builder
+     * @param type the type of the value
+     */
+    public static void loadDefaultValue(CodeBuilder code, String type) {
+        switch (type) {
+            case ConstantJavaType.ABBR_INTEGER, ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_BYTE,
+                 ConstantJavaType.ABBR_CHARACTER, ConstantJavaType.ABBR_SHORT -> code.iconst(0);
+            case ConstantJavaType.ABBR_LONG -> code.lconst(0);
+            case ConstantJavaType.ABBR_FLOAT -> code.fconst(0);
+            case ConstantJavaType.ABBR_DOUBLE -> code.dconst(0);
+            default -> code.aconst_null();
+        }
+    }
+
+    /**
+     * Load an int constant of any size.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param value       the value
+     */
+    public static void loadInt(CodeBuilder code, ClassWriter classWriter, int value) {
+        if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
+            code.iconst(value);
+        } else {
+            code.ldc(classWriter.getConstantPool().addInteger(value));
+        }
     }
 
     /**
@@ -235,6 +233,34 @@ public final class CodeGeneratorUtils {
             case ConstantJavaType.ABBR_FLOAT -> code.fload(slot);
             case ConstantJavaType.ABBR_DOUBLE -> code.dload(slot);
             default -> code.aload(slot);
+        }
+    }
+
+    /**
+     * Create an array with the length on the stack.
+     *
+     * @param code          the code builder
+     * @param classWriter   the class writer
+     * @param componentType the type of the elements
+     */
+    public static void newArray(CodeBuilder code, ClassWriter classWriter, String componentType) {
+        if (TypeConversionUtils.isPrimitiveType(componentType)) {
+            code.newarray(TypeConversionUtils.getNewarrayTypeCode(componentType));
+        } else {
+            code.anewarray(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(componentType)));
+        }
+    }
+
+    /**
+     * Let branches jump to the current place.
+     *
+     * @param code     the code builder
+     * @param branches the offsets of the branches, whose offsets have two bytes
+     */
+    public static void patchBranches(CodeBuilder code, List<Integer> branches) {
+        int target = code.getCurrentOffset();
+        for (int branch : branches) {
+            code.patchShort(branch + 1, target - branch);
         }
     }
 
@@ -287,25 +313,6 @@ public final class CodeGeneratorUtils {
             case ConstantJavaType.ABBR_FLOAT -> code.fstore(slot);
             case ConstantJavaType.ABBR_DOUBLE -> code.dstore(slot);
             default -> code.astore(slot);
-        }
-    }
-
-    /**
-     * Emits bytecode to unbox an Integer to int by calling {@code intValue()},
-     * but only if the given type is {@code Ljava/lang/Integer;}.
-     *
-     * @param code        the code builder
-     * @param classWriter the class writer (for constant pool access)
-     * @param type        the type descriptor of the value on the stack
-     */
-    public static void unboxIntegerIfNeeded(CodeBuilder code, ClassWriter classWriter, String type) {
-        if (ConstantJavaType.LJAVA_LANG_INTEGER.equals(type)) {
-            var cp = classWriter.getConstantPool();
-            int intValueRef = cp.addMethodRef(
-                    ConstantJavaType.JAVA_LANG_INTEGER,
-                    ConstantJavaMethod.METHOD_INT_VALUE,
-                    ConstantJavaDescriptor.__I);
-            code.invokevirtual(intValueRef);
         }
     }
 }

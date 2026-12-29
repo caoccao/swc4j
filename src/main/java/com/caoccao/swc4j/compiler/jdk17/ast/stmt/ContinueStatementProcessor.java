@@ -16,19 +16,15 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstContinueStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ControlFlowUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.UsingResourceUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.LoopLabelInfo;
-import com.caoccao.swc4j.compiler.memory.UsingResourceInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -75,62 +71,27 @@ public final class ContinueStatementProcessor extends BaseAstProcessor<Swc4jAstC
             ClassWriter classWriter,
             Swc4jAstContinueStmt continueStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
         CompilationContext context = compiler.getMemory().getCompilationContext();
-
-        LoopLabelInfo continueLabel;
-
-        // Check if this is a labeled continue
+        LoopLabelInfo label;
         if (continueStmt.getLabel().isPresent()) {
-            // Labeled continue - search for the labeled loop
             String labelName = continueStmt.getLabel().get().getSym();
-            continueLabel = context.getLabeledContinueLabel(labelName);
-
-            if (continueLabel == null) {
+            label = context.getLabeledContinueLabel(labelName);
+            if (label == null) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), continueStmt,
                         "Label '" + labelName + "' not found for continue statement");
             }
         } else {
-            // Unlabeled continue - use innermost loop
-            continueLabel = context.getCurrentContinueLabel();
-
-            if (continueLabel == null) {
+            label = context.getCurrentContinueLabel();
+            if (label == null) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), continueStmt,
                         "Continue statement outside of loop");
             }
         }
-
-        // Execute pending finally blocks before continue (excluding those already being executed inline)
-        var pendingFinallyBlocks = context.getPendingFinallyBlocksExcludingInline();
-        for (Swc4jAstBlockStmt finallyBlock : pendingFinallyBlocks) {
-            // Check if this is a using resource sentinel
-            UsingResourceInfo usingInfo = context.getUsingResourceInfo(finallyBlock);
-            if (usingInfo != null) {
-                UsingResourceUtils.generateInlineClose(
-                        code, classWriter, usingInfo.resourceSlot());
-                continue;
-            }
-            context.markFinallyBlockAsInlineExecuting(finallyBlock);
-            try {
-                for (ISwc4jAstStmt stmt : finallyBlock.getStmts()) {
-                    compiler.getStatementProcessor().generate(code, classWriter, stmt, returnTypeInfo);
-                    // If finally has its own terminal statement, it takes precedence
-                    if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                        return; // Finally's return/throw supersedes the continue
-                    }
-                }
-            } finally {
-                context.unmarkFinallyBlockAsInlineExecuting(finallyBlock);
-            }
-        }
-
-        // Generate goto_w with placeholder (will be patched later)
-        code.goto_w(0);
-
-        // Store position for patching when target is determined
-        int gotoOffsetPos = code.getCurrentOffset() - 4;
-        int gotoOpcodePos = code.getCurrentOffset() - 5;
-        continueLabel.addPatchPosition(gotoOffsetPos, gotoOpcodePos);
+        // Only the protected regions inside of the target are left
+        CleanupUtils.generateExit(compiler, code, classWriter, label.getCleanupDepth(), returnTypeInfo, () -> {
+            int gotoPc = code.getCurrentOffset();
+            code.goto_w(0);
+            label.addPatchPosition(gotoPc + 1, gotoPc);
+        });
     }
-
 }

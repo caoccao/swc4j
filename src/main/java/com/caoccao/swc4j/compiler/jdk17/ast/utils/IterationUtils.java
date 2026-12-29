@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -27,6 +30,25 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
  */
 public final class IterationUtils {
     private IterationUtils() {
+    }
+
+    /**
+     * Load the next element of an iterator, or leave the loop if there is none.
+     *
+     * @param code         the code builder
+     * @param classWriter  the class writer
+     * @param iteratorSlot the slot of the iterator
+     * @return the branch to the end of the loop
+     */
+    public static int loadNext(CodeBuilder code, ClassWriter classWriter, int iteratorSlot) {
+        var cp = classWriter.getConstantPool();
+        code.aload(iteratorSlot);
+        code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_ITERATOR, ConstantJavaMethod.METHOD_HAS_NEXT, ConstantJavaDescriptor.__Z), 1);
+        int endBranch = code.getCurrentOffset();
+        code.ifeq(0);
+        code.aload(iteratorSlot);
+        code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_ITERATOR, ConstantJavaMethod.METHOD_NEXT, ConstantJavaDescriptor.__LJAVA_LANG_OBJECT), 1);
+        return endBranch;
     }
 
     /**
@@ -88,6 +110,23 @@ public final class IterationUtils {
         }
 
         return null;
+    }
+
+    /**
+     * Store the iterator of the iterable on the stack.
+     *
+     * @param compiler    the compiler
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @return the slot of the iterator
+     */
+    public static int storeIterator(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter) {
+        code.invokeinterface(classWriter.getConstantPool().addInterfaceMethodRef(
+                ConstantJavaType.JAVA_LANG_ITERABLE, ConstantJavaMethod.METHOD_ITERATOR, ConstantJavaDescriptor.__LJAVA_UTIL_ITERATOR), 1);
+        int iteratorSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.LJAVA_UTIL_ITERATOR);
+        code.astore(iteratorSlot);
+        return iteratorSlot;
     }
 
     /**

@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.asm;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -29,17 +29,29 @@ import java.util.*;
  * This is a minimal implementation to support basic class generation.
  */
 public class ClassWriter {
+    private static final int ACC_STATIC = 0x0008;
     private static final int MAGIC = 0xCAFEBABE;
     private static final int MAJOR_VERSION = 61; // Java 17
+    private static final int MAX_CODE_LENGTH = 65535;
+    private static final int MAX_PARAMETER_SLOTS = 255;
+    /**
+     * The largest number that fits into two bytes.
+     */
+    private static final int MAX_U2 = 65535;
     private static final int MINOR_VERSION = 0;
     private final String className;
     private final ConstantPool constantPool;
     private final List<FieldInfo> fields = new ArrayList<>();
     private final List<String> interfaces = new ArrayList<>();
     private final List<MethodInfo> methods = new ArrayList<>();
+    private final Set<String> nestMembers = new LinkedHashSet<>();
     private final String superClassName;
     private int accessFlags = 0x0021; // ACC_PUBLIC | ACC_SUPER (default)
     private String classSignature; // Generic signature for the class
+    /**
+     * The class that owns the nest, null if this class owns it.
+     */
+    private ClassWriter nestHost;
 
     /**
      * Constructs a ClassWriter with the specified class name and default superclass (Object).
@@ -78,6 +90,12 @@ public class ClassWriter {
         }
     }
 
+    private static void checkLimit(String subject, int value, int limit, String unit) {
+        if (value > limit) {
+            throw new IllegalStateException(subject + " " + value + " " + unit + ", but the limit is " + limit);
+        }
+    }
+
     /**
      * Adds an abstract method to the class.
      *
@@ -86,7 +104,7 @@ public class ClassWriter {
      */
     public void addAbstractMethod(String name, String descriptor) {
         // Abstract methods in interfaces: ACC_PUBLIC | ACC_ABSTRACT
-        addMethod(0x0401, name, descriptor, null, 0, 0, null, null, null, null);
+        addMethod(0x0401, name, descriptor, null, 0, 0);
     }
 
     /**
@@ -97,6 +115,9 @@ public class ClassWriter {
      * @param descriptor  the field descriptor
      */
     public void addField(int accessFlags, String name, String descriptor) {
+        if (fields.stream().anyMatch(field -> field.name.equals(name) && field.descriptor.equals(descriptor))) {
+            throw new IllegalStateException("Duplicate field " + name + " in class " + className);
+        }
         fields.add(new FieldInfo(accessFlags, name, descriptor));
     }
 
@@ -110,73 +131,54 @@ public class ClassWriter {
     }
 
     /**
-     * Adds a method to the class with basic code attributes.
+     * Add a method without branches and exception handlers.
      *
-     * @param accessFlags the access flags for the method
+     * @param accessFlags the access flags
      * @param name        the method name
      * @param descriptor  the method descriptor
-     * @param code        the method bytecode
-     * @param maxStack    the maximum stack size
-     * @param maxLocals   the maximum local variables
+     * @param code        the bytecode, null for an abstract method
+     * @param maxStack    the number of slots of the operand stack
+     * @param maxLocals   the number of slots of the local variables
      */
     public void addMethod(int accessFlags, String name, String descriptor, byte[] code, int maxStack, int maxLocals) {
-        addMethod(accessFlags, name, descriptor, code, maxStack, maxLocals, null, null, null);
+        addMethod(accessFlags, name, descriptor,
+                code == null ? null : new MethodCode(code, maxStack, maxLocals, List.of(), List.of(), List.of()),
+                List.of());
     }
 
     /**
-     * Adds a method to the class with debug information.
+     * Add a method.
      *
-     * @param accessFlags        the access flags for the method
+     * @param accessFlags        the access flags
      * @param name               the method name
      * @param descriptor         the method descriptor
-     * @param code               the method bytecode
-     * @param maxStack           the maximum stack size
-     * @param maxLocals          the maximum local variables
-     * @param lineNumberTable    the line number table for debugging
-     * @param localVariableTable the local variable table for debugging
+     * @param methodCode         the final code of the method, null for an abstract method
+     * @param localVariableTable the local variables for a debugger
+     * @throws IllegalStateException if the method exists or exceeds a limit of the class file format
      */
-    public void addMethod(int accessFlags, String name, String descriptor, byte[] code, int maxStack, int maxLocals,
-                          List<LineNumberEntry> lineNumberTable, List<LocalVariableEntry> localVariableTable) {
-        addMethod(accessFlags, name, descriptor, code, maxStack, maxLocals, lineNumberTable, localVariableTable, null, null);
-    }
-
-    /**
-     * Adds a method to the class with debug information and stack map table.
-     *
-     * @param accessFlags        the access flags for the method
-     * @param name               the method name
-     * @param descriptor         the method descriptor
-     * @param code               the method bytecode
-     * @param maxStack           the maximum stack size
-     * @param maxLocals          the maximum local variables
-     * @param lineNumberTable    the line number table for debugging
-     * @param localVariableTable the local variable table for debugging
-     * @param stackMapTable      the stack map table for verification
-     */
-    public void addMethod(int accessFlags, String name, String descriptor, byte[] code, int maxStack, int maxLocals,
-                          List<LineNumberEntry> lineNumberTable, List<LocalVariableEntry> localVariableTable,
-                          List<StackMapEntry> stackMapTable) {
-        addMethod(accessFlags, name, descriptor, code, maxStack, maxLocals, lineNumberTable, localVariableTable, stackMapTable, null);
-    }
-
-    /**
-     * Adds a method to the class with full debug information, stack map table, and exception handling.
-     *
-     * @param accessFlags        the access flags for the method
-     * @param name               the method name
-     * @param descriptor         the method descriptor
-     * @param code               the method bytecode
-     * @param maxStack           the maximum stack size
-     * @param maxLocals          the maximum local variables
-     * @param lineNumberTable    the line number table for debugging
-     * @param localVariableTable the local variable table for debugging
-     * @param stackMapTable      the stack map table for verification
-     * @param exceptionTable     the exception table for try-catch blocks
-     */
-    public void addMethod(int accessFlags, String name, String descriptor, byte[] code, int maxStack, int maxLocals,
-                          List<LineNumberEntry> lineNumberTable, List<LocalVariableEntry> localVariableTable,
-                          List<StackMapEntry> stackMapTable, List<ExceptionTableEntry> exceptionTable) {
-        methods.add(new MethodInfo(accessFlags, name, descriptor, code, maxStack, maxLocals, lineNumberTable, localVariableTable, stackMapTable, exceptionTable));
+    public void addMethod(
+            int accessFlags,
+            String name,
+            String descriptor,
+            MethodCode methodCode,
+            List<LocalVariableEntry> localVariableTable) {
+        if (methods.stream().anyMatch(method -> method.name.equals(name) && method.descriptor.equals(descriptor))) {
+            throw new IllegalStateException("Duplicate method " + name + descriptor + " in class " + className);
+        }
+        int parameterSlots = (accessFlags & ACC_STATIC) == 0 ? 1 : 0;
+        for (String parameterDescriptor : ScoreUtils.parseParameterDescriptors(descriptor)) {
+            parameterSlots += VerificationType.fromDescriptor(parameterDescriptor).isCategory2() ? 2 : 1;
+        }
+        checkLimit("The parameters of method " + name + " take", parameterSlots, MAX_PARAMETER_SLOTS, "slots");
+        if (methodCode != null) {
+            if (methodCode.code().length == 0) {
+                throw new IllegalStateException("Method " + name + " has no code");
+            }
+            checkLimit("The code of method " + name + " has", methodCode.code().length, MAX_CODE_LENGTH, "bytes");
+            checkLimit("The operand stack of method " + name + " takes", methodCode.maxStack(), MAX_U2, "slots");
+            checkLimit("The local variables of method " + name + " take", methodCode.maxLocals(), MAX_U2, "slots");
+        }
+        methods.add(new MethodInfo(accessFlags, name, descriptor, methodCode, localVariableTable));
     }
 
     /**
@@ -195,6 +197,16 @@ public class ClassWriter {
      */
     public ConstantPool getConstantPool() {
         return constantPool;
+    }
+
+    /**
+     * Join the nest of another class, whose private members this class can use then.
+     *
+     * @param outerClassWriter the class writer of the other class
+     */
+    public void joinNest(ClassWriter outerClassWriter) {
+        nestHost = outerClassWriter.nestHost == null ? outerClassWriter : outerClassWriter.nestHost;
+        nestHost.nestMembers.add(className);
     }
 
     /**
@@ -217,326 +229,148 @@ public class ClassWriter {
     }
 
     /**
-     * Converts the class to a byte array in standard JVM class file format.
+     * Generate the class file as a byte array.
      *
      * @return the class file bytes
-     * @throws IOException if an I/O error occurs during writing
+     * @throws IOException if an I/O error occurs
      */
     public byte[] toByteArray() throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(baos);
-
-        // Magic number
+        // The constant pool is complete only after everything else is written
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        writeBody(new DataOutputStream(body));
+        ByteArrayOutputStream classFile = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(classFile);
         out.writeInt(MAGIC);
-
-        // Version
         out.writeShort(MINOR_VERSION);
         out.writeShort(MAJOR_VERSION);
-
-        // Build constant pool
-        int thisClassIndex = constantPool.addClass(className);
-        int superClassIndex = constantPool.addClass(superClassName);
-
-        // Pre-add interface classes to constant pool
-        int[] interfaceIndexes = new int[interfaces.size()];
-        for (int i = 0; i < interfaces.size(); i++) {
-            interfaceIndexes[i] = constantPool.addClass(interfaces.get(i));
-        }
-
-        // Add class signature to constant pool if present
-        if (classSignature != null) {
-            constantPool.addUtf8("Signature");
-            constantPool.addUtf8(classSignature);
-        }
-
-        // Add method references to constant pool
-        for (MethodInfo method : methods) {
-            constantPool.addUtf8(method.name);
-            constantPool.addUtf8(method.descriptor);
-
-            if (method.code != null) {
-                constantPool.addUtf8("Code");
-
-                // Add debug attribute names if present
-                if (method.stackMapTable != null && !method.stackMapTable.isEmpty()) {
-                    constantPool.addUtf8("StackMapTable");
-                    // An OBJECT verification type without a class name is written as
-                    // java/lang/Object, so its entry has to exist before the pool is serialized
-                    constantPool.addClass(ConstantJavaType.JAVA_LANG_OBJECT);
-                    // Pre-add class names from StackMapTable entries to constant pool
-                    for (StackMapEntry entry : method.stackMapTable) {
-                        if (entry.localClassNames != null) {
-                            for (String className : entry.localClassNames) {
-                                if (className != null) {
-                                    constantPool.addClass(className);
-                                }
-                            }
-                        }
-                        if (entry.stackClassNames != null) {
-                            for (String className : entry.stackClassNames) {
-                                if (className != null) {
-                                    constantPool.addClass(className);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (method.lineNumberTable != null && !method.lineNumberTable.isEmpty()) {
-                    constantPool.addUtf8("LineNumberTable");
-                }
-                if (method.localVariableTable != null && !method.localVariableTable.isEmpty()) {
-                    constantPool.addUtf8("LocalVariableTable");
-                    // Add variable names and descriptors to constant pool
-                    for (LocalVariableEntry entry : method.localVariableTable) {
-                        constantPool.addUtf8(entry.name);
-                        constantPool.addUtf8(entry.descriptor);
-                    }
-                }
-            }
-        }
-
-        // Add field names and descriptors to constant pool
-        for (FieldInfo field : fields) {
-            constantPool.addUtf8(field.name);
-            constantPool.addUtf8(field.descriptor);
-        }
-
-        // Write constant pool
         constantPool.write(out);
+        body.writeTo(out);
+        return classFile.toByteArray();
+    }
 
-        // Access flags (use configured access flags)
+    private void writeAttribute(DataOutputStream out, String name, AttributeWriter attributeWriter) throws IOException {
+        ByteArrayOutputStream attribute = new ByteArrayOutputStream();
+        attributeWriter.write(new DataOutputStream(attribute));
+        out.writeShort(constantPool.addUtf8(name));
+        out.writeInt(attribute.size());
+        attribute.writeTo(out);
+    }
+
+    private void writeBody(DataOutputStream out) throws IOException {
         out.writeShort(accessFlags);
-
-        // This class
-        out.writeShort(thisClassIndex);
-
-        // Super class
-        out.writeShort(superClassIndex);
-
-        // Interfaces count and interfaces
+        out.writeShort(constantPool.addClass(className));
+        out.writeShort(constantPool.addClass(superClassName));
         out.writeShort(interfaces.size());
-        for (int interfaceIndex : interfaceIndexes) {
-            out.writeShort(interfaceIndex);
+        for (String interfaceName : interfaces) {
+            out.writeShort(constantPool.addClass(interfaceName));
         }
-
-        // Fields count
+        checkLimit("Class " + className + " has", fields.size(), MAX_U2, "fields");
         out.writeShort(fields.size());
-
-        // Fields
         for (FieldInfo field : fields) {
-            writeField(out, field);
+            out.writeShort(field.accessFlags);
+            out.writeShort(constantPool.addUtf8(field.name));
+            out.writeShort(constantPool.addUtf8(field.descriptor));
+            out.writeShort(0); // no attributes
         }
-
-        // Methods count
+        checkLimit("Class " + className + " has", methods.size(), MAX_U2, "methods");
         out.writeShort(methods.size());
-
-        // Methods
         for (MethodInfo method : methods) {
             writeMethod(out, method);
         }
-
-        // Class attributes count and attributes
-        int classAttributeCount = (classSignature != null) ? 1 : 0;
-        out.writeShort(classAttributeCount);
-
-        // Write Signature attribute if present
+        out.writeShort((classSignature == null ? 0 : 1) + (nestHost == null ? 0 : 1) + (nestMembers.isEmpty() ? 0 : 1));
         if (classSignature != null) {
-            out.writeShort(constantPool.getUtf8Index("Signature"));
-            out.writeInt(2); // Signature attribute length is always 2 (1 u2 for signature_index)
-            out.writeShort(constantPool.getUtf8Index(classSignature));
+            writeAttribute(out, "Signature", attribute -> attribute.writeShort(constantPool.addUtf8(classSignature)));
         }
-
-        return baos.toByteArray();
+        if (nestHost != null) {
+            writeAttribute(out, "NestHost", attribute -> attribute.writeShort(constantPool.addClass(nestHost.className)));
+        }
+        if (!nestMembers.isEmpty()) {
+            writeAttribute(out, "NestMembers", attribute -> {
+                attribute.writeShort(nestMembers.size());
+                for (String nestMember : nestMembers) {
+                    attribute.writeShort(constantPool.addClass(nestMember));
+                }
+            });
+        }
     }
 
-    private void writeField(DataOutputStream out, FieldInfo field) throws IOException {
-        // Access flags
-        out.writeShort(field.accessFlags);
-
-        // Name index
-        out.writeShort(constantPool.getUtf8Index(field.name));
-
-        // Descriptor index
-        out.writeShort(constantPool.getUtf8Index(field.descriptor));
-
-        // Attributes count (no attributes for basic fields)
-        out.writeShort(0);
+    private void writeCode(DataOutputStream out, MethodInfo method) throws IOException {
+        MethodCode methodCode = method.methodCode;
+        out.writeShort(methodCode.maxStack());
+        out.writeShort(methodCode.maxLocals());
+        out.writeInt(methodCode.code().length);
+        out.write(methodCode.code());
+        out.writeShort(methodCode.exceptionTable().size());
+        for (ExceptionTableEntry entry : methodCode.exceptionTable()) {
+            out.writeShort(entry.startPc);
+            out.writeShort(entry.endPc);
+            out.writeShort(entry.handlerPc);
+            out.writeShort(entry.catchType);
+        }
+        out.writeShort((methodCode.stackMapTable().isEmpty() ? 0 : 1)
+                + (methodCode.lineNumbers().isEmpty() ? 0 : 1)
+                + (method.localVariableTable.isEmpty() ? 0 : 1));
+        if (!methodCode.stackMapTable().isEmpty()) {
+            writeAttribute(out, "StackMapTable", attribute -> {
+                attribute.writeShort(methodCode.stackMapTable().size());
+                for (StackMapEntry entry : methodCode.stackMapTable()) {
+                    attribute.writeByte(255); // full_frame
+                    attribute.writeShort(entry.offsetDelta);
+                    writeVerificationTypes(attribute, entry.locals);
+                    writeVerificationTypes(attribute, entry.stack);
+                }
+            });
+        }
+        if (!methodCode.lineNumbers().isEmpty()) {
+            writeAttribute(out, "LineNumberTable", attribute -> {
+                attribute.writeShort(methodCode.lineNumbers().size());
+                for (LineNumberEntry entry : methodCode.lineNumbers()) {
+                    attribute.writeShort(entry.startPc);
+                    attribute.writeShort(entry.lineNumber);
+                }
+            });
+        }
+        if (!method.localVariableTable.isEmpty()) {
+            writeAttribute(out, "LocalVariableTable", attribute -> {
+                attribute.writeShort(method.localVariableTable.size());
+                for (LocalVariableEntry entry : method.localVariableTable) {
+                    attribute.writeShort(entry.startPc);
+                    attribute.writeShort(entry.length);
+                    attribute.writeShort(constantPool.addUtf8(entry.name));
+                    attribute.writeShort(constantPool.addUtf8(entry.descriptor));
+                    attribute.writeShort(entry.index);
+                }
+            });
+        }
     }
 
     private void writeMethod(DataOutputStream out, MethodInfo method) throws IOException {
-        // Access flags
         out.writeShort(method.accessFlags);
-
-        // Name index
-        out.writeShort(constantPool.getUtf8Index(method.name));
-
-        // Descriptor index
-        out.writeShort(constantPool.getUtf8Index(method.descriptor));
-
-        // Attributes count
-        if (method.code == null) {
+        out.writeShort(constantPool.addUtf8(method.name));
+        out.writeShort(constantPool.addUtf8(method.descriptor));
+        if (method.methodCode == null) {
             out.writeShort(0);
         } else {
-            out.writeShort(1); // Code attribute
+            out.writeShort(1);
+            writeAttribute(out, "Code", attribute -> writeCode(attribute, method));
+        }
+    }
 
-            // Code attribute
-            out.writeShort(constantPool.getUtf8Index("Code"));
-
-            // Calculate attribute length including sub-attributes
-            int exceptionTableSize = (method.exceptionTable != null) ? method.exceptionTable.size() * 8 : 0;
-            int attributeLength = 12 + method.code.length + exceptionTableSize; // Base: max_stack + max_locals + code_length + code + exception_table_length + exception_table + attributes_count
-
-            // Add StackMapTable size if present
-            if (method.stackMapTable != null && !method.stackMapTable.isEmpty()) {
-                int stackMapSize = 2; // number_of_entries
-                for (StackMapEntry entry : method.stackMapTable) {
-                    stackMapSize += 1; // frame_type
-                    if (entry.frameType == 255) { // FULL_FRAME
-                        stackMapSize += 2; // offset_delta
-                        stackMapSize += 2; // number_of_locals
-                        if (entry.locals != null) {
-                            for (int local : entry.locals) {
-                                stackMapSize += (local == 7) ? 3 : 1; // OBJECT type needs 1 byte + 2 byte index
-                            }
-                        }
-                        stackMapSize += 2; // number_of_stack_items
-                        if (entry.stack != null) {
-                            for (int stackItem : entry.stack) {
-                                stackMapSize += (stackItem == 7) ? 3 : 1; // OBJECT type needs 1 byte + 2 byte index
-                            }
-                        }
-                    }
-                }
-                attributeLength += 6 + stackMapSize; // attribute_name_index + attribute_length + stackMapSize
-            }
-
-            // Add LineNumberTable size if present
-            if (method.lineNumberTable != null && !method.lineNumberTable.isEmpty()) {
-                attributeLength += 8 + method.lineNumberTable.size() * 4; // attribute_name_index + attribute_length + line_number_table_length + entries
-            }
-
-            // Add LocalVariableTable size if present
-            if (method.localVariableTable != null && !method.localVariableTable.isEmpty()) {
-                attributeLength += 8 + method.localVariableTable.size() * 10; // attribute_name_index + attribute_length + local_variable_table_length + entries
-            }
-
-            out.writeInt(attributeLength);
-
-            // Max stack
-            out.writeShort(method.maxStack);
-
-            // Max locals
-            out.writeShort(method.maxLocals);
-
-            // Code length
-            out.writeInt(method.code.length);
-
-            // Code
-            out.write(method.code);
-
-            // Exception table
-            if (method.exceptionTable != null && !method.exceptionTable.isEmpty()) {
-                out.writeShort(method.exceptionTable.size());
-                for (ExceptionTableEntry entry : method.exceptionTable) {
-                    out.writeShort(entry.startPc);
-                    out.writeShort(entry.endPc);
-                    out.writeShort(entry.handlerPc);
-                    out.writeShort(entry.catchType);
-                }
-            } else {
-                out.writeShort(0);
-            }
-
-            // Code attributes count (StackMapTable + LineNumberTable + LocalVariableTable if present)
-            int codeAttributeCount = 0;
-            if (method.stackMapTable != null && !method.stackMapTable.isEmpty()) {
-                codeAttributeCount++;
-            }
-            if (method.lineNumberTable != null && !method.lineNumberTable.isEmpty()) {
-                codeAttributeCount++;
-            }
-            if (method.localVariableTable != null && !method.localVariableTable.isEmpty()) {
-                codeAttributeCount++;
-            }
-            out.writeShort(codeAttributeCount);
-
-            // Write StackMapTable attribute
-            if (method.stackMapTable != null && !method.stackMapTable.isEmpty()) {
-                out.writeShort(constantPool.addUtf8("StackMapTable"));
-                // Calculate size
-                ByteArrayOutputStream stackMapBaos = new ByteArrayOutputStream();
-                DataOutputStream stackMapOut = new DataOutputStream(stackMapBaos);
-                stackMapOut.writeShort(method.stackMapTable.size());
-                for (StackMapEntry entry : method.stackMapTable) {
-                    stackMapOut.writeByte(entry.frameType);
-                    if (entry.frameType == 255) { // FULL_FRAME
-                        stackMapOut.writeShort(entry.offset);
-                        stackMapOut.writeShort(entry.locals != null ? entry.locals.size() : 0);
-                        if (entry.locals != null) {
-                            int classNameIndex = 0;
-                            for (int local : entry.locals) {
-                                String specificClass = null;
-                                if (local == 7 && entry.localClassNames != null && classNameIndex < entry.localClassNames.size()) {
-                                    specificClass = entry.localClassNames.get(classNameIndex++);
-                                }
-                                writeVerificationType(stackMapOut, local, specificClass);
-                            }
-                        }
-                        stackMapOut.writeShort(entry.stack != null ? entry.stack.size() : 0);
-                        if (entry.stack != null) {
-                            int classNameIndex = 0;
-                            for (int stackItem : entry.stack) {
-                                String specificClass = null;
-                                if (stackItem == 7 && entry.stackClassNames != null && classNameIndex < entry.stackClassNames.size()) {
-                                    specificClass = entry.stackClassNames.get(classNameIndex++);
-                                }
-                                writeVerificationType(stackMapOut, stackItem, specificClass);
-                            }
-                        }
-                    }
-                }
-                byte[] stackMapData = stackMapBaos.toByteArray();
-                out.writeInt(stackMapData.length);
-                out.write(stackMapData);
-            }
-
-            // Write LineNumberTable attribute
-            if (method.lineNumberTable != null && !method.lineNumberTable.isEmpty()) {
-                out.writeShort(constantPool.addUtf8("LineNumberTable"));
-                int lineNumberTableLength = 2 + method.lineNumberTable.size() * 4;
-                out.writeInt(lineNumberTableLength);
-                out.writeShort(method.lineNumberTable.size());
-                for (LineNumberEntry entry : method.lineNumberTable) {
-                    out.writeShort(entry.startPc);
-                    out.writeShort(entry.lineNumber);
-                }
-            }
-
-            // Write LocalVariableTable attribute
-            if (method.localVariableTable != null && !method.localVariableTable.isEmpty()) {
-                out.writeShort(constantPool.addUtf8("LocalVariableTable"));
-                int localVariableTableLength = 2 + method.localVariableTable.size() * 10;
-                out.writeInt(localVariableTableLength);
-                out.writeShort(method.localVariableTable.size());
-                for (LocalVariableEntry entry : method.localVariableTable) {
-                    out.writeShort(entry.startPc);
-                    out.writeShort(entry.length);
-                    out.writeShort(constantPool.addUtf8(entry.name));
-                    out.writeShort(constantPool.addUtf8(entry.descriptor));
-                    out.writeShort(entry.index);
-                }
+    private void writeVerificationTypes(DataOutputStream out, List<VerificationType> types) throws IOException {
+        out.writeShort(types.size());
+        for (VerificationType type : types) {
+            out.writeByte(type.getTag());
+            if (type.getTag() == VerificationType.TAG_OBJECT) {
+                out.writeShort(constantPool.addClass(type.getClassName()));
+            } else if (type.getTag() == VerificationType.TAG_UNINITIALIZED) {
+                out.writeShort(type.getOffset());
             }
         }
     }
 
-    private void writeVerificationType(DataOutputStream out, int type, String classNameForObject) throws IOException {
-        out.writeByte(type);
-        if (type == 7) { // OBJECT - use specified class or java/lang/Object for compatibility
-            String classToUse = (classNameForObject != null) ? classNameForObject : ConstantJavaType.JAVA_LANG_OBJECT;
-            int classIndex = constantPool.addClass(classToUse);
-            out.writeShort(classIndex);
-        }
-        // Other types (INTEGER, LONG, FLOAT, DOUBLE, etc.) don't need additional data
+    @FunctionalInterface
+    private interface AttributeWriter {
+        void write(DataOutputStream out) throws IOException;
     }
 
     /**
@@ -869,14 +703,23 @@ public class ClassWriter {
         }
 
         /**
-         * Gets the constant pool index for a UTF8 string, adding it if necessary.
+         * Get the name of a method from a method reference.
          *
-         * @param value the UTF8 string value
-         * @return the constant pool index of the UTF8 entry
+         * @param index the constant pool index of the method reference
+         * @return the name, or null if the index is no method reference
          */
-        public int getUtf8Index(String value) {
-            Integer index = utf8Cache.get(value);
-            return index != null ? index : addUtf8(value);
+        public String getMethodName(int index) {
+            Object constant = index > 0 && index < constants.size() ? constants.get(index) : null;
+            int nameAndTypeIndex;
+            if (constant instanceof MethodRefInfo methodRef) {
+                nameAndTypeIndex = methodRef.nameAndTypeIndex;
+            } else if (constant instanceof InterfaceMethodRefInfo interfaceMethodRef) {
+                nameAndTypeIndex = interfaceMethodRef.nameAndTypeIndex;
+            } else {
+                return null;
+            }
+            NameAndTypeInfo nameAndType = (NameAndTypeInfo) constants.get(nameAndTypeIndex);
+            return ((Utf8Info) constants.get(nameAndType.nameIndex)).value;
         }
 
         /**
@@ -886,6 +729,7 @@ public class ClassWriter {
          * @throws IOException the io exception
          */
         void write(DataOutputStream out) throws IOException {
+            checkLimit("The constant pool has", constants.size(), MAX_U2, "entries");
             out.writeShort(constants.size());
             for (int i = 1; i < constants.size(); i++) {
                 Object constant = constants.get(i);
@@ -1004,34 +848,21 @@ public class ClassWriter {
     public record LocalVariableEntry(int startPc, int length, String name, String descriptor, int index) {
     }
 
-    private record MethodInfo(int accessFlags, String name, String descriptor, byte[] code, int maxStack,
-                              int maxLocals, List<LineNumberEntry> lineNumberTable,
-                              List<LocalVariableEntry> localVariableTable, List<StackMapEntry> stackMapTable,
-                              List<ExceptionTableEntry> exceptionTable) {
+    private record MethodInfo(
+            int accessFlags,
+            String name,
+            String descriptor,
+            MethodCode methodCode,
+            List<LocalVariableEntry> localVariableTable) {
     }
 
     /**
-     * Represents a stack map table entry for bytecode verification.
+     * Represents a full frame of the stack map table.
      *
-     * @param offset          the bytecode offset for this frame
-     * @param frameType       the stack map frame type
-     * @param locals          the local variable types
-     * @param stack           the operand stack types
-     * @param localClassNames the class names for object-typed local variables
-     * @param stackClassNames the class names for object-typed stack items
+     * @param offsetDelta the distance to the previous frame
+     * @param locals      the local variable types
+     * @param stack       the operand stack types
      */
-    public record StackMapEntry(int offset, int frameType, List<Integer> locals, List<Integer> stack,
-                                List<String> localClassNames, List<String> stackClassNames) {
-        /**
-         * Backwards-compatible constructor without class names.
-         *
-         * @param offset    the bytecode offset for this frame
-         * @param frameType the stack map frame type
-         * @param locals    the local variable types
-         * @param stack     the operand stack types
-         */
-        public StackMapEntry(int offset, int frameType, List<Integer> locals, List<Integer> stack) {
-            this(offset, frameType, locals, stack, null, null);
-        }
+    record StackMapEntry(int offsetDelta, List<VerificationType> locals, List<VerificationType> stack) {
     }
 }

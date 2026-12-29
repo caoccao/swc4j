@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
@@ -38,6 +37,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.EnumCollector;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
@@ -278,22 +278,22 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         );
 
         // Generate private constructor
-        generateConstructor(classWriter, internalClassName, enumInfo.isStringEnum);
+        generateConstructor(classWriter, internalClassName, enumInfo.isStringEnum, enumDecl);
 
         // Generate static initializer <clinit>
-        generateStaticInitializer(classWriter, internalClassName, enumInfo);
+        generateStaticInitializer(classWriter, internalClassName, enumInfo, enumDecl);
 
         // Generate values() method
-        generateValuesMethod(classWriter, internalClassName);
+        generateValuesMethod(classWriter, internalClassName, enumDecl);
 
         // Generate valueOf(String) method
-        generateValueOfMethod(classWriter, internalClassName);
+        generateValueOfMethod(classWriter, internalClassName, enumDecl);
 
         // Generate getValue() method
-        generateGetValueMethod(classWriter, internalClassName, enumInfo.isStringEnum);
+        generateGetValueMethod(classWriter, internalClassName, enumInfo.isStringEnum, enumDecl);
 
         // Generate fromValue() method
-        generateFromValueMethod(classWriter, internalClassName, enumInfo);
+        generateFromValueMethod(classWriter, internalClassName, enumInfo, enumDecl);
 
         return classWriter.toByteArray();
     }
@@ -301,7 +301,8 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
     private void generateConstructor(
             ClassWriter classWriter,
             String internalClassName,
-            boolean isStringEnum) {
+            boolean isStringEnum,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: private EnumType(String name, int ordinal, <type> value)
         String descriptor = isStringEnum ? "(Ljava/lang/String;ILjava/lang/String;)V" : "(Ljava/lang/String;II)V";
@@ -332,20 +333,15 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         code.putfield(valueFieldRef) // this.value = value
                 .returnVoid();
 
-        classWriter.addMethod(
-                0x0002, // ACC_PRIVATE
-                ConstantJavaMethod.METHOD_INIT,
-                descriptor,
-                code.toByteArray(),
-                4, // max stack
-                4  // max locals (this + String + int + int/String)
-        );
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                0x0002, ConstantJavaMethod.METHOD_INIT, descriptor, enumDecl, null);
     }
 
     private void generateFromValueMethod(
             ClassWriter classWriter,
             String internalClassName,
-            EnumInfo enumInfo) {
+            EnumInfo enumInfo,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: public static EnumType fromValue(<type> value)
         String valueType = enumInfo.isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
@@ -361,7 +357,6 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                 "(Ljava/lang/String;)V");
 
         CodeBuilder code = new CodeBuilder();
-        List<ClassWriter.StackMapEntry> stackMapTable = new ArrayList<>();
 
         // EnumType[] arr = values();
         code.invokestatic(valuesRef)    // call values()
@@ -376,26 +371,6 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                 .istore(3);                 // store in var 3
 
         int loopStart = code.getOffset();
-
-        // Add stack map frame at loop start
-        // Frame type: 255 = FULL_FRAME
-        // Locals: [value, array, int length, int i]
-        // Stack: []
-        String arrayClassName = "[L" + internalClassName + ";";
-        stackMapTable.add(new ClassWriter.StackMapEntry(
-                loopStart,
-                255, // FULL_FRAME
-                enumInfo.isStringEnum
-                        // [Object (String), Object (array), int, int]
-                        ? List.of(7, 7, 1, 1)
-                        // [int, Object (array), int, int]
-                        : List.of(1, 7, 1, 1),
-                List.of(), // empty stack
-                enumInfo.isStringEnum
-                        ? List.of(ConstantJavaType.JAVA_LANG_STRING, arrayClassName)  // class names for the two Object types
-                        : List.of(arrayClassName),  // class name for the one Object type
-                null  // no stack class names
-        ));
 
         // Loop condition: if (i >= length) goto loopEnd
         code.iload(3)                   // load i
@@ -414,7 +389,6 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         code.aload(4)                   // load e
                 .invokevirtual(getValueRef); // e.getValue()
 
-        int continueTarget; // save for later use in loopEnd frame calculation
         if (enumInfo.isStringEnum) {
             // String comparison: if (e.getValue().equals(value))
             int equalsRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z);
@@ -428,20 +402,8 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                     .areturn();             // return e
 
             // Patch continue jump
-            continueTarget = code.getOffset();
+            int continueTarget = code.getOffset();
             code.patchShort(continueJump1, continueTarget - continueJump1 + 1);
-
-            // Add stack map frame at continue target (branch target)
-            // Locals: [String value, array, int length, int i, enum e]
-            // Stack: []
-            stackMapTable.add(new ClassWriter.StackMapEntry(
-                    continueTarget - loopStart - 1, // offset_delta
-                    255, // FULL_FRAME
-                    List.of(7, 7, 1, 1, 7), // [Object, Object, int, int, Object]
-                    List.of(), // empty stack
-                    List.of(ConstantJavaType.JAVA_LANG_STRING, arrayClassName, internalClassName), // class names for the three Object types
-                    null // no stack class names
-            ));
         } else {
             // int comparison: if (e.getValue() == value)
             code.iload(0)               // load value parameter
@@ -453,20 +415,8 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                     .areturn();             // return e
 
             // Patch continue jump
-            continueTarget = code.getOffset();
+            int continueTarget = code.getOffset();
             code.patchShort(continueJump2, continueTarget - continueJump2 + 1);
-
-            // Add stack map frame at continue target (branch target)
-            // Locals: [int value, array, int length, int i, enum e]
-            // Stack: []
-            stackMapTable.add(new ClassWriter.StackMapEntry(
-                    continueTarget - loopStart - 1, // offset_delta
-                    255, // FULL_FRAME
-                    List.of(1, 7, 1, 1, 7), // [int, Object, int, int, Object]
-                    List.of(), // empty stack
-                    List.of(arrayClassName, internalClassName), // class names for the two Object types
-                    null // no stack class names
-            ));
         }
 
         // i++
@@ -476,26 +426,6 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         // Loop end
         int loopEnd = code.getOffset();
         code.patchShort(loopEndJump, loopEnd - loopEndJump + 1);
-
-        // Add stack map frame at loop end (branch target)
-        // Frame type: 255 = FULL_FRAME
-        // Locals: [value, array, int length, int i]
-        // Stack: []
-        // offset_delta = loopEnd - continueTarget - 1
-        stackMapTable.add(new ClassWriter.StackMapEntry(
-                loopEnd - continueTarget - 1, // offset_delta from previous frame
-                255, // FULL_FRAME
-                enumInfo.isStringEnum
-                        // [Object (String), Object (array), int, int]
-                        ? List.of(7, 7, 1, 1)
-                        // [int, Object (array), int, int]
-                        : List.of(1, 7, 1, 1),
-                List.of(), // empty stack
-                enumInfo.isStringEnum
-                        ? List.of(ConstantJavaType.JAVA_LANG_STRING, arrayClassName)  // class names for the two Object types
-                        : List.of(arrayClassName),  // class name for the one Object type
-                null  // no stack class names
-        ));
 
         // throw new IllegalArgumentException("Invalid value: " + value)
         code.newInstance(exceptionClassRef) // new IllegalArgumentException
@@ -526,23 +456,22 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                 .invokespecial(exceptionCtorRef) // call exception constructor
                 .athrow();                  // throw exception
 
-        classWriter.addMethod(
+        MethodGenerationUtils.addMethod(
+                compiler,
+                classWriter,
+                code,
                 0x0001 | 0x0008, // ACC_PUBLIC | ACC_STATIC
                 "fromValue",
                 methodDescriptor,
-                code.toByteArray(),
-                5, // max stack
-                5, // max locals (value, arr, length, i, e)
-                null, // line number table
-                null, // local variable table
-                stackMapTable // stack map table
-        );
+                enumDecl,
+                null);
     }
 
     private void generateGetValueMethod(
             ClassWriter classWriter,
             String internalClassName,
-            boolean isStringEnum) {
+            boolean isStringEnum,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: public <type> getValue()
         String valueFieldDescriptor = isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
@@ -559,20 +488,15 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
             code.ireturn();             // return int
         }
 
-        classWriter.addMethod(
-                0x0001, // ACC_PUBLIC
-                ConstantJavaMethod.METHOD_GET_VALUE,
-                methodDescriptor,
-                code.toByteArray(),
-                1, // max stack
-                1  // max locals (this)
-        );
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                0x0001, ConstantJavaMethod.METHOD_GET_VALUE, methodDescriptor, enumDecl, null);
     }
 
     private void generateStaticInitializer(
             ClassWriter classWriter,
             String internalClassName,
-            EnumInfo enumInfo) {
+            EnumInfo enumInfo,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: static { ... }
         CodeBuilder code = new CodeBuilder();
@@ -667,21 +591,15 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         // - Constructor call: newInstance + dup + name + ordinal + value = 5
         // - Array creation and filling: max(arraySize + 2, 3)
         // Total max stack needed
-        int maxStack = Math.max(5, Math.max(arraySize + 2, 3));
 
-        classWriter.addMethod(
-                0x0008, // ACC_STATIC
-                "<clinit>",
-                ConstantJavaDescriptor.__V,
-                code.toByteArray(),
-                maxStack,
-                0  // max locals (static method)
-        );
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                0x0008, "<clinit>", ConstantJavaDescriptor.__V, enumDecl, null);
     }
 
     private void generateValueOfMethod(
             ClassWriter classWriter,
-            String internalClassName) {
+            String internalClassName,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: public static EnumType valueOf(String name)
         int enumClassRef = cp.addClass(internalClassName);
@@ -698,19 +616,14 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                 .checkcast(enumClassRef)    // cast to EnumType
                 .areturn();                 // return value
 
-        classWriter.addMethod(
-                0x0001 | 0x0008, // ACC_PUBLIC | ACC_STATIC
-                ConstantJavaMethod.METHOD_VALUE_OF,
-                "(Ljava/lang/String;)" + enumDescriptor,
-                code.toByteArray(),
-                2, // max stack
-                1  // max locals (name parameter)
-        );
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                0x0001 | 0x0008, ConstantJavaMethod.METHOD_VALUE_OF, "(Ljava/lang/String;)" + enumDescriptor, enumDecl, null);
     }
 
     private void generateValuesMethod(
             ClassWriter classWriter,
-            String internalClassName) {
+            String internalClassName,
+            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         // Generate: public static EnumType[] values()
         String arrayDescriptor = "[L" + internalClassName + ";";
@@ -723,14 +636,8 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
                 .checkcast(cp.addClass("[L" + internalClassName + ";")) // cast to EnumType[]
                 .areturn();                 // return array
 
-        classWriter.addMethod(
-                0x0001 | 0x0008, // ACC_PUBLIC | ACC_STATIC
-                "values",
-                "()" + arrayDescriptor,
-                code.toByteArray(),
-                2, // max stack
-                0  // max locals
-        );
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                0x0001 | 0x0008, "values", "()" + arrayDescriptor, enumDecl, null);
     }
 
     private int parseIntValue(Swc4jAstNumber numLit) throws Swc4jByteCodeCompilerException {

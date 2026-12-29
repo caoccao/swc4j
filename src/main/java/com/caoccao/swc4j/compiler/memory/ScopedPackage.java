@@ -47,6 +47,15 @@ public final class ScopedPackage {
     }
 
     /**
+     * Enter a package by its full name.
+     *
+     * @param packageName the full name of the package
+     */
+    public void enterPackage(String packageName) {
+        packageStack.push(packageName);
+    }
+
+    /**
      * Enters a new package scope by appending to the current package.
      *
      * @param namespaceName the namespace name to append

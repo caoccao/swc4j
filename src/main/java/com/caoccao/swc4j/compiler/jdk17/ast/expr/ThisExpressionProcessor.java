@@ -22,6 +22,7 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -43,7 +44,6 @@ public final class ThisExpressionProcessor extends BaseAstProcessor<Swc4jAstThis
             ClassWriter classWriter,
             Swc4jAstThisExpr thisExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        // 'this' reference is always stored in local variable slot 0 for instance methods
-        code.aload(0);
+        ThisUtils.loadThis(compiler, code, classWriter);
     }
 }

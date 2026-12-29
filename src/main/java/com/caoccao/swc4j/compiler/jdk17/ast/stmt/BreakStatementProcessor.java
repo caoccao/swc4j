@@ -16,19 +16,15 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBreakStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ControlFlowUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.UsingResourceUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.LoopLabelInfo;
-import com.caoccao.swc4j.compiler.memory.UsingResourceInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -75,60 +71,26 @@ public final class BreakStatementProcessor extends BaseAstProcessor<Swc4jAstBrea
             Swc4jAstBreakStmt breakStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CompilationContext context = compiler.getMemory().getCompilationContext();
-
-        LoopLabelInfo breakLabel;
-
-        // Check if this is a labeled break
+        LoopLabelInfo label;
         if (breakStmt.getLabel().isPresent()) {
-            // Labeled break - search for the labeled loop
             String labelName = breakStmt.getLabel().get().getSym();
-            breakLabel = context.getLabeledBreakLabel(labelName);
-
-            if (breakLabel == null) {
+            label = context.getLabeledBreakLabel(labelName);
+            if (label == null) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), breakStmt,
                         "Label '" + labelName + "' not found for break statement");
             }
         } else {
-            // Unlabeled break - use innermost loop
-            breakLabel = context.getCurrentBreakLabel();
-
-            if (breakLabel == null) {
+            label = context.getCurrentBreakLabel();
+            if (label == null) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), breakStmt,
                         "Break statement outside of loop or switch");
             }
         }
-
-        // Execute pending finally blocks before break (excluding those already being executed inline)
-        var pendingFinallyBlocks = context.getPendingFinallyBlocksExcludingInline();
-        for (Swc4jAstBlockStmt finallyBlock : pendingFinallyBlocks) {
-            // Check if this is a using resource sentinel
-            UsingResourceInfo usingInfo = context.getUsingResourceInfo(finallyBlock);
-            if (usingInfo != null) {
-                UsingResourceUtils.generateInlineClose(
-                        code, classWriter, usingInfo.resourceSlot());
-                continue;
-            }
-            context.markFinallyBlockAsInlineExecuting(finallyBlock);
-            try {
-                for (ISwc4jAstStmt stmt : finallyBlock.getStmts()) {
-                    compiler.getStatementProcessor().generate(code, classWriter, stmt, returnTypeInfo);
-                    // If finally has its own terminal statement, it takes precedence
-                    if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                        return; // Finally's return/throw supersedes the break
-                    }
-                }
-            } finally {
-                context.unmarkFinallyBlockAsInlineExecuting(finallyBlock);
-            }
-        }
-
-        // Generate goto_w with placeholder (will be patched later)
-        code.goto_w(0);
-
-        // Store position for patching when target is determined
-        int gotoOffsetPos = code.getCurrentOffset() - 4;
-        int gotoOpcodePos = code.getCurrentOffset() - 5;
-        breakLabel.addPatchPosition(gotoOffsetPos, gotoOpcodePos);
+        // Only the protected regions inside of the target are left
+        CleanupUtils.generateExit(compiler, code, classWriter, label.getCleanupDepth(), returnTypeInfo, () -> {
+            int gotoPc = code.getCurrentOffset();
+            code.goto_w(0);
+            label.addPatchPosition(gotoPc + 1, gotoPc);
+        });
     }
-
 }

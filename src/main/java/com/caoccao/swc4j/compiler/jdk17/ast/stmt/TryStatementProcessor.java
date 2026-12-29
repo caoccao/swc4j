@@ -14,12 +14,11 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstObjectPatProp;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstCatchClause;
 import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPatProp;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
@@ -35,14 +34,21 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaField;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ControlFlowUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
+import com.caoccao.swc4j.compiler.memory.CleanupScope;
+import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Generator for try-catch-finally statements.
@@ -71,23 +77,6 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
         super(compiler);
     }
 
-    private boolean blockEndsWithTerminal(Swc4jAstBlockStmt block) {
-        var stmts = block.getStmts();
-        if (stmts.isEmpty()) {
-            return false;
-        }
-        return ControlFlowUtils.isTerminalStatement(stmts.get(stmts.size() - 1));
-    }
-
-    private boolean containsTerminalStatement(List<ISwc4jAstStmt> stmts) {
-        for (ISwc4jAstStmt stmt : stmts) {
-            if (ControlFlowUtils.isTerminalStatement(stmt)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /**
      * Generate bytecode for a try statement.
      *
@@ -103,122 +92,168 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
             ClassWriter classWriter,
             Swc4jAstTryStmt tryStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-
-        boolean hasCatch = tryStmt.getHandler().isPresent();
-        boolean hasFinally = tryStmt.getFinalizer().isPresent();
-
-        if (!hasCatch && !hasFinally) {
+        Optional<Swc4jAstCatchClause> catchClause = tryStmt.getHandler();
+        Optional<Swc4jAstBlockStmt> finallyBlock = tryStmt.getFinalizer();
+        if (catchClause.isEmpty() && finallyBlock.isEmpty()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), tryStmt,
                     "Try statement must have at least a catch or finally block");
         }
-
-        // Check if all blocks are empty - in that case, skip the entire try-catch-finally
-        // as it's a no-op but would generate invalid bytecode
-        boolean tryEmpty = tryStmt.getBlock().getStmts().isEmpty();
-        boolean catchEmpty = !hasCatch || tryStmt.getHandler().get().getBody().getStmts().isEmpty();
-        boolean finallyEmpty = !hasFinally || tryStmt.getFinalizer().get().getStmts().isEmpty();
-
-        if (tryEmpty && catchEmpty && finallyEmpty) {
-            // All blocks are empty, nothing to generate
-            return;
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        CleanupScope finallyScope = finallyBlock.map(block -> context.createCleanupScope(block, null)).orElse(null);
+        // An exit from the try block must not be protected by the catch clause while it runs the outer cleanup
+        CleanupScope catchScope = catchClause.map(clause -> context.createCleanupScope(null, null)).orElse(null);
+        int tryStartPc = code.getCurrentOffset();
+        if (finallyScope != null) {
+            context.pushCleanupScope(finallyScope);
         }
+        if (catchScope != null) {
+            context.pushCleanupScope(catchScope);
+        }
+        compiler.getStatementProcessor().generate(code, classWriter, tryStmt.getBlock(), returnTypeInfo);
+        int tryEndPc = code.getCurrentOffset();
+        if (catchScope != null) {
+            context.popCleanupScope();
+        }
+        if (finallyScope != null) {
+            context.popCleanupScope();
+        }
+        List<Integer> endBranches = new ArrayList<>();
+        generateNormalExit(code, classWriter, finallyBlock, returnTypeInfo, endBranches);
+        int catchStartPc = code.getCurrentOffset();
+        int catchEndPc = catchStartPc;
+        // Without a protected instruction there is no exception to handle
+        if (catchScope != null && !catchScope.getProtectedRanges(tryStartPc, tryEndPc).isEmpty()) {
+            if (finallyScope != null) {
+                context.pushCleanupScope(finallyScope);
+            }
+            String catchType = generateCatchClause(code, classWriter, catchClause.get(), returnTypeInfo);
+            if (finallyScope != null) {
+                context.popCleanupScope();
+            }
+            catchEndPc = code.getCurrentOffset();
+            CleanupUtils.addExceptionHandlers(code, catchScope, tryStartPc, tryEndPc, catchStartPc,
+                    classWriter.getConstantPool().addClass(TypeConversionUtils.descriptorToInternalName(catchType)));
+            generateNormalExit(code, classWriter, finallyBlock, returnTypeInfo, endBranches);
+        }
+        if (finallyScope != null && !(finallyScope.getProtectedRanges(tryStartPc, tryEndPc).isEmpty()
+                && finallyScope.getProtectedRanges(catchStartPc, catchEndPc).isEmpty())) {
+            // An exception from the try block or from the catch clause runs the finally block and continues
+            int handlerPc = code.getCurrentOffset();
+            code.beginHandler(ConstantJavaType.LJAVA_LANG_THROWABLE);
+            int exceptionSlot = context.getLocalVariableTable().allocateTemporary(ConstantJavaType.LJAVA_LANG_THROWABLE);
+            code.astore(exceptionSlot);
+            compiler.getStatementProcessor().generate(code, classWriter, finallyBlock.get(), returnTypeInfo);
+            if (code.isReachable()) {
+                code.aload(exceptionSlot);
+                code.athrow();
+            }
+            CleanupUtils.addExceptionHandlers(code, finallyScope, tryStartPc, tryEndPc, handlerPc, 0);
+            CleanupUtils.addExceptionHandlers(code, finallyScope, catchStartPc, catchEndPc, handlerPc, 0);
+        }
+        CodeGeneratorUtils.patchBranches(code, endBranches);
+    }
 
-        if (hasCatch && hasFinally) {
-            generateTryCatchFinally(code, classWriter, tryStmt, returnTypeInfo);
-        } else if (hasCatch) {
-            generateTryCatch(code, classWriter, tryStmt, returnTypeInfo);
+    private String generateCatchClause(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstCatchClause catchClause,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        String catchType = ConstantJavaType.LJAVA_LANG_THROWABLE;
+        ISwc4jAstPat param = catchClause.getParam().orElse(null);
+        localVariableTable.enterScope();
+        if (param instanceof Swc4jAstBindingIdent bindingIdent) {
+            if (bindingIdent.getTypeAnn().isPresent()) {
+                catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(bindingIdent.getTypeAnn().get().getTypeAnn());
+            }
+            code.beginHandler(catchType);
+            LocalVariable localVariable = localVariableTable.enterDeclaration(bindingIdent);
+            if (localVariable == null) {
+                localVariable = compiler.getVariableAnalyzer().declareVariable(bindingIdent, catchType, true);
+            }
+            VariableUtils.storeInitialValue(code, classWriter, localVariable);
+        } else if (param instanceof Swc4jAstObjectPat objectPat) {
+            // Object destructuring: catch ({message, stack})
+            if (objectPat.getTypeAnn().isPresent()) {
+                catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(objectPat.getTypeAnn().get().getTypeAnn());
+            }
+            code.beginHandler(catchType);
+            int exceptionSlot = localVariableTable.allocateTemporary(catchType);
+            code.astore(exceptionSlot);
+            generateCatchDestructuring(code, classWriter, objectPat, exceptionSlot);
         } else {
-            generateTryFinally(code, classWriter, tryStmt, returnTypeInfo);
+            code.beginHandler(catchType);
+            code.pop();
         }
+        compiler.getStatementProcessor().generate(code, classWriter, catchClause.getBody(), returnTypeInfo);
+        localVariableTable.exitScope();
+        return catchType;
     }
 
     private void generateCatchDestructuring(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstObjectPat objectPat,
-            int exceptionSlot,
-            String exceptionType) throws Swc4jByteCodeCompilerException {
-        var context = compiler.getMemory().getCompilationContext();
-
-        // Determine the exception class for method refs (remove L and ; from descriptor)
-        String exceptionClassName = TypeConversionUtils.descriptorToInternalName(exceptionType);
-
+            int exceptionSlot) throws Swc4jByteCodeCompilerException {
         for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
-            if (prop instanceof Swc4jAstAssignPatProp assignProp) {
+            String propertyName;
+            ISwc4jAstPat pat;
+            Optional<ISwc4jAstExpr> defaultExpr = Optional.empty();
+            if (prop instanceof Swc4jAstAssignPatProp assignPatProp) {
                 // Shorthand property: { message } or { message = "default" }
-                String varName = assignProp.getKey().getId().getSym();
-                String propertyName = varName;
-
-                // Get the variable type for this property
-                String varType = getPropertyType(propertyName);
-
-                // Allocate variable if not already allocated
-                LocalVariable variable = context.getLocalVariableTable().getVariable(varName);
-                if (variable == null) {
-                    context.getLocalVariableTable().allocateVariable(varName, varType);
-                    variable = context.getLocalVariableTable().getVariable(varName);
-                }
-
-                // Register inferred type so the type resolver can use it
-                context.getInferredTypes().put(varName, varType);
-
-                // Generate code to extract the property
-                generatePropertyExtraction(code, classWriter, exceptionSlot, propertyName, variable);
-
-                // Handle default value if present
-                if (assignProp.getValue().isPresent()) {
-                    handleDefaultValue(code, classWriter, assignProp, variable);
-                }
-
-            } else if (prop instanceof Swc4jAstKeyValuePatProp keyValueProp) {
+                pat = assignPatProp.getKey();
+                propertyName = assignPatProp.getKey().getId().getSym();
+                defaultExpr = assignPatProp.getValue();
+            } else if (prop instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
                 // Renamed property: { message: msg }
-                String propertyName = AstUtils.extractPropertyName(keyValueProp.getKey());
-                ISwc4jAstPat valuePat = keyValueProp.getValue();
-
-                if (valuePat instanceof Swc4jAstBindingIdent bindingIdent) {
-                    String varName = bindingIdent.getId().getSym();
-
-                    // Get the variable type for this property
-                    String varType = getPropertyType(propertyName);
-
-                    // Allocate variable if not already allocated
-                    LocalVariable variable = context.getLocalVariableTable().getVariable(varName);
-                    if (variable == null) {
-                        context.getLocalVariableTable().allocateVariable(varName, varType);
-                        variable = context.getLocalVariableTable().getVariable(varName);
-                    }
-
-                    // Register inferred type so the type resolver can use it
-                    context.getInferredTypes().put(varName, varType);
-
-                    // Generate code to extract the property
-                    generatePropertyExtraction(code, classWriter, exceptionSlot, propertyName, variable);
-                } else {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), keyValueProp,
-                            "Unsupported value pattern type in catch destructuring: " + valuePat.getClass().getName());
-                }
+                pat = keyValuePatProp.getValue();
+                propertyName = AstUtils.extractPropertyName(keyValuePatProp.getKey());
             } else {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
                         "Unsupported property type in catch destructuring: " + prop.getClass().getName());
             }
+            if (!(pat instanceof Swc4jAstBindingIdent bindingIdent)) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
+                        "Unsupported value pattern type in catch destructuring: " + pat.getClass().getName());
+            }
+            String type = getPropertyType(propertyName);
+            generatePropertyExtraction(code, classWriter, prop, exceptionSlot, propertyName);
+            if (defaultExpr.isPresent()) {
+                code.dup();
+                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                code.ifnonnull(0);
+                code.pop();
+                compiler.getExpressionProcessor().generateValue(code, classWriter, defaultExpr.get(), type);
+                CodeGeneratorUtils.patchBranches(code, presentBranches);
+            }
+            VariableUtils.storeInitialValue(code, classWriter,
+                    compiler.getVariableAnalyzer().declareVariable(bindingIdent, type, true));
         }
     }
 
-    private void generateFinallyBlock(
+    /**
+     * Run the finally block after a block that ends normally and leave the statement.
+     */
+    private void generateNormalExit(
             CodeBuilder code,
             ClassWriter classWriter,
-            Swc4jAstBlockStmt finallyBlock,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        compiler.getStatementProcessor().generate(code, classWriter, finallyBlock.getStmts(), returnTypeInfo);
+            Optional<Swc4jAstBlockStmt> finallyBlock,
+            ReturnTypeInfo returnTypeInfo,
+            List<Integer> endBranches) throws Swc4jByteCodeCompilerException {
+        if (code.isReachable()) {
+            if (finallyBlock.isPresent()) {
+                compiler.getStatementProcessor().generate(code, classWriter, finallyBlock.get(), returnTypeInfo);
+            }
+            endBranches.addAll(CodeGeneratorUtils.generateGoto(code));
+        }
     }
 
     private void generatePropertyExtraction(
             CodeBuilder code,
             ClassWriter classWriter,
+            ISwc4jAstObjectPatProp prop,
             int exceptionSlot,
-            String propertyName,
-            LocalVariable variable) throws Swc4jByteCodeCompilerException {
+            String propertyName) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         switch (propertyName) {
             case ConstantJavaField.PROPERTY_MESSAGE -> {
@@ -226,7 +261,6 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
                 code.aload(exceptionSlot);
                 int getMessageRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_THROWABLE, ConstantJavaMethod.METHOD_GET_MESSAGE, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
                 code.invokevirtual(getMessageRef);
-                code.astore(variable.index());
             }
             case ConstantJavaField.PROPERTY_STACK -> {
                 // Arrays.toString(exception.getStackTrace()) -> String
@@ -237,14 +271,12 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
                 int arraysToStringRef = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYS, ConstantJavaMethod.METHOD_TO_STRING,
                         ConstantJavaDescriptor.ARRAY_LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
                 code.invokestatic(arraysToStringRef);
-                code.astore(variable.index());
             }
             case ConstantJavaField.PROPERTY_CAUSE -> {
                 // exception.getCause() -> Throwable
                 code.aload(exceptionSlot);
                 int getCauseRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_THROWABLE, ConstantJavaMethod.METHOD_GET_CAUSE, ConstantJavaDescriptor.__LJAVA_LANG_THROWABLE);
                 code.invokevirtual(getCauseRef);
-                code.astore(variable.index());
             }
             case ConstantJavaField.PROPERTY_NAME -> {
                 // For JsError types, use getName(); for others, use class simple name
@@ -254,409 +286,22 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
                 // Check if exception instanceof JsError
                 code.aload(exceptionSlot);
                 code.instanceof_(jsErrorClass);
-                code.ifeq(0); // Jump to else if not JsError
-                int elseJumpPos = code.getCurrentOffset() - 2;
-                int elseJumpOpcodePos = code.getCurrentOffset() - 3;
-
-                // True branch: cast to JsError and call getName()
+                List<Integer> otherBranches = List.of(code.getCurrentOffset());
+                code.ifeq(0);
                 code.aload(exceptionSlot);
                 code.checkcast(jsErrorClass);
-                int getNameRef = cp.addMethodRef(ConstantJavaType.COM_CAOCCAO_SWC4J_EXCEPTIONS_JS_ERROR, ConstantJavaMethod.METHOD_GET_NAME,
-                        ConstantJavaDescriptor.__LJAVA_LANG_STRING);
-                code.invokevirtual(getNameRef);
-                code.astore(variable.index());
-                code.gotoLabel(0); // Jump to end
-                int endJumpPos = code.getCurrentOffset() - 2;
-                int endJumpOpcodePos = code.getCurrentOffset() - 3;
-
-                // Else branch: use getClass().getSimpleName()
-                int elseLabel = code.getCurrentOffset();
-                code.patchShort(elseJumpPos, elseLabel - elseJumpOpcodePos);
+                code.invokevirtual(cp.addMethodRef(ConstantJavaType.COM_CAOCCAO_SWC4J_EXCEPTIONS_JS_ERROR, ConstantJavaMethod.METHOD_GET_NAME,
+                        ConstantJavaDescriptor.__LJAVA_LANG_STRING));
+                List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+                CodeGeneratorUtils.patchBranches(code, otherBranches);
                 code.aload(exceptionSlot);
-                int getClassRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_OBJECT, ConstantJavaMethod.METHOD_GET_CLASS, ConstantJavaDescriptor.__LJAVA_LANG_CLASS);
-                code.invokevirtual(getClassRef);
-                int getSimpleNameRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_CLASS, ConstantJavaMethod.METHOD_GET_SIMPLE_NAME, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
-                code.invokevirtual(getSimpleNameRef);
-                code.astore(variable.index());
-
-                // End label - patch the goto from true branch
-                int endLabel = code.getCurrentOffset();
-                code.patchShort(endJumpPos, endLabel - endJumpOpcodePos);
+                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_OBJECT, ConstantJavaMethod.METHOD_GET_CLASS, ConstantJavaDescriptor.__LJAVA_LANG_CLASS));
+                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_CLASS, ConstantJavaMethod.METHOD_GET_SIMPLE_NAME, ConstantJavaDescriptor.__LJAVA_LANG_STRING));
+                CodeGeneratorUtils.patchBranches(code, endBranches);
             }
-            default -> throw new Swc4jByteCodeCompilerException(getSourceCode(), null,
+            default -> throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
                     "Unsupported property in catch destructuring: " + propertyName +
                             ". Supported properties: message, stack, cause, name");
-        }
-    }
-
-    private void generateTryCatch(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstTryStmt tryStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-
-        // Record try block start
-        int tryStartPc = code.getCurrentOffset();
-
-        // Generate try block
-        Swc4jAstBlockStmt tryBlock = tryStmt.getBlock();
-        compiler.getStatementProcessor().generate(code, classWriter, tryBlock.getStmts(), returnTypeInfo);
-        boolean tryEndsWithTerminal = containsTerminalStatement(tryBlock.getStmts());
-
-        // Record try block end (before goto)
-        int tryEndPc = code.getCurrentOffset();
-
-        // Normal exit: skip catch block (only if try doesn't end with terminal statement)
-        int gotoOffsetPos = -1;
-        int gotoOpcodePos = -1;
-        if (!tryEndsWithTerminal) {
-            code.gotoLabel(0); // Placeholder
-            gotoOffsetPos = code.getCurrentOffset() - 2;
-            gotoOpcodePos = code.getCurrentOffset() - 3;
-        }
-
-        // Generate catch block
-        int catchStartPc = code.getCurrentOffset();
-
-        Swc4jAstCatchClause catchClause = tryStmt.getHandler().get();
-
-        // Store exception in local variable if catch has a parameter
-        String catchType = ConstantJavaType.LJAVA_LANG_THROWABLE;  // Default to Throwable
-        var context = compiler.getMemory().getCompilationContext();
-        if (catchClause.getParam().isPresent()) {
-            ISwc4jAstPat param = catchClause.getParam().get();
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                String varName = bindingIdent.getId().getSym();
-                String varType = ConstantJavaType.LJAVA_LANG_THROWABLE;
-
-                // Check if variable type annotation exists
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    var typeAnn = bindingIdent.getTypeAnn().get();
-                    varType = compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.getTypeAnn());
-                    catchType = varType;  // Use annotated type for exception table
-                }
-
-                // Get the exception variable (already pre-allocated by VariableAnalyzer)
-                LocalVariable exceptionVar = context.getLocalVariableTable().getVariable(varName);
-                if (exceptionVar == null) {
-                    // Fallback: allocate if not pre-allocated
-                    context.getLocalVariableTable().allocateVariable(varName, varType);
-                    exceptionVar = context.getLocalVariableTable().getVariable(varName);
-                }
-
-                // Store exception
-                code.astore(exceptionVar.index());
-            } else if (param instanceof Swc4jAstObjectPat objectPat) {
-                // Object destructuring: catch ({message, stack})
-                // Check for type annotation to determine catch type
-                if (objectPat.getTypeAnn().isPresent()) {
-                    var typeAnn = objectPat.getTypeAnn().get();
-                    catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.getTypeAnn());
-                }
-
-                // Store exception in temporary variable for destructuring
-                String tempName = ConstantJavaField.TEMP_VAR_CATCH_EXCEPTION + System.identityHashCode(catchClause);
-                context.getLocalVariableTable().allocateVariable(tempName, catchType);
-                LocalVariable tempVar = context.getLocalVariableTable().getVariable(tempName);
-                code.astore(tempVar.index());
-
-                // Generate destructuring code
-                generateCatchDestructuring(code, classWriter, objectPat, tempVar.index(), catchType);
-            } else {
-                // Other pattern types - pop exception
-                code.pop();
-            }
-        } else {
-            // Catch without parameter (ES2019+) - discard exception
-            code.pop();
-        }
-
-        // Generate catch body
-        Swc4jAstBlockStmt catchBody = catchClause.getBody();
-        compiler.getStatementProcessor().generate(code, classWriter, catchBody.getStmts(), returnTypeInfo);
-
-        // Mark end of catch-try
-        int afterCatchPc = code.getCurrentOffset();
-
-        // Patch goto offset (only if goto was generated)
-        if (gotoOffsetPos != -1) {
-            int gotoOffset = afterCatchPc - gotoOpcodePos;
-            code.patchShort(gotoOffsetPos, gotoOffset);
-        }
-
-        // Add exception table entry - use the type from annotation if provided
-        // Only add if there's actual code to protect
-        if (tryStartPc < tryEndPc) {
-            String catchClassName = TypeConversionUtils.descriptorToInternalName(catchType);
-            int catchClassIndex = cp.addClass(catchClassName);
-            code.addExceptionHandler(tryStartPc, tryEndPc, catchStartPc, catchClassIndex);
-        }
-    }
-
-    private void generateTryCatchFinally(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstTryStmt tryStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-
-        // Get the finally block and check if it ends with terminal statement
-        Swc4jAstBlockStmt finalizerBlock = tryStmt.getFinalizer().get();
-        boolean finallyEndsWithTerminal = blockEndsWithTerminal(finalizerBlock);
-
-        // Push finally block onto context so return statements can find it
-        var context = compiler.getMemory().getCompilationContext();
-        context.pushFinallyBlock(finalizerBlock);
-
-        // Record try block start
-        int tryStartPc = code.getCurrentOffset();
-
-        // Generate try block
-        Swc4jAstBlockStmt tryBlock = tryStmt.getBlock();
-        compiler.getStatementProcessor().generate(code, classWriter, tryBlock.getStmts(), returnTypeInfo);
-        boolean tryEndsWithTerminal = containsTerminalStatement(tryBlock.getStmts());
-
-        // Record try block end
-        int tryEndPc = code.getCurrentOffset();
-
-        // Normal path: execute finally and continue (only if try doesn't end with terminal statement)
-        int goto1OffsetPos = -1;
-        int goto1OpcodePos = -1;
-        if (!tryEndsWithTerminal) {
-            generateFinallyBlock(code, classWriter, finalizerBlock, returnTypeInfo);
-
-            // Only need goto if finally doesn't end with terminal
-            if (!finallyEndsWithTerminal) {
-                code.gotoLabel(0); // Placeholder
-                goto1OffsetPos = code.getCurrentOffset() - 2;
-                goto1OpcodePos = code.getCurrentOffset() - 3;
-            }
-        }
-
-        // Generate catch block
-        int catchStartPc = code.getCurrentOffset();
-
-        Swc4jAstCatchClause catchClause = tryStmt.getHandler().get();
-
-        // Store exception in local variable if catch has a parameter
-        String catchType = ConstantJavaType.LJAVA_LANG_THROWABLE;  // Default to Throwable
-        if (catchClause.getParam().isPresent()) {
-            ISwc4jAstPat param = catchClause.getParam().get();
-            if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-                String varName = bindingIdent.getId().getSym();
-                String varType = ConstantJavaType.LJAVA_LANG_THROWABLE;
-
-                // Check if variable type annotation exists
-                if (bindingIdent.getTypeAnn().isPresent()) {
-                    var typeAnn = bindingIdent.getTypeAnn().get();
-                    varType = compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.getTypeAnn());
-                    catchType = varType;  // Use annotated type for exception table
-                }
-
-                // Get the exception variable (already pre-allocated by VariableAnalyzer)
-                LocalVariable exceptionVar = context.getLocalVariableTable().getVariable(varName);
-                if (exceptionVar == null) {
-                    // Fallback: allocate if not pre-allocated
-                    context.getLocalVariableTable().allocateVariable(varName, varType);
-                    exceptionVar = context.getLocalVariableTable().getVariable(varName);
-                }
-
-                // Store exception
-                code.astore(exceptionVar.index());
-            } else if (param instanceof Swc4jAstObjectPat objectPat) {
-                // Object destructuring: catch ({message, stack})
-                // Check for type annotation to determine catch type
-                if (objectPat.getTypeAnn().isPresent()) {
-                    var typeAnn = objectPat.getTypeAnn().get();
-                    catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.getTypeAnn());
-                }
-
-                // Store exception in temporary variable for destructuring
-                String tempName = ConstantJavaField.TEMP_VAR_CATCH_EXCEPTION + System.identityHashCode(catchClause);
-                context.getLocalVariableTable().allocateVariable(tempName, catchType);
-                LocalVariable tempVar = context.getLocalVariableTable().getVariable(tempName);
-                code.astore(tempVar.index());
-
-                // Generate destructuring code
-                generateCatchDestructuring(code, classWriter, objectPat, tempVar.index(), catchType);
-            } else {
-                // Other pattern types - pop exception
-                code.pop();
-            }
-        } else {
-            // Catch without parameter (ES2019+) - discard exception
-            code.pop();
-        }
-
-        // Generate catch body
-        Swc4jAstBlockStmt catchBody = catchClause.getBody();
-        compiler.getStatementProcessor().generate(code, classWriter, catchBody.getStmts(), returnTypeInfo);
-        boolean catchEndsWithTerminal = containsTerminalStatement(catchBody.getStmts());
-
-        // Pop finally block from context (the try and catch block code has been generated)
-        context.popFinallyBlock();
-
-        // Record catch block end
-        int catchEndPc = code.getCurrentOffset();
-
-        // After catch: execute finally and continue (only if catch doesn't end with terminal statement)
-        int goto2OffsetPos = -1;
-        int goto2OpcodePos = -1;
-        if (!catchEndsWithTerminal) {
-            generateFinallyBlock(code, classWriter, finalizerBlock, returnTypeInfo);
-
-            // Only need goto if finally doesn't end with terminal
-            if (!finallyEndsWithTerminal) {
-                code.gotoLabel(0); // Placeholder
-                goto2OffsetPos = code.getCurrentOffset() - 2;
-                goto2OpcodePos = code.getCurrentOffset() - 3;
-            }
-        }
-
-        // Finally handler: catches exceptions from both try and catch
-        int finallyHandlerPc = code.getCurrentOffset();
-
-        // Allocate temp slot for exception (only if we might rethrow)
-        LocalVariable tempException = null;
-        if (!finallyEndsWithTerminal) {
-            String tempName = ConstantJavaField.TEMP_VAR_FINALLY_EXCEPTION + System.identityHashCode(tryStmt);
-            context.getLocalVariableTable().allocateVariable(tempName, ConstantJavaType.LJAVA_LANG_THROWABLE);
-            tempException = context.getLocalVariableTable().getVariable(tempName);
-
-            // Store exception
-            code.astore(tempException.index());
-        } else {
-            // Finally will throw, so we don't need the caught exception
-            // But we still need to pop it from the stack
-            code.pop();
-        }
-
-        // Execute finally
-        generateFinallyBlock(code, classWriter, finalizerBlock, returnTypeInfo);
-
-        // Re-throw exception (only if finally doesn't end with terminal)
-        if (!finallyEndsWithTerminal) {
-            code.aload(tempException.index());
-            code.athrow();
-        }
-
-        // Mark end
-        int afterAllPc = code.getCurrentOffset();
-
-        // Patch goto offsets (only if they were generated)
-        if (goto1OffsetPos != -1) {
-            int goto1Offset = afterAllPc - goto1OpcodePos;
-            code.patchShort(goto1OffsetPos, goto1Offset);
-        }
-
-        if (goto2OffsetPos != -1) {
-            int goto2Offset = afterAllPc - goto2OpcodePos;
-            code.patchShort(goto2OffsetPos, goto2Offset);
-        }
-
-        // Add exception table entries (order matters - first match wins)
-        // Only add entries if there's actually code to protect
-        if (tryStartPc < tryEndPc) {
-            // Catch specified type in the try block
-            String catchClassName = TypeConversionUtils.descriptorToInternalName(catchType);
-            int catchClassIndex = cp.addClass(catchClassName);
-            code.addExceptionHandler(tryStartPc, tryEndPc, catchStartPc, catchClassIndex);
-        }
-        // The finally handler catches any exception (type 0) thrown by the try block or by the
-        // catch block. It must not cover the normal path copy of the finally block that sits
-        // between them, otherwise a finally block that throws would run twice.
-        if (tryStartPc < tryEndPc) {
-            code.addExceptionHandler(tryStartPc, tryEndPc, finallyHandlerPc, 0);
-        }
-        if (catchStartPc < catchEndPc) {
-            code.addExceptionHandler(catchStartPc, catchEndPc, finallyHandlerPc, 0);
-        }
-    }
-
-    private void generateTryFinally(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstTryStmt tryStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-
-        // Get the finally block
-        Swc4jAstBlockStmt finalizerBlock = tryStmt.getFinalizer().get();
-        boolean finallyEndsWithTerminal = blockEndsWithTerminal(finalizerBlock);
-
-        // Push finally block onto context so return statements can find it
-        var context = compiler.getMemory().getCompilationContext();
-        context.pushFinallyBlock(finalizerBlock);
-
-        // Record try block start
-        int tryStartPc = code.getCurrentOffset();
-
-        // Generate try block
-        Swc4jAstBlockStmt tryBlock = tryStmt.getBlock();
-        compiler.getStatementProcessor().generate(code, classWriter, tryBlock.getStmts(), returnTypeInfo);
-        boolean tryEndsWithTerminal = containsTerminalStatement(tryBlock.getStmts());
-
-        // Pop finally block from context (the try block code has been generated)
-        context.popFinallyBlock();
-
-        // Record try block end (before normal path finally)
-        int tryEndPc = code.getCurrentOffset();
-
-        // Normal path: execute finally and continue (only if try doesn't end with terminal statement)
-        // Note: Return statements inside try blocks handle their own finally execution
-        int gotoOffsetPos = -1;
-        int gotoOpcodePos = -1;
-        if (!tryEndsWithTerminal) {
-            generateFinallyBlock(code, classWriter, finalizerBlock, returnTypeInfo);
-
-            // Only need goto if finally doesn't end with terminal
-            if (!finallyEndsWithTerminal) {
-                code.gotoLabel(0); // Placeholder
-                gotoOffsetPos = code.getCurrentOffset() - 2;
-                gotoOpcodePos = code.getCurrentOffset() - 3;
-            }
-        }
-
-        // Exception path: catch any exception, execute finally, re-throw
-        int finallyHandlerPc = code.getCurrentOffset();
-
-        // Allocate temp slot for exception (only if we might rethrow)
-        LocalVariable tempException = null;
-        if (!finallyEndsWithTerminal) {
-            String tempName = ConstantJavaField.TEMP_VAR_FINALLY_EXCEPTION + System.identityHashCode(tryStmt);
-            context.getLocalVariableTable().allocateVariable(tempName, ConstantJavaType.LJAVA_LANG_THROWABLE);
-            tempException = context.getLocalVariableTable().getVariable(tempName);
-
-            // Store exception
-            code.astore(tempException.index());
-        } else {
-            // Finally will throw, so we don't need the caught exception
-            // But we still need to pop it from the stack
-            code.pop();
-        }
-
-        // Execute finally
-        generateFinallyBlock(code, classWriter, finalizerBlock, returnTypeInfo);
-
-        // Re-throw exception (only if finally doesn't end with terminal)
-        if (!finallyEndsWithTerminal) {
-            code.aload(tempException.index());
-            code.athrow();
-        }
-
-        // Mark end
-        int afterFinallyPc = code.getCurrentOffset();
-
-        // Patch goto offset (only if generated)
-        if (gotoOffsetPos != -1) {
-            int gotoOffset = afterFinallyPc - gotoOpcodePos;
-            code.patchShort(gotoOffsetPos, gotoOffset);
-        }
-
-        // Add exception table entry (catch_type=0 means catch all exceptions)
-        // Only add if there's actual code to protect
-        if (tryStartPc < tryEndPc) {
-            code.addExceptionHandler(tryStartPc, tryEndPc, finallyHandlerPc, 0);
         }
     }
 
@@ -668,26 +313,4 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
             default -> ConstantJavaType.LJAVA_LANG_OBJECT;
         };
     }
-
-    private void handleDefaultValue(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstAssignPatProp assignProp,
-            LocalVariable variable) throws Swc4jByteCodeCompilerException {
-        // Load the current value
-        code.aload(variable.index());
-        // If not null, skip the default value assignment
-        code.ifnonnull(0); // Placeholder
-        int skipDefaultPos = code.getCurrentOffset() - 2;
-
-        // Value is null, generate default value and store
-        compiler.getExpressionProcessor().generate(code, classWriter, assignProp.getValue().get(), null);
-        code.astore(variable.index());
-
-        // Patch the skip jump
-        int afterDefaultLabel = code.getCurrentOffset();
-        int skipOffset = afterDefaultLabel - (skipDefaultPos - 1);
-        code.patchShort(skipDefaultPos, (short) skipOffset);
-    }
-
 }

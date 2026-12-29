@@ -27,6 +27,10 @@ import java.util.Stack;
  */
 public final class ScopedTypeAliasRegistry {
     private final Stack<Map<String, String>> scopeStack;
+    /**
+     * The namespace that a name is looked up from.
+     */
+    private ScopedPackage scopedPackage;
 
     /**
      * Instantiates a new Scoped type alias registry.
@@ -118,14 +122,35 @@ public final class ScopedTypeAliasRegistry {
      * @return the resolved type, or null if not found
      */
     public String resolve(String alias) {
+        // The innermost namespace that has the name wins
+        String packageName = scopedPackage == null ? "" : scopedPackage.getCurrentPackage();
+        while (!packageName.isEmpty()) {
+            String type = resolveExact(packageName + "." + alias);
+            if (type != null) {
+                return type;
+            }
+            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
+        }
+        return resolveExact(alias);
+    }
+
+    private String resolveExact(String alias) {
         // Search from innermost to outermost scope
         for (int i = scopeStack.size() - 1; i >= 0; i--) {
-            Map<String, String> scope = scopeStack.get(i);
-            String type = scope.get(alias);
+            String type = scopeStack.get(i).get(alias);
             if (type != null) {
                 return type;
             }
         }
         return null;
+    }
+
+    /**
+     * Set the namespace that names are looked up from.
+     *
+     * @param scopedPackage the namespace
+     */
+    public void setScopedPackage(ScopedPackage scopedPackage) {
+        this.scopedPackage = scopedPackage;
     }
 }

@@ -27,12 +27,14 @@ import java.util.Optional;
  * @param descriptor  the JVM type descriptor (e.g., "I" for int, "Ljava/lang/String;" for String)
  * @param isStatic    whether the field is static
  * @param initializer optional initial value expression
+ * @param access      the access
  */
 public record FieldInfo(
         String name,
         String descriptor,
         boolean isStatic,
-        Optional<ISwc4jAstExpr> initializer
+        Optional<ISwc4jAstExpr> initializer,
+        MemberAccess access
 ) {
     /**
      * Constructs field info without template cache.
@@ -42,7 +44,7 @@ public record FieldInfo(
      * @param isStatic   whether the field is static
      */
     public FieldInfo(String name, String descriptor, boolean isStatic) {
-        this(name, descriptor, isStatic, Optional.empty());
+        this(name, descriptor, isStatic, Optional.empty(), MemberAccess.PUBLIC);
     }
 
     /**
@@ -52,6 +54,6 @@ public record FieldInfo(
      * @param descriptor the field type descriptor
      */
     public FieldInfo(String name, String descriptor) {
-        this(name, descriptor, false, Optional.empty());
+        this(name, descriptor, false, Optional.empty(), MemberAccess.PUBLIC);
     }
 }

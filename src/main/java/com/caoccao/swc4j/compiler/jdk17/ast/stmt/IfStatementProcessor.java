@@ -16,14 +16,17 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
-import com.caoccao.swc4j.ast.stmt.*;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Generator for if statements.
@@ -57,131 +60,22 @@ public final class IfStatementProcessor extends BaseAstProcessor<Swc4jAstIfStmt>
         super(compiler);
     }
 
-    /**
-     * Check if a statement ends with an unconditional control transfer (return, break, continue).
-     * These statements don't fall through to the next instruction.
-     *
-     * @param stmt the statement to check
-     * @return true if the statement ends with an unconditional control transfer
-     */
-    private boolean endsWithUnconditionalJump(ISwc4jAstStmt stmt) {
-        if (stmt instanceof Swc4jAstReturnStmt) {
-            return true;
-        }
-        if (stmt instanceof Swc4jAstBreakStmt) {
-            return true;
-        }
-        if (stmt instanceof Swc4jAstContinueStmt) {
-            return true;
-        }
-        if (stmt instanceof Swc4jAstBlockStmt blockStmt) {
-            var stmts = blockStmt.getStmts();
-            if (!stmts.isEmpty()) {
-                return endsWithUnconditionalJump(stmts.get(stmts.size() - 1));
-            }
-        }
-        if (stmt instanceof Swc4jAstIfStmt ifStmt) {
-            // If-else ends with unconditional jump only if BOTH branches end with unconditional jump
-            if (ifStmt.getAlt().isEmpty()) {
-                return false; // No else branch means fall-through is possible
-            }
-            return endsWithUnconditionalJump(ifStmt.getCons()) &&
-                    endsWithUnconditionalJump(ifStmt.getAlt().get());
-        }
-        return false;
-    }
-
-    /**
-     * Generate bytecode for an if statement.
-     *
-     * @param code           the code builder
-     * @param classWriter    the class writer
-     * @param ifStmt         the if statement AST node
-     * @param returnTypeInfo return type information for the enclosing method
-     * @throws Swc4jByteCodeCompilerException if code generation fails
-     */
     @Override
     public void generate(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstIfStmt ifStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        // Evaluate the test condition
-        compiler.getExpressionProcessor().generate(code, classWriter, ifStmt.getTest(), null);
-
+        List<Integer> falseBranches =
+                ConditionUtils.generateJump(compiler, code, classWriter, ifStmt.getTest(), false, false);
+        compiler.getStatementProcessor().generateInScope(code, classWriter, ifStmt.getCons(), returnTypeInfo);
         if (ifStmt.getAlt().isEmpty()) {
-            // Simple if without else
-            generateSimpleIf(code, classWriter, ifStmt, returnTypeInfo);
-        } else {
-            // If-else
-            generateIfElse(code, classWriter, ifStmt, returnTypeInfo);
+            CodeGeneratorUtils.patchBranches(code, falseBranches);
+            return;
         }
-    }
-
-    private void generateIfElse(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstIfStmt ifStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-
-        // Jump to else branch if condition is false (0)
-        code.ifeq(0); // Placeholder
-        int ifeqOffsetPos = code.getCurrentOffset() - 2;
-        int ifeqOpcodePos = code.getCurrentOffset() - 3;
-
-        // Generate consequent (then branch)
-        compiler.getStatementProcessor().generate(code, classWriter, ifStmt.getCons(), returnTypeInfo);
-
-        // Check if consequent ends with unconditional jump - if so, no need for goto
-        boolean consEndsWithJump = endsWithUnconditionalJump(ifStmt.getCons());
-
-        int gotoOffsetPos = -1;
-        int gotoOpcodePos = -1;
-
-        if (!consEndsWithJump) {
-            // Jump over the alternate branch (only if consequent doesn't have unconditional jump)
-            code.gotoLabel(0); // Placeholder for goto
-            gotoOffsetPos = code.getCurrentOffset() - 2;
-            gotoOpcodePos = code.getCurrentOffset() - 3;
-        }
-
-        // Generate alternate (else branch)
-        int elseLabel = code.getCurrentOffset();
-        compiler.getStatementProcessor().generate(code, classWriter, ifStmt.getAlt().get(), returnTypeInfo);
-
-        // End of if-else statement
-        int endLabel = code.getCurrentOffset();
-
-        // Calculate and patch the ifeq offset
-        int ifeqOffset = elseLabel - ifeqOpcodePos;
-        code.patchShort(ifeqOffsetPos, ifeqOffset);
-
-        // Calculate and patch the goto offset (only if it was generated)
-        if (!consEndsWithJump) {
-            int gotoOffset = endLabel - gotoOpcodePos;
-            code.patchShort(gotoOffsetPos, gotoOffset);
-        }
-    }
-
-    private void generateSimpleIf(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstIfStmt ifStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-
-        // Jump to end if condition is false (0)
-        code.ifeq(0); // Placeholder, will patch offset later
-        int ifeqOffsetPos = code.getCurrentOffset() - 2;
-        int ifeqOpcodePos = code.getCurrentOffset() - 3;
-
-        // Generate consequent (then branch)
-        compiler.getStatementProcessor().generate(code, classWriter, ifStmt.getCons(), returnTypeInfo);
-
-        // End of if statement
-        int endLabel = code.getCurrentOffset();
-
-        // Calculate and patch the ifeq offset
-        int ifeqOffset = endLabel - ifeqOpcodePos;
-        code.patchShort(ifeqOffsetPos, ifeqOffset);
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, falseBranches);
+        compiler.getStatementProcessor().generateInScope(code, classWriter, ifStmt.getAlt().get(), returnTypeInfo);
+        CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 }
