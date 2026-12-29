@@ -16,31 +16,23 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstObjectPatProp;
+import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstCatchClause;
-import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPatProp;
-import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
-import com.caoccao.swc4j.ast.pat.Swc4jAstKeyValuePatProp;
-import com.caoccao.swc4j.ast.pat.Swc4jAstObjectPat;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTryStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaField;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.memory.CleanupScope;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -153,82 +145,38 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
+    /**
+     * Generate the catch clause.
+     *
+     * @return the type of the handler
+     */
     private String generateCatchClause(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstCatchClause catchClause,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        String catchType = ConstantJavaType.LJAVA_LANG_THROWABLE;
         ISwc4jAstPat param = catchClause.getParam().orElse(null);
+        String catchType = ConstantJavaType.LJAVA_LANG_THROWABLE;
+        if (param != null) {
+            catchType = compiler.getVariableAnalyzer().getCatchType(param);
+            if (!ClassHierarchyUtils.isAssignable(compiler, catchType, ConstantJavaType.LJAVA_LANG_THROWABLE)) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), param,
+                        "The type of a catch clause must be a Throwable, but got: "
+                                + TypeConversionUtils.descriptorToTypeName(catchType));
+            }
+        }
         localVariableTable.enterScope();
-        if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-            if (bindingIdent.getTypeAnn().isPresent()) {
-                catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(bindingIdent.getTypeAnn().get().getTypeAnn());
-            }
-            code.beginHandler(catchType);
-            LocalVariable localVariable = localVariableTable.enterDeclaration(bindingIdent);
-            if (localVariable == null) {
-                localVariable = compiler.getVariableAnalyzer().declareVariable(bindingIdent, catchType, true);
-            }
-            VariableUtils.storeInitialValue(code, classWriter, localVariable);
-        } else if (param instanceof Swc4jAstObjectPat objectPat) {
-            // Object destructuring: catch ({message, stack})
-            if (objectPat.getTypeAnn().isPresent()) {
-                catchType = compiler.getTypeResolver().mapTsTypeToDescriptor(objectPat.getTypeAnn().get().getTypeAnn());
-            }
-            code.beginHandler(catchType);
-            int exceptionSlot = localVariableTable.allocateTemporary(catchType);
-            code.astore(exceptionSlot);
-            generateCatchDestructuring(code, classWriter, objectPat, exceptionSlot);
-        } else {
-            code.beginHandler(catchType);
+        code.beginHandler(catchType);
+        if (param == null) {
             code.pop();
+        } else {
+            PatternExtractionUtils.generateExtraction(compiler, code, classWriter, param,
+                    new GenericTypeInfo.ElementType(catchType, null), Swc4jAstVarDeclKind.Let);
         }
         compiler.getStatementProcessor().generate(code, classWriter, catchClause.getBody(), returnTypeInfo);
         localVariableTable.exitScope();
         return catchType;
-    }
-
-    private void generateCatchDestructuring(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstObjectPat objectPat,
-            int exceptionSlot) throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
-            String propertyName;
-            ISwc4jAstPat pat;
-            Optional<ISwc4jAstExpr> defaultExpr = Optional.empty();
-            if (prop instanceof Swc4jAstAssignPatProp assignPatProp) {
-                // Shorthand property: { message } or { message = "default" }
-                pat = assignPatProp.getKey();
-                propertyName = assignPatProp.getKey().getId().getSym();
-                defaultExpr = assignPatProp.getValue();
-            } else if (prop instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
-                // Renamed property: { message: msg }
-                pat = keyValuePatProp.getValue();
-                propertyName = AstUtils.extractPropertyName(keyValuePatProp.getKey());
-            } else {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
-                        "Unsupported property type in catch destructuring: " + prop.getClass().getName());
-            }
-            if (!(pat instanceof Swc4jAstBindingIdent bindingIdent)) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
-                        "Unsupported value pattern type in catch destructuring: " + pat.getClass().getName());
-            }
-            String type = getPropertyType(propertyName);
-            generatePropertyExtraction(code, classWriter, prop, exceptionSlot, propertyName);
-            if (defaultExpr.isPresent()) {
-                code.dup();
-                List<Integer> presentBranches = List.of(code.getCurrentOffset());
-                code.ifnonnull(0);
-                code.pop();
-                compiler.getExpressionProcessor().generateValue(code, classWriter, defaultExpr.get(), type);
-                CodeGeneratorUtils.patchBranches(code, presentBranches);
-            }
-            VariableUtils.storeInitialValue(code, classWriter,
-                    compiler.getVariableAnalyzer().declareVariable(bindingIdent, type, true));
-        }
     }
 
     /**
@@ -248,69 +196,4 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
         }
     }
 
-    private void generatePropertyExtraction(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            ISwc4jAstObjectPatProp prop,
-            int exceptionSlot,
-            String propertyName) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        switch (propertyName) {
-            case ConstantJavaField.PROPERTY_MESSAGE -> {
-                // exception.getMessage() -> String
-                code.aload(exceptionSlot);
-                int getMessageRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_THROWABLE, ConstantJavaMethod.METHOD_GET_MESSAGE, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
-                code.invokevirtual(getMessageRef);
-            }
-            case ConstantJavaField.PROPERTY_STACK -> {
-                // Arrays.toString(exception.getStackTrace()) -> String
-                code.aload(exceptionSlot);
-                int getStackTraceRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_THROWABLE, ConstantJavaMethod.METHOD_GET_STACK_TRACE,
-                        ConstantJavaDescriptor.__ARRAY_LJAVA_LANG_STACKTRACEELEMENT);
-                code.invokevirtual(getStackTraceRef);
-                int arraysToStringRef = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYS, ConstantJavaMethod.METHOD_TO_STRING,
-                        ConstantJavaDescriptor.ARRAY_LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
-                code.invokestatic(arraysToStringRef);
-            }
-            case ConstantJavaField.PROPERTY_CAUSE -> {
-                // exception.getCause() -> Throwable
-                code.aload(exceptionSlot);
-                int getCauseRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_THROWABLE, ConstantJavaMethod.METHOD_GET_CAUSE, ConstantJavaDescriptor.__LJAVA_LANG_THROWABLE);
-                code.invokevirtual(getCauseRef);
-            }
-            case ConstantJavaField.PROPERTY_NAME -> {
-                // For JsError types, use getName(); for others, use class simple name
-                // Use runtime instanceof check since catch type may be Throwable
-                int jsErrorClass = cp.addClass(ConstantJavaType.COM_CAOCCAO_SWC4J_EXCEPTIONS_JS_ERROR);
-
-                // Check if exception instanceof JsError
-                code.aload(exceptionSlot);
-                code.instanceof_(jsErrorClass);
-                List<Integer> otherBranches = List.of(code.getCurrentOffset());
-                code.ifeq(0);
-                code.aload(exceptionSlot);
-                code.checkcast(jsErrorClass);
-                code.invokevirtual(cp.addMethodRef(ConstantJavaType.COM_CAOCCAO_SWC4J_EXCEPTIONS_JS_ERROR, ConstantJavaMethod.METHOD_GET_NAME,
-                        ConstantJavaDescriptor.__LJAVA_LANG_STRING));
-                List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
-                CodeGeneratorUtils.patchBranches(code, otherBranches);
-                code.aload(exceptionSlot);
-                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_OBJECT, ConstantJavaMethod.METHOD_GET_CLASS, ConstantJavaDescriptor.__LJAVA_LANG_CLASS));
-                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_CLASS, ConstantJavaMethod.METHOD_GET_SIMPLE_NAME, ConstantJavaDescriptor.__LJAVA_LANG_STRING));
-                CodeGeneratorUtils.patchBranches(code, endBranches);
-            }
-            default -> throw new Swc4jByteCodeCompilerException(getSourceCode(), prop,
-                    "Unsupported property in catch destructuring: " + propertyName +
-                            ". Supported properties: message, stack, cause, name");
-        }
-    }
-
-    private String getPropertyType(String propertyName) {
-        return switch (propertyName) {
-            case ConstantJavaField.PROPERTY_MESSAGE, ConstantJavaField.PROPERTY_STACK,
-                 ConstantJavaField.PROPERTY_NAME -> ConstantJavaType.LJAVA_LANG_STRING;
-            case ConstantJavaField.PROPERTY_CAUSE -> ConstantJavaType.LJAVA_LANG_THROWABLE;
-            default -> ConstantJavaType.LJAVA_LANG_OBJECT;
-        };
-    }
 }

@@ -52,6 +52,7 @@ public class ClassWriter {
      * The class that owns the nest, null if this class owns it.
      */
     private ClassWriter nestHost;
+    private String sourceFileName;
 
     /**
      * Constructs a ClassWriter with the specified class name and default superclass (Object).
@@ -71,7 +72,7 @@ public class ClassWriter {
     public ClassWriter(String className, String superClassName) {
         this.className = className;
         this.superClassName = superClassName;
-        this.constantPool = new ConstantPool();
+        this.constantPool = new ConstantPool(className);
     }
 
     /**
@@ -84,7 +85,7 @@ public class ClassWriter {
     public ClassWriter(String className, String superClassName, String[] interfaces) {
         this.className = className;
         this.superClassName = superClassName;
-        this.constantPool = new ConstantPool();
+        this.constantPool = new ConstantPool(className);
         if (interfaces != null) {
             Collections.addAll(this.interfaces, interfaces);
         }
@@ -97,14 +98,14 @@ public class ClassWriter {
     }
 
     /**
-     * Adds an abstract method to the class.
+     * Adds a method without code.
      *
-     * @param name       the method name
-     * @param descriptor the method descriptor
+     * @param accessFlags the access flags
+     * @param name        the method name
+     * @param descriptor  the method descriptor
      */
-    public void addAbstractMethod(String name, String descriptor) {
-        // Abstract methods in interfaces: ACC_PUBLIC | ACC_ABSTRACT
-        addMethod(0x0401, name, descriptor, null, 0, 0);
+    public void addAbstractMethod(int accessFlags, String name, String descriptor) {
+        addMethod(accessFlags, name, descriptor, null);
     }
 
     /**
@@ -131,37 +132,19 @@ public class ClassWriter {
     }
 
     /**
-     * Add a method without branches and exception handlers.
-     *
-     * @param accessFlags the access flags
-     * @param name        the method name
-     * @param descriptor  the method descriptor
-     * @param code        the bytecode, null for an abstract method
-     * @param maxStack    the number of slots of the operand stack
-     * @param maxLocals   the number of slots of the local variables
-     */
-    public void addMethod(int accessFlags, String name, String descriptor, byte[] code, int maxStack, int maxLocals) {
-        addMethod(accessFlags, name, descriptor,
-                code == null ? null : new MethodCode(code, maxStack, maxLocals, List.of(), List.of(), List.of()),
-                List.of());
-    }
-
-    /**
      * Add a method.
      *
      * @param accessFlags        the access flags
      * @param name               the method name
      * @param descriptor         the method descriptor
      * @param methodCode         the final code of the method, null for an abstract method
-     * @param localVariableTable the local variables for a debugger
      * @throws IllegalStateException if the method exists or exceeds a limit of the class file format
      */
     public void addMethod(
             int accessFlags,
             String name,
             String descriptor,
-            MethodCode methodCode,
-            List<LocalVariableEntry> localVariableTable) {
+            MethodCode methodCode) {
         if (methods.stream().anyMatch(method -> method.name.equals(name) && method.descriptor.equals(descriptor))) {
             throw new IllegalStateException("Duplicate method " + name + descriptor + " in class " + className);
         }
@@ -178,7 +161,7 @@ public class ClassWriter {
             checkLimit("The operand stack of method " + name + " takes", methodCode.maxStack(), MAX_U2, "slots");
             checkLimit("The local variables of method " + name + " take", methodCode.maxLocals(), MAX_U2, "slots");
         }
-        methods.add(new MethodInfo(accessFlags, name, descriptor, methodCode, localVariableTable));
+        methods.add(new MethodInfo(accessFlags, name, descriptor, methodCode));
     }
 
     /**
@@ -226,6 +209,15 @@ public class ClassWriter {
      */
     public void setClassSignature(String signature) {
         this.classSignature = signature;
+    }
+
+    /**
+     * Set the name of the source file, which a stack trace shows together with the line numbers.
+     *
+     * @param sourceFileName the name
+     */
+    public void setSourceFileName(String sourceFileName) {
+        this.sourceFileName = sourceFileName;
     }
 
     /**
@@ -277,7 +269,11 @@ public class ClassWriter {
         for (MethodInfo method : methods) {
             writeMethod(out, method);
         }
-        out.writeShort((classSignature == null ? 0 : 1) + (nestHost == null ? 0 : 1) + (nestMembers.isEmpty() ? 0 : 1));
+        out.writeShort((classSignature == null ? 0 : 1) + (nestHost == null ? 0 : 1)
+                + (nestMembers.isEmpty() ? 0 : 1) + (sourceFileName == null ? 0 : 1));
+        if (sourceFileName != null) {
+            writeAttribute(out, "SourceFile", attribute -> attribute.writeShort(constantPool.addUtf8(sourceFileName)));
+        }
         if (classSignature != null) {
             writeAttribute(out, "Signature", attribute -> attribute.writeShort(constantPool.addUtf8(classSignature)));
         }
@@ -309,7 +305,7 @@ public class ClassWriter {
         }
         out.writeShort((methodCode.stackMapTable().isEmpty() ? 0 : 1)
                 + (methodCode.lineNumbers().isEmpty() ? 0 : 1)
-                + (method.localVariableTable.isEmpty() ? 0 : 1));
+                + (methodCode.localVariables().isEmpty() ? 0 : 1));
         if (!methodCode.stackMapTable().isEmpty()) {
             writeAttribute(out, "StackMapTable", attribute -> {
                 attribute.writeShort(methodCode.stackMapTable().size());
@@ -330,10 +326,10 @@ public class ClassWriter {
                 }
             });
         }
-        if (!method.localVariableTable.isEmpty()) {
+        if (!methodCode.localVariables().isEmpty()) {
             writeAttribute(out, "LocalVariableTable", attribute -> {
-                attribute.writeShort(method.localVariableTable.size());
-                for (LocalVariableEntry entry : method.localVariableTable) {
+                attribute.writeShort(methodCode.localVariables().size());
+                for (LocalVariableEntry entry : methodCode.localVariables()) {
                     attribute.writeShort(entry.startPc);
                     attribute.writeShort(entry.length);
                     attribute.writeShort(constantPool.addUtf8(entry.name));
@@ -379,6 +375,7 @@ public class ClassWriter {
      */
     public static class ConstantPool {
         private final Map<String, Integer> classCache = new HashMap<>();
+        private final String className;
         private final List<Object> constants = new ArrayList<>();
         private final Map<Double, Integer> doubleCache = new HashMap<>();
         private final Map<Float, Integer> floatCache = new HashMap<>();
@@ -391,10 +388,21 @@ public class ClassWriter {
 
         /**
          * Constructs a new ConstantPool with index 0 reserved.
+         *
+         * @param className the internal name of the class for messages
          */
-        public ConstantPool() {
+        public ConstantPool(String className) {
+            this.className = className;
             // Index 0 is reserved
             constants.add(null);
+        }
+
+        /**
+         * Add an entry. The instructions cannot refer to an entry above the limit, so it is checked immediately.
+         */
+        private void add(Object constant) {
+            constants.add(constant);
+            checkLimit("The constant pool of class " + className + " has", constants.size(), MAX_U2, "entries");
         }
 
         /**
@@ -407,7 +415,7 @@ public class ClassWriter {
             return classCache.computeIfAbsent(className, c -> {
                 int nameIndex = addUtf8(c);
                 int index = constants.size();
-                constants.add(new ClassInfo(nameIndex));
+                add(new ClassInfo(nameIndex));
                 return index;
             });
         }
@@ -421,9 +429,9 @@ public class ClassWriter {
         public int addDouble(double value) {
             return doubleCache.computeIfAbsent(value, v -> {
                 int index = constants.size();
-                constants.add(new DoubleInfo(v));
+                add(new DoubleInfo(v));
                 // Double and Long constants take two slots in the constant pool
-                constants.add(null);
+                add(null);
                 return index;
             });
         }
@@ -442,7 +450,7 @@ public class ClassWriter {
                 int classIndex = addClass(className);
                 int nameAndTypeIndex = addNameAndType(fieldName, descriptor);
                 int index = constants.size();
-                constants.add(new FieldRefInfo(classIndex, nameAndTypeIndex));
+                add(new FieldRefInfo(classIndex, nameAndTypeIndex));
                 return index;
             });
         }
@@ -456,7 +464,7 @@ public class ClassWriter {
         public int addFloat(float value) {
             return floatCache.computeIfAbsent(value, v -> {
                 int index = constants.size();
-                constants.add(new FloatInfo(v));
+                add(new FloatInfo(v));
                 return index;
             });
         }
@@ -470,7 +478,7 @@ public class ClassWriter {
         public int addInteger(int value) {
             return integerCache.computeIfAbsent(value, v -> {
                 int index = constants.size();
-                constants.add(new IntegerInfo(v));
+                add(new IntegerInfo(v));
                 return index;
             });
         }
@@ -489,7 +497,7 @@ public class ClassWriter {
                 int classIndex = addClass(interfaceName);
                 int nameAndTypeIndex = addNameAndType(methodName, descriptor);
                 int index = constants.size();
-                constants.add(new InterfaceMethodRefInfo(classIndex, nameAndTypeIndex));
+                add(new InterfaceMethodRefInfo(classIndex, nameAndTypeIndex));
                 return index;
             });
         }
@@ -503,9 +511,9 @@ public class ClassWriter {
         public int addLong(long value) {
             return longCache.computeIfAbsent(value, v -> {
                 int index = constants.size();
-                constants.add(new LongInfo(v));
+                add(new LongInfo(v));
                 // Double and Long constants take two slots in the constant pool
-                constants.add(null);
+                add(null);
                 return index;
             });
         }
@@ -524,7 +532,7 @@ public class ClassWriter {
                 int classIndex = addClass(className);
                 int nameAndTypeIndex = addNameAndType(methodName, descriptor);
                 int index = constants.size();
-                constants.add(new MethodRefInfo(classIndex, nameAndTypeIndex));
+                add(new MethodRefInfo(classIndex, nameAndTypeIndex));
                 return index;
             });
         }
@@ -542,7 +550,7 @@ public class ClassWriter {
                 int nameIndex = addUtf8(name);
                 int descriptorIndex = addUtf8(descriptor);
                 int index = constants.size();
-                constants.add(new NameAndTypeInfo(nameIndex, descriptorIndex));
+                add(new NameAndTypeInfo(nameIndex, descriptorIndex));
                 return index;
             });
         }
@@ -557,7 +565,7 @@ public class ClassWriter {
             return stringCache.computeIfAbsent(value, v -> {
                 int utf8Index = addUtf8(v);
                 int index = constants.size();
-                constants.add(new StringInfo(utf8Index));
+                add(new StringInfo(utf8Index));
                 return index;
             });
         }
@@ -571,7 +579,7 @@ public class ClassWriter {
         public int addUtf8(String value) {
             return utf8Cache.computeIfAbsent(value, v -> {
                 int index = constants.size();
-                constants.add(new Utf8Info(v));
+                add(new Utf8Info(v));
                 return index;
             });
         }
@@ -729,8 +737,7 @@ public class ClassWriter {
          * @throws IOException the io exception
          */
         void write(DataOutputStream out) throws IOException {
-            checkLimit("The constant pool has", constants.size(), MAX_U2, "entries");
-            out.writeShort(constants.size());
+                out.writeShort(constants.size());
             for (int i = 1; i < constants.size(); i++) {
                 Object constant = constants.get(i);
                 if (constant instanceof Utf8Info utf8) {
@@ -852,8 +859,7 @@ public class ClassWriter {
             int accessFlags,
             String name,
             String descriptor,
-            MethodCode methodCode,
-            List<LocalVariableEntry> localVariableTable) {
+            MethodCode methodCode) {
     }
 
     /**

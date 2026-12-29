@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler;
 
 import org.assertj.core.api.Assertions;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -229,6 +230,29 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                 export function f(): boolean {
                   return 5n<6n
                 }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBigIntegersWithFractions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return 10n<10.5
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  const d: double = 10.5;
+                  return 10n >= d
+                }""")).isEqualTo(false);
+        assertNotCompilable(jdkVersion, """
+                export function f(): double {
+                  return 10n+1.5
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  const a: bigint = 5n;
+                  return a+1.5
+                }""");
     }
 
     @ParameterizedTest
@@ -1036,6 +1060,62 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testLargeBigIntegers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let x: bigint = 123456789012345678901234567890n;
+                  return ""+x
+                }""")).isEqualTo("123456789012345678901234567890");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a: bigint = 5n;
+                  return a+1n
+                }""")).hasToString("6");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLiteralsOutOfRange(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let x: int = 3000000000;
+                  return x
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): byte {
+                  let x: byte = 300;
+                  return x
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): char {
+                  const c: char = "abc";
+                  return c
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): char {
+                  const c: char = "";
+                  return c
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return 300 as byte
+                }""")).isEqualTo(44);
+        assertNotCompilable(jdkVersion, """
+                export function f(): byte {
+                  return 300
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): byte {
+                  return (true?300: 1) as byte
+                }""")).isEqualTo((byte) 44);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return (false?1: 2.5) as int
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testLogicalAssignments(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -1094,6 +1174,39 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                   x ??= 4;
                   return x
                 }""")).isEqualTo(8);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLogicalOperandsWithOtherTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let d: double = 0.5;
+                  return d || 7
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let d: double = 0.5;
+                  let x: int = d && 7;
+                  return x
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let d: long = 4294967296;
+                  return d || 7
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): byte {
+                  let i: int = 256;
+                  let b: byte = i || 5;
+                  return b
+                }""")).isEqualTo((byte) 0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let n: int = 0;
+                  let s: String = n || "a";
+                  return s
+                }""")).isEqualTo("a");
     }
 
     @ParameterizedTest
@@ -1162,6 +1275,29 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                   let s: String = "a";
                   return s && s
                 }""")).isEqualTo("a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    @Timeout(10)
+    public void testLongChains(JdkVersion jdkVersion) throws Exception {
+        // The type of each member needs the type of the previous one, which must not be inferred repeatedly
+        String members = """
+                class A {
+                  a: Array<A> = [];
+                  v: int = 1;
+                  g: () => A = () => this;
+                }
+                export function f(): int {
+                  const a = new A();
+                  a.a.push(a);
+                  return %s.v
+                }""";
+        Assertions.assertThat(run(jdkVersion, "$", members.formatted("a" + ".a[0]".repeat(40)))).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", members.formatted("a" + ".a.slice(0)[0]".repeat(40)))).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", members.formatted("a" + ".g()".repeat(40)))).isEqualTo(1);
+        compile(jdkVersion, "export function f(o: Object): Object { return o" + ".a".repeat(80) + " }", false);
+        compile(jdkVersion, "export function f(o: Object): Object { return o" + "?.a".repeat(80) + " }", false);
     }
 
     @ParameterizedTest
@@ -1264,6 +1400,69 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                 export function f(): long {
                   return 9007199254740993
                 }""")).isEqualTo(9007199254740993L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNonNullAssertionsInOptionalChains(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  b: A = null;
+                  c: int = 1
+                }
+                export function f(): Object {
+                  const a: A = null;
+                  return a?.b!.c
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  l: Array<A >= [];
+                  v: int = 1;
+                  b: A = null
+                }
+                export function f(): Object {
+                  const a = new A();
+                  a.l.push(new A());
+                  a.b = a;
+                  return a?.b!.l[0]?.v
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  l: Array<int >= [1, 2]
+                }
+                export function f(): Object {
+                  let a: A = new A();
+                  return a?.l?.length
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  l: Array<int >= [1, 2]
+                }
+                export function f(): Object {
+                  let a: A = null;
+                  return a?.l?.length
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  l: Array<int >= null
+                }
+                export function f(): Object {
+                  let a: A = new A();
+                  return a.l?.map(x => x+1)?.length
+                }""")).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNullInTemplates(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return `${null}`
+                }""")).isEqualTo("null");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return `${true?null:null}`
+                }""")).isEqualTo("null");
     }
 
     @ParameterizedTest
@@ -1397,6 +1596,79 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testPropertiesOfErrors(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error("x")
+                  } catch (e) {
+                    return e.message
+                  }
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const e = new Error("x");
+                  return e.message
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const e = new Error("x");
+                  return e.name
+                }""")).isEqualTo("Error");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error("m")
+                  } catch (e) {
+                    return e.name
+                  }
+                }""")).isEqualTo("Error");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRoundedNumberLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const x = 9223372036854775808;
+                  return x
+                }""")).isEqualTo(9.223372036854776E18D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  const a: float = 1.00000017881393432617187499;
+                  const b: float = 1.0000001;
+                  return a == b
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const x: float = 1.00000017881393432617187499;
+                  switch (x) {
+                    case 1.00000017881393432617187499: return 1
+                  }
+                  return 0
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSatisfies(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: int
+                }
+                export function f(): Object {
+                  const p = {x: 1} satisfies P;
+                  return p.x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const x = 5 satisfies number;
+                  return x
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testTaggedTemplates(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {
@@ -1454,5 +1726,102 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return void 0
                 }""")).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUnaryPlus(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a = [5];
+                  return +a[0]
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVoidCallsAsOperands(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  const g = (): void => {
+                    x = 1
+                  };
+                  x == 0 && g();
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  const g = (): void => {
+                    x = 1
+                  };
+                  x == 0 || g();
+                  return x
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  const g = (): void => {
+                    x = 1
+                  };
+                  const h = (): int => {
+                    x = 2;
+                    return 3
+                  };
+                  x == 0?g(): h();
+                  return x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let a = [1];
+                  const g = (): void => {};
+                  a.length>0?a.push(1): g();
+                  return a.length-1
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let x: int = 0;
+                  let o: Object = null;
+                  const g = (): void => {
+                    x = 1
+                  };
+                  o ?? g();
+                  return x
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVoidCallsInStrings(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                export function f(): String {
+                  const g = (): void => {};
+                  return `a${g()}`
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): String {
+                  const g = (): void => {};
+                  return "a"+g()
+                }""");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  log(): void {}
+                }
+                export function f(): String {
+                  return "a"+new A().log()
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): String {
+                  const g = (): void => {};
+                  let s: String = "a";
+                  s += g();
+                  return s
+                }""");
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  const g = (): void => {};
+                  return JSON.stringify(g())
+                }""");
     }
 }

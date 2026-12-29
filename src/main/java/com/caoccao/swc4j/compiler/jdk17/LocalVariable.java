@@ -17,6 +17,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 
 /**
@@ -26,35 +27,11 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
  * @param type        the JVM type descriptor
  * @param index       the local variable slot index
  * @param mutable     true if declared with 'let' or 'var' (can be reassigned)
- * @param needsHolder true if this mutable variable is captured by a lambda and modified
- * @param holderIndex the slot index for the holder array (only valid if needsHolder is true)
+ * @param holderIndex the slot index for the array that holds the value of a variable that closures share, or -1
+ * @param details     what is known beyond the type
  */
-public record LocalVariable(String name, String type, int index, boolean mutable, boolean needsHolder,
-                            int holderIndex) {
-
-    /**
-     * Creates a simple immutable variable (backward compatible constructor).
-     *
-     * @param name  the name
-     * @param type  the type
-     * @param index the index
-     */
-    public LocalVariable(String name, String type, int index) {
-        this(name, type, index, false, false, -1);
-    }
-
-    /**
-     * Creates a variable with mutability tracking.
-     *
-     * @param name    the name
-     * @param type    the type
-     * @param index   the index
-     * @param mutable the mutable
-     */
-    public LocalVariable(String name, String type, int index, boolean mutable) {
-        this(name, type, index, mutable, false, -1);
-    }
-
+public record LocalVariable(
+        String name, String type, int index, boolean mutable, int holderIndex, Details details) {
     /**
      * Gets the holder type descriptor for this variable's type.
      * For example, "I" (int) becomes "[I" (int[]).
@@ -66,12 +43,24 @@ public record LocalVariable(String name, String type, int index, boolean mutable
     }
 
     /**
-     * Creates a copy of this variable with holder information.
+     * Check if the value is in an array, because closures share the variable and it changes.
      *
-     * @param holderIndex the slot index for the holder array
-     * @return a new LocalVariable with needsHolder=true and the given holder index
+     * @return true if the variable has a holder
      */
-    public LocalVariable withHolder(int holderIndex) {
-        return new LocalVariable(name, type, index, mutable, true, holderIndex);
+    public boolean needsHolder() {
+        return holderIndex >= 0;
+    }
+
+    /**
+     * What is known about a variable beyond its type.
+     *
+     * @param genericTypeInfo the declared content of a collection or null
+     * @param constantExpr    the initial value of a constant or null
+     */
+    public record Details(GenericTypeInfo genericTypeInfo, ISwc4jAstExpr constantExpr) {
+        /**
+         * The details of a variable of which only the type is known.
+         */
+        public static final Details EMPTY = new Details(null, null);
     }
 }

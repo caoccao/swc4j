@@ -19,26 +19,32 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
+import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPat;
+import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.asm.MethodCode;
+import com.caoccao.swc4j.compiler.asm.UnassignedVariableException;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
+import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
+import com.caoccao.swc4j.compiler.jdk17.VariableAnalyzer;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -49,6 +55,7 @@ import java.util.Set;
  */
 public final class MethodGenerationUtils {
     public static final int ACC_ABSTRACT = 0x0400;
+    public static final int ACC_FINAL = 0x0010;
     public static final int ACC_PUBLIC = 0x0001;
     public static final int ACC_STATIC = 0x0008;
     public static final int ACC_VARARGS = 0x0080;
@@ -64,7 +71,7 @@ public final class MethodGenerationUtils {
             String descriptor,
             ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
         try {
-            classWriter.addMethod(accessFlags, name, descriptor, null, 0, 0);
+            classWriter.addAbstractMethod(accessFlags, name, descriptor);
         } catch (IllegalStateException e) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), ast, e.getMessage(), e);
         }
@@ -95,7 +102,7 @@ public final class MethodGenerationUtils {
     }
 
     /**
-     * Finish a method and add it to its class.
+     * Finish a method and add it to the class.
      *
      * @param compiler           the compiler
      * @param classWriter        the class writer
@@ -103,9 +110,9 @@ public final class MethodGenerationUtils {
      * @param accessFlags        the access flags
      * @param name               the method name
      * @param descriptor         the method descriptor
-     * @param ast                the AST node to report an error at, or null
-     * @param localVariableTable the local variables for a debugger, or null
-     * @throws Swc4jByteCodeCompilerException if a return is missing or the method is not a valid one
+     * @param ast                the AST node to report an error at
+     * @param localVariableTable the variables, or null if the method has none with a name
+     * @throws Swc4jByteCodeCompilerException if the method cannot be represented in a class file
      */
     public static void addMethod(
             ByteCodeCompiler compiler,
@@ -117,6 +124,7 @@ public final class MethodGenerationUtils {
             ISwc4jAst ast,
             LocalVariableTable localVariableTable) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
+        boolean isStatic = (accessFlags & ACC_STATIC) != 0;
         if (code.isEndReachable(cp)) {
             if (!descriptor.endsWith(")" + ConstantJavaType.ABBR_VOID)) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), ast,
@@ -124,26 +132,34 @@ public final class MethodGenerationUtils {
             }
             code.returnVoid();
         }
+        if (compiler.getOptions().debug()) {
+            classWriter.setSourceFileName(compiler.getOptions().sourceFileName());
+        }
         boolean hasLocalVariables = compiler.getOptions().debug() && localVariableTable != null;
+        if (hasLocalVariables) {
+            localVariableTable.closeScopes();
+            if (!isStatic) {
+                code.endLocalVariable("this", "L" + classWriter.getClassName() + ";", 0, true);
+            }
+        }
         try {
             MethodCode methodCode = code.build(
-                    (accessFlags & ACC_STATIC) != 0,
+                    isStatic,
                     classWriter.getClassName(),
                     name,
                     descriptor,
+                    // The debug information names all variables, also those that the code does not reach
                     hasLocalVariables ? localVariableTable.getMaxLocals() : 0,
                     cp,
                     (internalName1, internalName2) ->
                             ClassHierarchyUtils.getCommonSuperClass(compiler, internalName1, internalName2));
-            List<ClassWriter.LocalVariableEntry> localVariableEntries = new ArrayList<>();
-            if (hasLocalVariables) {
-                for (LocalVariable localVariable : localVariableTable.getAllVariables()) {
-                    // The scope of a variable is the whole method
-                    localVariableEntries.add(new ClassWriter.LocalVariableEntry(
-                            0, methodCode.code().length, localVariable.name(), localVariable.type(), localVariable.index()));
-                }
-            }
-            classWriter.addMethod(accessFlags, name, descriptor, methodCode, localVariableEntries);
+            classWriter.addMethod(accessFlags, name, descriptor, methodCode);
+        } catch (UnassignedVariableException e) {
+            LocalVariable localVariable = localVariableTable == null
+                    ? null : localVariableTable.getVariableByIndex(e.getIndex());
+            throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), ast, localVariable == null
+                    ? "Failed to generate method '" + name + "': " + e.getMessage()
+                    : "Variable '" + localVariable.name() + "' is used before it has a value", e);
         } catch (IllegalStateException e) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), ast,
                     "Failed to generate method '" + name + "': " + e.getMessage(), e);
@@ -151,56 +167,80 @@ public final class MethodGenerationUtils {
     }
 
     /**
-     * Create a builder for the code of a method in the current compilation context.
+     * Create the code of a method. It knows the types of the local variables.
      *
      * @param compiler    the compiler
      * @param classWriter the class writer
-     * @return the code builder
+     * @return the code
      */
     public static CodeBuilder createCodeBuilder(ByteCodeCompiler compiler, ClassWriter classWriter) {
         CompilationContext context = compiler.getMemory().getCompilationContext();
         LocalVariableTable localVariableTable = context.getLocalVariableTable();
         String thisDescriptor = "L" + classWriter.getClassName() + ";";
-        return new CodeBuilder(classWriter.getConstantPool(), index -> {
+        CodeBuilder code = new CodeBuilder(classWriter.getConstantPool(), index -> {
             String descriptor = localVariableTable.getTypeByIndex(index);
-            // Only the receiver has a slot without a variable
             return descriptor == null && index == 0 ? thisDescriptor : descriptor;
         });
+        if (context.isConstructor() && !context.isStaticContext()) {
+            code.beginConstructor(classWriter.getClassName());
+        }
+        if (compiler.getOptions().debug()) {
+            localVariableTable.setCodeBuilder(code);
+        }
+        return code;
     }
 
     /**
-     * Generate the statements of a function.
+     * Generate the body of a function whose variables are analyzed already.
      *
      * @param compiler       the compiler
-     * @param code           the code builder
+     * @param code           the code
      * @param classWriter    the class writer
-     * @param functionBody   the body, whose variables are analyzed already
-     * @param returnTypeInfo the return type of the function
+     * @param stmts          the statements
+     * @param returnTypeInfo the return type
      * @throws Swc4jByteCodeCompilerException if a statement cannot be generated
      */
     public static void generateBody(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
-            Swc4jAstFunctionBody functionBody,
+            List<ISwc4jAstStmt> stmts,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        for (LocalVariable localVariable : localVariableTable.getHoistedVariables()) {
-            VariableUtils.storeDefaultValue(code, classWriter, localVariable);
-        }
-        compiler.getStatementProcessor().generate(code, classWriter, functionBody.getStmts(), returnTypeInfo);
+        generateHoistedVariables(compiler, code, classWriter);
+        compiler.getStatementProcessor().generate(code, classWriter, stmts, returnTypeInfo);
     }
 
     /**
-     * Generate a method of a class or a standalone function, and the overloads for its default arguments.
+     * Push the value of a parameter that a call omits.
+     */
+    private static void generateDefaultArgument(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstPat pat, String type)
+            throws Swc4jByteCodeCompilerException {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        if (pat instanceof Swc4jAstAssignPat assignPat) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, assignPat.getRight(), type,
+                    typeResolver.extractGenericTypeInfo(typeResolver.getTypeAnn(assignPat.getLeft())));
+        } else if (pat instanceof Swc4jAstRestPat) {
+            code.iconst(0);
+            CodeGeneratorUtils.newArray(code, classWriter, TypeConversionUtils.getArrayElementType(type));
+        } else if (typeResolver.isOptional(pat)) {
+            code.aconst_null();
+        } else {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), pat,
+                    "Default parameters must come after all required parameters");
+        }
+    }
+
+    /**
+     * Generate a method with its overloads for default arguments.
      *
-     * @param compiler    the compiler
-     * @param classWriter the class writer
-     * @param function    the function
-     * @param accessFlags the access flags without the one for variable arguments
-     * @param name        the method name
-     * @param declaredFunctions the functions of all methods that have the name, including this one
-     * @param ast         the AST node to report an error at
+     * @param compiler          the compiler
+     * @param classWriter       the class writer
+     * @param function          the function
+     * @param accessFlags       the access flags
+     * @param name              the method name
+     * @param declaredFunctions all functions that have the name
+     * @param ast               the AST node to report an error at
      * @throws Swc4jByteCodeCompilerException if the function cannot be generated
      */
     public static void generateFunction(
@@ -211,6 +251,10 @@ public final class MethodGenerationUtils {
             String name,
             List<Swc4jAstFunction> declaredFunctions,
             ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
+        if (function.isAsync() || function.isGenerator()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), ast,
+                    (function.isAsync() ? "Async" : "Generator") + " functions are not supported");
+        }
         CompilationContext context = compiler.getMemory().getCompilationContext();
         // Type parameters are erased
         TypeParameterScope typeParameterScope = function.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null);
@@ -219,24 +263,23 @@ public final class MethodGenerationUtils {
             List<ISwc4jAstPat> pats = function.getParams().stream().map(Swc4jAstParam::getPat).toList();
             boolean isStatic = (accessFlags & ACC_STATIC) != 0;
             compiler.getMemory().resetCompilationContext(isStatic);
-            compiler.getVariableAnalyzer().analyzeParameters(function);
-            if (function.getBody().isEmpty()) {
-                ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, null);
-                addAbstractMethod(compiler, classWriter, accessFlags, name, getDescriptor(compiler, pats, returnTypeInfo), ast);
-                return;
+            Swc4jAstFunctionBody functionBody = function.getBody().orElse(null);
+            if (functionBody != null) {
+                context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(function.getParams(), functionBody));
             }
-            Swc4jAstFunctionBody functionBody = function.getBody().get();
-            compiler.getMemory().resetCompilationContext(isStatic);
-            context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(function.getParams(), functionBody));
-            compiler.getVariableAnalyzer().analyzeParameters(function);
-            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
+            int[] slots = compiler.getVariableAnalyzer().analyzeParameters(function);
             ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
             String descriptor = getDescriptor(compiler, pats, returnTypeInfo);
-            CodeBuilder code = createCodeBuilder(compiler, classWriter);
-            for (ISwc4jAstPat pat : pats) {
-                wrapParameter(compiler, code, classWriter, pat);
+            if (functionBody == null) {
+                addAbstractMethod(compiler, classWriter, getAccessFlags(accessFlags, pats), name, descriptor, ast);
+                generateOverloads(compiler, classWriter, pats, returnTypeInfo, accessFlags & ~ACC_ABSTRACT, name,
+                        getParameterDescriptors(compiler, declaredFunctions), ast);
+                return;
             }
-            generateBody(compiler, code, classWriter, functionBody, returnTypeInfo);
+            compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
+            CodeBuilder code = createCodeBuilder(compiler, classWriter);
+            generateParameterNames(compiler, code, classWriter, pats, slots);
+            generateBody(compiler, code, classWriter, functionBody.getStmts(), returnTypeInfo);
             addMethod(compiler, classWriter, code, getAccessFlags(accessFlags, pats), name, descriptor, ast);
             generateOverloads(compiler, classWriter, pats, returnTypeInfo, accessFlags, name,
                     getParameterDescriptors(compiler, declaredFunctions), ast);
@@ -248,18 +291,33 @@ public final class MethodGenerationUtils {
     }
 
     /**
-     * Generate the overloads of a method or a constructor for its default arguments. An overload evaluates the
-     * missing arguments and calls the method with all of them. If the program declares a method with the
-     * parameters of an overload, there is no overload, so the declared method is called.
+     * Give the variables that are declared by var their default values, because the function can use them before it
+     * reaches the declaration.
      *
-     * @param compiler       the compiler
-     * @param classWriter    the class writer
-     * @param pats           the patterns of the parameters
-     * @param returnTypeInfo the return type
-     * @param accessFlags    the access flags without the one for variable arguments
-     * @param name           the method name
+     * @param compiler    the compiler
+     * @param code        the code
+     * @param classWriter the class writer
+     */
+    public static void generateHoistedVariables(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter) {
+        for (LocalVariable localVariable :
+                compiler.getMemory().getCompilationContext().getLocalVariableTable().getHoistedVariables()) {
+            VariableUtils.storeDefaultValue(code, classWriter, localVariable);
+        }
+    }
+
+    /**
+     * Generate the overloads of a method or a constructor for its default arguments and its optional parameters. An
+     * overload evaluates the missing arguments and calls the method with all of them. If the program declares a
+     * method with the parameters of an overload, there is no overload, so the declared method is called.
+     *
+     * @param compiler            the compiler
+     * @param classWriter         the class writer
+     * @param pats                the patterns of the parameters
+     * @param returnTypeInfo      the return type
+     * @param accessFlags         the access flags without the one for variable arguments
+     * @param name                the method name
      * @param declaredDescriptors the parameter descriptors of all methods that have the name
-     * @param ast            the AST node to report an error at
+     * @param ast                 the AST node to report an error at
      * @throws Swc4jByteCodeCompilerException if a default argument cannot be generated
      */
     public static void generateOverloads(
@@ -272,63 +330,124 @@ public final class MethodGenerationUtils {
             Set<String> declaredDescriptors,
             ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
         CompilationContext context = compiler.getMemory().getCompilationContext();
+        TypeResolver typeResolver = compiler.getTypeResolver();
         String fullDescriptor = getDescriptor(compiler, pats, returnTypeInfo);
         String className = classWriter.getClassName();
         boolean isStatic = (accessFlags & ACC_STATIC) != 0;
-        boolean hasDefaultValue = false;
+        boolean isConstructor = ConstantJavaMethod.METHOD_INIT.equals(name);
+        boolean canOmit = false;
         for (int count = 0; count < pats.size(); count++) {
             ISwc4jAstPat firstOmittedPat = pats.get(count);
-            if (!compiler.getTypeResolver().hasDefaultValue(firstOmittedPat)) {
-                if (hasDefaultValue) {
+            if (firstOmittedPat instanceof Swc4jAstRestPat) {
+                // A call without the variable arguments does not need an overload
+                continue;
+            }
+            if (!typeResolver.isOmittable(firstOmittedPat)) {
+                if (canOmit) {
                     throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), firstOmittedPat,
                             "Default parameters must come after all required parameters");
                 }
                 continue;
             }
-            hasDefaultValue = true;
+            canOmit = true;
             String descriptor = getDescriptor(compiler, pats.subList(0, count), returnTypeInfo);
             if (declaredDescriptors.contains(descriptor.substring(0, descriptor.indexOf(')') + 1))) {
                 continue;
             }
             compiler.getMemory().resetCompilationContext(isStatic);
+            context.setConstructor(isConstructor);
             context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(pats, null));
             CodeBuilder code = createCodeBuilder(compiler, classWriter);
+            LineNumberUtils.setLineNumber(compiler, code, firstOmittedPat);
             int[] slots = new int[pats.size()];
+            for (int i = 0; i < count; i++) {
+                slots[i] = compiler.getVariableAnalyzer().analyzeParameter(
+                        pats.get(i), typeResolver.extractParameterType(pats.get(i)));
+            }
+            context.getLocalVariableTable().setParameters();
             for (int i = 0; i < pats.size(); i++) {
-                // A default argument can refer to the parameters before it
                 ISwc4jAstPat pat = pats.get(i);
-                String type = compiler.getTypeResolver().extractParameterType(pat);
+                String type = typeResolver.extractParameterType(pat);
                 if (i >= count) {
-                    ISwc4jAstExpr defaultExpr = compiler.getTypeResolver().extractDefaultValue(pat);
-                    if (defaultExpr == null) {
-                        throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), pat,
-                                "Default parameters must come after all required parameters");
-                    }
-                    compiler.getExpressionProcessor().generateValue(code, classWriter, defaultExpr, type);
-                }
-                slots[i] = compiler.getVariableAnalyzer().analyzeParameter(pat, type);
-                if (i >= count) {
+                    generateDefaultArgument(compiler, code, classWriter, pat, type);
+                    slots[i] = compiler.getVariableAnalyzer().analyzeParameter(pat, type);
                     CodeGeneratorUtils.storeVariable(code, slots[i], type);
                 }
-                wrapParameter(compiler, code, classWriter, pat);
+                // A default argument can refer to the parameters before it
+                compiler.getVariableAnalyzer().declareParameterNames(pat, type);
+                generateParameterNames(compiler, code, classWriter, pat, type, slots[i]);
             }
             if (!isStatic) {
                 code.aload(0);
             }
             for (int i = 0; i < pats.size(); i++) {
-                CodeGeneratorUtils.loadParameter(
-                        code, slots[i], compiler.getTypeResolver().extractParameterType(pats.get(i)));
+                CodeGeneratorUtils.loadParameter(code, slots[i], typeResolver.extractParameterType(pats.get(i)));
             }
             int methodRef = classWriter.getConstantPool().addMethodRef(className, name, fullDescriptor);
             if (isStatic) {
                 code.invokestatic(methodRef);
-            } else if (ConstantJavaMethod.METHOD_INIT.equals(name)) {
+            } else if (isConstructor) {
                 code.invokespecial(methodRef);
             } else {
                 code.invokevirtual(methodRef);
             }
             CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
             addMethod(compiler, classWriter, code, accessFlags, name, descriptor, ast);
+        }
+    }
+
+    /**
+     * Prepare a parameter for the function body: extract the names of a destructured parameter, and create the
+     * holder if closures share the parameter.
+     *
+     * @param compiler    the compiler
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param pat         the parameter
+     * @param type        the type descriptor of the parameter
+     * @param slot        the slot of the parameter
+     * @throws Swc4jByteCodeCompilerException if the pattern is not supported
+     */
+    public static void generateParameterNames(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstPat pat,
+            String type,
+            int slot) throws Swc4jByteCodeCompilerException {
+        ISwc4jAstPat innerPat = VariableAnalyzer.getParameterPattern(pat);
+        if (innerPat instanceof Swc4jAstBindingIdent bindingIdent) {
+            LocalVariable localVariable = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                    .getVariable(bindingIdent.getId().getSym());
+            if (localVariable.needsHolder()) {
+                VariableUtils.wrapInHolder(code, classWriter, localVariable);
+            }
+        } else {
+            CodeGeneratorUtils.loadParameter(code, slot, type);
+            PatternExtractionUtils.generateExtraction(compiler, code, classWriter, innerPat,
+                    new GenericTypeInfo.ElementType(type, null), Swc4jAstVarDeclKind.Let);
+        }
+    }
+
+    /**
+     * Prepare all parameters for the function body.
+     *
+     * @param compiler    the compiler
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param pats        the parameters
+     * @param slots       the slots of the parameters
+     * @throws Swc4jByteCodeCompilerException if a pattern is not supported
+     */
+    public static void generateParameterNames(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            List<ISwc4jAstPat> pats,
+            int[] slots) throws Swc4jByteCodeCompilerException {
+        for (int i = 0; i < slots.length; i++) {
+            generateParameterNames(compiler, code, classWriter, pats.get(i),
+                    compiler.getTypeResolver().extractParameterType(pats.get(i)), slots[i]);
         }
     }
 
@@ -385,23 +504,5 @@ public final class MethodGenerationUtils {
 
     private static String getSourceCode(ByteCodeCompiler compiler) {
         return compiler.getMemory().getScopedSourceCode().getSourceCode();
-    }
-
-    /**
-     * Create the holder of a parameter if a nested function shares it.
-     *
-     * @param compiler    the compiler
-     * @param code        the code builder
-     * @param classWriter the class writer
-     * @param pat         the pattern of the parameter
-     */
-    public static void wrapParameter(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstPat pat) {
-        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        BindingAnalyzer.forEachDeclaration(pat, bindingIdent -> {
-            LocalVariable localVariable = localVariableTable.getVariable(bindingIdent.getId().getSym());
-            if (localVariable != null && localVariable.needsHolder()) {
-                VariableUtils.wrapInHolder(code, classWriter, localVariable);
-            }
-        });
     }
 }

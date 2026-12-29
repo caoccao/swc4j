@@ -16,22 +16,20 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
-import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
-import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
-import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
-import com.caoccao.swc4j.ast.pat.Swc4jAstObjectPat;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.LoopLabelInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Generates the parts that loops have in common.
@@ -46,7 +44,7 @@ public final class LoopUtils {
      * @param compiler       the compiler
      * @param code           the code builder
      * @param classWriter    the class writer
-     * @param labelName      the label of the loop, or null
+     * @param labelNames     the labels of the loop
      * @param body           the body
      * @param returnTypeInfo the return type of the function
      * @param test           emits the test, which jumps to the end of the loop, and the start of the iteration
@@ -57,7 +55,7 @@ public final class LoopUtils {
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
-            String labelName,
+            List<String> labelNames,
             ISwc4jAstStmt body,
             ReturnTypeInfo returnTypeInfo,
             Part test,
@@ -65,8 +63,8 @@ public final class LoopUtils {
         CompilationContext context = compiler.getMemory().getCompilationContext();
         int testPc = code.getCurrentOffset();
         test.generate();
-        LoopLabelInfo breakLabel = new LoopLabelInfo(labelName);
-        LoopLabelInfo continueLabel = new LoopLabelInfo(labelName);
+        LoopLabelInfo breakLabel = new LoopLabelInfo(labelNames);
+        LoopLabelInfo continueLabel = new LoopLabelInfo(labelNames);
         context.pushBreakLabel(breakLabel);
         context.pushContinueLabel(continueLabel);
         compiler.getStatementProcessor().generateInScope(code, classWriter, body, returnTypeInfo);
@@ -84,43 +82,30 @@ public final class LoopUtils {
     }
 
     /**
-     * Store the value on the stack in the variable of a for-in or for-of loop. A declared variable is a new
-     * one for each iteration.
+     * Stores the value on the stack in the variable, the pattern or the member of a loop head.
      *
      * @param compiler    the compiler
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
-     * @param forHead     the head of the loop
-     * @param type        the type of the value
-     * @throws Swc4jByteCodeCompilerException if the head is not supported
+     * @param forHead     the loop head
+     * @param elementType the type of the value
+     * @throws Swc4jByteCodeCompilerException if the loop head is not supported
      */
     public static void storeIterationValue(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstForHead forHead,
-            String type) throws Swc4jByteCodeCompilerException {
-        Swc4jAstVarDeclKind kind = null;
-        Object target = forHead;
+            GenericTypeInfo.ElementType elementType) throws Swc4jByteCodeCompilerException {
         if (forHead instanceof Swc4jAstVarDecl varDecl && !varDecl.getDecls().isEmpty()) {
-            kind = varDecl.getKind();
-            target = varDecl.getDecls().get(0).getName();
-        }
-        if (target instanceof Swc4jAstArrayPat || target instanceof Swc4jAstObjectPat) {
-            PatternExtractionUtils.generateExtraction(compiler, code, classWriter, (ISwc4jAstPat) target, kind);
-        } else if (target instanceof Swc4jAstBindingIdent bindingIdent) {
-            if (kind == null) {
-                VariableUtils.storeVariable(
-                        compiler, code, classWriter, bindingIdent, bindingIdent.getId().getSym(), type);
-            } else {
-                LocalVariable localVariable = compiler.getVariableAnalyzer().declareVariable(
-                        bindingIdent, type, kind != Swc4jAstVarDeclKind.Const);
-                VariableUtils.storeInitialValue(code, classWriter, localVariable);
-            }
+            PatternExtractionUtils.generateExtraction(compiler, code, classWriter,
+                    varDecl.getDecls().get(0).getName(), elementType, varDecl.getKind());
+        } else if (forHead instanceof ISwc4jAstPat pat) {
+            PatternExtractionUtils.generateExtraction(compiler, code, classWriter, pat, elementType, null);
         } else {
             throw new Swc4jByteCodeCompilerException(
                     compiler.getMemory().getScopedSourceCode().getSourceCode(), forHead,
-                    "Unsupported loop variable: " + target.getClass().getSimpleName());
+                    "Unsupported loop variable: " + forHead.getClass().getSimpleName());
         }
     }
 

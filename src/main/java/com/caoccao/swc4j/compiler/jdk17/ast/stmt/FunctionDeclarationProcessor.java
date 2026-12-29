@@ -14,10 +14,15 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -27,29 +32,25 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.DeclarationCollector;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
-import com.caoccao.swc4j.compiler.memory.CompilationContext;
-import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
-import com.caoccao.swc4j.compiler.memory.ScopedStandaloneFunctionRegistry;
-import com.caoccao.swc4j.compiler.memory.ScopedTemplateCacheRegistry;
+import com.caoccao.swc4j.compiler.memory.*;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
 import java.util.List;
 
 /**
- * Collects standalone function declarations and determines the dummy class name for each package.
- * <p>
- * Standalone functions (not inside a class) are compiled into a dummy class named `$`.
- * If `$` already exists as a class name, `$1`, `$2`, etc. are tried until an available name is found.
- * <p>
- * This collector is stateless - all state is stored in the scoped registry in memory.
+ * Processes the functions and the variables that are declared outside of classes. Each namespace gets one class for
+ * them, with a static method for each function and a static field for each variable. The variables are initialized in
+ * source order when the program uses the class for the first time.
  */
 public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAstFnDecl> {
     /**
-     * Constructs a new FunctionDeclarationProcessor.
+     * Constructs a processor with the specified compiler.
      *
-     * @param compiler the bytecode compiler instance
+     * @param compiler the bytecode compiler
      */
     public FunctionDeclarationProcessor(ByteCodeCompiler compiler) {
         super(compiler);
@@ -59,21 +60,27 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
         return packageName.isEmpty() ? className : packageName.replace('.', '/') + "/" + className;
     }
 
+    private static String getName(Swc4jAstVarDeclarator declarator) {
+        return ((Swc4jAstBindingIdent) declarator.getName()).getId().getSym();
+    }
+
     /**
-     * Collect the standalone functions of a program. The functions of a package become the static methods of a
-     * class, whose name does not clash with a declared class.
+     * Collects the functions and the variables, and creates the class that has them in each namespace.
      *
-     * @param declarations the declarations
+     * @param declarations the declarations of the program, whose types are registered
      */
     public void collect(List<DeclarationCollector.Declaration> declarations) {
         ScopedStandaloneFunctionRegistry registry = getRegistry();
         for (DeclarationCollector.Declaration declaration : declarations) {
+            // A function without a body is an overload signature or a declaration
             if (declaration.decl() instanceof Swc4jAstFnDecl fnDecl && fnDecl.getFunction().getBody().isPresent()) {
                 registry.addFunction(declaration.packageName(), fnDecl);
+            } else if (declaration.decl() instanceof Swc4jAstVarDecl varDecl && !varDecl.isDeclare()) {
+                registry.addVariable(declaration.packageName(), varDecl);
             }
         }
         var javaTypeRegistry = compiler.getMemory().getScopedJavaTypeRegistry();
-        for (String packageName : registry.getPackagesWithFunctions()) {
+        for (String packageName : registry.getPackages()) {
             String className = "$";
             for (int i = 1; javaTypeRegistry.resolveByInternalName(getInternalName(packageName, className)) != null; i++) {
                 className = "$" + i;
@@ -82,9 +89,24 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             JavaTypeInfo typeInfo = new JavaTypeInfo(className, packageName, getInternalName(packageName, className));
             typeInfo.setDeclaredInTypeScript(true);
             javaTypeRegistry.registerClass(typeInfo.getInternalName().replace('/', '.'), typeInfo);
+            for (Swc4jAstVarDecl varDecl : registry.getVariables(packageName)) {
+                for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
+                    // The name is known, but its type is collected later
+                    typeInfo.addField(getName(declarator), new FieldInfo(getName(declarator), null, true));
+                }
+            }
         }
     }
 
+    /**
+     * Generates the classes of all functions and variables.
+     *
+     * @param code           not used
+     * @param classWriter    not used
+     * @param fnDecl         not used
+     * @param returnTypeInfo not used
+     * @throws Swc4jByteCodeCompilerException if a function or a variable cannot be generated
+     */
     @Override
     public void generate(
             CodeBuilder code,
@@ -92,19 +114,23 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             Swc4jAstFnDecl fnDecl,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         ScopedStandaloneFunctionRegistry registry = getRegistry();
-        for (String packageName : registry.getPackagesWithFunctions()) {
-            generateClass(packageName, registry.getDummyClassName(packageName), registry.getFunctions(packageName));
+        for (String packageName : registry.getPackages()) {
+            generateClass(packageName, registry.getDummyClassName(packageName),
+                    registry.getFunctions(packageName), registry.getVariables(packageName));
         }
     }
 
-    private void generateClass(String packageName, String className, List<Swc4jAstFnDecl> fnDecls)
+    private void generateClass(
+            String packageName, String className, List<Swc4jAstFnDecl> fnDecls, List<Swc4jAstVarDecl> varDecls)
             throws Swc4jByteCodeCompilerException {
         String internalName = getInternalName(packageName, className);
+        ISwc4jAst ast = fnDecls.isEmpty() ? varDecls.get(0) : fnDecls.get(0);
         CompilationContext context = compiler.getMemory().getCompilationContext();
         ScopedTemplateCacheRegistry templateCacheRegistry = compiler.getMemory().getScopedTemplateCacheRegistry();
         ClassWriter classWriter = new ClassWriter(internalName, ConstantJavaType.JAVA_LANG_OBJECT);
         compiler.getMemory().getScopedPackage().enterPackage(packageName);
         context.pushClass(internalName);
+        compiler.getMemory().getClassWriters().put(internalName, classWriter);
         templateCacheRegistry.enterScope();
         try {
             generateDefaultConstructor(classWriter);
@@ -114,18 +140,18 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
                         .filter(otherFnDecl -> name.equals(otherFnDecl.getIdent().getSym()))
                         .map(Swc4jAstFnDecl::getFunction).toList();
                 MethodGenerationUtils.generateFunction(compiler, classWriter, fnDecl.getFunction(),
-                        MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC, name, functions, fnDecl);
+                        MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                        JvmNameUtils.encode(name), functions, fnDecl);
             }
-            if (!templateCacheRegistry.getCurrentCaches().isEmpty()) {
-                compiler.getClassProcessor().generateTemplateCaches(classWriter, fnDecls.get(0), null);
-            }
-            compiler.getMemory().getByteCodeMap().put(internalName.replace('/', '.'), classWriter.toByteArray());
+            generateVariables(classWriter, ast, varDecls);
+            compiler.getMemory().addByteCode(internalName, classWriter.toByteArray(), ast);
         } catch (IOException | IllegalStateException e) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), fnDecls.get(0),
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), ast,
                     "Failed to generate bytecode for standalone functions in "
                             + internalName.replace('/', '.') + ": " + e.getMessage(), e);
         } finally {
             templateCacheRegistry.exitScope();
+            compiler.getMemory().getClassWriters().remove(internalName);
             context.popClass();
             compiler.getMemory().getScopedPackage().exitScope();
         }
@@ -139,6 +165,42 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
         code.returnVoid();
         MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                 ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V, null, null);
+    }
+
+    /**
+     * Generate the fields of the variables and the static initializer.
+     */
+    private void generateVariables(ClassWriter classWriter, ISwc4jAst ast, List<Swc4jAstVarDecl> varDecls)
+            throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
+                .resolveByInternalName(classWriter.getClassName());
+        compiler.getMemory().resetCompilationContext(true);
+        CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
+        boolean hasCode = false;
+        for (Swc4jAstVarDecl varDecl : varDecls) {
+            for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
+                String name = getName(declarator);
+                FieldInfo fieldInfo = typeInfo.getField(name);
+                if (fieldInfo.descriptor() == null) {
+                    // This reports why the type could not be collected
+                    compiler.getTypeResolver().extractType(
+                            (Swc4jAstBindingIdent) declarator.getName(), declarator.getInit());
+                    throw new Swc4jByteCodeCompilerException(getSourceCode(), declarator,
+                            "The type of the variable " + name + " cannot be inferred. Add a type annotation");
+                }
+                classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                        name, fieldInfo.descriptor());
+                if (declarator.getInit().isPresent()) {
+                    LineNumberUtils.setLineNumber(compiler, code, declarator);
+                    compiler.getExpressionProcessor().generateValue(code, classWriter, declarator.getInit().get(),
+                            fieldInfo.descriptor(), fieldInfo.genericTypeInfo());
+                    code.putstatic(classWriter.getConstantPool().addFieldRef(
+                            classWriter.getClassName(), name, fieldInfo.descriptor()));
+                    hasCode = true;
+                }
+            }
+        }
+        compiler.getClassProcessor().addStaticInitializer(classWriter, ast, code, hasCode);
     }
 
     private ScopedStandaloneFunctionRegistry getRegistry() {

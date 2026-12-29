@@ -14,81 +14,95 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
-import com.caoccao.swc4j.compiler.asm.ClassWriter;
-import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ClassCollector;
+import com.caoccao.swc4j.compiler.memory.CompilationContext;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.Map;
+
 /**
- * Utility class for class expression preparation and generation.
+ * Utility class for compiling and preparing class expressions.
  */
 public final class ClassExprUtils {
     private ClassExprUtils() {
     }
 
     /**
-     * Ensure a class expression has been compiled and registered.
+     * Generate a class expression, unless its class exists already. A finally block and a field initializer are
+     * generated several times, but their class expression is one class.
      *
-     * @param compiler    the bytecode compiler
-     * @param classExpr   the class expression
-     * @param classWriter the class writer
-     * @return the class expression info
-     * @throws Swc4jByteCodeCompilerException if compilation fails
-     */
-    public static ClassExprInfo ensureClassGenerated(
-            ByteCodeCompiler compiler,
-            Swc4jAstClassExpr classExpr,
-            ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
-        ClassExprInfo info = prepareClassExpr(compiler, classExpr);
-        var scopedContext = compiler.getMemory().getScopedCompilationContext();
-        scopedContext.enterScope(true);
-        try {
-            compiler.getClassProcessor().generate(new CodeBuilder(), classWriter, classExpr.getClazz(), null);
-        } finally {
-            scopedContext.exitScope();
-        }
-        return info;
-    }
-
-    /**
-     * Prepare a class expression by assigning a unique name and registering it.
-     *
-     * @param compiler  the bytecode compiler
+     * @param compiler  the compiler
      * @param classExpr the class expression
-     * @return the class expression info
-     * @throws Swc4jByteCodeCompilerException if preparation fails
+     * @return the class
+     * @throws Swc4jByteCodeCompilerException if the class cannot be generated
      */
-    public static ClassExprInfo prepareClassExpr(
-            ByteCodeCompiler compiler,
-            Swc4jAstClassExpr classExpr) throws Swc4jByteCodeCompilerException {
-        String className = classExpr.getIdent().map(Swc4jAstIdent::getSym)
-                .orElseGet(() -> "$ClassExpr" + compiler.getMemory().getCompilationContext().incrementAndGetClassExprCounter());
-        if (classExpr.getIdent().isEmpty()) {
-            classExpr.setIdent(Swc4jAstIdent.create(className));
+    public static JavaTypeInfo ensureClassGenerated(ByteCodeCompiler compiler, Swc4jAstClassExpr classExpr)
+            throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo typeInfo = prepareClassExpr(compiler, classExpr);
+        ClassExprInfo classExprInfo = compiler.getMemory().getClassExprInfos().get(classExpr);
+        if (classExprInfo.isGenerated()) {
+            return typeInfo;
         }
-        Swc4jAstClassDecl classDecl = Swc4jAstClassDecl.create(classExpr.getIdent().get(), classExpr.getClazz());
-
-        String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
-        String qualifiedName = currentPackage.isEmpty() ? className : currentPackage + "." + className;
-        String internalName = qualifiedName.replace('.', '/');
-
-        new ClassCollector(compiler).registerClassExpr(classDecl, currentPackage);
-        return new ClassExprInfo(className, qualifiedName, internalName);
+        compiler.getMemory().getClassExprInfos().put(classExpr, new ClassExprInfo(typeInfo, true));
+        String localName = classExpr.getIdent().map(Swc4jAstIdent::getSym).orElse(null);
+        var registry = compiler.getMemory().getScopedJavaTypeRegistry();
+        // A constructor resets the context of the method that is generated at the moment
+        CompilationContext outerContext = compiler.getMemory().getCompilationContext();
+        compiler.getMemory().pushCompilationContext(true).inheritTypeParameters(outerContext);
+        if (localName != null) {
+            registry.enterLocalType(localName, typeInfo);
+        }
+        try {
+            compiler.getClassProcessor().generateClass(classExpr.getClazz(), typeInfo);
+        } finally {
+            if (localName != null) {
+                registry.exitLocalType();
+            }
+            compiler.getMemory().popCompilationContext();
+        }
+        return typeInfo;
     }
 
     /**
-     * Class expression information record.
+     * Get the class of a class expression. The class gets a name that nothing else uses. The name in the source code
+     * is only known inside the class.
      *
-     * @param className     the simple class name
-     * @param qualifiedName the fully qualified class name
-     * @param internalName  the JVM internal name
+     * @param compiler  the compiler
+     * @param classExpr the class expression
+     * @return the class
+     * @throws Swc4jByteCodeCompilerException if the members of the class cannot be collected
      */
-    public record ClassExprInfo(String className, String qualifiedName, String internalName) {
+    public static JavaTypeInfo prepareClassExpr(ByteCodeCompiler compiler, Swc4jAstClassExpr classExpr)
+            throws Swc4jByteCodeCompilerException {
+        Map<Swc4jAstClassExpr, ClassExprInfo> classExprInfos = compiler.getMemory().getClassExprInfos();
+        ClassExprInfo classExprInfo = classExprInfos.get(classExpr);
+        if (classExprInfo == null) {
+            String localName = classExpr.getIdent().map(Swc4jAstIdent::getSym).orElse(null);
+            String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
+            String prefix = currentPackage.isEmpty() ? "$ClassExpr" : currentPackage.replace('.', '/') + "/$ClassExpr";
+            // The name in the source code only helps to read a stack trace
+            String internalName =
+                    compiler.getMemory().getUniqueClassName(prefix) + (localName == null ? "" : "$" + localName);
+            classExprInfo = new ClassExprInfo(new ClassCollector(compiler).registerClassExpr(
+                    classExpr.getClazz(), localName, currentPackage, internalName), false);
+            classExprInfos.put(classExpr, classExprInfo);
+        }
+        return classExprInfo.typeInfo();
+    }
+
+    /**
+     * A class expression that is registered.
+     *
+     * @param typeInfo    the class
+     * @param isGenerated true if its code is generated
+     */
+    public record ClassExprInfo(JavaTypeInfo typeInfo, boolean isGenerated) {
     }
 }

@@ -29,6 +29,20 @@ public final class ObjectApiUtils {
     private ObjectApiUtils() {
     }
 
+    /**
+     * Copy the entries of an object into an object literal, as {@code {...source}} does.
+     *
+     * @param target the new object
+     * @param source the object, null has no entries
+     */
+    public static void copyMembers(Map<Object, Object> target, Object source) {
+        if (source instanceof Map<?, ?> map) {
+            target.putAll(map);
+        } else if (source != null) {
+            throw new ClassCastException("Cannot spread " + source.getClass().getName() + " in an object");
+        }
+    }
+
     private static RuntimeException getAccessException(Object object, Object key) {
         return object == null
                 ? new NullPointerException("Cannot access member " + key + " of null")
@@ -36,11 +50,11 @@ public final class ObjectApiUtils {
     }
 
     /**
-     * Get a member of a map, a list or an array.
+     * Get a member of an object. A list, an array and a string have elements and a length.
      *
      * @param object the object
-     * @param key    the key or the index
-     * @return the member, or null if it is absent
+     * @param key    the key
+     * @return the value, null if the map, the list or the string does not have the member
      */
     public static Object getMember(Object object, Object key) {
         if (object instanceof Map<?, ?> map) {
@@ -49,24 +63,42 @@ public final class ObjectApiUtils {
         if (object instanceof List<?> list) {
             return LENGTH.equals(key) ? list.size() : ArrayListApiUtils.get(list, toIndex(key));
         }
-        if (object instanceof String string && LENGTH.equals(key)) {
-            return string.length();
+        if (object instanceof String string) {
+            return LENGTH.equals(key) ? string.length() : StringApiUtils.characterAtOrNull(string, toIndex(key));
         }
         if (object != null && object.getClass().isArray()) {
             return LENGTH.equals(key) ? Array.getLength(object) : Array.get(object, toIndex(key));
+        }
+        if (object instanceof Throwable throwable && key instanceof String name) {
+            switch (name) {
+                case "cause" -> {
+                    return ErrorApiUtils.getCause(throwable);
+                }
+                case "message" -> {
+                    return ErrorApiUtils.getMessage(throwable);
+                }
+                case "name" -> {
+                    return ErrorApiUtils.getName(throwable);
+                }
+                case "stack" -> {
+                    return ErrorApiUtils.getStack(throwable);
+                }
+                default -> {
+                }
+            }
         }
         throw getAccessException(object, key);
     }
 
     /**
-     * Tell if a map has a key.
+     * Check if a map has a key.
      *
      * @param key the key
      * @param map the map
-     * @return true if the map has the key
+     * @return true if the map contains the key or its string form, which is the key in an object literal
      */
     public static boolean hasMember(Object key, Map<?, ?> map) {
-        return map.containsKey(String.valueOf(key));
+        return map.containsKey(key) || !(key instanceof String) && map.containsKey(String.valueOf(key));
     }
 
     /**
@@ -129,8 +161,31 @@ public final class ObjectApiUtils {
         }
     }
 
+    /**
+     * Get the index that a key stands for.
+     *
+     * @param key the key
+     * @return the index or -1 if the key is no index
+     */
     private static int toIndex(Object key) {
-        return key instanceof Number number ? number.intValue() : Integer.parseInt(String.valueOf(key));
+        if (key instanceof Number number) {
+            return toIndex(number.doubleValue());
+        }
+        try {
+            return Integer.parseInt(String.valueOf(key));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Get the index that a number stands for.
+     *
+     * @param key the number
+     * @return the index or -1 if the number is negative, too large or no integer
+     */
+    public static int toIndex(double key) {
+        return key >= 0 && key <= Integer.MAX_VALUE && key == Math.rint(key) ? (int) key : -1;
     }
 
     /**

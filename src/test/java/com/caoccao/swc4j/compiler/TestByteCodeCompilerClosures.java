@@ -58,6 +58,78 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCapturesInAssignmentTargets(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {};
+                  const g = (): void => {
+                    m.a = 1
+                  };
+                  g();
+                  return m
+                }""")).hasToString("{a=1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a = [1];
+                  const g = (): void => {
+                    a[0] = 5
+                  };
+                  g();
+                  return a
+                }""")).hasToString("[5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  x: int = 1
+                }
+                export function f(): int {
+                  const a: A = new A();
+                  const g = (): void => {
+                    a.x = 5
+                  };
+                  g();
+                  return a.x
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {};
+                  ["a", "b"].forEach(k => {
+                    m[k] = 1
+                  });
+                  return m
+                }""")).hasToString("{a=1, b=1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const v: int = 5;
+                  const g = (): Object => {
+                    const [a = v] = [];
+                    return a
+                  };
+                  return g()
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const v: Integer = 5;
+                  const g = (x: Integer = v): Integer => x;
+                  return g()
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  const g = (): int => n;
+                  const [a = (n = 5)] = [];
+                  return g()
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  const g = (): int => n;
+                  const [a = n++] = [];
+                  return g()
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstantVariables(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 export function f(): int {
@@ -289,6 +361,97 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
                   let x: int = 33;
                   return f(x)
                 }""")).isEqualTo(66);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInferredTypesOfLocalVariables(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let s: String = "";
+                  for (const c of "abc") {
+                    const u = c.toUpperCase();
+                    s += u
+                  }
+                  return s
+                }""")).isEqualTo("ABC");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  for (const i in [5]) {
+                    const k = i.trim();
+                    return k
+                  }
+                  return ""
+                }""")).isEqualTo("0");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v(): int {
+                    return 3
+                  }
+                }
+                export function f(): int {
+                  const a: A[] = [new A()];
+                  for (const x of a) {
+                    const v = x.v();
+                    return v
+                  }
+                  return 0
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const g = (): String => {
+                    for (const c of "a") {
+                      const u = c.toUpperCase();
+                      return u
+                    }
+                    return ""
+                  };
+                  return g()
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error("x")
+                  } catch ({message}) {
+                    const l = message.toUpperCase();
+                    return l
+                  }
+                }""")).isEqualTo("X");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g() {
+                  for (const c of "a") {
+                    return c.toUpperCase()
+                  }
+                  return ""
+                }
+                export function f(): Object {
+                  return g()
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  let c: int = 5;
+                  for (const c of "abc") {
+                    const u = c;
+                    return u
+                  }
+                  return ""
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let a: int = 5;
+                  {
+                    const {a} = {a: "q"};
+                    const b = a;
+                    return b
+                  }
+                }""")).isEqualTo("q");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  if (true) {
+                    var [a] = [1]
+                  }
+                  return a
+                }""")).isEqualTo(1);
     }
 
     @ParameterizedTest
@@ -854,6 +1017,103 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testVarInLoops(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { IntSupplier } from "java.util.function";
+                export function f(): int {
+                  let g: IntSupplier = null;
+                  for (var i: int = 0;i<3;i++) {
+                    if (i == 0)g = (): int => i
+                  }
+                  return g.getAsInt()
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { IntSupplier } from "java.util.function";
+                export function f(): int {
+                  let g: IntSupplier = null;
+                  for (let k: int = 0;k<3;k++) {
+                    var j: int = k+1;
+                    if (k == 0)g = (): int => j
+                  }
+                  return g.getAsInt()
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { IntSupplier } from "java.util.function";
+                export function f(): Object {
+                  const fs = [];
+                  for (var i: int = 0;i<3;i++) {
+                    fs.push((): int => i)
+                  }
+                  const r = [];
+                  for (const g of fs) {
+                    r.push((g as IntSupplier).getAsInt())
+                  }
+                  return r
+                }""")).hasToString("[3, 3, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {IntSupplier} from "java.util.function";
+                export function f(): Object {
+                  const fs = [];
+                  for (let i: int = 0;i<3;i++) {
+                    fs.push((): int => i)
+                  }
+                  const r = [];
+                  for (const g of fs) {
+                    r.push((g as IntSupplier).getAsInt())
+                  }
+                  return r
+                }""")).hasToString("[0, 1, 2]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {IntSupplier} from "java.util.function";
+                export function f(): Object {
+                  const fs = [];
+                  for (const x of [1, 2]) {
+                    fs.push((): Object => x)
+                  }
+                  const r = [];
+                  for (const g of fs) {
+                    r.push((g as () => Object)())
+                  }
+                  return r
+                }""")).hasToString("[1, 2]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  var x: int = 1;
+                  {
+                    var x: int = 9
+                  }
+                  return x
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  var x: int = 1;
+                  const g = (): void => {
+                    x = 9
+                  };
+                  g();
+                  return x
+                }""")).isEqualTo(9);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  if (false) {
+                    var x: int = 1
+                  }
+                  return x
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const fs = [];
+                  for (let [i, j] = [0, 0];i<2;i++) {
+                    fs.push((): Object => i)
+                  }
+                  const r = [];
+                  for (const g of fs)r.push((g as () => Object)());
+                  return r
+                }""")).hasToString("[0, 1]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testVariablesOfLoopIterations(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { IntSupplier } from "java.util.function";
@@ -937,5 +1197,145 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVariablesOfSwitchClauses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  switch (1) {
+                    case 0: let y: int = 1;
+                    break;
+                    case 1: y = 5;
+                    const g = (): void => {
+                      y = 7
+                    };
+                    g();
+                    return y
+                  }
+                  return 0
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  switch (1) {
+                    case 1: const g = (): int => h();
+                    const h = (): int => 3;
+                    return g()
+                  }
+                  return 0
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  switch (1) {
+                    case 1: const g = (): int => y;
+                    let y: int = 3;
+                    return g()
+                  }
+                  return 0
+                }""")).isEqualTo(3);
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  switch (1) {
+                    case 0: let y: int = 1;
+                    break;
+                    case 1: return y
+                  }
+                  return 0
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let r: int = 0;
+                  for (let i: int = 0;i<3;i++) {
+                    switch (i) {
+                      case 0: let k: int = 10;
+                      const g = (): void => {
+                        k++
+                      };
+                      g();
+                      r += k;
+                      break;
+                      case 1: k = 1;
+                      r += k;
+                      break
+                    }
+                  }
+                  return r
+                }""")).isEqualTo(12);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVariablesUsedBeforeTheirDeclaration(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { AutoCloseable } from "java.lang";
+                class R implements AutoCloseable {
+                  v: int = 1;
+                  close(): void {}
+                }
+                export function f(): int {
+                  const h = (): int => r.v;
+                  using r: R = new R();
+                  return h()
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { AutoCloseable } from "java.lang";
+                class R implements AutoCloseable {
+                  v: int = 1;
+                  close(): void {}
+                }
+                export function f(): int {
+                  {
+                    const h = (): int => r.v;
+                    using r: R = new R();
+                    return h()
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { AutoCloseable } from "java.lang";
+                class R implements AutoCloseable {
+                  static s: String = "";
+                  close(): void {
+                    R.s += "x"
+                  }
+                }
+                function g(): int {
+                  const h = (): Object => r;
+                  using r: R = new R();
+                  h();
+                  return 1
+                }
+                export function f(): String {
+                  g();
+                  return R.s
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const g = (): Object => a;
+                  const {a} = {a: 1};
+                  return g()
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const h = (): int => y;
+                  let y: int = 3;
+                  return h()
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let r: int = 0;
+                  for (let i: int = 0;i<2;i++) {
+                    const h = (): int => z;
+                    const z: int = i+2;
+                    r += h()
+                  }
+                  return r
+                }""")).isEqualTo(5);
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  const a = x+1;
+                  let x: int = 1;
+                  return a
+                }""");
     }
 }

@@ -21,12 +21,11 @@ import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -48,40 +47,17 @@ public final class StringLiteralProcessor extends BaseAstProcessor<Swc4jAstStr> 
             ClassWriter classWriter,
             Swc4jAstStr str,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
         String value = str.getValue();
-        // Check if we need to convert to char based on return type
-        if (returnTypeInfo != null && (returnTypeInfo.type() == ReturnType.CHAR
-                || (returnTypeInfo.type() == ReturnType.OBJECT && ConstantJavaType.LJAVA_LANG_CHARACTER.equals(returnTypeInfo.descriptor())))) {
-            // Convert string to char - use first character
-            if (value.length() > 0) {
-                char charValue = value.charAt(0);
-                // For large char values (> 32767), use ldc instead of iconst
-                // iconst range: -32768 to 32767 (sipush max)
-                // char range: 0 to 65535
-                if (charValue <= 32767) {
-                    code.iconst(charValue);
-                } else {
-                    int charIndex = cp.addInteger(charValue);
-                    code.ldc(charIndex);
-                }
-                // Box to Character if needed
-                if (returnTypeInfo.type() == ReturnType.OBJECT && ConstantJavaType.LJAVA_LANG_CHARACTER.equals(returnTypeInfo.descriptor())) {
-                    int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_CHARACTER, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.C__LJAVA_LANG_CHARACTER);
-                    code.invokestatic(valueOfRef);
-                }
-            } else {
-                // Empty string, use null character
-                code.iconst(0);
-                if (returnTypeInfo.type() == ReturnType.OBJECT && ConstantJavaType.LJAVA_LANG_CHARACTER.equals(returnTypeInfo.descriptor())) {
-                    int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_CHARACTER, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.C__LJAVA_LANG_CHARACTER);
-                    code.invokestatic(valueOfRef);
-                }
-            }
-        } else {
-            // Regular string
-            int stringIndex = cp.addString(value);
-            code.ldc(stringIndex);
+        String targetType = returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+        if (!ConstantJavaType.ABBR_CHARACTER.equals(TypeConversionUtils.getPrimitiveType(targetType))) {
+            code.ldc(classWriter.getConstantPool().addString(value));
+            return;
         }
+        if (value.length() != 1) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), str,
+                    "A char needs a string with exactly one UTF-16 unit, but this one has " + value.length());
+        }
+        CodeGeneratorUtils.loadInt(code, classWriter, value.charAt(0));
+        TypeConversionUtils.boxPrimitiveType(code, classWriter, ConstantJavaType.ABBR_CHARACTER, targetType);
     }
 }

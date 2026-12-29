@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
@@ -27,14 +28,16 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
-import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -61,15 +64,10 @@ public final class VarDeclProcessor extends BaseAstProcessor<Swc4jAstVarDecl> {
             if (name instanceof Swc4jAstBindingIdent bindingIdent) {
                 generateBindingIdentDecl(code, classWriter, varDecl.getKind(), declarator, bindingIdent);
             } else if (name instanceof Swc4jAstArrayPat || name instanceof Swc4jAstObjectPat) {
-                if (declarator.getInit().isEmpty()) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), declarator,
-                            (name instanceof Swc4jAstArrayPat ? "Array" : "Object") + " destructuring requires an initializer");
-                }
-                compiler.getExpressionProcessor().generateValue(code, classWriter, declarator.getInit().get(), null);
-                PatternExtractionUtils.generateExtraction(compiler, code, classWriter, name, varDecl.getKind());
+                generatePatternDecl(code, classWriter, varDecl.getKind(), declarator, name);
             } else {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), name,
-                        "Unsupported pattern type in variable declaration: " + name.getClass().getName());
+                        "Unsupported pattern type in variable declaration: " + name.getClass().getSimpleName());
             }
         }
     }
@@ -80,39 +78,55 @@ public final class VarDeclProcessor extends BaseAstProcessor<Swc4jAstVarDecl> {
             Swc4jAstVarDeclKind kind,
             Swc4jAstVarDeclarator declarator,
             Swc4jAstBindingIdent bindingIdent) throws Swc4jByteCodeCompilerException {
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        LocalVariableTable localVariableTable = context.getLocalVariableTable();
-        String name = bindingIdent.getId().getSym();
-        LocalVariable localVariable = localVariableTable.enterDeclaration(bindingIdent);
-        if (localVariable == null) {
-            localVariable = compiler.getVariableAnalyzer().declareVariable(
-                    bindingIdent,
-                    compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit()),
-                    kind != Swc4jAstVarDeclKind.Const);
-        }
-        // The variable has a value already if a nested function captured it or if it is a var in a nested block
-        boolean isInitialized = context.isEarlyDeclaration(bindingIdent)
-                || localVariableTable.getHoistedVariables().contains(localVariable);
+        LocalVariable localVariable =
+                compiler.getVariableAnalyzer().declareVariable(bindingIdent, declarator, kind);
         if (declarator.getInit().isEmpty()) {
-            if (!isInitialized) {
-                VariableUtils.storeDefaultValue(code, classWriter, localVariable);
+            // A var without a value keeps the one that it has, for example in a loop
+            if (kind != Swc4jAstVarDeclKind.Var) {
+                CodeGeneratorUtils.loadDefaultValue(code, localVariable.type());
+                VariableUtils.storeDeclaredValue(compiler, code, classWriter, bindingIdent, localVariable);
             }
             return;
         }
+        ISwc4jAstExpr initExpr = declarator.getInit().get();
         ReturnTypeInfo variableTypeInfo = ReturnTypeInfo.of(
-                getSourceCode(), declarator, localVariable.type(), context.getGenericTypeInfoMap().get(name));
-        if (AstUtils.stripParentheses(declarator.getInit().get()) instanceof Swc4jAstArrowExpr arrowExpr) {
-            // A recursive function without a holder for its variable refers to itself
+                getSourceCode(), declarator, localVariable.type(), localVariable.details().genericTypeInfo());
+        if (AstUtils.stripParentheses(initExpr) instanceof Swc4jAstArrowExpr arrowExpr) {
+            // The arrow function can call itself. It reads a variable with a holder like all other functions.
             compiler.getArrowExpressionProcessor().generate(
-                    code, classWriter, arrowExpr, variableTypeInfo, localVariable.needsHolder() ? null : name);
+                    code, classWriter, arrowExpr, variableTypeInfo,
+                    localVariable.needsHolder() ? null : localVariable.name(), localVariable.type());
+            ValueConversionUtils.convert(
+                    compiler, code, classWriter, initExpr, code.getTopType(), localVariable.type());
         } else {
-            compiler.getExpressionProcessor().generate(code, classWriter, declarator.getInit().get(), variableTypeInfo);
+            compiler.getExpressionProcessor().generate(code, classWriter, initExpr, variableTypeInfo);
         }
-        if (isInitialized && localVariable.needsHolder()) {
-            // The nested functions have the holder already
-            VariableUtils.storeInHolder(compiler, code, classWriter, bindingIdent, name, localVariable.type());
-        } else {
-            VariableUtils.storeInitialValue(code, classWriter, localVariable);
+        VariableUtils.storeDeclaredValue(compiler, code, classWriter, bindingIdent, localVariable);
+    }
+
+    private void generatePatternDecl(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstVarDeclKind kind,
+            Swc4jAstVarDeclarator declarator,
+            ISwc4jAstPat pat) throws Swc4jByteCodeCompilerException {
+        if (declarator.getInit().isEmpty()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), declarator,
+                    (pat instanceof Swc4jAstArrayPat ? "Array" : "Object") + " destructuring requires an initializer");
         }
+        ISwc4jAstExpr initExpr = declarator.getInit().get();
+        var typeAnn = compiler.getTypeResolver().getTypeAnn(pat);
+        String type = typeAnn.isEmpty()
+                ? null : compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.get().getTypeAnn());
+        GenericTypeInfo genericTypeInfo = typeAnn.isEmpty()
+                ? compiler.getTypeResolver().inferGenericTypeInfo(initExpr)
+                : compiler.getTypeResolver().extractGenericTypeInfo(typeAnn);
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)) {
+            type = null;
+        }
+        String valueType = compiler.getExpressionProcessor().generateValue(
+                code, classWriter, initExpr, type, type == null ? null : genericTypeInfo);
+        PatternExtractionUtils.generateExtraction(
+                compiler, code, classWriter, pat, new GenericTypeInfo.ElementType(valueType, genericTypeInfo), kind);
     }
 }

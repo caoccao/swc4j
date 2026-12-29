@@ -446,7 +446,7 @@ const sparse = [1, , 3, , 5]  // Holes at index 1 and 3
 - ArrayList: Store `null` for holes
 - Java array: Use default value (0 for int, null for Object)
 
-**Status:** ❌ Not tested - Need to verify hole handling
+**Status:** ✅ Implemented. A hole is `null` in a list and in an array of references, and an error in an array of primitives
 
 **Implementation:**
 ```java

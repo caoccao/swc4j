@@ -38,6 +38,7 @@ public final class TypeParameterScope {
      * Maps type parameter names to their constraint types (or null for Object).
      * Example: for {@code <T extends Number>}, maps "T" -> TsTypeRef("Number")
      */
+    private final Map<String, GenericTypeInfo.ElementType> typeArguments = new HashMap<>();
     private final Map<String, ISwc4jAstTsType> typeParameterConstraints;
 
     /**
@@ -90,6 +91,16 @@ public final class TypeParameterScope {
     }
 
     /**
+     * Get the type argument that replaces a type parameter.
+     *
+     * @param name the type parameter name
+     * @return the type, or null if the type parameter is erased
+     */
+    public GenericTypeInfo.ElementType getTypeArgument(String name) {
+        return typeArguments.get(name);
+    }
+
+    /**
      * Check if this scope is empty (no type parameters).
      *
      * @return true if empty
@@ -106,5 +117,15 @@ public final class TypeParameterScope {
      */
     public boolean isTypeParameter(String name) {
         return typeParameterConstraints.containsKey(name);
+    }
+
+    /**
+     * Set the type argument that replaces a type parameter.
+     *
+     * @param name         the type parameter name
+     * @param typeArgument the type
+     */
+    public void setTypeArgument(String name, GenericTypeInfo.ElementType typeArgument) {
+        typeArguments.put(name, typeArgument);
     }
 }

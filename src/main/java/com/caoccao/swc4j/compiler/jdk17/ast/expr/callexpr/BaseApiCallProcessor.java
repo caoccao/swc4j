@@ -23,6 +23,9 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -30,19 +33,19 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 import java.util.List;
 
 /**
- * Generates the calls of the JavaScript methods that arrays, lists and strings have. The receiver is on the stack,
- * so the same code serves plain calls and optional chains.
+ * Base class of the processors for the JavaScript methods of strings, lists and Java arrays.
  */
 abstract class BaseApiCallProcessor {
     /**
-     * The compiler.
+     * The type descriptor of the functions that compare two elements.
      */
+    protected static final String COMPARISON = ConstantJavaType.LJAVA_UTIL_FUNCTION_BI_FUNCTION;
     protected final ByteCodeCompiler compiler;
 
     /**
-     * Constructs a new BaseApiCallProcessor.
+     * Constructs a processor with the specified compiler.
      *
-     * @param compiler the bytecode compiler instance
+     * @param compiler the bytecode compiler
      */
     protected BaseApiCallProcessor(ByteCodeCompiler compiler) {
         this.compiler = compiler;
@@ -51,10 +54,10 @@ abstract class BaseApiCallProcessor {
     /**
      * Evaluate the arguments that a method does not use.
      *
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
      * @param args        the arguments
-     * @param startIndex  the index of the first unused argument
+     * @param startIndex  the index of the first argument that is not used
      * @throws Swc4jByteCodeCompilerException if an argument cannot be generated
      */
     protected void discardArguments(
@@ -66,25 +69,45 @@ abstract class BaseApiCallProcessor {
     }
 
     /**
-     * Generate a call, whose receiver is on the stack.
+     * Generate the call. The receiver is on the stack.
      *
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
-     * @param call        the target and the arguments of the call
-     * @throws Swc4jByteCodeCompilerException if the method or an argument is not supported
+     * @param call        the call
+     * @throws Swc4jByteCodeCompilerException if the method or its arguments are not supported
      */
     abstract void generateCall(CodeBuilder code, ClassWriter classWriter, ApiCall call)
             throws Swc4jByteCodeCompilerException;
 
     /**
-     * Generate an int argument.
+     * Generate an argument that is a function, or null if it is missing.
      *
-     * @param code         the code builder
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param args        the arguments
+     * @param index       the index of the argument
+     * @param type        the type descriptor of the functional interface
+     * @throws Swc4jByteCodeCompilerException if the argument is no function with matching types
+     */
+    protected void generateFunctionArgument(
+            CodeBuilder code, ClassWriter classWriter, List<Swc4jAstExprOrSpread> args, int index, String type)
+            throws Swc4jByteCodeCompilerException {
+        if (isMissing(args, index)) {
+            code.aconst_null();
+        } else {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, args.get(index).getExpr(), type);
+        }
+    }
+
+    /**
+     * Generate an argument of the type int.
+     *
+     * @param code         the code
      * @param classWriter  the class writer
      * @param args         the arguments
      * @param index        the index of the argument
-     * @param defaultValue the value if the argument is absent
-     * @throws Swc4jByteCodeCompilerException if the argument is not a number
+     * @param defaultValue the value of a missing argument
+     * @throws Swc4jByteCodeCompilerException if the argument is no number
      */
     protected void generateIntArgument(
             CodeBuilder code,
@@ -92,22 +115,23 @@ abstract class BaseApiCallProcessor {
             List<Swc4jAstExprOrSpread> args,
             int index,
             int defaultValue) throws Swc4jByteCodeCompilerException {
-        if (index < args.size()) {
+        if (isMissing(args, index)) {
+            CodeGeneratorUtils.loadInt(code, classWriter, defaultValue);
+        } else {
             compiler.getExpressionProcessor().generateValue(
                     code, classWriter, args.get(index).getExpr(), ConstantJavaType.ABBR_INTEGER);
-        } else {
-            CodeGeneratorUtils.loadInt(code, classWriter, defaultValue);
         }
     }
 
     /**
-     * Generate a string argument. A value of another type is converted to a string.
+     * Generate an argument of the type String. Other values are converted by the rules of JavaScript, so null
+     * becomes "null".
      *
-     * @param code         the code builder
+     * @param code         the code
      * @param classWriter  the class writer
      * @param args         the arguments
      * @param index        the index of the argument
-     * @param defaultValue the value if the argument is absent
+     * @param defaultValue the value of a missing argument, or null if the argument is always there
      * @throws Swc4jByteCodeCompilerException if the argument cannot be generated
      */
     protected void generateStringArgument(
@@ -116,21 +140,24 @@ abstract class BaseApiCallProcessor {
             List<Swc4jAstExprOrSpread> args,
             int index,
             String defaultValue) throws Swc4jByteCodeCompilerException {
-        if (index < args.size()) {
-            String type = compiler.getExpressionProcessor().generateValue(
-                    code, classWriter, args.get(index).getExpr(), null);
-            if (!ConstantJavaType.LJAVA_LANG_STRING.equals(type) && !CodeBuilder.TYPE_NULL.equals(type)) {
-                StringApiUtils.convertToString(code, classWriter, type);
-            }
-        } else {
+        if (defaultValue != null && isMissing(args, index)) {
             code.ldc(classWriter.getConstantPool().addString(defaultValue));
+            return;
+        }
+        ISwc4jAstExpr expr = args.get(index).getExpr();
+        if (isFunction(expr)) {
+            throw getException(expr, "A function cannot be converted to a string argument");
+        }
+        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+        if (!AstUtils.isStringLiteral(expr)) {
+            StringApiUtils.convertToString(code, classWriter, type);
         }
     }
 
     /**
-     * Get the exception for a call that is not supported.
+     * Get an exception for a call that is not supported.
      *
-     * @param ast     the call
+     * @param ast     the AST node
      * @param message the message
      * @return the exception
      */
@@ -140,21 +167,46 @@ abstract class BaseApiCallProcessor {
     }
 
     /**
-     * Get the type of the result of a method.
+     * Get the return type of a method.
      *
-     * @param receiverType the type of the receiver
-     * @param methodName   the name of the method
-     * @return the descriptor, or null if the method is not supported
+     * @param receiverType the type descriptor of the receiver
+     * @param methodName   the method name
+     * @return the type descriptor or null if the method is not supported
      */
     abstract String getReturnType(String receiverType, String methodName);
 
     /**
-     * The target and the arguments of a call.
+     * Check if an argument is a function.
+     *
+     * @param expr the argument
+     * @return true for a function literal, the name of a function and a value of a functional interface
+     * @throws Swc4jByteCodeCompilerException if the type of the argument cannot be resolved
+     */
+    protected boolean isFunction(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        String type = CallUtils.inferArgument(compiler, expr).type();
+        return Argument.TYPE_FUNCTION.equals(type)
+                || compiler.getMemory().getScopedFunctionalInterfaceRegistry().getReturnType(type) != null;
+    }
+
+    /**
+     * Check if an argument is missing or undefined, so that the default value replaces it.
+     *
+     * @param args  the arguments
+     * @param index the index of the argument
+     * @return true if the argument has no value
+     * @throws Swc4jByteCodeCompilerException if the type of a module variable is not known yet
+     */
+    protected boolean isMissing(List<Swc4jAstExprOrSpread> args, int index) throws Swc4jByteCodeCompilerException {
+        return index >= args.size() || compiler.getTypeResolver().isUndefined(args.get(index).getExpr());
+    }
+
+    /**
+     * A call of a JavaScript method.
      *
      * @param ast          the call
-     * @param receiver     the expression of the receiver, whose value is on the stack
-     * @param receiverType the type of the receiver
-     * @param methodName   the name of the method
+     * @param receiver     the receiver
+     * @param receiverType the type descriptor of the receiver
+     * @param methodName   the method name
      * @param args         the arguments
      */
     record ApiCall(

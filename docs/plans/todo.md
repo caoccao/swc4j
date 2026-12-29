@@ -30,13 +30,6 @@ This report consolidates gaps found in `docs/plans/**` and cross-checked against
 - Plan: Add union coercion strategy (Object return + tagging), update TypeResolver, and ensure boxing rules.
 - Tests: Union returns with numeric/object/string branches and nested arrows.
 
-## Feature: Array Literal Semantics (Holes, Bounds, Length Growth)
-- Evidence: `docs/plans/ast/expr/lit/array-lit.md`.
-- Status: Holes untested, out-of-bounds behavior JS-incompatible, length grow not verified.
-- Confidence: 65%.
-- Plan: Define JS-compatible semantics for holes and bounds, implement auto-expand for ArrayList mode, add large-array init path.
-- Tests: Sparse arrays, out-of-bounds reads/writes, `arr.length` grow/shrink/clear.
-
 ## Feature: Try/Catch Multi-Type Guard Lowering
 - Evidence: `docs/plans/ast/stmt/try-stmt.md`.
 - Status: Multiple catch-type branching not implemented.

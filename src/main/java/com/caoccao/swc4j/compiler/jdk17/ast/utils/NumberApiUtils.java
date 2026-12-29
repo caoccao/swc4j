@@ -284,6 +284,16 @@ public final class NumberApiUtils {
     }
 
     /**
+     * Get the value of the unary plus.
+     *
+     * @param value the operand
+     * @return the number
+     */
+    public static Object plus(Object value) {
+        return toNumber(value);
+    }
+
+    /**
      * Calculate a power.
      *
      * @param left  the base
@@ -388,6 +398,56 @@ public final class NumberApiUtils {
         return number instanceof BigInteger bigInteger ? bigInteger : BigInteger.valueOf(number.longValue());
     }
 
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as a byte or null
+     */
+    public static Byte toByte(Object value) {
+        return value == null ? null : Byte.valueOf(toNumber(value).byteValue());
+    }
+
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as a double or null
+     */
+    public static Double toDouble(Object value) {
+        return value == null ? null : Double.valueOf(toNumber(value).doubleValue());
+    }
+
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as a float or null
+     */
+    public static Float toFloat(Object value) {
+        return value == null ? null : Float.valueOf(toNumber(value).floatValue());
+    }
+
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as an int or null
+     */
+    public static Integer toInteger(Object value) {
+        return value == null ? null : Integer.valueOf(toNumber(value).intValue());
+    }
+
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as a long or null
+     */
+    public static Long toLong(Object value) {
+        return value == null ? null : Long.valueOf(toNumber(value).longValue());
+    }
+
     private static Number toNumber(Object value) {
         if (value instanceof Number number) {
             return number;
@@ -400,6 +460,16 @@ public final class NumberApiUtils {
         }
         throw new IllegalArgumentException(
                 "A number is required, but got " + (value == null ? "null" : value.getClass().getName()));
+    }
+
+    /**
+     * Convert a number.
+     *
+     * @param value the number or null
+     * @return the number as a short or null
+     */
+    public static Short toShort(Object value) {
+        return value == null ? null : Short.valueOf(toNumber(value).shortValue());
     }
 
     /**

@@ -22,6 +22,7 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CastUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -43,6 +44,6 @@ public final class TsTypeAssertionExpressionProcessor extends BaseAstProcessor<S
             ClassWriter classWriter,
             Swc4jAstTsTypeAssertion typeAssertion,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        compiler.getExpressionProcessor().generate(code, classWriter, typeAssertion.getExpr(), returnTypeInfo);
+        CastUtils.generateCast(compiler, code, classWriter, typeAssertion.getExpr(), typeAssertion.getTypeAnn());
     }
 }

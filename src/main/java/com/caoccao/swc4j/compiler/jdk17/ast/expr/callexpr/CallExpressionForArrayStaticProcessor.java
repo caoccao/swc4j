@@ -28,7 +28,6 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -84,11 +83,8 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         if (arg.getSpread().isPresent()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported");
         }
-        compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-        String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-        if (argType != null && TypeConversionUtils.isPrimitiveType(argType)) {
-            TypeConversionUtils.boxPrimitiveType(code, classWriter, argType, TypeConversionUtils.getWrapperType(argType));
-        }
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
         var cp = classWriter.getConstantPool();
         int fromMethod = cp.addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
@@ -109,11 +105,8 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         if (arg.getSpread().isPresent()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported");
         }
-        compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-        String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-        if (argType != null && TypeConversionUtils.isPrimitiveType(argType)) {
-            TypeConversionUtils.boxPrimitiveType(code, classWriter, argType, TypeConversionUtils.getWrapperType(argType));
-        }
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
         var cp = classWriter.getConstantPool();
         int isArrayMethod = cp.addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
@@ -140,11 +133,8 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported");
             }
             code.dup();
-            compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-            String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-            if (argType != null && TypeConversionUtils.isPrimitiveType(argType)) {
-                TypeConversionUtils.boxPrimitiveType(code, classWriter, argType, TypeConversionUtils.getWrapperType(argType));
-            }
+            compiler.getExpressionProcessor().generateValue(
+                code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
             code.invokevirtual(arrayListAdd);
             code.pop();
         }

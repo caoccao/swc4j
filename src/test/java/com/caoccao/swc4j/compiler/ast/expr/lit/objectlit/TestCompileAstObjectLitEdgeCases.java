@@ -272,8 +272,8 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // Expressions evaluated: keys are Integer 10, 11, 12
-        assertThat(result).isEqualTo(Map.of(10, "ten", 11, "eleven", 12, "twelve"));
+        // The keys have the declared type number, which is a double
+        assertThat(result).isEqualTo(Map.of(10.0, "ten", 11.0, "eleven", 12.0, "twelve"));
     }
 
     // Phase 2.1: Record<number, V> - Numeric keys
@@ -453,8 +453,8 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // int literals are stored as Integer when they fit in int range
-        assertThat(result).isEqualTo(Map.of("a", 42, "b", 100));
+        // The int literals are converted to the declared type
+        assertThat(result).isEqualTo(Map.of("a", 42L, "b", 100L));
     }
 
     @ParameterizedTest
@@ -598,7 +598,7 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         // Mix of computed and regular keys
-        assertThat(result).isEqualTo(Map.of("first", 1, "second", 2, "third", 3));
+        assertThat(result).isEqualTo(Map.of("first", 1.0, "second", 2.0, "third", 3.0));
     }
 
     // Phase 2.3: Nested Record types
@@ -638,7 +638,7 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         // Computed key with string type matches Record<string, number>
-        assertThat(result).isEqualTo(Map.of("dynamic", 42));
+        assertThat(result).isEqualTo(Map.of("dynamic", 42.0));
     }
 
     @ParameterizedTest

@@ -16,17 +16,23 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.expr.*;
 import com.caoccao.swc4j.ast.expr.lit.*;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstLit;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -49,6 +55,11 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         return ConstantJavaType.ABBR_BOOLEAN.equals(type) || ConstantJavaType.ABBR_BYTE.equals(type)
                 || ConstantJavaType.ABBR_CHARACTER.equals(type) || ConstantJavaType.ABBR_SHORT.equals(type)
                 || ConstantJavaType.ABBR_INTEGER.equals(type);
+    }
+
+    private static boolean isShortCircuit(Swc4jAstBinaryOp op) {
+        return op == Swc4jAstBinaryOp.LogicalAnd || op == Swc4jAstBinaryOp.LogicalOr
+                || op == Swc4jAstBinaryOp.NullishCoalescing;
     }
 
     /**
@@ -75,6 +86,9 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             ClassWriter classWriter,
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        if (!(expr instanceof ISwc4jAstLit)) {
+            LineNumberUtils.setLineNumber(compiler, code, expr);
+        }
         if (expr instanceof Swc4jAstTsAsExpr tsAsExpr) {
             compiler.getTsAsExpressionProcessor().generate(code, classWriter, tsAsExpr, returnTypeInfo);
         } else if (expr instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
@@ -146,13 +160,21 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         }
     }
 
+    /**
+     * Generate an expression and convert the actual value on the stack to the target type.
+     */
     private String generateConverted(
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         boolean hasTarget = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID;
-        String staticType = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        if (hasTarget && generateInstance(code, classWriter, expr, returnTypeInfo)) {
+            return TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+        }
+        String staticType = isFunctionReference(expr, hasTarget)
+                ? TypeConversionUtils.getReturnDescriptor(returnTypeInfo)
+                : compiler.getTypeResolver().inferTypeFromExpr(expr);
         if (staticType == null) {
             staticType = CodeBuilder.TYPE_NULL;
         }
@@ -160,14 +182,15 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         generateByType(code, classWriter, expr, hasTarget ? returnTypeInfo : null);
         if (code.getStackDepth() <= depth) {
             if (hasTarget) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "A value is required, but the expression has none");
+                throw getNoValueException(expr);
             }
             return ConstantJavaType.ABBR_VOID;
         }
         String type = code.getTopType();
         String targetType = hasTarget ? TypeConversionUtils.getReturnDescriptor(returnTypeInfo) : staticType;
         if (isIntOnStack(type)) {
-            // The stack does not tell a boolean from an int. A literal can have the wanted type already.
+            // The JVM has one type for all small integers and booleans, so the static type decides.
+            // A literal has the target type already, for example a character.
             type = isIntOnStack(staticType) ? staticType : isIntOnStack(targetType) ? targetType : type;
         }
         if (ConstantJavaType.ABBR_VOID.equals(targetType) || CodeBuilder.TYPE_NULL.equals(targetType)) {
@@ -178,18 +201,19 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
     }
 
     /**
-     * Generate an expression only for its side effects.
+     * Generates an expression for its side effects only.
      *
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
      * @param expr        the expression
-     * @throws Swc4jByteCodeCompilerException if the expression is not supported
+     * @throws Swc4jByteCodeCompilerException if the expression cannot be generated
      */
     public void generateDiscarded(
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        LineNumberUtils.setLineNumber(compiler, code, innerExpr);
         if (innerExpr instanceof Swc4jAstAssignExpr assignExpr) {
             compiler.getAssignExpressionProcessor().generate(code, classWriter, assignExpr, null, false);
         } else if (innerExpr instanceof Swc4jAstUpdateExpr updateExpr) {
@@ -198,6 +222,10 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             for (ISwc4jAstExpr childExpr : seqExpr.getExprs()) {
                 generateDiscarded(code, classWriter, childExpr);
             }
+        } else if (innerExpr instanceof Swc4jAstCondExpr condExpr) {
+            compiler.getConditionalExpressionProcessor().generateDiscarded(code, classWriter, condExpr);
+        } else if (innerExpr instanceof Swc4jAstBinExpr binExpr && isShortCircuit(binExpr.getOp())) {
+            compiler.getBinaryExpressionProcessor().generateDiscarded(code, classWriter, binExpr);
         } else {
             int depth = code.getStackDepth();
             generateByType(code, classWriter, innerExpr, null);
@@ -206,23 +234,133 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
     }
 
     /**
-     * Generate an expression whose value has a given type.
+     * Generates an element of a list or a map, which is an object.
      *
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
      * @param expr        the expression
-     * @param targetType  the descriptor of the type that the value needs to have, or null for the inferred one
-     * @return the type of the value on the stack: a descriptor, {@link CodeBuilder#TYPE_NULL} for a null, or void
-     * if the expression has no value
-     * @throws Swc4jByteCodeCompilerException if the expression is not supported or its value cannot be converted
+     * @param elementType the declared type or null
+     * @throws Swc4jByteCodeCompilerException if the expression cannot be converted
+     */
+    public void generateElement(
+            CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr, GenericTypeInfo.ElementType elementType)
+            throws Swc4jByteCodeCompilerException {
+        if (elementType == null) {
+            generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+            return;
+        }
+        String targetType = elementType.getBoxedType();
+        String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        if (ArithmeticUtils.isErased(compiler, type) && !(AstUtils.stripParentheses(expr) instanceof Swc4jAstNull)) {
+            generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+            ValueConversionUtils.convertElement(compiler, code, classWriter, expr, targetType);
+        } else {
+            generateValue(code, classWriter, expr, targetType, elementType.genericTypeInfo());
+        }
+    }
+
+    /**
+     * Generate a literal whose class does not implement the target type. An object literal can become an instance of
+     * an interface of the program.
+     *
+     * @return true if the instance is on the stack
+     */
+    private boolean generateInstance(
+            CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr, ReturnTypeInfo returnTypeInfo)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        String targetType = TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+        boolean isArray = innerExpr instanceof Swc4jAstArrayLit;
+        if (!isArray && !(innerExpr instanceof Swc4jAstObjectLit) || !TypeConversionUtils.isObjectDescriptor(targetType)
+                || ClassHierarchyUtils.isAssignable(compiler,
+                isArray ? ConstantJavaType.LJAVA_UTIL_ARRAYLIST : ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, targetType)) {
+            return false;
+        }
+        if (innerExpr instanceof Swc4jAstObjectLit objectLit
+                && compiler.getObjectLiteralProcessor().isInstanceType(targetType)) {
+            compiler.getObjectLiteralProcessor().generateInstance(code, classWriter, objectLit, targetType);
+            return true;
+        }
+        throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "An " + (isArray ? "array" : "object")
+                + " literal cannot be converted to " + TypeConversionUtils.descriptorToTypeName(targetType));
+    }
+
+    /**
+     * Generates an operand whose value can be missing, because a function without a result is called. JavaScript has
+     * undefined there, which is null.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param expr        the expression
+     * @param targetType  the target type descriptor
+     * @throws Swc4jByteCodeCompilerException if the expression cannot be converted
+     */
+    public void generateOptionalValue(
+            CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr, String targetType)
+            throws Swc4jByteCodeCompilerException {
+        if (ConstantJavaType.ABBR_VOID.equals(compiler.getTypeResolver().inferTypeFromExpr(expr))
+                && !TypeConversionUtils.isPrimitiveType(targetType)) {
+            generateDiscarded(code, classWriter, expr);
+            code.aconst_null();
+        } else {
+            generateValue(code, classWriter, expr, targetType);
+        }
+    }
+
+    /**
+     * Generates an expression that has to have a value and converts it to the target type.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param expr        the expression
+     * @param targetType  the target type descriptor, or null for the type of the expression
+     * @return the type descriptor of the value, {@link CodeBuilder#TYPE_NULL} for null without a target type
+     * @throws Swc4jByteCodeCompilerException if the expression has no value or cannot be converted
      */
     public String generateValue(
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstExpr expr,
             String targetType) throws Swc4jByteCodeCompilerException {
+        return generateValue(code, classWriter, expr, targetType, null);
+    }
+
+    /**
+     * Generates an expression that has to have a value and converts it to the target type.
+     *
+     * @param code            the code
+     * @param classWriter     the class writer
+     * @param expr            the expression
+     * @param targetType      the target type descriptor, or null for the type of the expression
+     * @param genericTypeInfo the declared content of a collection, which the values of a literal are converted to
+     * @return the type descriptor of the value, {@link CodeBuilder#TYPE_NULL} for null without a target type
+     * @throws Swc4jByteCodeCompilerException if the expression has no value or cannot be converted
+     */
+    public String generateValue(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstExpr expr,
+            String targetType,
+            GenericTypeInfo genericTypeInfo) throws Swc4jByteCodeCompilerException {
         ReturnTypeInfo returnTypeInfo = targetType == null || CodeBuilder.TYPE_NULL.equals(targetType)
-                ? null : ReturnTypeInfo.of(getSourceCode(), expr, targetType);
-        return generateConverted(code, classWriter, expr, returnTypeInfo);
+                || ConstantJavaType.ABBR_VOID.equals(targetType)
+                ? null : ReturnTypeInfo.of(getSourceCode(), expr, targetType, genericTypeInfo);
+        String type = generateConverted(code, classWriter, expr, returnTypeInfo);
+        if (ConstantJavaType.ABBR_VOID.equals(type)) {
+            throw getNoValueException(expr);
+        }
+        return type;
+    }
+
+    private Swc4jByteCodeCompilerException getNoValueException(ISwc4jAstExpr expr) {
+        return new Swc4jByteCodeCompilerException(getSourceCode(), expr,
+                "A value is required, but the expression has none");
+    }
+
+    /**
+     * Check if an expression names a function that gets its type from the target.
+     */
+    private boolean isFunctionReference(ISwc4jAstExpr expr, boolean hasTarget) throws Swc4jByteCodeCompilerException {
+        return hasTarget && compiler.getFunctionTypeResolver().findReference(expr) != null;
     }
 }

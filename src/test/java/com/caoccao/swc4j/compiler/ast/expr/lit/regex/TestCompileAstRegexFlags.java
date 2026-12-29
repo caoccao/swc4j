@@ -48,8 +48,8 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("pattern");
-        // i=2, m=8, s=32, u=256+64=320 → 2|8|32|320 = 362
-        assertThat(pattern.flags()).isEqualTo(362);
+        // i=2, m=8, s=32, u=64 → 2|8|32|64 = 106
+        assertThat(pattern.flags()).isEqualTo(106);
     }
 
     @ParameterizedTest
@@ -152,7 +152,7 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo("^start");
+        assertThat(pattern.pattern()).isEqualTo("(?<![^\\n\\r\\u2028\\u2029])start");
         assertThat(pattern.flags()).isEqualTo(Pattern.MULTILINE);
     }
 
@@ -206,8 +206,7 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("\\w+");
-        // u flag = UNICODE_CHARACTER_CLASS (256) | UNICODE_CASE (64) = 320
-        int expected = Pattern.UNICODE_CHARACTER_CLASS | Pattern.UNICODE_CASE;
-        assertThat(pattern.flags()).isEqualTo(expected);
+        // \\w has only ASCII characters in JavaScript, also with the flag u
+        assertThat(pattern.flags()).isEqualTo(Pattern.UNICODE_CASE);
     }
 }

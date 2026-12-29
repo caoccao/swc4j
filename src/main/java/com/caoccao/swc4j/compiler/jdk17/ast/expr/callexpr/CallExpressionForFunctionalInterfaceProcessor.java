@@ -17,20 +17,20 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedFunctionalInterfaceRegistry.SamMethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -65,40 +65,24 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
             String interfaceDescriptor,
             List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
         String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceDescriptor);
-        SamMethodInfo samInfo = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(interfaceName);
-        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, args, "function calls");
+        SamMethodInfo samInfo =
+                compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(interfaceName);
+        List<Argument> arguments = new ArrayList<>(CallUtils.inferArguments(compiler, args, "function calls"));
         List<String> paramTypes = samInfo.paramTypes();
-        int paramCount = paramTypes.size();
-        String lastParamType = paramCount == 0 ? null : paramTypes.get(paramCount - 1);
-        String restType = TypeConversionUtils.isArrayDescriptor(lastParamType) ? lastParamType : null;
-        if (restType != null && args.size() == paramCount
-                && isArray(args.get(paramCount - 1).getExpr(), argTypes.get(paramCount - 1), restType)) {
-            restType = null; // The array is an argument of its own
-        } else if (restType == null && paramCount == 1 && args.size() > 1
-                && ConstantJavaType.LJAVA_LANG_OBJECT.equals(lastParamType)) {
-            // A function that takes any object can take all arguments
-            restType = ConstantJavaType.ARRAY_LJAVA_LANG_OBJECT;
+        int fixedCount = samInfo.isVarArgs() ? paramTypes.size() - 1 : paramTypes.size();
+        if (!samInfo.isVarArgs() && args.size() > fixedCount) {
+            throw getException(ast, "Expected " + fixedCount + " arguments but got " + args.size());
         }
-        if (restType == null && args.size() > paramCount) {
-            throw getException(ast, "Expected " + paramCount + " arguments but got " + args.size());
-        }
-        int fixedCount = restType == null ? paramCount : paramCount - 1;
-        for (int i = 0; i < fixedCount; i++) {
-            String paramType = paramTypes.get(i);
-            if (i < args.size()) {
-                compiler.getExpressionProcessor().generateValue(code, classWriter, args.get(i).getExpr(), paramType);
-            } else if (restType != null) {
-                throw getException(ast, "Expected at least " + fixedCount + " arguments but got " + args.size());
-            } else if (TypeConversionUtils.isPrimitiveType(paramType)) {
-                throw getException(ast, "Missing primitive argument at index " + i + " for " + interfaceName);
-            } else {
-                code.aconst_null();
+        for (int i = args.size(); i < fixedCount; i++) {
+            if (TypeConversionUtils.isPrimitiveType(paramTypes.get(i))) {
+                throw getException(ast, "Expected at least " + (i + 1) + " arguments but got " + args.size());
             }
+            // The function replaces null by its default value
+            arguments.add(new Argument(Swc4jAstNull.create(), CodeBuilder.TYPE_NULL));
         }
-        if (restType != null) {
-            CodeGeneratorUtils.generateVarargsArray(compiler, code, classWriter, CallUtils.getExprs(args), Math.min(fixedCount, args.size()),
-                    TypeConversionUtils.getArrayElementType(restType));
-        }
+        CallUtils.generateArguments(compiler, code, classWriter, arguments, new MethodInfo(
+                samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(), false, samInfo.isVarArgs()));
+        LineNumberUtils.setLineNumber(compiler, code, ast);
         CallUtils.generateInterfaceCall(
                 code, classWriter, interfaceName, samInfo.methodName(), samInfo.methodDescriptor());
     }
@@ -118,11 +102,4 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         return compiler.getMemory().getScopedFunctionalInterfaceRegistry().getReturnType(type);
     }
 
-    private boolean isArray(ISwc4jAstExpr expr, String argType, String arrayType) {
-        String elementType = TypeConversionUtils.getArrayElementType(arrayType);
-        return arrayType.equals(argType) || CodeBuilder.TYPE_NULL.equals(argType)
-                || AstUtils.stripParentheses(expr) instanceof Swc4jAstArrayLit
-                && !TypeConversionUtils.isArrayDescriptor(elementType)
-                && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(elementType);
-    }
 }

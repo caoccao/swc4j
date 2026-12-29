@@ -17,152 +17,93 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
-import java.util.Objects;
+import java.util.List;
 
 /**
- * Holds parsed generic type information for types like {@code Record<K, V>}.
- * Used by object literal compilation to validate and generate typed LinkedHashMap instances.
- * Also supports Array value types like {@code Record<string, Array<number>>}.
+ * The declared types of the content of a collection: {@code Array<double>}, {@code [int, String]} or
+ * {@code Record<String, long>}. The JVM type of the collection does not contain them.
+ *
+ * @param keyType      the type descriptor of the keys of a record, null for arrays and tuples
+ * @param elementTypes the types of the elements or the values. An array or a record has one, a tuple has one per
+ *                     position.
+ * @param isTuple      true if each position has a type of its own
  */
-public final class GenericTypeInfo {
-    private final String arrayElementType;
-    private final boolean isArrayValue;
-    private final boolean isNested;
-    private final String keyType;
-    private final GenericTypeInfo nestedTypeInfo;
-    private final String valueType;
-
-    private GenericTypeInfo(
-            String keyType,
-            String valueType,
-            boolean isNested,
-            GenericTypeInfo nestedTypeInfo,
-            boolean isArrayValue,
-            String arrayElementType) {
-        this.keyType = keyType;
-        this.valueType = valueType;
-        this.isNested = isNested;
-        this.nestedTypeInfo = nestedTypeInfo;
-        this.isArrayValue = isArrayValue;
-        this.arrayElementType = arrayElementType;
+public record GenericTypeInfo(String keyType, List<ElementType> elementTypes, boolean isTuple) {
+    /**
+     * Get the type info of an array.
+     *
+     * @param elementType the type of the elements
+     * @return the type info
+     */
+    public static GenericTypeInfo ofArray(ElementType elementType) {
+        return new GenericTypeInfo(null, List.of(elementType), false);
     }
 
     /**
-     * Create a simple generic type info for {@code Record<K, V>} without nested types.
+     * Get the type info of a record.
      *
-     * @param keyType   JVM type descriptor for key type (e.g., "Ljava/lang/String;")
-     * @param valueType JVM type descriptor for value type (e.g., "Ljava/lang/Integer;")
-     * @return GenericTypeInfo instance
+     * @param keyType   the type descriptor of the keys
+     * @param valueType the type of the values
+     * @return the type info
      */
-    public static GenericTypeInfo of(String keyType, String valueType) {
-        return new GenericTypeInfo(keyType, valueType, false, null, false, null);
+    public static GenericTypeInfo ofRecord(String keyType, ElementType valueType) {
+        return new GenericTypeInfo(keyType, List.of(valueType), false);
     }
 
     /**
-     * Create an array-valued generic type info for types like {@code Record<string, Array<number>>}.
+     * Get the type info of a tuple.
      *
-     * @param keyType          JVM type descriptor for key type (e.g., "Ljava/lang/String;")
-     * @param arrayElementType JVM type descriptor for array element type (e.g., "I" for int)
-     * @return GenericTypeInfo instance
+     * @param elementTypes the types of the positions
+     * @return the type info
      */
-    public static GenericTypeInfo ofArray(String keyType, String arrayElementType) {
-        Objects.requireNonNull(arrayElementType, "arrayElementType cannot be null");
-        return new GenericTypeInfo(keyType, ConstantJavaType.LJAVA_UTIL_ARRAYLIST, false, null, true, arrayElementType);
+    public static GenericTypeInfo ofTuple(List<ElementType> elementTypes) {
+        return new GenericTypeInfo(null, List.copyOf(elementTypes), true);
     }
 
     /**
-     * Create a nested generic type info for types like {@code Record<string, Record<string, number>>}.
+     * Get the type of the elements of an array or the values of a record.
      *
-     * @param keyType        JVM type descriptor for key type
-     * @param nestedTypeInfo Nested generic type information for the value type
-     * @return GenericTypeInfo instance
+     * @return the type or null if a tuple has different types
      */
-    public static GenericTypeInfo ofNested(String keyType, GenericTypeInfo nestedTypeInfo) {
-        Objects.requireNonNull(nestedTypeInfo, "nestedTypeInfo cannot be null");
-        return new GenericTypeInfo(keyType, ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, true, nestedTypeInfo, false, null);
-    }
-
-    @Override
-    public boolean equals(Object obj) {
-        if (this == obj) return true;
-        if (!(obj instanceof GenericTypeInfo other)) return false;
-        return Objects.equals(keyType, other.keyType)
-                && Objects.equals(valueType, other.valueType)
-                && isNested == other.isNested
-                && Objects.equals(nestedTypeInfo, other.nestedTypeInfo)
-                && isArrayValue == other.isArrayValue
-                && Objects.equals(arrayElementType, other.arrayElementType);
+    public ElementType getElementType() {
+        return isTuple && elementTypes.stream().distinct().count() != 1 ? null : elementTypes.get(0);
     }
 
     /**
-     * Get the JVM type descriptor for the array element type (if this is an Array value type).
+     * Get the type of the element at a position.
      *
-     * @return array element type descriptor (e.g., "I" for int, "Ljava/lang/String;" for String), or null if not an array value
+     * @param index the position
+     * @return the type or null if a tuple does not have the position
      */
-    public String getArrayElementType() {
-        return arrayElementType;
+    public ElementType getElementType(int index) {
+        return !isTuple ? elementTypes.get(0) : index < elementTypes.size() ? elementTypes.get(index) : null;
     }
 
     /**
-     * Get the JVM type descriptor for the key type.
+     * Check if this is the type of an object with keys.
      *
-     * @return key type descriptor (e.g., "Ljava/lang/String;" or "Ljava/lang/Integer;")
+     * @return true for a record, false for an array or a tuple
      */
-    public String getKeyType() {
-        return keyType;
+    public boolean isRecord() {
+        return keyType != null;
     }
 
     /**
-     * Get nested type information if this is a nested Record type.
+     * The type of an element.
      *
-     * @return nested type info, or null if not nested
+     * @param type            the declared type descriptor
+     * @param genericTypeInfo the content if the element is a collection as well, otherwise null
      */
-    public GenericTypeInfo getNestedTypeInfo() {
-        return nestedTypeInfo;
-    }
-
-    /**
-     * Get the JVM type descriptor for the value type.
-     *
-     * @return value type descriptor (e.g., "Ljava/lang/Integer;" or "Ljava/util/LinkedHashMap;")
-     */
-    public String getValueType() {
-        return valueType;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(keyType, valueType, isNested, nestedTypeInfo, isArrayValue, arrayElementType);
-    }
-
-    /**
-     * Check if the value type is an Array type (e.g., {@code Record<string, Array<number>>}).
-     *
-     * @return true if value type is an Array type
-     */
-    public boolean isArrayValue() {
-        return isArrayValue;
-    }
-
-    /**
-     * Check if the value type is itself a nested generic type (e.g., {@code Record<string, Record<...>>}).
-     *
-     * @return true if value type is a nested Record type
-     */
-    public boolean isNested() {
-        return isNested;
-    }
-
-    @Override
-    public String toString() {
-        if (isNested) {
-            return "Record<" + keyType + ", " + nestedTypeInfo + ">";
+    public record ElementType(String type, GenericTypeInfo genericTypeInfo) {
+        /**
+         * Get the type of the object in the collection.
+         *
+         * @return the type descriptor, which is the wrapper type for a primitive type
+         */
+        public String getBoxedType() {
+            return TypeConversionUtils.getWrapperType(type);
         }
-        if (isArrayValue) {
-            return "Record<" + keyType + ", Array<" + arrayElementType + ">>";
-        }
-        return "Record<" + keyType + ", " + valueType + ">";
     }
 }

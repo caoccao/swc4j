@@ -32,6 +32,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -39,6 +40,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -113,8 +115,10 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             if (isObject && keyExpr != null
                     && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_MAP)) {
                 compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
-                compiler.getExpressionProcessor().generateValue(
-                        code, classWriter, keyExpr, ConstantJavaType.LJAVA_LANG_OBJECT);
+                GenericTypeInfo genericTypeInfo =
+                        compiler.getTypeResolver().inferGenericTypeInfo(memberExpr.getObj());
+                ValueLocation.generateRecordKey(compiler, code, classWriter, keyExpr,
+                        genericTypeInfo == null ? null : genericTypeInfo.keyType());
                 code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP,
                         ConstantJavaMethod.METHOD_REMOVE,
                         ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);
@@ -123,7 +127,8 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                 return;
             }
         }
-        throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Delete operator not yet supported for: " + arg);
+        throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
+                "Delete operator not yet supported for: " + AstUtils.getSourceText(compiler, arg));
     }
 
     private void generateMinus(
@@ -193,8 +198,16 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             return;
         }
         String argType = compiler.getTypeResolver().inferTypeFromExpr(unaryExpr.getArg());
+        if (argType != null && ArithmeticUtils.isErased(compiler, argType)) {
+            // The value is checked at runtime
+            generateOperand(code, classWriter, unaryExpr);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    NUMBER_API_UTILS, "plus", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+            return;
+        }
         if (argType == null || !TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(argType))) {
-            String message = "Unary plus (+) not supported for type: " + argType;
+            String message = "Unary plus (+) not supported for type: "
+                    + (argType == null ? "null" : TypeConversionUtils.descriptorToTypeName(argType));
             if (argType != null
                     && ConstantJavaType.ABBR_BOOLEAN.equals(TypeConversionUtils.getPrimitiveType(argType))) {
                 message = "Unary plus (+) not supported on boolean types";

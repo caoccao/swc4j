@@ -77,7 +77,8 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
         if (location == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), updateExpr, arg instanceof Swc4jAstIdent ident
                     ? "Undefined variable: " + ident.getSym()
-                    : "Update expressions only support identifiers and member expressions, got: " + arg);
+                    : "Cannot resolve the operand of the update expression: "
+                    + AstUtils.getSourceText(compiler, arg));
         }
         location.checkAssignable();
         String type = location.getType();
@@ -86,7 +87,8 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
         if (!isErased && !ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)
                 && !TypeConversionUtils.isNumericPrimitive(primitiveType)) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), updateExpr,
-                    "Cannot apply " + updateExpr.getOp().getName() + " operator to type: " + type);
+                    "Cannot apply " + updateExpr.getOp().getName() + " operator to type: "
+                            + TypeConversionUtils.descriptorToTypeName(type));
         }
         int delta = updateExpr.getOp() == Swc4jAstUpdateOp.PlusPlus ? 1 : -1;
         boolean isPrefix = updateExpr.isPrefix();

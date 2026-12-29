@@ -43,11 +43,11 @@ import java.util.Set;
  * - Primitive type widening following Java rules
  * - Boxing and unboxing conversions
  * <p>
- * For enums, this class stores the enum member ordinals in the enumValues map.
+ * For enums, this class stores the declared values of the enum members in the enumValues map.
  */
 public final class JavaTypeInfo {
     private final String alias;
-    private final Map<String, Integer> enumValues;
+    private final Map<String, Object> enumValues;
     private final Map<String, FieldInfo> fields;
     private final String internalName;
     private final Map<String, List<MethodInfo>> methods;
@@ -57,17 +57,20 @@ public final class JavaTypeInfo {
     private final Set<MethodInfo> optionalMethods = new HashSet<>();
     private final String packageName;
     private final List<JavaTypeInfo> parentTypeInfos;
+    private final Map<String, PropertyInfo> properties = new LinkedHashMap<>();
     private final JavaType type;
     /**
      * The class resolver used for reflective lookups, replaced by the registry with one that
      * resolves through the class loader configured in the options.
      */
+    private boolean abstractClass;
     private ClassResolver classResolver;
     private boolean declaredInTypeScript;
     /**
      * False if the type can only be used in its own namespace.
      */
     private boolean exported = true;
+    private boolean imported;
 
     /**
      * Constructs a JavaTypeInfo for a class type.
@@ -139,6 +142,16 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Add an accessor of a property.
+     *
+     * @param propertyName the property name
+     * @param propertyInfo the getter or the setter, the other one can be added separately
+     */
+    public void addProperty(String propertyName, PropertyInfo propertyInfo) {
+        properties.merge(propertyName, propertyInfo, (first, second) -> second.merge(first));
+    }
+
+    /**
      * Gets the import alias for this type.
      *
      * @return the alias
@@ -154,7 +167,18 @@ public final class JavaTypeInfo {
      * @return the ordinal value, or null if not found
      */
     public Integer getEnumMemberOrdinal(String memberName) {
-        return enumValues.get(memberName);
+        int ordinal = new ArrayList<>(enumValues.keySet()).indexOf(memberName);
+        return ordinal < 0 ? null : ordinal;
+    }
+
+    /**
+     * Get the declared values of the enum members in the order of their declaration, which are all {@link Integer}s or
+     * all {@link String}s.
+     *
+     * @return the values by member name
+     */
+    public Map<String, Object> getEnumValues() {
+        return enumValues;
     }
 
     /**
@@ -223,12 +247,40 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Get all properties that methods read and write.
+     *
+     * @return the map from the property name to the property
+     */
+    public Map<String, PropertyInfo> getProperties() {
+        return properties;
+    }
+
+    /**
+     * Get a property that methods read and write.
+     *
+     * @param propertyName the property name
+     * @return the property or null if the type does not declare it
+     */
+    public PropertyInfo getProperty(String propertyName) {
+        return properties.get(propertyName);
+    }
+
+    /**
      * Gets the Java type (Class, Interface, or Enum).
      *
      * @return the Java type
      */
     public JavaType getType() {
         return type;
+    }
+
+    /**
+     * Check if no instance of the class can be created.
+     *
+     * @return true for an abstract class
+     */
+    public boolean isAbstract() {
+        return abstractClass;
     }
 
     /**
@@ -324,6 +376,15 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Check if the type is a Java class that the program imports.
+     *
+     * @return true if the program imports the class
+     */
+    public boolean isImported() {
+        return imported;
+    }
+
+    /**
      * Checks if this type is an interface.
      *
      * @return true if this is an interface type
@@ -340,6 +401,15 @@ public final class JavaTypeInfo {
      */
     public boolean isOptionalMethod(MethodInfo methodInfo) {
         return optionalMethods.contains(methodInfo);
+    }
+
+    /**
+     * Set if no instance of the class can be created.
+     *
+     * @param abstractClass true for an abstract class
+     */
+    public void setAbstract(boolean abstractClass) {
+        this.abstractClass = abstractClass;
     }
 
     /**
@@ -361,21 +431,20 @@ public final class JavaTypeInfo {
     }
 
     /**
-     * Sets enum values for this type.
-     *
-     * @param memberOrdinals map of member name to ordinal value
-     */
-    public void setEnumValues(Map<String, Integer> memberOrdinals) {
-        enumValues.clear();
-        enumValues.putAll(memberOrdinals);
-    }
-
-    /**
      * Set if the type can be used outside of its namespace.
      *
      * @param exported true if it can be used
      */
     public void setExported(boolean exported) {
         this.exported = exported;
+    }
+
+    /**
+     * Set if the type is a Java class that the program imports.
+     *
+     * @param imported true if the program imports the class
+     */
+    public void setImported(boolean imported) {
+        this.imported = imported;
     }
 }

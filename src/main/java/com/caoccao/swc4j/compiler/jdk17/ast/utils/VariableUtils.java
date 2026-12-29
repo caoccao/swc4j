@@ -34,14 +34,14 @@ public final class VariableUtils {
     }
 
     /**
-     * Check that a variable can be assigned.
+     * Reports an assignment to a variable that does not exist or that is a constant.
      *
      * @param compiler         the compiler
-     * @param ast              the AST node to report an error at
-     * @param name             the name of the variable
-     * @param localVariable    the local variable, or null
-     * @param capturedVariable the captured variable, or null
-     * @throws Swc4jByteCodeCompilerException if it cannot be assigned
+     * @param ast              the assignment target
+     * @param name             the variable name
+     * @param localVariable    the local variable or null
+     * @param capturedVariable the captured variable or null
+     * @throws Swc4jByteCodeCompilerException if the variable cannot be assigned
      */
     public static void checkAssignable(
             ByteCodeCompiler compiler,
@@ -122,18 +122,45 @@ public final class VariableUtils {
                     code.aload(localVariable.holderIndex());
                 }
                 return new CapturedVariable(name, fieldName, localVariable.getHolderType(), true,
-                        localVariable.type(), localVariable.mutable());
+                        localVariable.type(), localVariable.mutable(), localVariable.details());
             }
             if (code != null) {
                 CodeGeneratorUtils.loadParameter(code, localVariable.index(), localVariable.type());
             }
-            return new CapturedVariable(name, fieldName, localVariable.type());
+            return new CapturedVariable(name, fieldName, localVariable.type(), false,
+                    localVariable.type(), false, localVariable.details());
         }
         CapturedVariable capturedVariable = context.getCapturedVariable(name);
         if (capturedVariable != null && code != null) {
             loadCapturedField(compiler, code, classWriter, capturedVariable);
         }
         return capturedVariable;
+    }
+
+    /**
+     * Store the value of a declaration. The holder of a variable that exists before its declaration is kept, because
+     * closures refer to it.
+     *
+     * @param compiler      the compiler
+     * @param code          the code
+     * @param classWriter   the class writer
+     * @param declaration   the declaration
+     * @param localVariable the variable
+     * @throws Swc4jByteCodeCompilerException if the value cannot be stored
+     */
+    public static void storeDeclaredValue(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst declaration,
+            LocalVariable localVariable) throws Swc4jByteCodeCompilerException {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        if (localVariable.needsHolder() && (context.isEarlyDeclaration(declaration)
+                || context.getLocalVariableTable().isHoisted(localVariable))) {
+            storeInHolder(compiler, code, classWriter, declaration, localVariable.name(), localVariable.type());
+        } else {
+            storeInitialValue(code, classWriter, localVariable);
+        }
     }
 
     /**

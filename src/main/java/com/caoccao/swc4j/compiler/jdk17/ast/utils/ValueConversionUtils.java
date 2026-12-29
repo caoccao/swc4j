@@ -23,6 +23,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.FunctionTypeResolver;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -91,12 +92,64 @@ public final class ValueConversionUtils {
         } else {
             isConverted = TypeConversionUtils.isPrimitiveType(toType)
                     ? unbox(compiler, code, classWriter, fromType, toType)
-                    : convertReference(compiler, code, classWriter, fromType, toType);
+                    : convertReference(compiler, code, classWriter, ast, fromType, toType);
         }
         if (!isConverted) {
             throw new Swc4jByteCodeCompilerException(
                     compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
                     "Type " + getTypeName(fromType) + " cannot be converted to " + getTypeName(toType));
+        }
+    }
+
+    /**
+     * Convert an object that a collection contains to its declared type. A number is converted, because other code
+     * can add numbers of another type, and null stays null.
+     *
+     * @param compiler    the compiler
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param ast         the AST node for messages
+     * @param toType      the declared type descriptor
+     * @throws Swc4jByteCodeCompilerException if the type cannot be converted
+     */
+    public static void convertElement(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String toType)
+            throws Swc4jByteCodeCompilerException {
+        String primitiveType = TypeConversionUtils.getPrimitiveType(toType);
+        if (TypeConversionUtils.isPrimitiveType(toType) || !TypeConversionUtils.isNumericPrimitive(primitiveType)
+                || ConstantJavaType.ABBR_CHARACTER.equals(primitiveType)) {
+            convert(compiler, code, classWriter, ast, ConstantJavaType.LJAVA_LANG_OBJECT, toType);
+            return;
+        }
+        String internalName = TypeConversionUtils.descriptorToInternalName(toType);
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils",
+                "to" + internalName.substring(internalName.lastIndexOf('/') + 1), "(Ljava/lang/Object;)" + toType));
+    }
+
+    /**
+     * Convert a value to its declared type. An object that a collection or a callback passes can be a number of
+     * another type.
+     *
+     * @param compiler    the compiler
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param ast         the AST node for messages
+     * @param fromType    the type descriptor of the value
+     * @param toType      the declared type descriptor
+     * @throws Swc4jByteCodeCompilerException if the type cannot be converted
+     */
+    public static void convertElement(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            String fromType,
+            String toType) throws Swc4jByteCodeCompilerException {
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
+            convertElement(compiler, code, classWriter, ast, toType);
+        } else {
+            convert(compiler, code, classWriter, ast, fromType, toType);
         }
     }
 
@@ -112,22 +165,33 @@ public final class ValueConversionUtils {
     }
 
     private static boolean convertReference(
-            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            String fromType,
+            String toType) throws Swc4jByteCodeCompilerException {
         if (ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
             return true;
         }
+        FunctionTypeResolver functionTypeResolver = compiler.getFunctionTypeResolver();
+        if (functionTypeResolver.isAdaptable(fromType, toType)) {
+            functionTypeResolver.generateAdaptation(code, classWriter, ast, fromType, toType);
+            return true;
+        }
+        if (functionTypeResolver.isDifferentFunction(fromType, toType)) {
+            return false;
+        }
         String fromPrimitiveType = TypeConversionUtils.getPrimitiveType(fromType);
         String toPrimitiveType = TypeConversionUtils.getPrimitiveType(toType);
-        if (TypeConversionUtils.isNumericPrimitive(fromPrimitiveType) && TypeConversionUtils.isNumericPrimitive(toPrimitiveType)) {
-            // From one wrapper of a number to another one
-            TypeConversionUtils.unboxWrapperType(code, classWriter, fromType);
-            TypeConversionUtils.convertPrimitiveType(code, fromPrimitiveType, toPrimitiveType);
-            TypeConversionUtils.boxPrimitiveType(code, classWriter, toPrimitiveType, toType);
+        if (TypeConversionUtils.isNumericPrimitive(fromPrimitiveType)
+                && TypeConversionUtils.isNumericPrimitive(toPrimitiveType)) {
+            // null stays null
+            convertElement(compiler, code, classWriter, ast, toType);
             return true;
         }
         if (!ClassHierarchyUtils.isAssignable(compiler, toType, fromType)
                 && !isOpenType(compiler, fromType) && !isOpenType(compiler, toType)) {
-            // No object has both types
             return false;
         }
         code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));

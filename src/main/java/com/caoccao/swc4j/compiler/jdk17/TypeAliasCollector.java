@@ -14,19 +14,17 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17;
 
-import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.interfaces.*;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsTypeAliasDecl;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsQualifiedName;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeRef;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.memory.ScopedTypeAliasRegistry;
 
 import java.util.List;
 
 /**
- * The type Type alias collector.
+ * Registers the type aliases of the program. They are resolved when they are used, so their order does not matter.
  */
 public final class TypeAliasCollector {
     private final ByteCodeCompiler compiler;
@@ -41,50 +39,20 @@ public final class TypeAliasCollector {
     }
 
     /**
-     * Collect the type aliases of a program.
+     * Collect the type aliases of the program.
      *
      * @param declarations the declarations
      */
     public void collect(List<DeclarationCollector.Declaration> declarations) {
         for (DeclarationCollector.Declaration declaration : declarations) {
             if (declaration.decl() instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
-                compiler.getMemory().getScopedPackage().enterPackage(declaration.packageName());
-                try {
-                    processTypeAlias(declaration, typeAliasDecl);
-                } finally {
-                    compiler.getMemory().getScopedPackage().exitScope();
-                }
+                String name = typeAliasDecl.getId().getSym();
+                compiler.getMemory().getScopedTypeAliasRegistry().registerTypeAlias(
+                        declaration.getQualifiedName(name),
+                        new ScopedTypeAliasRegistry.TypeAlias(name, typeAliasDecl.getTypeAnn(),
+                                typeAliasDecl.getTypeParams().orElse(null),
+                                declaration.packageName(), declaration.isExported()));
             }
         }
-    }
-
-    private void processTypeAlias(
-            DeclarationCollector.Declaration declaration, Swc4jAstTsTypeAliasDecl typeAliasDecl) {
-        String aliasName = typeAliasDecl.getId().getSym();
-        ISwc4jAstTsType typeAnn = typeAliasDecl.getTypeAnn();
-
-        if (typeAnn instanceof Swc4jAstTsTypeRef typeRef) {
-            ISwc4jAstTsEntityName entityName = typeRef.getTypeName();
-
-            String targetType = resolveEntityName(entityName);
-            // Resolve the target type if it's also an alias
-            String resolvedType = compiler.getMemory().getScopedTypeAliasRegistry().resolve(targetType);
-            if (resolvedType == null) {
-                resolvedType = targetType;
-            }
-            compiler.getMemory().getScopedTypeAliasRegistry().put(aliasName, resolvedType);
-            compiler.getMemory().getScopedTypeAliasRegistry().put(declaration.getQualifiedName(aliasName), resolvedType);
-        }
-    }
-
-    private String resolveEntityName(ISwc4jAstTsEntityName entityName) {
-        if (entityName instanceof Swc4jAstIdent ident) {
-            return ident.getSym();
-        } else if (entityName instanceof Swc4jAstTsQualifiedName qualifiedName) {
-            String left = resolveEntityName(qualifiedName.getLeft());
-            String right = qualifiedName.getRight().getSym();
-            return left + "." + right;
-        }
-        return entityName.toString();
     }
 }

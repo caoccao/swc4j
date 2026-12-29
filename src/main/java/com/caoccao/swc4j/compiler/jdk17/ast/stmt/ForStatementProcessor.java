@@ -16,11 +16,10 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -31,6 +30,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LoopUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -72,21 +72,17 @@ public final class ForStatementProcessor extends BaseAstProcessor<Swc4jAstForStm
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CompilationContext context = compiler.getMemory().getCompilationContext();
         LocalVariableTable localVariableTable = context.getLocalVariableTable();
-        String labelName = context.popPendingLabelName();
+        List<String> labelNames = context.popPendingLabelNames();
         localVariableTable.enterScope();
-        // Each iteration has its own copy of a variable that a nested function shares
         List<LocalVariable> sharedVariables = new ArrayList<>();
         if (forStmt.getInit().isPresent()) {
             if (forStmt.getInit().get() instanceof Swc4jAstVarDecl varDecl) {
+                compiler.getStatementProcessor().generateEarlyDeclarations(code, classWriter, List.of(varDecl));
                 compiler.getVarDeclProcessor().generate(code, classWriter, varDecl, null);
-                for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
-                    if (declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent) {
-                        LocalVariable localVariable =
-                                localVariableTable.getVariableInCurrentScope(bindingIdent.getId().getSym());
-                        if (localVariable != null && localVariable.needsHolder()) {
-                            sharedVariables.add(localVariable);
-                        }
-                    }
+                if (varDecl.getKind() == Swc4jAstVarDeclKind.Let) {
+                    PatternExtractionUtils.getDeclaredNames(varDecl).stream()
+                            .map(bindingIdent -> localVariableTable.getVariable(bindingIdent.getId().getSym()))
+                            .filter(LocalVariable::needsHolder).forEach(sharedVariables::add);
                 }
             } else if (forStmt.getInit().get() instanceof ISwc4jAstExpr initExpr) {
                 compiler.getExpressionProcessor().generateDiscarded(code, classWriter, initExpr);
@@ -97,7 +93,7 @@ public final class ForStatementProcessor extends BaseAstProcessor<Swc4jAstForStm
                 compiler,
                 code,
                 classWriter,
-                labelName,
+                labelNames,
                 forStmt.getBody(),
                 returnTypeInfo,
                 () -> {
@@ -107,12 +103,14 @@ public final class ForStatementProcessor extends BaseAstProcessor<Swc4jAstForStm
                     }
                 },
                 () -> {
+                    // Each iteration has its own copy of a let variable that a function shares. A var has only one.
                     for (LocalVariable sharedVariable : sharedVariables) {
                         VariableUtils.loadVariable(compiler, code, classWriter, sharedVariable.name());
                         VariableUtils.storeInitialValue(code, classWriter, sharedVariable);
                     }
                     if (forStmt.getUpdate().isPresent()) {
-                        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, forStmt.getUpdate().get());
+                        compiler.getExpressionProcessor().generateDiscarded(
+                                code, classWriter, forStmt.getUpdate().get());
                     }
                 });
         CodeGeneratorUtils.patchBranches(code, endBranches);

@@ -18,60 +18,21 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.swc4j.ast.expr.*;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.*;
-import com.caoccao.swc4j.ast.pat.*;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsQualifiedName;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
-
-import java.util.List;
-import java.util.Map;
+import com.caoccao.swc4j.span.Swc4jSpan;
 
 /**
  * Utility class for AST-related operations.
  */
 public final class AstUtils {
-
     private AstUtils() {
-    }
-
-    /**
-     * Recursively collects variable type annotations from statement lists into a map.
-     *
-     * @param compiler the bytecode compiler (for type resolver access)
-     * @param stmts    the list of statements to collect variable types from
-     * @param varTypes the map to collect variable name to type descriptor mappings into
-     * @throws Swc4jByteCodeCompilerException if type resolution fails
-     */
-    public static void collectVariableTypes(ByteCodeCompiler compiler, List<ISwc4jAstStmt> stmts, Map<String, String> varTypes) throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstStmt stmt : stmts) {
-            if (stmt instanceof Swc4jAstVarDecl varDecl) {
-                for (Swc4jAstVarDeclarator decl : varDecl.getDecls()) {
-                    if (decl.getName() instanceof Swc4jAstBindingIdent bindingIdent) {
-                        String varName = bindingIdent.getId().getSym();
-                        if (bindingIdent.getTypeAnn().isPresent()) {
-                            String varType = compiler.getTypeResolver().mapTsTypeToDescriptor(
-                                    bindingIdent.getTypeAnn().get().getTypeAnn());
-                            varTypes.put(varName, varType);
-                        }
-                    }
-                }
-            } else if (stmt instanceof Swc4jAstBlockStmt inner) {
-                collectVariableTypes(compiler, inner.getStmts(), varTypes);
-            } else if (stmt instanceof Swc4jAstIfStmt ifStmt) {
-                if (ifStmt.getCons() instanceof Swc4jAstBlockStmt consBlock) {
-                    collectVariableTypes(compiler, consBlock.getStmts(), varTypes);
-                }
-                if (ifStmt.getAlt().isPresent() && ifStmt.getAlt().get() instanceof Swc4jAstBlockStmt altBlock) {
-                    collectVariableTypes(compiler, altBlock.getStmts(), varTypes);
-                }
-            }
-        }
     }
 
     /**
@@ -123,37 +84,29 @@ public final class AstUtils {
     }
 
     /**
-     * Extracts a parameter name from a pattern AST node.
+     * Get the name of a property.
      *
-     * @param param the pattern to extract the parameter name from
-     * @return the parameter name, or null if cannot be extracted (e.g., destructuring patterns)
-     */
-    public static String extractParamName(ISwc4jAstPat param) {
-        if (param instanceof Swc4jAstBindingIdent bindingIdent) {
-            return bindingIdent.getId().getSym();
-        } else if (param instanceof Swc4jAstRestPat restPat) {
-            return extractParamName(restPat.getArg());
-        } else if (param instanceof Swc4jAstAssignPat assignPat) {
-            return extractParamName(assignPat.getLeft());
-        } else if (param instanceof Swc4jAstArrayPat || param instanceof Swc4jAstObjectPat) {
-            return null;
-        }
-        return null;
-    }
-
-    /**
-     * Extracts a property name string from an AST property name node.
-     *
-     * @param propName the property name AST node
-     * @return the string representation of the property name
+     * @param propName the key of a member, a property or a pattern
+     * @return the name, or null if the program calculates it
      */
     public static String extractPropertyName(ISwc4jAstPropName propName) {
         if (propName instanceof Swc4jAstIdentName identName) {
             return identName.getSym();
+        } else if (propName instanceof Swc4jAstComputedPropName computedPropName) {
+            ISwc4jAstExpr expr = stripParentheses(computedPropName.getExpr());
+            if (expr instanceof Swc4jAstTpl tpl && tpl.getExprs().isEmpty() && tpl.getQuasis().size() == 1) {
+                return tpl.getQuasis().get(0).getCooked().orElse(null);
+            }
+            return expr instanceof Swc4jAstStr || expr instanceof Swc4jAstNumber || expr instanceof Swc4jAstBigInt
+                    ? extractPropertyName((ISwc4jAstPropName) expr) : null;
         } else if (propName instanceof Swc4jAstStr str) {
             return str.getValue();
+        } else if (propName instanceof Swc4jAstNumber number) {
+            return JsNumberUtils.toString(number.getValue());
+        } else if (propName instanceof Swc4jAstBigInt bigInt) {
+            return bigInt.getValue().toString();
         }
-        return propName.toString();
+        return null;
     }
 
     /**
@@ -176,16 +129,17 @@ public final class AstUtils {
     }
 
     /**
-     * Extracts a fully qualified name from an expression.
-     * Handles both simple identifiers and member expressions (e.g., com.example.MyClass).
+     * Extracts a qualified type name from an expression.
+     * Supports identifiers, member expressions and parentheses.
      *
-     * @param expr the expression to extract the qualified name from
-     * @return the fully qualified name, or null if cannot be extracted
+     * @param expr the expression
+     * @return qualified name or null when unsupported
      */
     public static String extractQualifiedName(ISwc4jAstExpr expr) {
-        if (expr instanceof Swc4jAstIdent ident) {
+        ISwc4jAstExpr innerExpr = stripParentheses(expr);
+        if (innerExpr instanceof Swc4jAstIdent ident) {
             return ident.getSym();
-        } else if (expr instanceof Swc4jAstMemberExpr memberExpr) {
+        } else if (innerExpr instanceof Swc4jAstMemberExpr memberExpr) {
             String objPart = extractQualifiedName(memberExpr.getObj());
             if (objPart != null && memberExpr.getProp() instanceof Swc4jAstIdentName propIdent) {
                 return objPart + "." + propIdent.getSym();
@@ -216,6 +170,32 @@ public final class AstUtils {
                 sourceCode,
                 superPropExpr,
                 "Computed super property expressions not yet supported");
+    }
+
+    /**
+     * Get the source code of an AST node for a message.
+     *
+     * @param compiler the compiler
+     * @param ast      the AST node
+     * @return the source code, or the name of the node type if the node is not from the source code
+     */
+    public static String getSourceText(ByteCodeCompiler compiler, ISwc4jAst ast) {
+        String sourceCode = compiler.getMemory().getScopedSourceCode().getSourceCode();
+        Swc4jSpan span = ast.getSpan();
+        return sourceCode != null && span.getStart() >= 0 && span.getStart() < span.getEnd()
+                && span.getEnd() <= sourceCode.length()
+                ? sourceCode.substring(span.getStart(), span.getEnd()) : ast.getType().name();
+    }
+
+    /**
+     * Check if an expression is a string literal, which is never null.
+     *
+     * @param expr the expression
+     * @return true for a string and a template literal
+     */
+    public static boolean isStringLiteral(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr innerExpr = stripParentheses(expr);
+        return innerExpr instanceof Swc4jAstStr || innerExpr instanceof Swc4jAstTpl;
     }
 
     /**

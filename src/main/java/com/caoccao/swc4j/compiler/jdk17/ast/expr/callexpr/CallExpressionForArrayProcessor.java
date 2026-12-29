@@ -149,9 +149,19 @@ public final class CallExpressionForArrayProcessor extends BaseApiCallProcessor 
                         ConstantJavaType.LJAVA_LANG_STRING);
                 usedCount = 1;
             }
-            case ConstantJavaMethod.METHOD_REVERSE, ConstantJavaMethod.METHOD_SORT,
-                    ConstantJavaMethod.METHOD_TO_REVERSED, ConstantJavaMethod.METHOD_TO_SORTED ->
+            case ConstantJavaMethod.METHOD_REVERSE, ConstantJavaMethod.METHOD_TO_REVERSED ->
                     invokeHelper(code, classWriter, methodName, arrayType, arrayType);
+            case ConstantJavaMethod.METHOD_SORT, ConstantJavaMethod.METHOD_TO_SORTED -> {
+                if (args.isEmpty() && !ConstantJavaType.ABBR_BOOLEAN.equals(elementType)) {
+                    invokeHelper(code, classWriter, methodName, arrayType, arrayType);
+                } else {
+                    // The function decides the order for all element types
+                    generateFunctionArgument(code, classWriter, args, 0, COMPARISON);
+                    invokeHelper(code, classWriter, methodName + "Elements",
+                            ConstantJavaType.LJAVA_LANG_OBJECT + COMPARISON, ConstantJavaType.LJAVA_LANG_OBJECT);
+                    usedCount = 1;
+                }
+            }
             case ConstantJavaMethod.METHOD_TO_STRING ->
                     invokeHelper(code, classWriter, methodName, arrayType, ConstantJavaType.LJAVA_LANG_STRING);
             default -> throw getException(call.ast(), "Method '" + methodName + "()' is not supported on Java arrays ("

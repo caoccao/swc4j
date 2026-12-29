@@ -18,6 +18,8 @@ package com.caoccao.swc4j.compiler.ast.expr.lit.str;
 
 import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
 import com.caoccao.swc4j.compiler.JdkVersion;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -61,30 +63,32 @@ public class TestCompileAstStrCharacter extends BaseTestCompileSuite {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testCharacterEmptyString(JdkVersion jdkVersion) throws Exception {
-        var runner = getCompiler(jdkVersion).compile("""
+    public void testCharacterEmptyString(JdkVersion jdkVersion) {
+        Assertions.assertThatThrownBy(() -> getCompiler(jdkVersion).compile("""
                 namespace com {
                   export class A {
                     test(): Character {
                       return ''
                     }
                   }
-                }""");
-        assertThat((char) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo('\0');
+                }"""))
+                .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                .hasMessageContaining("exactly one UTF-16 unit");
     }
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testCharacterMultiCharacterString(JdkVersion jdkVersion) throws Exception {
-        var runner = getCompiler(jdkVersion).compile("""
+    public void testCharacterMultiCharacterString(JdkVersion jdkVersion) {
+        Assertions.assertThatThrownBy(() -> getCompiler(jdkVersion).compile("""
                 namespace com {
                   export class A {
                     test(): Character {
                       return 'XYZ'
                     }
                   }
-                }""");
-        assertThat((char) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo('X');
+                }"""))
+                .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                .hasMessageContaining("exactly one UTF-16 unit");
     }
 
     @ParameterizedTest

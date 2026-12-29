@@ -17,14 +17,20 @@
 package com.caoccao.swc4j.compiler;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.ClassResolver;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Memory management for the bytecode compiler, tracking all scoped registries and compilation state.
@@ -35,10 +41,20 @@ public final class ByteCodeCompilerMemory {
      */
     private final Map<Swc4jAstArrowExpr, String> arrowDescriptors = new IdentityHashMap<>();
     private final Map<String, byte[]> byteCodeMap;
+    private final Map<ISwc4jAst, List<String>> callbackParameterTypes = new IdentityHashMap<>();
+    private final Map<String, Integer> classCounters = new HashMap<>();
+    private final Map<Swc4jAstClassExpr, ClassExprUtils.ClassExprInfo> classExprInfos = new IdentityHashMap<>();
+    /**
+     * The names of the classes of the current file.
+     */
+    private final Set<String> classNames = new HashSet<>();
+    private final Map<String, ClassWriter> classWriters = new HashMap<>();
+    private final Map<String, String> functionAdapterNames = new HashMap<>();
     /**
      * The generated functional interfaces by their method descriptors, so that equal function types are one type.
      */
     private final Map<String, String> functionInterfaceNames = new HashMap<>();
+    private final Map<String, String> memberAccessorNames = new HashMap<>();
     private final ClassResolver classResolver;
     private final ScopedCompilationContext scopedCompilationContext;
     private final ScopedFunctionalInterfaceRegistry scopedFunctionalInterfaceRegistry;
@@ -48,7 +64,6 @@ public final class ByteCodeCompilerMemory {
     private final ScopedStandaloneFunctionRegistry scopedStandaloneFunctionRegistry;
     private final ScopedTemplateCacheRegistry scopedTemplateCacheRegistry;
     private final ScopedTypeAliasRegistry scopedTypeAliasRegistry;
-    private int fnInterfaceCounter;
 
     /**
      * Constructs a new ByteCodeCompilerMemory instance.
@@ -76,14 +91,41 @@ public final class ByteCodeCompilerMemory {
         scopedJavaTypeRegistry.setClassResolver(classResolver);
         scopedFunctionalInterfaceRegistry.setClassResolver(classResolver);
         scopedJavaTypeRegistry.setScopedPackage(scopedPackage);
-        scopedTypeAliasRegistry.setScopedPackage(scopedPackage);
-        fnInterfaceCounter = 0;
     }
 
     /**
-     * Enters a new scope for all scoped registries.
+     * Add the bytecode of a class.
+     *
+     * @param className the class name, with dots or slashes
+     * @param byteCode  the content of the class file
+     * @param ast       the declaration of the class for messages
+     * @throws Swc4jByteCodeCompilerException if the program has another class with the same name
+     */
+    public void addByteCode(String className, byte[] byteCode, ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
+        String qualifiedName = className.replace('/', '.');
+        if (!classNames.add(qualifiedName)) {
+            throw new Swc4jByteCodeCompilerException(scopedSourceCode.getSourceCode(), ast,
+                    "The class " + qualifiedName + " exists already");
+        }
+        byteCodeMap.put(qualifiedName, byteCode);
+    }
+
+    private void clearFile() {
+        arrowDescriptors.clear();
+        callbackParameterTypes.clear();
+        classExprInfos.clear();
+        classWriters.clear();
+        functionAdapterNames.clear();
+        functionInterfaceNames.clear();
+        memberAccessorNames.clear();
+    }
+
+    /**
+     * Enters a new scope for all registries.
+     * Call this when starting to compile a new file.
      */
     public void enterScope() {
+        classNames.clear();
         scopedFunctionalInterfaceRegistry.enterScope();
         scopedJavaTypeRegistry.enterScope();
         scopedSourceCode.enterScope();
@@ -92,9 +134,12 @@ public final class ByteCodeCompilerMemory {
     }
 
     /**
-     * Exits the current scope for all scoped registries.
+     * Exits the current scope for all registries.
+     * Call this when finishing compilation of a file. The names of the generated interfaces and adapters are
+     * registered in the scope of the file, so they end with it.
      */
     public void exitScope() {
+        clearFile();
         scopedFunctionalInterfaceRegistry.exitScope();
         scopedJavaTypeRegistry.exitScope();
         scopedSourceCode.exitScope();
@@ -121,12 +166,39 @@ public final class ByteCodeCompilerMemory {
     }
 
     /**
+     * Get the parameter types that the element types of a collection imply for the callbacks of its methods.
+     *
+     * @return the map from the function to the type descriptors, null for an unknown type
+     */
+    public Map<ISwc4jAst, List<String>> getCallbackParameterTypes() {
+        return callbackParameterTypes;
+    }
+
+    /**
+     * Get the class expressions that are registered already.
+     *
+     * @return the map from the class expression to its class
+     */
+    public Map<Swc4jAstClassExpr, ClassExprUtils.ClassExprInfo> getClassExprInfos() {
+        return classExprInfos;
+    }
+
+    /**
      * Gets the class resolver used for every reflective lookup during compilation.
      *
      * @return the class resolver
      */
     public ClassResolver getClassResolver() {
         return classResolver;
+    }
+
+    /**
+     * Get the writers of the classes that are generated at the moment.
+     *
+     * @return the map from the internal class name to the class writer
+     */
+    public Map<String, ClassWriter> getClassWriters() {
+        return classWriters;
     }
 
     /**
@@ -139,6 +211,15 @@ public final class ByteCodeCompilerMemory {
     }
 
     /**
+     * Get the classes that adapt function values and refer to functions.
+     *
+     * @return the map from the types to the internal class name
+     */
+    public Map<String, String> getFunctionAdapterNames() {
+        return functionAdapterNames;
+    }
+
+    /**
      * Gets the generated functional interfaces.
      *
      * @return the internal names by the method descriptors
@@ -148,12 +229,12 @@ public final class ByteCodeCompilerMemory {
     }
 
     /**
-     * Get the next functional interface counter value and increment.
+     * Get the static methods that give closures access to protected members of their outer class.
      *
-     * @return the next counter value
+     * @return the map from the class and the member to the method name
      */
-    public int getNextFnInterfaceCounter() {
-        return ++fnInterfaceCounter;
+    public Map<String, String> getMemberAccessorNames() {
+        return memberAccessorNames;
     }
 
     /**
@@ -229,6 +310,20 @@ public final class ByteCodeCompilerMemory {
     }
 
     /**
+     * Get a class name that neither the program nor the compiler uses.
+     *
+     * @param prefix the internal class name without the number at its end
+     * @return the internal class name
+     */
+    public String getUniqueClassName(String prefix) {
+        String className;
+        do {
+            className = prefix + classCounters.merge(prefix, 1, Integer::sum);
+        } while (scopedJavaTypeRegistry.resolveByInternalName(className) != null);
+        return className;
+    }
+
+    /**
      * Pop the current compilation context from the stack.
      * Used when exiting a nested scope (like a lambda).
      *
@@ -254,7 +349,8 @@ public final class ByteCodeCompilerMemory {
      */
     public void reset() {
         byteCodeMap.clear();
-        fnInterfaceCounter = 0;
+        classCounters.clear();
+        clearFile();
         scopedCompilationContext.clear();
         scopedFunctionalInterfaceRegistry.clear();
         scopedJavaTypeRegistry.clear();
@@ -263,15 +359,6 @@ public final class ByteCodeCompilerMemory {
         scopedStandaloneFunctionRegistry.clear();
         scopedTemplateCacheRegistry.clear();
         scopedTypeAliasRegistry.clear();
-        arrowDescriptors.clear();
-        functionInterfaceNames.clear();
-    }
-
-    /**
-     * Resets the current compilation context to its initial state.
-     */
-    public void resetCompilationContext() {
-        scopedCompilationContext.resetCurrent();
     }
 
     /**
@@ -281,57 +368,5 @@ public final class ByteCodeCompilerMemory {
      */
     public void resetCompilationContext(boolean isStatic) {
         scopedCompilationContext.resetCurrent(isStatic);
-    }
-
-    /**
-     * Resolves a Java type by name, falling back to the type alias registry when the name is a
-     * simple name that was registered as an alias of a qualified name.
-     *
-     * @param name the type name, either qualified or a registered alias
-     * @return the JavaTypeInfo, or null when the name cannot be resolved
-     */
-    public JavaTypeInfo resolveJavaType(String name) {
-        if (name == null) {
-            return null;
-        }
-        JavaTypeInfo typeInfo = scopedJavaTypeRegistry.resolve(name);
-        if (typeInfo == null) {
-            String qualifiedName = scopedTypeAliasRegistry.resolve(name);
-            if (qualifiedName != null && !qualifiedName.equals(name)) {
-                typeInfo = scopedJavaTypeRegistry.resolve(qualifiedName);
-            }
-        }
-        return typeInfo;
-    }
-
-    /**
-     * Resolves a simple class name to its JavaTypeInfo.
-     * First checks the type alias registry, then the java type registry.
-     *
-     * @param className the class name to resolve
-     * @param ast       the AST node for error reporting
-     * @return the JavaTypeInfo
-     * @throws Swc4jByteCodeCompilerException if the type is not found
-     */
-    public JavaTypeInfo resolveType(String className, ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
-        // First try to resolve from the type alias registry
-        String resolvedType = scopedTypeAliasRegistry.resolve(className);
-        if (resolvedType != null) {
-            String internalName = resolvedType.replace('.', '/');
-            int lastSlash = internalName.lastIndexOf('/');
-            String packageName = lastSlash >= 0 ? resolvedType.substring(0, lastSlash).replace('/', '.') : "";
-            return new JavaTypeInfo(className, packageName, internalName);
-        }
-
-        // Then try to resolve from the java type registry
-        var javaTypeInfo = scopedJavaTypeRegistry.resolve(className);
-        if (javaTypeInfo != null) {
-            return javaTypeInfo;
-        }
-
-        throw new Swc4jByteCodeCompilerException(
-                scopedSourceCode.getSourceCode(),
-                ast,
-                "Type '" + className + "' not found. Did you forget to import it?");
     }
 }

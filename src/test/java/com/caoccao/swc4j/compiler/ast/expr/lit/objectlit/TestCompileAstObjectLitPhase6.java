@@ -122,7 +122,7 @@ public class TestCompileAstObjectLitPhase6 extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(Map.of("a", 1, "b", 2, "c", 3));
+        assertThat(result).isEqualTo(Map.of("a", 1.0, "b", 2.0, "c", 3.0));
     }
 
     @ParameterizedTest
@@ -212,7 +212,7 @@ public class TestCompileAstObjectLitPhase6 extends BaseTestCompileSuite {
                   }
                 }""");
         var result = runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(2);
+        assertThat(result).isEqualTo(2.0);
     }
 
     @ParameterizedTest
@@ -251,8 +251,8 @@ public class TestCompileAstObjectLitPhase6 extends BaseTestCompileSuite {
                 result
         ).isEqualTo(
                 Map.of(
-                        "outer1", Map.of("inner", 42),
-                        "outer2", Map.of("value", 99)
+                        "outer1", Map.of("inner", 42.0),
+                        "outer2", Map.of("value", 99.0)
                 )
         );
     }
@@ -270,12 +270,12 @@ public class TestCompileAstObjectLitPhase6 extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("getData");
-        // With Record<number, string> return type, keys should be Integer
+        // With Record<number, string> return type, keys should be Double
         assertThat(result.size()).isEqualTo(3);
-        assertThat(result.containsKey(1) || result.containsKey("1")).isTrue();
-        if (result.containsKey(1)) {
+        assertThat(result.containsKey(1.0) || result.containsKey("1")).isTrue();
+        if (result.containsKey(1.0)) {
             // Numeric keys
-            assertThat(result.entrySet()).isEqualTo(Map.of(1, "one", 2, "two", 3, "three").entrySet());
+            assertThat(result.entrySet()).isEqualTo(Map.of(1.0, "one", 2.0, "two", 3.0, "three").entrySet());
         } else {
             // String keys (fallback)
             assertThat(result).isEqualTo(Map.of("1", "one", "2", "two", "3", "three"));
@@ -295,7 +295,7 @@ public class TestCompileAstObjectLitPhase6 extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("getData");
-        assertThat(result).isEqualTo(Map.of("a", 1, "b", 2, "c", 3));
+        assertThat(result).isEqualTo(Map.of("a", 1.0, "b", 2.0, "c", 3.0));
     }
 
 }

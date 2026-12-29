@@ -20,10 +20,12 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstructorUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -48,15 +50,12 @@ public final class CallExpressionForThisConstructorProcessor extends BaseAstProc
             ClassWriter classWriter,
             Swc4jAstCallExpr callExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
-        if (currentClass == null || !currentClass.equals(classWriter.getClassName())) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "this() call outside of class context");
-        }
-        String owner = currentClass;
-        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, callExpr.getArgs(), "this() constructor calls");
+        String owner = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
+        ConstructorUtils.checkConstructorCall(compiler, code, classWriter, callExpr, "this()");
+        List<Argument> args = CallUtils.inferArguments(compiler, callExpr.getArgs(), "this() constructor calls");
         MemberResolver.ResolvedMethod constructor =
-                CallUtils.findConstructor(compiler, callExpr, owner, callExpr.getArgs(), argTypes);
+                CallUtils.findConstructor(compiler, callExpr, owner, args, true);
         code.aload(0);
-        CallUtils.generateCall(compiler, code, classWriter, callExpr.getArgs(), argTypes, constructor);
+        CallUtils.generateCall(compiler, code, classWriter, callExpr, args, constructor);
     }
 }

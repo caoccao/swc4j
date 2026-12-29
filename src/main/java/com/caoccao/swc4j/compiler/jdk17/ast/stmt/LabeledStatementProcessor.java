@@ -52,60 +52,32 @@ public final class LabeledStatementProcessor extends BaseAstProcessor<Swc4jAstLa
         super(compiler);
     }
 
-    /**
-     * Checks whether the labeled statement is one that consumes the pending label itself, which is
-     * the case for every loop and for a switch statement. Every other statement, a labeled block in
-     * particular, is handled here instead.
-     *
-     * @param body the labeled statement body
-     * @return true if the body consumes the pending label
-     */
-    private boolean consumesPendingLabel(ISwc4jAstStmt body) {
+    private static boolean consumesPendingLabels(ISwc4jAstStmt body) {
         return body instanceof Swc4jAstForStmt
                 || body instanceof Swc4jAstForInStmt
                 || body instanceof Swc4jAstForOfStmt
+                || body instanceof Swc4jAstLabeledStmt
                 || body instanceof Swc4jAstWhileStmt
                 || body instanceof Swc4jAstDoWhileStmt
                 || body instanceof Swc4jAstSwitchStmt;
     }
 
-    /**
-     * Generate bytecode for a labeled statement.
-     *
-     * @param code           the code builder
-     * @param classWriter    the class writer
-     * @param labeledStmt    the labeled statement AST node
-     * @param returnTypeInfo return type information for the enclosing method
-     * @throws Swc4jByteCodeCompilerException if code generation fails
-     */
     @Override
     public void generate(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstLabeledStmt labeledStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        // Extract label name
-        String labelName = labeledStmt.getLabel().getSym();
-        var body = labeledStmt.getBody();
+        ISwc4jAstStmt body = labeledStmt.getBody();
         CompilationContext context = compiler.getMemory().getCompilationContext();
-
-        if (consumesPendingLabel(body)) {
-            // Set pending label on context for loop/switch processors to consume
-            context.pushPendingLabelName(labelName);
-            try {
-                // Generate the body - loop/switch processors will consume the label
-                compiler.getStatementProcessor().generate(code, classWriter, body, returnTypeInfo);
-            } finally {
-                // The processor normally consumes the label; drop it if it did not, so that the
-                // label cannot attach itself to whatever loop comes next
-                context.popPendingLabelName();
-            }
+        context.pushPendingLabelName(labeledStmt.getLabel().getSym());
+        if (consumesPendingLabels(body)) {
+            // The loop, the switch or the inner labeled statement registers all labels
+            compiler.getStatementProcessor().generate(code, classWriter, body, returnTypeInfo);
             return;
         }
-
-        // Any other labeled statement, a labeled block in particular, is only a break target.
-        // Push a break-only label, generate the body, and patch the breaks to the statement end.
-        LoopLabelInfo breakLabel = new LoopLabelInfo(labelName);
+        // The label of any other statement is only a target for a break with this name
+        LoopLabelInfo breakLabel = new LoopLabelInfo(context.popPendingLabelNames());
         breakLabel.setNamedOnly(true);
         context.pushBreakLabel(breakLabel);
         try {

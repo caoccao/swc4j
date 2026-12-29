@@ -45,7 +45,7 @@ public class TestCompileAstRegexLimitations extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo("^\\p{Lu}\\p{Ll}+$");
+        assertThat(pattern.pattern()).isEqualTo("^\\p{Lu}\\p{Ll}+\\z");
     }
 
     @ParameterizedTest
@@ -219,8 +219,7 @@ public class TestCompileAstRegexLimitations extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("(?<=\\p{L}+)\\d");
-        // Verify unicode flags are set
-        int expected = Pattern.UNICODE_CHARACTER_CLASS | Pattern.UNICODE_CASE;
-        assertThat(pattern.flags()).isEqualTo(expected);
+        // \\d has only ASCII digits in JavaScript, also with the flag u
+        assertThat(pattern.flags()).isEqualTo(Pattern.UNICODE_CASE);
     }
 }

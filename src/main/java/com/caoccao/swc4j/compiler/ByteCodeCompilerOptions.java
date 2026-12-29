@@ -33,6 +33,7 @@ import java.util.Optional;
  * @param optionalParentClassLoader the optional parent class loader
  * @param optionalJsonProvider      the optional JSON provider for JSON.stringify/parse
  * @param debug                     whether to enable debug mode
+ * @param sourceFileName            the name of the source file, which debug information and stack traces contain
  */
 public record ByteCodeCompilerOptions(
         JdkVersion jdkVersion,
@@ -40,7 +41,12 @@ public record ByteCodeCompilerOptions(
         String packagePrefix,
         Optional<ClassLoader> optionalParentClassLoader,
         Optional<JsonProvider> optionalJsonProvider,
-        boolean debug) {
+        boolean debug,
+        String sourceFileName) {
+    /**
+     * The name of the source file in stack traces if the options do not set one.
+     */
+    public static final String DEFAULT_SOURCE_FILE_NAME = "$.ts";
     private static final Map<String, String> DEFAULT_TYPE_ALIAS_MAP = new HashMap<>();
 
     static {
@@ -97,7 +103,7 @@ public record ByteCodeCompilerOptions(
      * @param typeAliasMap the type alias map
      */
     public ByteCodeCompilerOptions(JdkVersion jdkVersion, Map<String, String> typeAliasMap) {
-        this(jdkVersion, typeAliasMap, "", Optional.empty(), Optional.empty(), false);
+        this(jdkVersion, typeAliasMap, "", Optional.empty(), Optional.empty(), false, DEFAULT_SOURCE_FILE_NAME);
     }
 
     /**
@@ -127,6 +133,7 @@ public record ByteCodeCompilerOptions(
         private JsonProvider jsonProvider = null;
         private String packagePrefix = "";
         private ClassLoader parentClassLoader = null;
+        private String sourceFileName = DEFAULT_SOURCE_FILE_NAME;
         private Map<String, String> typeAliasMap = new HashMap<>(DEFAULT_TYPE_ALIAS_MAP);
 
         /**
@@ -142,7 +149,8 @@ public record ByteCodeCompilerOptions(
          */
         public ByteCodeCompilerOptions build() {
             return new ByteCodeCompilerOptions(jdkVersion, typeAliasMap, packagePrefix,
-                    Optional.ofNullable(parentClassLoader), Optional.ofNullable(jsonProvider), debug);
+                    Optional.ofNullable(parentClassLoader), Optional.ofNullable(jsonProvider), debug,
+                    sourceFileName);
         }
 
         /**
@@ -197,6 +205,17 @@ public record ByteCodeCompilerOptions(
          */
         public Builder parentClassLoader(ClassLoader parentClassLoader) {
             this.parentClassLoader = parentClassLoader;
+            return this;
+        }
+
+        /**
+         * Sets the name of the source file, which debug information and stack traces contain.
+         *
+         * @param sourceFileName the name of the source file
+         * @return this builder instance
+         */
+        public Builder sourceFileName(String sourceFileName) {
+            this.sourceFileName = sourceFileName;
             return this;
         }
 

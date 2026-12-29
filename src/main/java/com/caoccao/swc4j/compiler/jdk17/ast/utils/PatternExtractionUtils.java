@@ -16,22 +16,26 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstObjectPatProp;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.pat.*;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeAnn;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeRef;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstUsingDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo.ElementType;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
-import com.caoccao.swc4j.compiler.memory.CompilationContext;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
@@ -39,55 +43,110 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Takes values apart by destructuring patterns: in variable declarations, assignments, loops and
- * parameters.
+ * Extracts the values of destructuring patterns in declarations, assignments, parameters, loops and catch clauses.
+ * <p>
+ * An array pattern reads lists, Java arrays, strings and all other iterable values. An object pattern reads maps,
+ * and the fields and properties of other objects. The analysis declares the variables with {@link #declare}, which
+ * uses the same types as the extraction.
  */
 public final class PatternExtractionUtils {
+    private static final String ARRAY_LIST_API_UTILS =
+            ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAYLIST_API_UTILS;
+    private static final ElementType OBJECT = new ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null);
+
     private PatternExtractionUtils() {
     }
 
-    private static void convertToElementType(
-            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstPat pat, String elementType)
-            throws Swc4jByteCodeCompilerException {
-        ValueConversionUtils.convert(compiler, code, classWriter, pat, ConstantJavaType.LJAVA_LANG_OBJECT, elementType);
-    }
-
-    /**
-     * Extract the element type of a pattern from its type annotation.
-     */
-    private static String extractElementType(
-            ByteCodeCompiler compiler, Optional<Swc4jAstTsTypeAnn> typeAnn, boolean isArray, String defaultType)
-            throws Swc4jByteCodeCompilerException {
-        if (typeAnn.isEmpty()) {
-            return defaultType;
-        }
-        ISwc4jAstTsType tsType = typeAnn.get().getTypeAnn();
-        if (tsType instanceof Swc4jAstTsTypeRef typeRef && typeRef.getTypeParams().isPresent()) {
-            var params = typeRef.getTypeParams().get().getParams();
-            if (!params.isEmpty()) {
-                // For List<T>, take first param. For Map<K,V>, take second param (value type)
-                try {
-                    return compiler.getTypeResolver().mapTsTypeToDescriptor(params.get(isArray ? 0 : params.size() - 1));
-                } catch (Swc4jByteCodeCompilerException e) {
-                    return ConstantJavaType.LJAVA_LANG_OBJECT; // The type argument is erased, so any object is fine
+    private static void addBindingIdents(ISwc4jAstPat pat, List<Swc4jAstBindingIdent> bindingIdents) {
+        if (pat instanceof Swc4jAstBindingIdent bindingIdent) {
+            bindingIdents.add(bindingIdent);
+        } else if (pat instanceof Swc4jAstAssignPat assignPat) {
+            addBindingIdents(assignPat.getLeft(), bindingIdents);
+        } else if (pat instanceof Swc4jAstRestPat restPat) {
+            addBindingIdents(restPat.getArg(), bindingIdents);
+        } else if (pat instanceof Swc4jAstArrayPat arrayPat) {
+            arrayPat.getElems().forEach(elem -> elem.ifPresent(elemPat -> addBindingIdents(elemPat, bindingIdents)));
+        } else if (pat instanceof Swc4jAstObjectPat objectPat) {
+            for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
+                if (prop instanceof Swc4jAstAssignPatProp assignPatProp) {
+                    bindingIdents.add(assignPatProp.getKey());
+                } else if (prop instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
+                    addBindingIdents(keyValuePatProp.getValue(), bindingIdents);
+                } else if (prop instanceof Swc4jAstRestPat restPat) {
+                    addBindingIdents(restPat.getArg(), bindingIdents);
                 }
             }
         }
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
     }
 
+    /**
+     * Declare the variables of a pattern.
+     *
+     * @param compiler   the compiler
+     * @param pat        the name or the pattern
+     * @param sourceType the type of the value that the pattern reads
+     * @param kind       the kind of the declaration
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     */
+    public static void declare(
+            ByteCodeCompiler compiler, ISwc4jAstPat pat, ElementType sourceType, Swc4jAstVarDeclKind kind)
+            throws Swc4jByteCodeCompilerException {
+        if (pat instanceof Swc4jAstBindingIdent bindingIdent) {
+            ElementType elementType = getSourceType(compiler, pat, sourceType);
+            compiler.getVariableAnalyzer().declareVariable(bindingIdent, elementType.type(),
+                    new LocalVariable.Details(elementType.genericTypeInfo(), null), kind);
+        } else if (pat instanceof Swc4jAstAssignPat assignPat) {
+            declare(compiler, assignPat.getLeft(), sourceType, kind);
+        } else if (pat instanceof Swc4jAstArrayPat arrayPat) {
+            ElementType arrayType = getPatternType(compiler, pat, sourceType);
+            for (int i = 0; i < arrayPat.getElems().size(); i++) {
+                Optional<ISwc4jAstPat> elem = arrayPat.getElems().get(i);
+                if (elem.isPresent()) {
+                    boolean isRest = elem.get() instanceof Swc4jAstRestPat;
+                    declare(compiler, isRest ? ((Swc4jAstRestPat) elem.get()).getArg() : elem.get(),
+                            isRest ? getRestType(arrayType, false) : getArrayElementType(arrayType, i, isAnnotated(compiler, pat)),
+                            kind);
+                }
+            }
+        } else if (pat instanceof Swc4jAstObjectPat objectPat) {
+            ElementType objectType = getPatternType(compiler, pat, sourceType);
+            for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
+                if (prop instanceof Swc4jAstRestPat restPat) {
+                    declare(compiler, restPat.getArg(), getRestType(objectType, true), kind);
+                } else {
+                    Property property = Property.of(compiler, prop);
+                    declare(compiler, property.pat, getPropertyType(compiler, objectType, property,
+                            isAnnotated(compiler, pat)), kind);
+                }
+            }
+        }
+    }
+
+    /**
+     * Extract the values of the array pattern. The array or the iterable value is on the stack.
+     */
     private static void generateArrayPattern(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstArrayPat arrayPat,
-            String defaultType,
+            ElementType sourceType,
             Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        String elementType = extractElementType(compiler, arrayPat.getTypeAnn(), true, defaultType);
-        code.checkcast(cp.addClass(ConstantJavaType.JAVA_UTIL_LIST));
-        int listSlot = context.getLocalVariableTable().allocateTemporary(ConstantJavaType.LJAVA_UTIL_LIST);
+        String type = sourceType.type();
+        if (!ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST)) {
+            if (!ArithmeticUtils.isErased(compiler, type) && !ConstantJavaType.LJAVA_LANG_STRING.equals(type)
+                    && IterationUtils.getIterationType(compiler, type) == null) {
+                throw getException(compiler, arrayPat, "An array pattern cannot read a value of the type "
+                        + TypeConversionUtils.descriptorToTypeName(type));
+            }
+            code.invokestatic(cp.addMethodRef(
+                    ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
+                    "toList", "(Ljava/lang/Object;)Ljava/util/List;"));
+        }
+        ElementType arrayType = getPatternType(compiler, arrayPat, sourceType);
+        int listSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.LJAVA_UTIL_LIST);
         code.astore(listSlot);
         int index = 0;
         for (Optional<ISwc4jAstPat> optionalPat : arrayPat.getElems()) {
@@ -97,68 +156,100 @@ public final class PatternExtractionUtils {
                 CodeGeneratorUtils.loadInt(code, classWriter, index);
                 if (pat instanceof Swc4jAstRestPat restPat) {
                     code.invokestatic(cp.addMethodRef(
-                            ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAYLIST_API_UTILS,
-                            "rest", "(Ljava/util/List;I)Ljava/util/ArrayList;"));
-                    generateRest(compiler, code, classWriter, restPat, ConstantJavaType.LJAVA_UTIL_ARRAYLIST, kind);
+                            ARRAY_LIST_API_UTILS, "rest", "(Ljava/util/List;I)Ljava/util/ArrayList;"));
+                    generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(arrayType, false), kind);
                 } else {
-                    // An absent element is null, so its default value applies
+                    // An element that does not exist is undefined
                     code.invokestatic(cp.addMethodRef(
-                            ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAYLIST_API_UTILS,
-                            "elementAt", "(Ljava/util/List;I)Ljava/lang/Object;"));
-                    generateElement(compiler, code, classWriter, pat, elementType, kind);
+                            ARRAY_LIST_API_UTILS, "elementAt", "(Ljava/util/List;I)Ljava/lang/Object;"));
+                    generateErasedElement(compiler, code, classWriter, pat,
+                            getArrayElementType(arrayType, index, isAnnotated(compiler, arrayPat)), Optional.empty(), kind);
                 }
             }
             index++;
         }
     }
 
+    /**
+     * Replace undefined by the default value. The value on the stack is an object.
+     */
     private static void generateDefaultValue(
-            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr defaultExpr)
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr defaultExpr, String type)
             throws Swc4jByteCodeCompilerException {
         code.dup();
         List<Integer> presentBranches = List.of(code.getCurrentOffset());
         code.ifnonnull(0);
         code.pop();
-        compiler.getExpressionProcessor().generateValue(
-                code, classWriter, defaultExpr, ConstantJavaType.LJAVA_LANG_OBJECT);
+        compiler.getExpressionProcessor().generateValue(code, classWriter, defaultExpr, type);
         CodeGeneratorUtils.patchBranches(code, presentBranches);
     }
 
+    /**
+     * Store the value on the stack in the variable, the member or the nested pattern.
+     */
     private static void generateElement(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstPat pat,
-            String elementType,
+            ElementType valueType,
             Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
+        String type = valueType.type();
         if (pat instanceof Swc4jAstAssignPat assignPat) {
-            generateDefaultValue(compiler, code, classWriter, assignPat.getRight());
-            generateElement(compiler, code, classWriter, assignPat.getLeft(), elementType, kind);
+            if (!TypeConversionUtils.isPrimitiveType(type)) {
+                generateDefaultValue(compiler, code, classWriter, assignPat.getRight(), type);
+            }
+            generateElement(compiler, code, classWriter, assignPat.getLeft(), valueType, kind);
         } else if (pat instanceof Swc4jAstArrayPat arrayPat) {
-            generateArrayPattern(compiler, code, classWriter, arrayPat, elementType, kind);
+            generateArrayPattern(compiler, code, classWriter, arrayPat, valueType, kind);
         } else if (pat instanceof Swc4jAstObjectPat objectPat) {
-            generateObjectPattern(compiler, code, classWriter, objectPat, elementType, kind);
+            generateObjectPattern(compiler, code, classWriter, objectPat, valueType, kind);
+        } else if (kind == null) {
+            generateStore(compiler, code, classWriter, pat, type);
         } else if (pat instanceof Swc4jAstBindingIdent bindingIdent) {
-            String type = bindingIdent.getTypeAnn().isPresent()
-                    ? compiler.getTypeResolver().mapTsTypeToDescriptor(bindingIdent.getTypeAnn().get().getTypeAnn())
-                    : elementType;
-            convertToElementType(compiler, code, classWriter, pat, type);
-            store(compiler, code, classWriter, bindingIdent, type, kind);
+            ElementType elementType = getSourceType(compiler, pat, valueType);
+            LocalVariable localVariable = compiler.getVariableAnalyzer().declareVariable(bindingIdent, elementType.type(),
+                    new LocalVariable.Details(elementType.genericTypeInfo(), null), kind);
+            ValueConversionUtils.convert(compiler, code, classWriter, pat, type, localVariable.type());
+            VariableUtils.storeDeclaredValue(compiler, code, classWriter, bindingIdent, localVariable);
         } else {
-            throw new Swc4jByteCodeCompilerException(
-                    compiler.getMemory().getScopedSourceCode().getSourceCode(), pat,
-                    "Unsupported element type in destructuring: " + pat.getClass().getSimpleName());
+            throw getException(compiler, pat, "Unsupported element type in destructuring: " + pat.getClass().getSimpleName());
         }
     }
 
     /**
-     * Take the value on the stack apart.
+     * Store an element of a list or a map, which is an object and null if it does not exist.
+     */
+    private static void generateErasedElement(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstPat pat,
+            ElementType elementType,
+            Optional<ISwc4jAstExpr> defaultExpr,
+            Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
+        // The default value has to replace null before the value is converted to a primitive type
+        if (pat instanceof Swc4jAstAssignPat assignPat) {
+            generateErasedElement(compiler, code, classWriter, assignPat.getLeft(), elementType,
+                    Optional.of(assignPat.getRight()), kind);
+            return;
+        }
+        if (defaultExpr.isPresent()) {
+            generateDefaultValue(compiler, code, classWriter, defaultExpr.get(), elementType.getBoxedType());
+        }
+        ValueConversionUtils.convertElement(compiler, code, classWriter, pat, elementType.type());
+        generateElement(compiler, code, classWriter, pat, elementType, kind);
+    }
+
+    /**
+     * Extract the values of a pattern. The value that it reads is on the stack.
      *
      * @param compiler    the compiler
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
-     * @param pat         the array pattern or the object pattern
-     * @param kind        the kind of the variables to declare, or null to assign existing variables
+     * @param pat         the pattern, the name or the member
+     * @param sourceType  the type of the value
+     * @param kind        the kind of the declaration, null for an assignment to existing variables and members
      * @throws Swc4jByteCodeCompilerException if the pattern is not supported
      */
     public static void generateExtraction(
@@ -166,98 +257,274 @@ public final class PatternExtractionUtils {
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstPat pat,
+            ElementType sourceType,
             Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
-        generateElement(compiler, code, classWriter, pat, ConstantJavaType.LJAVA_LANG_OBJECT, kind);
+        generateElement(compiler, code, classWriter, pat, sourceType, kind);
     }
 
+    /**
+     * Extract the values of the object pattern. The object is on the stack.
+     */
     private static void generateObjectPattern(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstObjectPat objectPat,
-            String defaultType,
+            ElementType sourceType,
             Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        String elementType = extractElementType(compiler, objectPat.getTypeAnn(), false, defaultType);
-        code.checkcast(cp.addClass(ConstantJavaType.JAVA_UTIL_MAP));
-        int mapSlot = context.getLocalVariableTable().allocateTemporary(ConstantJavaType.LJAVA_UTIL_MAP);
-        code.astore(mapSlot);
-        List<String> extractedKeys = new ArrayList<>();
+        var localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        ElementType objectType = getPatternType(compiler, objectPat, sourceType);
+        boolean isMap = isMap(compiler, sourceType.type());
+        if (TypeConversionUtils.isPrimitiveType(sourceType.type())) {
+            throw getException(compiler, objectPat, "An object pattern cannot read a value of the type "
+                    + TypeConversionUtils.descriptorToTypeName(sourceType.type()));
+        }
+        String type = isMap ? ConstantJavaType.LJAVA_UTIL_MAP : sourceType.type();
+        if (isMap) {
+            ValueConversionUtils.convert(compiler, code, classWriter, objectPat, sourceType.type(), type);
+        }
+        int objectSlot = localVariableTable.allocateTemporary(type);
+        code.astore(objectSlot);
+        boolean hasRest = objectPat.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstRestPat);
+        List<Integer> keySlots = new ArrayList<>();
         for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
             if (prop instanceof Swc4jAstRestPat restPat) {
-                // The rest is a copy of the map without the extracted keys
+                if (!isMap) {
+                    throw getException(compiler, prop, "A rest element can only collect the entries of a map");
+                }
                 code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
                 code.dup();
-                code.aload(mapSlot);
+                code.aload(objectSlot);
                 code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
                         ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.LJAVA_UTIL_MAP__V));
-                for (String key : extractedKeys) {
+                for (int keySlot : keySlots) {
                     code.dup();
-                    code.ldc(cp.addString(key));
+                    code.aload(keySlot);
                     code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
                             ConstantJavaMethod.METHOD_REMOVE, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
                     code.pop();
                 }
-                generateRest(compiler, code, classWriter, restPat, ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, kind);
+                generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(objectType, true), kind);
                 continue;
             }
-            String key;
-            ISwc4jAstPat pat;
-            Optional<ISwc4jAstExpr> defaultExpr = Optional.empty();
-            if (prop instanceof Swc4jAstAssignPatProp assignPatProp) {
-                pat = assignPatProp.getKey();
-                key = assignPatProp.getKey().getId().getSym();
-                defaultExpr = assignPatProp.getValue();
-            } else if (prop instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
-                pat = keyValuePatProp.getValue();
-                key = AstUtils.extractPropertyName(keyValuePatProp.getKey());
-            } else {
-                throw new Swc4jByteCodeCompilerException(
-                        compiler.getMemory().getScopedSourceCode().getSourceCode(), prop,
-                        "Unsupported property type in destructuring: " + prop.getClass().getSimpleName());
+            Property property = Property.of(compiler, prop);
+            ElementType propertyType =
+                    getPropertyType(compiler, objectType, property, isAnnotated(compiler, objectPat));
+            if (!isMap) {
+                ValueLocation location = getLocation(compiler, objectType.type(), property,
+                        (receiverCode, receiverClassWriter) -> receiverCode.aload(objectSlot));
+                location.generateValue(code, classWriter);
+                if (property.defaultExpr.isPresent() && !TypeConversionUtils.isPrimitiveType(propertyType.type())) {
+                    generateDefaultValue(compiler, code, classWriter, property.defaultExpr.get(), propertyType.type());
+                }
+                generateElement(compiler, code, classWriter, property.pat, propertyType, kind);
+                continue;
             }
-            extractedKeys.add(key);
-            code.aload(mapSlot);
-            code.ldc(cp.addString(key));
+            code.aload(objectSlot);
+            generatePropertyKey(compiler, code, classWriter, property, objectType.genericTypeInfo());
+            if (hasRest) {
+                // The rest element does not contain the property. The key is evaluated once.
+                int keySlot = localVariableTable.allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+                code.dup();
+                code.astore(keySlot);
+                keySlots.add(keySlot);
+            }
             code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP,
                     ConstantJavaMethod.METHOD_GET, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);
-            if (defaultExpr.isPresent()) {
-                generateDefaultValue(compiler, code, classWriter, defaultExpr.get());
+            generateErasedElement(
+                    compiler, code, classWriter, property.pat, propertyType, property.defaultExpr, kind);
+        }
+    }
+
+    /**
+     * Push the key of a property as the object that a map contains.
+     */
+    private static void generatePropertyKey(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Property property,
+            GenericTypeInfo genericTypeInfo) throws Swc4jByteCodeCompilerException {
+        String keyType = genericTypeInfo == null ? null : genericTypeInfo.keyType();
+        if (property.keyExpr != null && (property.name == null
+                || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(keyType)))) {
+            // Without declared keys, an object literal has string keys
+            ValueLocation.generateRecordKey(compiler, code, classWriter, property.keyExpr,
+                    keyType == null ? ConstantJavaType.LJAVA_LANG_STRING : keyType);
+        } else {
+            code.ldc(classWriter.getConstantPool().addString(property.name));
+        }
+    }
+
+    /**
+     * Assign the value on the stack to an existing variable or to a member.
+     */
+    private static void generateStore(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAst target, String type)
+            throws Swc4jByteCodeCompilerException {
+        ValueLocation location = ValueLocation.of(compiler, target);
+        if (location == null) {
+            throw getException(compiler, target, "The target of the assignment is not supported: "
+                    + AstUtils.getSourceText(compiler, target));
+        }
+        location.checkAssignable();
+        ValueConversionUtils.convert(compiler, code, classWriter, target, type, location.getType());
+        if (location.getPrefixSize() > 0) {
+            // The receiver and the key have to be below the value
+            int slot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                    .allocateTemporary(location.getType());
+            CodeGeneratorUtils.storeVariable(code, slot, location.getType());
+            location.generateReceiver(code, classWriter);
+            location.generateKey(code, classWriter);
+            CodeGeneratorUtils.loadParameter(code, slot, location.getType());
+        }
+        location.generateStore(code, classWriter);
+    }
+
+    private static ElementType getArrayElementType(ElementType arrayType, int index, boolean isAnnotated) {
+        if (arrayType.genericTypeInfo() != null && !arrayType.genericTypeInfo().isRecord()) {
+            ElementType elementType = arrayType.genericTypeInfo().getElementType(index);
+            return elementType == null ? OBJECT : isAnnotated ? elementType
+                    : new ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+        }
+        if (TypeConversionUtils.isArrayDescriptor(arrayType.type())) {
+            return new ElementType(TypeConversionUtils.getWrapperType(
+                    TypeConversionUtils.getArrayElementType(arrayType.type())), null);
+        }
+        return ConstantJavaType.LJAVA_LANG_STRING.equals(arrayType.type()) ? arrayType : OBJECT;
+    }
+
+    /**
+     * Get the names that a statement declares, also those in patterns.
+     *
+     * @param stmt the statement
+     * @return the names, which are empty if the statement is no declaration
+     */
+    public static List<Swc4jAstBindingIdent> getDeclaredNames(ISwc4jAstStmt stmt) {
+        List<Swc4jAstBindingIdent> bindingIdents = new ArrayList<>();
+        if (stmt instanceof Swc4jAstVarDecl varDecl) {
+            varDecl.getDecls().forEach(declarator -> addBindingIdents(declarator.getName(), bindingIdents));
+        } else if (stmt instanceof Swc4jAstUsingDecl usingDecl) {
+            usingDecl.getDecls().forEach(declarator -> addBindingIdents(declarator.getName(), bindingIdents));
+        }
+        return bindingIdents;
+    }
+
+    private static Swc4jByteCodeCompilerException getException(ByteCodeCompiler compiler, ISwc4jAst ast, String message) {
+        return new Swc4jByteCodeCompilerException(
+                compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
+    }
+
+    /**
+     * Get the location of a property of an object that is no map.
+     */
+    private static ValueLocation getLocation(
+            ByteCodeCompiler compiler, String type, Property property, ValueLocation.CodePart receiver)
+            throws Swc4jByteCodeCompilerException {
+        ValueLocation location = property.name == null ? null
+                : ValueLocation.ofProperty(compiler, property.ast, type, property.name, receiver);
+        if (location == null) {
+            throw getException(compiler, property.ast, "The type " + TypeConversionUtils.descriptorToTypeName(type)
+                    + " has no property " + (property.name == null ? "with a calculated name" : property.name));
+        }
+        return location;
+    }
+
+    /**
+     * Get the type of the value that an array pattern or an object pattern reads. The type of the value is more precise
+     * than any and unknown.
+     */
+    private static ElementType getPatternType(ByteCodeCompiler compiler, ISwc4jAstPat pat, ElementType sourceType)
+            throws Swc4jByteCodeCompilerException {
+        ElementType patternType = getSourceType(compiler, pat, sourceType);
+        return ConstantJavaType.LJAVA_LANG_OBJECT.equals(patternType.type()) ? sourceType : patternType;
+    }
+
+    private static ElementType getPropertyType(
+            ByteCodeCompiler compiler, ElementType objectType, Property property, boolean isAnnotated)
+            throws Swc4jByteCodeCompilerException {
+        if (isMap(compiler, objectType.type())) {
+            ElementType elementType = objectType.genericTypeInfo() == null || !objectType.genericTypeInfo().isRecord()
+                    ? OBJECT : objectType.genericTypeInfo().getElementType();
+            return isAnnotated ? elementType : new ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+        }
+        ValueLocation location = getLocation(compiler, objectType.type(), property, (code, classWriter) -> {
+        });
+        return new ElementType(location.getType(), location.getGenericTypeInfo());
+    }
+
+    /**
+     * Get the type of a rest element, which has the remaining elements of an array or the remaining entries of an
+     * object.
+     */
+    private static ElementType getRestType(ElementType sourceType, boolean isObject) {
+        GenericTypeInfo genericTypeInfo = sourceType.genericTypeInfo();
+        return new ElementType(
+                isObject ? ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP : ConstantJavaType.LJAVA_UTIL_ARRAYLIST,
+                genericTypeInfo == null || genericTypeInfo.isTuple() || genericTypeInfo.isRecord() != isObject
+                        ? null : genericTypeInfo);
+    }
+
+    /**
+     * Get the type of a value that a pattern reads. An annotation of the pattern is more exact.
+     */
+    private static ElementType getSourceType(ByteCodeCompiler compiler, ISwc4jAstPat pat, ElementType sourceType)
+            throws Swc4jByteCodeCompilerException {
+        var typeAnn = compiler.getTypeResolver().getTypeAnn(pat);
+        return typeAnn.isEmpty() ? sourceType : new ElementType(
+                compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.get().getTypeAnn()),
+                compiler.getTypeResolver().extractGenericTypeInfo(typeAnn));
+    }
+
+    private static boolean isAnnotated(ByteCodeCompiler compiler, ISwc4jAstPat pat) {
+        return compiler.getTypeResolver().getTypeAnn(pat).isPresent();
+    }
+
+    /**
+     * Check if an object pattern reads the entries of a map. A value whose type is erased is a map as well, because
+     * this is how the compiler creates objects without a class.
+     */
+    private static boolean isMap(ByteCodeCompiler compiler, String type) {
+        return ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)
+                || ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_MAP);
+    }
+
+    /**
+     * A property in an object pattern.
+     *
+     * @param ast         the property
+     * @param name        the name, or null if the program calculates it
+     * @param keyExpr     the key if it is no identifier
+     * @param pat         the variable, the member or the pattern that gets the value
+     * @param defaultExpr the default value
+     */
+    private record Property(
+            ISwc4jAstObjectPatProp ast,
+            String name,
+            ISwc4jAstExpr keyExpr,
+            ISwc4jAstPat pat,
+            Optional<ISwc4jAstExpr> defaultExpr) {
+        private static Property of(ByteCodeCompiler compiler, ISwc4jAstObjectPatProp prop)
+                throws Swc4jByteCodeCompilerException {
+            if (prop instanceof Swc4jAstAssignPatProp assignPatProp) {
+                return new Property(prop, assignPatProp.getKey().getId().getSym(), null,
+                        assignPatProp.getKey(), assignPatProp.getValue());
             }
-            generateElement(compiler, code, classWriter, pat, elementType, kind);
+            if (prop instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
+                ISwc4jAstPat pat = keyValuePatProp.getValue();
+                Optional<ISwc4jAstExpr> defaultExpr = Optional.empty();
+                if (pat instanceof Swc4jAstAssignPat assignPat) {
+                    pat = assignPat.getLeft();
+                    defaultExpr = Optional.of(assignPat.getRight());
+                }
+                ISwc4jAstExpr keyExpr = keyValuePatProp.getKey() instanceof Swc4jAstComputedPropName computedPropName
+                        ? computedPropName.getExpr() : keyValuePatProp.getKey() instanceof ISwc4jAstExpr expr ? expr : null;
+                return new Property(
+                        prop, AstUtils.extractPropertyName(keyValuePatProp.getKey()), keyExpr, pat, defaultExpr);
+            }
+            throw getException(compiler, prop,
+                    "Unsupported property type in destructuring: " + prop.getClass().getSimpleName());
         }
-    }
-
-    private static void generateRest(
-            ByteCodeCompiler compiler,
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstRestPat restPat,
-            String restType,
-            Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
-        if (!(restPat.getArg() instanceof Swc4jAstBindingIdent bindingIdent)) {
-            throw new Swc4jByteCodeCompilerException(
-                    compiler.getMemory().getScopedSourceCode().getSourceCode(), restPat,
-                    "Rest pattern argument must be a binding identifier");
-        }
-        store(compiler, code, classWriter, bindingIdent, restType, kind);
-    }
-
-    private static void store(
-            ByteCodeCompiler compiler,
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstBindingIdent bindingIdent,
-            String type,
-            Swc4jAstVarDeclKind kind) throws Swc4jByteCodeCompilerException {
-        String name = bindingIdent.getId().getSym();
-        if (kind == null) {
-            VariableUtils.storeVariable(compiler, code, classWriter, bindingIdent, name, type);
-            return;
-        }
-        LocalVariable localVariable = compiler.getVariableAnalyzer().declareVariable(
-                bindingIdent, type, kind != Swc4jAstVarDeclKind.Const);
-        VariableUtils.storeInitialValue(code, classWriter, localVariable);
     }
 }

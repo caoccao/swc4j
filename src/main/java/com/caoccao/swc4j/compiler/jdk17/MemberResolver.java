@@ -14,18 +14,20 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
-import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.memory.FieldInfo;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
+import com.caoccao.swc4j.compiler.memory.PropertyInfo;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -34,21 +36,39 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 
 /**
  * Finds the field, the method or the constructor that a name refers to, in the classes of the program and
  * in the Java classes.
+ * <p>
+ * An overload is selected in phases, as in Java: a method that needs less conversions wins, and the most specific
+ * method wins within a phase. The phases after the variable arguments do not exist in Java.
  */
 public final class MemberResolver {
     /**
-     * The score of an argument that needs a cast, because its type is erased.
+     * The order of the numeric types by the values that they can hold.
      */
-    private static final double SCORE_CAST = 0.1;
-    private static final String TYPE_FUNCTION = "function:";
+    private static final String NUMERIC_TYPES = "BSCIJFD";
+    /**
+     * The arguments have an erased type, so they need casts that can fail.
+     */
+    private static final int PHASE_CAST = 5;
+    /**
+     * A literal gets the type of the parameter, e.g. an array literal becomes a Java array.
+     */
+    private static final int PHASE_LITERAL = 4;
+    /**
+     * The arguments are boxed, unboxed or adapted to another functional interface.
+     */
+    private static final int PHASE_LOOSE = 2;
+    private static final int PHASE_NONE = 0;
+    /**
+     * The arguments are subtypes or need a widening conversion only.
+     */
+    private static final int PHASE_STRICT = 1;
+    private static final int PHASE_VAR_ARGS = 3;
+    private static final int PHASE_VAR_ARGS_CAST = 6;
     private final ByteCodeCompiler compiler;
 
     /**
@@ -58,16 +78,6 @@ public final class MemberResolver {
      */
     public MemberResolver(ByteCodeCompiler compiler) {
         this.compiler = compiler;
-    }
-
-    /**
-     * Get the argument type of a function literal, which takes its type from the parameter.
-     *
-     * @param paramCount the number of parameters of the function
-     * @return the type
-     */
-    public static String getFunctionType(int paramCount) {
-        return TYPE_FUNCTION + paramCount;
     }
 
     private static String getPackageName(String internalName) {
@@ -90,6 +100,14 @@ public final class MemberResolver {
      */
     public static String getPrivateName(String name) {
         return "#" + name;
+    }
+
+    private static boolean isWidening(String fromType, String toType) {
+        int fromIndex = NUMERIC_TYPES.indexOf(fromType);
+        int toIndex = NUMERIC_TYPES.indexOf(toType);
+        // char is not a wider type than byte and short
+        return fromType.equals(toType)
+                || fromIndex >= 0 && fromIndex < toIndex && !ConstantJavaType.ABBR_CHARACTER.equals(toType);
     }
 
     /**
@@ -119,8 +137,9 @@ public final class MemberResolver {
                 MethodInfo other = methods.get(i).methodInfo();
                 if (other.getParameterDescriptor().equals(methodInfo.getParameterDescriptor())) {
                     overridden = true;
-                    if (methods.get(i).owner().equals(owner) && isMoreSpecific(methodInfo.returnType(), other.returnType())) {
-                        // A bridge method has the same parameters and a less specific result
+                    // A bridge method of the same class has a less specific return type
+                    if (methods.get(i).owner().equals(owner)
+                            && isMoreSpecific(methodInfo.returnType(), other.returnType())) {
                         methods.set(i, new ResolvedMethod(owner, methodInfo, isInterface));
                     }
                 }
@@ -131,7 +150,14 @@ public final class MemberResolver {
         }
     }
 
-    private boolean canAccess(MemberAccess access, String owner) {
+    /**
+     * Check if a member can be used at the current position.
+     *
+     * @param access       the access of the member
+     * @param owner        the internal name of the class that declares it
+     * @param receiverType the static type of the object, or null for a static member and for super
+     */
+    private boolean canAccess(MemberAccess access, String owner, String receiverType) {
         if (access == MemberAccess.PUBLIC) {
             return true;
         }
@@ -139,18 +165,36 @@ public final class MemberResolver {
         if (currentClass == null || currentClass.equals(owner)) {
             return true;
         }
-        return access == MemberAccess.PROTECTED
-                && (getPackageName(currentClass).equals(getPackageName(owner))
-                || ClassHierarchyUtils.isAssignable(compiler, "L" + currentClass + ";", "L" + owner + ";"));
+        if (access != MemberAccess.PROTECTED) {
+            return false;
+        }
+        if (getPackageName(currentClass).equals(getPackageName(owner))) {
+            return true;
+        }
+        // A class of another package can use the member on objects of its own type only
+        String currentType = "L" + currentClass + ";";
+        return ClassHierarchyUtils.isAssignable(compiler, currentType, "L" + owner + ";")
+                && (receiverType == null || ClassHierarchyUtils.isAssignable(compiler, receiverType, currentType));
     }
 
-    private void checkAccess(ISwc4jAst ast, MemberAccess access, String owner, String name)
+    private void checkAccess(ISwc4jAst ast, MemberAccess access, String owner, String name, String receiverType)
             throws Swc4jByteCodeCompilerException {
-        if (!canAccess(access, owner)) {
-            throw new Swc4jByteCodeCompilerException(
-                    compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
-                    (access == MemberAccess.PRIVATE ? "Private" : "Protected") + " member '" + name + "' of "
-                            + owner.replace('/', '.') + " is not accessible here");
+        if (!canAccess(access, owner, receiverType)) {
+            throw getException(ast, (access == MemberAccess.PRIVATE ? "Private" : "Protected") + " member '" + name
+                    + "' of " + owner.replace('/', '.') + " is not accessible here");
+        }
+    }
+
+    /**
+     * Check that no argument is {@code undefined} where a default value has to replace it, but where the call passes
+     * a value to a later parameter.
+     */
+    private void checkUndefinedArguments(ISwc4jAst ast, MethodInfo methodInfo, List<Argument> args)
+            throws Swc4jByteCodeCompilerException {
+        for (int index : methodInfo.signature().defaultParameters()) {
+            if (index < args.size() && Argument.TYPE_UNDEFINED.equals(args.get(index).type())) {
+                throw getException(ast, "undefined selects a default value only if all later arguments are undefined, too");
+            }
         }
     }
 
@@ -164,6 +208,7 @@ public final class MemberResolver {
             for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, owner)) {
                 collectMethods(superType, name, methods, visited);
             }
+            // The methods of Object can be called on interfaces, too
             collectMethods(ConstantJavaType.JAVA_LANG_OBJECT, name, methods, visited);
             return;
         }
@@ -191,47 +236,75 @@ public final class MemberResolver {
     }
 
     /**
-     * Find a field that the current class can use.
+     * Find a field and check that it can be used at the current position.
      *
-     * @param ast   the AST node to report an error at
-     * @param owner the internal name of the class
-     * @param name  the name in the source, see {@link #getPrivateName(String)} for a private name
-     * @return the field, or null if there is none
+     * @param ast          the expression that uses the field
+     * @param owner        the internal name of the class
+     * @param name         the name of the field
+     * @param receiverType the static type of the object, or null for a static member and for super
+     * @return the field or null if there is none
      * @throws Swc4jByteCodeCompilerException if the field is not accessible
      */
-    public ResolvedField findAccessibleField(ISwc4jAst ast, String owner, String name)
+    public ResolvedField findAccessibleField(ISwc4jAst ast, String owner, String name, String receiverType)
             throws Swc4jByteCodeCompilerException {
         ResolvedField field = findField(owner, name);
         if (field != null) {
-            checkAccess(ast, field.fieldInfo().access(), field.owner(), name);
+            checkAccess(ast, field.fieldInfo().access(), field.owner(), name, receiverType);
         }
         return field;
     }
 
     /**
-     * Find the constructor for some arguments.
+     * Find a property that is read and written by methods, and check that it can be used at the current position.
      *
-     * @param ast      the AST node to report an error at
-     * @param owner    the internal name of the class
-     * @param argTypes the types of the arguments
-     * @return the constructor, or null if there is none for the arguments
-     * @throws Swc4jByteCodeCompilerException if the constructor is not accessible
+     * @param ast          the expression that uses the property
+     * @param owner        the internal name of the class or the interface
+     * @param name         the name of the property
+     * @param receiverType the static type of the object, or null for a static member and for super
+     * @return the property or null if there is none
+     * @throws Swc4jByteCodeCompilerException if the property is not accessible
      */
-    public ResolvedMethod findConstructor(ISwc4jAst ast, String owner, List<String> argTypes)
+    public ResolvedProperty findAccessibleProperty(ISwc4jAst ast, String owner, String name, String receiverType)
+            throws Swc4jByteCodeCompilerException {
+        ResolvedProperty property = findProperty(owner, name, new HashSet<>());
+        if (property != null) {
+            for (MethodInfo methodInfo : Arrays.asList(property.propertyInfo().getter(), property.propertyInfo().setter())) {
+                if (methodInfo != null) {
+                    checkAccess(ast, methodInfo.access(), property.owner(), name, receiverType);
+                }
+            }
+        }
+        return property;
+    }
+
+    /**
+     * Find the constructor that matches the arguments best.
+     *
+     * @param ast         the expression that calls the constructor
+     * @param owner       the internal name of the class
+     * @param args        the arguments
+     * @param isDelegated true if a constructor calls it by super() or this()
+     * @return the constructor or null if no constructor matches
+     * @throws Swc4jByteCodeCompilerException if the constructor is not accessible or if the call is ambiguous
+     */
+    public ResolvedMethod findConstructor(ISwc4jAst ast, String owner, List<Argument> args, boolean isDelegated)
             throws Swc4jByteCodeCompilerException {
         List<ResolvedMethod> constructors = new ArrayList<>();
         for (MethodInfo methodInfo : getConstructors(owner)) {
             constructors.add(new ResolvedMethod(owner, methodInfo, false));
         }
-        return select(ast, constructors, ConstantJavaMethod.METHOD_INIT, argTypes);
+        // A protected constructor of another package can only be called by super(), so new passes a type
+        // that is no subclass
+        return select(ast, constructors, ConstantJavaMethod.METHOD_INIT, args,
+                isDelegated ? null : ConstantJavaType.LJAVA_LANG_OBJECT);
     }
 
     /**
-     * Find a field of a class or of one of its super types.
+     * Find a field in a class, its superclasses and its interfaces.
      *
      * @param owner the internal name of the class
-     * @param name  the name in the source, see {@link #getPrivateName(String)} for a private name
-     * @return the field, or null if there is none
+     * @param name  the name of the field
+     * @return the field or null if there is none
      */
     public ResolvedField findField(String owner, String name) {
         return findField(owner, name, new HashSet<>());
@@ -263,35 +336,75 @@ public final class MemberResolver {
         if (clazz == null) {
             return null;
         }
+        Field field = null;
         try {
-            Field field = clazz.getField(name);
-            return new ResolvedField(field.getDeclaringClass().getName().replace('.', '/'), new FieldInfo(
-                    name, field.getType().descriptorString(), Modifier.isStatic(field.getModifiers())));
+            field = clazz.getField(name);
         } catch (NoSuchFieldException e) {
+            // Only public fields are found so far
+            for (Class<?> superClass = clazz; field == null && superClass != null; superClass = superClass.getSuperclass()) {
+                field = Arrays.stream(superClass.getDeclaredFields()).filter(declaredField ->
+                                declaredField.getName().equals(name) && Modifier.isProtected(declaredField.getModifiers()))
+                        .findFirst().orElse(null);
+            }
+        }
+        if (field == null) {
             return null;
         }
+        int modifiers = field.getModifiers();
+        return new ResolvedField(field.getDeclaringClass().getName().replace('.', '/'), new FieldInfo(
+                name, field.getType().descriptorString(), Modifier.isStatic(modifiers), Optional.empty(),
+                Modifier.isPublic(modifiers) ? MemberAccess.PUBLIC : MemberAccess.PROTECTED,
+                Modifier.isFinal(modifiers), null));
     }
 
     /**
-     * Find the method for some arguments in a class or in one of its super types.
+     * Find the method that matches the arguments best.
      *
-     * @param ast      the AST node to report an error at
-     * @param owner    the internal name of the class
-     * @param name     the name in the source, see {@link #getPrivateName(String)} for a private name
-     * @param argTypes the types of the arguments
-     * @return the method, or null if there is none for the arguments
-     * @throws Swc4jByteCodeCompilerException if the method is not accessible
+     * @param ast          the expression that calls the method
+     * @param owner        the internal name of the class
+     * @param name         the name of the method
+     * @param args         the arguments
+     * @param receiverType the static type of the object, or null for a static call and for super
+     * @return the method or null if no method matches
+     * @throws Swc4jByteCodeCompilerException if the method is not accessible or if the call is ambiguous
      */
-    public ResolvedMethod findMethod(ISwc4jAst ast, String owner, String name, List<String> argTypes)
+    public ResolvedMethod findMethod(
+            ISwc4jAst ast, String owner, String name, List<Argument> args, String receiverType)
             throws Swc4jByteCodeCompilerException {
-        return select(ast, getMethods(owner, name), name, argTypes);
+        return select(ast, getMethods(owner, name), name, args, receiverType);
+    }
+
+    private ResolvedProperty findProperty(String owner, String name, Set<String> visited) {
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+        if (!visited.add(owner) || typeInfo == null || !typeInfo.isDeclaredInTypeScript()) {
+            return null;
+        }
+        ResolvedProperty property = null;
+        PropertyInfo propertyInfo = typeInfo.getProperty(name);
+        if (propertyInfo != null) {
+            property = new ResolvedProperty(owner, propertyInfo, typeInfo.isInterface());
+            if (propertyInfo.getter() != null && propertyInfo.setter() != null) {
+                return property;
+            }
+        }
+        for (JavaTypeInfo parentTypeInfo : typeInfo.getParentTypeInfos()) {
+            ResolvedProperty parentProperty = findProperty(parentTypeInfo.getInternalName(), name, visited);
+            if (property == null) {
+                property = parentProperty;
+            } else if (parentProperty != null && parentProperty.isInterface() == property.isInterface()) {
+                // A class can override only one of the two accessors. The method is inherited.
+                property = new ResolvedProperty(owner,
+                        property.propertyInfo().merge(parentProperty.propertyInfo()), property.isInterface());
+            }
+        }
+        return property;
     }
 
     /**
      * Get the constructors of a class.
      *
      * @param owner the internal name of the class
-     * @return the constructors, which may be private or protected
+     * @return the constructors
      */
     public List<MethodInfo> getConstructors(String owner) {
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
@@ -318,33 +431,18 @@ public final class MemberResolver {
         return constructors;
     }
 
-    /**
-     * Get the number of steps from a type to one of its super types.
-     */
-    private int getDistance(String fromType, String toType) {
-        if (!TypeConversionUtils.isObjectDescriptor(fromType)) {
-            return 1;
-        }
-        List<String> names = List.of(TypeConversionUtils.descriptorToInternalName(fromType));
-        String targetName = TypeConversionUtils.descriptorToInternalName(toType);
-        int distance = 0;
-        while (!names.isEmpty() && !names.contains(targetName) && distance < 20) {
-            List<String> superTypes = new ArrayList<>();
-            for (String name : names) {
-                superTypes.addAll(ClassHierarchyUtils.getSuperTypes(compiler, name));
-            }
-            names = superTypes;
-            distance++;
-        }
-        return distance;
+    private Swc4jByteCodeCompilerException getException(ISwc4jAst ast, String message) {
+        return new Swc4jByteCodeCompilerException(
+                compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
     }
 
     /**
-     * Get the methods with a name in a class and its super types without the overridden ones.
+     * Get all methods with a name in a class, its superclasses and its interfaces. Overridden methods are not
+     * included.
      *
      * @param owner the internal name of the class
-     * @param name  the name in the source, see {@link #getPrivateName(String)} for a private name
-     * @return the methods, those of the class first
+     * @param name  the name of the method
+     * @return the methods
      */
     public List<ResolvedMethod> getMethods(String owner, String name) {
         List<ResolvedMethod> methods = new ArrayList<>();
@@ -353,125 +451,270 @@ public final class MemberResolver {
     }
 
     /**
-     * Score how well an argument fits a parameter.
+     * Get the method that is more specific than all others.
      *
-     * @param argType   the type of the argument
-     * @param paramType the type of the parameter
-     * @return 1 for the same type, 0 if the argument cannot be converted
+     * @return the method or null if there is none
      */
-    public double getScore(String argType, String paramType) {
-        boolean isPrimitiveParameter = TypeConversionUtils.isPrimitiveType(paramType);
-        if (argType.startsWith(TYPE_FUNCTION)) {
+    private ResolvedMethod getMostSpecificMethod(List<ResolvedMethod> methods, int argCount) {
+        for (ResolvedMethod method : methods) {
+            List<String> paramTypes = getParameterTypes(method.methodInfo(), argCount);
+            boolean isMostSpecific = true;
+            for (ResolvedMethod otherMethod : methods) {
+                List<String> otherParamTypes = getParameterTypes(otherMethod.methodInfo(), argCount);
+                for (int i = 0; i < argCount && isMostSpecific; i++) {
+                    isMostSpecific = getTypePhase(paramTypes.get(i), otherParamTypes.get(i)) == PHASE_STRICT;
+                }
+            }
+            if (isMostSpecific) {
+                return method;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Get the type of the parameter for each argument. The parameter for the variable arguments is repeated if the
+     * arguments are not passed as an array.
+     */
+    private List<String> getParameterTypes(MethodInfo methodInfo, int argCount) {
+        List<String> paramTypes = new ArrayList<>(ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()));
+        if (methodInfo.isVarArgs() && paramTypes.size() != argCount) {
+            String elementType = TypeConversionUtils.getArrayElementType(paramTypes.remove(paramTypes.size() - 1));
+            while (paramTypes.size() < argCount) {
+                paramTypes.add(elementType);
+            }
+        }
+        return paramTypes;
+    }
+
+    /**
+     * Get the phase in which an argument matches a parameter.
+     *
+     * @param arg       the argument
+     * @param paramType the parameter type
+     * @return the phase or 0 if the argument does not match
+     */
+    private int getPhase(Argument arg, String paramType) throws Swc4jByteCodeCompilerException {
+        if (arg.isNull()) {
+            return TypeConversionUtils.isPrimitiveType(paramType) ? PHASE_NONE : PHASE_STRICT;
+        }
+        if (Argument.TYPE_FUNCTION.equals(arg.type())) {
+            FunctionTypeResolver functionTypeResolver = compiler.getFunctionTypeResolver();
             List<String> functionParamTypes = compiler.getMemory().getScopedFunctionalInterfaceRegistry()
                     .getParamTypes(paramType);
             if (functionParamTypes == null) {
-                return ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType) ? 0.2 : 0;
+                return ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType) ? PHASE_LOOSE : PHASE_NONE;
             }
-            int paramCount = Integer.parseInt(argType.substring(TYPE_FUNCTION.length()));
-            return functionParamTypes.size() == paramCount ? 0.7 : functionParamTypes.size() > paramCount ? 0.4 : 0.1;
+            if (!functionTypeResolver.isFunctionConvertible(arg.expr(), paramType)) {
+                return PHASE_NONE;
+            }
+            // A function that has more parameters is reported when it is generated
+            int paramCount = functionTypeResolver.getParameterCount(arg.expr());
+            return functionParamTypes.size() == paramCount ? PHASE_STRICT
+                    : functionParamTypes.size() > paramCount ? PHASE_LOOSE : PHASE_CAST;
         }
-        if (CodeBuilder.TYPE_NULL.equals(argType)) {
-            return isPrimitiveParameter ? 0 : ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType) ? 0.5 : 0.6;
+        int phase = getTypePhase(arg.type(), paramType);
+        return phase == PHASE_NONE || phase == PHASE_CAST
+                ? LiteralUtils.isConvertible(compiler, arg.expr(), paramType) ? PHASE_LITERAL : phase : phase;
+    }
+
+    private int getPhase(List<Argument> args, List<String> paramTypes) throws Swc4jByteCodeCompilerException {
+        int phase = PHASE_STRICT;
+        for (int i = 0; i < paramTypes.size(); i++) {
+            int argPhase = getPhase(args.get(i), paramTypes.get(i));
+            if (argPhase == PHASE_NONE) {
+                return PHASE_NONE;
+            }
+            phase = Math.max(phase, argPhase);
         }
-        double score = ScoreUtils.scoreDescriptorMatch(argType, paramType);
-        if (score > 0) {
-            return score;
+        return phase;
+    }
+
+    private int getPhase(MethodInfo methodInfo, List<Argument> args) throws Swc4jByteCodeCompilerException {
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        if (isSelectedByUndefined(methodInfo, paramTypes, args)) {
+            return getPhase(args, paramTypes);
         }
-        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(argType)) {
-            return SCORE_CAST;
+        if (args.size() == paramTypes.size()) {
+            int phase = getPhase(args, paramTypes);
+            if (phase != PHASE_NONE && !(methodInfo.isVarArgs() && phase == PHASE_CAST)) {
+                return phase;
+            }
+        }
+        if (!methodInfo.isVarArgs() || args.size() < paramTypes.size() - 1) {
+            return PHASE_NONE;
+        }
+        String elementType = TypeConversionUtils.getArrayElementType(paramTypes.remove(paramTypes.size() - 1));
+        while (paramTypes.size() < args.size()) {
+            paramTypes.add(elementType);
+        }
+        int phase = getPhase(args, paramTypes);
+        return phase == PHASE_NONE ? phase : phase <= PHASE_LOOSE ? PHASE_VAR_ARGS : PHASE_VAR_ARGS_CAST;
+    }
+
+    private int getTypePhase(String argType, String paramType) {
+        if (argType.equals(paramType)) {
+            return PHASE_STRICT;
+        }
+        boolean isPrimitiveArgument = TypeConversionUtils.isPrimitiveType(argType);
+        boolean isPrimitiveParameter = TypeConversionUtils.isPrimitiveType(paramType);
+        if (isPrimitiveArgument && isPrimitiveParameter) {
+            return isWidening(argType, paramType) ? PHASE_STRICT : PHASE_NONE;
+        }
+        if (isPrimitiveArgument) {
+            return !ConstantJavaType.ABBR_VOID.equals(argType) && ClassHierarchyUtils.isAssignable(
+                    compiler, TypeConversionUtils.getWrapperType(argType), paramType) ? PHASE_LOOSE : PHASE_NONE;
         }
         if (isPrimitiveParameter) {
-            return 0;
+            String primitiveType = TypeConversionUtils.getPrimitiveType(argType);
+            return TypeConversionUtils.isPrimitiveType(primitiveType) && isWidening(primitiveType, paramType) ? PHASE_LOOSE
+                    : ConstantJavaType.LJAVA_LANG_OBJECT.equals(argType) ? PHASE_CAST : PHASE_NONE;
         }
-        if (TypeConversionUtils.isPrimitiveType(argType)) {
-            // Boxing and then widening, for example from int to Number
-            return ClassHierarchyUtils.isAssignable(compiler, TypeConversionUtils.getWrapperType(argType), paramType)
-                    ? 0.45 : 0;
+        if (ConstantJavaType.ABBR_VOID.equals(argType)) {
+            return PHASE_NONE;
         }
-        return ClassHierarchyUtils.isAssignable(compiler, argType, paramType)
-                ? 0.8 - 0.01 * getDistance(argType, paramType) : 0;
+        return ClassHierarchyUtils.isAssignable(compiler, argType, paramType) ? PHASE_STRICT
+                : compiler.getFunctionTypeResolver().isAdaptable(argType, paramType) ? PHASE_LOOSE
+                : ConstantJavaType.LJAVA_LANG_OBJECT.equals(argType) ? PHASE_CAST : PHASE_NONE;
     }
 
-    private double getScore(MethodInfo methodInfo, List<String> argTypes) {
-        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
-        double score = getScore(argTypes, paramTypes);
-        if (score > 0 || !methodInfo.isVarArgs()) {
-            return score;
-        }
-        // The arguments from the last parameter on are elements of its array
-        int fixedCount = paramTypes.size() - 1;
-        if (argTypes.size() < fixedCount) {
-            return 0;
-        }
-        List<String> expandedTypes = new ArrayList<>(paramTypes.subList(0, fixedCount));
-        while (expandedTypes.size() < argTypes.size()) {
-            expandedTypes.add(TypeConversionUtils.getArrayElementType(paramTypes.get(fixedCount)));
-        }
-        return 0.95 * getScore(argTypes, expandedTypes);
-    }
-
-    private double getScore(List<String> argTypes, List<String> paramTypes) {
-        if (argTypes.size() != paramTypes.size()) {
-            return 0;
-        }
-        if (argTypes.isEmpty()) {
-            return 1;
-        }
-        double totalScore = 0;
-        for (int i = 0; i < argTypes.size(); i++) {
-            double score = getScore(argTypes.get(i), paramTypes.get(i));
-            if (score <= 0) {
-                // One argument that does not fit rules the method out, however well the others fit
-                return 0;
-            }
-            totalScore += score;
-        }
-        return totalScore / argTypes.size();
+    /**
+     * Check if a method can use a value of a type as a parameter of another type, possibly after a cast.
+     *
+     * @param fromType the type descriptor of the value
+     * @param toType   the type descriptor of the parameter
+     * @return true if there is a conversion
+     */
+    public boolean isConvertible(String fromType, String toType) {
+        return getTypePhase(fromType, toType) != PHASE_NONE
+                || !TypeConversionUtils.isPrimitiveType(fromType) && !TypeConversionUtils.isPrimitiveType(toType)
+                && ClassHierarchyUtils.isAssignable(compiler, toType, fromType);
     }
 
     private boolean isMoreSpecific(String type, String otherType) {
         return !type.equals(otherType) && ClassHierarchyUtils.isAssignable(compiler, type, otherType);
     }
 
-    private ResolvedMethod select(ISwc4jAst ast, List<ResolvedMethod> methods, String name, List<String> argTypes)
-            throws Swc4jByteCodeCompilerException {
-        ResolvedMethod bestMethod = null;
-        double bestScore = 0;
+    /**
+     * Check if a call passes {@code undefined} for all parameters that an overload for omitted parameters does not
+     * have.
+     */
+    private boolean isSelectedByUndefined(MethodInfo methodInfo, List<String> paramTypes, List<Argument> args) {
+        return methodInfo.isDefaultOverload() && args.size() > paramTypes.size()
+                && args.subList(paramTypes.size(), args.size()).stream()
+                .allMatch(arg -> Argument.TYPE_UNDEFINED.equals(arg.type()));
+    }
+
+    private ResolvedMethod select(
+            ISwc4jAst ast,
+            List<ResolvedMethod> methods,
+            String name,
+            List<Argument> args,
+            String receiverType) throws Swc4jByteCodeCompilerException {
+        List<ResolvedMethod> candidates = new ArrayList<>();
+        int bestPhase = Integer.MAX_VALUE;
         ResolvedMethod inaccessibleMethod = null;
         for (ResolvedMethod method : methods) {
-            double score = getScore(method.methodInfo(), argTypes);
-            if (score <= 0) {
+            int phase = getPhase(method.methodInfo(), args);
+            if (phase == PHASE_NONE) {
                 continue;
             }
-            if (!canAccess(method.methodInfo().access(), method.owner())) {
+            if (!canAccess(method.methodInfo().access(), method.owner(), receiverType)) {
                 inaccessibleMethod = method;
-            } else if (score > bestScore) {
-                bestScore = score;
-                bestMethod = method;
+            } else if (phase <= bestPhase) {
+                if (phase < bestPhase) {
+                    candidates.clear();
+                    bestPhase = phase;
+                }
+                candidates.add(method);
             }
         }
-        if (bestMethod == null && inaccessibleMethod != null) {
-            checkAccess(ast, inaccessibleMethod.methodInfo().access(), inaccessibleMethod.owner(), name);
+        if (candidates.isEmpty()) {
+            if (inaccessibleMethod != null) {
+                checkAccess(ast, inaccessibleMethod.methodInfo().access(), inaccessibleMethod.owner(), name, receiverType);
+            }
+            return null;
         }
-        return bestMethod;
+        Optional<ResolvedMethod> defaultOverload = candidates.stream().filter(method -> isSelectedByUndefined(
+                method.methodInfo(), ScoreUtils.parseParameterDescriptors(method.methodInfo().descriptor()), args)).findFirst();
+        if (defaultOverload.isPresent()) {
+            return defaultOverload.get();
+        }
+        ResolvedMethod method = candidates.get(0);
+        if (candidates.size() > 1) {
+            if (bestPhase == PHASE_CAST || bestPhase == PHASE_VAR_ARGS_CAST) {
+                method = selectErased(ast, candidates, name, args);
+            } else {
+                ResolvedMethod mostSpecificMethod = getMostSpecificMethod(candidates, args.size());
+                method = mostSpecificMethod == null ? method : mostSpecificMethod;
+            }
+        }
+        checkUndefinedArguments(ast, method.methodInfo(), args);
+        return method;
     }
 
     /**
-     * A field with the class that declares it.
+     * Select an overload for arguments whose types are not known. The type of the value would decide, but a cast
+     * selects the overload during the compilation. If the overloads differ in numeric types only, the widest type
+     * keeps the value.
+     */
+    private ResolvedMethod selectErased(
+            ISwc4jAst ast, List<ResolvedMethod> methods, String name, List<Argument> args)
+            throws Swc4jByteCodeCompilerException {
+        List<ResolvedMethod> candidates = new ArrayList<>(methods);
+        for (int i = 0; i < args.size(); i++) {
+            if (!ConstantJavaType.LJAVA_LANG_OBJECT.equals(args.get(i).type())) {
+                continue;
+            }
+            int index = i;
+            List<String> paramTypes = candidates.stream().map(
+                    method -> getParameterTypes(method.methodInfo(), args.size()).get(index)).toList();
+            if (paramTypes.stream().distinct().count() == 1) {
+                continue;
+            }
+            int widestType = paramTypes.stream().mapToInt(
+                    type -> NUMERIC_TYPES.indexOf(TypeConversionUtils.getPrimitiveType(type))).max().orElse(-1);
+            if (paramTypes.stream().anyMatch(type -> !TypeConversionUtils.isNumericPrimitive(
+                    TypeConversionUtils.getPrimitiveType(type)))) {
+                String displayName = ConstantJavaMethod.METHOD_INIT.equals(name)
+                        ? methods.get(0).owner().replace('/', '.') : name;
+                throw getException(ast, "The call of " + displayName + " is ambiguous, because the type of argument "
+                        + (i + 1) + " is not known. Cast it to " + String.join(" or ", paramTypes.stream()
+                        .map(TypeConversionUtils::descriptorToTypeName).distinct().toList()));
+            }
+            candidates.removeIf(method -> NUMERIC_TYPES.indexOf(TypeConversionUtils.getPrimitiveType(
+                    getParameterTypes(method.methodInfo(), args.size()).get(index))) != widestType);
+        }
+        ResolvedMethod mostSpecificMethod = getMostSpecificMethod(candidates, args.size());
+        return mostSpecificMethod == null ? candidates.get(0) : mostSpecificMethod;
+    }
+
+    /**
+     * A field and the class that declares it.
      *
-     * @param owner     the internal name of the class
+     * @param owner     the internal name of the class that declares the field
      * @param fieldInfo the field
      */
     public record ResolvedField(String owner, FieldInfo fieldInfo) {
     }
 
     /**
-     * A method with the type that declares it.
+     * A method and the class that a call has to name.
      *
-     * @param owner       the internal name of the type
+     * @param owner       the internal name of the class that has the method
      * @param methodInfo  the method
-     * @param isInterface true if the type is an interface
+     * @param isInterface true if the owner is an interface
      */
     public record ResolvedMethod(String owner, MethodInfo methodInfo, boolean isInterface) {
+    }
+
+    /**
+     * A property with accessors and the class or the interface that declares it.
+     *
+     * @param owner        the internal name of the class or the interface
+     * @param propertyInfo the property
+     * @param isInterface  true if the owner is an interface
+     */
+    public record ResolvedProperty(String owner, PropertyInfo propertyInfo, boolean isInterface) {
     }
 }

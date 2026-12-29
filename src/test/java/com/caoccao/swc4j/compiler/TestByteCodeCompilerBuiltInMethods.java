@@ -254,6 +254,33 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNullArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  const x: String = null;
+                  return "a".concat(x)
+                }""")).isEqualTo("anull");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testPadding(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "a".padStart(3, "")
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "a".padEnd(3, "")
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "a".padStart(3)
+                }""")).isEqualTo("  a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testPopAndShift(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): Object {
@@ -336,6 +363,92 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testRegexFlags(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "ABC".match(/b/i)
+                }""")).hasToString("[B]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  return "ABC".search(/b/i)
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "ABC".matchAll(/b/gi)
+                }""")).hasToString("[[B]]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return "ABC".test(/b/i)
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "a\\nb".match(/a.b/s)
+                }""")).hasToString("[a\nb]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "aba".match(/a/g)
+                }""")).hasToString("[a, a]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const p=/b/i;return "ABC".match(p)
+                }""")).hasToString("[B]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "a1b2".match(/\\d/g)
+                }""")).hasToString("[1, 2]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRegexSemantics(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /\\\\v/.matcher("\\\\v").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /^\\d$/u.matcher("\\u0663").find()
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /a$/.matcher("a\\n").find()
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /[[]/.matcher("[").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /^[a&&b]$/.matcher("&").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /[^]/.matcher("a").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /\\u{61}/u.matcher("a").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /(?<my_n>a)/.matcher("a").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /(a)?\\1b/.matcher("b").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return /\\s/.matcher("\\u00a0").find()
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "xaay".match(/(a)\\1/)[0]
+                }""")).isEqualTo("aa");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testReplace(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): String {
@@ -365,6 +478,15 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
                 export function f(): String {
                   return "a".replace("a", "$1")
                 }""")).isEqualTo("$1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testReplacementFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "ab".replace("a", (m: String): String => "x")
+                }""")).isEqualTo("xb");
     }
 
     @ParameterizedTest
@@ -553,5 +675,26 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
                 export function f(): String {
                   return [..."ab", "c"].join(",")
                 }""")).isEqualTo("a,b,c");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTrim(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "\\u00a0a\\u00a0".trim()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "\\u2003a".trim()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "\\u00a0a".trimStart()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  return "\\u0001a".trim()
+                }""")).isEqualTo("\u0001a");
     }
 }

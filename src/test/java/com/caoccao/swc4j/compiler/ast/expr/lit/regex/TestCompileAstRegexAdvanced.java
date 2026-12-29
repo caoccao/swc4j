@@ -94,8 +94,8 @@ public class TestCompileAstRegexAdvanced extends BaseTestCompileSuite {
         var instanceRunner = runner.createInstanceRunner("com.A");
         Pattern startPattern = instanceRunner.invoke("testStart");
         Pattern endPattern = instanceRunner.invoke("testEnd");
-        assertThat(startPattern.pattern()).isEqualTo("^");
-        assertThat(endPattern.pattern()).isEqualTo("$");
+        assertThat(startPattern.pattern()).isEqualTo("(?<![^\\n\\r\\u2028\\u2029])");
+        assertThat(endPattern.pattern()).isEqualTo("(?![^\\n\\r\\u2028\\u2029])");
         assertThat(startPattern.flags()).isEqualTo(Pattern.MULTILINE);
         assertThat(endPattern.flags()).isEqualTo(Pattern.MULTILINE);
     }
@@ -209,7 +209,7 @@ public class TestCompileAstRegexAdvanced extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo("\\B");
+        assertThat(pattern.pattern()).isEqualTo("(?:(?<=\\w)(?=\\w)|(?<!\\w)(?!\\w))");
     }
 
     @ParameterizedTest
@@ -257,6 +257,6 @@ public class TestCompileAstRegexAdvanced extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo("\\b");
+        assertThat(pattern.pattern()).isEqualTo("(?:(?<=\\w)(?!\\w)|(?<!\\w)(?=\\w))");
     }
 }

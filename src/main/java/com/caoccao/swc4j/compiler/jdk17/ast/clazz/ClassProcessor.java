@@ -17,17 +17,13 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.swc4j.ast.clazz.*;
-import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstClassMember;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstParamOrTsParamProp;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -35,7 +31,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
-import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
@@ -54,10 +50,11 @@ import java.util.Set;
 /**
  * Processes class definitions, generating bytecode for class files.
  */
-public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
+public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
     private static final int ACC_PRIVATE_STATIC_FINAL_SYNTHETIC = 0x101A;
     private static final int ACC_PRIVATE_STATIC_SYNTHETIC = 0x100A;
     private static final String METHOD_CLASS_INIT = "<clinit>";
+    private static final String METHOD_STATIC_INIT = "$staticInit";
     private static final String TEMPLATE_STRINGS_ARRAY =
             ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY;
     private final BridgeMethodProcessor bridgeMethodProcessor;
@@ -72,15 +69,6 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         bridgeMethodProcessor = new BridgeMethodProcessor(compiler);
     }
 
-    private static int findConstructorCall(List<ISwc4jAstStmt> stmts) {
-        for (int i = 0; i < stmts.size(); i++) {
-            if (getConstructorCallee(stmts.get(i)) != null) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
     private static void generateStringArray(CodeBuilder code, ClassWriter classWriter, List<String> strings) {
         var cp = classWriter.getConstantPool();
         CodeGeneratorUtils.loadInt(code, classWriter, strings.size());
@@ -93,76 +81,96 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         }
     }
 
-    private static ISwc4jAst getConstructorCallee(ISwc4jAstStmt stmt) {
-        return stmt instanceof Swc4jAstExprStmt exprStmt
-                && AstUtils.stripParentheses(exprStmt.getExpr()) instanceof Swc4jAstCallExpr callExpr
-                && (callExpr.getCallee() instanceof Swc4jAstSuper || (ISwc4jAst) callExpr.getCallee() instanceof Swc4jAstThisExpr)
-                ? callExpr.getCallee() : null;
-    }
-
-    private static FieldInfo getDeclaredField(ISwc4jAstClassMember member, JavaTypeInfo typeInfo) {
-        if (member instanceof Swc4jAstClassProp classProp) {
-            return typeInfo.getField(CodeGeneratorUtils.getMethodName(classProp.getKey()));
-        }
-        return member instanceof Swc4jAstPrivateProp privateProp
-                ? typeInfo.getField(MemberResolver.getPrivateName(privateProp.getKey().getName())) : null;
-    }
-
     private static int getFieldRef(ClassWriter classWriter, FieldInfo fieldInfo) {
         return classWriter.getConstantPool().addFieldRef(
                 classWriter.getClassName(), fieldInfo.name(), fieldInfo.descriptor());
+    }
+
+    /**
+     * Add the static initializer of a class. The cached templates are initialized first, because the initializers can
+     * use them.
+     *
+     * @param classWriter the class writer
+     * @param ast         the class for messages
+     * @param code        the initializers in the current compilation context
+     * @param hasCode     true if there are initializers
+     * @return true if the class has cached templates, which need a static initializer of their own
+     * @throws Swc4jByteCodeCompilerException if the method cannot be generated
+     */
+    public boolean addStaticInitializer(ClassWriter classWriter, ISwc4jAst ast, CodeBuilder code, boolean hasCode)
+            throws Swc4jByteCodeCompilerException {
+        boolean hasTemplates = !compiler.getMemory().getScopedTemplateCacheRegistry().getCurrentCaches().isEmpty();
+        String methodName = hasTemplates ? METHOD_STATIC_INIT : METHOD_CLASS_INIT;
+        if (hasCode) {
+            MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                    hasTemplates ? ACC_PRIVATE_STATIC_SYNTHETIC : MethodGenerationUtils.ACC_STATIC,
+                    methodName, "()V", ast);
+        }
+        if (hasTemplates) {
+            generateTemplateCaches(classWriter, ast, hasCode ? methodName : null);
+        }
+        return hasTemplates;
     }
 
     @Override
     public void generate(
             CodeBuilder code,
             ClassWriter classWriter,
-            Swc4jAstClass clazz,
+            Swc4jAstClassDecl classDecl,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
-        String className = clazz.getParent(Swc4jAstClassDecl.class).orElseThrow(() ->
-                new Swc4jByteCodeCompilerException(getSourceCode(), clazz,
-                        "Failed to find parent class declaration")).getIdent().getSym();
-        String fullClassName = currentPackage.isEmpty() ? className : currentPackage + "." + className;
-        String internalName = fullClassName.replace('.', '/');
-        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
-        ClassWriter innerClassWriter = new ClassWriter(internalName, ClassHierarchyUtils.getSuperClass(compiler, internalName));
-        for (Swc4jAstTsExprWithTypeArgs exprWithTypeArgs : clazz.getImplements()) {
-            String interfaceName = getInterfaceName(exprWithTypeArgs.getExpr());
-            if (interfaceName != null) {
-                innerClassWriter.addInterface(interfaceName);
-            }
-        }
+        String className = classDecl.getIdent().getSym();
+        String internalName = (currentPackage.isEmpty() ? className : currentPackage + "." + className).replace('.', '/');
+        generateClass(classDecl.getClazz(),
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName));
+    }
+
+    /**
+     * Generate a class whose members are collected already.
+     *
+     * @param clazz    the class
+     * @param typeInfo the type info of the class
+     * @throws Swc4jByteCodeCompilerException if a member cannot be generated
+     */
+    public void generateClass(Swc4jAstClass clazz, JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
+        String internalName = typeInfo.getInternalName();
+        ClassWriter classWriter =
+                new ClassWriter(internalName, ClassHierarchyUtils.getSuperClass(compiler, internalName));
+        typeInfo.getParentTypeInfos().stream().filter(JavaTypeInfo::isInterface)
+                .map(JavaTypeInfo::getInternalName).forEach(classWriter::addInterface);
         if (clazz.isAbstract()) {
-            innerClassWriter.setAccessFlags(0x0421); // ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
+            classWriter.setAccessFlags(0x0421); // ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
         }
         CompilationContext context = compiler.getMemory().getCompilationContext();
         ScopedTemplateCacheRegistry templateCacheRegistry = compiler.getMemory().getScopedTemplateCacheRegistry();
         TypeParameterScope typeParameterScope = clazz.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null);
+        // A method can contain a class expression, so the state of the outer class has to be restored
         context.pushClass(internalName);
+        compiler.getMemory().getClassWriters().put(internalName, classWriter);
         templateCacheRegistry.enterScope();
         context.pushTypeParameterScope(typeParameterScope);
         try {
-            generateFields(innerClassWriter, typeInfo);
-            generateConstructors(innerClassWriter, clazz, typeInfo);
+            generateConstructors(classWriter, clazz, typeInfo);
             for (ISwc4jAstClassMember member : clazz.getBody()) {
                 if (member instanceof Swc4jAstClassMethod classMethod) {
-                    compiler.getClassMethodProcessor().generate(null, innerClassWriter, classMethod, null);
+                    compiler.getClassMethodProcessor().generate(null, classWriter, classMethod, null);
                 } else if (member instanceof Swc4jAstPrivateMethod privateMethod) {
-                    compiler.getPrivateMethodProcessor().generate(null, innerClassWriter, privateMethod, null);
+                    compiler.getPrivateMethodProcessor().generate(null, classWriter, privateMethod, null);
                 }
             }
-            bridgeMethodProcessor.generate(innerClassWriter, clazz, typeInfo);
-            generateStaticInitializer(innerClassWriter, clazz, typeInfo);
-            compiler.getMemory().getByteCodeMap().put(fullClassName, innerClassWriter.toByteArray());
+            bridgeMethodProcessor.generate(classWriter, clazz, clazz.isAbstract(), typeInfo);
+            boolean hasTemplates = generateStaticInitializer(classWriter, clazz, typeInfo);
+            generateFields(classWriter, typeInfo, hasTemplates);
+            compiler.getMemory().addByteCode(internalName, classWriter.toByteArray(), clazz);
         } catch (IOException | IllegalStateException e) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), clazz,
-                    "Failed to generate bytecode for class " + fullClassName + ": " + e.getMessage(), e);
+                    "Failed to generate bytecode for class " + internalName.replace('/', '.') + ": " + e.getMessage(), e);
         } finally {
             templateCacheRegistry.exitScope();
             if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
                 context.popTypeParameterScope();
             }
+            compiler.getMemory().getClassWriters().remove(internalName);
             context.popClass();
         }
     }
@@ -175,37 +183,45 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
             Set<String> declaredDescriptors) throws Swc4jByteCodeCompilerException {
         Swc4jAstFunctionBody functionBody = constructor.getBody().get();
         List<ISwc4jAstPat> pats = getConstructorPats(constructor);
+        List<String> types = new ArrayList<>();
+        for (ISwc4jAstPat pat : pats) {
+            types.add(compiler.getTypeResolver().extractParameterType(pat));
+        }
         compiler.getMemory().resetCompilationContext(false);
         CompilationContext context = compiler.getMemory().getCompilationContext();
+        context.setConstructor(true);
         context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(pats, functionBody));
         CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
+        LineNumberUtils.setLineNumber(compiler, code, constructor);
+        int[] slots = compiler.getVariableAnalyzer().analyzeParameters(pats, types);
         List<ParameterProperty> parameterProperties = new ArrayList<>();
         for (int i = 0; i < pats.size(); i++) {
-            String type = compiler.getTypeResolver().extractParameterType(pats.get(i));
-            int slot = compiler.getVariableAnalyzer().analyzeParameter(pats.get(i), type);
             if (constructor.getParams().get(i) instanceof Swc4jAstTsParamProp tsParamProp) {
                 String name = compiler.getTypeResolver().extractParameterName(pats.get(i));
                 if (name == null || name.isEmpty()) {
                     throw new Swc4jByteCodeCompilerException(getSourceCode(), tsParamProp,
                             "Unsupported constructor parameter property pattern");
                 }
-                parameterProperties.add(new ParameterProperty(typeInfo.getField(name), slot, type));
+                parameterProperties.add(new ParameterProperty(typeInfo.getField(name), slots[i], types.get(i)));
             }
         }
-        for (ISwc4jAstPat pat : pats) {
-            MethodGenerationUtils.wrapParameter(compiler, code, classWriter, pat);
-        }
-        compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
-        for (LocalVariable localVariable : context.getLocalVariableTable().getHoistedVariables()) {
-            VariableUtils.storeDefaultValue(code, classWriter, localVariable);
-        }
+        compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
+        MethodGenerationUtils.generateParameterNames(compiler, code, classWriter, pats, slots);
+        MethodGenerationUtils.generateHoistedVariables(compiler, code, classWriter);
         ReturnTypeInfo returnTypeInfo = getVoidTypeInfo(constructor);
         List<ISwc4jAstStmt> stmts = functionBody.getStmts();
-        int callIndex = findConstructorCall(stmts);
+        int callIndex = ConstructorUtils.findTopLevelCall(stmts);
         if (callIndex < 0) {
-            generateSuperCall(code, classWriter, constructor);
+            if (!ConstructorUtils.hasConstructorCall(functionBody)) {
+                generateSuperCall(code, classWriter, constructor);
+            } else if (!parameterProperties.isEmpty() || !initializedFields.isEmpty()) {
+                // The fields are initialized directly after the call
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), constructor, "The call of super() has to be a "
+                        + "statement at the top level of the constructor, because the class initializes fields");
+            }
         } else {
-            compiler.getStatementProcessor().generate(code, classWriter, stmts.subList(0, callIndex + 1), returnTypeInfo);
+            compiler.getStatementProcessor().generate(
+                    code, classWriter, stmts.subList(0, callIndex + 1), returnTypeInfo);
         }
         for (ParameterProperty parameterProperty : parameterProperties) {
             FieldInfo fieldInfo = parameterProperty.fieldInfo();
@@ -215,12 +231,13 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
                     parameterProperty.type(), fieldInfo.descriptor());
             code.putfield(getFieldRef(classWriter, fieldInfo));
         }
-        if (callIndex < 0 || !(getConstructorCallee(stmts.get(callIndex)) instanceof Swc4jAstThisExpr)) {
-            // Another constructor of the class initializes the fields
+        // A constructor that calls this(...) leaves the initializers to the other constructor
+        if (callIndex < 0 || !(ConstructorUtils.getCallee(stmts.get(callIndex)) instanceof Swc4jAstThisExpr)) {
             generateFieldInitializers(code, classWriter, initializedFields);
         }
         compiler.getStatementProcessor().generate(
                 code, classWriter, stmts.subList(callIndex + 1, stmts.size()), returnTypeInfo);
+        ConstructorUtils.checkInitialized(compiler, code, constructor);
         int accessFlags = MemberAccess.of(constructor.getAccessibility()).getAccessFlag();
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
                 MethodGenerationUtils.getAccessFlags(accessFlags, pats), ConstantJavaMethod.METHOD_INIT,
@@ -251,28 +268,41 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         }
     }
 
+    /**
+     * Initialize the fields of an instance. The scope of an initializer is the class, so it does not see the
+     * parameters and the variables of the constructor.
+     */
     private void generateFieldInitializers(CodeBuilder code, ClassWriter classWriter, List<FieldInfo> fieldInfos)
             throws Swc4jByteCodeCompilerException {
+        LocalVariableTable localVariableTable =
+                compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        LocalVariableTable.Scopes constructorScopes = localVariableTable.getScopes();
+        localVariableTable.setScopes(LocalVariableTable.Scopes.empty());
         for (FieldInfo fieldInfo : fieldInfos) {
+            LineNumberUtils.setLineNumber(compiler, code, fieldInfo.initializer().get());
             code.aload(0);
-            compiler.getExpressionProcessor().generateValue(
-                    code, classWriter, fieldInfo.initializer().get(), fieldInfo.descriptor());
+            compiler.getExpressionProcessor().generateValue(code, classWriter, fieldInfo.initializer().get(),
+                    fieldInfo.descriptor(), fieldInfo.genericTypeInfo());
             code.putfield(getFieldRef(classWriter, fieldInfo));
         }
+        localVariableTable.setScopes(constructorScopes);
     }
 
-    private void generateFields(ClassWriter classWriter, JavaTypeInfo typeInfo) {
+    /**
+     * Add the fields. A readonly field is final, because only the constructors and the initializers set it.
+     *
+     * @param hasTemplates true if the static initializer is a method of its own, which cannot set final fields
+     */
+    private void generateFields(ClassWriter classWriter, JavaTypeInfo typeInfo, boolean hasTemplates) {
         for (FieldInfo fieldInfo : typeInfo.getFields().values()) {
+            boolean isFinal = fieldInfo.isReadonly() && !(fieldInfo.isStatic() && hasTemplates);
             classWriter.addField(
-                    fieldInfo.access().getAccessFlag() | (fieldInfo.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0),
+                    fieldInfo.access().getAccessFlag() | (fieldInfo.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0)
+                            | (isFinal ? MethodGenerationUtils.ACC_FINAL : 0),
                     fieldInfo.name(), fieldInfo.descriptor());
         }
     }
 
-    /**
-     * Generate the constructors of a class that declares none. As in TypeScript, the class has the constructors of
-     * its superclass.
-     */
     private void generateImplicitConstructors(
             ClassWriter classWriter,
             Swc4jAstClass clazz,
@@ -287,7 +317,9 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         for (MethodInfo constructor : constructors) {
             compiler.getMemory().resetCompilationContext(false);
             CompilationContext context = compiler.getMemory().getCompilationContext();
+            context.setConstructor(true);
             CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
+            LineNumberUtils.setLineNumber(compiler, code, clazz);
             code.aload(0);
             for (String type : ScoreUtils.parseParameterDescriptors(constructor.descriptor())) {
                 CodeGeneratorUtils.loadParameter(code, context.getLocalVariableTable().allocateTemporary(type), type);
@@ -301,72 +333,65 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
         }
     }
 
-    private void generateStaticInitializer(ClassWriter classWriter, Swc4jAstClass clazz, JavaTypeInfo typeInfo)
+    /**
+     * Generate the initializers of the static fields and the static blocks in source order.
+     *
+     * @return true if the class has cached templates, which need a static initializer of their own
+     */
+    private boolean generateStaticInitializer(ClassWriter classWriter, Swc4jAstClass clazz, JavaTypeInfo typeInfo)
             throws Swc4jByteCodeCompilerException {
         compiler.getMemory().resetCompilationContext(true);
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        context.setConstructor(true);
         CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
         boolean hasCode = false;
         for (ISwc4jAstClassMember member : clazz.getBody()) {
+            if (!code.isReachable()) {
+                break;
+            }
             if (member instanceof Swc4jAstStaticBlock staticBlock) {
-                compiler.getMemory().getCompilationContext().setSharedDeclarations(
+                // Each block is a function of its own, so a var does not leave it
+                LocalVariableTable localVariableTable = context.getLocalVariableTable();
+                LocalVariableTable.Scopes outerScopes = localVariableTable.enterFunctionScope();
+                context.setSharedDeclarations(
                         BindingAnalyzer.findSharedDeclarations(List.of(), staticBlock.getBody()));
-                compiler.getVariableAnalyzer().analyzeVariableDeclarations(staticBlock.getBody());
-                compiler.getStatementProcessor().generate(
-                        code, classWriter, staticBlock.getBody(), getVoidTypeInfo(staticBlock));
+                List<ISwc4jAstStmt> stmts = staticBlock.getBody().getStmts();
+                compiler.getVariableAnalyzer().analyzeVariableDeclarations(stmts);
+                MethodGenerationUtils.generateBody(compiler, code, classWriter, stmts, getVoidTypeInfo(staticBlock));
+                localVariableTable.exitFunctionScope(outerScopes);
                 hasCode = true;
-                if (!code.isReachable()) {
-                    break;
-                }
                 continue;
             }
-            FieldInfo fieldInfo = getDeclaredField(member, typeInfo);
+            FieldInfo fieldInfo = member instanceof Swc4jAstClassProp classProp
+                    ? typeInfo.getField(AstUtils.extractPropertyName(classProp.getKey()))
+                    : member instanceof Swc4jAstPrivateProp privateProp
+                    ? typeInfo.getField(MemberResolver.getPrivateName(privateProp.getKey().getName())) : null;
             if (fieldInfo != null && fieldInfo.isStatic() && fieldInfo.initializer().isPresent()) {
-                compiler.getMemory().getCompilationContext().setSharedDeclarations(
-                        BindingAnalyzer.findSharedDeclarations(List.of(), fieldInfo.initializer().get()));
-                compiler.getExpressionProcessor().generateValue(
-                        code, classWriter, fieldInfo.initializer().get(), fieldInfo.descriptor());
+                LineNumberUtils.setLineNumber(compiler, code, fieldInfo.initializer().get());
+                compiler.getExpressionProcessor().generateValue(code, classWriter, fieldInfo.initializer().get(),
+                        fieldInfo.descriptor(), fieldInfo.genericTypeInfo());
                 code.putstatic(getFieldRef(classWriter, fieldInfo));
                 hasCode = true;
             }
         }
-        boolean hasTemplates = !compiler.getMemory().getScopedTemplateCacheRegistry().getCurrentCaches().isEmpty();
-        String methodName = METHOD_CLASS_INIT;
-        if (hasCode) {
-            // The templates have to exist before the initializers of the program use them
-            methodName = hasTemplates ? "$staticInit" : METHOD_CLASS_INIT;
-            MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                    hasTemplates ? ACC_PRIVATE_STATIC_SYNTHETIC : MethodGenerationUtils.ACC_STATIC,
-                    methodName, "()V", clazz);
-        }
-        if (hasTemplates) {
-            generateTemplateCaches(classWriter, clazz, hasCode ? methodName : null);
-        }
+        return addStaticInitializer(classWriter, clazz, code, hasCode);
     }
 
     private void generateSuperCall(CodeBuilder code, ClassWriter classWriter, Swc4jAstConstructor constructor)
             throws Swc4jByteCodeCompilerException {
         String superClass = ClassHierarchyUtils.getSuperClass(compiler, classWriter.getClassName());
-        MemberResolver.ResolvedMethod superConstructor = ClassHierarchyUtils.isKnown(compiler, superClass)
-                ? compiler.getMemberResolver().findConstructor(constructor, superClass, List.of())
-                : CallUtils.findConstructor(compiler, constructor, superClass, List.of(), List.of());
+        MemberResolver.ResolvedMethod superConstructor =
+                compiler.getMemberResolver().findConstructor(constructor, superClass, List.of(), true);
         if (superConstructor == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), constructor,
                     "The constructor has to call super(), because " + superClass.replace('/', '.')
                             + " has no constructor without parameters");
         }
         code.aload(0);
-        CallUtils.generateCall(compiler, code, classWriter, List.of(), List.of(), superConstructor);
+        CallUtils.generateCall(compiler, code, classWriter, constructor, List.of(), superConstructor);
     }
 
-    /**
-     * Generate the fields for the strings of the tagged templates and the static initializer that fills them.
-     *
-     * @param classWriter    the class writer
-     * @param ast            the AST node to report an error at
-     * @param initMethodName the static method to call after the fields are filled, or null
-     * @throws Swc4jByteCodeCompilerException if the initializer cannot be generated
-     */
-    public void generateTemplateCaches(ClassWriter classWriter, ISwc4jAst ast, String initMethodName)
+    private void generateTemplateCaches(ClassWriter classWriter, ISwc4jAst ast, String initMethodName)
             throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         String internalName = classWriter.getClassName();
@@ -404,19 +429,6 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClass> {
             pats.add(CodeGeneratorUtils.getConstructorPat(compiler, param));
         }
         return pats;
-    }
-
-    private String getInterfaceName(ISwc4jAstExpr expr) {
-        String qualifiedName = AstUtils.extractQualifiedName(expr);
-        if (qualifiedName == null) {
-            return null;
-        }
-        JavaTypeInfo typeInfo = compiler.getMemory().resolveJavaType(qualifiedName);
-        if (typeInfo != null) {
-            return typeInfo.getInternalName();
-        }
-        String resolvedName = compiler.getMemory().getScopedTypeAliasRegistry().resolve(qualifiedName);
-        return (resolvedName == null ? qualifiedName : resolvedName).replace('.', '/');
     }
 
     private ReturnTypeInfo getVoidTypeInfo(ISwc4jAst ast) throws Swc4jByteCodeCompilerException {

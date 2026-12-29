@@ -28,6 +28,8 @@ import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.LoopLabelInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.List;
+
 /**
  * Generator for do-while loops.
  * <p>
@@ -65,10 +67,10 @@ public final class DoWhileStatementProcessor extends BaseAstProcessor<Swc4jAstDo
             Swc4jAstDoWhileStmt doWhileStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CompilationContext context = compiler.getMemory().getCompilationContext();
-        String labelName = context.popPendingLabelName();
+        List<String> labelNames = context.popPendingLabelNames();
         int bodyPc = code.getCurrentOffset();
-        LoopLabelInfo breakLabel = new LoopLabelInfo(labelName);
-        LoopLabelInfo continueLabel = new LoopLabelInfo(labelName);
+        LoopLabelInfo breakLabel = new LoopLabelInfo(labelNames);
+        LoopLabelInfo continueLabel = new LoopLabelInfo(labelNames);
         context.pushBreakLabel(breakLabel);
         context.pushContinueLabel(continueLabel);
         compiler.getStatementProcessor().generateInScope(code, classWriter, doWhileStmt.getBody(), returnTypeInfo);

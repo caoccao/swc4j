@@ -14,7 +14,11 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.memory;
+
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamDecl;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -23,32 +27,33 @@ import java.util.Stack;
 /**
  * Manages type aliases in a scoped manner.
  * Each scope represents a file being compiled, preventing type alias leakage between files.
- * The global scope contains type aliases from compiler options.
+ * <p>
+ * There are two kinds of aliases: the names of Java types in the compiler options, and the declarations
+ * {@code type A = ...} of the program, which are resolved when they are used.
  */
 public final class ScopedTypeAliasRegistry {
-    private final Stack<Map<String, String>> scopeStack;
     /**
-     * The namespace that a name is looked up from.
+     * The aliases of the compiler options.
      */
-    private ScopedPackage scopedPackage;
+    private final Map<String, String> globalAliases;
+    private final Stack<Map<String, TypeAlias>> scopeStack;
 
     /**
      * Instantiates a new Scoped type alias registry.
      */
     public ScopedTypeAliasRegistry() {
+        globalAliases = new HashMap<>();
         scopeStack = new Stack<>();
-        // Push global scope
         scopeStack.push(new HashMap<>());
     }
 
     /**
-     * Clears all scopes except the global scope.
+     * Clears all scopes and the aliases of the compiler options.
      */
     public void clear() {
-        while (scopeStack.size() > 1) {
-            scopeStack.pop();
-        }
-        scopeStack.peek().clear();
+        scopeStack.clear();
+        scopeStack.push(new HashMap<>());
+        globalAliases.clear();
     }
 
     /**
@@ -69,12 +74,12 @@ public final class ScopedTypeAliasRegistry {
     }
 
     /**
-     * Gets the global scope map (for initializing with options type aliases).
+     * Gets the aliases of the compiler options.
      *
-     * @return the global scope map
+     * @return the map from the name to the Java type
      */
-    public Map<String, String> getGlobalScope() {
-        return scopeStack.firstElement();
+    public Map<String, String> getGlobalAliases() {
+        return globalAliases;
     }
 
     /**
@@ -87,70 +92,45 @@ public final class ScopedTypeAliasRegistry {
     }
 
     /**
-     * Registers a type alias in the current scope.
+     * Get a declared alias, searching from innermost to outermost scope.
      *
-     * @param alias the alias name
-     * @param type  the actual type
+     * @param qualifiedName the qualified name of the alias
+     * @return the alias or null if there is none
      */
-    public void put(String alias, String type) {
-        scopeStack.peek().put(alias, type);
-    }
-
-    /**
-     * Registers all type aliases in the current scope.
-     *
-     * @param aliases the type aliases to register
-     */
-    public void putAll(Map<String, String> aliases) {
-        scopeStack.peek().putAll(aliases);
-    }
-
-    /**
-     * Register alias.
-     *
-     * @param alias              the alias
-     * @param fullyQualifiedName the fully qualified name
-     */
-    public void registerAlias(String alias, String fullyQualifiedName) {
-        scopeStack.peek().put(alias, fullyQualifiedName);
-    }
-
-    /**
-     * Resolves a type alias, searching from innermost to outermost scope.
-     *
-     * @param alias the alias to resolve
-     * @return the resolved type, or null if not found
-     */
-    public String resolve(String alias) {
-        // The innermost namespace that has the name wins
-        String packageName = scopedPackage == null ? "" : scopedPackage.getCurrentPackage();
-        while (!packageName.isEmpty()) {
-            String type = resolveExact(packageName + "." + alias);
-            if (type != null) {
-                return type;
-            }
-            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
-        }
-        return resolveExact(alias);
-    }
-
-    private String resolveExact(String alias) {
-        // Search from innermost to outermost scope
+    public TypeAlias getTypeAlias(String qualifiedName) {
         for (int i = scopeStack.size() - 1; i >= 0; i--) {
-            String type = scopeStack.get(i).get(alias);
-            if (type != null) {
-                return type;
+            TypeAlias typeAlias = scopeStack.get(i).get(qualifiedName);
+            if (typeAlias != null) {
+                return typeAlias;
             }
         }
         return null;
     }
 
     /**
-     * Set the namespace that names are looked up from.
+     * Registers a declared alias in the current scope.
      *
-     * @param scopedPackage the namespace
+     * @param qualifiedName the qualified name of the alias
+     * @param typeAlias     the alias
      */
-    public void setScopedPackage(ScopedPackage scopedPackage) {
-        this.scopedPackage = scopedPackage;
+    public void registerTypeAlias(String qualifiedName, TypeAlias typeAlias) {
+        scopeStack.peek().put(qualifiedName, typeAlias);
+    }
+
+    /**
+     * A declaration {@code type A = ...}.
+     *
+     * @param name          the name of the alias
+     * @param type          the type that it stands for
+     * @param typeParamDecl the type parameters or null
+     * @param packageName   the namespace of the declaration, where the names in the type are looked up
+     * @param isExported    true if other namespaces can use the alias
+     */
+    public record TypeAlias(
+            String name,
+            ISwc4jAstTsType type,
+            Swc4jAstTsTypeParamDecl typeParamDecl,
+            String packageName,
+            boolean isExported) {
     }
 }

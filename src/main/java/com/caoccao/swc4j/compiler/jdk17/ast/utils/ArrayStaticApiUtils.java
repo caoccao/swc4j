@@ -49,8 +49,12 @@ public final class ArrayStaticApiUtils {
             return result;
         }
         if (value instanceof CharSequence sequence) {
-            for (int i = 0; i < sequence.length(); i++) {
-                result.add(String.valueOf(sequence.charAt(i)));
+            // A string is iterated by characters, not by the two halves of an emoji
+            String string = sequence.toString();
+            for (int i = 0; i < string.length(); ) {
+                String character = StringApiUtils.characterAt(string, i);
+                result.add(character);
+                i += character.length();
             }
             return result;
         }
@@ -98,5 +102,35 @@ public final class ArrayStaticApiUtils {
             return true;
         }
         return value.getClass().isArray();
+    }
+
+    /**
+     * Get the elements of a value for a for-of loop.
+     *
+     * @param value the value
+     * @return the value itself if it is iterable, otherwise its elements
+     */
+    public static Iterable<?> toIterable(Object value) {
+        return value instanceof Iterable<?> iterable ? iterable : toList(value);
+    }
+
+    /**
+     * Get the elements of a value for an array pattern.
+     *
+     * @param value the value
+     * @return the value itself if it is a list, otherwise a list of its elements
+     */
+    public static List<?> toList(Object value) {
+        if (value instanceof List<?> list) {
+            return list;
+        }
+        if (value == null) {
+            throw new NullPointerException("null is not iterable");
+        }
+        if (value instanceof Iterable<?> || value instanceof CharSequence || value instanceof Map<?, ?>
+                || value.getClass().isArray()) {
+            return from(value);
+        }
+        throw new ClassCastException(value.getClass().getName() + " is not iterable");
     }
 }

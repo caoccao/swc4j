@@ -23,8 +23,10 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -61,17 +63,27 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
      * @param number         the literal
      * @param isNegative     true if there is a minus before the literal
      * @param returnTypeInfo the type that the value needs to have, or null
+     * @throws Swc4jByteCodeCompilerException if the type cannot hold the value
      */
     public void generateNumber(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstNumber number,
             boolean isNegative,
-            ReturnTypeInfo returnTypeInfo) {
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
+        BigDecimal exactValue = ConstantUtils.getNumber(number);
+        if (exactValue != null && isNegative) {
+            exactValue = exactValue.negate();
+        }
         String type = inferType(number, isNegative);
         String targetType = returnTypeInfo == null
                 ? type : TypeConversionUtils.getPrimitiveType(TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
+        if (TypeConversionUtils.isNumericPrimitive(targetType) && !LiteralUtils.isInRange(exactValue, targetType)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), number, "The number "
+                    + (isNegative ? "-" : "") + AstUtils.getSourceText(compiler, number) + " does not fit the type "
+                    + TypeConversionUtils.descriptorToTypeName(targetType));
+        }
         boolean isIntegral = !ConstantJavaType.ABBR_DOUBLE.equals(type);
         if (ConstantJavaType.ABBR_FLOAT.equals(targetType) || ConstantJavaType.ABBR_DOUBLE.equals(targetType)
                 || ConstantJavaType.ABBR_LONG.equals(targetType) && isIntegral) {
@@ -81,9 +93,7 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
         switch (type) {
             case ConstantJavaType.ABBR_INTEGER -> CodeGeneratorUtils.loadInt(code, classWriter, (int) value);
             case ConstantJavaType.ABBR_LONG -> {
-                BigDecimal exactValue = ConstantUtils.getNumber(number);
-                Long exactLong = exactValue == null
-                        ? null : ConstantUtils.toLong(isNegative ? exactValue.negate() : exactValue);
+                Long exactLong = exactValue == null ? null : ConstantUtils.toLong(exactValue);
                 long longValue = exactLong == null ? (long) value : exactLong;
                 if (longValue == 0L || longValue == 1L) {
                     code.lconst(longValue);
@@ -92,7 +102,8 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
                 }
             }
             case ConstantJavaType.ABBR_FLOAT -> {
-                float floatValue = (float) value;
+                // The value is rounded once, as in Java. The sign of zero is not part of the exact value.
+                float floatValue = exactValue == null || exactValue.signum() == 0 ? (float) value : exactValue.floatValue();
                 // Negative zero has no instruction
                 if (Float.compare(floatValue, 0F) == 0 || floatValue == 1F || floatValue == 2F) {
                     code.fconst(floatValue);
@@ -111,15 +122,15 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
     }
 
     /**
-     * Infer the type of a numeric literal with its sign. An integral number is an int if it fits, otherwise a long.
+     * Infers the type of a number literal without a target type.
      *
-     * @param number     the literal
-     * @param isNegative true if there is a minus before the literal
-     * @return the descriptor of int, long or double
+     * @param number     the number literal
+     * @param isNegative true if a unary minus precedes it
+     * @return int if it can hold the value, otherwise long, otherwise double
      */
     public String inferType(Swc4jAstNumber number, boolean isNegative) {
         double value = isNegative ? -number.getValue() : number.getValue();
-        if (value != Math.floor(value) || Math.abs(value) > 0x1p63 || Double.isNaN(value)) {
+        if (value != Math.floor(value) || value < -0x1p63 || value >= 0x1p63 || Double.isNaN(value)) {
             return ConstantJavaType.ABBR_DOUBLE;
         }
         return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE

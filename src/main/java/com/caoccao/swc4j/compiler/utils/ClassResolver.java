@@ -57,6 +57,22 @@ public record ClassResolver(ClassLoader classLoader) {
     }
 
     /**
+     * Resolves a class by its qualified name in the source code, where a dot also separates a nested class from
+     * its outer class.
+     *
+     * @param qualifiedName the qualified class name
+     * @return the class, or null
+     */
+    public Class<?> resolveNestedOrNull(String qualifiedName) {
+        Class<?> clazz = resolveOrNull(qualifiedName);
+        for (int dot = qualifiedName.lastIndexOf('.'); clazz == null && dot > 0; dot = qualifiedName.lastIndexOf('.')) {
+            qualifiedName = qualifiedName.substring(0, dot) + "$" + qualifiedName.substring(dot + 1);
+            clazz = resolveOrNull(qualifiedName);
+        }
+        return clazz;
+    }
+
+    /**
      * Resolves a class by its qualified name, returning null when it cannot be resolved.
      *
      * @param qualifiedName the qualified class name

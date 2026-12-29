@@ -28,7 +28,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -104,21 +104,8 @@ public final class TemplateLiteralProcessor extends BaseAstProcessor<Swc4jAstTpl
                 ISwc4jAstExpr expr = exprs.get(i);
 
                 // Infer the type of the expression
-                String exprType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-
-                // Generate the expression with its natural type
-                compiler.getExpressionProcessor().generate(code, classWriter, expr, null);
-
-                // If the expression is a primitive, box it to its wrapper type
-                if (TypeConversionUtils.isPrimitiveType(exprType)) {
-                    String wrapperType = TypeConversionUtils.getWrapperType(exprType);
-                    TypeConversionUtils.boxPrimitiveType(code, classWriter, exprType, wrapperType);
-                }
-
-                // Convert to String using String.valueOf(Object)
-                int valueOfRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
-                code.invokestatic(valueOfRef);
-
+                StringApiUtils.convertToString(code, classWriter,
+                        compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null));
                 // Append the String
                 int appendString = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
                 code.invokevirtual(appendString);

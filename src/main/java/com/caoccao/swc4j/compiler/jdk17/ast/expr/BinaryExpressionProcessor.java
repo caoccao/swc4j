@@ -18,7 +18,6 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -30,10 +29,12 @@ import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -70,6 +71,21 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
             throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr,
                     (isLess ? "Less" : "Greater") + " than comparison not supported for non-primitive types. "
                             + "Use comparable types or implement Comparable interface.");
+        }
+    }
+
+    /**
+     * Convert the operand that a logical operator keeps.
+     */
+    private void convertOperand(
+            CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr, String type, String targetType)
+            throws Swc4jByteCodeCompilerException {
+        if (ConstantJavaType.LJAVA_LANG_STRING.equals(targetType)
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))) {
+            // An assignment converts a number to a string in the same way
+            StringApiUtils.convertToString(code, classWriter, type);
+        } else {
+            ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
         }
     }
 
@@ -112,6 +128,34 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
         String actualLeftType = compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getLeft(), null);
         ArithmeticUtils.generateOperation(
                 compiler, code, classWriter, binExpr, binExpr.getOp(), actualLeftType, binExpr.getRight());
+    }
+
+    /**
+     * Generate a logical operator whose result is not used, as in {@code condition && action()}.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param binExpr     the operator
+     * @throws Swc4jByteCodeCompilerException if an operand cannot be generated
+     */
+    public void generateDiscarded(CodeBuilder code, ClassWriter classWriter, Swc4jAstBinExpr binExpr)
+            throws Swc4jByteCodeCompilerException {
+        List<Integer> endBranches;
+        if (binExpr.getOp() == Swc4jAstBinaryOp.NullishCoalescing) {
+            String leftType = compiler.getTypeResolver().inferTypeFromExpr(binExpr.getLeft());
+            if (leftType != null && TypeConversionUtils.isPrimitiveType(leftType)) {
+                compiler.getExpressionProcessor().generateDiscarded(code, classWriter, binExpr.getLeft());
+                return;
+            }
+            generateObject(code, classWriter, binExpr.getLeft());
+            endBranches = List.of(code.getCurrentOffset());
+            code.ifnonnull(0);
+        } else {
+            endBranches = ConditionUtils.generateJump(compiler, code, classWriter, binExpr.getLeft(),
+                    binExpr.getOp() == Swc4jAstBinaryOp.LogicalOr, false);
+        }
+        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, binExpr.getRight());
+        CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
     private void generateEquality(CodeBuilder code, ClassWriter classWriter, Swc4jAstBinExpr binExpr)
@@ -168,12 +212,14 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
 
     private void generateInstanceOf(CodeBuilder code, ClassWriter classWriter, Swc4jAstBinExpr binExpr)
             throws Swc4jByteCodeCompilerException {
-        if (!(binExpr.getRight() instanceof Swc4jAstIdent ident)) {
+        String qualifiedName = AstUtils.extractQualifiedName(binExpr.getRight());
+        if (qualifiedName == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr.getRight(),
                     "Right operand of instanceof must be a type identifier, got: "
                             + binExpr.getRight().getClass().getSimpleName());
         }
-        String internalName = compiler.getMemory().resolveType(ident.getSym(), ident).getInternalName();
+        String internalName =
+                compiler.getTypeResolver().resolveClass(binExpr.getRight(), qualifiedName).getInternalName();
         generateObject(code, classWriter, binExpr.getLeft());
         code.instanceof_(classWriter.getConstantPool().addClass(internalName));
     }
@@ -190,24 +236,27 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                     ConditionUtils.generateJump(compiler, code, classWriter, binExpr, false, false));
             return;
         }
-        // The result is one of the operands
         String targetType = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID
                 ? TypeConversionUtils.getReturnDescriptor(returnTypeInfo) : type;
-        String leftType = compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getLeft(), targetType);
+        // The left operand decides with its own type. A conversion can turn a true value into zero.
+        String leftType = compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getLeft(), null);
         if (CodeGeneratorUtils.getSlotSize(leftType) == 2) {
             code.dup2();
         } else {
             code.dup();
         }
         ConditionUtils.convertToCondition(compiler, code, classWriter, binExpr.getLeft(), leftType);
-        List<Integer> endBranches = List.of(code.getCurrentOffset());
+        List<Integer> rightBranches = List.of(code.getCurrentOffset());
         if (binExpr.getOp() == Swc4jAstBinaryOp.LogicalAnd) {
-            code.ifeq(0);
-        } else {
             code.ifne(0);
+        } else {
+            code.ifeq(0);
         }
+        convertOperand(code, classWriter, binExpr.getLeft(), leftType, targetType);
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, rightBranches);
         code.discardTo(code.getStackDepth() - 1);
-        compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getRight(), targetType);
+        generateOperand(code, classWriter, binExpr.getRight(), targetType);
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
@@ -226,13 +275,33 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
         List<Integer> endBranches = List.of(code.getCurrentOffset());
         code.ifnonnull(0);
         code.pop();
-        compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getRight(), referenceType);
+        if (referenceType == null) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, binExpr.getRight(), null);
+        } else {
+            compiler.getExpressionProcessor().generateOptionalValue(
+                    code, classWriter, binExpr.getRight(), referenceType);
+        }
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
     private void generateObject(CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr)
             throws Swc4jByteCodeCompilerException {
         compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+    }
+
+    /**
+     * Generate the operand that is only evaluated in some cases. It can be a call without a result.
+     */
+    private void generateOperand(CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr, String targetType)
+            throws Swc4jByteCodeCompilerException {
+        String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        if (ConstantJavaType.LJAVA_LANG_STRING.equals(targetType) && type != null
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))) {
+            convertOperand(code, classWriter, expr,
+                    compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null), targetType);
+        } else {
+            compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, expr, targetType);
+        }
     }
 
     private void generatePrimitiveComparison(
@@ -280,7 +349,9 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
         String rightType = compiler.getTypeResolver().inferTypeFromExpr(binExpr.getRight());
         checkComparable(binExpr, leftType);
         checkComparable(binExpr, rightType);
-        if (ArithmeticUtils.isErased(compiler, leftType) || ArithmeticUtils.isErased(compiler, rightType)) {
+        boolean isMixed = isBigInteger(leftType) && ArithmeticUtils.isFloatingPoint(rightType)
+                || isBigInteger(rightType) && ArithmeticUtils.isFloatingPoint(leftType);
+        if (isMixed || ArithmeticUtils.isErased(compiler, leftType) || ArithmeticUtils.isErased(compiler, rightType)) {
             generateObject(code, classWriter, binExpr.getLeft());
             generateObject(code, classWriter, binExpr.getRight());
             code.invokestatic(cp.addMethodRef(NUMBER_API_UTILS, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)D"));

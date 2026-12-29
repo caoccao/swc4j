@@ -14,12 +14,14 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstClass;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstClassMethod;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateMethod;
+import com.caoccao.swc4j.ast.enums.Swc4jAstMethodKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstClassMember;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -27,42 +29,67 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ClassCollector;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
+import com.caoccao.swc4j.compiler.memory.PropertyInfo;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Processes class method declarations.
+ * Processes class methods, generating JVM method bytecode.
  */
 public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMethod> {
     /**
-     * Constructs a new ClassMethodProcessor.
+     * Constructs a processor with the specified compiler.
      *
-     * @param compiler the bytecode compiler instance
+     * @param compiler the bytecode compiler
      */
     public ClassMethodProcessor(ByteCodeCompiler compiler) {
         super(compiler);
     }
 
     /**
-     * Get the functions of the methods that have the same name in the class file.
+     * Get the name of a getter or a setter in the class file.
+     *
+     * @param compiler    the compiler
+     * @param classWriter the writer of the class
+     * @param name        the name of the property
+     * @param kind        the kind of the accessor
+     * @return the method name
+     */
+    static String getAccessorName(
+            ByteCodeCompiler compiler, ClassWriter classWriter, String name, Swc4jAstMethodKind kind) {
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
+                .resolveByInternalName(classWriter.getClassName());
+        PropertyInfo propertyInfo = typeInfo.getProperty(name);
+        return kind == Swc4jAstMethodKind.Setter ? JvmNameUtils.getSetterName(name)
+                // If the type could not be collected, the generation reports the error
+                : propertyInfo == null || propertyInfo.getter() == null ? JvmNameUtils.getGetterName(name, false)
+                : propertyInfo.getter().methodName();
+    }
+
+    /**
+     * Get the methods with a body that a class declares for a name in the class file.
      *
      * @param clazz the class
      * @param name  the name in the class file
-     * @return the functions with a body
+     * @return the functions
      */
     static List<Swc4jAstFunction> getDeclaredFunctions(Swc4jAstClass clazz, String name) {
         List<Swc4jAstFunction> functions = new ArrayList<>();
         if (clazz != null) {
             for (ISwc4jAstClassMember member : clazz.getBody()) {
                 if (member instanceof Swc4jAstClassMethod classMethod
-                        && name.equals(CodeGeneratorUtils.getMethodName(classMethod.getKey()))) {
+                        && classMethod.getKind() == Swc4jAstMethodKind.Method
+                        && name.equals(JvmNameUtils.encode(AstUtils.extractPropertyName(classMethod.getKey())))) {
                     functions.add(classMethod.getFunction());
                 } else if (member instanceof Swc4jAstPrivateMethod privateMethod
+                        && privateMethod.getKind() == Swc4jAstMethodKind.Method
                         && name.equals(ClassCollector.getPrivateMethodName(clazz, privateMethod.getKey().getName()))) {
                     functions.add(privateMethod.getFunction());
                 }
@@ -78,10 +105,13 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
             ClassWriter classWriter,
             Swc4jAstClassMethod classMethod,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        // An overload signature has no code, only its implementation does
         if (classMethod.getFunction().getBody().isEmpty() && !classMethod.isAbstract()) {
-            return; // An overload signature has no code
+            return;
         }
-        String name = CodeGeneratorUtils.getMethodName(classMethod.getKey());
+        String propertyName = AstUtils.extractPropertyName(classMethod.getKey());
+        String name = classMethod.getKind() == Swc4jAstMethodKind.Method ? JvmNameUtils.encode(propertyName)
+                : getAccessorName(compiler, classWriter, propertyName, classMethod.getKind());
         int accessFlags = MemberAccess.of(classMethod.getAccessibility()).getAccessFlag()
                 | (classMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0)
                 | (classMethod.isAbstract() ? MethodGenerationUtils.ACC_ABSTRACT : 0);

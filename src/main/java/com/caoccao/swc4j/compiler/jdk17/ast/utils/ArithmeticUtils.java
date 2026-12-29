@@ -152,6 +152,12 @@ public final class ArithmeticUtils {
         }
         checkOperand(compiler, ast, op, leftType, leftType, rightType);
         checkOperand(compiler, ast, op, rightType, leftType, rightType);
+        if (isBigInteger(leftType) && isFloatingPoint(rightType)
+                || isBigInteger(rightType) && isFloatingPoint(leftType)) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
+                    "Operator " + op.getName() + " cannot be applied to a BigInt and a floating-point number, "
+                            + "because the fraction would be lost. Convert one of them explicitly");
+        }
         convertOperand(compiler, code, classWriter, ast, leftType, leftOperandType);
         String rightOperandType = ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType) ? resultType
                 : isShift(op) || op == Swc4jAstBinaryOp.Exp && isBigInteger(resultType)
@@ -301,6 +307,17 @@ public final class ArithmeticUtils {
         return type == null || TypeConversionUtils.isObjectDescriptor(type)
                 && !ConstantJavaType.LJAVA_LANG_INTEGER.equals(type)
                 && ClassHierarchyUtils.isAssignable(compiler, ConstantJavaType.LJAVA_LANG_INTEGER, type);
+    }
+
+    /**
+     * Check if a type is a floating-point type.
+     *
+     * @param type the type descriptor or null
+     * @return true for float, double and their wrapper types
+     */
+    public static boolean isFloatingPoint(String type) {
+        String primitiveType = type == null ? null : TypeConversionUtils.getPrimitiveType(type);
+        return ConstantJavaType.ABBR_FLOAT.equals(primitiveType) || ConstantJavaType.ABBR_DOUBLE.equals(primitiveType);
     }
 
     private static boolean isShift(Swc4jAstBinaryOp op) {

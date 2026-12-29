@@ -113,10 +113,12 @@ final class CodeLayout {
     /**
      * Move the instructions if this is necessary.
      *
-     * @param lineNumbers the line numbers, or an empty list
-     * @return the code, the exception table and the line numbers with their final offsets
+     * @param lineNumbers    the line numbers, or an empty list
+     * @param localVariables the names of the local variables, or an empty list
+     * @return the code, the exception table and the debug information with their final offsets
      */
-    Result layOut(List<ClassWriter.LineNumberEntry> lineNumbers) {
+    Result layOut(
+            List<ClassWriter.LineNumberEntry> lineNumbers, List<ClassWriter.LocalVariableEntry> localVariables) {
         Map<Integer, Integer> newOffsets = new HashMap<>();
         BitSet longBranches = new BitSet();
         boolean changed;
@@ -139,7 +141,8 @@ final class CodeLayout {
             }
         } while (changed);
         if (size == code.size() && longBranches.isEmpty()) {
-            return new Result(code, List.copyOf(exceptionTable), List.copyOf(lineNumbers));
+            return new Result(
+                    code, List.copyOf(exceptionTable), List.copyOf(lineNumbers), List.copyOf(localVariables));
         }
         ByteList newCode = new ByteList(size);
         for (int pc = reachable.nextSetBit(0); pc >= 0 && pc < code.size(); pc = reachable.nextSetBit(pc + 1)) {
@@ -166,7 +169,16 @@ final class CodeLayout {
                 newLineNumbers.add(new ClassWriter.LineNumberEntry(newStartPc, entry.lineNumber()));
             }
         }
-        return new Result(newCode, newExceptionTable, newLineNumbers);
+        List<ClassWriter.LocalVariableEntry> newLocalVariables = new ArrayList<>();
+        for (ClassWriter.LocalVariableEntry entry : localVariables) {
+            int newStartPc = toNewOffset(entry.startPc(), newOffsets, size);
+            int newEndPc = toNewOffset(entry.startPc() + entry.length(), newOffsets, size);
+            if (newStartPc < newEndPc) {
+                newLocalVariables.add(new ClassWriter.LocalVariableEntry(
+                        newStartPc, newEndPc - newStartPc, entry.name(), entry.descriptor(), entry.index()));
+            }
+        }
+        return new Result(newCode, newExceptionTable, newLineNumbers, newLocalVariables);
     }
 
     private int toNewOffset(int pc, Map<Integer, Integer> newOffsets, int newSize) {
@@ -226,10 +238,12 @@ final class CodeLayout {
      * @param code           the bytecode, in which every branch fits its instruction
      * @param exceptionTable the exception handlers
      * @param lineNumbers    the line numbers
+     * @param localVariables the names of the local variables
      */
     record Result(
             ByteList code,
             List<ClassWriter.ExceptionTableEntry> exceptionTable,
-            List<ClassWriter.LineNumberEntry> lineNumbers) {
+            List<ClassWriter.LineNumberEntry> lineNumbers,
+            List<ClassWriter.LocalVariableEntry> localVariables) {
     }
 }

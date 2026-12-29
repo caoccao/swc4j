@@ -18,47 +18,53 @@ This feature provides a compiler that:
 ### Key Capabilities
 
 **Classes and Objects:**
-- Compile TypeScript namespaces to Java packages (including nested namespaces)
+- Compile TypeScript namespaces to Java packages, including nested namespaces and dotted names (`namespace com.math`). A name is looked up from the inner to the outer namespace
 - Compile TypeScript classes to Java classes
 - Class inheritance (`extends`) with method overriding and `super` calls
 - Implement Java interfaces (`implements`) via `import { Runnable } from 'java.lang'` or type alias maps
 - Abstract classes and methods
-- Constructors with parameter properties (`constructor(public x: int)`)
+- Constructors with parameter properties (`constructor(public x: int)`). `super()` can be called in a branch, but each path has to call it once and before it uses `this`
 - Constructor overloading and chaining (`this(...)`)
 - A class without a constructor has the constructors of its superclass, as in TypeScript
 - Method overloading (same name, different parameter types/arity)
 - Static fields, methods, and static initialization blocks
 - Private methods and fields (ES2022 `#method` syntax), which can have the name of another member
-- Class fields with initializers
+- Class fields with initializers. A `readonly` field can only be assigned in the constructor or the initializer
+- Getters and setters, which are used like fields. `get x()` and `set x(v)` become the Java methods `getX()` and `setX()`, or `isX()` for a `boolean`
+- String literals as member names, and the return type `this`
 - Access modifiers (`public`, `private`, `protected`)
 - Generics (basic support)
-- Extend Java standard library classes (e.g., `java.util.ArrayList`, `java.lang.Exception`)
+- Extend Java standard library classes (e.g., `java.util.ArrayList`, `java.lang.Exception`), whose protected members the class and its arrow functions can use
+- Named and anonymous class expressions
 - Cross-namespace class instantiation with qualified names (`new com.math.Adder()`)
 
 **Functions:**
 - Standalone functions (compiled to static methods in a default `$` class), which other functions and classes can call by name
 - Method parameters with type annotations
-- Default parameter values (compiled to method overloads), which can use the parameters before them. A declared overload wins over a compiled one
-- Varargs parameters
+- Default and optional parameters (compiled to method overloads). A default value can use the parameters before it, and `undefined` selects it. A declared overload wins over a compiled one
+- Rest parameters and destructured parameters
+- Overloads are selected as in Java: conversions without boxing first, then with boxing, then rest parameters. If the type of an argument is only known at runtime and several overloads fit, the call is an error and needs a cast
+- Variables and constants at the top level or in a namespace (compiled to static fields of the class `$`)
 - Recursion and mutual recursion
 - Arrow functions and closures, which share the captured variables and parameters with their surroundings. Each iteration of a loop has variables of its own
-- Arrow functions without a type implement an interface of `java.util.function` that fits, or a generated one if there is none
+- Arrow functions without a type implement the interface of `java.util.function` with exactly the same types, or a generated one with the method `call()`. Values are adapted when they move to a compatible function type
+- Functions and static methods as values, e.g. `list.map(parse)`, and named function expressions that call themselves
 
 **Type System:**
 - Type inference for variables and expressions
 - Explicit type annotations with Java types
 - Primitive types and wrapper types (boxing/unboxing)
-- Type aliases (`type MyInt = int` or via `typeAliasMap`)
-- Import Java types with `import { ArrayList } from 'java.util'`
-- `as` type assertions
+- Type aliases (`type MyInt = int`, also for arrays, functions and with type parameters, or via `typeAliasMap`)
+- Import Java types with `import { ArrayList } from 'java.util'` or `import { ArrayList as List } from 'java.util'`. Default imports and `import *` are not supported
+- `as` type assertions and `satisfies`
 
 **Control Flow:**
 - `if` / `else if` / `else`
 - `while` and `do-while` loops
-- `for` loops (C-style, `for-in`, `for-of`)
-- `switch` statements
-- `try` / `catch` / `finally`
-- `break` and `continue`
+- `for` loops (C-style, `for-in`, `for-of`). `for-of` accepts every `Iterable`, maps, arrays and strings
+- `switch` statements with numbers, strings, booleans and enum members. All clauses share one scope
+- `try` / `catch` / `finally`. The type of a `catch` clause is a `Throwable`, `any` or `unknown`
+- `break` and `continue`, also with several labels
 - `throw`
 
 **Expressions:**
@@ -81,17 +87,18 @@ This feature provides a compiler that:
 - Strings (basic, escape sequences, character literals)
 - Booleans (`true`, `false`)
 - `null`
-- BigInt
-- Regular expressions
+- BigInt (compiled to `BigInteger`, also the type `bigint`)
+- `undefined`, which is `null`, `NaN` and `Infinity`
+- Regular expressions, which are translated to Java patterns with the meaning that they have in JavaScript. Constructs without a Java equivalent are errors
 - Arrays
-- Objects
+- Objects, which are maps, or instances of an interface of the program if this is the declared type
 - Template literals
 
 **TypeScript-Specific:**
 - TypeScript interfaces compiled to Java interfaces
-- Interface property declarations generate abstract getter/setter methods. A public field with the name of the property implements them
+- Interface property declarations generate abstract getter/setter methods. A public field with the name of the property or an accessor implements them, and `p.x` calls them
 - Interface extends (single and multiple)
-- TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`
+- TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`. The values are strings or fit into an `int`
 - `using` declarations (resource management)
 - Destructuring patterns (array, object, rest)
 
@@ -99,8 +106,11 @@ This feature provides a compiler that:
 
 - **Experimental**: This is an active development feature
 - **JDK 17 only**: Currently targets Java 17 bytecode
-- No async/await
+- No async/await and no generators
 - Limited generic type parameter support at runtime (type erasure)
+- Statements outside of functions and classes are not supported, except declarations
+- The functions and variables of a namespace can be used in this namespace and in nested ones, but not with a qualified name from outside
+- No methods of `RegExp` such as `test()`, and no regular expressions in `replace()` and `split()`. Use the methods of `java.util.regex.Pattern`
 
 ## Usage
 
@@ -225,6 +235,19 @@ ByteCodeCompiler compiler = ByteCodeCompiler.of(
 
 Note: calling `typeAliasMap()` on the builder **replaces** the default aliases (which include primitives, `String`, `Object`, etc.), so include all types the code needs.
 
+### Debug Information
+
+```java
+ByteCodeCompiler compiler = ByteCodeCompiler.of(
+        ByteCodeCompilerOptions.builder()
+                .jdkVersion(JdkVersion.JDK_17)
+                .debug(true)
+                .sourceFileName("main.ts")
+                .build());
+```
+
+The classes contain the line numbers, the variables with their scopes and the name of the source file, which is `$.ts` by default. Stack traces show them, e.g. `$.add(main.ts:2)`. A variable that a closure shares is in an array of one element, which a debugger shows as `x$holder`.
+
 ### Package Prefix
 
 ```java
@@ -281,9 +304,9 @@ Specialized processors for each AST node type:
 
 - **Expression Processors**: ArrayLiteral, Arrow, Assign, Binary, Call, Conditional, Function, Member, New, Unary, Update, OptionalChain, etc.
 - **Statement Processors**: If, For, ForIn, ForOf, While, DoWhile, Switch, Try, Throw, Break, Continue, VarDecl, Using, etc.
-- **Class Processors**: Class, ClassDecl, ClassMethod, ClassExpr, PrivateMethod, Constructor
-- **Module Processors**: ImportDecl, ExportDecl, TsModuleDecl
-- **Type Processors**: TypeResolver, VariableAnalyzer, TypeAliasCollector, ClassCollector, EnumCollector, TsInterfaceCollector
+- **Class Processors**: Class, ClassMethod, ClassExpr, PrivateMethod, BridgeMethod, Constructor
+- **Module Processors**: DeclarationCollector, ImportDecl
+- **Type Processors**: TypeResolver, MemberResolver, FunctionTypeResolver, VariableAnalyzer, TypeAliasCollector, ClassCollector, EnumCollector, TsInterfaceCollector
 
 ### Type System
 
@@ -303,7 +326,7 @@ Specialized processors for each AST node type:
 **Wrapper Types:** `Boolean`, `Byte`, `Character`, `Short`, `Integer`, `Long`, `Float`, `Double`, `String`, `Object`, `Number`
 
 **Type Inference:**
-- Integer literals → `int`
+- Integer literals → `int`, or `long` if they need it
 - Decimal literals → `double`
 - String literals → `String`
 - Boolean literals → `boolean`
@@ -312,6 +335,8 @@ Specialized processors for each AST node type:
 - Conditional expressions, `&&`, `||` and `??` → common type of the operands
 - Optional chains → type of the last member, with the wrapper type for a primitive, because the chain can be `null`
 - Arrow functions → functional interface
+- Elements of `Array<T>`, tuples and `Record<K, V>` → declared type
+- Parameters of list callbacks → type of the elements, if it is declared or the list is a literal
 - `new` expressions → class type
 - Method calls → return type from registry or reflection
 
@@ -320,16 +345,18 @@ Specialized processors for each AST node type:
 - Automatic boxing/unboxing for wrapper types
 - Primitive conversions to the type of the variable, the parameter or the return value, e.g. `let a: int = 5; a *= 2.5` sets `a` to `12`
 - Narrow types wrap at their width, e.g. `127` of type `byte` becomes `-128` after `++`
-- Elements of lists and entries of maps have the type `Object`. The compiler converts them where a type is known, e.g. `let x: int = a[0]`, and calculates with their types at runtime, e.g. in `a[0] += 2`
+- A literal that does not fit into its declared type is an error, e.g. `let b: byte = 300`. A cast such as `300 as byte` changes the value
+- Elements of `Array<T>`, tuples and `Record<K, V>` are converted to the declared type when they are stored, e.g. `const r: Record<string, number> = {a: 1}` contains the `double` `1.0`
+- Elements of other lists and entries of other maps have the type `Object`. The compiler converts them where a type is known, e.g. `let x: int = a[0]`, and calculates with their types at runtime, e.g. in `a[0] += 2`
 - String concatenation via `StringBuilder`
 
 **Conditions:** `if`, loops, `!`, `&&`, `||` and `? :` follow JavaScript. `null`, `0`, `NaN`, `""` and `false` are false, also as wrapper types.
 
-**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. The size of a Java array such as `int[]` is fixed.
+**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. The size of a Java array such as `int[]` is fixed.
 
 ## Testing
 
-The compiler has 275 test files covering:
+The compiler has 280 test files covering:
 
 | Category | Count | Covers |
 |----------|-------|--------|
@@ -351,16 +378,19 @@ See the [Bytecode Compiler tutorials](tutorials/README.md) for a progressive gui
 ### Swc4jByteCodeCompilerException
 
 If you get a compilation exception:
-- **"Unresolved type"**: Import the type with `import { X } from 'java.pkg'` or register it in `typeAliasMap`
+- **"Unresolved type"** or **"cannot be found"**: Import the type with `import { X } from 'java.pkg'` or register it in `typeAliasMap`
 - **"Cannot infer return type"**: Add an explicit return type annotation to the method
 - **"Method not found"** or **"Constructor not found"**: Check parameter types match the method signature. All arguments have to fit
 - **"has to return a value on every path"**: Add the missing `return` or `throw`
 - **"is not abstract and does not implement"**: Implement the methods of the interface or of the abstract superclass
+- **"is ambiguous"**: Cast the argument to the type of the overload
+- **"is used before it has a value"**: Initialize the variable on every path
+- **"does not fit the type"**: Use a larger type, or a cast with `as` if the value may change
 - **"is not accessible here"**: A private or protected member of another class is used
 - **"Duplicate declaration"**: Two classes, interfaces or enums of a namespace have the same name
 - **"cannot be converted to"**: Use a cast with `as`, or a variable of a fitting type
 - **"it is not mutable"**: A `const` variable is assigned
-- **"but the limit is"**: Split the method. The class file format allows 65,535 bytes of code and 255 parameter slots per method
+- **"but the limit is"**: Split the method or the program. The class file format allows 65,535 bytes of code and 255 parameter slots per method, and 65,535 constant pool entries per class
 
 ### VerifyError
 

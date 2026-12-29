@@ -17,12 +17,16 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstRegex;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -31,6 +35,7 @@ import java.util.List;
  * Generates the calls of the JavaScript methods of strings.
  */
 public final class CallExpressionForStringProcessor extends BaseApiCallProcessor {
+    private static final String STRING_REPLACER = "Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/StringReplacer;";
     private static final String STRING_API_UTILS =
             ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_STRING_API_UTILS;
 
@@ -85,7 +90,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             }
             case ConstantJavaMethod.METHOD_CONCAT -> {
                 for (; usedCount < args.size(); usedCount++) {
-                    generateStringArgument(code, classWriter, args, usedCount, "");
+                    generateStringArgument(code, classWriter, args, usedCount, null);
                     invokeString(code, classWriter, methodName,
                             ConstantJavaDescriptor.LJAVA_LANG_STRING__LJAVA_LANG_STRING);
                 }
@@ -119,9 +124,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                         default -> code.iconst(0);
                     }
                 } else {
-                    generateStringArgument(code, classWriter, args, 0, "");
-                    invokeHelper(code, classWriter, methodName, ConstantJavaType.LJAVA_LANG_STRING,
-                            getReturnType(call.receiverType(), methodName));
+                    generatePatternMethod(code, classWriter, call);
                     usedCount = 1;
                 }
             }
@@ -142,10 +145,15 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             case ConstantJavaMethod.METHOD_REPLACE, ConstantJavaMethod.METHOD_REPLACE_ALL -> {
                 checkNoRegularExpression(call);
                 if (args.size() >= 2) {
-                    generateStringArgument(code, classWriter, args, 0, "");
-                    generateStringArgument(code, classWriter, args, 1, "");
-                    invokeHelper(code, classWriter, methodName,
-                            ConstantJavaType.LJAVA_LANG_STRING + ConstantJavaType.LJAVA_LANG_STRING,
+                    generateStringArgument(code, classWriter, args, 0, null);
+                    boolean isFunction = isFunction(args.get(1).getExpr());
+                    if (isFunction) {
+                        generateFunctionArgument(code, classWriter, args, 1, STRING_REPLACER);
+                    } else {
+                        generateStringArgument(code, classWriter, args, 1, null);
+                    }
+                    invokeHelper(code, classWriter, methodName, ConstantJavaType.LJAVA_LANG_STRING
+                                    + (isFunction ? STRING_REPLACER : ConstantJavaType.LJAVA_LANG_STRING),
                             ConstantJavaType.LJAVA_LANG_STRING);
                     usedCount = 2;
                 }
@@ -163,10 +171,10 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             }
             case ConstantJavaMethod.METHOD_SPLIT -> {
                 checkNoRegularExpression(call);
-                if (args.isEmpty()) {
+                if (isMissing(args, 0)) {
                     code.aconst_null();
                 } else {
-                    generateStringArgument(code, classWriter, args, 0, "");
+                    generateStringArgument(code, classWriter, args, 0, null);
                 }
                 // Without a limit, the result has all parts
                 generateIntArgument(code, classWriter, args, 1, -1);
@@ -182,9 +190,10 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                     usedCount = 2;
                 }
             }
-            case ConstantJavaMethod.METHOD_TO_LOWER_CASE, ConstantJavaMethod.METHOD_TO_UPPER_CASE,
-                    ConstantJavaMethod.METHOD_TRIM -> invokeString(
+            case ConstantJavaMethod.METHOD_TO_LOWER_CASE, ConstantJavaMethod.METHOD_TO_UPPER_CASE -> invokeString(
                     code, classWriter, methodName, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
+            case ConstantJavaMethod.METHOD_TRIM -> invokeHelper(
+                    code, classWriter, methodName, "", ConstantJavaType.LJAVA_LANG_STRING);
             case ConstantJavaMethod.METHOD_TRIM_END, ConstantJavaMethod.METHOD_TRIM_RIGHT -> invokeHelper(
                     code, classWriter, ConstantJavaMethod.METHOD_TRIM_END, "", ConstantJavaType.LJAVA_LANG_STRING);
             case ConstantJavaMethod.METHOD_TRIM_START, ConstantJavaMethod.METHOD_TRIM_LEFT -> invokeHelper(
@@ -192,6 +201,28 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             default -> throw getException(call.ast(), "Method '" + methodName + "()' not supported on String");
         }
         discardArguments(code, classWriter, args, usedCount);
+    }
+
+    /**
+     * Generate a method that searches a regular expression or a string, which is converted to an expression.
+     */
+    private void generatePatternMethod(CodeBuilder code, ClassWriter classWriter, ApiCall call)
+            throws Swc4jByteCodeCompilerException {
+        String methodName = call.methodName();
+        ISwc4jAstExpr expr = call.args().get(0).getExpr();
+        String type = ConstantJavaType.LJAVA_LANG_STRING;
+        if (ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN.equals(compiler.getTypeResolver().inferTypeFromExpr(expr))) {
+            type = ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN;
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type);
+            if (ConstantJavaMethod.METHOD_MATCH.equals(methodName)) {
+                // The flag g changes the result, but a Java pattern does not have it
+                code.iconst(isGlobal(expr) ? 1 : 0);
+                type += ConstantJavaType.ABBR_BOOLEAN;
+            }
+        } else {
+            generateStringArgument(code, classWriter, call.args(), 0, null);
+        }
+        invokeHelper(code, classWriter, methodName, type, getReturnType(call.receiverType(), methodName));
     }
 
     /**
@@ -211,7 +242,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             code.iconst(absentResult);
             return 0;
         }
-        generateStringArgument(code, classWriter, call.args(), 0, "");
+        generateStringArgument(code, classWriter, call.args(), 0, null);
         generateIntArgument(code, classWriter, call.args(), 1, defaultPosition);
         invokeHelper(code, classWriter, call.methodName(), ConstantJavaType.LJAVA_LANG_STRING + "I", returnType);
         return 2;
@@ -250,5 +281,21 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
     private void invokeString(CodeBuilder code, ClassWriter classWriter, String methodName, String descriptor) {
         code.invokevirtual(classWriter.getConstantPool().addMethodRef(
                 ConstantJavaType.JAVA_LANG_STRING, methodName, descriptor));
+    }
+
+    /**
+     * Check if a regular expression has the flag g.
+     *
+     * @param expr the regular expression
+     * @return true for a literal with the flag and for a constant that is initialized by such a literal
+     */
+    private boolean isGlobal(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (innerExpr instanceof Swc4jAstIdent ident) {
+            ISwc4jAstExpr constantExpr = compiler.getMemory().getCompilationContext()
+                    .getVariableDetails(ident.getSym()).constantExpr();
+            return constantExpr != null && isGlobal(constantExpr);
+        }
+        return innerExpr instanceof Swc4jAstRegex regex && regex.getFlags().contains("g");
     }
 }

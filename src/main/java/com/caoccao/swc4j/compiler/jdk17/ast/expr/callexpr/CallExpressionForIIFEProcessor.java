@@ -20,19 +20,13 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrowExprUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
-
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Generates bytecode for IIFE (Immediately Invoked Function Expression) patterns.
@@ -71,9 +65,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Generator IIFE are not supported");
         }
         // The function gets an interface with exactly its types, then it is an arrow function like any other
-        List<String> paramTypes = getParamTypes(arrowExpr);
-        String interfaceDescriptor = compiler.getTypeResolver().generateFunctionalInterface(paramTypes,
-                TypeConversionUtils.getReturnDescriptor(ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, paramTypes)));
+        String interfaceDescriptor = compiler.getArrowExpressionProcessor().getInterfaceDescriptor(arrowExpr);
         if (AstUtils.extractFunctionExpr((ISwc4jAstExpr) callExpr.getCallee()) != null) {
             compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
         }
@@ -92,14 +84,6 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
         return compiler.getFunctionExpressionProcessor().toArrowExpr(fnExpr);
     }
 
-    private List<String> getParamTypes(Swc4jAstArrowExpr arrowExpr) throws Swc4jByteCodeCompilerException {
-        List<String> paramTypes = new ArrayList<>();
-        for (ISwc4jAstPat pat : arrowExpr.getParams()) {
-            paramTypes.add(compiler.getTypeResolver().extractParameterType(pat));
-        }
-        return paramTypes;
-    }
-
     /**
      * Infer the type of the result of an immediately invoked function.
      *
@@ -108,8 +92,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
      * @throws Swc4jByteCodeCompilerException if a type is unknown
      */
     public String inferType(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        Swc4jAstArrowExpr arrowExpr = getArrowExpr(callExpr);
-        return TypeConversionUtils.getReturnDescriptor(
-                ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, getParamTypes(arrowExpr)));
+        return functionalInterfaceProcessor.getReturnType(
+                compiler.getArrowExpressionProcessor().getInterfaceDescriptor(getArrowExpr(callExpr)));
     }
 }

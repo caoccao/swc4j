@@ -16,8 +16,11 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import java.lang.reflect.Array;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 /**
  * Utility class for Java array operations similar to JavaScript Array methods.
@@ -135,7 +138,7 @@ public final class ArrayApiUtils {
             return false;
         }
         for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
-            if (Double.compare(array[i], value) == 0) {
+            if (array[i] == value || Double.isNaN(array[i]) && Double.isNaN(value)) {
                 return true;
             }
         }
@@ -219,7 +222,7 @@ public final class ArrayApiUtils {
             return -1;
         }
         for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
-            if (Double.compare(array[i], value) == 0) {
+            if (array[i] == value) {
                 return i;
             }
         }
@@ -404,7 +407,7 @@ public final class ArrayApiUtils {
         }
         int start = fromIndex < 0 ? array.length + fromIndex : Math.min(fromIndex, array.length - 1);
         for (int i = start; i >= 0; i--) {
-            if (Double.compare(array[i], value) == 0) {
+            if (array[i] == value) {
                 return i;
             }
         }
@@ -598,6 +601,21 @@ public final class ArrayApiUtils {
     }
 
     /**
+     * Sort an array of any element type.
+     *
+     * @param array      the array
+     * @param comparison compares two elements, null compares them as strings
+     * @return the array
+     */
+    public static Object sortElements(Object array, BiFunction<Object, Object, Object> comparison) {
+        List<Object> elements = ArrayListApiUtils.sort(ArrayStaticApiUtils.from(array), comparison);
+        for (int i = 0; i < elements.size(); i++) {
+            Array.set(array, i, elements.get(i));
+        }
+        return array;
+    }
+
+    /**
      * Get an index in the bounds of an array.
      */
     private static int toBound(int index, int length) {
@@ -707,6 +725,20 @@ public final class ArrayApiUtils {
         }
         Object[] result = array.clone();
         return sort(result);
+    }
+
+    /**
+     * Sort a copy of an array of any element type.
+     *
+     * @param array      the array
+     * @param comparison compares two elements, null compares them as strings
+     * @return the sorted copy
+     */
+    public static Object toSortedElements(Object array, BiFunction<Object, Object, Object> comparison) {
+        int length = Array.getLength(array);
+        Object copy = Array.newInstance(array.getClass().getComponentType(), length);
+        System.arraycopy(array, 0, copy, 0, length);
+        return sortElements(copy, comparison);
     }
 
     /**

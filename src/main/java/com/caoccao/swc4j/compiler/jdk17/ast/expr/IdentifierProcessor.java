@@ -20,9 +20,11 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.FunctionTypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -44,8 +46,23 @@ public final class IdentifierProcessor extends BaseAstProcessor<Swc4jAstIdent> {
             ClassWriter classWriter,
             Swc4jAstIdent ident,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        if (VariableUtils.loadVariable(compiler, code, classWriter, ident.getSym()) == null) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), ident, "Unresolved identifier: " + ident.getSym());
+        String name = ident.getSym();
+        ValueLocation location = ValueLocation.of(compiler, ident);
+        if (location != null) {
+            location.generateValue(code, classWriter);
+            return;
+        }
+        FunctionTypeResolver.FunctionReference reference = compiler.getFunctionTypeResolver().findReference(ident);
+        if (reference != null) {
+            compiler.getFunctionTypeResolver().generateReference(code, classWriter, reference,
+                    returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
+        } else if (compiler.getTypeResolver().isUndefined(ident)) {
+            code.aconst_null();
+        } else if (ident.isNaN() || ident.isInfinity()) {
+            code.ldc2_w(classWriter.getConstantPool().addDouble(
+                    ident.isNaN() ? Double.NaN : Double.POSITIVE_INFINITY));
+        } else {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), ident, "Unresolved identifier: " + name);
         }
     }
 }

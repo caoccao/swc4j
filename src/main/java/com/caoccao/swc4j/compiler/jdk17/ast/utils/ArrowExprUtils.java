@@ -43,13 +43,13 @@ public final class ArrowExprUtils {
     }
 
     /**
-     * Analyze the return type of an arrow expression.
+     * Analyzes the return type of an arrow function with parameters of the given types.
      *
-     * @param compiler   the compiler
-     * @param arrowExpr  the arrow expression
-     * @param paramTypes the types of the parameters
-     * @return the return type info
-     * @throws Swc4jByteCodeCompilerException if type analysis fails
+     * @param compiler   the bytecode compiler
+     * @param arrowExpr  the arrow expression AST
+     * @param paramTypes the parameter type descriptors
+     * @return the return type information
+     * @throws Swc4jByteCodeCompilerException if return type analysis fails
      */
     public static ReturnTypeInfo analyzeReturnType(
             ByteCodeCompiler compiler, Swc4jAstArrowExpr arrowExpr, List<String> paramTypes)
@@ -58,23 +58,21 @@ public final class ArrowExprUtils {
         if (arrowExpr.getReturnType().isPresent()) {
             return typeResolver.analyzeReturnTypeFromAnnotation(arrowExpr.getReturnType().get());
         }
+        // The body has its own variables, which must not change those of the surrounding method
         CompilationContext outerContext = compiler.getMemory().getCompilationContext();
         CompilationContext context = compiler.getMemory().pushCompilationContext(false);
         try {
-            // The body sees the variables around the function, its parameters and its own variables
             context.enterNestedFunction(
                     outerContext, outerContext.getCurrentClassInternalName(), outerContext.isStaticContext());
             for (String name : BindingAnalyzer.findFreeNames(arrowExpr.getParams(), arrowExpr.getBody())) {
                 String type = outerContext.getInferredType(name, null);
                 if (type != null) {
-                    context.getCapturedVariables().put(name, new CapturedVariable(name, null, type));
+                    context.getCapturedVariables().put(name, new CapturedVariable(
+                            name, null, type, false, type, false, outerContext.getVariableDetails(name)));
                 }
             }
-            for (int i = 0; i < paramTypes.size(); i++) {
-                compiler.getVariableAnalyzer().analyzeParameter(arrowExpr.getParams().get(i), paramTypes.get(i));
-            }
+            compiler.getVariableAnalyzer().analyzeParameters(arrowExpr.getParams(), paramTypes);
             if (arrowExpr.getBody() instanceof Swc4jAstFunctionBody functionBody) {
-                compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody);
                 return typeResolver.analyzeReturnType(null, functionBody);
             }
             return typeResolver.createReturnTypeInfoFromDescriptor(

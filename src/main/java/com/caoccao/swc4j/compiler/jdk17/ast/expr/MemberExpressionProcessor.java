@@ -20,9 +20,12 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.FunctionTypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -45,10 +48,17 @@ public final class MemberExpressionProcessor extends BaseAstProcessor<Swc4jAstMe
             Swc4jAstMemberExpr memberExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         ValueLocation location = ValueLocation.of(compiler, memberExpr);
-        if (location == null) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), memberExpr,
-                    "Member expression not yet supported: " + memberExpr.getProp());
+        if (location != null) {
+            location.generateValue(code, classWriter);
+            return;
         }
-        location.generateValue(code, classWriter);
+        FunctionTypeResolver.FunctionReference reference =
+                compiler.getFunctionTypeResolver().findReference(memberExpr);
+        if (reference == null) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), memberExpr,
+                    "Cannot resolve the member expression: " + AstUtils.getSourceText(compiler, memberExpr));
+        }
+        compiler.getFunctionTypeResolver().generateReference(code, classWriter, reference,
+                returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
     }
 }

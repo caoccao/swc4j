@@ -290,6 +290,9 @@ public final class TypeConversionUtils {
      * @return the primitive type
      */
     public static String getPrimitiveType(String type) {
+        if (type == null) {
+            return null;
+        }
         return switch (type) {
             case ConstantJavaType.LJAVA_LANG_BYTE -> ConstantJavaType.ABBR_BYTE;
             case ConstantJavaType.LJAVA_LANG_SHORT -> ConstantJavaType.ABBR_SHORT;
@@ -364,13 +367,13 @@ public final class TypeConversionUtils {
     }
 
     /**
-     * Checks if the given primitive type descriptor is a numeric type (I, J, F, D, B, S, C).
+     * Check if a type descriptor represents a numeric primitive type.
      *
-     * @param primitiveType the primitive type descriptor
-     * @return true if numeric
+     * @param primitiveType the type descriptor or null
+     * @return true for all primitive types except boolean
      */
     public static boolean isNumericPrimitive(String primitiveType) {
-        return NUMERIC_PRIMITIVES.contains(primitiveType);
+        return primitiveType != null && NUMERIC_PRIMITIVES.contains(primitiveType);
     }
 
     /**
@@ -386,13 +389,13 @@ public final class TypeConversionUtils {
     }
 
     /**
-     * Is primitive type boolean.
+     * Check if a type descriptor represents a primitive type.
      *
-     * @param type the type
-     * @return the boolean
+     * @param type the type descriptor or null
+     * @return true if primitive, false for reference types, void and null
      */
     public static boolean isPrimitiveType(String type) {
-        return PRIMITIVE_TYPES.contains(type);
+        return type != null && PRIMITIVE_TYPES.contains(type);
     }
 
     /**

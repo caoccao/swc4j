@@ -25,6 +25,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.utils.RegexPatternUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.regex.Pattern;
@@ -72,7 +73,8 @@ public final class RegexLiteralProcessor extends BaseAstProcessor<Swc4jAstRegex>
                     javaFlags |= Pattern.DOTALL;
                     break;
                 case 'u':
-                    javaFlags |= Pattern.UNICODE_CHARACTER_CLASS | Pattern.UNICODE_CASE;
+                    // \d and \w match ASCII characters only, also with this flag
+                    javaFlags |= Pattern.UNICODE_CASE;
                     break;
                 case 'g':
                     // Global flag - not a Pattern flag, handled by usage (Matcher.find() loop)
@@ -96,34 +98,6 @@ public final class RegexLiteralProcessor extends BaseAstProcessor<Swc4jAstRegex>
         return javaFlags;
     }
 
-    /**
-     * Converts JavaScript regex pattern to Java Pattern-compatible pattern.
-     * Handles known syntax differences between JavaScript and Java regex.
-     *
-     * @param jsPattern JavaScript regex pattern string
-     * @return Converted pattern string
-     */
-    private String convertPattern(String jsPattern) {
-        String converted = jsPattern;
-
-        // Convert \v (vertical tab) to \x0B
-        // JavaScript supports \v, Java does not
-        converted = converted.replace("\\v", "\\x0B");
-
-        // Note: Other conversions like octal escapes and Unicode code points
-        // are more complex and require regex parsing. For now, we'll pass
-        // the pattern through and let Java Pattern.compile() validate it.
-        // Invalid patterns will throw PatternSyntaxException at runtime.
-
-        // Note: Variable-length lookbehind assertions (e.g., (?<=a+), (?<!foo|bar))
-        // require Java 11+. On Java 8-10, these will throw PatternSyntaxException.
-        // The current compiler targets Java 17, so this is not an issue, but
-        // if future support for Java 8-10 is added, we should detect and reject
-        // variable-length lookbehind patterns.
-
-        return converted;
-    }
-
     @Override
     public void generate(
             CodeBuilder code,
@@ -135,11 +109,16 @@ public final class RegexLiteralProcessor extends BaseAstProcessor<Swc4jAstRegex>
         String pattern = regex.getExp();
         String flags = regex.getFlags();
 
-        // Convert pattern for Java compatibility
-        String convertedPattern = convertPattern(pattern);
-
-        // Convert flags
         int javaFlags = convertFlags(regex, flags);
+        String convertedPattern;
+        try {
+            convertedPattern = RegexPatternUtils.toJavaPattern(pattern, flags);
+            // The program compiles the same pattern, so an unsupported construct is found here
+            Pattern.compile(convertedPattern, javaFlags);
+        } catch (IllegalArgumentException | StringIndexOutOfBoundsException e) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), regex,
+                    "The regular expression /" + pattern + "/" + flags + " is not supported: " + e.getMessage(), e);
+        }
 
         // Generate bytecode: Pattern.compile(String, int)
         // Stack: [] → [Pattern]

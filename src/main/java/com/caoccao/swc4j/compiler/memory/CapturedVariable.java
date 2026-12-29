@@ -14,18 +14,21 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
+
 /**
- * Represents a variable captured by a lambda/arrow function.
- * Captured variables are stored as fields in the lambda class.
+ * A variable of an outer function that a closure uses.
  *
- * @param name         the variable name in source code
- * @param fieldName    the field name in the lambda class (e.g., "captured$x")
- * @param type         the JVM type descriptor (e.g., "I", "Ljava/lang/String;", or "[I" for holder)
- * @param isHolder     true if this capture is via a holder array (for mutable captures)
- * @param originalType the original variable type before holder wrapping (e.g., "I" for int)
- * @param isMutable    true if the variable can be assigned
+ * @param name         the variable name in the outer function
+ * @param fieldName    the field name in the closure class, null for the closure itself
+ * @param type         the type descriptor of the field, which is the holder type if the variable has a holder
+ * @param isHolder     true if the field contains the holder of the variable
+ * @param originalType the type descriptor of the variable
+ * @param isMutable    true if the closure can assign the variable
+ * @param details      what is known beyond the type
  */
 public record CapturedVariable(
         String name,
@@ -33,16 +36,16 @@ public record CapturedVariable(
         String type,
         boolean isHolder,
         String originalType,
-        boolean isMutable) {
-
+        boolean isMutable,
+        LocalVariable.Details details) {
     /**
-     * Creates a simple captured variable (backward compatible constructor).
+     * Constructs a variable that is captured by its value.
      *
-     * @param name      the variable name in source code
-     * @param fieldName the field name in the lambda class, null if the value is the lambda itself
-     * @param type      the JVM type descriptor
+     * @param name      the variable name in the outer function
+     * @param fieldName the field name in the closure class
+     * @param type      the type descriptor
      */
     public CapturedVariable(String name, String fieldName, String type) {
-        this(name, fieldName, type, false, type, false);
+        this(name, fieldName, type, false, type, false, LocalVariable.Details.EMPTY);
     }
 }

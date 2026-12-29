@@ -16,11 +16,19 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.spi.ToolProvider;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -28,6 +36,28 @@ import java.util.stream.IntStream;
  * Tests for the class files: frames, initializers and limits in compiled programs.
  */
 public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
+    /**
+     * Get the table of the local variables of a method from the disassembler.
+     */
+    private List<String[]> getLocalVariables(JdkVersion jdkVersion, String code, String className, String methodName)
+            throws Exception {
+        ByteCodeCompiler byteCodeCompiler = ByteCodeCompiler.of(
+                ByteCodeCompilerOptions.builder().jdkVersion(jdkVersion).debug(true).build());
+        byteCodeCompiler.compile(code);
+        Path path = Files.createTempFile("swc4j", ".class");
+        StringWriter output = new StringWriter();
+        try {
+            Files.write(path, byteCodeCompiler.getMemory().getByteCodeMap().get(className));
+            ToolProvider.findFirst("javap").orElseThrow()
+                    .run(new PrintWriter(output), new PrintWriter(output), "-l", path.toString());
+        } finally {
+            Files.delete(path);
+        }
+        String method = output.toString().split(" " + methodName + "\\(")[1];
+        return method.substring(method.indexOf("Signature") + 9).split("\n\\s*\n|\n}")[0].strip().lines()
+                .map(line -> line.strip().split("\\s+")).toList();
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testCodeLength(JdkVersion jdkVersion) throws Exception {
@@ -73,6 +103,50 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstantPoolLimit(JdkVersion jdkVersion) {
+        // Each number needs two of the 65,535 entries
+        String code = IntStream.range(0, 40).mapToObj(i -> "export function f" + i + "(): double { let s: double = 0; "
+                + IntStream.range(i * 900, (i + 1) * 900).mapToObj(j -> "s += " + j + ".5;").collect(Collectors.joining())
+                + " return s }").collect(Collectors.joining("\n"));
+        Assertions.assertThatThrownBy(() -> compile(jdkVersion, code, false))
+                .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                .hasMessageContaining("The constant pool of class $ has 65536 entries, but the limit is 65535");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDebugVariables(JdkVersion jdkVersion) throws Exception {
+        List<String[]> rows = getLocalVariables(jdkVersion, """
+                export function f(a: int): int {
+                  if (a > 0) {
+                    let x: int = 1
+                    a += x
+                  } else {
+                    let x: String = "s"
+                    a += x.length
+                  }
+                  let y: int = 0
+                  const g = (): void => { y = 5 }
+                  g()
+                  return a + y
+                }""", "$", "f");
+        // The columns are the start, the length, the slot, the name and the type
+        Assertions.assertThat(rows.stream().map(row -> row[3] + ":" + row[4]).toList()).containsExactlyInAnyOrder(
+                "x:I", "x:Ljava/lang/String;", "a:I", "g:Ljava/lang/Runnable;", "y$holder:[I");
+        List<String[]> blockRows = rows.stream().filter(row -> "x".equals(row[3])).toList();
+        Assertions.assertThat(Integer.parseInt(blockRows.get(0)[0]) + Integer.parseInt(blockRows.get(0)[1]))
+                .isLessThanOrEqualTo(Integer.parseInt(blockRows.get(1)[0]));
+        Assertions.assertThat(getLocalVariables(jdkVersion, """
+                export class A {
+                  x: int = 1
+                  f(a: int): int {
+                    return this.x + a
+                  }
+                }""", "A", "f").stream().map(row -> row[2] + row[3])).containsExactlyInAnyOrder("0this", "1a");
     }
 
     @ParameterizedTest
@@ -138,6 +212,30 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGenericSignatures(JdkVersion jdkVersion) throws Exception {
+        Map<String, Class<?>> bounds = Map.of(
+                "T", Object.class, "T extends string", String.class, "T extends int", Integer.class,
+                "T extends java.lang.Runnable", Runnable.class);
+        for (Map.Entry<String, Class<?>> entry : bounds.entrySet()) {
+            Class<?> clazz = compile(
+                    jdkVersion, "export interface G<" + entry.getKey() + "> { g(): T }", false).getClass("G");
+            Assertions.assertThat(clazz.getTypeParameters()[0].getBounds())
+                    .as(entry.getKey()).containsExactly(entry.getValue());
+        }
+        ByteCodeRunner byteCodeRunner = compile(jdkVersion, """
+                interface P {}
+                export interface Q<A> { q(): A }
+                export interface G<T extends P, U extends T> extends Q<T> { g(): U }""", false);
+        Class<?> clazz = byteCodeRunner.getClass("G");
+        Assertions.assertThat(clazz.getTypeParameters()[0].getBounds())
+                .containsExactly(byteCodeRunner.getClass("P"));
+        Assertions.assertThat(clazz.getTypeParameters()[1].getBounds())
+                .containsExactly(clazz.getTypeParameters()[0]);
+        Assertions.assertThat(clazz.getGenericInterfaces()[0]).hasToString("Q<T>");
     }
 
     @ParameterizedTest
@@ -242,6 +340,20 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMessagesWithSourceText(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  x: int = 1
+                }
+                export function f(): int {
+                  const a = new A();
+                  a[1] = 2;
+                  return a.x
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testParameterSlots(JdkVersion jdkVersion) throws Exception {
         for (int count : new int[]{127, 128}) {
             String params = IntStream.range(0, count).mapToObj("v%d: long"::formatted).collect(Collectors.joining(", "));
@@ -256,6 +368,60 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                 assertNotCompilable(jdkVersion, function);
                 assertNotCompilable(jdkVersion, method);
             }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStackTraces(JdkVersion jdkVersion) throws Exception {
+        // The first element of the stack trace has the line of the division
+        Map<String, Integer> programs = Map.of("""
+                export function f(): int {
+                  let x: int = 0
+                  const g = (): int =>
+                    1 / x
+                  return g()
+                }""", 4, """
+                export function f(): int {
+                  let x: int = 0
+                  for (let i: int = 0;
+                    i < 3;
+                    i = 1 / x) {
+                    x += 0
+                  }
+                  return 1
+                }""", 5, """
+                export function f(): int {
+                  let x: int = 0
+                  for (let i: int = 0;
+                    i < 1 / x;
+                    i++) {
+                    x += 0
+                  }
+                  return 1
+                }""", 4, """
+                class A {
+                  x: int = 0
+                  y: int =
+                    1 / this.x
+                }
+                export function f(): int {
+                  return new A().y
+                }""", 4, """
+                function g(a: int,
+                  b: int = 1 / a): int {
+                  return b
+                }
+                export function f(): int {
+                  return g(0)
+                }""", 2);
+        for (Map.Entry<String, Integer> entry : programs.entrySet()) {
+            Throwable throwable = Assertions.catchThrowable(() ->
+                    compile(jdkVersion, entry.getKey(), true).getClass("$").getMethod("f").invoke(null)).getCause();
+            Assertions.assertThat(throwable).as(entry.getKey()).isInstanceOf(ArithmeticException.class);
+            Assertions.assertThat(throwable.getStackTrace()[0].getFileName()).isEqualTo("$.ts");
+            Assertions.assertThat(throwable.getStackTrace()[0].getLineNumber())
+                    .as(entry.getKey()).isEqualTo(entry.getValue());
         }
     }
 

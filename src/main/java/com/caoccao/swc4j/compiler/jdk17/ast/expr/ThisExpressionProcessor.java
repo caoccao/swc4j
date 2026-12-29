@@ -44,6 +44,6 @@ public final class ThisExpressionProcessor extends BaseAstProcessor<Swc4jAstThis
             ClassWriter classWriter,
             Swc4jAstThisExpr thisExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        ThisUtils.loadThis(compiler, code, classWriter);
+        ThisUtils.loadThis(compiler, code, classWriter, thisExpr);
     }
 }

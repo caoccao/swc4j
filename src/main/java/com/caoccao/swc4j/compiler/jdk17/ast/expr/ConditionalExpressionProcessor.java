@@ -55,10 +55,29 @@ public final class ConditionalExpressionProcessor extends BaseAstProcessor<Swc4j
                 : inferType(condExpr);
         List<Integer> alternateBranches =
                 ConditionUtils.generateJump(compiler, code, classWriter, condExpr.getTest(), false, false);
-        compiler.getExpressionProcessor().generateValue(code, classWriter, condExpr.getCons(), type);
+        compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, condExpr.getCons(), type);
         List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
         CodeGeneratorUtils.patchBranches(code, alternateBranches);
-        compiler.getExpressionProcessor().generateValue(code, classWriter, condExpr.getAlt(), type);
+        compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, condExpr.getAlt(), type);
+        CodeGeneratorUtils.patchBranches(code, endBranches);
+    }
+
+    /**
+     * Generates a conditional expression whose result is not used, so the operands do not need a value.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param condExpr    the expression
+     * @throws Swc4jByteCodeCompilerException if an operand cannot be generated
+     */
+    public void generateDiscarded(CodeBuilder code, ClassWriter classWriter, Swc4jAstCondExpr condExpr)
+            throws Swc4jByteCodeCompilerException {
+        List<Integer> alternateBranches =
+                ConditionUtils.generateJump(compiler, code, classWriter, condExpr.getTest(), false, false);
+        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, condExpr.getCons());
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, alternateBranches);
+        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, condExpr.getAlt());
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 

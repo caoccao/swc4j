@@ -20,14 +20,16 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
-import com.caoccao.swc4j.ast.interfaces.*;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstCatchClause;
 import com.caoccao.swc4j.ast.pat.*;
 import com.caoccao.swc4j.ast.stmt.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -35,71 +37,109 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Analyzes the variable declarations of a function and gives every declaration a slot, before the code of
- * the function is generated.
+ * Declares the variables of a function with their types before the code is generated.
  * <p>
- * The scopes are the same as those of the code generation, which finds the variable of a declaration again
- * with {@link LocalVariableTable#enterDeclaration(ISwc4jAst)}.
+ * The scopes and the types have to be the same as in the code generation, so both use the same functions for
+ * loops, patterns and catch clauses.
  */
 public final class VariableAnalyzer {
     private final ByteCodeCompiler compiler;
     /**
-     * The types of the return statements, or null if nothing asks for them.
+     * The types of the return statements that are analyzed, or null if they are not needed.
      */
     private List<String> returnTypes;
 
     /**
-     * Constructs a variable analyzer with the specified compiler.
+     * Instantiates a new Variable analyzer.
      *
-     * @param compiler the bytecode compiler
+     * @param compiler the compiler
      */
     public VariableAnalyzer(ByteCodeCompiler compiler) {
         this.compiler = compiler;
     }
 
-    private void analyzeFunctionBody(Swc4jAstFunctionBody functionBody, List<String> functionReturnTypes)
-            throws Swc4jByteCodeCompilerException {
-        List<String> outerReturnTypes = returnTypes; // The body can be the one of a nested function
-        returnTypes = functionReturnTypes;
-        try {
-            for (ISwc4jAstStmt stmt : functionBody.getStmts()) {
-                analyzeStatement(stmt);
-            }
-        } finally {
-            returnTypes = outerReturnTypes;
-        }
-    }
-
     /**
-     * Give a parameter its slot. A parameter with a destructuring pattern has a slot without a name.
+     * Get a parameter without its default value and without the dots of a rest parameter.
      *
-     * @param pat  the pattern of the parameter
-     * @param type the type of the parameter
-     * @return the slot
+     * @param pat the parameter
+     * @return the name or the pattern
      */
-    public int analyzeParameter(ISwc4jAstPat pat, String type) {
-        ISwc4jAstPat innerPat = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft()
+    public static ISwc4jAstPat getParameterPattern(ISwc4jAstPat pat) {
+        return pat instanceof Swc4jAstAssignPat assignPat ? getParameterPattern(assignPat.getLeft())
                 : pat instanceof Swc4jAstRestPat restPat ? restPat.getArg() : pat;
-        if (innerPat instanceof Swc4jAstBindingIdent bindingIdent) {
-            return declareVariable(bindingIdent, type, true).index();
-        }
-        return compiler.getMemory().getCompilationContext().getLocalVariableTable().allocateTemporary(type);
     }
 
     /**
-     * Analyzes the parameters of a function and allocates their slots.
+     * Analyze a loop over the elements of a collection.
+     */
+    private void analyzeIteration(
+            ISwc4jAstForHead forHead, GenericTypeInfo.ElementType elementType, ISwc4jAstStmt body)
+            throws Swc4jByteCodeCompilerException {
+        LocalVariableTable localVariableTable = getLocalVariableTable();
+        localVariableTable.enterScope();
+        if (forHead instanceof Swc4jAstVarDecl varDecl && !varDecl.getDecls().isEmpty()) {
+            PatternExtractionUtils.declare(
+                    compiler, varDecl.getDecls().get(0).getName(), elementType, varDecl.getKind());
+        }
+        analyzeStatements(List.of(body));
+        localVariableTable.exitScope();
+    }
+
+    /**
+     * Declare one parameter of a function. The names of a destructured parameter are declared separately, because
+     * they get their slots after all parameters.
+     *
+     * @param pat  the parameter
+     * @param type the type descriptor
+     * @return the slot of the parameter
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     */
+    public int analyzeParameter(ISwc4jAstPat pat, String type) throws Swc4jByteCodeCompilerException {
+        return getParameterPattern(pat) instanceof Swc4jAstBindingIdent bindingIdent
+                ? declareParameter(bindingIdent, type).index() : getLocalVariableTable().allocateTemporary(type);
+    }
+
+    /**
+     * Declare the parameters of a function. Each parameter gets a slot in order. The names of a destructured
+     * parameter get further slots after all parameters.
+     *
+     * @param pats  the parameters
+     * @param types the type descriptors
+     * @return the slots of the parameters
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     */
+    public int[] analyzeParameters(List<? extends ISwc4jAstPat> pats, List<String> types)
+            throws Swc4jByteCodeCompilerException {
+        LocalVariableTable localVariableTable = getLocalVariableTable();
+        int[] slots = new int[pats.size()];
+        for (int i = 0; i < slots.length; i++) {
+            slots[i] = analyzeParameter(pats.get(i), types.get(i));
+        }
+        localVariableTable.setParameters();
+        for (int i = 0; i < slots.length; i++) {
+            declareParameterNames(pats.get(i), types.get(i));
+        }
+        return slots;
+    }
+
+    /**
+     * Declare the parameters of a function with their declared types.
      *
      * @param function the function
-     * @throws Swc4jByteCodeCompilerException if analysis fails
+     * @return the slots of the parameters
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
      */
-    public void analyzeParameters(Swc4jAstFunction function) throws Swc4jByteCodeCompilerException {
-        for (Swc4jAstParam param : function.getParams()) {
-            analyzeParameter(param.getPat(), compiler.getTypeResolver().extractParameterType(param.getPat()));
+    public int[] analyzeParameters(Swc4jAstFunction function) throws Swc4jByteCodeCompilerException {
+        List<ISwc4jAstPat> pats = function.getParams().stream().map(Swc4jAstParam::getPat).toList();
+        List<String> types = new ArrayList<>();
+        for (ISwc4jAstPat pat : pats) {
+            types.add(compiler.getTypeResolver().extractParameterType(pat));
         }
+        return analyzeParameters(pats, types);
     }
 
     private void analyzeStatement(ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
-        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        LocalVariableTable localVariableTable = getLocalVariableTable();
         if (stmt instanceof Swc4jAstVarDecl varDecl) {
             analyzeVarDecl(varDecl);
         } else if (stmt instanceof Swc4jAstReturnStmt returnStmt) {
@@ -110,40 +150,37 @@ public final class VariableAnalyzer {
         } else if (stmt instanceof Swc4jAstUsingDecl usingDecl) {
             for (Swc4jAstVarDeclarator declarator : usingDecl.getDecls()) {
                 if (declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent) {
-                    if (localVariableTable.enterDeclaration(bindingIdent) == null) {
-                        declareVariable(bindingIdent,
-                                compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit()), false);
-                    }
+                    declareVariable(bindingIdent, declarator, Swc4jAstVarDeclKind.Const);
                 }
             }
         } else if (stmt instanceof Swc4jAstForStmt forStmt) {
+            // The variables of a loop head are only visible in the loop
             localVariableTable.enterScope();
             if (forStmt.getInit().isPresent() && forStmt.getInit().get() instanceof Swc4jAstVarDecl varDecl) {
                 analyzeVarDecl(varDecl);
             }
-            analyzeStatement(forStmt.getBody());
+            analyzeStatements(List.of(forStmt.getBody()));
             localVariableTable.exitScope();
         } else if (stmt instanceof Swc4jAstForInStmt forInStmt) {
-            // The type of the loop variable depends on the iterable, so the loop declares it
-            analyzeStatements(List.of(forInStmt.getBody()));
+            analyzeIteration(forInStmt.getLeft(), new GenericTypeInfo.ElementType(
+                    ConstantJavaType.LJAVA_LANG_STRING, null), forInStmt.getBody());
         } else if (stmt instanceof Swc4jAstForOfStmt forOfStmt) {
-            analyzeStatements(List.of(forOfStmt.getBody()));
+            analyzeIteration(forOfStmt.getLeft(),
+                    IterationUtils.getElementType(compiler, forOfStmt), forOfStmt.getBody());
         } else if (stmt instanceof Swc4jAstIfStmt ifStmt) {
-            analyzeStatement(ifStmt.getCons());
+            analyzeStatements(List.of(ifStmt.getCons()));
             if (ifStmt.getAlt().isPresent()) {
-                analyzeStatement(ifStmt.getAlt().get());
+                analyzeStatements(List.of(ifStmt.getAlt().get()));
             }
         } else if (stmt instanceof Swc4jAstWhileStmt whileStmt) {
-            analyzeStatement(whileStmt.getBody());
+            analyzeStatements(List.of(whileStmt.getBody()));
         } else if (stmt instanceof Swc4jAstDoWhileStmt doWhileStmt) {
-            analyzeStatement(doWhileStmt.getBody());
+            analyzeStatements(List.of(doWhileStmt.getBody()));
         } else if (stmt instanceof Swc4jAstLabeledStmt labeledStmt) {
             analyzeStatement(labeledStmt.getBody());
         } else if (stmt instanceof Swc4jAstSwitchStmt switchStmt) {
-            // All cases are one scope
-            List<ISwc4jAstStmt> stmts = new ArrayList<>();
-            switchStmt.getCases().forEach(switchCase -> stmts.addAll(switchCase.getCons()));
-            analyzeStatements(stmts);
+            analyzeStatements(switchStmt.getCases().stream().flatMap(
+                    switchCase -> switchCase.getCons().stream()).toList());
         } else if (stmt instanceof Swc4jAstBlockStmt blockStmt) {
             analyzeStatements(blockStmt.getStmts());
         } else if (stmt instanceof Swc4jAstTryStmt tryStmt) {
@@ -151,14 +188,10 @@ public final class VariableAnalyzer {
             if (tryStmt.getHandler().isPresent()) {
                 Swc4jAstCatchClause catchClause = tryStmt.getHandler().get();
                 localVariableTable.enterScope();
-                if (catchClause.getParam().isPresent()
-                        && catchClause.getParam().get() instanceof Swc4jAstBindingIdent bindingIdent) {
-                    String type = bindingIdent.getTypeAnn().isPresent()
-                            ? compiler.getTypeResolver().mapTsTypeToDescriptor(bindingIdent.getTypeAnn().get().getTypeAnn())
-                            : ConstantJavaType.LJAVA_LANG_THROWABLE;
-                    if (localVariableTable.enterDeclaration(bindingIdent) == null) {
-                        declareVariable(bindingIdent, type, true);
-                    }
+                if (catchClause.getParam().isPresent()) {
+                    ISwc4jAstPat pat = catchClause.getParam().get();
+                    PatternExtractionUtils.declare(compiler, pat,
+                            new GenericTypeInfo.ElementType(getCatchType(pat), null), Swc4jAstVarDeclKind.Let);
                 }
                 analyzeStatements(catchClause.getBody().getStmts());
                 localVariableTable.exitScope();
@@ -169,8 +202,11 @@ public final class VariableAnalyzer {
         }
     }
 
+    /**
+     * Analyze statements that have a scope of their own.
+     */
     private void analyzeStatements(List<ISwc4jAstStmt> stmts) throws Swc4jByteCodeCompilerException {
-        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        LocalVariableTable localVariableTable = getLocalVariableTable();
         localVariableTable.enterScope();
         try {
             for (ISwc4jAstStmt stmt : stmts) {
@@ -182,82 +218,159 @@ public final class VariableAnalyzer {
     }
 
     private void analyzeVarDecl(Swc4jAstVarDecl varDecl) throws Swc4jByteCodeCompilerException {
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        // let and var are mutable, const is not
-        boolean isMutable = varDecl.getKind() != Swc4jAstVarDeclKind.Const;
         for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
             if (declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent) {
-                if (context.getLocalVariableTable().enterDeclaration(bindingIdent) != null) {
-                    continue; // The declaration is analyzed already
-                }
-                String varName = bindingIdent.getId().getSym();
-                if (varDecl.getKind() == Swc4jAstVarDeclKind.Var
-                        && context.getLocalVariableTable().enterFunctionDeclaration(bindingIdent, null, varName) != null) {
-                    // The function has one variable for all of its var declarations with the name
-                    continue;
-                }
-                String varType = compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit());
-                LocalVariable localVariable = declareVariable(bindingIdent, varType, isMutable);
-                if (varDecl.getKind() == Swc4jAstVarDeclKind.Var) {
-                    context.getLocalVariableTable().enterFunctionDeclaration(bindingIdent, localVariable, varName);
-                }
-                GenericTypeInfo genericTypeInfo = compiler.getTypeResolver().extractGenericTypeInfo(bindingIdent);
-                if (genericTypeInfo != null) {
-                    context.getGenericTypeInfoMap().put(varName, genericTypeInfo);
-                }
-                if (declarator.getInit().isPresent() && ConstantJavaType.LJAVA_UTIL_ARRAYLIST.equals(varType)
-                        && AstUtils.stripParentheses(declarator.getInit().get()) instanceof Swc4jAstArrayLit arrayLit) {
-                    context.getArrayElementTypes().put(varName, compiler.getTypeResolver().inferArrayElementType(arrayLit));
-                }
+                declareVariable(bindingIdent, declarator, varDecl.getKind());
+            } else if (declarator.getInit().isPresent()) {
+                TypeResolver typeResolver = compiler.getTypeResolver();
+                String type = typeResolver.inferTypeFromExpr(declarator.getInit().get());
+                PatternExtractionUtils.declare(compiler, declarator.getName(), new GenericTypeInfo.ElementType(
+                                type == null ? ConstantJavaType.LJAVA_LANG_OBJECT : type,
+                                typeResolver.inferGenericTypeInfo(declarator.getInit().get())),
+                        varDecl.getKind());
             }
         }
     }
 
     /**
-     * Analyzes all variable declarations in a function body.
+     * Analyzes the variable declarations in the body of a function or in a static block. The variables are declared
+     * in the current scope.
      *
-     * @param functionBody the function body to analyze
-     * @throws Swc4jByteCodeCompilerException if analysis fails
+     * @param stmts the statements
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public void analyzeVariableDeclarations(Swc4jAstFunctionBody functionBody) throws Swc4jByteCodeCompilerException {
-        analyzeFunctionBody(functionBody, null);
+    public void analyzeVariableDeclarations(List<ISwc4jAstStmt> stmts) throws Swc4jByteCodeCompilerException {
+        analyzeVariableDeclarations(stmts, null);
+    }
+
+    private void analyzeVariableDeclarations(List<ISwc4jAstStmt> stmts, List<String> functionReturnTypes)
+            throws Swc4jByteCodeCompilerException {
+        List<String> outerReturnTypes = returnTypes;
+        returnTypes = functionReturnTypes;
+        try {
+            for (ISwc4jAstStmt stmt : stmts) {
+                analyzeStatement(stmt);
+            }
+        } finally {
+            returnTypes = outerReturnTypes;
+        }
+    }
+
+    private LocalVariable declareParameter(Swc4jAstBindingIdent bindingIdent, String type)
+            throws Swc4jByteCodeCompilerException {
+        return getLocalVariableTable().declareVariable(bindingIdent, bindingIdent.getId().getSym(), type, true,
+                getContext().isSharedDeclaration(bindingIdent), new LocalVariable.Details(
+                        compiler.getTypeResolver().extractGenericTypeInfo(bindingIdent.getTypeAnn()), null));
     }
 
     /**
-     * Analyzes all variable declarations in a static block, which has a scope of its own.
+     * Declare the names of a destructured parameter.
      *
-     * @param blockStmt the static block to analyze
-     * @throws Swc4jByteCodeCompilerException if analysis fails
+     * @param pat  the parameter
+     * @param type the type descriptor of the parameter
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
      */
-    public void analyzeVariableDeclarations(Swc4jAstBlockStmt blockStmt) throws Swc4jByteCodeCompilerException {
-        analyzeStatements(blockStmt.getStmts());
+    public void declareParameterNames(ISwc4jAstPat pat, String type) throws Swc4jByteCodeCompilerException {
+        ISwc4jAstPat innerPat = getParameterPattern(pat);
+        if (!(innerPat instanceof Swc4jAstBindingIdent)) {
+            PatternExtractionUtils.declare(
+                    compiler, innerPat, new GenericTypeInfo.ElementType(type, null), Swc4jAstVarDeclKind.Let);
+        }
     }
 
     /**
-     * Declare a variable in the current scope.
+     * Declare a variable, unless the analysis has declared it already.
      *
      * @param bindingIdent the declaration
-     * @param type         the descriptor
-     * @param isMutable    true if the variable can be assigned
+     * @param type         the type descriptor
+     * @param details      what is known beyond the type
+     * @param kind         the kind of the declaration
      * @return the variable
      */
-    public LocalVariable declareVariable(Swc4jAstBindingIdent bindingIdent, String type, boolean isMutable) {
-        CompilationContext context = compiler.getMemory().getCompilationContext();
+    public LocalVariable declareVariable(
+            Swc4jAstBindingIdent bindingIdent, String type, LocalVariable.Details details, Swc4jAstVarDeclKind kind) {
+        LocalVariableTable localVariableTable = getLocalVariableTable();
+        LocalVariable localVariable = localVariableTable.enterDeclaration(bindingIdent);
+        if (localVariable != null) {
+            return localVariable;
+        }
         String name = bindingIdent.getId().getSym();
-        return context.getLocalVariableTable().declareVariable(
-                bindingIdent, name, type, isMutable, context.isSharedDeclaration(bindingIdent));
+        if (kind == Swc4jAstVarDeclKind.Var) {
+            // var can declare the same variable several times, e.g. in different loops
+            localVariable = localVariableTable.getVariableInFunctionScope(name);
+            if (localVariable != null) {
+                localVariableTable.redeclareVariable(bindingIdent, localVariable);
+                return localVariable;
+            }
+        }
+        localVariable = localVariableTable.declareVariable(bindingIdent, name, type,
+                kind != Swc4jAstVarDeclKind.Const, getContext().isSharedDeclaration(bindingIdent), details);
+        if (kind == Swc4jAstVarDeclKind.Var) {
+            localVariableTable.hoist(localVariable);
+        }
+        return localVariable;
     }
 
     /**
-     * Infer the types of the values that a function returns. Every value is seen with the variables of its scope.
+     * Declare the variable of a declarator with its annotated type or the type of its initial value, unless the
+     * analysis has declared it already.
      *
-     * @param functionBody the body, whose declarations are analyzed already
-     * @return the types of all return statements: void without a value, or null for a null
-     * @throws Swc4jByteCodeCompilerException if a type is unknown
+     * @param bindingIdent the name in the declarator
+     * @param declarator   the declarator
+     * @param kind         the kind of the declaration
+     * @return the variable
+     * @throws Swc4jByteCodeCompilerException if the type cannot be resolved
+     */
+    public LocalVariable declareVariable(
+            Swc4jAstBindingIdent bindingIdent, Swc4jAstVarDeclarator declarator, Swc4jAstVarDeclKind kind)
+            throws Swc4jByteCodeCompilerException {
+        LocalVariable localVariable = getLocalVariableTable().enterDeclaration(bindingIdent);
+        if (localVariable != null) {
+            return localVariable;
+        }
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        GenericTypeInfo genericTypeInfo = bindingIdent.getTypeAnn().isPresent() || declarator.getInit().isEmpty()
+                ? typeResolver.extractGenericTypeInfo(bindingIdent.getTypeAnn())
+                : typeResolver.inferGenericTypeInfo(declarator.getInit().get());
+        return declareVariable(
+                bindingIdent, typeResolver.extractType(bindingIdent, declarator.getInit()),
+                new LocalVariable.Details(genericTypeInfo,
+                        kind == Swc4jAstVarDeclKind.Const ? declarator.getInit().orElse(null) : null),
+                kind);
+    }
+
+    /**
+     * Get the type that a catch clause handles, which is Throwable for any and unknown.
+     *
+     * @param pat the parameter of the catch clause
+     * @return the type descriptor
+     * @throws Swc4jByteCodeCompilerException if the type cannot be resolved
+     */
+    public String getCatchType(ISwc4jAstPat pat) throws Swc4jByteCodeCompilerException {
+        var typeAnn = compiler.getTypeResolver().getTypeAnn(pat);
+        String type = typeAnn.isEmpty() ? ConstantJavaType.LJAVA_LANG_OBJECT
+                : compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.get().getTypeAnn());
+        return ConstantJavaType.LJAVA_LANG_OBJECT.equals(type) ? ConstantJavaType.LJAVA_LANG_THROWABLE : type;
+    }
+
+    private CompilationContext getContext() {
+        return compiler.getMemory().getCompilationContext();
+    }
+
+    private LocalVariableTable getLocalVariableTable() {
+        return getContext().getLocalVariableTable();
+    }
+
+    /**
+     * Get the types of the values that a function returns, and declare its variables.
+     *
+     * @param functionBody the function body
+     * @return the type descriptors of the return statements, null for the null literal
+     * @throws Swc4jByteCodeCompilerException if the type of an expression cannot be resolved
      */
     public List<String> inferReturnTypes(Swc4jAstFunctionBody functionBody) throws Swc4jByteCodeCompilerException {
         List<String> types = new ArrayList<>();
-        analyzeFunctionBody(functionBody, types);
+        analyzeVariableDeclarations(functionBody.getStmts(), types);
         return types;
     }
 }

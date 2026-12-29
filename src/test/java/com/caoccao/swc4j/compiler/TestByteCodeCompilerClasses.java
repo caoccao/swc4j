@@ -2024,14 +2024,22 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(5);
-        assertNotCompilable(jdkVersion, """
+        Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {
-                  export class Test {
-                    f(): int {
-                      const g = (): int => super.hashCode();
-                      return g()
+                  export class P {
+                    g(): int {
+                      return 2
                     }
                   }
-                }""");
+                  export class Test extends P {
+                    g(): int {
+                      return 3
+                    }
+                    f(): int {
+                      const h = (): int => super.g();
+                      return h()
+                    }
+                  }
+                }""")).isEqualTo(2);
     }
 }

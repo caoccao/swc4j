@@ -19,12 +19,14 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsNonNullExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstOptCall;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
@@ -187,7 +189,12 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
             ClassWriter classWriter,
             ISwc4jAstExpr receiver,
             List<Integer> nullBranches) throws Swc4jByteCodeCompilerException {
-        if (receiver instanceof Swc4jAstOptChainExpr nestedChain) {
+        ISwc4jAstExpr innerReceiver = receiver;
+        while (innerReceiver instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
+            // A non-null assertion does not end the chain, but parentheses do
+            innerReceiver = tsNonNullExpr.getExpr();
+        }
+        if (innerReceiver instanceof Swc4jAstOptChainExpr nestedChain) {
             String type = generateChain(code, classWriter, nestedChain, nullBranches);
             if (TypeConversionUtils.isPrimitiveType(type)) {
                 TypeConversionUtils.boxPrimitiveType(code, classWriter, type, TypeConversionUtils.getWrapperType(type));
@@ -206,22 +213,45 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
     }
 
     /**
-     * Infer the type of an optional chain. The chain can be null, so a primitive becomes its wrapper.
+     * Infer the type of an optional chain together with the types of its elements.
      *
      * @param optChainExpr the optional chain
-     * @return the descriptor
-     * @throws Swc4jByteCodeCompilerException if a type is unknown
+     * @return the types
+     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
      */
-    public String inferType(Swc4jAstOptChainExpr optChainExpr) throws Swc4jByteCodeCompilerException {
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstOptChainExpr optChainExpr)
+            throws Swc4jByteCodeCompilerException {
         String type;
+        GenericTypeInfo genericTypeInfo = null;
         if (optChainExpr.getBase() instanceof Swc4jAstMemberExpr memberExpr) {
             ValueLocation location = ValueLocation.of(compiler, memberExpr);
             type = location == null ? ConstantJavaType.LJAVA_LANG_OBJECT : location.getType();
+            genericTypeInfo = location == null ? null : location.getGenericTypeInfo();
         } else {
-            type = inferCallType(optChainExpr, (Swc4jAstOptCall) optChainExpr.getBase());
+            Swc4jAstOptCall optCall = (Swc4jAstOptCall) optChainExpr.getBase();
+            Swc4jAstMemberExpr memberExpr = getMember(AstUtils.stripParentheses(optCall.getCallee()));
+            if (memberExpr == null) {
+                type = inferCallType(optChainExpr, optCall);
+            } else {
+                GenericTypeInfo.ElementType elementType = compiler.getCallExpressionProcessor().getMemberProcessor()
+                        .inferElementType(optChainExpr, memberExpr, optCall.getArgs());
+                type = elementType.type();
+                genericTypeInfo = elementType.genericTypeInfo();
+            }
         }
-        return ConstantJavaType.ABBR_VOID.equals(type)
-                ? ConstantJavaType.LJAVA_LANG_OBJECT : TypeConversionUtils.getWrapperType(type);
+        return new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_VOID.equals(type)
+                ? ConstantJavaType.LJAVA_LANG_OBJECT : TypeConversionUtils.getWrapperType(type), genericTypeInfo);
+    }
+
+    /**
+     * Infer the type of an optional chain, which can always be null.
+     *
+     * @param optChainExpr the optional chain
+     * @return the type descriptor
+     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
+     */
+    public String inferType(Swc4jAstOptChainExpr optChainExpr) throws Swc4jByteCodeCompilerException {
+        return inferElementType(optChainExpr).type();
     }
 
     private boolean isFunctionField(Swc4jAstMemberExpr memberExpr) throws Swc4jByteCodeCompilerException {

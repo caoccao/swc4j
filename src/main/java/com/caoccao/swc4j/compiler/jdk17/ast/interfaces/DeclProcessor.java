@@ -14,13 +14,11 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.interfaces;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstTsModuleDecl;
+import com.caoccao.swc4j.ast.stmt.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -29,7 +27,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
- * Processes declaration AST nodes (classes, interfaces, enums, modules).
+ * Processes the declarations of a program that become a class of their own (classes, interfaces and enums).
  */
 public final class DeclProcessor extends BaseAstProcessor<ISwc4jAstDecl> {
     /**
@@ -44,13 +42,16 @@ public final class DeclProcessor extends BaseAstProcessor<ISwc4jAstDecl> {
     @Override
     public void generate(CodeBuilder code, ClassWriter classWriter, ISwc4jAstDecl decl, ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         if (decl instanceof Swc4jAstClassDecl classDecl) {
-            compiler.getClassDeclProcessor().generate(code, classWriter, classDecl, returnTypeInfo);
-        } else if (decl instanceof Swc4jAstTsModuleDecl tsModuleDecl) {
-            compiler.getTsModuleDeclProcessor().generate(code, classWriter, tsModuleDecl, returnTypeInfo);
+            compiler.getClassProcessor().generate(code, classWriter, classDecl, returnTypeInfo);
         } else if (decl instanceof Swc4jAstTsEnumDecl tsEnumDecl) {
             compiler.getTsEnumDeclProcessor().generate(code, classWriter, tsEnumDecl, returnTypeInfo);
         } else if (decl instanceof Swc4jAstTsInterfaceDecl tsInterfaceDecl) {
             compiler.getTsInterfaceDeclProcessor().generate(code, classWriter, tsInterfaceDecl, returnTypeInfo);
+        } else if (!(decl instanceof Swc4jAstFnDecl) && !(decl instanceof Swc4jAstVarDecl)
+                && !(decl instanceof Swc4jAstTsTypeAliasDecl)) {
+            // Functions and variables are members of a class per namespace, and a type alias has no code
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), decl,
+                    "Unsupported top-level declaration: " + decl.getType().name());
         }
     }
 }

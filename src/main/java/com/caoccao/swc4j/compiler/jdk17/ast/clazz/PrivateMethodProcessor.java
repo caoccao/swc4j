@@ -18,10 +18,12 @@ package com.caoccao.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstClass;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateMethod;
+import com.caoccao.swc4j.ast.enums.Swc4jAstMethodKind;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ClassCollector;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
@@ -51,7 +53,11 @@ public final class PrivateMethodProcessor extends BaseAstProcessor<Swc4jAstPriva
             return; // An overload signature has no code
         }
         Swc4jAstClass clazz = privateMethod.getParent(Swc4jAstClass.class).orElse(null);
-        String name = ClassCollector.getPrivateMethodName(clazz, privateMethod.getKey().getName());
+        String privateName = privateMethod.getKey().getName();
+        String name = privateMethod.getKind() == Swc4jAstMethodKind.Method
+                ? ClassCollector.getPrivateMethodName(clazz, privateName)
+                : ClassMethodProcessor.getAccessorName(compiler, classWriter,
+                MemberResolver.getPrivateName(privateName), privateMethod.getKind());
         int accessFlags = MemberAccess.PRIVATE.getAccessFlag()
                 | (privateMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0);
         MethodGenerationUtils.generateFunction(compiler, classWriter, privateMethod.getFunction(), accessFlags, name,

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.memory;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
@@ -240,17 +239,12 @@ public final class ScopedFunctionalInterfaceRegistry {
      * @param methodName            SAM method name (e.g., "call")
      * @param paramTypes            list of parameter type descriptors
      * @param returnType            return type descriptor
+     * @param isVarArgs             true if the last parameter is a rest parameter
      */
     public void register(String interfaceInternalName, String methodName,
-                         List<String> paramTypes, String returnType) {
-        StringBuilder descriptor = new StringBuilder("(");
-        for (String paramType : paramTypes) {
-            descriptor.append(paramType);
-        }
-        descriptor.append(")").append(returnType);
-
-        SamMethodInfo info = new SamMethodInfo(methodName, paramTypes, returnType, descriptor.toString());
-        scopeStack.peek().put(interfaceInternalName, info);
+                         List<String> paramTypes, String returnType, boolean isVarArgs) {
+        scopeStack.peek().put(interfaceInternalName, new SamMethodInfo(methodName, List.copyOf(paramTypes), returnType,
+                "(" + String.join("", paramTypes) + ")" + returnType, isVarArgs));
     }
 
     private SamMethodInfo resolveSamMethodInfo(String interfaceInternalName) {
@@ -282,7 +276,8 @@ public final class ScopedFunctionalInterfaceRegistry {
             String returnType = classToDescriptor(samMethod.getReturnType());
             descriptor.append(returnType);
 
-            return new SamMethodInfo(methodName, paramTypes, returnType, descriptor.toString());
+            return new SamMethodInfo(
+                    methodName, paramTypes, returnType, descriptor.toString(), samMethod.isVarArgs());
         } catch (ClassNotFoundException e) {
             return null;
         }
@@ -304,9 +299,10 @@ public final class ScopedFunctionalInterfaceRegistry {
      * @param paramTypes       list of parameter type descriptors
      * @param returnType       return type descriptor
      * @param methodDescriptor full method descriptor
+     * @param isVarArgs        true if the last parameter is a rest parameter
      */
     public record SamMethodInfo(String methodName, List<String> paramTypes, String returnType,
-                                String methodDescriptor) {
+                                String methodDescriptor, boolean isVarArgs) {
     }
 
 }

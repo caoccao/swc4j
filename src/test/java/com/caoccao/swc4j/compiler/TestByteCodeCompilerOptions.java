@@ -137,4 +137,19 @@ public class TestByteCodeCompilerOptions {
         assertThat(containsUtf8(classBytes, "LineNumberTable")).as("Class should contain LineNumberTable attribute").isTrue();
         assertThat(containsUtf8(classBytes, "LocalVariableTable")).as("Class should contain LocalVariableTable attribute").isTrue();
     }
+
+    @Test
+    public void testSourceFileName() throws Exception {
+        String code = "export function f(): int { return 1 }";
+        ByteCodeCompiler compiler = ByteCodeCompiler.of(
+                ByteCodeCompilerOptions.builder().debug(true).sourceFileName("main.ts").build());
+        compiler.compile(code);
+        byte[] classBytes = compiler.getMemory().getByteCodeMap().get("$");
+        assertThat(containsUtf8(classBytes, "SourceFile")).isTrue();
+        assertThat(containsUtf8(classBytes, "main.ts")).isTrue();
+        // The attribute is a part of the debug information
+        compiler = ByteCodeCompiler.of(ByteCodeCompilerOptions.builder().sourceFileName("main.ts").build());
+        compiler.compile(code);
+        assertThat(containsUtf8(compiler.getMemory().getByteCodeMap().get("$"), "SourceFile")).isFalse();
+    }
 }

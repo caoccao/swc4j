@@ -77,7 +77,7 @@ public class TestCompileAstTsTypeCoverage extends BaseTestCompileSuite {
                 List.of("litDouble", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstNumber.create(7.5))), "D"),
                 List.of("litBool", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstBool.create(true))), "Z"),
                 List.of("litString", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstStr.create("x"))), "Ljava/lang/String;"),
-                List.of("litBigInt", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstBigInt.create("123n"))), "J"),
+                List.of("litBigInt", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstBigInt.create("123n"))), "Ljava/math/BigInteger;"),
                 List.of("litTemplate", resolver.mapTsTypeToDescriptor(Swc4jAstTsLitType.create(Swc4jAstTsTplLitType.create(List.of(keyword(Swc4jAstTsKeywordTypeKind.TsStringKeyword))))), "Ljava/lang/String;"),
                 List.of("typePredicate", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypePredicate.create(Swc4jAstIdent.create("value"))), "Z"),
                 List.of("typeOperatorReadonly", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypeOperator.create(Swc4jAstTsTypeOperatorOp.ReadOnly, typeRef("int"))), "I"),
@@ -110,13 +110,17 @@ public class TestCompileAstTsTypeCoverage extends BaseTestCompileSuite {
                 List.of("importTypeSimple", resolver.mapTsTypeToDescriptor(importStringType), "Ljava/lang/String;"),
                 List.of("importTypeWithoutQualifier", resolver.mapTsTypeToDescriptor(importWithoutQualifier), "Ljava/lang/Object;"),
                 List.of("typeQueryImportType", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypeQuery.create(importStringType)), "Ljava/lang/String;"),
-                List.of("typeQueryQualifiedEntity", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypeQuery.create(javaLangString)), "Ljava/lang/String;"),
-                List.of("typeQueryUnknownEntity", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypeQuery.create(Swc4jAstIdent.create("localValue"))), "Ljava/lang/Object;")
+                List.of("typeQueryQualifiedEntity", resolver.mapTsTypeToDescriptor(Swc4jAstTsTypeQuery.create(javaLangString)), "Ljava/lang/String;")
         );
 
         for (List<String> entry : cases) {
             assertThat(entry.get(1)).as(entry.get(0)).isEqualTo(entry.get(2));
         }
+
+        assertThatThrownBy(() -> resolver.mapTsTypeToDescriptor(
+                Swc4jAstTsTypeQuery.create(Swc4jAstIdent.create("localValue"))))
+                .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                .hasMessageContaining("Unresolved type: 'localValue'");
     }
 
     @ParameterizedTest

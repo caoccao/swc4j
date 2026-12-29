@@ -19,16 +19,12 @@ package com.caoccao.swc4j.compiler;
 import com.caoccao.swc4j.Swc4j;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstProgram;
 import com.caoccao.swc4j.compiler.jdk17.*;
-import com.caoccao.swc4j.compiler.jdk17.ast.clazz.ClassDeclProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.clazz.ClassMethodProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.clazz.ClassProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.clazz.PrivateMethodProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.expr.*;
 import com.caoccao.swc4j.compiler.jdk17.ast.expr.lit.*;
 import com.caoccao.swc4j.compiler.jdk17.ast.interfaces.DeclProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.interfaces.ModuleItemProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.interfaces.StmtProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.module.ExportDeclProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.module.ImportDeclProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.stmt.*;
 import com.caoccao.swc4j.compiler.jdk17.ast.ts.*;
@@ -82,10 +78,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     protected final ClassCollector classCollector;
     /**
-     * Processor for class declarations.
-     */
-    protected final ClassDeclProcessor classDeclProcessor;
-    /**
      * Processor for class expressions.
      */
     protected final ClassExpressionProcessor classExpressionProcessor;
@@ -118,10 +110,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     protected final EnumCollector enumCollector;
     /**
-     * Processor for export declarations.
-     */
-    protected final ExportDeclProcessor exportDeclProcessor;
-    /**
      * Processor for general expressions.
      */
     protected final ExpressionProcessor expressionProcessor;
@@ -141,6 +129,10 @@ public sealed abstract class ByteCodeCompiler permits
      * Processor for function declarations.
      */
     protected final FunctionDeclarationProcessor functionDeclarationProcessor;
+    /**
+     * Processor for function declarations.
+     */
+    protected final FunctionTypeResolver functionTypeResolver;
     /**
      * Processor for function expressions.
      */
@@ -173,10 +165,6 @@ public sealed abstract class ByteCodeCompiler permits
      * Memory manager for compilation state.
      */
     protected final ByteCodeCompilerMemory memory;
-    /**
-     * Processor for module items.
-     */
-    protected final ModuleItemProcessor moduleItemProcessor;
     /**
      * Processor for new expressions.
      */
@@ -225,10 +213,6 @@ public sealed abstract class ByteCodeCompiler permits
      * Processor for general statements.
      */
     protected final StatementProcessor statementProcessor;
-    /**
-     * Processor for statement nodes.
-     */
-    protected final StmtProcessor stmtProcessor;
     /**
      * Processor for string literal expressions.
      */
@@ -286,10 +270,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     protected final TsInterfaceDeclProcessor tsInterfaceDeclProcessor;
     /**
-     * Processor for TypeScript module declarations.
-     */
-    protected final TsModuleDeclProcessor tsModuleDeclProcessor;
-    /**
      * The Ts non null expression processor.
      */
     protected final TsNonNullExpressionProcessor tsNonNullExpressionProcessor;
@@ -346,7 +326,7 @@ public sealed abstract class ByteCodeCompiler permits
         memory = new ByteCodeCompilerMemory(
                 new ClassResolver(options.optionalParentClassLoader().orElse(getClass().getClassLoader())));
         // Inject type aliases from options into the global scope
-        memory.getScopedTypeAliasRegistry().getGlobalScope().putAll(options.typeAliasMap());
+        memory.getScopedTypeAliasRegistry().getGlobalAliases().putAll(options.typeAliasMap());
         // Initialize JSON provider. Absent provider resets to default.
         // The provider is process-wide because generated code reads it from a static field at run
         // time, so the compiler constructed last decides the provider of every generated class.
@@ -364,7 +344,6 @@ public sealed abstract class ByteCodeCompiler permits
         breakStatementProcessor = new BreakStatementProcessor(this);
         callExpressionProcessor = new CallExpressionProcessor(this);
         classCollector = new ClassCollector(this);
-        classDeclProcessor = new ClassDeclProcessor(this);
         classExpressionProcessor = new ClassExpressionProcessor(this);
         classMethodProcessor = new ClassMethodProcessor(this);
         classProcessor = new ClassProcessor(this);
@@ -373,12 +352,12 @@ public sealed abstract class ByteCodeCompiler permits
         declProcessor = new DeclProcessor(this);
         doWhileStatementProcessor = new DoWhileStatementProcessor(this);
         enumCollector = new EnumCollector(this);
-        exportDeclProcessor = new ExportDeclProcessor(this);
         expressionProcessor = new ExpressionProcessor(this);
         forInStatementProcessor = new ForInStatementProcessor(this);
         forOfStatementProcessor = new ForOfStatementProcessor(this);
         forStatementProcessor = new ForStatementProcessor(this);
         functionDeclarationProcessor = new FunctionDeclarationProcessor(this);
+        functionTypeResolver = new FunctionTypeResolver(this);
         functionExpressionProcessor = new FunctionExpressionProcessor(this);
         identifierProcessor = new IdentifierProcessor(this);
         ifStatementProcessor = new IfStatementProcessor(this);
@@ -386,7 +365,6 @@ public sealed abstract class ByteCodeCompiler permits
         labeledStatementProcessor = new LabeledStatementProcessor(this);
         memberExpressionProcessor = new MemberExpressionProcessor(this);
         memberResolver = new MemberResolver(this);
-        moduleItemProcessor = new ModuleItemProcessor(this);
         newExpressionProcessor = new NewExpressionProcessor(this);
         nullLiteralProcessor = new NullLiteralProcessor(this);
         numberLiteralProcessor = new NumberLiteralProcessor(this);
@@ -397,7 +375,6 @@ public sealed abstract class ByteCodeCompiler permits
         regexLiteralProcessor = new RegexLiteralProcessor(this);
         seqExpressionProcessor = new SeqExpressionProcessor(this);
         statementProcessor = new StatementProcessor(this);
-        stmtProcessor = new StmtProcessor(this);
         stringLiteralProcessor = new StringLiteralProcessor(this);
         switchStatementProcessor = new SwitchStatementProcessor(this);
         taggedTemplateLiteralProcessor = new TaggedTemplateLiteralProcessor(this);
@@ -411,7 +388,6 @@ public sealed abstract class ByteCodeCompiler permits
         tsInstantiationExpressionProcessor = new TsInstantiationExpressionProcessor(this);
         tsInterfaceCollector = new TsInterfaceCollector(this);
         tsInterfaceDeclProcessor = new TsInterfaceDeclProcessor(this);
-        tsModuleDeclProcessor = new TsModuleDeclProcessor(this);
         tsNonNullExpressionProcessor = new TsNonNullExpressionProcessor(this);
         tsSatisfiesExpressionProcessor = new TsSatisfiesExpressionProcessor(this);
         tsTypeAssertionExpressionProcessor = new TsTypeAssertionExpressionProcessor(this);
@@ -546,15 +522,6 @@ public sealed abstract class ByteCodeCompiler permits
     }
 
     /**
-     * Gets the class declaration processor.
-     *
-     * @return the class declaration processor
-     */
-    public ClassDeclProcessor getClassDeclProcessor() {
-        return classDeclProcessor;
-    }
-
-    /**
      * Gets class expression processor.
      *
      * @return the class expression processor
@@ -627,15 +594,6 @@ public sealed abstract class ByteCodeCompiler permits
     }
 
     /**
-     * Gets the export declaration processor.
-     *
-     * @return the export declaration processor
-     */
-    public ExportDeclProcessor getExportDeclProcessor() {
-        return exportDeclProcessor;
-    }
-
-    /**
      * Gets the expression processor.
      *
      * @return the expression processor
@@ -687,6 +645,15 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public FunctionExpressionProcessor getFunctionExpressionProcessor() {
         return functionExpressionProcessor;
+    }
+
+    /**
+     * Gets the function type resolver.
+     *
+     * @return the function type resolver
+     */
+    public FunctionTypeResolver getFunctionTypeResolver() {
+        return functionTypeResolver;
     }
 
     /**
@@ -750,15 +717,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public ByteCodeCompilerMemory getMemory() {
         return memory;
-    }
-
-    /**
-     * Gets the module item processor.
-     *
-     * @return the module item processor
-     */
-    public ModuleItemProcessor getModuleItemProcessor() {
-        return moduleItemProcessor;
     }
 
     /**
@@ -858,15 +816,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public StatementProcessor getStatementProcessor() {
         return statementProcessor;
-    }
-
-    /**
-     * Gets the statement node processor.
-     *
-     * @return the statement node processor
-     */
-    public StmtProcessor getStmtProcessor() {
-        return stmtProcessor;
     }
 
     /**
@@ -984,15 +933,6 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public TsInterfaceDeclProcessor getTsInterfaceDeclProcessor() {
         return tsInterfaceDeclProcessor;
-    }
-
-    /**
-     * Gets the TypeScript module declaration processor.
-     *
-     * @return the TypeScript module declaration processor
-     */
-    public TsModuleDeclProcessor getTsModuleDeclProcessor() {
-        return tsModuleDeclProcessor;
     }
 
     /**

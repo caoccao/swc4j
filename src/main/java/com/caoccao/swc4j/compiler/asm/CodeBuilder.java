@@ -33,6 +33,11 @@ public class CodeBuilder {
     private final ByteList code = new ByteList(4096);
     private final List<ClassWriter.ExceptionTableEntry> exceptionTable = new ArrayList<>();
     private final List<ClassWriter.LineNumberEntry> lineNumbers = new ArrayList<>(1024);
+    private final List<ClassWriter.LocalVariableEntry> localVariables = new ArrayList<>();
+    /**
+     * The offsets behind the first store to each slot since the last variable in the slot ended.
+     */
+    private final Map<Integer, Integer> storeOffsets = new HashMap<>();
     /**
      * Offsets of branches that do not fit into the two bytes of the instruction, by the position of these
      * two bytes. {@link CodeLayout} replaces such a branch with a longer one.
@@ -167,6 +172,7 @@ public class CodeBuilder {
             // astore_3
             default -> emitLocalVariableInstruction(0x3A, index); // astore
         }
+        storeOffsets.putIfAbsent(index, code.size());
         return this;
     }
 
@@ -198,6 +204,15 @@ public class CodeBuilder {
     public CodeBuilder bastore() {
         code.add((byte) (0x54)); // bastore
         return this;
+    }
+
+    /**
+     * Start a constructor. The object is not initialized before another constructor is called.
+     *
+     * @param className the internal class name
+     */
+    public void beginConstructor(String className) {
+        operandTracker.setUninitializedThis(className);
     }
 
     /**
@@ -246,7 +261,8 @@ public class CodeBuilder {
             int maxLocals,
             ClassWriter.ConstantPool constantPool,
             ClassHierarchy classHierarchy) {
-        CodeLayout.Result layout = new CodeLayout(code, farOffsets, exceptionTable, constantPool).layOut(lineNumbers);
+        CodeLayout.Result layout = new CodeLayout(code, farOffsets, exceptionTable, constantPool)
+                .layOut(lineNumbers, localVariables);
         Frame initialFrame = StackMapProcessor.createInitialFrame(isStatic, className, methodName, descriptor);
         StackMapProcessor stackMapProcessor = new StackMapProcessor(
                 layout.code(), initialFrame, layout.exceptionTable(), constantPool, classHierarchy);
@@ -256,7 +272,8 @@ public class CodeBuilder {
                 Math.max(maxLocals, stackMapProcessor.getMaxLocals()),
                 stackMapProcessor.getStackMapTable(),
                 layout.exceptionTable(),
-                layout.lineNumbers());
+                layout.lineNumbers(),
+                layout.localVariables());
     }
 
     /**
@@ -487,6 +504,7 @@ public class CodeBuilder {
             case 3 -> code.add((byte) (0x4A)); // dstore_3
             default -> emitLocalVariableInstruction(0x39, index); // dstore
         }
+        storeOffsets.putIfAbsent(index, code.size());
         return this;
     }
 
@@ -575,6 +593,23 @@ public class CodeBuilder {
         }
         code.add((byte) (opcode));
         code.add((byte) (index));
+    }
+
+    /**
+     * End the debug information of a variable. It starts at the first value that the variable got since the last
+     * call.
+     *
+     * @param name        the name of the variable
+     * @param descriptor  the type descriptor
+     * @param index       the slot of the variable
+     * @param isParameter true if the variable has a value when the method starts
+     */
+    public void endLocalVariable(String name, String descriptor, int index, boolean isParameter) {
+        Integer startPc = isParameter ? Integer.valueOf(0) : storeOffsets.remove(index);
+        if (startPc != null && startPc < code.size()) {
+            localVariables.add(new ClassWriter.LocalVariableEntry(
+                    startPc, code.size() - startPc, name, descriptor, index));
+        }
     }
 
     /**
@@ -765,6 +800,7 @@ public class CodeBuilder {
             // fstore_3
             default -> emitLocalVariableInstruction(0x38, index); // fstore
         }
+        storeOffsets.putIfAbsent(index, code.size());
         return this;
     }
 
@@ -803,6 +839,15 @@ public class CodeBuilder {
      */
     public int getStackDepth() {
         return operandTracker.getStack().size();
+    }
+
+    /**
+     * Get what is known about this at the current position of a constructor.
+     *
+     * @return the state, which is always initialized in other methods
+     */
+    public ThisState getThisState() {
+        return operandTracker == null ? ThisState.INITIALIZED : operandTracker.getThisState();
     }
 
     /**
@@ -852,19 +897,6 @@ public class CodeBuilder {
     public CodeBuilder gotoLabel(int offset) {
         code.add((byte) (0xA7)); // goto
         writeBranchOffset(offset);
-        return this;
-    }
-
-    /**
-     * Unconditional jump to target offset (goto).
-     *
-     * @param targetOffset the absolute target offset
-     * @return this CodeBuilder
-     */
-    public CodeBuilder goto_(int targetOffset) {
-        int gotoOffset = getOffset(); // save offset before adding opcode
-        code.add((byte) (0xA7)); // goto
-        writeBranchOffset(targetOffset - gotoOffset); // calculate offset from goto opcode position
         return this;
     }
 
@@ -1435,6 +1467,7 @@ public class CodeBuilder {
             // istore_3
             default -> emitLocalVariableInstruction(0x36, index); // istore
         }
+        storeOffsets.putIfAbsent(index, code.size());
         return this;
     }
 
@@ -1732,6 +1765,7 @@ public class CodeBuilder {
             // lstore_3
             default -> emitLocalVariableInstruction(0x37, index); // lstore
         }
+        storeOffsets.putIfAbsent(index, code.size());
         return this;
     }
 
@@ -1944,6 +1978,11 @@ public class CodeBuilder {
     public void setLineNumber(int lineNumber) {
         if (lineNumber != currentLine && lineNumber > 0) {
             currentLine = lineNumber;
+            int lastIndex = lineNumbers.size() - 1;
+            if (lastIndex >= 0 && lineNumbers.get(lastIndex).startPc() == getCurrentOffset()) {
+                // No instruction belongs to the last line
+                lineNumbers.remove(lastIndex);
+            }
             lineNumbers.add(new ClassWriter.LineNumberEntry(getCurrentOffset(), lineNumber));
         }
     }
@@ -2010,5 +2049,23 @@ public class CodeBuilder {
         while (code.size() % 4 != 0) {
             code.add((byte) 0);
         }
+    }
+
+    /**
+     * What is known about this in a constructor.
+     */
+    public enum ThisState {
+        /**
+         * Another constructor is called on all paths to the current position.
+         */
+        INITIALIZED,
+        /**
+         * No other constructor is called yet.
+         */
+        UNINITIALIZED,
+        /**
+         * Another constructor is called on some paths only.
+         */
+        UNKNOWN
     }
 }

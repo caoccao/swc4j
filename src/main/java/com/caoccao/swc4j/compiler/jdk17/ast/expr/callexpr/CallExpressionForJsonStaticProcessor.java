@@ -24,10 +24,15 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.expr.ExpressionProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Processes call expressions for JSON static methods (JSON.stringify, JSON.parse).
@@ -42,33 +47,23 @@ public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor
         super(compiler);
     }
 
-    private void discardExpressionValue(CodeBuilder code, ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
-        String exprType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-        if (ConstantJavaType.ABBR_VOID.equals(exprType)) {
-            return;
-        }
-        if (ConstantJavaType.ABBR_LONG.equals(exprType) || ConstantJavaType.ABBR_DOUBLE.equals(exprType)) {
-            code.pop2();
-        } else {
-            code.pop();
+    private void checkArguments(Swc4jAstCallExpr callExpr, String methodName) throws Swc4jByteCodeCompilerException {
+        for (Swc4jAstExprOrSpread arg : callExpr.getArgs()) {
+            if (arg.getSpread().isPresent()) {
+                throw new Swc4jByteCodeCompilerException(
+                        getSourceCode(), arg, "Spread arguments not supported for " + methodName);
+            }
         }
     }
 
-    private void evaluateAndDiscardExtraArgs(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstCallExpr callExpr,
-            int startIndex,
-            String methodName) throws Swc4jByteCodeCompilerException {
-        var args = callExpr.getArgs();
-        for (int i = startIndex; i < args.size(); i++) {
-            var extraArg = args.get(i);
-            if (extraArg.getSpread().isPresent()) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), extraArg, "Spread arguments not supported for " + methodName);
-            }
-            ISwc4jAstExpr extraExpr = extraArg.getExpr();
-            compiler.getExpressionProcessor().generate(code, classWriter, extraExpr, null);
-            discardExpressionValue(code, extraExpr);
+    /**
+     * Evaluate the arguments that the method does not use.
+     */
+    private void discardArguments(
+            CodeBuilder code, ClassWriter classWriter, Swc4jAstCallExpr callExpr, int startIndex)
+            throws Swc4jByteCodeCompilerException {
+        for (int i = startIndex; i < callExpr.getArgs().size(); i++) {
+            compiler.getExpressionProcessor().generateDiscarded(code, classWriter, callExpr.getArgs().get(i).getExpr());
         }
     }
 
@@ -100,125 +95,55 @@ public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        var args = callExpr.getArgs();
-        if (args.isEmpty()) {
+        checkArguments(callExpr, "JSON.parse");
+        if (callExpr.getArgs().isEmpty()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "JSON.parse() requires at least one argument");
         }
-        var arg = args.get(0);
-        if (arg.getSpread().isPresent()) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported for JSON.parse");
+        ISwc4jAstExpr expr = callExpr.getArgs().get(0).getExpr();
+        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+        if (!ConstantJavaType.LJAVA_LANG_STRING.equals(type)) {
+            StringApiUtils.convertToString(code, classWriter, type);
         }
-        compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-
-        // Ensure the first argument is a String on the stack.
-        String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-        if (!ConstantJavaType.LJAVA_LANG_STRING.equals(argType)) {
-            if (argType != null && TypeConversionUtils.isPrimitiveType(argType)) {
-                TypeConversionUtils.boxPrimitiveType(code, classWriter, argType, TypeConversionUtils.getWrapperType(argType));
-            }
-            var cp = classWriter.getConstantPool();
-            int valueOfRef = cp.addMethodRef(
-                    ConstantJavaType.JAVA_LANG_STRING,
-                    ConstantJavaMethod.METHOD_VALUE_OF,
-                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
-            code.invokestatic(valueOfRef);
-        }
-
-        // Evaluate and discard extra arguments, preserving side effects.
-        evaluateAndDiscardExtraArgs(code, classWriter, callExpr, 1, "JSON.parse");
-
-        var cp = classWriter.getConstantPool();
-        int parseMethod = cp.addMethodRef(
+        discardArguments(code, classWriter, callExpr, 1);
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_UTILS_JSON_JSON_UTILS,
                 ConstantJavaMethod.METHOD_PARSE,
-                ConstantJavaDescriptor.LJAVA_LANG_STRING__LJAVA_LANG_OBJECT);
-        code.invokestatic(parseMethod);
+                ConstantJavaDescriptor.LJAVA_LANG_STRING__LJAVA_LANG_OBJECT));
     }
 
     private void generateStringify(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+        checkArguments(callExpr, "JSON.stringify");
         var cp = classWriter.getConstantPool();
-        var args = callExpr.getArgs();
-
+        List<Swc4jAstExprOrSpread> args = callExpr.getArgs();
         if (args.isEmpty()) {
-            // 0 args: return "undefined"
-            int strIndex = cp.addString("undefined");
-            code.ldc(strIndex);
+            code.ldc(cp.addString("undefined"));
             return;
         }
-
-        if (args.size() == 1) {
-            // 1 arg: stringify(Object)
-            var arg = args.get(0);
-            if (arg.getSpread().isPresent()) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported for JSON.stringify");
+        ExpressionProcessor expressionProcessor = compiler.getExpressionProcessor();
+        String objectType = ConstantJavaType.LJAVA_LANG_OBJECT;
+        expressionProcessor.generateValue(code, classWriter, args.get(0).getExpr(), objectType);
+        String descriptor = ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING;
+        if (args.size() > 1) {
+            descriptor = ConstantJavaDescriptor.LJAVA_LANG_OBJECT_LJAVA_LANG_OBJECT_LJAVA_LANG_OBJECT__LJAVA_LANG_STRING;
+            // The second argument is a function or a list of keys
+            ISwc4jAstExpr replacerExpr = args.get(1).getExpr();
+            Argument replacer = CallUtils.inferArgument(compiler, replacerExpr);
+            boolean isFunction = Argument.TYPE_FUNCTION.equals(replacer.type())
+                    || compiler.getMemory().getScopedFunctionalInterfaceRegistry().getReturnType(replacer.type()) != null;
+            expressionProcessor.generateValue(code, classWriter, replacerExpr,
+                    isFunction ? ConstantJavaType.LJAVA_UTIL_FUNCTION_BI_FUNCTION : objectType);
+            if (args.size() > 2) {
+                expressionProcessor.generateValue(code, classWriter, args.get(2).getExpr(), objectType);
+            } else {
+                code.aconst_null();
             }
-            compiler.getExpressionProcessor().generate(code, classWriter, arg.getExpr(), null);
-            String argType = compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr());
-            if (argType != null && TypeConversionUtils.isPrimitiveType(argType)) {
-                TypeConversionUtils.boxPrimitiveType(code, classWriter, argType, TypeConversionUtils.getWrapperType(argType));
-            }
-            int stringifyMethod = cp.addMethodRef(
-                    ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_UTILS_JSON_JSON_UTILS,
-                    ConstantJavaMethod.METHOD_STRINGIFY,
-                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
-            code.invokestatic(stringifyMethod);
-            return;
+            discardArguments(code, classWriter, callExpr, 3);
         }
-
-        // 2+ args: stringify(Object, Object, Object)
-        // Evaluate value
-        var valueArg = args.get(0);
-        if (valueArg.getSpread().isPresent()) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), valueArg, "Spread arguments not supported for JSON.stringify");
-        }
-        compiler.getExpressionProcessor().generate(code, classWriter, valueArg.getExpr(), null);
-        String valueType = compiler.getTypeResolver().inferTypeFromExpr(valueArg.getExpr());
-        if (valueType != null && TypeConversionUtils.isPrimitiveType(valueType)) {
-            TypeConversionUtils.boxPrimitiveType(code, classWriter, valueType, TypeConversionUtils.getWrapperType(valueType));
-        }
-
-        // Evaluate replacer
-        var replacerArg = args.get(1);
-        if (replacerArg.getSpread().isPresent()) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), replacerArg, "Spread arguments not supported for JSON.stringify");
-        }
-        ISwc4jAstExpr replacerExpr = replacerArg.getExpr();
-        ReturnTypeInfo replacerTargetType = null;
-        if (replacerExpr instanceof Swc4jAstArrowExpr || replacerExpr instanceof Swc4jAstFnExpr) {
-            replacerTargetType = ReturnTypeInfo.of(getSourceCode(), replacerArg, ConstantJavaType.LJAVA_UTIL_FUNCTION_BI_FUNCTION);
-        }
-        compiler.getExpressionProcessor().generate(code, classWriter, replacerExpr, replacerTargetType);
-        String replacerType = compiler.getTypeResolver().inferTypeFromExpr(replacerExpr);
-        if (replacerType != null && TypeConversionUtils.isPrimitiveType(replacerType)) {
-            TypeConversionUtils.boxPrimitiveType(code, classWriter, replacerType, TypeConversionUtils.getWrapperType(replacerType));
-        }
-
-        // Evaluate space (or push null if only 2 args)
-        if (args.size() >= 3) {
-            var spaceArg = args.get(2);
-            if (spaceArg.getSpread().isPresent()) {
-                throw new Swc4jByteCodeCompilerException(getSourceCode(), spaceArg, "Spread arguments not supported for JSON.stringify");
-            }
-            compiler.getExpressionProcessor().generate(code, classWriter, spaceArg.getExpr(), null);
-            String spaceType = compiler.getTypeResolver().inferTypeFromExpr(spaceArg.getExpr());
-            if (spaceType != null && TypeConversionUtils.isPrimitiveType(spaceType)) {
-                TypeConversionUtils.boxPrimitiveType(code, classWriter, spaceType, TypeConversionUtils.getWrapperType(spaceType));
-            }
-        } else {
-            code.aconst_null();
-        }
-
-        int stringifyMethod = cp.addMethodRef(
+        code.invokestatic(cp.addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_UTILS_JSON_JSON_UTILS,
-                ConstantJavaMethod.METHOD_STRINGIFY,
-                ConstantJavaDescriptor.LJAVA_LANG_OBJECT_LJAVA_LANG_OBJECT_LJAVA_LANG_OBJECT__LJAVA_LANG_STRING);
-
-        // Evaluate and discard extra arguments, preserving side effects.
-        evaluateAndDiscardExtraArgs(code, classWriter, callExpr, 3, "JSON.stringify");
-
-        code.invokestatic(stringifyMethod);
+                ConstantJavaMethod.METHOD_STRINGIFY, descriptor));
     }
 }

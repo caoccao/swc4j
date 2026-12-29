@@ -26,6 +26,7 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -72,10 +73,10 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
      */
     private MemberResolver.ResolvedMethod findTagFunction(Swc4jAstTaggedTpl taggedTpl) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr tag = taggedTpl.getTag();
-        List<String> argTypes = new ArrayList<>();
-        argTypes.add(TEMPLATE_STRINGS_ARRAY);
+        List<Argument> args = new ArrayList<>();
+        args.add(Argument.ofType(TEMPLATE_STRINGS_ARRAY));
         for (ISwc4jAstExpr expr : taggedTpl.getTpl().getExprs()) {
-            argTypes.add(CallUtils.inferArgumentType(compiler, expr));
+            args.add(CallUtils.inferArgument(compiler, expr));
         }
         String name;
         if (tag instanceof Swc4jAstMemberExpr memberExpr) {
@@ -87,15 +88,17 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
                     "Unsupported tag expression type: " + tag.getClass().getSimpleName());
         }
         for (String stringsType : List.of(TEMPLATE_STRINGS_ARRAY, ConstantJavaType.ARRAY_LJAVA_LANG_STRING)) {
-            argTypes.set(0, stringsType);
+            args.set(0, Argument.ofType(stringsType));
             MemberResolver.ResolvedMethod method;
             if (tag instanceof Swc4jAstMemberExpr memberExpr) {
+                String receiverType = ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null
+                        ? null : compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj());
                 String memberName = memberExpr.getProp() instanceof Swc4jAstPrivateName
                         ? MemberResolver.getPrivateName(name) : name;
                 method = compiler.getMemberResolver().findMethod(
-                        taggedTpl, getOwner(taggedTpl, memberExpr), memberName, argTypes);
+                        taggedTpl, getOwner(taggedTpl, memberExpr), memberName, args, receiverType);
             } else {
-                method = CallUtils.findFunction(compiler, taggedTpl, name, argTypes);
+                method = CallUtils.findFunction(compiler, taggedTpl, name, args);
             }
             if (method != null && stringsType.equals(
                     ScoreUtils.parseParameterDescriptors(method.methodInfo().descriptor()).get(0))) {
@@ -103,7 +106,7 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
             }
         }
         throw new Swc4jByteCodeCompilerException(getSourceCode(), taggedTpl,
-                "Tag function not found: " + name + " with argument types " + argTypes);
+                "Tag function not found: " + name + " with argument types " + args);
     }
 
     @Override
@@ -140,13 +143,7 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
                     exprs, fixedCount,
                     TypeConversionUtils.getArrayElementType(paramTypes.get(paramTypes.size() - 1)));
         }
-        if (methodInfo.isStatic()) {
-            code.invokestatic(cp.addMethodRef(method.owner(), methodInfo.methodName(), methodInfo.descriptor()));
-        } else if (method.isInterface()) {
-            CallUtils.generateInterfaceCall(code, classWriter, method.owner(), methodInfo.methodName(), methodInfo.descriptor());
-        } else {
-            code.invokevirtual(cp.addMethodRef(method.owner(), methodInfo.methodName(), methodInfo.descriptor()));
-        }
+        CallUtils.generateInvocation(compiler, code, classWriter, taggedTpl, method);
     }
 
     private String getOwner(Swc4jAstTaggedTpl taggedTpl, Swc4jAstMemberExpr memberExpr) throws Swc4jByteCodeCompilerException {

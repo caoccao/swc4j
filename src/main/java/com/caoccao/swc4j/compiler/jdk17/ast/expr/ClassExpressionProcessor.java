@@ -45,9 +45,7 @@ public final class ClassExpressionProcessor extends BaseAstProcessor<Swc4jAstCla
             ClassWriter classWriter,
             Swc4jAstClassExpr classExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        ClassExprUtils.ClassExprInfo info = ClassExprUtils.ensureClassGenerated(compiler, classExpr, classWriter);
-
-        int classIndex = classWriter.getConstantPool().addClass(info.internalName());
-        code.ldc(classIndex);
+        code.ldc(classWriter.getConstantPool().addClass(
+                ClassExprUtils.ensureClassGenerated(compiler, classExpr).getInternalName()));
     }
 }

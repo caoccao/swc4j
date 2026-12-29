@@ -14,46 +14,41 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.memory;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 
 import java.util.Optional;
 
 /**
  * Stores metadata about a class field.
  *
- * @param name        the field name
- * @param descriptor  the JVM type descriptor (e.g., "I" for int, "Ljava/lang/String;" for String)
- * @param isStatic    whether the field is static
- * @param initializer optional initial value expression
- * @param access      the access
+ * @param name            the field name in the class file
+ * @param descriptor      the JVM type descriptor (e.g., "I" for int, "Ljava/lang/String;" for String)
+ * @param isStatic        whether the field is static
+ * @param initializer     optional initial value expression
+ * @param access          the access
+ * @param isReadonly      whether only the class itself can set the field while it creates the instance or the class
+ * @param genericTypeInfo the declared content of a collection or null
  */
 public record FieldInfo(
         String name,
         String descriptor,
         boolean isStatic,
         Optional<ISwc4jAstExpr> initializer,
-        MemberAccess access
-) {
+        MemberAccess access,
+        boolean isReadonly,
+        GenericTypeInfo genericTypeInfo) {
     /**
-     * Constructs field info without template cache.
+     * Constructs the info of a public field without an initial value.
      *
      * @param name       the field name
      * @param descriptor the field type descriptor
      * @param isStatic   whether the field is static
      */
     public FieldInfo(String name, String descriptor, boolean isStatic) {
-        this(name, descriptor, isStatic, Optional.empty(), MemberAccess.PUBLIC);
-    }
-
-    /**
-     * Constructs non-static field info without template cache.
-     *
-     * @param name       the field name
-     * @param descriptor the field type descriptor
-     */
-    public FieldInfo(String name, String descriptor) {
-        this(name, descriptor, false, Optional.empty(), MemberAccess.PUBLIC);
+        this(name, descriptor, isStatic, Optional.empty(), MemberAccess.PUBLIC, false, null);
     }
 }

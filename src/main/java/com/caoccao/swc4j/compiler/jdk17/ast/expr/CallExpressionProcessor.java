@@ -32,6 +32,8 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -92,26 +94,18 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
         return AstUtils.extractArrowExpr(callee) != null || AstUtils.extractFunctionExpr(callee) != null;
     }
 
-    /**
-     * Find the standalone function that a call refers to.
-     *
-     * @param ast    the call
-     * @param callee the called expression
-     * @param args   the arguments
-     * @return the function, or null if the callee is no name of a function
-     * @throws Swc4jByteCodeCompilerException if the function does not take the arguments
-     */
     private MemberResolver.ResolvedMethod findFunction(
-            ISwc4jAst ast, ISwc4jAstExpr callee, List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
+            ISwc4jAst ast, ISwc4jAstExpr callee, List<Argument> args)
+            throws Swc4jByteCodeCompilerException {
+        // A variable hides a function with the same name
         if (!(callee instanceof Swc4jAstIdent ident)
-                || compiler.getMemory().getCompilationContext().getInferredType(ident.getSym(), null) != null
+                || compiler.getTypeResolver().getVariableType(ident.getSym()) != null
                 || !CallUtils.hasFunction(compiler, ident.getSym())) {
             return null;
         }
-        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, args, "function calls");
-        MemberResolver.ResolvedMethod function = CallUtils.findFunction(compiler, ast, ident.getSym(), argTypes);
+        MemberResolver.ResolvedMethod function = CallUtils.findFunction(compiler, ast, ident.getSym(), args);
         if (function == null) {
-            throw CallUtils.getNotFoundException(compiler, ast, ident.getSym(), argTypes);
+            throw CallUtils.getNotFoundException(compiler, ast, ident.getSym(), args);
         }
         return function;
     }
@@ -145,12 +139,12 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
     }
 
     /**
-     * Generate a call of a method, a standalone function, or a function that is a value.
+     * Generate the call of a method, a function or a function value.
      *
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
      * @param ast         the call
-     * @param callee      the called expression
+     * @param callee      the callee
      * @param args        the arguments
      * @throws Swc4jByteCodeCompilerException if the callee cannot be called with the arguments
      */
@@ -164,10 +158,10 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
             memberProcessor.generate(code, classWriter, ast, memberExpr, args, false);
             return;
         }
-        MemberResolver.ResolvedMethod function = findFunction(ast, callee, args);
+        List<Argument> arguments = CallUtils.inferArguments(compiler, args, "function calls");
+        MemberResolver.ResolvedMethod function = findFunction(ast, callee, arguments);
         if (function != null) {
-            CallUtils.generateCall(compiler, code, classWriter, args,
-                    CallUtils.inferArgumentTypes(compiler, args, "function calls"), function);
+            CallUtils.generateCall(compiler, code, classWriter, ast, arguments, function);
             return;
         }
         String functionType = getFunctionType(ast, callee);
@@ -204,6 +198,32 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
     }
 
     /**
+     * Infer the type of a call together with the types of the elements of the result.
+     *
+     * @param callExpr the call
+     * @return the types
+     * @throws Swc4jByteCodeCompilerException if the called function cannot be determined
+     */
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstCallExpr callExpr)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAst callee = getCallee(callExpr);
+        if (!(callee instanceof ISwc4jAstExpr calleeExpr) || callee instanceof Swc4jAstSuperPropExpr
+                || isImmediatelyInvoked(calleeExpr)
+                || isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_ARRAY)
+                || isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_JSON)) {
+            return new GenericTypeInfo.ElementType(inferType(callExpr), null);
+        }
+        if (calleeExpr instanceof Swc4jAstMemberExpr memberExpr) {
+            return memberProcessor.inferElementType(callExpr, memberExpr, callExpr.getArgs());
+        }
+        MemberResolver.ResolvedMethod function = findFunction(
+                callExpr, calleeExpr, CallUtils.inferArguments(compiler, callExpr.getArgs(), "function calls"));
+        return function == null ? new GenericTypeInfo.ElementType(inferType(callExpr), null)
+                : new GenericTypeInfo.ElementType(function.methodInfo().returnType(),
+                function.methodInfo().signature().returnTypeInfo());
+    }
+
+    /**
      * Infer the type of the result of a call.
      *
      * @param callExpr the call
@@ -234,12 +254,12 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
     }
 
     /**
-     * Infer the type of the result of a call of a method, a standalone function, or a function that is a value.
+     * Get the return type of a call.
      *
      * @param ast    the call
-     * @param callee the called expression
+     * @param callee the callee
      * @param args   the arguments
-     * @return the descriptor
+     * @return the type descriptor
      * @throws Swc4jByteCodeCompilerException if the callee cannot be called with the arguments
      */
     public String inferType(ISwc4jAst ast, ISwc4jAstExpr callee, List<Swc4jAstExprOrSpread> args)
@@ -247,24 +267,21 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
         if (callee instanceof Swc4jAstMemberExpr memberExpr) {
             return memberProcessor.inferType(ast, memberExpr, args);
         }
-        MemberResolver.ResolvedMethod function = findFunction(ast, callee, args);
+        MemberResolver.ResolvedMethod function =
+                findFunction(ast, callee, CallUtils.inferArguments(compiler, args, "function calls"));
         return function != null
                 ? function.methodInfo().returnType()
                 : functionalInterfaceProcessor.getReturnType(getFunctionType(ast, callee));
     }
 
     /**
-     * Tell if a call is one of a method of a global object, which no declaration hides.
+     * Check if the callee is a method of a JavaScript object that no variable and no class hides.
      */
-    private boolean isStaticCall(ISwc4jAst callee, String objectName) {
-        if (!(callee instanceof Swc4jAstMemberExpr memberExpr) || !(memberExpr.getObj() instanceof Swc4jAstIdent ident)
-                || !objectName.equals(ident.getSym())) {
-            return false;
-        }
-        var memory = compiler.getMemory();
-        return memory.getCompilationContext().getInferredType(objectName, null) == null
-                && memory.getScopedJavaTypeRegistry().resolve(objectName) == null
-                && memory.getScopedTypeAliasRegistry().resolve(objectName) == null;
+    private boolean isStaticCall(ISwc4jAst callee, String objectName) throws Swc4jByteCodeCompilerException {
+        return callee instanceof Swc4jAstMemberExpr memberExpr && memberExpr.getObj() instanceof Swc4jAstIdent ident
+                && objectName.equals(ident.getSym())
+                && compiler.getTypeResolver().getVariableType(objectName) == null
+                && compiler.getTypeResolver().resolveClass(objectName) == null;
     }
 
     private boolean isStaticMethod(ISwc4jAst callee, String methodName) {

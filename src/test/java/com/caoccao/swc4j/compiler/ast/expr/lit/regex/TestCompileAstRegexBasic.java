@@ -95,7 +95,7 @@ public class TestCompileAstRegexBasic extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo(".");
+        assertThat(pattern.pattern()).isEqualTo("[^\\n\\r\\u2028\\u2029]");
     }
 
     @ParameterizedTest
@@ -245,7 +245,8 @@ public class TestCompileAstRegexBasic extends BaseTestCompileSuite {
                 }""");
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
-        assertThat(pattern.pattern()).isEqualTo("\\s+");
+        assertThat(pattern.pattern()).isEqualTo(
+                "[\\t\\n\\x0B\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+");
     }
 
     @ParameterizedTest

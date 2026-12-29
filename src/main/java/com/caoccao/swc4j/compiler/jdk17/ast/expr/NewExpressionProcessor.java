@@ -17,12 +17,12 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -32,6 +32,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.lang.reflect.Modifier;
 import java.util.List;
 
 /**
@@ -55,46 +56,53 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         Swc4jAstClassExpr classExpr = AstUtils.extractClassExpr(newExpr.getCallee());
         if (classExpr != null) {
-            ClassExprUtils.ensureClassGenerated(compiler, classExpr, classWriter);
+            ClassExprUtils.ensureClassGenerated(compiler, classExpr);
         }
         String internalName = getInternalName(newExpr);
-        List<Swc4jAstExprOrSpread> args = newExpr.getArgs().orElse(List.of());
-        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, args, "constructor calls");
+        if (isAbstract(classExpr, internalName)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), newExpr,
+                    "Cannot create an instance of the abstract class " + internalName.replace('/', '.'));
+        }
+        List<Argument> args = CallUtils.inferArguments(
+                compiler, newExpr.getArgs().orElse(List.of()), "constructor calls");
         MemberResolver.ResolvedMethod constructor =
-                CallUtils.findConstructor(compiler, newExpr, internalName, args, argTypes);
+                CallUtils.findConstructor(compiler, newExpr, internalName, args, false);
         code.newInstance(classWriter.getConstantPool().addClass(internalName));
         code.dup();
-        CallUtils.generateCall(compiler, code, classWriter, args, argTypes, constructor);
+        CallUtils.generateCall(compiler, code, classWriter, newExpr, args, constructor);
     }
 
     /**
-     * Get the class of a new expression.
+     * Get the class that an expression creates.
      *
      * @param newExpr the new expression
      * @return the internal name of the class
-     * @throws Swc4jByteCodeCompilerException if the callee is not a class
+     * @throws Swc4jByteCodeCompilerException if there is no such class
      */
     public String getInternalName(Swc4jAstNewExpr newExpr) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr callee = newExpr.getCallee();
         Swc4jAstClassExpr classExpr = AstUtils.extractClassExpr(callee);
         if (classExpr != null) {
-            return ClassExprUtils.prepareClassExpr(compiler, classExpr).internalName();
+            return ClassExprUtils.prepareClassExpr(compiler, classExpr).getInternalName();
         }
         String qualifiedName = AstUtils.extractQualifiedName(callee);
         if (qualifiedName == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), newExpr,
                     "Only simple class names, qualified names, or class expressions supported in new expressions");
         }
-        JavaTypeInfo typeInfo = compiler.getMemory().resolveJavaType(qualifiedName);
-        if (typeInfo != null) {
-            return typeInfo.getInternalName();
+        return compiler.getTypeResolver().resolveClass(newExpr, qualifiedName).getInternalName();
+    }
+
+    private boolean isAbstract(Swc4jAstClassExpr classExpr, String internalName) {
+        if (classExpr != null) {
+            return classExpr.getClazz().isAbstract();
         }
-        String resolvedName = compiler.getMemory().getScopedTypeAliasRegistry().resolve(qualifiedName);
-        if (resolvedName == null) {
-            String packagePrefix = compiler.getOptions().packagePrefix();
-            resolvedName = qualifiedName.contains(".") || packagePrefix.isEmpty()
-                    ? qualifiedName : packagePrefix + "." + qualifiedName;
+        JavaTypeInfo typeInfo =
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        if (typeInfo != null && typeInfo.isDeclaredInTypeScript()) {
+            return typeInfo.isAbstract() || typeInfo.isInterface();
         }
-        return resolvedName.replace('.', '/');
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(internalName.replace('/', '.'));
+        return clazz != null && Modifier.isAbstract(clazz.getModifiers());
     }
 }

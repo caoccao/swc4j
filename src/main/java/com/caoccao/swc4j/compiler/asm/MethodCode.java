@@ -27,6 +27,7 @@ import java.util.List;
  * @param stackMapTable  the stack map frames
  * @param exceptionTable the exception handlers
  * @param lineNumbers    the line numbers
+ * @param localVariables the names of the local variables and the instructions where they are valid
  */
 public record MethodCode(
         byte[] code,
@@ -34,5 +35,6 @@ public record MethodCode(
         int maxLocals,
         List<ClassWriter.StackMapEntry> stackMapTable,
         List<ClassWriter.ExceptionTableEntry> exceptionTable,
-        List<ClassWriter.LineNumberEntry> lineNumbers) {
+        List<ClassWriter.LineNumberEntry> lineNumbers,
+        List<ClassWriter.LocalVariableEntry> localVariables) {
 }

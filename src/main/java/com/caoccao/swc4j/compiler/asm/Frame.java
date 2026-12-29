@@ -28,6 +28,10 @@ import java.util.List;
 final class Frame {
     private final List<VerificationType> locals;
     private final List<VerificationType> stack;
+    /**
+     * True for the final code, in which all instructions can be reached and have their operands.
+     */
+    private boolean isFinal;
 
     Frame() {
         this(new ArrayList<>(), new ArrayList<>());
@@ -46,7 +50,9 @@ final class Frame {
     }
 
     Frame copy() {
-        return new Frame(new ArrayList<>(locals), new ArrayList<>(stack));
+        Frame frame = new Frame(new ArrayList<>(locals), new ArrayList<>(stack));
+        frame.isFinal = isFinal;
+        return frame;
     }
 
     VerificationType getLocal(int index) {
@@ -92,7 +98,13 @@ final class Frame {
     }
 
     VerificationType pop() {
-        return stack.isEmpty() ? VerificationType.TOP : stack.remove(stack.size() - 1);
+        if (stack.isEmpty()) {
+            if (isFinal) {
+                throw new IllegalStateException("An instruction needs a value, but the operand stack is empty");
+            }
+            return VerificationType.TOP;
+        }
+        return stack.remove(stack.size() - 1);
     }
 
     void pop(int count) {
@@ -105,6 +117,10 @@ final class Frame {
         if (type != null) {
             stack.add(type);
         }
+    }
+
+    void setFinal() {
+        isFinal = true;
     }
 
     void setLocal(int index, VerificationType type) {

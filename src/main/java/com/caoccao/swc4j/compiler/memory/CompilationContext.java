@@ -32,14 +32,12 @@ import java.util.*;
  * Holds local variable table, label stacks, and type information.
  */
 public class CompilationContext {
-    private final Map<String, String> arrayElementTypes;
     private final Stack<LoopLabelInfo> breakLabels;
     private final Stack<Boolean> captureThisOverrides;
     private final Map<String, CapturedVariable> capturedVariables;
     private final Stack<String> classStack;
     private final Stack<CleanupScope> cleanupScopes;
     private final Stack<LoopLabelInfo> continueLabels;
-    private final Map<String, GenericTypeInfo> genericTypeInfoMap;
     private final LocalVariableTable localVariableTable;
     private final Stack<String> pendingLabelNames;
     /**
@@ -52,7 +50,10 @@ public class CompilationContext {
      */
     private final Set<ISwc4jAst> earlyDeclarations;
     private final Stack<TypeParameterScope> typeParameterScopes;
-    private int classExprCounter;
+    /**
+     * True if the function is a constructor, which has to call another constructor.
+     */
+    private boolean constructor;
     /**
      * The class that this and private names belong to inside of a lambda class.
      */
@@ -72,17 +73,14 @@ public class CompilationContext {
     public CompilationContext() {
         breakLabels = new Stack<>();
         capturedVariables = new HashMap<>();
-        arrayElementTypes = new HashMap<>();
         classStack = new Stack<>();
         cleanupScopes = new Stack<>();
         continueLabels = new Stack<>();
-        genericTypeInfoMap = new HashMap<>();
         localVariableTable = new LocalVariableTable();
         sharedDeclarations = Collections.newSetFromMap(new IdentityHashMap<>());
         earlyDeclarations = Collections.newSetFromMap(new IdentityHashMap<>());
         typeParameterScopes = new Stack<>();
         captureThisOverrides = new Stack<>();
-        classExprCounter = 0;
         pendingLabelNames = new Stack<>();
     }
 
@@ -91,6 +89,15 @@ public class CompilationContext {
         List<T> removed = new ArrayList<>(tail);
         tail.clear();
         return removed;
+    }
+
+    /**
+     * Mark a variable that has to exist before its declaration is reached.
+     *
+     * @param declaration the declaration
+     */
+    public void addEarlyDeclaration(ISwc4jAst declaration) {
+        earlyDeclarations.add(declaration);
     }
 
     /**
@@ -130,15 +137,6 @@ public class CompilationContext {
         lexicalClassInternalName = outerContext.getLexicalClassInternalName();
         typeParameterScopes.addAll(outerContext.typeParameterScopes);
         this.staticContext = staticContext;
-    }
-
-    /**
-     * Get the inferred array element types by variable name.
-     *
-     * @return map of variable name to array element type descriptor
-     */
-    public Map<String, String> getArrayElementTypes() {
-        return arrayElementTypes;
     }
 
     /**
@@ -216,15 +214,6 @@ public class CompilationContext {
     }
 
     /**
-     * Gets the generic type information map.
-     *
-     * @return the generic type information map
-     */
-    public Map<String, GenericTypeInfo> getGenericTypeInfoMap() {
-        return genericTypeInfoMap;
-    }
-
-    /**
      * Get the type of a variable of the function or of the functions around it.
      *
      * @param name         the name of the variable
@@ -249,7 +238,7 @@ public class CompilationContext {
     public LoopLabelInfo getLabeledBreakLabel(String labelName) {
         for (int i = breakLabels.size() - 1; i >= 0; i--) {
             LoopLabelInfo labelInfo = breakLabels.get(i);
-            if (labelName.equals(labelInfo.getLabelName())) {
+            if (labelInfo.hasLabel(labelName)) {
                 return labelInfo;
             }
         }
@@ -265,7 +254,7 @@ public class CompilationContext {
     public LoopLabelInfo getLabeledContinueLabel(String labelName) {
         for (int i = continueLabels.size() - 1; i >= 0; i--) {
             LoopLabelInfo labelInfo = continueLabels.get(i);
-            if (labelName.equals(labelInfo.getLabelName())) {
+            if (labelInfo.hasLabel(labelName)) {
                 return labelInfo;
             }
         }
@@ -291,13 +280,51 @@ public class CompilationContext {
     }
 
     /**
-     * Increments and returns the class expression counter.
-     * Used for generating unique class names for anonymous class expressions.
+     * Get the type argument that replaces a type parameter.
      *
-     * @return the next class expression counter value
+     * @param typeName the name of the type parameter
+     * @return the type, or null if the type parameter is erased
      */
-    public int incrementAndGetClassExprCounter() {
-        return ++classExprCounter;
+    public GenericTypeInfo.ElementType getTypeArgument(String typeName) {
+        for (int i = typeParameterScopes.size() - 1; i >= 0; i--) {
+            if (typeParameterScopes.get(i).isTypeParameter(typeName)) {
+                return typeParameterScopes.get(i).getTypeArgument(typeName);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Get what is known about a variable beyond its type.
+     *
+     * @param name the name
+     * @return the details, which are empty for an unknown variable
+     */
+    public LocalVariable.Details getVariableDetails(String name) {
+        LocalVariable localVariable = localVariableTable.getVariable(name);
+        if (localVariable != null) {
+            return localVariable.details();
+        }
+        CapturedVariable capturedVariable = capturedVariables.get(name);
+        return capturedVariable == null ? LocalVariable.Details.EMPTY : capturedVariable.details();
+    }
+
+    /**
+     * Take the type parameters of the context around a nested class or a member.
+     *
+     * @param outerContext the context around it
+     */
+    public void inheritTypeParameters(CompilationContext outerContext) {
+        typeParameterScopes.addAll(outerContext.typeParameterScopes);
+    }
+
+    /**
+     * Check if the current function is a constructor.
+     *
+     * @return true for a constructor
+     */
+    public boolean isConstructor() {
+        return constructor;
     }
 
     /**
@@ -401,15 +428,14 @@ public class CompilationContext {
     }
 
     /**
-     * Pops the pending label name from the stack.
+     * Take the labels of the statement that is generated next.
      *
-     * @return the label name, or null if the stack is empty
+     * @return the names of the labels
      */
-    public String popPendingLabelName() {
-        if (!pendingLabelNames.isEmpty()) {
-            return pendingLabelNames.pop();
-        }
-        return null;
+    public List<String> popPendingLabelNames() {
+        List<String> labelNames = List.copyOf(pendingLabelNames);
+        pendingLabelNames.clear();
+        return labelNames;
     }
 
     /**
@@ -492,13 +518,6 @@ public class CompilationContext {
     }
 
     /**
-     * Resets the compilation context to its initial state.
-     */
-    public void reset() {
-        reset(false);
-    }
-
-    /**
      * Reset the compilation context for a new method.
      * Does NOT clear the class stack or type parameter scopes - class context is preserved across methods.
      *
@@ -507,12 +526,10 @@ public class CompilationContext {
     public void reset(boolean isStatic) {
         breakLabels.clear();
         capturedVariables.clear();
-        arrayElementTypes.clear();
         continueLabels.clear();
-        genericTypeInfoMap.clear();
         // Clear all inferred types scopes and reset to a single base scope
         localVariableTable.reset(isStatic);
-        classExprCounter = 0;
+        constructor = false;
         // A label or a captured this left behind by a method that failed to compile must not leak
         // into the next method of the same class
         pendingLabelNames.clear();
@@ -567,6 +584,15 @@ public class CompilationContext {
             breakLabels.addAll(innerBreakLabels);
             cleanupScopes.addAll(innerCleanupScopes);
         }
+    }
+
+    /**
+     * Set if the current function is a constructor, which has to call another constructor.
+     *
+     * @param constructor true for a constructor
+     */
+    public void setConstructor(boolean constructor) {
+        this.constructor = constructor;
     }
 
     /**

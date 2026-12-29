@@ -23,35 +23,44 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
 import com.caoccao.swc4j.ast.expr.*;
 import com.caoccao.swc4j.ast.expr.lit.*;
 import com.caoccao.swc4j.ast.interfaces.*;
+import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
+import com.caoccao.swc4j.ast.pat.Swc4jAstObjectPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
 import com.caoccao.swc4j.ast.ts.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
-import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
+import com.caoccao.swc4j.compiler.memory.FieldInfo;
 import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
-import com.caoccao.swc4j.compiler.memory.MemberAccess;
-import com.caoccao.swc4j.compiler.memory.MethodInfo;
+import com.caoccao.swc4j.compiler.memory.ScopedJavaTypeRegistry;
+import com.caoccao.swc4j.compiler.memory.ScopedTypeAliasRegistry;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The type Type resolver.
  */
 public final class TypeResolver {
     private final ByteCodeCompiler compiler;
+    /**
+     * The aliases that are resolved at the moment, which find aliases that refer to themselves.
+     */
+    private final Set<ScopedTypeAliasRegistry.TypeAlias> resolvingTypeAliases =
+            Collections.newSetFromMap(new IdentityHashMap<>());
 
     /**
      * Instantiates a new Type resolver.
@@ -60,6 +69,21 @@ public final class TypeResolver {
      */
     public TypeResolver(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+    }
+
+    private static String getPrimitiveDescriptor(String typeName) {
+        return switch (typeName) {
+            case ConstantJavaType.TYPEOF_BOOLEAN -> ConstantJavaType.ABBR_BOOLEAN;
+            case ConstantJavaType.PRIMITIVE_BYTE -> ConstantJavaType.ABBR_BYTE;
+            case ConstantJavaType.PRIMITIVE_CHAR -> ConstantJavaType.ABBR_CHARACTER;
+            case ConstantJavaType.PRIMITIVE_DOUBLE -> ConstantJavaType.ABBR_DOUBLE;
+            case ConstantJavaType.PRIMITIVE_FLOAT -> ConstantJavaType.ABBR_FLOAT;
+            case ConstantJavaType.PRIMITIVE_INT -> ConstantJavaType.ABBR_INTEGER;
+            case ConstantJavaType.PRIMITIVE_LONG -> ConstantJavaType.ABBR_LONG;
+            case ConstantJavaType.PRIMITIVE_SHORT -> ConstantJavaType.ABBR_SHORT;
+            case ConstantJavaType.PRIMITIVE_VOID -> ConstantJavaType.ABBR_VOID;
+            default -> null;
+        };
     }
 
     private static String getPrimitiveType(String type) {
@@ -191,6 +215,10 @@ public final class TypeResolver {
         }
 
         return false;
+    }
+
+    private static boolean isCharacter(String type) {
+        return ConstantJavaType.ABBR_CHARACTER.equals(TypeConversionUtils.getPrimitiveType(type));
     }
 
     /**
@@ -327,17 +355,16 @@ public final class TypeResolver {
     }
 
     /**
-     * Analyzes a type annotation and returns the corresponding ReturnTypeInfo.
+     * Get the return type info of an annotation.
      *
-     * @param typeAnn the TypeScript type annotation
-     * @return ReturnTypeInfo based on the type annotation
-     * @throws Swc4jByteCodeCompilerException if type analysis fails
+     * @param typeAnn the annotation
+     * @return the return type info
+     * @throws Swc4jByteCodeCompilerException if the type cannot be resolved
      */
     public ReturnTypeInfo analyzeReturnTypeFromAnnotation(Swc4jAstTsTypeAnn typeAnn)
             throws Swc4jByteCodeCompilerException {
-        var tsType = typeAnn.getTypeAnn();
-        String descriptor = mapTsTypeToDescriptor(tsType);
-        return ReturnTypeInfo.of(getSourceCode(), tsType, descriptor);
+        ISwc4jAstTsType tsType = typeAnn.getTypeAnn();
+        return ReturnTypeInfo.of(getSourceCode(), tsType, mapTsTypeToDescriptor(tsType), getGenericTypeInfo(tsType));
     }
 
     /**
@@ -366,45 +393,22 @@ public final class TypeResolver {
     }
 
     /**
-     * Extract default value expression from a parameter pattern.
+     * Get the declared content of a collection.
      *
-     * @param pat the parameter pattern
-     * @return the default value expression, or null if not a default parameter
+     * @param typeAnn the type annotation
+     * @return the type info, or null if there is no annotation or if it is no collection
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
      */
-    public ISwc4jAstExpr extractDefaultValue(ISwc4jAstPat pat) {
-        if (pat instanceof Swc4jAstAssignPat assignPat) {
-            return assignPat.getRight();
-        }
-        return null;
+    public GenericTypeInfo extractGenericTypeInfo(Optional<Swc4jAstTsTypeAnn> typeAnn)
+            throws Swc4jByteCodeCompilerException {
+        return typeAnn.isEmpty() ? null : getGenericTypeInfo(typeAnn.get().getTypeAnn());
     }
 
     /**
-     * Extract GenericTypeInfo from a BindingIdent's type annotation if it's a Record type.
-     * Phase 2: Support for {@code Record<K, V>} type validation
+     * Get the name of the member in a member expression.
      *
-     * @param bindingIdent binding identifier with potential type annotation
-     * @return GenericTypeInfo if the type annotation is a Record type, null otherwise
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
-     */
-    public GenericTypeInfo extractGenericTypeInfo(
-            Swc4jAstBindingIdent bindingIdent) throws Swc4jByteCodeCompilerException {
-        var typeAnn = bindingIdent.getTypeAnn();
-        if (typeAnn.isEmpty()) {
-            return null;
-        }
-
-        ISwc4jAstTsType tsType = typeAnn.get().getTypeAnn();
-
-        // Check if it's a Record type by calling parseRecordType
-        // parseRecordType returns null if it's not a Record type
-        return parseRecordType(tsType);
-    }
-
-    /**
-     * Extract member expr prop name string.
-     *
-     * @param memberExpr the member expr
-     * @return the string
+     * @param memberExpr the member expression
+     * @return the name, or null if the program calculates it
      */
     public String extractMemberExprPropName(Swc4jAstMemberExpr memberExpr) {
         if (memberExpr.getProp() instanceof Swc4jAstIdentName identName) {
@@ -413,12 +417,8 @@ public final class TypeResolver {
         if (memberExpr.getProp() instanceof Swc4jAstPrivateName privateName) {
             return privateName.getName();
         }
-        if (memberExpr.getProp() instanceof Swc4jAstComputedPropName computedProp) {
-            if (computedProp.getExpr() instanceof Swc4jAstStr str) {
-                return str.getValue();
-            }
-        }
-        return null;
+        return memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName
+                ? AstUtils.extractPropertyName(computedPropName) : null;
     }
 
     /**
@@ -443,39 +443,32 @@ public final class TypeResolver {
     }
 
     /**
-     * Extract type from parameter pattern (regular param or varargs).
+     * Extracts the parameter type descriptor from a pattern. An optional parameter of a primitive type has the
+     * wrapper type, because null stands for a missing argument.
      *
-     * @param pat the pat
-     * @return the string
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param pat the parameter pattern
+     * @return the parameter type descriptor
+     * @throws Swc4jByteCodeCompilerException if type extraction fails
      */
-    public String extractParameterType(
-            ISwc4jAstPat pat) throws Swc4jByteCodeCompilerException {
-        if (pat instanceof Swc4jAstRestPat restPat) {
-            // Varargs parameter - extract type from RestPat's type annotation
-            var typeAnn = restPat.getTypeAnn();
-            if (typeAnn.isPresent()) {
-                ISwc4jAstTsType tsType = typeAnn.get().getTypeAnn();
-                // RestPat type annotation is already an array type (int[])
-                // We need to map it to the corresponding JVM array descriptor
-                return mapTsTypeToDescriptor(tsType);
-            }
-            // Default to Object[] for untyped varargs
-            return ConstantJavaType.ARRAY_LJAVA_LANG_OBJECT;
-        } else if (pat instanceof Swc4jAstBindingIdent bindingIdent) {
-            // Regular parameter - extract type from type annotation
-            var typeAnn = bindingIdent.getTypeAnn();
-            if (typeAnn.isPresent()) {
-                ISwc4jAstTsType tsType = typeAnn.get().getTypeAnn();
-                return mapTsTypeToDescriptor(tsType);
-            }
-            // Default to Object for untyped parameters
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        } else if (pat instanceof Swc4jAstAssignPat assignPat) {
-            // Default parameter - extract type from left side
+    public String extractParameterType(ISwc4jAstPat pat) throws Swc4jByteCodeCompilerException {
+        if (pat instanceof Swc4jAstAssignPat assignPat) {
             return extractParameterType(assignPat.getLeft());
         }
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
+        Optional<Swc4jAstTsTypeAnn> typeAnn = getTypeAnn(pat);
+        boolean isRest = pat instanceof Swc4jAstRestPat;
+        if (typeAnn.isEmpty()) {
+            return isRest ? ConstantJavaType.ARRAY_LJAVA_LANG_OBJECT : ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        ISwc4jAstTsType tsType = typeAnn.get().getTypeAnn();
+        String type = mapTsTypeToDescriptor(tsType);
+        if (isRest && !TypeConversionUtils.isArrayDescriptor(type)) {
+            GenericTypeInfo genericTypeInfo = getGenericTypeInfo(tsType);
+            if (genericTypeInfo == null || genericTypeInfo.isRecord() || genericTypeInfo.getElementType() == null) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), pat, "A rest parameter needs an array type");
+            }
+            return ConstantJavaType.ARRAY_PREFIX + genericTypeInfo.getElementType().type();
+        }
+        return isOptional(pat) ? TypeConversionUtils.getWrapperType(type) : type;
     }
 
     /**
@@ -507,44 +500,97 @@ public final class TypeResolver {
     }
 
     /**
-     * Get an interface with one method for a function type. Equal function types share the interface.
+     * Find a variable that is declared outside of functions and classes.
      *
-     * @param paramTypes the types of the parameters
-     * @param returnType the type of the result
-     * @return the descriptor of the interface
-     * @throws Swc4jByteCodeCompilerException if the interface cannot be generated
+     * @param name the name
+     * @return the field that contains the value, or null if there is no such variable
+     * @throws Swc4jByteCodeCompilerException if the type of the variable is not known yet
      */
-    public String generateFunctionalInterface(List<String> paramTypes, String returnType)
-            throws Swc4jByteCodeCompilerException {
-        String methodName = "call";
-        String methodDescriptor = "(" + String.join("", paramTypes) + ")" + returnType;
-        var interfaceNames = compiler.getMemory().getFunctionInterfaceNames();
-        String interfaceName = interfaceNames.get(methodDescriptor);
-        if (interfaceName == null) {
-            String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
-            do {
-                String simpleName = "$Fn$" + compiler.getMemory().getNextFnInterfaceCounter();
-                interfaceName = currentClass == null ? simpleName : currentClass + "/" + simpleName;
-            } while (compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(interfaceName) != null);
-            interfaceNames.put(methodDescriptor, interfaceName);
-            try {
-                ClassWriter classWriter = new ClassWriter(interfaceName, ConstantJavaType.JAVA_LANG_OBJECT);
-                classWriter.setAccessFlags(0x0601);  // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
-                classWriter.addAbstractMethod(methodName, methodDescriptor);
-                compiler.getMemory().getByteCodeMap().put(interfaceName.replace('/', '.'), classWriter.toByteArray());
-            } catch (IOException | IllegalStateException e) {
-                throw new Swc4jByteCodeCompilerException(
-                        getSourceCode(), null, "Failed to generate functional interface: " + e.getMessage(), e);
+    public MemberResolver.ResolvedField findModuleVariable(String name) throws Swc4jByteCodeCompilerException {
+        var memory = compiler.getMemory();
+        String packageName = memory.getScopedPackage().getCurrentPackage();
+        while (true) {
+            String className = memory.getScopedStandaloneFunctionRegistry().getDummyClassName(packageName);
+            if (className != null) {
+                String internalName = packageName.isEmpty()
+                        ? className : packageName.replace('.', '/') + "/" + className;
+                FieldInfo fieldInfo = memory.getScopedJavaTypeRegistry().resolveByInternalName(internalName).getField(name);
+                if (fieldInfo != null) {
+                    if (fieldInfo.descriptor() == null) {
+                        throw new Swc4jByteCodeCompilerException(getSourceCode(), null,
+                                "The type of the variable " + name + " cannot be inferred. Add a type annotation");
+                    }
+                    return new MemberResolver.ResolvedField(internalName, fieldInfo);
+                }
             }
-            compiler.getMemory().getScopedFunctionalInterfaceRegistry()
-                    .register(interfaceName, methodName, paramTypes, returnType);
-            JavaTypeInfo typeInfo = new JavaTypeInfo(interfaceName, "", interfaceName, JavaType.INTERFACE);
-            typeInfo.setDeclaredInTypeScript(true);
-            typeInfo.addMethod(methodName, new MethodInfo(
-                    methodName, methodDescriptor, returnType, false, false, true, MemberAccess.PUBLIC));
-            compiler.getMemory().getScopedJavaTypeRegistry().registerClass(interfaceName, typeInfo);
+            if (packageName.isEmpty()) {
+                return null;
+            }
+            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
         }
-        return "L" + interfaceName + ";";
+    }
+
+    /**
+     * Find a declared alias from the innermost namespace outwards. A class with the same name hides an alias of an
+     * outer namespace.
+     */
+    private ScopedTypeAliasRegistry.TypeAlias findTypeAlias(String typeName) {
+        var memory = compiler.getMemory();
+        String packageName = memory.getScopedPackage().getCurrentPackage();
+        while (typeName != null) {
+            String qualifiedName = packageName.isEmpty() ? typeName : packageName + "." + typeName;
+            ScopedTypeAliasRegistry.TypeAlias typeAlias = getVisibleTypeAlias(qualifiedName);
+            if (typeAlias != null || packageName.isEmpty()
+                    || memory.getScopedJavaTypeRegistry().getVisibleType(qualifiedName) != null) {
+                return typeAlias;
+            }
+            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
+        }
+        return null;
+    }
+
+    /**
+     * Find the type that a name stands for at the current position.
+     *
+     * @param typeName the simple or qualified name
+     * @param typeArgs the type arguments or null
+     * @return the type descriptor or null if there is no such type
+     */
+    private String findTypeDescriptor(String typeName, Swc4jAstTsTypeParamInstantiation typeArgs)
+            throws Swc4jByteCodeCompilerException {
+        var memory = compiler.getMemory();
+        ScopedJavaTypeRegistry registry = memory.getScopedJavaTypeRegistry();
+        JavaTypeInfo typeInfo = registry.getLocalType(typeName);
+        if (typeInfo != null) {
+            return "L" + typeInfo.getInternalName() + ";";
+        }
+        // The innermost namespace that has the name wins
+        String packageName = memory.getScopedPackage().getCurrentPackage();
+        while (true) {
+            String qualifiedName = packageName.isEmpty() ? typeName : packageName + "." + typeName;
+            typeInfo = registry.getVisibleType(qualifiedName);
+            if (typeInfo != null) {
+                return "L" + typeInfo.getInternalName() + ";";
+            }
+            ScopedTypeAliasRegistry.TypeAlias typeAlias = getVisibleTypeAlias(qualifiedName);
+            if (typeAlias != null) {
+                return mapTypeAliasToDescriptor(typeAlias, typeArgs);
+            }
+            if (packageName.isEmpty()) {
+                break;
+            }
+            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
+        }
+        String javaTypeName = memory.getScopedTypeAliasRegistry().getGlobalAliases().get(typeName);
+        if (javaTypeName != null || getPrimitiveDescriptor(typeName) != null) {
+            return mapJavaTypeNameToDescriptor(javaTypeName == null ? typeName : javaTypeName);
+        }
+        Class<?> clazz = memory.getClassResolver().resolveNestedOrNull(typeName);
+        String packagePrefix = compiler.getOptions().packagePrefix();
+        if (clazz == null && packagePrefix != null && !packagePrefix.isEmpty()) {
+            clazz = memory.getClassResolver().resolveNestedOrNull(packagePrefix + "." + typeName);
+        }
+        return clazz == null ? null : clazz.descriptorString();
     }
 
     /**
@@ -590,6 +636,60 @@ public final class TypeResolver {
                 TypeConversionUtils.descriptorToInternalName(wrapperType2)) + ";";
     }
 
+    /**
+     * Get the declared content of a collection type.
+     *
+     * @param tsType the type
+     * @return the type info, or null if the type is no collection or if its content is not declared
+     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     */
+    public GenericTypeInfo getGenericTypeInfo(ISwc4jAstTsType tsType) throws Swc4jByteCodeCompilerException {
+        if (tsType instanceof Swc4jAstTsParenthesizedType parenthesizedType) {
+            return getGenericTypeInfo(parenthesizedType.getTypeAnn());
+        }
+        if (tsType instanceof Swc4jAstTsOptionalType optionalType) {
+            return getGenericTypeInfo(optionalType.getTypeAnn());
+        }
+        if (tsType instanceof Swc4jAstTsTypeOperator typeOperator) {
+            return getGenericTypeInfo(typeOperator.getTypeAnn());
+        }
+        if (tsType instanceof Swc4jAstTsArrayType arrayType) {
+            return GenericTypeInfo.ofArray(toElementType(arrayType.getElemType()));
+        }
+        if (tsType instanceof Swc4jAstTsTupleType tupleType) {
+            List<GenericTypeInfo.ElementType> elementTypes = new ArrayList<>();
+            for (Swc4jAstTsTupleElement tupleElement : tupleType.getElemTypes()) {
+                if (tupleElement.getTy() instanceof Swc4jAstTsRestType) {
+                    // The positions after a rest element are not known
+                    break;
+                }
+                elementTypes.add(toElementType(tupleElement.getTy()));
+            }
+            return elementTypes.isEmpty() ? null : GenericTypeInfo.ofTuple(elementTypes);
+        }
+        if (!(tsType instanceof Swc4jAstTsTypeRef typeRef)) {
+            return null;
+        }
+        String typeName = AstUtils.extractQualifiedName(typeRef.getTypeName());
+        ScopedTypeAliasRegistry.TypeAlias typeAlias = findTypeAlias(typeName);
+        if (typeAlias != null) {
+            Swc4jAstTsTypeParamInstantiation typeArgs = typeRef.getTypeParams().orElse(null);
+            return inTypeAlias(typeAlias, typeArgs, () -> getGenericTypeInfo(typeAlias.type()));
+        }
+        List<ISwc4jAstTsType> typeArgs = typeRef.getTypeParams()
+                .map(Swc4jAstTsTypeParamInstantiation::getParams).orElse(List.of());
+        if (ConstantJavaType.TYPE_ALIAS_ARRAY.equals(typeName) && typeArgs.size() == 1) {
+            return GenericTypeInfo.ofArray(toElementType(typeArgs.get(0)));
+        }
+        if (ConstantJavaType.TYPE_ALIAS_RECORD.equals(typeName)) {
+            return typeArgs.size() == 2
+                    ? GenericTypeInfo.ofRecord(mapTsTypeToDescriptor(typeArgs.get(0)), toElementType(typeArgs.get(1)))
+                    : GenericTypeInfo.ofRecord(ConstantJavaType.LJAVA_LANG_STRING,
+                    new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null));
+        }
+        return null;
+    }
+
     private String getSourceCode() {
         return compiler.getMemory().getScopedSourceCode().getSourceCode();
     }
@@ -609,13 +709,80 @@ public final class TypeResolver {
     }
 
     /**
-     * Check if a parameter has a default value.
+     * Get the type annotation of a parameter or a variable.
      *
-     * @param pat the parameter pattern
-     * @return true if the parameter has a default value
+     * @param pat the name or the pattern
+     * @return the type annotation
      */
-    public boolean hasDefaultValue(ISwc4jAstPat pat) {
-        return pat instanceof Swc4jAstAssignPat;
+    public Optional<Swc4jAstTsTypeAnn> getTypeAnn(ISwc4jAstPat pat) {
+        return pat instanceof Swc4jAstBindingIdent bindingIdent ? bindingIdent.getTypeAnn()
+                : pat instanceof Swc4jAstArrayPat arrayPat ? arrayPat.getTypeAnn()
+                : pat instanceof Swc4jAstObjectPat objectPat ? objectPat.getTypeAnn()
+                : pat instanceof Swc4jAstRestPat restPat ? restPat.getTypeAnn() : Optional.empty();
+    }
+
+    /**
+     * Get the type of a variable of the current function, of an outer function or of the module.
+     *
+     * @param name the name
+     * @return the type descriptor or null if there is no such variable
+     * @throws Swc4jByteCodeCompilerException if the type of a module variable is not known yet
+     */
+    public String getVariableType(String name) throws Swc4jByteCodeCompilerException {
+        String type = compiler.getMemory().getCompilationContext().getInferredType(name, null);
+        if (type == null) {
+            MemberResolver.ResolvedField field = findModuleVariable(name);
+            type = field == null ? null : field.fieldInfo().descriptor();
+        }
+        return type;
+    }
+
+    private ScopedTypeAliasRegistry.TypeAlias getVisibleTypeAlias(String qualifiedName) {
+        ScopedTypeAliasRegistry.TypeAlias typeAlias =
+                compiler.getMemory().getScopedTypeAliasRegistry().getTypeAlias(qualifiedName);
+        return typeAlias != null && compiler.getMemory().getScopedJavaTypeRegistry()
+                .isVisible(typeAlias.isExported(), typeAlias.packageName()) ? typeAlias : null;
+    }
+
+    /**
+     * Run an action where the names in the type of an alias are looked up: in the namespace of its declaration and
+     * with the type arguments.
+     */
+    private <T> T inTypeAlias(
+            ScopedTypeAliasRegistry.TypeAlias typeAlias,
+            Swc4jAstTsTypeParamInstantiation typeArgs,
+            TypeSupplier<T> action) throws Swc4jByteCodeCompilerException {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        TypeParameterScope typeParameterScope = new TypeParameterScope();
+        if (typeAlias.typeParamDecl() != null) {
+            List<Swc4jAstTsTypeParam> typeParams = typeAlias.typeParamDecl().getParams();
+            for (int i = 0; i < typeParams.size(); i++) {
+                Swc4jAstTsTypeParam typeParam = typeParams.get(i);
+                boolean hasTypeArg = typeArgs != null && i < typeArgs.getParams().size();
+                typeParameterScope.addTypeParameter(typeParam.getName().getSym(),
+                        hasTypeArg ? null : typeParam.getDefault().or(typeParam::getConstraint).orElse(null));
+                if (hasTypeArg) {
+                    // The arguments belong to the scope that uses the alias
+                    typeParameterScope.setTypeArgument(
+                            typeParam.getName().getSym(), toElementType(typeArgs.getParams().get(i)));
+                }
+            }
+        }
+        if (!resolvingTypeAliases.add(typeAlias)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), typeAlias.type(),
+                    "The type alias " + typeAlias.name() + " refers to itself");
+        }
+        compiler.getMemory().getScopedPackage().enterPackage(typeAlias.packageName());
+        context.pushTypeParameterScope(typeParameterScope);
+        try {
+            return action.get();
+        } finally {
+            if (!typeParameterScope.isEmpty()) {
+                context.popTypeParameterScope();
+            }
+            compiler.getMemory().getScopedPackage().exitScope();
+            resolvingTypeAliases.remove(typeAlias);
+        }
     }
 
     /**
@@ -636,6 +803,10 @@ public final class TypeResolver {
                 return ConstantJavaType.LJAVA_LANG_OBJECT;
             }
             String type = inferTypeFromExpr(elem.get().getExpr());
+            if (type != null && elementType != null && isCharacter(type) != isCharacter(elementType)) {
+                // The list contains a Character, which is not a Number
+                return ConstantJavaType.LJAVA_LANG_OBJECT;
+            }
             hasNull |= type == null;
             elementType = getCommonType(elementType == null ? type : elementType, type == null ? elementType : type);
         }
@@ -646,73 +817,59 @@ public final class TypeResolver {
     }
 
     /**
-     * Infer the JVM type descriptor for an object literal property key.
-     * <p>
-     * Handles different property name types:
-     * - IdentName → String (identifier keys are always strings)
-     * - Str → String (string literal keys)
-     * - Number → Integer, Long, or Double based on the actual numeric value
-     * - BigInt → Long or BigInteger based on size
-     * - ComputedPropName → Inferred from the computed expression
+     * Infer the type of an expression together with the types of its elements. This resolves a chain of members and
+     * calls only once.
      *
-     * @param key Property name AST node
-     * @return JVM type descriptor (e.g., "Ljava/lang/String;", "Ljava/lang/Integer;", "D")
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param expr the expression
+     * @return the types, whose type descriptor is null for null
+     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
      */
-    public String inferKeyType(
-            ISwc4jAstPropName key) throws Swc4jByteCodeCompilerException {
-        if (key == null) {
-            return ConstantJavaType.LJAVA_LANG_STRING; // Default to String
+    public GenericTypeInfo.ElementType inferElementType(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        if (expr instanceof Swc4jAstParenExpr parenExpr) {
+            return inferElementType(parenExpr.getExpr());
+        } else if (expr instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
+            return inferElementType(tsNonNullExpr.getExpr());
+        } else if (expr instanceof Swc4jAstCallExpr callExpr) {
+            return compiler.getCallExpressionProcessor().inferElementType(callExpr);
+        } else if (expr instanceof Swc4jAstOptChainExpr optChainExpr) {
+            return compiler.getOptionalChainExpressionProcessor().inferElementType(optChainExpr);
         }
+        ValueLocation location = ValueLocation.of(compiler, expr);
+        return location != null
+                ? new GenericTypeInfo.ElementType(location.getType(), location.getGenericTypeInfo())
+                : new GenericTypeInfo.ElementType(inferTypeFromExpr(expr), inferGenericTypeInfo(expr));
+    }
 
-        // IdentName keys are always strings
-        if (key instanceof Swc4jAstIdentName) {
-            return ConstantJavaType.LJAVA_LANG_STRING;
+    /**
+     * Get the declared content of the collection that an expression returns.
+     *
+     * @param expr the expression
+     * @return the type info or null if it is not known
+     * @throws Swc4jByteCodeCompilerException if the type of the expression cannot be resolved
+     */
+    public GenericTypeInfo inferGenericTypeInfo(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        if (expr instanceof Swc4jAstParenExpr parenExpr) {
+            return inferGenericTypeInfo(parenExpr.getExpr());
+        } else if (expr instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
+            return inferGenericTypeInfo(tsNonNullExpr.getExpr());
+        } else if (expr instanceof Swc4jAstTsAsExpr tsAsExpr) {
+            return getGenericTypeInfo(tsAsExpr.getTypeAnn());
+        } else if (expr instanceof Swc4jAstTsTypeAssertion tsTypeAssertion) {
+            return getGenericTypeInfo(tsTypeAssertion.getTypeAnn());
+        } else if (expr instanceof Swc4jAstIdent || expr instanceof Swc4jAstMemberExpr
+                || expr instanceof Swc4jAstSuperPropExpr) {
+            ValueLocation location = ValueLocation.of(compiler, expr);
+            return location == null ? null : location.getGenericTypeInfo();
+        } else if (expr instanceof Swc4jAstCallExpr callExpr) {
+            return compiler.getCallExpressionProcessor().inferElementType(callExpr).genericTypeInfo();
+        } else if (expr instanceof Swc4jAstOptChainExpr optChainExpr) {
+            return compiler.getOptionalChainExpressionProcessor().inferElementType(optChainExpr).genericTypeInfo();
+        } else if (expr instanceof Swc4jAstCondExpr condExpr) {
+            GenericTypeInfo genericTypeInfo = inferGenericTypeInfo(condExpr.getCons());
+            return genericTypeInfo != null && genericTypeInfo.equals(inferGenericTypeInfo(condExpr.getAlt()))
+                    ? genericTypeInfo : null;
         }
-
-        // String literal keys
-        if (key instanceof Swc4jAstStr) {
-            return ConstantJavaType.LJAVA_LANG_STRING;
-        }
-
-        // Numeric keys - infer specific numeric type
-        if (key instanceof Swc4jAstNumber number) {
-            double value = number.getValue();
-
-            // Check if it's a whole number (no decimal part)
-            if (value == Math.floor(value) && !Double.isInfinite(value)) {
-                // It's an integer value
-                long longValue = (long) value;
-
-                // Check if it fits in an int
-                if (longValue >= Integer.MIN_VALUE && longValue <= Integer.MAX_VALUE) {
-                    return ConstantJavaType.LJAVA_LANG_INTEGER;
-                }
-
-                // It needs a long
-                return ConstantJavaType.LJAVA_LANG_LONG;
-            }
-
-            // It has a decimal part - use Double
-            return ConstantJavaType.LJAVA_LANG_DOUBLE;
-        }
-
-        // BigInt keys - always Long or BigInteger
-        if (key instanceof Swc4jAstBigInt bigInt) {
-            // For now, default to Long
-            // In the future, could parse the BigInt value and choose BigInteger if needed
-            return ConstantJavaType.LJAVA_LANG_LONG;
-        }
-
-        // Computed property names - infer from expression
-        if (key instanceof Swc4jAstComputedPropName computed) {
-            ISwc4jAstExpr expr = computed.getExpr();
-            String inferredType = inferTypeFromExpr(expr);
-            return inferredType != null ? inferredType : ConstantJavaType.LJAVA_LANG_STRING;
-        }
-
-        // Default to String for any unknown key type
-        return ConstantJavaType.LJAVA_LANG_STRING;
+        return null;
     }
 
     /**
@@ -760,13 +917,17 @@ public final class TypeResolver {
         } else if (expr instanceof Swc4jAstObjectLit) {
             return ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP;
         } else if (expr instanceof Swc4jAstIdent ident) {
-            return compiler.getMemory().getCompilationContext()
-                    .getInferredType(ident.getSym(), ConstantJavaType.LJAVA_LANG_OBJECT);
+            return inferTypeFromIdent(ident);
         } else if (expr instanceof Swc4jAstThisExpr) {
             return ThisUtils.getThisType(compiler);
         } else if (expr instanceof Swc4jAstMemberExpr || expr instanceof Swc4jAstSuperPropExpr) {
             ValueLocation location = ValueLocation.of(compiler, expr);
-            return location == null ? ConstantJavaType.LJAVA_LANG_OBJECT : location.getType();
+            if (location != null) {
+                return location.getType();
+            }
+            FunctionTypeResolver.FunctionReference reference = compiler.getFunctionTypeResolver().findReference(expr);
+            return reference == null ? ConstantJavaType.LJAVA_LANG_OBJECT
+                    : compiler.getFunctionTypeResolver().getReferenceType(reference);
         } else if (expr instanceof Swc4jAstCallExpr callExpr) {
             return compiler.getCallExpressionProcessor().inferType(callExpr);
         } else if (expr instanceof Swc4jAstOptChainExpr optChainExpr) {
@@ -800,7 +961,8 @@ public final class TypeResolver {
         } else if (expr instanceof Swc4jAstTsTypeAssertion tsTypeAssertion) {
             return mapTsTypeToDescriptor(tsTypeAssertion.getTypeAnn());
         } else if (expr instanceof Swc4jAstTsSatisfiesExpr tsSatisfiesExpr) {
-            return mapTsTypeToDescriptor(tsSatisfiesExpr.getTypeAnn());
+            // The type is only checked, the expression keeps its own one
+            return inferTypeFromExpr(tsSatisfiesExpr.getExpr());
         } else if (expr instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
             return inferTypeFromExpr(tsNonNullExpr.getExpr());
         } else if (expr instanceof Swc4jAstTsConstAssertion tsConstAssertion) {
@@ -809,6 +971,54 @@ public final class TypeResolver {
             return inferTypeFromExpr(tsInstantiation.getExpr());
         }
         return ConstantJavaType.LJAVA_LANG_OBJECT;
+    }
+
+    private String inferTypeFromIdent(Swc4jAstIdent ident) throws Swc4jByteCodeCompilerException {
+        String type = getVariableType(ident.getSym());
+        if (type != null) {
+            return type;
+        }
+        FunctionTypeResolver.FunctionReference reference = compiler.getFunctionTypeResolver().findReference(ident);
+        if (reference != null) {
+            return compiler.getFunctionTypeResolver().getReferenceType(reference);
+        }
+        // These names are no keywords, so a variable can hide them
+        return ident.isUndefined() ? null
+                : ident.isNaN() || ident.isInfinity() ? ConstantJavaType.ABBR_DOUBLE : ConstantJavaType.LJAVA_LANG_OBJECT;
+    }
+
+    /**
+     * Check if a call can omit a parameter.
+     *
+     * @param pat the parameter
+     * @return true if the parameter has a default value or if it is optional
+     */
+    public boolean isOmittable(ISwc4jAstPat pat) {
+        return pat instanceof Swc4jAstAssignPat || isOptional(pat);
+    }
+
+    /**
+     * Check if a parameter is optional, as in {@code x?: int}.
+     *
+     * @param pat the parameter
+     * @return true if null stands for a missing argument
+     */
+    public boolean isOptional(ISwc4jAstPat pat) {
+        return pat instanceof Swc4jAstBindingIdent bindingIdent ? bindingIdent.getId().isOptional()
+                : pat instanceof Swc4jAstArrayPat arrayPat ? arrayPat.isOptional()
+                : pat instanceof Swc4jAstObjectPat objectPat && objectPat.isOptional();
+    }
+
+    /**
+     * Check if an expression is the name undefined.
+     *
+     * @param expr the expression
+     * @return true if it is undefined and not a variable with this name
+     * @throws Swc4jByteCodeCompilerException if the type of a module variable is not known yet
+     */
+    public boolean isUndefined(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        return AstUtils.stripParentheses(expr) instanceof Swc4jAstIdent ident && ident.isUndefined()
+                && getVariableType(ident.getSym()) == null;
     }
 
     private String mapImportTypeToDescriptor(Swc4jAstTsImportType importType) throws Swc4jByteCodeCompilerException {
@@ -821,42 +1031,24 @@ public final class TypeResolver {
         }
         String importPath = importType.getArg().getValue();
         if (importPath == null || importPath.isEmpty() || importPath.startsWith(".")) {
-            return mapTypeNameToDescriptor(qualifierName);
+            return mapTypeNameToDescriptor(importType, qualifierName, null);
         }
         String resolvedTypeName = importPath.replace('/', '.') + "." + qualifierName;
-        return mapTypeNameToDescriptor(resolvedTypeName);
+        return mapTypeNameToDescriptor(importType, resolvedTypeName, null);
     }
 
     private String mapIndexedAccessTypeToDescriptor(
             Swc4jAstTsIndexedAccessType indexedAccessType) throws Swc4jByteCodeCompilerException {
-        ISwc4jAstTsType objType = indexedAccessType.getObjType();
-        ISwc4jAstTsType indexType = indexedAccessType.getIndexType();
-
-        if (objType instanceof Swc4jAstTsArrayType arrayType) {
-            return mapTsTypeToDescriptor(arrayType.getElemType());
-        }
-
-        if (objType instanceof Swc4jAstTsTypeRef typeRef
-                && typeRef.getTypeName() instanceof Swc4jAstIdent ident
-                && ConstantJavaType.TYPE_ALIAS_ARRAY.equals(ident.getSym())
-                && typeRef.getTypeParams().isPresent()
-                && typeRef.getTypeParams().get().getParams().size() == 1) {
-            return mapTsTypeToDescriptor(typeRef.getTypeParams().get().getParams().get(0));
-        }
-
-        if (objType instanceof Swc4jAstTsTupleType tupleType) {
-            Integer tupleIndex = getTupleLiteralIndex(indexType);
-            if (tupleIndex != null && tupleIndex < tupleType.getElemTypes().size()) {
-                return mapTsTypeToDescriptor(tupleType.getElemTypes().get(tupleIndex).getTy());
-            }
+        GenericTypeInfo genericTypeInfo = getGenericTypeInfo(indexedAccessType.getObjType());
+        if (genericTypeInfo == null) {
+            // The type has to exist, even if nothing is known about its members
+            mapTsTypeToDescriptor(indexedAccessType.getObjType());
             return ConstantJavaType.LJAVA_LANG_OBJECT;
         }
-
-        String objDescriptor = mapTsTypeToDescriptor(objType);
-        if (objDescriptor.startsWith(ConstantJavaType.ARRAY_PREFIX)) {
-            return TypeConversionUtils.getArrayElementType(objDescriptor);
-        }
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
+        Integer index = getTupleLiteralIndex(indexedAccessType.getIndexType());
+        GenericTypeInfo.ElementType elementType = !genericTypeInfo.isTuple() ? genericTypeInfo.getElementType()
+                : index == null ? null : genericTypeInfo.getElementType(index);
+        return elementType == null ? ConstantJavaType.LJAVA_LANG_OBJECT : elementType.type();
     }
 
     private String mapIntersectionTypeToDescriptor(
@@ -874,6 +1066,23 @@ public final class TypeResolver {
         return descriptor;
     }
 
+    /**
+     * Get the descriptor of a Java type in the compiler options. The class does not have to exist during the
+     * compilation.
+     */
+    private String mapJavaTypeNameToDescriptor(String typeName) {
+        String primitiveDescriptor = getPrimitiveDescriptor(typeName);
+        if (primitiveDescriptor != null) {
+            return primitiveDescriptor;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().getVisibleType(typeName);
+        if (typeInfo != null) {
+            return "L" + typeInfo.getInternalName() + ";";
+        }
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveNestedOrNull(typeName);
+        return clazz == null ? "L" + typeName.replace('.', '/') + ";" : clazz.descriptorString();
+    }
+
     private String mapRestTypeToDescriptor(
             Swc4jAstTsRestType restType) throws Swc4jByteCodeCompilerException {
         String componentDescriptor = mapTsTypeToDescriptor(restType.getTypeAnn());
@@ -889,7 +1098,7 @@ public final class TypeResolver {
     private String mapTsLiteralTypeToDescriptor(
             ISwc4jAstTsLit lit) {
         if (lit instanceof Swc4jAstBigInt) {
-            return ConstantJavaType.ABBR_LONG;
+            return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
         }
         if (lit instanceof Swc4jAstBool) {
             return ConstantJavaType.ABBR_BOOLEAN;
@@ -924,6 +1133,14 @@ public final class TypeResolver {
             return ConstantJavaType.LJAVA_LANG_OBJECT;
         } else if (tsType instanceof Swc4jAstTsOptionalType optionalType) {
             return mapTsTypeToDescriptor(optionalType.getTypeAnn());
+        } else if (tsType instanceof Swc4jAstTsParenthesizedType parenthesizedType) {
+            return mapTsTypeToDescriptor(parenthesizedType.getTypeAnn());
+        } else if (tsType instanceof Swc4jAstTsThisType) {
+            String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
+            return currentClass == null ? ConstantJavaType.LJAVA_LANG_OBJECT : "L" + currentClass + ";";
+        } else if (tsType instanceof Swc4jAstTsTypeLit) {
+            // The members of an object without a class are accessed at runtime
+            return ConstantJavaType.LJAVA_LANG_OBJECT;
         } else if (tsType instanceof Swc4jAstTsArrayType arrayType) {
             // type[] syntax - maps to Java array
             String elemType = mapTsTypeToDescriptor(arrayType.getElemType());
@@ -972,98 +1189,71 @@ public final class TypeResolver {
                 case TsBooleanKeyword -> ConstantJavaType.ABBR_BOOLEAN;
                 case TsNumberKeyword -> ConstantJavaType.ABBR_DOUBLE;  // Default to double for number
                 case TsStringKeyword -> ConstantJavaType.LJAVA_LANG_STRING;
-                case TsBigIntKeyword -> ConstantJavaType.ABBR_LONG;  // Map to long
+                case TsBigIntKeyword -> ConstantJavaType.LJAVA_MATH_BIGINTEGER;
                 case TsVoidKeyword -> ConstantJavaType.ABBR_VOID;
             };
         } else if (tsType instanceof Swc4jAstTsTypeRef typeRef) {
-            ISwc4jAstTsEntityName entityName = typeRef.getTypeName();
-            if (entityName instanceof Swc4jAstIdent ident) {
-                String typeName = ident.getSym();
-                // Check if this is Array<T> generic syntax
-                if (ConstantJavaType.TYPE_ALIAS_ARRAY.equals(typeName)) {
-                    // Array<T> syntax - maps to List interface (more flexible than ArrayList)
-                    return ConstantJavaType.LJAVA_UTIL_LIST;
-                }
-                // Phase 2: Check if this is Record<K, V> generic syntax
-                if (ConstantJavaType.TYPE_ALIAS_RECORD.equals(typeName)) {
-                    // Record<K, V> syntax - maps to LinkedHashMap
-                    return ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP;
-                }
-                return mapTypeNameToDescriptor(typeName);
+            String typeName = AstUtils.extractQualifiedName(typeRef.getTypeName());
+            if (ConstantJavaType.TYPE_ALIAS_ARRAY.equals(typeName)) {
+                // Array<T> syntax - maps to List interface (more flexible than ArrayList)
+                return ConstantJavaType.LJAVA_UTIL_LIST;
             }
+            if (ConstantJavaType.TYPE_ALIAS_RECORD.equals(typeName)) {
+                // Record<K, V> syntax - maps to LinkedHashMap
+                return ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP;
+            }
+            return mapTypeNameToDescriptor(typeRef, typeName, typeRef.getTypeParams().orElse(null));
         } else if (tsType instanceof Swc4jAstTsFnType fnType) {
             // Function type syntax: (a: int, b: int) => int
             // Generate a custom functional interface at compile time
             List<String> paramTypes = new ArrayList<>();
+            boolean isVarArgs = false;
             for (ISwc4jAstTsFnParam param : fnType.getParams()) {
-                paramTypes.add(param instanceof ISwc4jAstPat pat
-                        ? extractParameterType(pat) : ConstantJavaType.LJAVA_LANG_OBJECT);
+                paramTypes.add(extractParameterType((ISwc4jAstPat) param));
+                isVarArgs = param instanceof Swc4jAstRestPat;
             }
-            return generateFunctionalInterface(paramTypes, mapTsTypeToDescriptor(fnType.getTypeAnn().getTypeAnn()));
+            return compiler.getFunctionTypeResolver().getInterfaceDescriptor(
+                    paramTypes, mapTsTypeToDescriptor(fnType.getTypeAnn().getTypeAnn()), isVarArgs);
         }
-        // Default to Object for unknown types
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
+        throw new Swc4jByteCodeCompilerException(
+                getSourceCode(), tsType, "Unsupported type: " + tsType.getType().name());
+    }
+
+    private String mapTypeAliasToDescriptor(
+            ScopedTypeAliasRegistry.TypeAlias typeAlias, Swc4jAstTsTypeParamInstantiation typeArgs)
+            throws Swc4jByteCodeCompilerException {
+        return inTypeAlias(typeAlias, typeArgs, () -> mapTsTypeToDescriptor(typeAlias.type()));
     }
 
     /**
-     * Map type name to descriptor string.
+     * Map the name of a type to a JVM descriptor.
      *
-     * @param typeName the type name
-     * @return the string
-     * @throws Swc4jByteCodeCompilerException if the type cannot be resolved
+     * @param ast      the AST node that contains the name
+     * @param typeName the simple or qualified name
+     * @param typeArgs the type arguments or null
+     * @return the type descriptor
+     * @throws Swc4jByteCodeCompilerException if there is no such type
      */
     public String mapTypeNameToDescriptor(
-            String typeName) throws Swc4jByteCodeCompilerException {
-        // First check if this is a type parameter (for generics support)
-        var context = compiler.getMemory().getCompilationContext();
+            ISwc4jAst ast, String typeName, Swc4jAstTsTypeParamInstantiation typeArgs)
+            throws Swc4jByteCodeCompilerException {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
         if (context.isTypeParameter(typeName)) {
-            // Type parameter - resolve to its constraint type (type erasure)
-            var constraintOpt = context.resolveTypeParameter(typeName);
-            if (constraintOpt.isPresent()) {
-                // Has constraint (e.g., T extends Number) - erase to constraint type
-                return mapTsTypeToDescriptor(constraintOpt.get());
-            } else {
-                // No constraint - erase to Object
-                return ConstantJavaType.LJAVA_LANG_OBJECT;
+            GenericTypeInfo.ElementType typeArgument = context.getTypeArgument(typeName);
+            if (typeArgument != null) {
+                return typeArgument.type();
             }
+            // Type erasure: a type parameter without a constraint is an Object
+            Optional<ISwc4jAstTsType> constraint = context.resolveTypeParameter(typeName);
+            return constraint.isPresent()
+                    ? mapTsTypeToDescriptor(constraint.get()) : ConstantJavaType.LJAVA_LANG_OBJECT;
         }
-
-        // A declared class wins, which can be in the default package or in the current namespace
-        JavaTypeInfo typeInfo = compiler.getMemory().resolveJavaType(typeName);
-        if (typeInfo != null) {
-            return "L" + typeInfo.getInternalName() + ";";
+        String descriptor = findTypeDescriptor(typeName, typeArgs);
+        if (descriptor == null) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), ast, "Unresolved type: '" + typeName + "'. "
+                    + "Import it or register it as a type alias.");
         }
-        String resolvedType = compiler.getMemory().getScopedTypeAliasRegistry().resolve(typeName);
-        if (resolvedType == null) {
-            resolvedType = typeName;
-        }
-
-        return switch (resolvedType) {
-            case ConstantJavaType.TYPEOF_BOOLEAN -> ConstantJavaType.ABBR_BOOLEAN;
-            case ConstantJavaType.PRIMITIVE_BYTE -> ConstantJavaType.ABBR_BYTE;
-            case ConstantJavaType.PRIMITIVE_CHAR -> ConstantJavaType.ABBR_CHARACTER;
-            case ConstantJavaType.PRIMITIVE_DOUBLE -> ConstantJavaType.ABBR_DOUBLE;
-            case ConstantJavaType.PRIMITIVE_FLOAT -> ConstantJavaType.ABBR_FLOAT;
-            case ConstantJavaType.PRIMITIVE_INT -> ConstantJavaType.ABBR_INTEGER;
-            case ConstantJavaType.PRIMITIVE_LONG -> ConstantJavaType.ABBR_LONG;
-            case ConstantJavaType.PRIMITIVE_SHORT -> ConstantJavaType.ABBR_SHORT;
-            case ConstantJavaType.PRIMITIVE_VOID -> ConstantJavaType.ABBR_VOID;
-            default -> {
-                // Check if this is an enum type - resolve to fully qualified name
-                String qualifiedName = resolveEnumTypeName(resolvedType);
-                // If the type name was not resolved (no package prefix, not an enum, not qualified),
-                // it would produce an invalid descriptor like "LObject;" — throw instead.
-                // Exclude single uppercase letter names (likely generic type parameters like T, K, V)
-                // that may not be registered in the current context during early analysis phases.
-                if (qualifiedName.equals(resolvedType) && !resolvedType.contains(".")
-                        && resolvedType.length() > 1) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), null,
-                            "Unresolved type: '" + typeName + "'. "
-                                    + "Import it or register it as a type alias.");
-                }
-                yield "L" + qualifiedName.replace('.', '/') + ";";
-            }
-        };
+        return descriptor;
     }
 
     private String mapTypeOperatorToDescriptor(
@@ -1085,18 +1275,8 @@ public final class TypeResolver {
             if (qualifiedName == null || qualifiedName.isEmpty()) {
                 return ConstantJavaType.LJAVA_LANG_OBJECT;
             }
-            if (qualifiedName.contains(".")) {
-                return mapTypeNameToDescriptor(qualifiedName);
-            }
-            CompilationContext context = compiler.getMemory().getCompilationContext();
-            String inferredType = context.getInferredType(qualifiedName, null);
-            if (inferredType != null) {
-                return inferredType;
-            }
-            String resolvedAlias = compiler.getMemory().getScopedTypeAliasRegistry().resolve(qualifiedName);
-            if (resolvedAlias != null) {
-                return mapTypeNameToDescriptor(resolvedAlias);
-            }
+            String variableType = getVariableType(qualifiedName);
+            return variableType == null ? mapTypeNameToDescriptor(typeQuery, qualifiedName, null) : variableType;
         }
         return ConstantJavaType.LJAVA_LANG_OBJECT;
     }
@@ -1129,150 +1309,60 @@ public final class TypeResolver {
     }
 
     /**
-     * Parses {@code Array<T>} type annotation and extracts the element type.
-     * <p>
-     * Supports:
-     * <ul>
-     * <li>{@code Array<number>} → "I" (int)</li>
-     * <li>{@code Array<string>} → "Ljava/lang/String;"</li>
-     * <li>{@code Array<Array<number>>} → nested array handling</li>
-     * </ul>
+     * Find the class that a name refers to at the current position.
      *
-     * @param tsType TypeScript type annotation (expected to be TsTypeRef for Array)
-     * @return element type descriptor, or null if not an Array type
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param name the simple or qualified name
+     * @return the class, or null if there is none or if the name stands for another type
+     * @throws Swc4jByteCodeCompilerException if the name is an alias that cannot be resolved
      */
-    public String parseArrayType(ISwc4jAstTsType tsType) throws Swc4jByteCodeCompilerException {
-        if (!(tsType instanceof Swc4jAstTsTypeRef typeRef)) {
+    public JavaTypeInfo resolveClass(String name) throws Swc4jByteCodeCompilerException {
+        String descriptor = name == null ? null : findTypeDescriptor(name, null);
+        if (descriptor == null || !TypeConversionUtils.isObjectDescriptor(descriptor)) {
             return null;
         }
-
-        // Check if this is an "Array" type
-        ISwc4jAstTsEntityName entityName = typeRef.getTypeName();
-        if (!(entityName instanceof Swc4jAstIdent ident)) {
-            return null;
+        String internalName = TypeConversionUtils.descriptorToInternalName(descriptor);
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        if (typeInfo != null) {
+            return typeInfo;
         }
-
-        String typeName = ident.getSym();
-        if (!ConstantJavaType.TYPE_ALIAS_ARRAY.equals(typeName)) {
-            return null;
-        }
-
-        // Extract type parameter
-        Optional<Swc4jAstTsTypeParamInstantiation> typeParamsOpt = typeRef.getTypeParams();
-        if (typeParamsOpt.isEmpty()) {
-            // Array without type parameter - default to Array<Object>
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
-        }
-
-        Swc4jAstTsTypeParamInstantiation typeParams = typeParamsOpt.get();
-        List<ISwc4jAstTsType> params = typeParams.getParams();
-
-        if (params.isEmpty() || params.size() > 1) {
-            // Array type must have exactly 1 type parameter
-            return null;
-        }
-
-        // Parse element type (first and only parameter)
-        ISwc4jAstTsType elementTsType = params.get(0);
-        return mapTsTypeToDescriptor(elementTsType);
+        int lastSlash = internalName.lastIndexOf('/');
+        return new JavaTypeInfo(
+                internalName.substring(lastSlash + 1),
+                internalName.substring(0, Math.max(0, lastSlash)).replace('/', '.'),
+                internalName,
+                ClassHierarchyUtils.isInterface(compiler, internalName) ? JavaType.INTERFACE : JavaType.CLASS);
     }
 
     /**
-     * Parse {@code Record<K, V>} type annotation to extract generic type parameters.
-     * <p>
-     * Supports:
-     * - {@code Record<string, number>} → GenericTypeInfo.of("Ljava/lang/String;", "I")
-     * - {@code Record<number, string>} → GenericTypeInfo.of("Ljava/lang/Integer;", "Ljava/lang/String;")
-     * - {@code Record<string, Record<string, number>>} → GenericTypeInfo.ofNested(...)
+     * Find the class that a name refers to at the current position.
      *
-     * @param tsType TypeScript type annotation (expected to be TsTypeRef with type params)
-     * @return GenericTypeInfo containing key and value type descriptors, or null if not a Record type
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     * @param ast  the AST node that contains the name
+     * @param name the simple or qualified name
+     * @return the class
+     * @throws Swc4jByteCodeCompilerException if there is no such class
      */
-    public GenericTypeInfo parseRecordType(
-            ISwc4jAstTsType tsType) throws Swc4jByteCodeCompilerException {
-        if (!(tsType instanceof Swc4jAstTsTypeRef typeRef)) {
-            return null;
+    public JavaTypeInfo resolveClass(ISwc4jAst ast, String name) throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo typeInfo = resolveClass(name);
+        if (typeInfo == null) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), ast,
+                    "Unresolved type: '" + name + "'. Import it or register it as a type alias.");
         }
-
-        // Check if this is a "Record" type
-        ISwc4jAstTsEntityName entityName = typeRef.getTypeName();
-        if (!(entityName instanceof Swc4jAstIdent ident)) {
-            return null;
-        }
-
-        String typeName = ident.getSym();
-        if (!ConstantJavaType.TYPE_ALIAS_RECORD.equals(typeName)) {
-            return null;
-        }
-
-        // Extract type parameters
-        Optional<Swc4jAstTsTypeParamInstantiation> typeParamsOpt = typeRef.getTypeParams();
-        if (typeParamsOpt.isEmpty()) {
-            // Record without type parameters - default to Record<string, Object>
-            return GenericTypeInfo.of(ConstantJavaType.LJAVA_LANG_STRING, ConstantJavaType.LJAVA_LANG_OBJECT);
-        }
-
-        Swc4jAstTsTypeParamInstantiation typeParams = typeParamsOpt.get();
-        List<ISwc4jAstTsType> params = typeParams.getParams();
-
-        if (params.size() != 2) {
-            // Record type must have exactly 2 type parameters
-            return null;
-        }
-
-        // Parse key type (first parameter)
-        ISwc4jAstTsType keyTsType = params.get(0);
-        String keyType = mapTsTypeToDescriptor(keyTsType);
-
-        // Parse value type (second parameter)
-        ISwc4jAstTsType valueTsType = params.get(1);
-
-        // Check if value type is a nested Record
-        GenericTypeInfo nestedInfo = parseRecordType(valueTsType);
-        if (nestedInfo != null) {
-            // Nested Record type: Record<K, Record<K2, V2>>
-            return GenericTypeInfo.ofNested(keyType, nestedInfo);
-        }
-
-        // Check if value type is an Array
-        String arrayElementType = parseArrayType(valueTsType);
-        if (arrayElementType != null) {
-            // Array value type: Record<K, Array<T>>
-            return GenericTypeInfo.ofArray(keyType, arrayElementType);
-        }
-
-        // Simple Record type: Record<K, V>
-        String valueType = mapTsTypeToDescriptor(valueTsType);
-        return GenericTypeInfo.of(keyType, valueType);
+        return typeInfo;
     }
 
-    /**
-     * Resolve an enum type name to its fully qualified name.
-     * If the type is an enum registered in EnumRegistry, returns the qualified name.
-     * Otherwise, returns the type name as-is with package prefix if available.
-     */
-    private String resolveEnumTypeName(String typeName) {
-        // If already qualified (contains '.'), return as-is
-        if (typeName.contains(".")) {
-            return typeName;
-        }
-
-        // Try to find the enum in the registry by checking if any member exists
-        // We use a dummy member name since we just want to know if the enum exists
-        for (String qualifiedName : compiler.getMemory().getScopedJavaTypeRegistry().getAllEnumNames()) {
-            if (qualifiedName.endsWith("." + typeName)) {
-                return qualifiedName;
+    private GenericTypeInfo.ElementType toElementType(ISwc4jAstTsType tsType) throws Swc4jByteCodeCompilerException {
+        if (tsType instanceof Swc4jAstTsTypeRef typeRef && typeRef.getTypeName() instanceof Swc4jAstIdent ident) {
+            GenericTypeInfo.ElementType typeArgument =
+                    compiler.getMemory().getCompilationContext().getTypeArgument(ident.getSym());
+            if (typeArgument != null) {
+                return typeArgument;
             }
         }
+        return new GenericTypeInfo.ElementType(mapTsTypeToDescriptor(tsType), getGenericTypeInfo(tsType));
+    }
 
-        // Not an enum or not registered yet - add package prefix if available
-        String packagePrefix = compiler.getOptions().packagePrefix();
-        if (!packagePrefix.isEmpty()) {
-            return packagePrefix + "." + typeName;
-        }
-
-        return typeName;
+    @FunctionalInterface
+    private interface TypeSupplier<T> {
+        T get() throws Swc4jByteCodeCompilerException;
     }
 }

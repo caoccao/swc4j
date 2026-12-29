@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 import com.caoccao.swc4j.ast.enums.Swc4jAstAssignOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
@@ -27,9 +28,11 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
@@ -105,7 +108,7 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
         if (location == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), assignExpr, left instanceof Swc4jAstBindingIdent bindingIdent
                     ? "Undefined variable: " + bindingIdent.getId().getSym()
-                    : "Assignment expression not yet supported: " + left);
+                    : "Cannot resolve the target of the assignment: " + AstUtils.getSourceText(compiler, left));
         }
         location.checkAssignable();
         location.generateReceiver(code, classWriter);
@@ -188,12 +191,17 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             Swc4jAstAssignExpr assignExpr,
             ISwc4jAstPat pat,
             boolean hasValue) throws Swc4jByteCodeCompilerException {
-        compiler.getExpressionProcessor().generateValue(
-                code, classWriter, assignExpr.getRight(), ConstantJavaType.LJAVA_LANG_OBJECT);
+        ISwc4jAstExpr right = assignExpr.getRight();
+        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, right, null);
         if (hasValue) {
-            code.dup();
+            if (CodeGeneratorUtils.getSlotSize(type) == 2) {
+                code.dup2();
+            } else {
+                code.dup();
+            }
         }
-        PatternExtractionUtils.generateExtraction(compiler, code, classWriter, pat, null);
+        PatternExtractionUtils.generateExtraction(compiler, code, classWriter, pat, new GenericTypeInfo.ElementType(
+                type, compiler.getTypeResolver().inferGenericTypeInfo(right)), null);
     }
 
     private void generateRight(
@@ -210,7 +218,8 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             StringApiUtils.convertToString(code, classWriter, rightType);
             return;
         }
-        compiler.getExpressionProcessor().generateValue(code, classWriter, assignExpr.getRight(), type);
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, assignExpr.getRight(), type, location.getGenericTypeInfo());
     }
 
     private void generateStore(
@@ -225,18 +234,22 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
     }
 
     /**
-     * Infer the type of an assignment, which is the one of its target. An element of a list or an entry of a map
-     * can hold any object, so there the assigned value knows its type better.
+     * Infer the type of an assignment expression.
      *
-     * @param assignExpr the assignment
-     * @return the descriptor, or null for a null
-     * @throws Swc4jByteCodeCompilerException if a type is unknown
+     * @param assignExpr the assign expression AST node
+     * @return the type descriptor
+     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
      */
     public String inferType(Swc4jAstAssignExpr assignExpr) throws Swc4jByteCodeCompilerException {
+        if (assignExpr.getLeft() instanceof Swc4jAstArrayPat || assignExpr.getLeft() instanceof Swc4jAstObjectPat) {
+            // The value of a pattern assignment is the right side
+            return compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight());
+        }
         ValueLocation location = ValueLocation.of(compiler, assignExpr.getLeft());
         if (location == null) {
             return ConstantJavaType.LJAVA_LANG_OBJECT;
         }
+        // The assigned value of an element with an unknown type is known
         return location.isErased() && assignExpr.getOp() == Swc4jAstAssignOp.Assign
                 ? compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight()) : location.getType();
     }

@@ -60,13 +60,13 @@ public final class WhileStatementProcessor extends BaseAstProcessor<Swc4jAstWhil
             ClassWriter classWriter,
             Swc4jAstWhileStmt whileStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        String labelName = compiler.getMemory().getCompilationContext().popPendingLabelName();
+        List<String> labelNames = compiler.getMemory().getCompilationContext().popPendingLabelNames();
         List<Integer> endBranches = new ArrayList<>();
         LoopUtils.generateLoop(
                 compiler,
                 code,
                 classWriter,
-                labelName,
+                labelNames,
                 whileStmt.getBody(),
                 returnTypeInfo,
                 () -> endBranches.addAll(

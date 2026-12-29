@@ -164,10 +164,10 @@ public class TestCompileAstObjectLitArrayType extends BaseTestCompileSuite {
         assertThat(result).isInstanceOf(LinkedHashMap.class);
 
         @SuppressWarnings("unchecked")
-        Map<String, ArrayList<Integer>> map = (Map<String, ArrayList<Integer>>) result;
+        Map<String, ArrayList<Double>> map = (Map<String, ArrayList<Double>>) result;
         assertThat(map).containsKeys("numbers", "scores");
-        assertThat(map.get("numbers")).containsExactly(1, 2, 3);
-        assertThat(map.get("scores")).containsExactly(95, 87, 92);
+        assertThat(map.get("numbers")).containsExactly(1.0, 2.0, 3.0);
+        assertThat(map.get("scores")).containsExactly(95.0, 87.0, 92.0);
     }
 
     @ParameterizedTest
@@ -218,9 +218,9 @@ public class TestCompileAstObjectLitArrayType extends BaseTestCompileSuite {
         assertThat(result).isInstanceOf(LinkedHashMap.class);
 
         @SuppressWarnings("unchecked")
-        Map<String, ArrayList<Integer>> map = (Map<String, ArrayList<Integer>>) result;
+        Map<String, ArrayList<Double>> map = (Map<String, ArrayList<Double>>) result;
         assertThat(map).containsKeys("computed");
-        assertThat(map.get("computed")).containsExactly(10, 20, 30);
+        assertThat(map.get("computed")).containsExactly(10.0, 20.0, 30.0);
     }
 
     @ParameterizedTest
@@ -246,9 +246,9 @@ public class TestCompileAstObjectLitArrayType extends BaseTestCompileSuite {
         assertThat(result).isInstanceOf(LinkedHashMap.class);
 
         @SuppressWarnings("unchecked")
-        Map<String, ArrayList<Integer>> map = (Map<String, ArrayList<Integer>>) result;
+        Map<String, ArrayList<Double>> map = (Map<String, ArrayList<Double>>) result;
         assertThat(map).containsKeys("values");
-        assertThat(map.get("values")).containsExactly(10, 20, 30);
+        assertThat(map.get("values")).containsExactly(10.0, 20.0, 30.0);
     }
 
     @ParameterizedTest
@@ -272,10 +272,10 @@ public class TestCompileAstObjectLitArrayType extends BaseTestCompileSuite {
         assertThat(result).isInstanceOf(LinkedHashMap.class);
 
         @SuppressWarnings("unchecked")
-        Map<String, ArrayList<Integer>> map = (Map<String, ArrayList<Integer>>) result;
+        Map<String, ArrayList<Double>> map = (Map<String, ArrayList<Double>>) result;
         assertThat(map).containsKeys("empty", "filled");
         assertThat(map.get("empty")).isEmpty();
-        assertThat(map.get("filled")).containsExactly(42);
+        assertThat(map.get("filled")).containsExactly(42.0);
     }
 
     @ParameterizedTest
@@ -299,13 +299,13 @@ public class TestCompileAstObjectLitArrayType extends BaseTestCompileSuite {
         assertThat(result).isInstanceOf(LinkedHashMap.class);
 
         @SuppressWarnings("unchecked")
-        Map<String, ArrayList<ArrayList<Integer>>> map = (Map<String, ArrayList<ArrayList<Integer>>>) result;
+        Map<String, ArrayList<ArrayList<Double>>> map = (Map<String, ArrayList<ArrayList<Double>>>) result;
         assertThat(map).containsKeys("matrix", "grid");
         assertThat(map.get("matrix")).hasSize(3);
-        assertThat(map.get("matrix").get(0)).containsExactly(1, 2);
-        assertThat(map.get("matrix").get(1)).containsExactly(3, 4);
-        assertThat(map.get("matrix").get(2)).containsExactly(5, 6);
-        assertThat(map.get("grid").get(0)).containsExactly(10, 20);
-        assertThat(map.get("grid").get(1)).containsExactly(30, 40);
+        assertThat(map.get("matrix").get(0)).containsExactly(1.0, 2.0);
+        assertThat(map.get("matrix").get(1)).containsExactly(3.0, 4.0);
+        assertThat(map.get("matrix").get(2)).containsExactly(5.0, 6.0);
+        assertThat(map.get("grid").get(0)).containsExactly(10.0, 20.0);
+        assertThat(map.get("grid").get(1)).containsExactly(30.0, 40.0);
     }
 }

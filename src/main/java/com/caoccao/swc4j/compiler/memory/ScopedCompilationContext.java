@@ -39,10 +39,8 @@ public final class ScopedCompilationContext {
      * Clears all scopes except the global scope and resets it.
      */
     public void clear() {
-        while (scopeStack.size() > 1) {
-            scopeStack.pop();
-        }
-        scopeStack.peek().reset();
+        scopeStack.clear();
+        scopeStack.push(new CompilationContext());
     }
 
     /**
@@ -87,13 +85,6 @@ public final class ScopedCompilationContext {
      */
     public int getScopeDepth() {
         return scopeStack.size();
-    }
-
-    /**
-     * Resets the current compilation context.
-     */
-    public void resetCurrent() {
-        scopeStack.peek().reset();
     }
 
     /**

@@ -22,6 +22,7 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CastUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -44,7 +45,6 @@ public final class TsAsExpressionProcessor extends BaseAstProcessor<Swc4jAstTsAs
             Swc4jAstTsAsExpr asExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         // The assertion converts the value, so that 5 as double is a double
-        compiler.getExpressionProcessor().generateValue(
-                code, classWriter, asExpr.getExpr(), compiler.getTypeResolver().inferTypeFromExpr(asExpr));
+        CastUtils.generateCast(compiler, code, classWriter, asExpr.getExpr(), asExpr.getTypeAnn());
     }
 }

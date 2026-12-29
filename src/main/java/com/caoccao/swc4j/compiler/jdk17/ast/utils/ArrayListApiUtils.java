@@ -69,7 +69,7 @@ public final class ArrayListApiUtils {
      * @param items the arguments, whose lists are replaced by their elements
      * @return the new list
      */
-    public static ArrayList<Object> concat(ArrayList<?> list, Object[] items) {
+    public static ArrayList<Object> concat(List<?> list, Object[] items) {
         ArrayList<Object> result = new ArrayList<>(list);
         for (Object item : items) {
             if (item instanceof List<?> itemList) {
@@ -92,7 +92,7 @@ public final class ArrayListApiUtils {
      * @param start  the beginning index to start copying from (negative values count from end)
      * @return the modified ArrayList (same reference as input)
      */
-    public static ArrayList<Object> copyWithin(ArrayList<Object> list, int target, int start) {
+    public static List<Object> copyWithin(List<Object> list, int target, int start) {
         return copyWithin(list, target, start, list == null ? 0 : list.size());
     }
 
@@ -107,7 +107,7 @@ public final class ArrayListApiUtils {
      * @return the modified ArrayList (same reference as input)
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> copyWithin(ArrayList<Object> list, int target, int start, int end) {
+    public static List<Object> copyWithin(List<Object> list, int target, int start, int end) {
         if (list == null || list.isEmpty()) {
             return list;
         }
@@ -190,7 +190,7 @@ public final class ArrayListApiUtils {
      * @param list the ArrayList to get entries from
      * @return a new ArrayList containing [index, value] pairs
      */
-    public static ArrayList<Object> entries(ArrayList<?> list) {
+    public static ArrayList<Object> entries(List<?> list) {
         ArrayList<Object> result = new ArrayList<>();
         if (list == null) {
             return result;
@@ -205,91 +205,16 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Determine if every element matches a predicate.
-     * JavaScript equivalent: arr.every(callback)
+     * JavaScript's Array.every. Like all methods with a callback, it visits the elements that the list has at the
+     * start, and sees changes of the callback.
      *
-     * @param list     the ArrayList to test
-     * @param callback the predicate to test each element
-     * @return true if all elements match the predicate, false otherwise
+     * @param list     the list
+     * @param callback the callback
+     * @return true if the callback accepts all elements
      */
-    public static boolean every(ArrayList<?> list, Predicate<Object> callback) {
-        if (callback == null) {
-            return false;
-        }
-        if (list == null || list.isEmpty()) {
-            return true;
-        }
-        for (Object element : list) {
-            if (!callback.test(element)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Determine if every element (converted to int) matches a predicate.
-     * JavaScript equivalent: arr.every(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the int predicate to test each element
-     * @return true if all elements match the predicate, false otherwise
-     */
-    public static boolean every(ArrayList<?> list, IntPredicate callback) {
-        if (callback == null) {
-            return false;
-        }
-        if (list == null || list.isEmpty()) {
-            return true;
-        }
-        for (Object element : list) {
-            if (!callback.test(toInt(element))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Determine if every element (converted to long) matches a predicate.
-     * JavaScript equivalent: arr.every(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the long predicate to test each element
-     * @return true if all elements match the predicate, false otherwise
-     */
-    public static boolean every(ArrayList<?> list, LongPredicate callback) {
-        if (callback == null) {
-            return false;
-        }
-        if (list == null || list.isEmpty()) {
-            return true;
-        }
-        for (Object element : list) {
-            if (!callback.test(toLong(element))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Determine if every element (converted to double) matches a predicate.
-     * JavaScript equivalent: arr.every(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the double predicate to test each element
-     * @return true if all elements match the predicate, false otherwise
-     */
-    public static boolean every(ArrayList<?> list, DoublePredicate callback) {
-        if (callback == null) {
-            return false;
-        }
-        if (list == null || list.isEmpty()) {
-            return true;
-        }
-        for (Object element : list) {
-            if (!callback.test(toDouble(element))) {
+    public static boolean every(List<?> list, ArrayCallback callback) {
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            if (!TruthinessApiUtils.isTruthy(callback.call(list.get(i), i, list))) {
                 return false;
             }
         }
@@ -307,7 +232,7 @@ public final class ArrayListApiUtils {
      * @return the modified ArrayList (same reference as input)
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> fill(ArrayList<Object> list, Object value, int start, int end) {
+    public static List<Object> fill(List<Object> list, Object value, int start, int end) {
         if (list == null || list.isEmpty()) {
             return list;
         }
@@ -334,7 +259,7 @@ public final class ArrayListApiUtils {
      * @param value the value to fill
      * @return the modified ArrayList (same reference as input)
      */
-    public static ArrayList<Object> fill(ArrayList<Object> list, Object value) {
+    public static List<Object> fill(List<Object> list, Object value) {
         return fill(list, value, 0, list == null ? 0 : list.size());
     }
 
@@ -347,25 +272,22 @@ public final class ArrayListApiUtils {
      * @param start the beginning index (inclusive), negative values count from end
      * @return the modified ArrayList (same reference as input)
      */
-    public static ArrayList<Object> fill(ArrayList<Object> list, Object value, int start) {
+    public static List<Object> fill(List<Object> list, Object value, int start) {
         return fill(list, value, start, list == null ? 0 : list.size());
     }
 
     /**
-     * Filter elements based on a predicate.
-     * JavaScript equivalent: arr.filter(callback)
+     * JavaScript's Array.filter.
      *
-     * @param list     the ArrayList to filter
-     * @param callback the predicate to test each element
-     * @return a new ArrayList containing only elements that match the predicate
+     * @param list     the list
+     * @param callback the callback
+     * @return a new list of the elements that the callback accepts
      */
-    public static ArrayList<Object> filter(ArrayList<?> list, Predicate<Object> callback) {
+    public static ArrayList<Object> filter(List<?> list, ArrayCallback callback) {
         ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            if (callback.test(element)) {
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            Object element = list.get(i);
+            if (TruthinessApiUtils.isTruthy(callback.call(element, i, list))) {
                 result.add(element);
             }
         }
@@ -373,82 +295,16 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Filter elements (converted to int) based on a predicate.
-     * JavaScript equivalent: arr.filter(callback)
+     * JavaScript's Array.find.
      *
-     * @param list     the ArrayList to filter
-     * @param callback the int predicate to test each element
-     * @return a new ArrayList containing only elements that match the predicate
+     * @param list     the list
+     * @param callback the callback
+     * @return the first element that the callback accepts, or null
      */
-    public static ArrayList<Object> filter(ArrayList<?> list, IntPredicate callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            if (callback.test(toInt(element))) {
-                result.add(element);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Filter elements (converted to long) based on a predicate.
-     * JavaScript equivalent: arr.filter(callback)
-     *
-     * @param list     the ArrayList to filter
-     * @param callback the long predicate to test each element
-     * @return a new ArrayList containing only elements that match the predicate
-     */
-    public static ArrayList<Object> filter(ArrayList<?> list, LongPredicate callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            if (callback.test(toLong(element))) {
-                result.add(element);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Filter elements (converted to double) based on a predicate.
-     * JavaScript equivalent: arr.filter(callback)
-     *
-     * @param list     the ArrayList to filter
-     * @param callback the double predicate to test each element
-     * @return a new ArrayList containing only elements that match the predicate
-     */
-    public static ArrayList<Object> filter(ArrayList<?> list, DoublePredicate callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            if (callback.test(toDouble(element))) {
-                result.add(element);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Find the first element matching a predicate.
-     * JavaScript equivalent: arr.find(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the predicate to test each element
-     * @return the first element that matches the predicate, or null if none found
-     */
-    public static Object find(ArrayList<?> list, Predicate<Object> callback) {
-        if (list == null || callback == null) {
-            return null;
-        }
-        for (Object element : list) {
-            if (callback.test(element)) {
+    public static Object find(List<?> list, ArrayCallback callback) {
+        for (int i = 0, length = list.size(); i < length; i++) {
+            Object element = get(list, i);
+            if (TruthinessApiUtils.isTruthy(callback.call(element, i, list))) {
                 return element;
             }
         }
@@ -456,139 +312,15 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Find the first element (converted to int) matching a predicate.
-     * JavaScript equivalent: arr.find(callback)
+     * JavaScript's Array.findIndex.
      *
-     * @param list     the ArrayList to search
-     * @param callback the int predicate to test each element
-     * @return the first element that matches the predicate, or null if none found
+     * @param list     the list
+     * @param callback the callback
+     * @return the index of the first element that the callback accepts, or -1
      */
-    public static Object find(ArrayList<?> list, IntPredicate callback) {
-        if (list == null || callback == null) {
-            return null;
-        }
-        for (Object element : list) {
-            if (callback.test(toInt(element))) {
-                return element;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Find the first element (converted to long) matching a predicate.
-     * JavaScript equivalent: arr.find(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the long predicate to test each element
-     * @return the first element that matches the predicate, or null if none found
-     */
-    public static Object find(ArrayList<?> list, LongPredicate callback) {
-        if (list == null || callback == null) {
-            return null;
-        }
-        for (Object element : list) {
-            if (callback.test(toLong(element))) {
-                return element;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Find the first element (converted to double) matching a predicate.
-     * JavaScript equivalent: arr.find(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the double predicate to test each element
-     * @return the first element that matches the predicate, or null if none found
-     */
-    public static Object find(ArrayList<?> list, DoublePredicate callback) {
-        if (list == null || callback == null) {
-            return null;
-        }
-        for (Object element : list) {
-            if (callback.test(toDouble(element))) {
-                return element;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Find the index of the first element matching a predicate.
-     * JavaScript equivalent: arr.findIndex(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the predicate to test each element
-     * @return the index of the first matching element, or -1 if none found
-     */
-    public static int findIndex(ArrayList<?> list, Predicate<Object> callback) {
-        if (list == null || callback == null) {
-            return -1;
-        }
-        for (int i = 0; i < list.size(); i++) {
-            if (callback.test(list.get(i))) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Find the index of the first element (converted to int) matching a predicate.
-     * JavaScript equivalent: arr.findIndex(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the int predicate to test each element
-     * @return the index of the first matching element, or -1 if none found
-     */
-    public static int findIndex(ArrayList<?> list, IntPredicate callback) {
-        if (list == null || callback == null) {
-            return -1;
-        }
-        for (int i = 0; i < list.size(); i++) {
-            if (callback.test(toInt(list.get(i)))) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Find the index of the first element (converted to long) matching a predicate.
-     * JavaScript equivalent: arr.findIndex(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the long predicate to test each element
-     * @return the index of the first matching element, or -1 if none found
-     */
-    public static int findIndex(ArrayList<?> list, LongPredicate callback) {
-        if (list == null || callback == null) {
-            return -1;
-        }
-        for (int i = 0; i < list.size(); i++) {
-            if (callback.test(toLong(list.get(i)))) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Find the index of the first element (converted to double) matching a predicate.
-     * JavaScript equivalent: arr.findIndex(callback)
-     *
-     * @param list     the ArrayList to search
-     * @param callback the double predicate to test each element
-     * @return the index of the first matching element, or -1 if none found
-     */
-    public static int findIndex(ArrayList<?> list, DoublePredicate callback) {
-        if (list == null || callback == null) {
-            return -1;
-        }
-        for (int i = 0; i < list.size(); i++) {
-            if (callback.test(toDouble(list.get(i)))) {
+    public static int findIndex(List<?> list, ArrayCallback callback) {
+        for (int i = 0, length = list.size(); i < length; i++) {
+            if (TruthinessApiUtils.isTruthy(callback.call(get(list, i), i, list))) {
                 return i;
             }
         }
@@ -603,7 +335,7 @@ public final class ArrayListApiUtils {
      * @param depth the depth level specifying how deep a nested array structure should be flattened
      * @return a new ArrayList with all nested arrays flattened to the specified depth
      */
-    public static ArrayList<Object> flat(ArrayList<?> list, int depth) {
+    public static ArrayList<Object> flat(List<?> list, int depth) {
         ArrayList<Object> result = new ArrayList<>();
         if (list == null || depth < 0) {
             return result;
@@ -613,154 +345,20 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Map and flatten one level.
-     * JavaScript equivalent: arr.flatMap(callback)
+     * JavaScript's Array.flatMap.
      *
-     * @param list     the ArrayList to map and flatten
-     * @param callback the function to apply to each element
-     * @return a new ArrayList with mapped elements flattened by one level
+     * @param list     the list
+     * @param callback the callback
+     * @return a new list of the results, in which the elements replace a list
      */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, Function<Object, Object> callback) {
+    public static ArrayList<Object> flatMap(List<?> list, ArrayCallback callback) {
         ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            Object mapped = callback.apply(element);
-            if (mapped instanceof List) {
-                result.addAll((List<?>) mapped);
+        for (Object element : map(list, callback)) {
+            if (element instanceof List<?> elements) {
+                result.addAll(elements);
             } else {
-                result.add(mapped);
+                result.add(element);
             }
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to int) and flatten one level.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map and flatten
-     * @param callback the int function to apply to each element
-     * @return a new ArrayList with mapped elements flattened by one level
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, IntFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            Object mapped = callback.apply(toInt(element));
-            if (mapped instanceof List) {
-                result.addAll((List<?>) mapped);
-            } else {
-                result.add(mapped);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to int) using a unary operator.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the int unary operator to apply to each element
-     * @return a new ArrayList with mapped int values
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, IntUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsInt(toInt(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to long) and flatten one level.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map and flatten
-     * @param callback the long function to apply to each element
-     * @return a new ArrayList with mapped elements flattened by one level
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, LongFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            Object mapped = callback.apply(toLong(element));
-            if (mapped instanceof List) {
-                result.addAll((List<?>) mapped);
-            } else {
-                result.add(mapped);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to long) using a unary operator.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the long unary operator to apply to each element
-     * @return a new ArrayList with mapped long values
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, LongUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsLong(toLong(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to double) and flatten one level.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map and flatten
-     * @param callback the double function to apply to each element
-     * @return a new ArrayList with mapped elements flattened by one level
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, DoubleFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            Object mapped = callback.apply(toDouble(element));
-            if (mapped instanceof List) {
-                result.addAll((List<?>) mapped);
-            } else {
-                result.add(mapped);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to double) using a unary operator.
-     * JavaScript equivalent: arr.flatMap(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the double unary operator to apply to each element
-     * @return a new ArrayList with mapped double values
-     */
-    public static ArrayList<Object> flatMap(ArrayList<?> list, DoubleUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsDouble(toDouble(element)));
         }
         return result;
     }
@@ -779,66 +377,14 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Execute a callback for each element.
-     * JavaScript equivalent: arr.forEach(callback)
+     * JavaScript's Array.forEach.
      *
-     * @param list     the ArrayList to iterate
-     * @param callback the callback to invoke
+     * @param list     the list
+     * @param callback the callback
      */
-    public static void forEach(ArrayList<?> list, Consumer<Object> callback) {
-        if (list == null || callback == null) {
-            return;
-        }
-        for (Object element : list) {
-            callback.accept(element);
-        }
-    }
-
-    /**
-     * Execute a callback for each element (converted to int).
-     * JavaScript equivalent: arr.forEach(callback)
-     *
-     * @param list     the ArrayList to iterate
-     * @param callback the int consumer to invoke
-     */
-    public static void forEach(ArrayList<?> list, IntConsumer callback) {
-        if (list == null || callback == null) {
-            return;
-        }
-        for (Object element : list) {
-            callback.accept(toInt(element));
-        }
-    }
-
-    /**
-     * Execute a callback for each element (converted to long).
-     * JavaScript equivalent: arr.forEach(callback)
-     *
-     * @param list     the ArrayList to iterate
-     * @param callback the long consumer to invoke
-     */
-    public static void forEach(ArrayList<?> list, LongConsumer callback) {
-        if (list == null || callback == null) {
-            return;
-        }
-        for (Object element : list) {
-            callback.accept(toLong(element));
-        }
-    }
-
-    /**
-     * Execute a callback for each element (converted to double).
-     * JavaScript equivalent: arr.forEach(callback)
-     *
-     * @param list     the ArrayList to iterate
-     * @param callback the double consumer to invoke
-     */
-    public static void forEach(ArrayList<?> list, DoubleConsumer callback) {
-        if (list == null || callback == null) {
-            return;
-        }
-        for (Object element : list) {
-            callback.accept(toDouble(element));
+    public static void forEach(List<?> list, ArrayCallback callback) {
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            callback.call(list.get(i), i, list);
         }
     }
 
@@ -861,7 +407,7 @@ public final class ArrayListApiUtils {
      * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return true if the list has the value
      */
-    public static boolean includes(ArrayList<?> list, Object value, int fromIndex) {
+    public static boolean includes(List<?> list, Object value, int fromIndex) {
         for (int i = toStartIndex(fromIndex, list.size()); i < list.size(); i++) {
             Object element = list.get(i);
             // Unlike indexOf, includes finds NaN
@@ -880,7 +426,7 @@ public final class ArrayListApiUtils {
      * @param fromIndex the index of the first element to compare, a negative one counts from the end
      * @return the first index of the value, or -1
      */
-    public static int indexOf(ArrayList<?> list, Object value, int fromIndex) {
+    public static int indexOf(List<?> list, Object value, int fromIndex) {
         for (int i = toStartIndex(fromIndex, list.size()); i < list.size(); i++) {
             if (NumberApiUtils.isEqual(list.get(i), value)) {
                 return i;
@@ -927,7 +473,7 @@ public final class ArrayListApiUtils {
      * @param list the ArrayList to get keys from
      * @return a new ArrayList containing all indices
      */
-    public static ArrayList<Object> keys(ArrayList<?> list) {
+    public static ArrayList<Object> keys(List<?> list) {
         ArrayList<Object> result = new ArrayList<>();
         if (list == null) {
             return result;
@@ -946,7 +492,7 @@ public final class ArrayListApiUtils {
      * @param fromIndex the index of the last element to compare, a negative one counts from the end
      * @return the last index of the value, or -1
      */
-    public static int lastIndexOf(ArrayList<?> list, Object value, int fromIndex) {
+    public static int lastIndexOf(List<?> list, Object value, int fromIndex) {
         int start = fromIndex < 0 ? list.size() + fromIndex : Math.min(fromIndex, list.size() - 1);
         for (int i = start; i >= 0; i--) {
             if (NumberApiUtils.isEqual(list.get(i), value)) {
@@ -957,134 +503,16 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Map elements to a new array.
-     * JavaScript equivalent: arr.map(callback)
+     * JavaScript's Array.map.
      *
-     * @param list     the ArrayList to map
-     * @param callback the function to apply to each element
-     * @return a new ArrayList with transformed elements
+     * @param list     the list
+     * @param callback the callback
+     * @return a new list of the results
      */
-    public static ArrayList<Object> map(ArrayList<?> list, Function<Object, Object> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.apply(element));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to int) to a new array.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the int function to apply to each element
-     * @return a new ArrayList with transformed elements
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, IntFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.apply(toInt(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to int) using a unary operator.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the int unary operator to apply to each element
-     * @return a new ArrayList with transformed int values
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, IntUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsInt(toInt(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to long) to a new array.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the long function to apply to each element
-     * @return a new ArrayList with transformed elements
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, LongFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.apply(toLong(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to long) using a unary operator.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the long unary operator to apply to each element
-     * @return a new ArrayList with transformed long values
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, LongUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsLong(toLong(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to double) to a new array.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the double function to apply to each element
-     * @return a new ArrayList with transformed elements
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, DoubleFunction<?> callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.apply(toDouble(element)));
-        }
-        return result;
-    }
-
-    /**
-     * Map elements (converted to double) using a unary operator.
-     * JavaScript equivalent: arr.map(callback)
-     *
-     * @param list     the ArrayList to map
-     * @param callback the double unary operator to apply to each element
-     * @return a new ArrayList with transformed double values
-     */
-    public static ArrayList<Object> map(ArrayList<?> list, DoubleUnaryOperator callback) {
-        ArrayList<Object> result = new ArrayList<>();
-        if (list == null || callback == null) {
-            return result;
-        }
-        for (Object element : list) {
-            result.add(callback.applyAsDouble(toDouble(element)));
+    public static ArrayList<Object> map(List<?> list, ArrayCallback callback) {
+        ArrayList<Object> result = new ArrayList<>(list.size());
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            result.add(callback.call(list.get(i), i, list));
         }
         return result;
     }
@@ -1105,7 +533,7 @@ public final class ArrayListApiUtils {
      * @param list the list
      * @return the removed last element, or null if the list is empty
      */
-    public static Object pop(ArrayList<?> list) {
+    public static Object pop(List<?> list) {
         return list.isEmpty() ? null : list.remove(list.size() - 1);
     }
 
@@ -1116,370 +544,76 @@ public final class ArrayListApiUtils {
      * @param items the new last elements
      * @return the new length
      */
-    public static int push(ArrayList<Object> list, Object[] items) {
+    public static int push(List<Object> list, Object[] items) {
         Collections.addAll(list, items);
         return list.size();
     }
 
     /**
-     * Reduce elements with an accumulator.
-     * JavaScript equivalent: arr.reduce(callback)
+     * JavaScript's Array.reduce without an initial value.
      *
-     * @param list     the ArrayList to reduce
-     * @param callback the function to combine elements
-     * @return the reduced value
-     * @throws IllegalArgumentException if the list is empty
+     * @param list     the list
+     * @param callback the callback
+     * @return the result
      */
-    public static Object reduce(ArrayList<?> list, BiFunction<Object, Object, Object> callback) {
-        if (list == null || list.isEmpty()) {
+    public static Object reduce(List<?> list, ArrayReducer callback) {
+        if (list.isEmpty()) {
             throw new IllegalArgumentException("reduce() requires a non-empty array when no initial value is provided");
         }
-        if (callback == null) {
-            return null;
-        }
-        Object accumulator = list.get(0);
-        for (int i = 1; i < list.size(); i++) {
-            accumulator = callback.apply(accumulator, list.get(i));
-        }
-        return accumulator;
+        return reduce(list, callback, list.get(0), 1);
     }
 
     /**
-     * Reduce elements (converted to int) with an accumulator.
-     * JavaScript equivalent: arr.reduce(callback)
+     * JavaScript's Array.reduce with an initial value.
      *
-     * @param list     the ArrayList to reduce
-     * @param callback the int binary operator to combine elements
-     * @return the reduced int value
-     * @throws IllegalArgumentException if the list is empty
+     * @param list     the list
+     * @param callback the callback
+     * @param initial  the initial value
+     * @return the result
      */
-    public static Object reduce(ArrayList<?> list, IntBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduce() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        int accumulator = toInt(list.get(0));
-        for (int i = 1; i < list.size(); i++) {
-            accumulator = callback.applyAsInt(accumulator, toInt(list.get(i)));
-        }
-        return accumulator;
+    public static Object reduce(List<?> list, ArrayReducer callback, Object initial) {
+        return reduce(list, callback, initial, 0);
     }
 
-    /**
-     * Reduce elements (converted to long) with an accumulator.
-     * JavaScript equivalent: arr.reduce(callback)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the long binary operator to combine elements
-     * @return the reduced long value
-     * @throws IllegalArgumentException if the list is empty
-     */
-    public static Object reduce(ArrayList<?> list, LongBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduce() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        long accumulator = toLong(list.get(0));
-        for (int i = 1; i < list.size(); i++) {
-            accumulator = callback.applyAsLong(accumulator, toLong(list.get(i)));
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to double) with an accumulator.
-     * JavaScript equivalent: arr.reduce(callback)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the double binary operator to combine elements
-     * @return the reduced double value
-     * @throws IllegalArgumentException if the list is empty
-     */
-    public static Object reduce(ArrayList<?> list, DoubleBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduce() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        double accumulator = toDouble(list.get(0));
-        for (int i = 1; i < list.size(); i++) {
-            accumulator = callback.applyAsDouble(accumulator, toDouble(list.get(i)));
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements with an accumulator and initial value.
-     * JavaScript equivalent: arr.reduce(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the function to combine elements
-     * @param initial  the initial accumulator value
-     * @return the reduced value
-     */
-    public static Object reduce(ArrayList<?> list, BiFunction<Object, Object, Object> callback, Object initial) {
-        if (callback == null) {
-            return null;
-        }
+    private static Object reduce(List<?> list, ArrayReducer callback, Object initial, int start) {
         Object accumulator = initial;
-        if (list != null) {
-            for (Object element : list) {
-                accumulator = callback.apply(accumulator, element);
-            }
+        for (int i = start, length = list.size(); i < Math.min(length, list.size()); i++) {
+            accumulator = callback.call(accumulator, list.get(i), i, list);
         }
         return accumulator;
     }
 
     /**
-     * Reduce elements (converted to int) with an accumulator and initial value.
-     * JavaScript equivalent: arr.reduce(callback, initialValue)
+     * JavaScript's Array.reduceRight without an initial value.
      *
-     * @param list     the ArrayList to reduce
-     * @param callback the int binary operator to combine elements
-     * @param initial  the initial int accumulator value
-     * @return the reduced int value
+     * @param list     the list
+     * @param callback the callback
+     * @return the result
      */
-    public static Object reduce(ArrayList<?> list, IntBinaryOperator callback, int initial) {
-        if (callback == null) {
-            return null;
-        }
-        int accumulator = initial;
-        if (list != null) {
-            for (Object element : list) {
-                accumulator = callback.applyAsInt(accumulator, toInt(element));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to long) with an accumulator and initial value.
-     * JavaScript equivalent: arr.reduce(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the long binary operator to combine elements
-     * @param initial  the initial long accumulator value
-     * @return the reduced long value
-     */
-    public static Object reduce(ArrayList<?> list, LongBinaryOperator callback, long initial) {
-        if (callback == null) {
-            return null;
-        }
-        long accumulator = initial;
-        if (list != null) {
-            for (Object element : list) {
-                accumulator = callback.applyAsLong(accumulator, toLong(element));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to double) with an accumulator and initial value.
-     * JavaScript equivalent: arr.reduce(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the double binary operator to combine elements
-     * @param initial  the initial double accumulator value
-     * @return the reduced double value
-     */
-    public static Object reduce(ArrayList<?> list, DoubleBinaryOperator callback, double initial) {
-        if (callback == null) {
-            return null;
-        }
-        double accumulator = initial;
-        if (list != null) {
-            for (Object element : list) {
-                accumulator = callback.applyAsDouble(accumulator, toDouble(element));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements from right to left.
-     * JavaScript equivalent: arr.reduceRight(callback)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the function to combine elements
-     * @return the reduced value
-     * @throws IllegalArgumentException if the list is empty
-     */
-    public static Object reduceRight(ArrayList<?> list, BiFunction<Object, Object, Object> callback) {
-        if (list == null || list.isEmpty()) {
+    public static Object reduceRight(List<?> list, ArrayReducer callback) {
+        if (list.isEmpty()) {
             throw new IllegalArgumentException("reduceRight() requires a non-empty array when no initial value is provided");
         }
-        if (callback == null) {
-            return null;
-        }
-        int index = list.size() - 1;
-        Object accumulator = list.get(index);
-        for (int i = index - 1; i >= 0; i--) {
-            accumulator = callback.apply(accumulator, list.get(i));
-        }
-        return accumulator;
+        return reduceRight(list, callback, list.get(list.size() - 1), list.size() - 2);
     }
 
     /**
-     * Reduce elements (converted to int) from right to left.
-     * JavaScript equivalent: arr.reduceRight(callback)
+     * JavaScript's Array.reduceRight with an initial value.
      *
-     * @param list     the ArrayList to reduce
-     * @param callback the int binary operator to combine elements
-     * @return the reduced int value
-     * @throws IllegalArgumentException if the list is empty
+     * @param list     the list
+     * @param callback the callback
+     * @param initial  the initial value
+     * @return the result
      */
-    public static Object reduceRight(ArrayList<?> list, IntBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduceRight() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        int index = list.size() - 1;
-        int accumulator = toInt(list.get(index));
-        for (int i = index - 1; i >= 0; i--) {
-            accumulator = callback.applyAsInt(accumulator, toInt(list.get(i)));
-        }
-        return accumulator;
+    public static Object reduceRight(List<?> list, ArrayReducer callback, Object initial) {
+        return reduceRight(list, callback, initial, list.size() - 1);
     }
 
-    /**
-     * Reduce elements (converted to long) from right to left.
-     * JavaScript equivalent: arr.reduceRight(callback)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the long binary operator to combine elements
-     * @return the reduced long value
-     * @throws IllegalArgumentException if the list is empty
-     */
-    public static Object reduceRight(ArrayList<?> list, LongBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduceRight() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        int index = list.size() - 1;
-        long accumulator = toLong(list.get(index));
-        for (int i = index - 1; i >= 0; i--) {
-            accumulator = callback.applyAsLong(accumulator, toLong(list.get(i)));
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to double) from right to left.
-     * JavaScript equivalent: arr.reduceRight(callback)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the double binary operator to combine elements
-     * @return the reduced double value
-     * @throws IllegalArgumentException if the list is empty
-     */
-    public static Object reduceRight(ArrayList<?> list, DoubleBinaryOperator callback) {
-        if (list == null || list.isEmpty()) {
-            throw new IllegalArgumentException("reduceRight() requires a non-empty array when no initial value is provided");
-        }
-        if (callback == null) {
-            return null;
-        }
-        int index = list.size() - 1;
-        double accumulator = toDouble(list.get(index));
-        for (int i = index - 1; i >= 0; i--) {
-            accumulator = callback.applyAsDouble(accumulator, toDouble(list.get(i)));
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements from right to left with an initial value.
-     * JavaScript equivalent: arr.reduceRight(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the function to combine elements
-     * @param initial  the initial accumulator value
-     * @return the reduced value
-     */
-    public static Object reduceRight(ArrayList<?> list, BiFunction<Object, Object, Object> callback, Object initial) {
-        if (callback == null) {
-            return null;
-        }
+    private static Object reduceRight(List<?> list, ArrayReducer callback, Object initial, int start) {
         Object accumulator = initial;
-        if (list != null) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                accumulator = callback.apply(accumulator, list.get(i));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to int) from right to left with an initial value.
-     * JavaScript equivalent: arr.reduceRight(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the int binary operator to combine elements
-     * @param initial  the initial int accumulator value
-     * @return the reduced int value
-     */
-    public static Object reduceRight(ArrayList<?> list, IntBinaryOperator callback, int initial) {
-        if (callback == null) {
-            return null;
-        }
-        int accumulator = initial;
-        if (list != null) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                accumulator = callback.applyAsInt(accumulator, toInt(list.get(i)));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to long) from right to left with an initial value.
-     * JavaScript equivalent: arr.reduceRight(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the long binary operator to combine elements
-     * @param initial  the initial long accumulator value
-     * @return the reduced long value
-     */
-    public static Object reduceRight(ArrayList<?> list, LongBinaryOperator callback, long initial) {
-        if (callback == null) {
-            return null;
-        }
-        long accumulator = initial;
-        if (list != null) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                accumulator = callback.applyAsLong(accumulator, toLong(list.get(i)));
-            }
-        }
-        return accumulator;
-    }
-
-    /**
-     * Reduce elements (converted to double) from right to left with an initial value.
-     * JavaScript equivalent: arr.reduceRight(callback, initialValue)
-     *
-     * @param list     the ArrayList to reduce
-     * @param callback the double binary operator to combine elements
-     * @param initial  the initial double accumulator value
-     * @return the reduced double value
-     */
-    public static Object reduceRight(ArrayList<?> list, DoubleBinaryOperator callback, double initial) {
-        if (callback == null) {
-            return null;
-        }
-        double accumulator = initial;
-        if (list != null) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                accumulator = callback.applyAsDouble(accumulator, toDouble(list.get(i)));
+        for (int i = start; i >= 0; i--) {
+            if (i < list.size()) {
+                accumulator = callback.call(accumulator, list.get(i), i, list);
             }
         }
         return accumulator;
@@ -1537,7 +671,7 @@ public final class ArrayListApiUtils {
      * @param list the list
      * @return the removed first element, or null if the list is empty
      */
-    public static Object shift(ArrayList<?> list) {
+    public static Object shift(List<?> list) {
         return list.isEmpty() ? null : list.remove(0);
     }
 
@@ -1551,7 +685,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList containing the extracted elements
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> slice(ArrayList<?> list, int start, int end) {
+    public static ArrayList<Object> slice(List<?> list, int start, int end) {
         if (list == null || list.isEmpty()) {
             return new ArrayList<>();
         }
@@ -1572,79 +706,15 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Determine if any element matches a predicate.
-     * JavaScript equivalent: arr.some(callback)
+     * JavaScript's Array.some.
      *
-     * @param list     the ArrayList to test
-     * @param callback the predicate to test each element
-     * @return true if any element matches the predicate, false otherwise
+     * @param list     the list
+     * @param callback the callback
+     * @return true if the callback accepts an element
      */
-    public static boolean some(ArrayList<?> list, Predicate<Object> callback) {
-        if (list == null || callback == null) {
-            return false;
-        }
-        for (Object element : list) {
-            if (callback.test(element)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Determine if any element (converted to int) matches a predicate.
-     * JavaScript equivalent: arr.some(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the int predicate to test each element
-     * @return true if any element matches the predicate, false otherwise
-     */
-    public static boolean some(ArrayList<?> list, IntPredicate callback) {
-        if (list == null || callback == null) {
-            return false;
-        }
-        for (Object element : list) {
-            if (callback.test(toInt(element))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Determine if any element (converted to long) matches a predicate.
-     * JavaScript equivalent: arr.some(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the long predicate to test each element
-     * @return true if any element matches the predicate, false otherwise
-     */
-    public static boolean some(ArrayList<?> list, LongPredicate callback) {
-        if (list == null || callback == null) {
-            return false;
-        }
-        for (Object element : list) {
-            if (callback.test(toLong(element))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Determine if any element (converted to double) matches a predicate.
-     * JavaScript equivalent: arr.some(callback)
-     *
-     * @param list     the ArrayList to test
-     * @param callback the double predicate to test each element
-     * @return true if any element matches the predicate, false otherwise
-     */
-    public static boolean some(ArrayList<?> list, DoublePredicate callback) {
-        if (list == null || callback == null) {
-            return false;
-        }
-        for (Object element : list) {
-            if (callback.test(toDouble(element))) {
+    public static boolean some(List<?> list, ArrayCallback callback) {
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            if (TruthinessApiUtils.isTruthy(callback.call(list.get(i), i, list))) {
                 return true;
             }
         }
@@ -1658,7 +728,7 @@ public final class ArrayListApiUtils {
      * @param callback the comparison, or null for the default order
      * @return the list
      */
-    public static ArrayList<Object> sort(ArrayList<Object> list, BiFunction<Object, Object, Object> callback) {
+    public static List<Object> sort(List<Object> list, BiFunction<Object, Object, Object> callback) {
         list.sort(callback == null ? defaultComparator() : (left, right) -> {
             Object result = callback.apply(left, right);
             return result == null ? 0 : (int) Math.signum(((Number) result).doubleValue());
@@ -1677,7 +747,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList containing the removed elements
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> splice(ArrayList<Object> list, int start, int deleteCount, Object[] items) {
+    public static ArrayList<Object> splice(List<Object> list, int start, int deleteCount, Object[] items) {
         if (list == null) {
             return new ArrayList<>();
         }
@@ -1702,54 +772,6 @@ public final class ArrayListApiUtils {
         return removed;
     }
 
-    private static double toDouble(Object value) {
-        if (value == null) {
-            return 0.0d;
-        }
-        if (value instanceof Number) {
-            return ((Number) value).doubleValue();
-        }
-        if (value instanceof Character) {
-            return ((Character) value).charValue();
-        }
-        if (value instanceof Boolean) {
-            return (Boolean) value ? 1.0d : 0.0d;
-        }
-        return 0.0d;
-    }
-
-    private static int toInt(Object value) {
-        if (value == null) {
-            return 0;
-        }
-        if (value instanceof Number) {
-            return ((Number) value).intValue();
-        }
-        if (value instanceof Character) {
-            return ((Character) value).charValue();
-        }
-        if (value instanceof Boolean) {
-            return (Boolean) value ? 1 : 0;
-        }
-        return 0;
-    }
-
-    private static long toLong(Object value) {
-        if (value == null) {
-            return 0L;
-        }
-        if (value instanceof Number) {
-            return ((Number) value).longValue();
-        }
-        if (value instanceof Character) {
-            return ((Character) value).charValue();
-        }
-        if (value instanceof Boolean) {
-            return (Boolean) value ? 1L : 0L;
-        }
-        return 0L;
-    }
-
     /**
      * Create a reversed copy of the ArrayList without modifying the original.
      * JavaScript equivalent: arr.toReversed() (ES2023)
@@ -1758,7 +780,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList with elements in reversed order
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> toReversed(ArrayList<?> list) {
+    public static ArrayList<Object> toReversed(List<?> list) {
         if (list == null || list.isEmpty()) {
             return new ArrayList<>();
         }
@@ -1779,8 +801,10 @@ public final class ArrayListApiUtils {
      * @param callback the comparison, or null for the default order
      * @return the new list
      */
-    public static ArrayList<Object> toSorted(ArrayList<?> list, BiFunction<Object, Object, Object> callback) {
-        return sort(new ArrayList<>(list), callback);
+    public static ArrayList<Object> toSorted(List<?> list, BiFunction<Object, Object, Object> callback) {
+        ArrayList<Object> result = new ArrayList<>(list);
+        sort(result, callback);
+        return result;
     }
 
     /**
@@ -1795,7 +819,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList with the modifications applied
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> toSpliced(ArrayList<?> list, int start, int deleteCount, Object[] items) {
+    public static ArrayList<Object> toSpliced(List<?> list, int start, int deleteCount, Object[] items) {
         if (list == null) {
             return new ArrayList<>();
         }
@@ -1821,7 +845,7 @@ public final class ArrayListApiUtils {
      * @param items the new first elements
      * @return the new length
      */
-    public static int unshift(ArrayList<Object> list, Object[] items) {
+    public static int unshift(List<Object> list, Object[] items) {
         list.addAll(0, Arrays.asList(items));
         return list.size();
     }
@@ -1833,7 +857,7 @@ public final class ArrayListApiUtils {
      * @param list the ArrayList to get values from
      * @return a new ArrayList containing all values
      */
-    public static ArrayList<Object> values(ArrayList<?> list) {
+    public static ArrayList<Object> values(List<?> list) {
         ArrayList<Object> result = new ArrayList<>();
         if (list == null) {
             return result;
@@ -1852,7 +876,7 @@ public final class ArrayListApiUtils {
      * @return a new ArrayList with the element at index changed to value
      */
     @SuppressWarnings("unchecked")
-    public static ArrayList<Object> with(ArrayList<?> list, int index, Object value) {
+    public static ArrayList<Object> with(List<?> list, int index, Object value) {
         if (list == null || list.isEmpty()) {
             return new ArrayList<>();
         }

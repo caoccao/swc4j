@@ -20,6 +20,7 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -60,7 +61,9 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
         }
         Swc4jAstArrowExpr arrowExpr = toArrowExpr(fnExpr);
         compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
-        compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr, returnTypeInfo);
+        // The function can call itself by its name, which only exists inside
+        compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr, returnTypeInfo,
+                fnExpr.getIdent().map(Swc4jAstIdent::getSym).orElse(null), null);
     }
 
     /**
@@ -79,7 +82,7 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
         for (Swc4jAstParam param : function.getParams()) {
             params.add(param.getPat());
         }
-        return new Swc4jAstArrowExpr(
+        Swc4jAstArrowExpr arrowExpr = new Swc4jAstArrowExpr(
                 function.getCtxt(),
                 params,
                 function.getBody().get(),
@@ -88,5 +91,10 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
                 function.getTypeParams().orElse(null),
                 function.getReturnType().orElse(null),
                 function.getSpan());
+        List<String> callbackParameterTypes = compiler.getMemory().getCallbackParameterTypes().get(fnExpr);
+        if (callbackParameterTypes != null) {
+            compiler.getMemory().getCallbackParameterTypes().put(arrowExpr, callbackParameterTypes);
+        }
+        return arrowExpr;
     }
 }

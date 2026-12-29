@@ -93,6 +93,7 @@ final class StackMapProcessor {
      */
     static Frame createInitialFrame(boolean isStatic, String className, String methodName, String descriptor) {
         Frame frame = new Frame();
+        frame.setFinal();
         if (!isStatic) {
             frame.addLocal(ConstantJavaMethod.METHOD_INIT.equals(methodName)
                     ? VerificationType.uninitializedThis(className)

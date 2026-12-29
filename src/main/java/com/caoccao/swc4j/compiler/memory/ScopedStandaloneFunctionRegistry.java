@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.memory;
 
 import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 
 import java.util.*;
 
@@ -46,6 +47,16 @@ public final class ScopedStandaloneFunctionRegistry {
         scopeStack.peek().functionsByPackage
                 .computeIfAbsent(packageName, k -> new ArrayList<>())
                 .add(fnDecl);
+    }
+
+    /**
+     * Add the declaration of variables.
+     *
+     * @param packageName the namespace
+     * @param varDecl     the declaration
+     */
+    public void addVariable(String packageName, Swc4jAstVarDecl varDecl) {
+        scopeStack.peek().variablesByPackage.computeIfAbsent(packageName, k -> new ArrayList<>()).add(varDecl);
     }
 
     /**
@@ -96,12 +107,24 @@ public final class ScopedStandaloneFunctionRegistry {
     }
 
     /**
-     * Gets all packages that have standalone functions in the current scope.
+     * Get the namespaces that have functions or variables.
      *
-     * @return the set of package names
+     * @return the namespaces, the empty string is the top level
      */
-    public Set<String> getPackagesWithFunctions() {
-        return scopeStack.peek().functionsByPackage.keySet();
+    public Set<String> getPackages() {
+        Set<String> packages = new TreeSet<>(scopeStack.peek().functionsByPackage.keySet());
+        packages.addAll(scopeStack.peek().variablesByPackage.keySet());
+        return packages;
+    }
+
+    /**
+     * Get the declarations of the variables in a namespace.
+     *
+     * @param packageName the namespace
+     * @return the declarations in source order
+     */
+    public List<Swc4jAstVarDecl> getVariables(String packageName) {
+        return scopeStack.peek().variablesByPackage.getOrDefault(packageName, List.of());
     }
 
     /**
@@ -126,6 +149,7 @@ public final class ScopedStandaloneFunctionRegistry {
          * The Functions by package.
          */
         final Map<String, List<Swc4jAstFnDecl>> functionsByPackage = new HashMap<>();
+        final Map<String, List<Swc4jAstVarDecl>> variablesByPackage = new HashMap<>();
 
         /**
          * Clear.
@@ -133,6 +157,7 @@ public final class ScopedStandaloneFunctionRegistry {
         void clear() {
             dummyClassNames.clear();
             functionsByPackage.clear();
+            variablesByPackage.clear();
         }
     }
 }

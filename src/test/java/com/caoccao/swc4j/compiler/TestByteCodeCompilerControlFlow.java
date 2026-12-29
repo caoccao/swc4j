@@ -26,6 +26,77 @@ import org.junit.jupiter.params.provider.EnumSource;
 public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCatchTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  try {
+                    throw new Error("x")
+                  } catch (e: unknown) {
+                    return 1
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  try {
+                    throw new Error("x")
+                  } catch (e: any) {
+                    return 1
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error("x")
+                  } catch ({message}: any) {
+                    return message
+                  }
+                }""")).isEqualTo("x");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  try {
+                    throw new Error("x")
+                  } catch (e: String) {
+                    return 1
+                  }
+                  return 2
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error("m")
+                  } catch ({message}) {
+                    return message
+                  }
+                }""")).isEqualTo("m");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  try {
+                    throw new Error("m")
+                  } catch (e: unknown) {
+                    return e.message
+                  }
+                }""")).isEqualTo("m");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {RuntimeException} from "java.lang";
+                export function f(): String {
+                  try {
+                    throw new RuntimeException("r")
+                  } catch (e: RuntimeException) {
+                    return e.getMessage()
+                  }
+                }""")).isEqualTo("r");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): String {
+                  try {
+                    throw new Error()
+                  } catch ({message = "d"}) {
+                    return message
+                  }
+                }""")).isEqualTo("d");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCleanupOfExitedScopes(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -150,6 +221,60 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                   }
                   return x
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testIterables(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { Iterable } from "java.lang";
+                function g(m: Iterable): int {
+                  let n: int = 0;
+                  for (const v of m) {
+                    n += v as int
+                  }
+                  return n
+                }
+                export function f(): int {
+                  return g([3])
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { HashMap } from "java.util";
+                export function f(): int {
+                  const m = new HashMap();
+                  m.put("a", 3);
+                  let n: int = 0;
+                  for (const v of m.values()) {
+                    n += v as int
+                  }
+                  return n
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { ArrayDeque } from "java.util";
+                export function f(): int {
+                  const m = new ArrayDeque();
+                  m.add(3);
+                  let n: int = 0;
+                  for (const v of m) {
+                    n += v as int
+                  }
+                  return n
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { Iterable } from "java.lang";
+                import { Iterator } from "java.util";
+                class L implements Iterable {
+                  iterator(): Iterator {
+                    return [1, 2].iterator()
+                  }
+                }
+                export function f(): int {
+                  let n: int = 0;
+                  for (const v of new L()) {
+                    n += v as int
+                  }
+                  return n
+                }""")).isEqualTo(3);
     }
 
     @ParameterizedTest
@@ -492,6 +617,50 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMultipleLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  a: b: for (let i: int = 0;i<3;i++) {
+                    n++;
+                    continue a
+                  }
+                  return n
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  a: for (;;) {
+                    switch (n) {
+                      case 3: break a;
+                      default: n++;
+                      continue a
+                    }
+                  }
+                  return n
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  x: y: {
+                    break x
+                  }
+                  return 2
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  let n: int = 0;
+                  a: b: for (let i: int = 0;i<3;i++) {
+                    for (let j: int = 0;j<9;j++) {
+                      n++;
+                      if (j == 1)continue a
+                    }
+                  }
+                  return n
+                }""")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testResources(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { AutoCloseable } from "java.lang";
@@ -793,6 +962,29 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUsingInSwitchClauses(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                import { AutoCloseable } from "java.lang";
+                class R implements AutoCloseable {
+                  static s: String = "";
+                  use(): void {
+                    R.s += "use "
+                  }
+                  close(): void {
+                    R.s += "close"
+                  }
+                }
+                export function f(): String {
+                  switch (1) {
+                    case 1: using r: R = new R();
+                    r.use()
+                  }
+                  return R.s
+                }""");
     }
 
     @ParameterizedTest

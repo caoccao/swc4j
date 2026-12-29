@@ -21,12 +21,15 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstSuperPropExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.MemberAccessorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
@@ -48,7 +51,7 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
         super(compiler);
     }
 
-    private MemberResolver.ResolvedMethod findMethod(Swc4jAstCallExpr callExpr, List<String> argTypes)
+    private MemberResolver.ResolvedMethod findMethod(Swc4jAstCallExpr callExpr, List<Argument> args)
             throws Swc4jByteCodeCompilerException {
         String methodName = AstUtils.extractSuperPropertyName(
                 getSourceCode(), (Swc4jAstSuperPropExpr) callExpr.getCallee());
@@ -59,13 +62,13 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
         }
         String superClass = ClassHierarchyUtils.getSuperClass(compiler, currentClass);
         MemberResolver.ResolvedMethod method =
-                compiler.getMemberResolver().findMethod(callExpr, superClass, methodName, argTypes);
+                compiler.getMemberResolver().findMethod(callExpr, superClass, methodName, args, null);
         String owner = superClass;
         if (method == null || method.methodInfo().isAbstract()) {
             // An interface can have the implementation
             for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, currentClass)) {
                 MemberResolver.ResolvedMethod interfaceMethod = superType.equals(superClass) ? null
-                        : compiler.getMemberResolver().findMethod(callExpr, superType, methodName, argTypes);
+                        : compiler.getMemberResolver().findMethod(callExpr, superType, methodName, args, null);
                 if (interfaceMethod != null && !interfaceMethod.methodInfo().isAbstract()) {
                     method = interfaceMethod;
                     owner = superType;
@@ -75,7 +78,7 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
         }
         if (method == null) {
             throw CallUtils.getNotFoundException(
-                    compiler, callExpr, superClass.replace('/', '.') + "." + methodName, argTypes);
+                    compiler, callExpr, superClass.replace('/', '.') + "." + methodName, args);
         }
         if (method.methodInfo().isAbstract()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr,
@@ -91,41 +94,35 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
             Swc4jAstCallExpr callExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         CompilationContext context = compiler.getMemory().getCompilationContext();
-        List<String> argTypes = CallUtils.inferArgumentTypes(compiler, callExpr.getArgs(), "super method calls");
-        MemberResolver.ResolvedMethod method = findMethod(callExpr, argTypes);
+        List<Argument> args = CallUtils.inferArguments(compiler, callExpr.getArgs(), "super method calls");
+        MemberResolver.ResolvedMethod method = findMethod(callExpr, args);
         MethodInfo methodInfo = method.methodInfo();
-        if (!context.getLexicalClassInternalName().equals(classWriter.getClassName())) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr,
-                    "super method calls are not supported in arrow functions");
-        }
         if (methodInfo.isStatic() != context.isStaticContext()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Method '" + methodInfo.methodName() + "' is "
                     + (methodInfo.isStatic() ? "static" : "not static"));
         }
-        var cp = classWriter.getConstantPool();
-        int methodRef = method.isInterface()
-                ? cp.addInterfaceMethodRef(method.owner(), methodInfo.methodName(), methodInfo.descriptor())
-                : cp.addMethodRef(method.owner(), methodInfo.methodName(), methodInfo.descriptor());
         if (!methodInfo.isStatic()) {
-            ThisUtils.loadThis(compiler, code, classWriter);
+            ThisUtils.loadThis(compiler, code, classWriter, callExpr);
         }
-        CallUtils.generateArguments(compiler, code, classWriter, callExpr.getArgs(), argTypes, methodInfo);
-        if (methodInfo.isStatic()) {
-            code.invokestatic(methodRef);
-        } else {
-            code.invokespecial(methodRef);
+        CallUtils.generateArguments(compiler, code, classWriter, args, methodInfo);
+        LineNumberUtils.setLineNumber(compiler, code, callExpr);
+        MemberAccessorUtils.generateSuperCall(compiler, code, classWriter, callExpr, method);
+        if (methodInfo.signature().isReturningThis()) {
+            code.checkcast(classWriter.getConstantPool().addClass(context.getLexicalClassInternalName()));
         }
     }
 
     /**
-     * Infer the type of the result of a super method call.
+     * Get the return type of the method. A method that returns {@code this} returns the current object.
      *
      * @param callExpr the call
-     * @return the descriptor
-     * @throws Swc4jByteCodeCompilerException if there is no such method
+     * @return the type descriptor
+     * @throws Swc4jByteCodeCompilerException if no method matches
      */
     public String inferType(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        return findMethod(callExpr, CallUtils.inferArgumentTypes(compiler, callExpr.getArgs(), "super method calls"))
-                .methodInfo().returnType();
+        MethodInfo methodInfo = findMethod(callExpr,
+                CallUtils.inferArguments(compiler, callExpr.getArgs(), "super method calls")).methodInfo();
+        return methodInfo.signature().isReturningThis() && !methodInfo.isStatic()
+                ? ThisUtils.getThisType(compiler) : methodInfo.returnType();
     }
 }

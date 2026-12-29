@@ -14,658 +14,246 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
-import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
-import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.expr.Swc4jAstParenExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsEnumMemberId;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsEnumMember;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.jdk17.EnumCollector;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * The type Ts enum decl processor.
+ * Generates a Java enum for each TypeScript enum. The members and their values are known from
+ * {@link com.caoccao.swc4j.compiler.jdk17.EnumCollector}.
  */
 public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDecl> {
+    // ACC_PRIVATE
+    private static final int ACC_PRIVATE = 0x0002;
+    // ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_ENUM
+    private static final int ENUM_ACCESS_FLAGS = 0x0001 | 0x0010 | 0x0020 | 0x4000;
+    private static final String FIELD_VALUE = "value";
+    private static final String FIELD_VALUES = "$VALUES";
+    // ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM
+    private static final int MEMBER_ACCESS_FLAGS = 0x0001 | 0x0008 | 0x0010 | 0x4000;
+
     /**
-     * Instantiates a new Ts enum decl processor.
+     * Constructs a processor with the specified compiler.
      *
-     * @param compiler the compiler
+     * @param compiler the bytecode compiler
      */
     public TsEnumDeclProcessor(ByteCodeCompiler compiler) {
         super(compiler);
     }
 
-    private EnumInfo analyzeEnumMembers(List<Swc4jAstTsEnumMember> members)
-            throws Swc4jByteCodeCompilerException {
-        List<EnumMemberInfo> memberInfos = new ArrayList<>();
-        Map<String, Integer> definedMembers = new HashMap<>(); // Track defined members for computed values
-        Boolean isStringEnum = null;
-        int autoIncrementValue = 0;
-
-        for (Swc4jAstTsEnumMember member : members) {
-            ISwc4jAstTsEnumMemberId memberId = member.getId();
-            String tsName = memberId instanceof Swc4jAstIdent ident ? ident.getSym() : memberId.toString();
-            String javaName = EnumCollector.toJavaConstantName(tsName);
-
-            var initOpt = member.getInit();
-            EnumMemberInfo memberInfo;
-
-            if (initOpt.isPresent()) {
-                ISwc4jAstExpr initExpr = initOpt.get();
-
-                if (initExpr instanceof Swc4jAstStr strLit) {
-                    // String value
-                    if (isStringEnum != null && !isStringEnum) {
-                        throw new Swc4jByteCodeCompilerException(getSourceCode(), strLit,
-                                "Heterogeneous enums (mixed numeric and string values) are not supported");
-                    }
-                    isStringEnum = true;
-
-                    String stringValue = strLit.getValue();
-                    memberInfo = new EnumMemberInfo(tsName, javaName, 0, stringValue);
-                } else {
-                    // Try to evaluate as a constant numeric expression
-                    if (isStringEnum != null && isStringEnum) {
-                        throw new Swc4jByteCodeCompilerException(getSourceCode(), initExpr,
-                                "Heterogeneous enums (mixed numeric and string values) are not supported");
-                    }
-                    isStringEnum = false;
-
-                    int intValue = evaluateConstantExpression(initExpr, definedMembers);
-                    autoIncrementValue = intValue + 1;
-
-                    memberInfo = new EnumMemberInfo(tsName, javaName, intValue, null);
-                }
-            } else {
-                // No explicit value - use auto-increment (only valid for numeric enums)
-                if (isStringEnum != null && isStringEnum) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), member,
-                            "String enum members must have explicit values");
-                }
-                isStringEnum = false;
-
-                memberInfo = new EnumMemberInfo(tsName, javaName, autoIncrementValue, null);
-                autoIncrementValue++;
-            }
-
-            // Track this member for computed references
-            if (!isStringEnum) {
-                definedMembers.put(tsName, memberInfo.intValue);
-            }
-            memberInfos.add(memberInfo);
-        }
-
-        return new EnumInfo(memberInfos, Boolean.TRUE.equals(isStringEnum));
-    }
-
-    private int evaluateBinaryExpression(Swc4jAstBinExpr binExpr, Map<String, Integer> definedMembers)
-            throws Swc4jByteCodeCompilerException {
-        Swc4jAstBinaryOp op = binExpr.getOp();
-        int left = evaluateConstantExpression(binExpr.getLeft(), definedMembers);
-        int right = evaluateConstantExpression(binExpr.getRight(), definedMembers);
-
-        return switch (op) {
-            case Add -> left + right;
-            case Sub -> left - right;
-            case Mul -> left * right;
-            case Div -> {
-                if (right == 0) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr,
-                            "Division by zero in enum initializer");
-                }
-                yield left / right;
-            }
-            case Mod -> {
-                if (right == 0) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr,
-                            "Division by zero in enum initializer");
-                }
-                yield left % right;
-            }
-            case Exp -> (int) Math.pow(left, right);
-            case BitAnd -> left & right;
-            case BitOr -> left | right;
-            case BitXor -> left ^ right;
-            case LShift -> left << right;
-            case RShift -> left >> right;
-            case ZeroFillRShift -> left >>> right;
-            default -> throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr,
-                    "Unsupported binary operator '" + op.getName() + "' in enum initializer. " +
-                            "Only arithmetic (+, -, *, /, %, **) and bitwise (&, |, ^, <<, >>, >>>) operators are supported.");
-        };
-    }
-
-    /**
-     * Evaluates a constant expression at compile time.
-     * Supports: numeric literals, unary operations (-, +, ~), binary operations (+, -, *, /, %, **, &, |, ^, <<, >>, >>>),
-     * parenthesized expressions, and references to previously defined enum members.
-     *
-     * @param expr           the expression to evaluate
-     * @param definedMembers map of already defined enum member names to their values
-     * @return the evaluated integer value
-     * @throws Swc4jByteCodeCompilerException if the expression cannot be evaluated at compile time
-     */
-    private int evaluateConstantExpression(ISwc4jAstExpr expr, Map<String, Integer> definedMembers)
-            throws Swc4jByteCodeCompilerException {
-        if (expr instanceof Swc4jAstNumber numLit) {
-            return parseIntValue(numLit);
-        } else if (expr instanceof Swc4jAstIdent ident) {
-            // Reference to another enum member
-            String refName = ident.getSym();
-            if (definedMembers.containsKey(refName)) {
-                return definedMembers.get(refName);
-            }
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), ident,
-                    "Cannot reference enum member '" + refName + "' before it is defined. " +
-                            "Enum members can only reference previously defined members.");
-        } else if (expr instanceof Swc4jAstParenExpr parenExpr) {
-            return evaluateConstantExpression(parenExpr.getExpr(), definedMembers);
-        } else if (expr instanceof Swc4jAstUnaryExpr unaryExpr) {
-            return evaluateUnaryExpression(unaryExpr, definedMembers);
-        } else if (expr instanceof Swc4jAstBinExpr binExpr) {
-            return evaluateBinaryExpression(binExpr, definedMembers);
-        } else {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), expr,
-                    "Unsupported expression type in enum initializer: " + expr.getClass().getSimpleName() +
-                            ". Only constant expressions (literals, arithmetic, bitwise, and references to previous members) are supported.");
-        }
-    }
-
-    private int evaluateUnaryExpression(Swc4jAstUnaryExpr unaryExpr, Map<String, Integer> definedMembers)
-            throws Swc4jByteCodeCompilerException {
-        Swc4jAstUnaryOp op = unaryExpr.getOp();
-        int operand = evaluateConstantExpression(unaryExpr.getArg(), definedMembers);
-
-        return switch (op) {
-            case Minus -> -operand;
-            case Plus -> operand;
-            case Tilde -> ~operand;
-            default -> throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
-                    "Unsupported unary operator '" + op.getName() + "' in enum initializer. " +
-                            "Only -, +, and ~ are supported.");
-        };
+    private static String getConstructorDescriptor(String valueType) {
+        return "(Ljava/lang/String;I" + valueType + ")V";
     }
 
     @Override
     public void generate(CodeBuilder code, ClassWriter classWriter, Swc4jAstTsEnumDecl tsEnumDecl, ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        // An ambient enum has no class
+        if (tsEnumDecl.isDeclare()) {
+            return;
+        }
         String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
         String enumName = tsEnumDecl.getId().getSym();
-        String fullClassName = currentPackage.isEmpty() ? enumName : currentPackage + "." + enumName;
-        String internalClassName = fullClassName.replace('.', '/');
-
+        String internalName = (currentPackage.isEmpty() ? enumName : currentPackage + "." + enumName).replace('.', '/');
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        String valueType = typeInfo.getEnumValues().values().iterator().next() instanceof String
+                ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
+        String enumDescriptor = "L" + internalName + ";";
+        ClassWriter enumWriter = new ClassWriter(internalName, ConstantJavaType.JAVA_LANG_ENUM);
+        enumWriter.setAccessFlags(ENUM_ACCESS_FLAGS);
+        typeInfo.getFields().values().forEach(fieldInfo ->
+                enumWriter.addField(MEMBER_ACCESS_FLAGS, fieldInfo.name(), enumDescriptor));
+        enumWriter.addField(ACC_PRIVATE | MethodGenerationUtils.ACC_FINAL, FIELD_VALUE, valueType);
+        enumWriter.addField(ACC_PRIVATE | MethodGenerationUtils.ACC_STATIC | MethodGenerationUtils.ACC_FINAL,
+                FIELD_VALUES, ConstantJavaType.ARRAY_PREFIX + enumDescriptor);
         try {
-            byte[] bytecode = generateBytecode(internalClassName, tsEnumDecl);
-            if (bytecode != null) {  // null means ambient declaration
-                compiler.getMemory().getByteCodeMap().put(fullClassName, bytecode);
-            }
-        } catch (IOException e) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), tsEnumDecl, "Failed to generate bytecode for enum: " + fullClassName, e);
+            generateConstructor(enumWriter, tsEnumDecl, valueType);
+            generateStaticInitializer(enumWriter, tsEnumDecl, typeInfo, valueType);
+            generateValuesMethod(enumWriter, tsEnumDecl);
+            generateValueOfMethod(enumWriter, tsEnumDecl);
+            generateGetValueMethod(enumWriter, tsEnumDecl, valueType);
+            generateFromValueMethod(enumWriter, tsEnumDecl, valueType);
+            compiler.getMemory().addByteCode(internalName, enumWriter.toByteArray(), tsEnumDecl);
+        } catch (IOException | IllegalStateException e) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), tsEnumDecl,
+                    "Failed to generate bytecode for enum " + enumName + ": " + e.getMessage(), e);
         }
     }
 
-    private byte[] generateBytecode(
-            String internalClassName,
-            Swc4jAstTsEnumDecl enumDecl) throws IOException, Swc4jByteCodeCompilerException {
-        // Check if ambient declaration (no bytecode generation)
-        if (enumDecl.isDeclare()) {
-            return null;
-        }
-
-        List<Swc4jAstTsEnumMember> members = enumDecl.getMembers();
-        if (members.isEmpty()) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), enumDecl, "Empty enums are not supported");
-        }
-
-        // Analyze enum members to determine type
-        EnumInfo enumInfo = analyzeEnumMembers(members);
-
-        // Create ClassWriter with java.lang.Enum as superclass
-        ClassWriter classWriter = new ClassWriter(internalClassName, ConstantJavaType.JAVA_LANG_ENUM);
-        ClassWriter.ConstantPool cp = classWriter.getConstantPool();
-
-        // Set enum class flags: ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_ENUM
-        classWriter.setAccessFlags(0x0001 | 0x0010 | 0x0020 | 0x4000);
-
-        // Generate enum constant fields
-        for (EnumMemberInfo memberInfo : enumInfo.members) {
-            // public static final EnumType CONSTANT_NAME
-            String fieldDescriptor = "L" + internalClassName + ";";
-            classWriter.addField(
-                    0x0001 | 0x0008 | 0x0010, // ACC_PUBLIC | ACC_STATIC | ACC_FINAL
-                    memberInfo.javaName,
-                    fieldDescriptor
-            );
-        }
-
-        // Generate value field (private final int/String value)
-        String valueFieldDescriptor = enumInfo.isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
-        classWriter.addField(
-                0x0002 | 0x0010, // ACC_PRIVATE | ACC_FINAL
-                "value",
-                valueFieldDescriptor
-        );
-
-        // Generate $VALUES array field (private static final EnumType[] $VALUES)
-        String arrayDescriptor = "[L" + internalClassName + ";";
-        classWriter.addField(
-                0x0002 | 0x0008 | 0x0010, // ACC_PRIVATE | ACC_STATIC | ACC_FINAL
-                "$VALUES",
-                arrayDescriptor
-        );
-
-        // Generate private constructor
-        generateConstructor(classWriter, internalClassName, enumInfo.isStringEnum, enumDecl);
-
-        // Generate static initializer <clinit>
-        generateStaticInitializer(classWriter, internalClassName, enumInfo, enumDecl);
-
-        // Generate values() method
-        generateValuesMethod(classWriter, internalClassName, enumDecl);
-
-        // Generate valueOf(String) method
-        generateValueOfMethod(classWriter, internalClassName, enumDecl);
-
-        // Generate getValue() method
-        generateGetValueMethod(classWriter, internalClassName, enumInfo.isStringEnum, enumDecl);
-
-        // Generate fromValue() method
-        generateFromValueMethod(classWriter, internalClassName, enumInfo, enumDecl);
-
-        return classWriter.toByteArray();
-    }
-
-    private void generateConstructor(
-            ClassWriter classWriter,
-            String internalClassName,
-            boolean isStringEnum,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
+    private void generateConstructor(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, String valueType)
+            throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Generate: private EnumType(String name, int ordinal, <type> value)
-        String descriptor = isStringEnum ? "(Ljava/lang/String;ILjava/lang/String;)V" : "(Ljava/lang/String;II)V";
-        int superCtorRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_ENUM, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;I)V");
-
         CodeBuilder code = new CodeBuilder();
-        code.aload(0)           // load this
-                .aload(1)           // load name (String)
-                .iload(2)           // load ordinal (int)
-                .invokespecial(superCtorRef) // call super(name, ordinal)
-                .aload(0)           // load this
-                .iload(3);          // load value (int or String - both at slot 3)
-
-        if (isStringEnum) {
-            // For string enum: aload instead of iload at slot 3
-            code = new CodeBuilder();
-            code.aload(0)       // load this
-                    .aload(1)       // load name (String)
-                    .iload(2)       // load ordinal (int)
-                    .invokespecial(superCtorRef) // call super(name, ordinal)
-                    .aload(0)       // load this
-                    .aload(3);      // load value (String at slot 3)
-        }
-
-        String valueFieldDescriptor = isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
-        int valueFieldRef = cp.addFieldRef(internalClassName, "value", valueFieldDescriptor);
-
-        code.putfield(valueFieldRef) // this.value = value
-                .returnVoid();
-
-        MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                0x0002, ConstantJavaMethod.METHOD_INIT, descriptor, enumDecl, null);
+        code.aload(0);
+        code.aload(1);
+        code.iload(2);
+        code.invokespecial(cp.addMethodRef(
+                ConstantJavaType.JAVA_LANG_ENUM, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;I)V"));
+        code.aload(0);
+        CodeGeneratorUtils.loadParameter(code, 3, valueType);
+        code.putfield(cp.addFieldRef(classWriter.getClassName(), FIELD_VALUE, valueType));
+        code.returnVoid();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, ACC_PRIVATE,
+                ConstantJavaMethod.METHOD_INIT, getConstructorDescriptor(valueType), enumDecl, null);
     }
 
-    private void generateFromValueMethod(
-            ClassWriter classWriter,
-            String internalClassName,
-            EnumInfo enumInfo,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
+    /**
+     * Generate fromValue(), which returns the first member with a value.
+     */
+    private void generateFromValueMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, String valueType)
+            throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Generate: public static EnumType fromValue(<type> value)
-        String valueType = enumInfo.isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
-        String enumDescriptor = "L" + internalClassName + ";";
-        String methodDescriptor = "(" + valueType + ")" + enumDescriptor;
-
-        int valuesRef = cp.addMethodRef(internalClassName, "values", "()[L" + internalClassName + ";");
-        int getValueRef = cp.addMethodRef(internalClassName, ConstantJavaMethod.METHOD_GET_VALUE, "()" + valueType);
-        int exceptionClassRef = cp.addClass(ConstantJavaType.JAVA_LANG_ILLEGALARGUMENTEXCEPTION);
-        int exceptionCtorRef = cp.addMethodRef(
-                ConstantJavaType.JAVA_LANG_ILLEGALARGUMENTEXCEPTION,
-                ConstantJavaMethod.METHOD_INIT,
-                "(Ljava/lang/String;)V");
-
+        boolean isString = ConstantJavaType.LJAVA_LANG_STRING.equals(valueType);
+        String enumDescriptor = "L" + classWriter.getClassName() + ";";
         CodeBuilder code = new CodeBuilder();
-
-        // EnumType[] arr = values();
-        code.invokestatic(valuesRef)    // call values()
-                .astore(1);                 // store in local var 1 (arr)
-
-        // for (EnumType e : arr)
-        code.aload(1)                   // load arr
-                .arraylength()              // get length
-                .istore(2);                 // store length in var 2
-
-        code.iconst(0)                  // i = 0
-                .istore(3);                 // store in var 3
-
-        int loopStart = code.getOffset();
-
-        // Loop condition: if (i >= length) goto loopEnd
-        code.iload(3)                   // load i
-                .iload(2)                   // load length
-                .if_icmpge(0);              // if i >= length, jump (will be patched)
-
-        int loopEndJump = code.getOffset() - 2; // remember jump offset for patching
-
-        // EnumType e = arr[i];
-        code.aload(1)                   // load arr
-                .iload(3)                   // load i
-                .aaload()                   // arr[i]
-                .astore(4);                 // store in var 4 (e)
-
-        // if (e.getValue() == value) return e;
-        code.aload(4)                   // load e
-                .invokevirtual(getValueRef); // e.getValue()
-
-        if (enumInfo.isStringEnum) {
-            // String comparison: if (e.getValue().equals(value))
-            int equalsRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z);
-            code.aload(0)               // load value parameter
-                    .invokevirtual(equalsRef) // call equals()
-                    .ifeq(0);               // if false, continue loop
-
-            int continueJump1 = code.getOffset() - 2;
-
-            code.aload(4)               // load e
-                    .areturn();             // return e
-
-            // Patch continue jump
-            int continueTarget = code.getOffset();
-            code.patchShort(continueJump1, continueTarget - continueJump1 + 1);
+        // Slot 0 is the value, slot 1 is the array, slot 2 is the index
+        code.getstatic(cp.addFieldRef(
+                classWriter.getClassName(), FIELD_VALUES, ConstantJavaType.ARRAY_PREFIX + enumDescriptor));
+        code.astore(1);
+        code.iconst(0);
+        code.istore(2);
+        int loopLabel = code.getCurrentOffset();
+        code.iload(2);
+        code.aload(1);
+        code.arraylength();
+        int endBranch = code.getCurrentOffset();
+        code.if_icmpge(0);
+        code.aload(1);
+        code.iload(2);
+        code.aaload();
+        code.getfield(cp.addFieldRef(classWriter.getClassName(), FIELD_VALUE, valueType));
+        CodeGeneratorUtils.loadParameter(code, 0, valueType);
+        int nextBranch;
+        if (isString) {
+            code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
+                    ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
+            nextBranch = code.getCurrentOffset();
+            code.ifeq(0);
         } else {
-            // int comparison: if (e.getValue() == value)
-            code.iload(0)               // load value parameter
-                    .if_icmpne(0);          // if not equal, continue loop
-
-            int continueJump2 = code.getOffset() - 2;
-
-            code.aload(4)               // load e
-                    .areturn();             // return e
-
-            // Patch continue jump
-            int continueTarget = code.getOffset();
-            code.patchShort(continueJump2, continueTarget - continueJump2 + 1);
+            nextBranch = code.getCurrentOffset();
+            code.if_icmpne(0);
         }
-
-        // i++
-        code.iinc(3, 1)                 // i++
-                .goto_(loopStart);          // goto loop start
-
-        // Loop end
-        int loopEnd = code.getOffset();
-        code.patchShort(loopEndJump, loopEnd - loopEndJump + 1);
-
+        code.aload(1);
+        code.iload(2);
+        code.aaload();
+        code.areturn();
+        CodeGeneratorUtils.patchBranches(code, List.of(nextBranch));
+        code.iinc(2, 1);
+        CodeGeneratorUtils.emitBackwardGoto(code, loopLabel);
+        CodeGeneratorUtils.patchBranches(code, List.of(endBranch));
         // throw new IllegalArgumentException("Invalid value: " + value)
-        code.newInstance(exceptionClassRef) // new IllegalArgumentException
-                .dup();                     // duplicate
-
-        // Build error message
-        int sbClassRef = cp.addClass(ConstantJavaType.JAVA_LANG_STRINGBUILDER);
-        int sbCtorRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V);
-        int sbAppendStringRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
-        int sbAppendIntRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.I__LJAVA_LANG_STRINGBUILDER);
-        int sbToStringRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_TO_STRING, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
-
-        code.newInstance(sbClassRef)    // new StringBuilder
-                .dup()                      // duplicate
-                .invokespecial(sbCtorRef)   // call StringBuilder()
-                .ldc(cp.addString("Invalid value: ")) // load prefix
-                .invokevirtual(sbAppendStringRef); // append prefix
-
-        if (enumInfo.isStringEnum) {
-            code.aload(0)               // load value
-                    .invokevirtual(sbAppendStringRef); // append value
-        } else {
-            code.iload(0)               // load value
-                    .invokevirtual(sbAppendIntRef); // append value
-        }
-
-        code.invokevirtual(sbToStringRef) // toString()
-                .invokespecial(exceptionCtorRef) // call exception constructor
-                .athrow();                  // throw exception
-
-        MethodGenerationUtils.addMethod(
-                compiler,
-                classWriter,
-                code,
-                0x0001 | 0x0008, // ACC_PUBLIC | ACC_STATIC
-                "fromValue",
-                methodDescriptor,
-                enumDecl,
-                null);
+        code.newInstance(cp.addClass(ConstantJavaType.JAVA_LANG_ILLEGALARGUMENTEXCEPTION));
+        code.dup();
+        code.ldc(cp.addString("Invalid value: "));
+        CodeGeneratorUtils.loadParameter(code, 0, valueType);
+        code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF,
+                isString ? ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING : "(I)Ljava/lang/String;"));
+        code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
+                "concat", "(Ljava/lang/String;)Ljava/lang/String;"));
+        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_LANG_ILLEGALARGUMENTEXCEPTION,
+                ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;)V"));
+        code.athrow();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                "fromValue", "(" + valueType + ")" + enumDescriptor, enumDecl, null);
     }
 
-    private void generateGetValueMethod(
-            ClassWriter classWriter,
-            String internalClassName,
-            boolean isStringEnum,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        // Generate: public <type> getValue()
-        String valueFieldDescriptor = isStringEnum ? ConstantJavaType.LJAVA_LANG_STRING : ConstantJavaType.ABBR_INTEGER;
-        String methodDescriptor = "()" + valueFieldDescriptor;
-        int valueFieldRef = cp.addFieldRef(internalClassName, "value", valueFieldDescriptor);
-
+    private void generateGetValueMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, String valueType)
+            throws Swc4jByteCodeCompilerException {
         CodeBuilder code = new CodeBuilder();
-        code.aload(0)                   // load this
-                .getfield(valueFieldRef);   // get this.value
-
-        if (isStringEnum) {
-            code.areturn();             // return String
-        } else {
-            code.ireturn();             // return int
-        }
-
-        MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                0x0001, ConstantJavaMethod.METHOD_GET_VALUE, methodDescriptor, enumDecl, null);
+        code.aload(0);
+        code.getfield(classWriter.getConstantPool().addFieldRef(classWriter.getClassName(), FIELD_VALUE, valueType));
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(valueType));
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                ConstantJavaMethod.METHOD_GET_VALUE, "()" + valueType, enumDecl, null);
     }
 
     private void generateStaticInitializer(
-            ClassWriter classWriter,
-            String internalClassName,
-            EnumInfo enumInfo,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
+            ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, JavaTypeInfo typeInfo, String valueType)
+            throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Generate: static { ... }
+        String enumDescriptor = "L" + classWriter.getClassName() + ";";
+        int enumClass = cp.addClass(classWriter.getClassName());
+        List<Integer> fieldRefs = new ArrayList<>();
         CodeBuilder code = new CodeBuilder();
-        int enumClassRef = cp.addClass(internalClassName);
-        String enumDescriptor = "L" + internalClassName + ";";
-        String ctorDescriptor = enumInfo.isStringEnum ? "(Ljava/lang/String;ILjava/lang/String;)V" : "(Ljava/lang/String;II)V";
-        int ctorRef = cp.addMethodRef(internalClassName, ConstantJavaMethod.METHOD_INIT, ctorDescriptor);
-
-        // Create each enum constant instance
-        int ordinal = 0;
-        for (EnumMemberInfo memberInfo : enumInfo.members) {
-            int fieldRef = cp.addFieldRef(internalClassName, memberInfo.javaName, enumDescriptor);
-
-            code.newInstance(enumClassRef)  // new EnumType
-                    .dup()                      // duplicate reference
-                    .ldc(cp.addString(memberInfo.javaName)); // load name
-
-            // Load ordinal
-            if (ordinal <= 5) {
-                code.iconst(ordinal);
-            } else if (ordinal <= 127) {
-                code.bipush(ordinal);
-            } else if (ordinal <= 32767) {
-                code.sipush(ordinal);
+        for (Map.Entry<String, Object> entry : typeInfo.getEnumValues().entrySet()) {
+            String constantName = typeInfo.getField(entry.getKey()).name();
+            code.newInstance(enumClass);
+            code.dup();
+            code.ldc(cp.addString(constantName));
+            CodeGeneratorUtils.loadInt(code, classWriter, fieldRefs.size());
+            if (entry.getValue() instanceof Integer number) {
+                CodeGeneratorUtils.loadInt(code, classWriter, number);
             } else {
-                code.ldc(cp.addInteger(ordinal));
+                code.ldc(cp.addString((String) entry.getValue()));
             }
-
-            // Load value
-            if (enumInfo.isStringEnum) {
-                code.ldc(cp.addString(memberInfo.stringValue));
-            } else {
-                int value = memberInfo.intValue;
-                if (value >= -1 && value <= 5) {
-                    code.iconst(value);
-                } else if (value >= -128 && value <= 127) {
-                    code.bipush(value);
-                } else if (value >= -32768 && value <= 32767) {
-                    code.sipush(value);
-                } else {
-                    code.ldc(cp.addInteger(value));
-                }
-            }
-
-            code.invokespecial(ctorRef)     // call constructor
-                    .putstatic(fieldRef);       // EnumType.CONSTANT = instance
-
-            ordinal++;
+            code.invokespecial(cp.addMethodRef(classWriter.getClassName(),
+                    ConstantJavaMethod.METHOD_INIT, getConstructorDescriptor(valueType)));
+            fieldRefs.add(cp.addFieldRef(classWriter.getClassName(), constantName, enumDescriptor));
+            code.putstatic(fieldRefs.get(fieldRefs.size() - 1));
         }
-
-        // Initialize $VALUES array
-        int arrayFieldRef = cp.addFieldRef(internalClassName, "$VALUES", "[L" + internalClassName + ";");
-        int arraySize = enumInfo.members.size();
-
-        if (arraySize <= 5) {
-            code.iconst(arraySize);
-        } else if (arraySize <= 127) {
-            code.bipush(arraySize);
-        } else if (arraySize <= 32767) {
-            code.sipush(arraySize);
-        } else {
-            code.ldc(cp.addInteger(arraySize));
+        CodeGeneratorUtils.loadInt(code, classWriter, fieldRefs.size());
+        code.anewarray(enumClass);
+        for (int i = 0; i < fieldRefs.size(); i++) {
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            code.getstatic(fieldRefs.get(i));
+            code.aastore();
         }
-
-        code.anewarray(enumClassRef); // create array
-
-        // Fill array with enum constants
-        for (int i = 0; i < enumInfo.members.size(); i++) {
-            EnumMemberInfo memberInfo = enumInfo.members.get(i);
-            int fieldRef = cp.addFieldRef(internalClassName, memberInfo.javaName, enumDescriptor);
-
-            code.dup(); // duplicate array reference
-
-            if (i <= 5) {
-                code.iconst(i);
-            } else if (i <= 127) {
-                code.bipush(i);
-            } else if (i <= 32767) {
-                code.sipush(i);
-            } else {
-                code.ldc(cp.addInteger(i));
-            }
-
-            code.getstatic(fieldRef)    // load enum constant
-                    .aastore();             // array[i] = constant
-        }
-
-        code.putstatic(arrayFieldRef)   // $VALUES = array
-                .returnVoid();
-
-        // Calculate max stack:
-        // - Constructor call: newInstance + dup + name + ordinal + value = 5
-        // - Array creation and filling: max(arraySize + 2, 3)
-        // Total max stack needed
-
-        MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                0x0008, "<clinit>", ConstantJavaDescriptor.__V, enumDecl, null);
+        code.putstatic(cp.addFieldRef(
+                classWriter.getClassName(), FIELD_VALUES, ConstantJavaType.ARRAY_PREFIX + enumDescriptor));
+        code.returnVoid();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_STATIC,
+                "<clinit>", ConstantJavaDescriptor.__V, enumDecl, null);
     }
 
-    private void generateValueOfMethod(
-            ClassWriter classWriter,
-            String internalClassName,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
+    private void generateValueOfMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl)
+            throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Generate: public static EnumType valueOf(String name)
-        int enumClassRef = cp.addClass(internalClassName);
-        String enumDescriptor = "L" + internalClassName + ";";
-        int valueOfRef = cp.addMethodRef(
-                ConstantJavaType.JAVA_LANG_ENUM,
-                ConstantJavaMethod.METHOD_VALUE_OF,
-                "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;");
-
+        int enumClass = cp.addClass(classWriter.getClassName());
         CodeBuilder code = new CodeBuilder();
-        code.ldc(enumClassRef)          // load EnumType.class
-                .aload(0)                   // load name parameter
-                .invokestatic(valueOfRef)   // call Enum.valueOf()
-                .checkcast(enumClassRef)    // cast to EnumType
-                .areturn();                 // return value
-
+        code.ldc(enumClass);
+        code.aload(0);
+        code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_ENUM, ConstantJavaMethod.METHOD_VALUE_OF,
+                "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;"));
+        code.checkcast(enumClass);
+        code.areturn();
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                0x0001 | 0x0008, ConstantJavaMethod.METHOD_VALUE_OF, "(Ljava/lang/String;)" + enumDescriptor, enumDecl, null);
+                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                ConstantJavaMethod.METHOD_VALUE_OF, "(Ljava/lang/String;)L" + classWriter.getClassName() + ";",
+                enumDecl, null);
     }
 
-    private void generateValuesMethod(
-            ClassWriter classWriter,
-            String internalClassName,
-            Swc4jAstTsEnumDecl enumDecl) throws Swc4jByteCodeCompilerException {
+    private void generateValuesMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl)
+            throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Generate: public static EnumType[] values()
-        String arrayDescriptor = "[L" + internalClassName + ";";
-        int arrayFieldRef = cp.addFieldRef(internalClassName, "$VALUES", arrayDescriptor);
-        int cloneRef = cp.addMethodRef(ConstantJavaType.JAVA_LANG_OBJECT, "clone", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT);
-
+        String arrayDescriptor = "[L" + classWriter.getClassName() + ";";
         CodeBuilder code = new CodeBuilder();
-        code.getstatic(arrayFieldRef)   // load $VALUES
-                .invokevirtual(cloneRef)    // call clone()
-                .checkcast(cp.addClass("[L" + internalClassName + ";")) // cast to EnumType[]
-                .areturn();                 // return array
-
+        code.getstatic(cp.addFieldRef(classWriter.getClassName(), FIELD_VALUES, arrayDescriptor));
+        code.invokevirtual(cp.addMethodRef(
+                ConstantJavaType.JAVA_LANG_OBJECT, "clone", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT));
+        code.checkcast(cp.addClass(arrayDescriptor));
+        code.areturn();
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                0x0001 | 0x0008, "values", "()" + arrayDescriptor, enumDecl, null);
-    }
-
-    private int parseIntValue(Swc4jAstNumber numLit) throws Swc4jByteCodeCompilerException {
-        String raw = numLit.getRaw().orElse("0");
-        try {
-            // Handle different number formats
-            if (raw.startsWith("0x") || raw.startsWith("0X")) {
-                return Integer.parseInt(raw.substring(2), 16);
-            } else if (raw.startsWith("0o") || raw.startsWith("0O")) {
-                return Integer.parseInt(raw.substring(2), 8);
-            } else if (raw.startsWith("0b") || raw.startsWith("0B")) {
-                return Integer.parseInt(raw.substring(2), 2);
-            } else {
-                // Check for floating point
-                if (raw.contains(".") || raw.contains("e") || raw.contains("E")) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), numLit,
-                            "Floating-point enum values are not supported. Enum values must be integers or strings.");
-                }
-                return Integer.parseInt(raw);
-            }
-        } catch (NumberFormatException e) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), numLit, "Invalid enum numeric value: " + raw, e);
-        }
-    }
-
-    private record EnumInfo(List<EnumMemberInfo> members, boolean isStringEnum) {
-    }
-
-    private record EnumMemberInfo(String tsName, String javaName, int intValue, String stringValue) {
+                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                ConstantJavaMethod.METHOD_VALUES, "()" + arrayDescriptor, enumDecl, null);
     }
 }

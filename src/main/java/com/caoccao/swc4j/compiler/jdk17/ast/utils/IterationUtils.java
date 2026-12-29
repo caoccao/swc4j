@@ -14,31 +14,114 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
+import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstForOfStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
-import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo.ElementType;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
- * Utility class for iteration type detection used by for-of and for-in loop processors.
+ * Utility class for generating iteration-related bytecode.
+ * Shared between ForInStatementProcessor and ForOfStatementProcessor.
  */
 public final class IterationUtils {
     private IterationUtils() {
     }
 
     /**
-     * Load the next element of an iterator, or leave the loop if there is none.
+     * Get the type of the values that a for-of loop assigns to its variable or pattern.
      *
-     * @param code         the code builder
+     * @param compiler  the compiler
+     * @param forOfStmt the loop
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException if the type of the collection cannot be resolved
+     */
+    public static ElementType getElementType(ByteCodeCompiler compiler, Swc4jAstForOfStmt forOfStmt)
+            throws Swc4jByteCodeCompilerException {
+        String type = compiler.getTypeResolver().inferTypeFromExpr(forOfStmt.getRight());
+        IterationType iterationType = getIterationType(compiler, type);
+        if (iterationType == IterationType.STRING) {
+            return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
+        }
+        GenericTypeInfo genericTypeInfo = compiler.getTypeResolver().inferGenericTypeInfo(forOfStmt.getRight());
+        ElementType elementType = genericTypeInfo == null ? null : genericTypeInfo.getElementType();
+        if (iterationType == IterationType.ARRAY) {
+            return new ElementType(TypeConversionUtils.getArrayElementType(type),
+                    elementType == null ? null : elementType.genericTypeInfo());
+        }
+        if (iterationType == IterationType.MAP) {
+            return !isPattern(forOfStmt.getLeft()) ? new ElementType(ConstantJavaType.LJAVA_UTIL_MAP_ENTRY, null)
+                    : new ElementType(ConstantJavaType.LJAVA_UTIL_LIST, elementType == null ? null
+                    : GenericTypeInfo.ofTuple(List.of(new ElementType(genericTypeInfo.keyType(), null), elementType)));
+        }
+        return elementType == null || iterationType != IterationType.ITERABLE
+                ? new ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null)
+                : new ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+    }
+
+    /**
+     * Resolve the type descriptor to an iteration type.
+     *
+     * @param compiler       the compiler
+     * @param typeDescriptor the JVM type descriptor
+     * @return the corresponding IterationType, or null if the type cannot be iterated
+     */
+    public static IterationType getIterationType(ByteCodeCompiler compiler, String typeDescriptor) {
+        if (typeDescriptor == null) {
+            return null;
+        }
+        if (ConstantJavaType.LJAVA_LANG_STRING.equals(typeDescriptor)) {
+            return IterationType.STRING;
+        }
+        if (TypeConversionUtils.isArrayDescriptor(typeDescriptor)) {
+            return IterationType.ARRAY;
+        }
+        if (!TypeConversionUtils.isObjectDescriptor(typeDescriptor)) {
+            return null;
+        }
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(typeDescriptor)) {
+            return IterationType.ERASED;
+        }
+        return ClassHierarchyUtils.isAssignable(compiler, typeDescriptor, ConstantJavaType.LJAVA_UTIL_MAP)
+                ? IterationType.MAP
+                : ClassHierarchyUtils.isAssignable(compiler, typeDescriptor, "Ljava/lang/Iterable;")
+                ? IterationType.ITERABLE : null;
+    }
+
+    /**
+     * Check if a loop assigns the parts of a value to several variables.
+     *
+     * @param forHead the head of the loop
+     * @return true for an array pattern
+     */
+    public static boolean isPattern(ISwc4jAstForHead forHead) {
+        ISwc4jAst target = forHead instanceof Swc4jAstVarDecl varDecl && !varDecl.getDecls().isEmpty()
+                ? varDecl.getDecls().get(0).getName() : forHead;
+        return target instanceof Swc4jAstArrayPat;
+    }
+
+    /**
+     * Push the next element. Leave the loop if there is none.
+     *
+     * @param code         the code
      * @param classWriter  the class writer
-     * @param iteratorSlot the slot of the iterator
-     * @return the branch to the end of the loop
+     * @param iteratorSlot the slot that contains the iterator
+     * @return the program counter of the branch that leaves the loop
      */
     public static int loadNext(CodeBuilder code, ClassWriter classWriter, int iteratorSlot) {
         var cp = classWriter.getConstantPool();
@@ -52,73 +135,12 @@ public final class IterationUtils {
     }
 
     /**
-     * Resolves the iteration type from a type descriptor by checking against known
-     * iterable types (String, arrays, List, Set, Map).
-     *
-     * @param compiler       the bytecode compiler (for type registry access)
-     * @param typeDescriptor the type descriptor to resolve
-     * @return the resolved iteration type, or null if the type is not iterable
-     */
-    public static IterationType resolveIterationType(ByteCodeCompiler compiler, String typeDescriptor) {
-        if (typeDescriptor == null) {
-            return null;
-        }
-
-        // Check for String type
-        if (ConstantJavaType.LJAVA_LANG_STRING.equals(typeDescriptor)) {
-            return IterationType.STRING;
-        }
-
-        // Check for array types (both primitive and object arrays)
-        if (typeDescriptor.startsWith(ConstantJavaType.ARRAY_PREFIX)) {
-            return IterationType.ARRAY;
-        }
-
-        // For object types, use isAssignableTo() for unified checking
-        if (TypeConversionUtils.isObjectDescriptor(typeDescriptor)) {
-            String internalName = TypeConversionUtils.descriptorToInternalName(typeDescriptor);
-            String qualifiedName = TypeConversionUtils.descriptorToQualifiedName(typeDescriptor);
-
-            // Try to resolve from the registry first
-            JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(qualifiedName);
-            if (typeInfo == null) {
-                // Try simple name
-                int lastSlash = internalName.lastIndexOf('/');
-                String simpleName = lastSlash >= 0 ? internalName.substring(lastSlash + 1) : internalName;
-                typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(simpleName);
-            }
-
-            if (typeInfo == null) {
-                // Create a temporary JavaTypeInfo for JDK types not in registry
-                int lastSlash = internalName.lastIndexOf('/');
-                String simpleName = lastSlash >= 0 ? internalName.substring(lastSlash + 1) : internalName;
-                int lastDot = qualifiedName.lastIndexOf('.');
-                String packageName = lastDot >= 0 ? qualifiedName.substring(0, lastDot) : "";
-                typeInfo = new JavaTypeInfo(simpleName, packageName, internalName);
-            }
-
-            // Check assignability using the unified type hierarchy
-            if (typeInfo.isAssignableTo(ConstantJavaType.LJAVA_UTIL_LIST)) {
-                return IterationType.LIST;
-            }
-            if (typeInfo.isAssignableTo(ConstantJavaType.LJAVA_UTIL_SET)) {
-                return IterationType.SET;
-            }
-            if (typeInfo.isAssignableTo(ConstantJavaType.LJAVA_UTIL_MAP)) {
-                return IterationType.MAP;
-            }
-        }
-
-        return null;
-    }
-
-    /**
      * Store the iterator of the iterable on the stack.
      *
      * @param compiler    the compiler
-     * @param code        the code builder
+     * @param code        the code
      * @param classWriter the class writer
-     * @return the slot of the iterator
+     * @return the slot that contains the iterator
      */
     public static int storeIterator(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter) {
         code.invokeinterface(classWriter.getConstantPool().addInterfaceMethodRef(
@@ -130,28 +152,28 @@ public final class IterationUtils {
     }
 
     /**
-     * The iteration type for loop processors.
+     * How a loop gets the elements of a value.
      */
     public enum IterationType {
         /**
-         * List iteration type.
+         * A Java array, which is read by index.
          */
-        LIST,
+        ARRAY,
         /**
-         * Set iteration type.
+         * A value whose type is only known at runtime.
          */
-        SET,
+        ERASED,
         /**
-         * Map iteration type.
+         * A list, a set or another class that has an iterator.
+         */
+        ITERABLE,
+        /**
+         * A map, whose entries are iterated.
          */
         MAP,
         /**
-         * String iteration type.
+         * A string, whose characters are iterated by code points.
          */
-        STRING,
-        /**
-         * Array iteration type.
-         */
-        ARRAY
+        STRING
     }
 }

@@ -25,14 +25,15 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.RegexPatternUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Utility class for String operations matching JavaScript String API semantics.
@@ -146,6 +147,17 @@ public final class StringApiUtils {
     }
 
     /**
+     * Gets the character of a string at an index.
+     *
+     * @param str   the string
+     * @param index the index
+     * @return the character, or null if there is none at the index
+     */
+    public static String characterAtOrNull(String str, int index) {
+        return index >= 0 && index < str.length() ? String.valueOf(str.charAt(index)) : null;
+    }
+
+    /**
      * Collect operands.
      *
      * @param compiler     the compiler
@@ -174,6 +186,17 @@ public final class StringApiUtils {
         String operandType = compiler.getTypeResolver().inferTypeFromExpr(expr);
         // If type is null (e.g., for null literal), default to Object
         operandTypes.add(operandType != null ? operandType : ConstantJavaType.LJAVA_LANG_OBJECT);
+    }
+
+    private static Pattern compilePattern(String str, String pattern) {
+        if (str == null || pattern == null) {
+            return null;
+        }
+        try {
+            return Pattern.compile(RegexPatternUtils.toJavaPattern(pattern, ""));
+        } catch (IllegalArgumentException | StringIndexOutOfBoundsException e) {
+            return null;
+        }
     }
 
     /**
@@ -282,12 +305,26 @@ public final class StringApiUtils {
         // Append all operands
         for (int i = 0; i < operands.size(); i++) {
             ISwc4jAstExpr operand = operands.get(i);
-            compiler.getExpressionProcessor().generate(code, classWriter, operand, null);
+            compiler.getExpressionProcessor().generateValue(code, classWriter, operand, null);
             appendOperandToStringBuilder(sourceCode, code, classWriter, operand, operandTypes.get(i), appendString, appendInt, appendChar);
         }
 
         // Call toString()
         code.invokevirtual(toString);
+    }
+
+    private static ArrayList<String> getGroups(Matcher matcher) {
+        ArrayList<String> groups = new ArrayList<>();
+        for (int i = 0; i <= matcher.groupCount(); i++) {
+            groups.add(matcher.group(i));
+        }
+        return groups;
+    }
+
+    private static String getPadding(int length, String padString) {
+        String unit = padString == null ? " " : padString;
+        // There is nothing to pad with if the string is empty
+        return length <= 0 || unit.isEmpty() ? "" : unit.repeat(length / unit.length() + 1).substring(0, length);
     }
 
     /**
@@ -315,6 +352,15 @@ public final class StringApiUtils {
     }
 
     /**
+     * Check if a character is white space or a line terminator of ECMAScript.
+     */
+    private static boolean isWhiteSpace(char character) {
+        return character >= '\t' && character <= '\r' || character == '\uFEFF'
+                || character == '\u2028' || character == '\u2029'
+                || Character.getType(character) == Character.SPACE_SEPARATOR;
+    }
+
+    /**
      * JavaScript's String.lastIndexOf.
      *
      * @param str       the string
@@ -327,143 +373,92 @@ public final class StringApiUtils {
     }
 
     /**
-     * JavaScript-compatible match() that finds matches using a regex pattern.
-     * Returns ArrayList of matches, or null if no match found.
-     * Note: JavaScript match() with global flag returns all matches,
-     * without global flag returns match with groups. This implementation
-     * returns the first match with all captured groups.
+     * JavaScript's String.match.
      *
-     * @param str     the string to search in
-     * @param pattern the regex pattern
-     * @return ArrayList of matched groups (index 0 is full match), or null if no match
+     * @param str      the source string
+     * @param pattern  the pattern
+     * @param isGlobal true if the pattern has the flag g
+     * @return the match and its groups, with the flag g all matches without groups, null if there is no match
+     */
+    public static ArrayList<String> match(String str, Pattern pattern, boolean isGlobal) {
+        Matcher matcher = pattern.matcher(str);
+        if (!matcher.find()) {
+            return null;
+        }
+        if (!isGlobal) {
+            return getGroups(matcher);
+        }
+        ArrayList<String> result = new ArrayList<>();
+        do {
+            result.add(matcher.group());
+        } while (matcher.find());
+        return result;
+    }
+
+    /**
+     * JavaScript's String.match with a string, which is compiled to a pattern.
+     *
+     * @param str     the source string
+     * @param pattern the regular expression
+     * @return the match and its groups, null if there is no match or if the expression is not valid
      */
     public static ArrayList<String> match(String str, String pattern) {
-        if (str == null || pattern == null) {
-            return null;
-        }
-
-        try {
-            Pattern p = Pattern.compile(pattern);
-            Matcher m = p.matcher(str);
-
-            if (m.find()) {
-                ArrayList<String> result = new ArrayList<>();
-                // Add the full match (group 0)
-                result.add(m.group(0));
-                // Add all captured groups
-                for (int i = 1; i <= m.groupCount(); i++) {
-                    result.add(m.group(i));
-                }
-                return result;
-            }
-            return null;
-        } catch (PatternSyntaxException e) {
-            // Invalid regex pattern - return null
-            return null;
-        }
+        Pattern compiledPattern = compilePattern(str, pattern);
+        return compiledPattern == null ? null : match(str, compiledPattern, false);
     }
 
     /**
-     * JavaScript-compatible matchAll() that finds all matches using a regex pattern.
-     * Returns ArrayList of all matches, where each match is an ArrayList containing
-     * the full match and all captured groups.
+     * JavaScript's String.matchAll.
      *
-     * @param str     the string to search in
-     * @param pattern the regex pattern
-     * @return ArrayList of matches, each containing [fullMatch, group1, group2, ...]
+     * @param str     the source string
+     * @param pattern the pattern
+     * @return the matches with their groups
+     */
+    public static ArrayList<ArrayList<String>> matchAll(String str, Pattern pattern) {
+        ArrayList<ArrayList<String>> results = new ArrayList<>();
+        Matcher matcher = pattern.matcher(str);
+        while (matcher.find()) {
+            results.add(getGroups(matcher));
+        }
+        return results;
+    }
+
+    /**
+     * JavaScript's String.matchAll with a string, which is compiled to a pattern.
+     *
+     * @param str     the source string
+     * @param pattern the regular expression
+     * @return the matches with their groups, which are empty if the expression is not valid
      */
     public static ArrayList<ArrayList<String>> matchAll(String str, String pattern) {
-        if (str == null || pattern == null) {
-            return new ArrayList<>();
-        }
-
-        try {
-            Pattern p = Pattern.compile(pattern);
-            Matcher m = p.matcher(str);
-            ArrayList<ArrayList<String>> results = new ArrayList<>();
-
-            while (m.find()) {
-                ArrayList<String> match = new ArrayList<>();
-                // Add the full match (group 0)
-                match.add(m.group(0));
-                // Add all captured groups
-                for (int i = 1; i <= m.groupCount(); i++) {
-                    match.add(m.group(i));
-                }
-                results.add(match);
-            }
-
-            return results;
-        } catch (PatternSyntaxException e) {
-            // Invalid regex pattern - return empty list
-            return new ArrayList<>();
-        }
+        Pattern compiledPattern = compilePattern(str, pattern);
+        return compiledPattern == null ? new ArrayList<>() : matchAll(str, compiledPattern);
     }
 
     /**
-     * JavaScript-compatible padEnd that pads string at the end to reach target length.
+     * Pads the end of a string with another string to reach the target length.
+     * JavaScript equivalent: str.padEnd(targetLength, padString)
      *
-     * @param str          the string to pad
-     * @param targetLength the target length
-     * @param padString    the padding string
-     * @return padded string
+     * @param str          the source string
+     * @param targetLength the length of the resulting string
+     * @param padString    the string to pad with, null for a space
+     * @return the padded string
      */
     public static String padEnd(String str, int targetLength, String padString) {
-        if (str == null) {
-            str = "";
-        }
-
-        if (padString == null || padString.isEmpty()) {
-            padString = " ";
-        }
-
-        int currentLength = str.length();
-        if (currentLength >= targetLength) {
-            return str;
-        }
-
-        int padLength = targetLength - currentLength;
-        StringBuilder result = new StringBuilder(str);
-
-        while (result.length() < targetLength) {
-            result.append(padString);
-        }
-
-        // Truncate to exact target length
-        return result.substring(0, targetLength);
+        return str + getPadding(targetLength - str.length(), padString);
     }
 
     /**
-     * JavaScript-compatible padStart that pads string at the start to reach target length.
+     * Pads the start of a string with another string to reach the target length.
+     * JavaScript equivalent: str.padStart(targetLength, padString)
      *
-     * @param str          the string to pad
-     * @param targetLength the target length
-     * @param padString    the padding string
-     * @return padded string
+     * @param str          the source string
+     * @param targetLength the length of the resulting string
+     * @param padString    the string to pad with, null for a space
+     * @return the padded string
      */
     public static String padStart(String str, int targetLength, String padString) {
-        if (str == null) {
-            str = "";
-        }
-
-        if (padString == null || padString.isEmpty()) {
-            padString = " ";
-        }
-
-        int currentLength = str.length();
-        if (currentLength >= targetLength) {
-            return str;
-        }
-
-        int padLength = targetLength - currentLength;
-        StringBuilder padding = new StringBuilder();
-
-        while (padding.length() < padLength) {
-            padding.append(padString);
-        }
-
-        // Truncate padding to exact length needed
-        return padding.substring(0, padLength) + str;
+        return getPadding(targetLength - str.length(), padString) + str;
     }
 
     /**
@@ -490,19 +485,49 @@ public final class StringApiUtils {
     }
 
     /**
-     * JavaScript's String.replaceAll.
+     * JavaScript's String.replace with a function.
      *
-     * @param str         the string
-     * @param search      the string to search for
-     * @param replacement the replacement, which can have the patterns {@code $$}, {@code $&}, {@code $`} and {@code $'}
+     * @param str      the source string
+     * @param search   the string to replace
+     * @param replacer returns the replacement of a match
+     * @return the string with the first match replaced
+     */
+    public static String replace(String str, String search, StringReplacer replacer) {
+        int index = str.indexOf(search);
+        return index < 0 ? str : str.substring(0, index) + replacer.call(search, index, str)
+                + str.substring(index + search.length());
+    }
+
+    /**
+     * JavaScript's String.replaceAll with a string search value.
+     *
+     * @param str         the source string
+     * @param search      the string to replace
+     * @param replacement the replacement, in which $ patterns are expanded
      * @return the string with all matches replaced
      */
     public static String replaceAll(String str, String search, String replacement) {
+        return replaceAll(str, search, index -> expandReplacement(str, index, search, replacement));
+    }
+
+    /**
+     * JavaScript's String.replaceAll with a function.
+     *
+     * @param str      the source string
+     * @param search   the string to replace
+     * @param replacer returns the replacement of a match
+     * @return the string with all matches replaced
+     */
+    public static String replaceAll(String str, String search, StringReplacer replacer) {
+        return replaceAll(str, search, index -> String.valueOf(replacer.call(search, index, str)));
+    }
+
+    private static String replaceAll(String str, String search, IntFunction<String> replacement) {
         StringBuilder result = new StringBuilder();
         int start = 0;
         int index = str.indexOf(search);
         while (index >= 0) {
-            result.append(str, start, index).append(expandReplacement(str, index, search, replacement));
+            result.append(str, start, index).append(replacement.apply(index));
             start = index + search.length();
             // An empty search string matches between all characters
             int nextIndex = Math.max(start, index + 1);
@@ -512,30 +537,27 @@ public final class StringApiUtils {
     }
 
     /**
-     * JavaScript-compatible search() that returns the index of the first regex match.
-     * Returns -1 if no match found.
+     * JavaScript's String.search.
      *
-     * @param str     the string to search in
-     * @param pattern the regex pattern
-     * @return index of first match, or -1 if no match
+     * @param str     the source string
+     * @param pattern the pattern
+     * @return the index of the first match or -1
+     */
+    public static int search(String str, Pattern pattern) {
+        Matcher matcher = pattern.matcher(str);
+        return matcher.find() ? matcher.start() : -1;
+    }
+
+    /**
+     * JavaScript's String.search with a string, which is compiled to a pattern.
+     *
+     * @param str     the source string
+     * @param pattern the regular expression
+     * @return the index of the first match or -1
      */
     public static int search(String str, String pattern) {
-        if (str == null || pattern == null) {
-            return -1;
-        }
-
-        try {
-            Pattern p = Pattern.compile(pattern);
-            Matcher m = p.matcher(str);
-
-            if (m.find()) {
-                return m.start();
-            }
-            return -1;
-        } catch (PatternSyntaxException e) {
-            // Invalid regex pattern - return -1
-            return -1;
-        }
+        Pattern compiledPattern = compilePattern(str, pattern);
+        return compiledPattern == null ? -1 : search(str, compiledPattern);
     }
 
     /**
@@ -711,27 +733,26 @@ public final class StringApiUtils {
     }
 
     /**
-     * JavaScript-compatible test() that tests if a regex pattern matches.
-     * Note: In JavaScript, test() is actually a RegExp method, but we implement
-     * it as a String method for convenience.
+     * Checks if a string contains a match.
      *
-     * @param str     the string to test
-     * @param pattern the regex pattern
-     * @return true if pattern matches, false otherwise
+     * @param str     the source string
+     * @param pattern the pattern
+     * @return true if there is a match
+     */
+    public static boolean test(String str, Pattern pattern) {
+        return pattern.matcher(str).find();
+    }
+
+    /**
+     * Checks if a string contains a match of a string, which is compiled to a pattern.
+     *
+     * @param str     the source string
+     * @param pattern the regular expression
+     * @return true if there is a match
      */
     public static boolean test(String str, String pattern) {
-        if (str == null || pattern == null) {
-            return false;
-        }
-
-        try {
-            Pattern p = Pattern.compile(pattern);
-            Matcher m = p.matcher(str);
-            return m.find();
-        } catch (PatternSyntaxException e) {
-            // Invalid regex pattern - return false
-            return false;
-        }
+        Pattern compiledPattern = compilePattern(str, pattern);
+        return compiledPattern != null && test(str, compiledPattern);
     }
 
     private static int toPosition(int position, String str) {
@@ -739,32 +760,40 @@ public final class StringApiUtils {
     }
 
     /**
-     * JavaScript-compatible trimEnd (also known as trimRight) that removes trailing whitespace.
-     * Uses Java 11+ stripTrailing() for proper Unicode whitespace handling.
+     * Removes the white space at the start and at the end of a string.
      *
-     * @param str the string
-     * @return string with trailing whitespace removed
+     * @param str the source string
+     * @return the string without surrounding white space
      */
-    public static String trimEnd(String str) {
-        if (str == null) {
-            return "";
-        }
-        // Use stripTrailing() which handles Unicode whitespace properly (JDK 11+)
-        return str.stripTrailing();
+    public static String trim(String str) {
+        return trimEnd(trimStart(str));
     }
 
     /**
-     * JavaScript-compatible trimStart (also known as trimLeft) that removes leading whitespace.
-     * Uses Java 11+ stripLeading() for proper Unicode whitespace handling.
+     * Removes the white space at the end of a string.
      *
-     * @param str the string
-     * @return string with leading whitespace removed
+     * @param str the source string
+     * @return the string without white space at its end
+     */
+    public static String trimEnd(String str) {
+        int end = str.length();
+        while (end > 0 && isWhiteSpace(str.charAt(end - 1))) {
+            end--;
+        }
+        return str.substring(0, end);
+    }
+
+    /**
+     * Removes the white space at the start of a string.
+     *
+     * @param str the source string
+     * @return the string without white space at its start
      */
     public static String trimStart(String str) {
-        if (str == null) {
-            return "";
+        int start = 0;
+        while (start < str.length() && isWhiteSpace(str.charAt(start))) {
+            start++;
         }
-        // Use stripLeading() which handles Unicode whitespace properly (JDK 11+)
-        return str.stripLeading();
+        return str.substring(start);
     }
 }

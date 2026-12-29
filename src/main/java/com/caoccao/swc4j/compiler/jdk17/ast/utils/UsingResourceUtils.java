@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
@@ -111,20 +112,16 @@ public final class UsingResourceUtils {
                     "Unsupported using declaration pattern: " + name.getClass().getSimpleName());
         }
 
-        String varName = bindingIdent.getId().getSym();
         String varType = compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit());
         validateAutoCloseableType(compiler, varType, declarator);
-        LocalVariable localVar = context.getLocalVariableTable().enterDeclaration(bindingIdent);
-        if (localVar == null) {
-            localVar = compiler.getVariableAnalyzer().declareVariable(bindingIdent, varType, false);
-        }
+        LocalVariable localVar = compiler.getVariableAnalyzer().declareVariable(
+                bindingIdent, declarator, Swc4jAstVarDeclKind.Const);
         if (declarator.getInit().isPresent()) {
             compiler.getExpressionProcessor().generateValue(code, classWriter, declarator.getInit().get(), varType);
-            VariableUtils.storeInitialValue(code, classWriter, localVar);
         } else {
-            VariableUtils.storeDefaultValue(code, classWriter, localVar);
+            CodeGeneratorUtils.loadDefaultValue(code, varType);
         }
-
+        VariableUtils.storeDeclaredValue(compiler, code, classWriter, bindingIdent, localVar);
         // The rest of the block is protected
         CleanupScope cleanupScope = context.createCleanupScope(null, localVar.index());
         context.pushCleanupScope(cleanupScope);

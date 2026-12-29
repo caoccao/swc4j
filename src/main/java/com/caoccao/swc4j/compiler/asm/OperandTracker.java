@@ -42,6 +42,7 @@ final class OperandTracker {
      */
     private final Map<Integer, Frame> targetFrames = new HashMap<>();
     private Frame frame;
+    private boolean isConstructor;
     private int position;
     private boolean reachable;
 
@@ -90,6 +91,13 @@ final class OperandTracker {
         return frame.getStack();
     }
 
+    CodeBuilder.ThisState getThisState() {
+        synchronize();
+        int tag = isConstructor ? frame.getLocal(0).getTag() : VerificationType.TAG_OBJECT;
+        return tag == VerificationType.TAG_UNINITIALIZED_THIS ? CodeBuilder.ThisState.UNINITIALIZED
+                : tag == VerificationType.TAG_OBJECT ? CodeBuilder.ThisState.INITIALIZED : CodeBuilder.ThisState.UNKNOWN;
+    }
+
     boolean isReachable() {
         synchronize();
         return reachable;
@@ -128,6 +136,14 @@ final class OperandTracker {
         } else if (targetPc > position) {
             targetFrames.putIfAbsent(targetPc, branchFrame);
         }
+    }
+
+    /**
+     * Start a constructor, in which this is not initialized.
+     */
+    void setUninitializedThis(String className) {
+        isConstructor = true;
+        frame.setLocal(0, VerificationType.uninitializedThis(className));
     }
 
     private void synchronize() {

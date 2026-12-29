@@ -14,218 +14,175 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
-import com.caoccao.swc4j.ast.ts.*;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeRef;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
+import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 
 /**
- * Generates JVM bytecode for TypeScript interface declarations.
- * Converts TypeScript interfaces to Java interfaces with abstract getter/setter methods.
+ * Processes TypeScript interface declarations and generates Java interface bytecode.
  */
 public final class TsInterfaceDeclProcessor extends BaseAstProcessor<Swc4jAstTsInterfaceDecl> {
-    /**
-     * ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
-     */
+    // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
     private static final int INTERFACE_ACCESS_FLAGS = 0x0001 | 0x0200 | 0x0400;
 
     /**
-     * ACC_PUBLIC | ACC_ABSTRACT
-     */
-    private static final int METHOD_ACCESS_FLAGS = 0x0001 | 0x0400;
-
-    /**
-     * Instantiates a new Ts interface decl processor.
+     * Constructs a processor with the specified compiler.
      *
-     * @param compiler the compiler
+     * @param compiler the bytecode compiler
      */
     public TsInterfaceDeclProcessor(ByteCodeCompiler compiler) {
         super(compiler);
     }
 
     /**
-     * Builds a generic class signature for Java bytecode.
-     * For example: {@code <T:Ljava/lang/Object;>Ljava/lang/Object;} or
-     * {@code <T:Ljava/lang/Number;>Ljava/lang/Object;}
-     *
-     * @param typeParams         the type parameter declaration
-     * @param extendedInterfaces the extended interfaces
-     * @return the generic class signature, or null if no type parameters
+     * Get the generic signature of an interface. The bounds and the type arguments are the types that the compiler
+     * uses, so reflection finds a class for each of them.
      */
-    private String buildClassSignature(Swc4jAstTsTypeParamDecl typeParams, String[] extendedInterfaces) {
-        if (typeParams == null || typeParams.getParams().isEmpty()) {
-            return null;
-        }
-
+    private String buildClassSignature(Swc4jAstTsInterfaceDecl tsInterfaceDecl, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
+        List<Swc4jAstTsTypeParam> typeParams = tsInterfaceDecl.getTypeParams().get().getParams();
         StringBuilder signature = new StringBuilder("<");
-        for (Swc4jAstTsTypeParam param : typeParams.getParams()) {
-            String paramName = param.getName().getSym();
-            signature.append(paramName);
-            signature.append(":");
-
-            // Handle constraint (extends)
-            if (param.getConstraint().isPresent()) {
-                String constraintSignature = mapTsTypeToSignature(param.getConstraint().get());
-                signature.append(constraintSignature);
-            } else {
+        for (Swc4jAstTsTypeParam typeParam : typeParams) {
+            signature.append(typeParam.getName().getSym()).append(':');
+            if (typeParam.getConstraint().isEmpty()) {
                 signature.append(ConstantJavaType.LJAVA_LANG_OBJECT);
+                continue;
             }
+            String bound = getTypeSignature(typeParam.getConstraint().get(), typeParams);
+            boolean isInterface = TypeConversionUtils.isObjectDescriptor(bound) && ClassHierarchyUtils.isInterface(
+                    compiler, TypeConversionUtils.descriptorToInternalName(bound));
+            // The first bound is a class, which is empty if there is only an interface
+            signature.append(isInterface ? ":" : "").append(
+                    TypeConversionUtils.isArrayDescriptor(bound) ? ConstantJavaType.LJAVA_LANG_OBJECT : bound);
         }
-        signature.append(">");
-
-        // Add superclass (always Object for interfaces)
-        signature.append(ConstantJavaType.LJAVA_LANG_OBJECT);
-
-        // Add extended interfaces with their signatures
-        for (String iface : extendedInterfaces) {
-            signature.append("L").append(iface).append(";");
+        signature.append('>').append(ConstantJavaType.LJAVA_LANG_OBJECT);
+        for (int i = 0; i < tsInterfaceDecl.getExtends().size(); i++) {
+            Swc4jAstTsExprWithTypeArgs extendsExpr = tsInterfaceDecl.getExtends().get(i);
+            signature.append('L').append(typeInfo.getParentTypeInfos().get(i).getInternalName());
+            if (extendsExpr.getTypeArgs().isPresent()) {
+                signature.append('<');
+                for (ISwc4jAstTsType typeArg : extendsExpr.getTypeArgs().get().getParams()) {
+                    signature.append(getTypeSignature(typeArg, typeParams));
+                }
+                signature.append('>');
+            }
+            signature.append(';');
         }
-
         return signature.toString();
     }
 
     @Override
     public void generate(CodeBuilder code, ClassWriter classWriter, Swc4jAstTsInterfaceDecl tsInterfaceDecl, ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
-        String interfaceName = tsInterfaceDecl.getId().getSym();
-        String fullClassName = currentPackage.isEmpty() ? interfaceName : currentPackage + "." + interfaceName;
-        String internalClassName = fullClassName.replace('.', '/');
-        // Skip ambient declarations
+        // An ambient interface has no class
         if (tsInterfaceDecl.isDeclare()) {
             return;
         }
-
-        // Collect extended interfaces
-        String[] extendedInterfaces = processExtends(tsInterfaceDecl.getExtends());
-
-        // Create ClassWriter with java/lang/Object as superclass (interfaces always extend Object)
-        classWriter = new ClassWriter(internalClassName, ConstantJavaType.JAVA_LANG_OBJECT, extendedInterfaces);
-
-        // Set interface flags: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
-        classWriter.setAccessFlags(INTERFACE_ACCESS_FLAGS);
-
-        // Build and set class signature for generic interfaces
-        if (tsInterfaceDecl.getTypeParams().isPresent()) {
-            String classSignature = buildClassSignature(tsInterfaceDecl.getTypeParams().get(), extendedInterfaces);
-            if (classSignature != null) {
-                classWriter.setClassSignature(classSignature);
-            }
-        }
-
-        // The collector knows the methods of the members already
+        String currentPackage = compiler.getMemory().getScopedPackage().getCurrentPackage();
+        String interfaceName = tsInterfaceDecl.getId().getSym();
+        String internalName = (currentPackage.isEmpty() ? interfaceName : currentPackage + "." + interfaceName)
+                .replace('.', '/');
         JavaTypeInfo typeInfo =
-                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalClassName);
-        for (List<MethodInfo> methodInfos : typeInfo.getMethods().values()) {
-            for (MethodInfo methodInfo : methodInfos) {
-                classWriter.addMethod(
-                        METHOD_ACCESS_FLAGS, methodInfo.methodName(), methodInfo.descriptor(), null, 0, 0);
-            }
-        }
-
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        ClassWriter interfaceWriter = new ClassWriter(internalName, ConstantJavaType.JAVA_LANG_OBJECT,
+                typeInfo.getParentTypeInfos().stream().map(JavaTypeInfo::getInternalName).toArray(String[]::new));
+        interfaceWriter.setAccessFlags(INTERFACE_ACCESS_FLAGS);
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        TypeParameterScope typeParameterScope =
+                tsInterfaceDecl.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null);
+        context.pushTypeParameterScope(typeParameterScope);
         try {
-            byte[] bytecode = classWriter.toByteArray();
-            if (bytecode != null) {  // null means ambient declaration
-                compiler.getMemory().getByteCodeMap().put(fullClassName, bytecode);
+            if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
+                interfaceWriter.setClassSignature(buildClassSignature(tsInterfaceDecl, typeInfo));
             }
-        } catch (IOException e) {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), tsInterfaceDecl, "Failed to generate bytecode for interface", e);
-        }
-    }
-
-    /**
-     * Maps a TypeScript type to a Java generic signature for use in class signature bounds.
-     * For example, maps 'number' to 'Ljava/lang/Number;' or a type parameter 'T' to 'TT;'.
-     * <p>
-     * Uses the type alias registry and java type registry for name resolution instead of
-     * hardcoded mappings.
-     *
-     * @param type the TypeScript type
-     * @return the Java generic signature (always a reference type for bounds)
-     */
-    private String mapTsTypeToSignature(ISwc4jAstTsType type) {
-        if (type instanceof Swc4jAstTsTypeRef typeRef) {
-            var typeName = typeRef.getTypeName();
-            if (typeName instanceof Swc4jAstIdent ident) {
-                String name = ident.getSym();
-                return mapTypeNameToSignature(name);
-            } else if (typeName instanceof Swc4jAstTsQualifiedName) {
-                // Handle qualified names like com.example.MyClass
-                String qualifiedName = AstUtils.extractQualifiedName(typeRef.getTypeName());
-                if (qualifiedName != null) {
-                    return "L" + qualifiedName.replace('.', '/') + ";";
+            for (List<MethodInfo> methodInfos : typeInfo.getMethods().values()) {
+                for (MethodInfo methodInfo : methodInfos) {
+                    if (methodInfo.isAbstract()) {
+                        interfaceWriter.addAbstractMethod(MethodGenerationUtils.ACC_PUBLIC
+                                        | MethodGenerationUtils.ACC_ABSTRACT
+                                        | (methodInfo.isVarArgs() ? MethodGenerationUtils.ACC_VARARGS : 0),
+                                methodInfo.methodName(), methodInfo.descriptor());
+                    } else {
+                        generateDefaultMethod(interfaceWriter, tsInterfaceDecl, methodInfo);
+                    }
                 }
             }
-        } else if (type instanceof Swc4jAstTsKeywordType keywordType) {
-            // For generic bounds, keyword types must be mapped to their boxed/wrapper types
-            // since type bounds in Java must be reference types
-            return mapTypeNameToSignature(keywordType.getKind().getName());
-        }
-        return ConstantJavaType.LJAVA_LANG_OBJECT;
-    }
-
-    /**
-     * Maps a type name to a Java generic signature using the registries.
-     *
-     * @param typeName the type name to map
-     * @return the Java generic signature (always a reference type)
-     */
-    private String mapTypeNameToSignature(String typeName) {
-        // First, try to resolve using the type alias registry
-        String resolvedType = compiler.getMemory().getScopedTypeAliasRegistry().resolve(typeName);
-        if (resolvedType == null) {
-            resolvedType = typeName;
-        }
-
-        // Try to look up in the java type registry
-        var javaTypeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolve(resolvedType);
-        if (javaTypeInfo != null) {
-            return "L" + javaTypeInfo.getInternalName() + ";";
-        }
-
-        // Fall back to treating as a class name - use resolved name with package handling
-        return "L" + resolvedType.replace('.', '/') + ";";
-    }
-
-    /**
-     * Processes the extends clause and returns the internal names of extended interfaces.
-     *
-     * @param extendsList the list of extended interfaces
-     * @return array of internal interface names
-     */
-    private String[] processExtends(List<Swc4jAstTsExprWithTypeArgs> extendsList) {
-        if (extendsList == null || extendsList.isEmpty()) {
-            return new String[0];
-        }
-
-        List<String> interfaceNames = new ArrayList<>();
-        for (Swc4jAstTsExprWithTypeArgs extendsExpr : extendsList) {
-            String qualifiedName = AstUtils.extractQualifiedName(extendsExpr.getExpr());
-            if (qualifiedName != null) {
-                // Try to resolve from type alias registry
-                String resolvedName = compiler.getMemory().getScopedTypeAliasRegistry().resolve(qualifiedName);
-                if (resolvedName != null) {
-                    qualifiedName = resolvedName;
-                }
-                interfaceNames.add(qualifiedName.replace('.', '/'));
+            compiler.getMemory().addByteCode(internalName, interfaceWriter.toByteArray(), tsInterfaceDecl);
+        } catch (IOException | IllegalStateException e) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), tsInterfaceDecl,
+                    "Failed to generate bytecode for interface: " + e.getMessage(), e);
+        } finally {
+            if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
+                context.popTypeParameterScope();
             }
         }
-        return interfaceNames.toArray(new String[0]);
+    }
+
+    /**
+     * Generate the overload of a method for its optional parameters, which are null.
+     */
+    private void generateDefaultMethod(
+            ClassWriter classWriter, Swc4jAstTsInterfaceDecl tsInterfaceDecl, MethodInfo methodInfo)
+            throws Swc4jByteCodeCompilerException {
+        String fullDescriptor = methodInfo.signature().fullDescriptor();
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<String> fullParamTypes = ScoreUtils.parseParameterDescriptors(fullDescriptor);
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        int slot = 1;
+        for (int i = 0; i < fullParamTypes.size(); i++) {
+            String type = fullParamTypes.get(i);
+            if (i < paramTypes.size()) {
+                CodeGeneratorUtils.loadParameter(code, slot, type);
+                slot += CodeGeneratorUtils.getSlotSize(type);
+            } else if (TypeConversionUtils.isArrayDescriptor(type)) {
+                // A rest parameter after an optional one
+                code.iconst(0);
+                CodeGeneratorUtils.newArray(code, classWriter, TypeConversionUtils.getArrayElementType(type));
+            } else {
+                code.aconst_null();
+            }
+        }
+        CallUtils.generateInterfaceCall(
+                code, classWriter, classWriter.getClassName(), methodInfo.methodName(), fullDescriptor);
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                methodInfo.methodName(), methodInfo.descriptor(), tsInterfaceDecl, null);
+    }
+
+    private String getTypeSignature(ISwc4jAstTsType type, List<Swc4jAstTsTypeParam> typeParams)
+            throws Swc4jByteCodeCompilerException {
+        if (type instanceof Swc4jAstTsTypeRef typeRef && typeRef.getTypeName() instanceof Swc4jAstIdent ident
+                && typeParams.stream().anyMatch(typeParam -> typeParam.getName().getSym().equals(ident.getSym()))) {
+            return "T" + AstUtils.extractQualifiedName(typeRef.getTypeName()) + ";";
+        }
+        return TypeConversionUtils.getWrapperType(compiler.getTypeResolver().mapTsTypeToDescriptor(type));
     }
 }

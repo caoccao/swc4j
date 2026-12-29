@@ -17,11 +17,9 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstParamOrTsParamProp;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPropName;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -142,19 +140,6 @@ public final class CodeGeneratorUtils {
         throw new Swc4jByteCodeCompilerException(
                 compiler.getMemory().getScopedSourceCode().getSourceCode(), param,
                 "Unsupported constructor parameter property pattern");
-    }
-
-    /**
-     * Gets the method name from a property name AST node.
-     *
-     * @param propName the property name AST node
-     * @return the method name as a string
-     */
-    public static String getMethodName(ISwc4jAstPropName propName) {
-        if (propName instanceof Swc4jAstStr str) {
-            return str.getValue();
-        }
-        return propName.toString();
     }
 
     /**

@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstClass;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstStaticBlock;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.expr.*;
 import com.caoccao.swc4j.ast.interfaces.*;
@@ -109,6 +110,13 @@ public final class BindingAnalyzer {
                 }
             });
         }
+    }
+
+    private static boolean isPattern(ISwc4jAst ast) {
+        return ast instanceof Swc4jAstArrayPat || ast instanceof Swc4jAstObjectPat
+                || ast instanceof Swc4jAstAssignPat || ast instanceof Swc4jAstRestPat
+                || ast instanceof ISwc4jAstObjectPatProp || ast instanceof ISwc4jAstPropName
+                || ast instanceof ISwc4jAstParamOrTsParamProp;
     }
 
     private static boolean isTypeSyntax(ISwc4jAst ast) {
@@ -216,6 +224,8 @@ public final class BindingAnalyzer {
             visit(catchClause.getBody(), catchScope);
         } else if (ast instanceof Swc4jAstLabeledStmt labeledStmt) {
             visit(labeledStmt.getBody(), scope);
+        } else if (ast instanceof Swc4jAstStaticBlock staticBlock) {
+            visitFunction(List.of(), staticBlock.getBody(), scope, scope.depth + 1);
         } else if (ast instanceof Swc4jAstBreakStmt || ast instanceof Swc4jAstContinueStmt) {
             return; // The label is no variable
         } else if (ast instanceof Swc4jAstVarDeclarator varDeclarator) {
@@ -238,7 +248,7 @@ public final class BindingAnalyzer {
     private void visitDeclarator(Swc4jAstVarDeclarator varDeclarator, Scope scope) {
         List<Binding> bindings = new ArrayList<>();
         forEachDeclaration(varDeclarator.getName(), bindingIdent -> {
-            Binding binding = scope.bindings.get(bindingIdent.getId().getSym());
+            Binding binding = scope.findBinding(bindingIdent.getId().getSym());
             if (binding != null) {
                 bindings.add(binding);
             }
@@ -256,7 +266,8 @@ public final class BindingAnalyzer {
             bindings.forEach(binding -> {
                 binding.isInitializing = false;
                 // The variable of a var declaration exists already, so its initialization is an assignment
-                binding.isWritten |= binding.isVar && binding.isCaptured && !isFunction;
+                // A closure sees the later values of a var, no matter if it is created before or after them
+                binding.isWritten |= binding.isVar;
             });
         }
         bindings.forEach(binding -> binding.isInitialized = true);
@@ -266,9 +277,12 @@ public final class BindingAnalyzer {
         Scope scope = new Scope(parent, depth);
         params.forEach(param -> declare(scope, param, false, true));
         params.forEach(param -> visitPatternValues(param, scope));
-        if (body instanceof Swc4jAstFunctionBody functionBody) {
-            declareVars(scope, functionBody);
-            visitBlock(functionBody.getStmts(), scope);
+        List<? extends ISwc4jAst> stmts = body instanceof Swc4jAstFunctionBody functionBody ? functionBody.getStmts()
+                : body instanceof Swc4jAstBlockStmt blockStmt ? blockStmt.getStmts() : null;
+        if (stmts != null) {
+            // The body of a function or a static block
+            stmts.forEach(stmt -> declareVars(scope, stmt));
+            visitBlock(stmts, scope);
         } else {
             visit(body, scope);
         }
@@ -282,6 +296,10 @@ public final class BindingAnalyzer {
         } else {
             declareStatements(scope, List.of(head));
             scope.bindings.values().forEach(binding -> binding.isInitialized = true);
+            if (head instanceof Swc4jAstVarDecl varDecl && varDecl.getKind() == Swc4jAstVarDeclKind.Var) {
+                varDecl.getDecls().forEach(decl -> forEachDeclaration(decl.getName(),
+                        bindingIdent -> use(scope, bindingIdent.getId().getSym(), true)));
+            }
         }
         List<ISwc4jAst> children = new ArrayList<>(loop.getChildNodes());
         if (loop instanceof Swc4jAstForStmt forStmt) {
@@ -301,28 +319,47 @@ public final class BindingAnalyzer {
     }
 
     /**
-     * Visit the default values and the computed keys in a pattern.
+     * Visit the expressions in a pattern: the default values, the computed keys and the members that a pattern
+     * assigns. Each expression is a pattern for the parser as well, so the types of patterns are listed here.
      */
     private void visitPatternValues(ISwc4jAst ast, Scope scope) {
-        if (ast instanceof Swc4jAstBindingIdent || isTypeSyntax(ast)) {
+        if (ast == null || ast instanceof Swc4jAstBindingIdent || isTypeSyntax(ast)) {
             return;
         }
-        if (ast instanceof ISwc4jAstPat || ast instanceof ISwc4jAstObjectPatProp || ast instanceof ISwc4jAstParamOrTsParamProp) {
+        if (isPattern(ast)) {
             ast.getChildNodes().forEach(child -> visitPatternValues(child, scope));
         } else {
             visit(ast, scope);
         }
     }
 
+    /**
+     * Visit something that gets a value: a variable, a member or a pattern of them.
+     */
     private void visitTarget(ISwc4jAst target, Scope scope) {
         if (target instanceof Swc4jAstIdent ident) {
             use(scope, ident.getSym(), true);
+        } else if (target instanceof Swc4jAstBindingIdent bindingIdent) {
+            use(scope, bindingIdent.getId().getSym(), true);
         } else if (target instanceof Swc4jAstParenExpr parenExpr) {
             visitTarget(parenExpr.getExpr(), scope);
-        } else if (target instanceof ISwc4jAstPat pat) {
-            forEachDeclaration(pat, bindingIdent -> use(scope, bindingIdent.getId().getSym(), true));
-            visitPatternValues(pat, scope);
+        } else if (target instanceof Swc4jAstArrayPat arrayPat) {
+            arrayPat.getElems().forEach(elem -> elem.ifPresent(pat -> visitTarget(pat, scope)));
+        } else if (target instanceof Swc4jAstObjectPat objectPat) {
+            objectPat.getProps().forEach(prop -> visitTarget(prop, scope));
+        } else if (target instanceof Swc4jAstRestPat restPat) {
+            visitTarget(restPat.getArg(), scope);
+        } else if (target instanceof Swc4jAstAssignPat assignPat) {
+            visitTarget(assignPat.getLeft(), scope);
+            visit(assignPat.getRight(), scope);
+        } else if (target instanceof Swc4jAstAssignPatProp assignPatProp) {
+            visitTarget(assignPatProp.getKey(), scope);
+            assignPatProp.getValue().ifPresent(value -> visit(value, scope));
+        } else if (target instanceof Swc4jAstKeyValuePatProp keyValuePatProp) {
+            visitPatternValues(keyValuePatProp.getKey(), scope);
+            visitTarget(keyValuePatProp.getValue(), scope);
         } else {
+            // The target is a member, so the variables in it are only read
             visit(target, scope);
         }
     }
@@ -363,6 +400,17 @@ public final class BindingAnalyzer {
             binding.declarations.add(declaration);
             binding.isConstant = isConstant;
             binding.isInitialized = true;
+            return binding;
+        }
+
+        /**
+         * Find the binding of a declaration, which is in an outer block if it is a var.
+         */
+        private Binding findBinding(String name) {
+            Binding binding = null;
+            for (Scope scope = this; binding == null && scope != null && scope.depth == depth; scope = scope.parent) {
+                binding = scope.bindings.get(name);
+            }
             return binding;
         }
     }

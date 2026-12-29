@@ -73,7 +73,7 @@ public class TestCompileAstArrowStandardParams extends BaseTestCompileSuite {
                 namespace com {
                   export class A {
                     test(): Array<String> {
-                      const fn: Function<Object[], String> = (...values: Object[]) => String.valueOf(values.length)
+                      const fn: (...values: Object[]) => String = (...values: Object[]) => String.valueOf(values.length)
                       return [fn(), fn(1, 2, 3)]
                     }
                   }

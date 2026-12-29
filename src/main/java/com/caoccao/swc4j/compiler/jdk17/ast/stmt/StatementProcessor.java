@@ -29,6 +29,9 @@ import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstructorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.UsingResourceUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
@@ -66,9 +69,7 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
             ClassWriter classWriter,
             ISwc4jAstStmt stmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        if (compiler.getOptions().debug() && stmt.getSpan() != null) {
-            code.setLineNumber(stmt.getSpan().getLine());
-        }
+        LineNumberUtils.setLineNumber(compiler, code, stmt);
 
         if (stmt instanceof Swc4jAstVarDecl varDecl) {
             compiler.getVarDeclProcessor().generate(code, classWriter, varDecl, returnTypeInfo);
@@ -174,21 +175,24 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
     }
 
     /**
-     * Create the holders of the variables that a nested function captures before their declaration, for
-     * example of functions that call each other.
+     * Declare the variables that a function refers to before their declarations. The function shares the holder, which
+     * has the default value until the declaration is reached.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param stmts       the statements of the block
      */
-    private void generateEarlyDeclarations(CodeBuilder code, ClassWriter classWriter, List<ISwc4jAstStmt> stmts) {
+    public void generateEarlyDeclarations(
+            CodeBuilder code, ClassWriter classWriter, List<? extends ISwc4jAstStmt> stmts) {
         CompilationContext context = compiler.getMemory().getCompilationContext();
+        LocalVariableTable localVariableTable = context.getLocalVariableTable();
         for (ISwc4jAstStmt stmt : stmts) {
-            if (stmt instanceof Swc4jAstVarDecl varDecl) {
-                for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
-                    if (declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent
-                            && context.isEarlyDeclaration(bindingIdent)) {
-                        LocalVariable localVariable = context.getLocalVariableTable().enterDeclaration(bindingIdent);
-                        if (localVariable != null) {
-                            VariableUtils.storeDefaultValue(code, classWriter, localVariable);
-                        }
-                    }
+            for (Swc4jAstBindingIdent bindingIdent : PatternExtractionUtils.getDeclaredNames(stmt)) {
+                LocalVariable localVariable = context.isEarlyDeclaration(bindingIdent)
+                        ? localVariableTable.enterDeclaration(bindingIdent) : null;
+                // The holder of a var is created at the start of the function
+                if (localVariable != null && !localVariableTable.isHoisted(localVariable)) {
+                    VariableUtils.storeDefaultValue(code, classWriter, localVariable);
                 }
             }
         }
@@ -226,6 +230,7 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
         String returnType = returnTypeInfo == null
                 ? ConstantJavaType.ABBR_VOID : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         boolean isVoid = ConstantJavaType.ABBR_VOID.equals(returnType);
+        ConstructorUtils.checkInitialized(compiler, code, returnStmt);
         if (returnStmt.getArg().isEmpty()) {
             if (context.isReturningUndefined()) {
                 code.aconst_null();

@@ -19,8 +19,6 @@ package com.caoccao.swc4j.compiler;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstDecl;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstProgram;
-import com.caoccao.swc4j.ast.program.Swc4jAstModule;
-import com.caoccao.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
@@ -50,14 +48,17 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
      * Collect the types and the signatures of the whole program before any code is generated, so that the order of
      * the declarations does not matter.
      */
-    private void collect(List<? extends ISwc4jAst> nodes, String packagePrefix) throws Swc4jByteCodeCompilerException {
+    private List<DeclarationCollector.Declaration> collect(List<? extends ISwc4jAst> nodes)
+            throws Swc4jByteCodeCompilerException {
         importDeclProcessor.processImports(nodes);
-        List<DeclarationCollector.Declaration> declarations = DeclarationCollector.collect(nodes, packagePrefix);
+        List<DeclarationCollector.Declaration> declarations = DeclarationCollector.collect(
+                memory.getScopedSourceCode().getSourceCode(), nodes, options.packagePrefix());
         registerTypes(declarations);
         typeAliasCollector.collect(declarations);
         functionDeclarationProcessor.collect(declarations);
         tsInterfaceCollector.collect(declarations);
         classCollector.collect(declarations);
+        return declarations;
     }
 
     @Override
@@ -73,15 +74,12 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         // source code is visible to the scope in which the compilation happens)
         memory.getScopedSourceCode().setSourceCode(code);
         try {
-            if (program instanceof Swc4jAstModule module) {
-                collect(module.getBody(), packagePrefix);
-                moduleItemProcessor.generate(null, null, module.getBody(), null);
-                functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
-            } else if (program instanceof Swc4jAstScript script) {
-                collect(script.getBody(), packagePrefix);
-                stmtProcessor.generate(null, null, script.getBody(), null);
-                functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
+            for (DeclarationCollector.Declaration declaration : collect(program.getBody())) {
+                memory.getScopedPackage().enterPackage(declaration.packageName());
+                declProcessor.generate(null, null, declaration.decl(), null);
+                memory.getScopedPackage().exitScope();
             }
+            functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
         } finally {
             // Always exit the scope, even if an exception occurs
             memory.exitScope();

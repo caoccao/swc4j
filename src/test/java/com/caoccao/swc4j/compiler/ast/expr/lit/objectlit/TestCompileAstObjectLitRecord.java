@@ -67,8 +67,8 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         assertThat(result.size()).isEqualTo(3);
-        assertThat(result.get(1)).isEqualTo(100);
-        assertThat(result.get(2)).isEqualTo(200);
+        assertThat(result.get(1)).isEqualTo(100.0);
+        assertThat(result.get(2)).isEqualTo(200.0);
         assertThat(result.get(3)).isEqualTo(3.14);
     }
 
@@ -114,8 +114,8 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         assertThat(result.size()).isEqualTo(2);
-        assertThat(result.get(1L)).isEqualTo(100);
-        assertThat(result.get(2147483648L)).isEqualTo(200);
+        assertThat(result.get(1L)).isEqualTo(100.0);
+        assertThat(result.get(2147483648L)).isEqualTo(200.0);
     }
 
     @ParameterizedTest
@@ -176,7 +176,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(Map.of(1, 100, 2, 200, 3, 300));
+        assertThat(result).isEqualTo(Map.of(1.0, 100.0, 2.0, 200.0, 3.0, 300.0));
     }
 
     @ParameterizedTest
@@ -219,10 +219,10 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 result
         ).isEqualTo(
                 SimpleMap.of(
-                        1, "v1", 2, "v2", 3, "v3", 4, "v4", 5, "v5",
-                        6, "v6", 7, "v7", 8, "v8", 9, "v9", 10, "v10",
-                        11, "v11", 12, "v12", 13, "v13", 14, "v14", 15, "v15",
-                        16, "v16", 17, "v17", 18, "v18", 19, "v19", 20, "v20"
+                        1.0, "v1", 2.0, "v2", 3.0, "v3", 4.0, "v4", 5.0, "v5",
+                        6.0, "v6", 7.0, "v7", 8.0, "v8", 9.0, "v9", 10.0, "v10",
+                        11.0, "v11", 12.0, "v12", 13.0, "v13", 14.0, "v14", 15.0, "v15",
+                        16.0, "v16", 17.0, "v17", 18.0, "v18", 19.0, "v19", 20.0, "v20"
                 )
         );
     }
@@ -246,7 +246,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(Map.of(-1, "negative one", -10, "negative ten", 0, "zero", 10, "positive ten"));
+        assertThat(result).isEqualTo(Map.of(-1.0, "negative one", -10.0, "negative ten", 0.0, "zero", 10.0, "positive ten"));
     }
 
     @ParameterizedTest
@@ -268,8 +268,8 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // Numeric literal keys stored as Integer
-        assertThat(result).isEqualTo(Map.of(0, "zero", 1, "one", 42, "answer", 100, "hundred"));
+        // The keys have the declared type number, which is a double
+        assertThat(result).isEqualTo(Map.of(0.0, "zero", 1.0, "one", 42.0, "answer", 100.0, "hundred"));
     }
 
     @ParameterizedTest
@@ -293,7 +293,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         // Last value wins for duplicate keys
-        assertThat(result).isEqualTo(Map.of(1, "FIRST", 2, "TWO"));
+        assertThat(result).isEqualTo(Map.of(1.0, "FIRST", 2.0, "TWO"));
     }
 
     @ParameterizedTest
@@ -309,8 +309,8 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // Return type context: numeric keys become strings (type info not propagated)
-        assertThat(result).isEqualTo(Map.of("1", "one", "2", "two", "3", "three"));
+        // Return type context: the keys have the declared type number, which is a double
+        assertThat(result).isEqualTo(Map.of(1.0, "one", 2.0, "two", 3.0, "three"));
     }
 
     @ParameterizedTest
@@ -358,9 +358,9 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         assertThat(result.size()).isEqualTo(3);
-        assertThat(result.get(0)).isEqualTo("zero");
-        assertThat(result.get(1)).isEqualTo("one");
-        assertThat(result.get(42)).isEqualTo("forty-two");
+        assertThat(result.get(0.0)).isEqualTo("zero");
+        assertThat(result.get(1.0)).isEqualTo("one");
+        assertThat(result.get(42.0)).isEqualTo("forty-two");
     }
 
     @ParameterizedTest
@@ -406,12 +406,12 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 result
         ).isEqualTo(
                 Map.of(
-                        "addition", 8,
-                        "subtraction", 8,
-                        "multiplication", 8,
-                        "division", 8,
-                        "variable", 10,
-                        "expression", 25
+                        "addition", 8.0,
+                        "subtraction", 8.0,
+                        "multiplication", 8.0,
+                        "division", 8.0,
+                        "variable", 10.0,
+                        "expression", 25.0
                 )
         );
     }
@@ -439,10 +439,10 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 result
         ).isEqualTo(
                 SimpleMap.of(
-                        "p1", 1, "p2", 2, "p3", 3, "p4", 4, "p5", 5,
-                        "p6", 6, "p7", 7, "p8", 8, "p9", 9, "p10", 10,
-                        "p11", 11, "p12", 12, "p13", 13, "p14", 14, "p15", 15,
-                        "p16", 16, "p17", 17, "p18", 18, "p19", 19, "p20", 20
+                        "p1", 1.0, "p2", 2.0, "p3", 3.0, "p4", 4.0, "p5", 5.0,
+                        "p6", 6.0, "p7", 7.0, "p8", 8.0, "p9", 9.0, "p10", 10.0,
+                        "p11", 11.0, "p12", 12.0, "p13", 13.0, "p14", 14.0, "p15", 15.0,
+                        "p16", 16.0, "p17", 17.0, "p18", 18.0, "p19", 19.0, "p20", 20.0
                 )
         );
     }
@@ -468,7 +468,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
         // Last value wins for duplicate keys
-        assertThat(result).isEqualTo(Map.of("a", 100, "b", 20));
+        assertThat(result).isEqualTo(Map.of("a", 100.0, "b", 20.0));
     }
 
     @ParameterizedTest
@@ -484,7 +484,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(Map.of("x", 1, "y", 2, "z", 3));
+        assertThat(result).isEqualTo(Map.of("x", 1.0, "y", 2.0, "z", 3.0));
     }
 
     @ParameterizedTest
@@ -507,16 +507,16 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // All numeric literals stored as Integer for whole numbers, Double for decimals
+        // The values have the declared type number, which is a double
         assertThat(
                 result
         ).isEqualTo(
                 Map.of(
-                        "integer", 42,
+                        "integer", 42.0,
                         "decimal", 3.14,
-                        "negative", -10,
-                        "zero", 0,
-                        "scientific", 100000  // 1e5 stored as Integer
+                        "negative", -10.0,
+                        "zero", 0.0,
+                        "scientific", 100000.0
                 )
         );
     }
@@ -538,7 +538,7 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result).isEqualTo(Map.of("a", 1, "b", 2, "c", 3));
+        assertThat(result).isEqualTo(Map.of("a", 1.0, "b", 2.0, "c", 3.0));
     }
 
     @ParameterizedTest
@@ -558,9 +558,9 @@ public class TestCompileAstObjectLitRecord extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        assertThat(result.get("a")).isEqualTo(1);
+        assertThat(result.get("a")).isEqualTo(1.0);
         assertThat(result.get("b")).isEqualTo(3.14);
-        assertThat(result.get("c")).isEqualTo(42);
+        assertThat(result.get("c")).isEqualTo(42.0);
     }
 
     @ParameterizedTest

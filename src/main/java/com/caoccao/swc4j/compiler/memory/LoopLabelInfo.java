@@ -23,7 +23,7 @@ import java.util.List;
  * Information about a loop label (break or continue target).
  */
 public class LoopLabelInfo {
-    private final String labelName; // null for unlabeled loops
+    private final List<String> labelNames;
     private final List<PatchInfo> patchPositions = new ArrayList<>();
     private int cleanupDepth;
     /**
@@ -34,10 +34,10 @@ public class LoopLabelInfo {
     /**
      * Constructs a LoopLabelInfo.
      *
-     * @param labelName the label name (null for unlabeled loops)
+     * @param labelNames the names of the labels, a loop can have several ones
      */
-    public LoopLabelInfo(String labelName) {
-        this.labelName = labelName;
+    public LoopLabelInfo(List<String> labelNames) {
+        this.labelNames = labelNames;
     }
 
     /**
@@ -60,21 +60,22 @@ public class LoopLabelInfo {
     }
 
     /**
-     * Gets the label name.
-     *
-     * @return the label name (null for unlabeled loops)
-     */
-    public String getLabelName() {
-        return labelName;
-    }
-
-    /**
      * Gets the list of positions that need patching.
      *
      * @return the patch positions
      */
     public List<PatchInfo> getPatchPositions() {
         return patchPositions;
+    }
+
+    /**
+     * Check if a label refers to the target.
+     *
+     * @param labelName the name of the label
+     * @return true if the statement has the label
+     */
+    public boolean hasLabel(String labelName) {
+        return labelNames.contains(labelName);
     }
 
     /**

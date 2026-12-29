@@ -45,6 +45,12 @@ final class InstructionReader {
         this.constantPool = constantPool;
     }
 
+    private static void checkAssigned(Frame frame, int index) {
+        if (frame.getLocal(index) == VerificationType.TOP) {
+            throw new UnassignedVariableException(index);
+        }
+    }
+
     private static VerificationType getArithmeticType(int opcode) {
         if (opcode >= 0x78) {
             // Shifts and bitwise operations alternate between int and long
@@ -115,18 +121,29 @@ final class InstructionReader {
         return opcode == 0xAA || opcode == 0xAB;
     }
 
+    /**
+     * Push the value of a local variable.
+     *
+     * @param localTypes the declared types while the code is generated, or null for the final code, in which each
+     *                   variable needs a value before it is used
+     */
     private static void load(Frame frame, int typeIndex, int index, IntFunction<String> localTypes) {
-        String declaredType = localTypes == null ? null : localTypes.apply(index);
-        if (declaredType != null) {
-            frame.push(VerificationType.fromDescriptor(declaredType));
-            return;
+        VerificationType type = frame.getLocal(index);
+        if (localTypes == null) {
+            checkAssigned(frame, index);
+        } else if (!type.isUninitialized()) {
+            String declaredType = localTypes.apply(index);
+            if (declaredType != null) {
+                frame.push(VerificationType.fromDescriptor(declaredType));
+                return;
+            }
         }
         frame.push(switch (typeIndex) {
             case 0 -> VerificationType.INTEGER;
             case 1 -> VerificationType.LONG;
             case 2 -> VerificationType.FLOAT;
             case 3 -> VerificationType.DOUBLE;
-            default -> frame.getLocal(index);
+            default -> type;
         });
     }
 
@@ -204,7 +221,12 @@ final class InstructionReader {
                 frame.pop();
                 frame.push(getArithmeticType(opcode));
             }
-            case 0x84, 0x00, 0xA7, 0xC8, 0xB1 -> {
+            case 0x84 -> {
+                if (localTypes == null) {
+                    checkAssigned(frame, code.getUnsigned(pc + 1));
+                }
+            }
+            case 0x00, 0xA7, 0xC8, 0xB1 -> {
                 // Neither the types of the local variables nor the stack change
             }
             case 0x85, 0x8C, 0x8F -> replaceTop(frame, VerificationType.LONG);
@@ -239,6 +261,8 @@ final class InstructionReader {
                     load(frame, wideOpcode - 0x15, index, localTypes);
                 } else if (wideOpcode >= 0x36 && wideOpcode <= 0x3A) {
                     frame.setLocal(index, frame.pop());
+                } else if (localTypes == null) {
+                    checkAssigned(frame, index);
                 }
             }
             default -> {

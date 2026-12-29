@@ -26,19 +26,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Utility class for scoring type matches in overload resolution.
+ * Selects the constructor or the method that matches the arguments of a call at runtime best.
  * <p>
- * This class provides a scoring-based system for method/constructor overload resolution:
- * - All candidates are evaluated and scored (0.0 to 1.0)
+ * All candidates are evaluated and scored from 0.0 to 1.0:
  * - Exact type matches score 1.0
  * - Widening conversions score 0.95-0.99 (closer conversions score higher)
  * - Boxing/unboxing scores 0.7
  * - Varargs matches score slightly lower (0.95× actual score)
  * - The candidate with the highest average score wins
  * <p>
- * Two sets of methods are provided:
- * - Methods working with JVM type descriptors (String like "I", "Ljava/lang/String;")
- * - Methods working with runtime Class objects
+ * The compiler selects methods with the phases of {@code MemberResolver} instead.
  */
 public final class ScoreUtils {
     /**
@@ -332,131 +329,6 @@ public final class ScoreUtils {
 
             return totalScore / constructorArgs.length;
         }
-    }
-
-    /**
-     * Scores how well an argument type descriptor matches a parameter type descriptor.
-     * Returns a score from 0.0 to 1.0.
-     * <p>
-     * Scoring:
-     * - 1.0: Exact match
-     * - 0.95-0.99: Primitive widening (closer to source type = higher score)
-     * - 0.7: Boxing/unboxing with exact match
-     * - 0.6-0.69: Boxing + widening
-     * - 0.5: Reference type compatible (Object, etc.)
-     * - 0.0: Incompatible
-     *
-     * @param argType   the argument type descriptor
-     * @param paramType the parameter type descriptor
-     * @return score from 0.0 to 1.0
-     */
-    public static double scoreDescriptorMatch(String argType, String paramType) {
-        // Exact match
-        if (argType.equals(paramType)) {
-            return 1.0;
-        }
-
-        // Both primitive types - check widening
-        if (TypeConversionUtils.isPrimitiveType(argType) && TypeConversionUtils.isPrimitiveType(paramType)) {
-            return scoreDescriptorWidening(argType, paramType);
-        }
-
-        // Boxing: primitive -> wrapper
-        if (TypeConversionUtils.isPrimitiveType(argType) && !TypeConversionUtils.isPrimitiveType(paramType)) {
-            String wrapperType = TypeConversionUtils.getWrapperType(argType);
-            if (!wrapperType.equals(argType)) {
-                if (wrapperType.equals(paramType)) {
-                    return 0.7; // Boxing with exact match
-                }
-                if (paramType.equals(ConstantJavaType.LJAVA_LANG_OBJECT)) {
-                    // Boxing and then widening to Object, which is what an erased type parameter is
-                    return 0.4;
-                }
-            }
-            return 0.0;
-        }
-
-        // Unboxing: wrapper -> primitive
-        if (!TypeConversionUtils.isPrimitiveType(argType) && TypeConversionUtils.isPrimitiveType(paramType)) {
-            String primitiveType = TypeConversionUtils.getPrimitiveType(argType);
-            if (!primitiveType.equals(argType)) {
-                if (primitiveType.equals(paramType)) {
-                    return 0.7; // Unboxing with exact match
-                }
-                // Can we widen after unboxing?
-                double wideningScore = scoreDescriptorWidening(primitiveType, paramType);
-                if (wideningScore > 0.0) {
-                    return 0.6 + wideningScore * 0.09; // 0.6-0.69 range
-                }
-            }
-            return 0.0;
-        }
-
-        // Both reference types
-        if (!TypeConversionUtils.isPrimitiveType(argType) && !TypeConversionUtils.isPrimitiveType(paramType)) {
-            // Any reference type can be assigned to Object
-            if (paramType.equals(ConstantJavaType.LJAVA_LANG_OBJECT)) {
-                return 0.5;
-            }
-            return 0.0;
-        }
-
-        return 0.0;
-    }
-
-    /**
-     * Scores primitive widening conversions using type descriptors.
-     * Returns 0.0 if conversion is not allowed.
-     * Returns 0.95-0.99 for valid conversions (closer conversions get higher scores).
-     *
-     * @param fromType source primitive type descriptor
-     * @param toType   target primitive type descriptor
-     * @return score from 0.0 to 0.99
-     */
-    public static double scoreDescriptorWidening(String fromType, String toType) {
-        return switch (fromType) {
-            case ConstantJavaType.ABBR_BYTE -> // byte
-                    switch (toType) {
-                        case ConstantJavaType.ABBR_SHORT -> 0.99; // byte -> short (closest)
-                        case ConstantJavaType.ABBR_INTEGER -> 0.98; // byte -> int
-                        case ConstantJavaType.ABBR_LONG -> 0.97; // byte -> long
-                        case ConstantJavaType.ABBR_FLOAT -> 0.96; // byte -> float
-                        case ConstantJavaType.ABBR_DOUBLE -> 0.95; // byte -> double (farthest)
-                        default -> 0.0;
-                    };
-            case ConstantJavaType.ABBR_SHORT -> // short
-                    switch (toType) {
-                        case ConstantJavaType.ABBR_INTEGER -> 0.99; // short -> int (closest)
-                        case ConstantJavaType.ABBR_LONG -> 0.98; // short -> long
-                        case ConstantJavaType.ABBR_FLOAT -> 0.97; // short -> float
-                        case ConstantJavaType.ABBR_DOUBLE -> 0.96; // short -> double (farthest)
-                        default -> 0.0;
-                    };
-            case ConstantJavaType.ABBR_CHARACTER -> // char
-                    switch (toType) {
-                        case ConstantJavaType.ABBR_INTEGER -> 0.99; // char -> int (closest)
-                        case ConstantJavaType.ABBR_LONG -> 0.98; // char -> long
-                        case ConstantJavaType.ABBR_FLOAT -> 0.97; // char -> float
-                        case ConstantJavaType.ABBR_DOUBLE -> 0.96; // char -> double (farthest)
-                        default -> 0.0;
-                    };
-            case ConstantJavaType.ABBR_INTEGER -> // int
-                    switch (toType) {
-                        case ConstantJavaType.ABBR_LONG -> 0.99; // int -> long (closest)
-                        case ConstantJavaType.ABBR_FLOAT -> 0.98; // int -> float
-                        case ConstantJavaType.ABBR_DOUBLE -> 0.97; // int -> double (farthest)
-                        default -> 0.0;
-                    };
-            case ConstantJavaType.ABBR_LONG -> // long
-                    switch (toType) {
-                        case ConstantJavaType.ABBR_FLOAT -> 0.99; // long -> float (closest)
-                        case ConstantJavaType.ABBR_DOUBLE -> 0.98; // long -> double (farthest)
-                        default -> 0.0;
-                    };
-            case ConstantJavaType.ABBR_FLOAT -> // float
-                    toType.equals(ConstantJavaType.ABBR_DOUBLE) ? 0.99 : 0.0; // float -> double
-            default -> 0.0;
-        };
     }
 
     private static double scoreMethod(Method method, Object[] args) {

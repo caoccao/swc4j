@@ -16,19 +16,18 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
-import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForOfStmt;
-import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrayStaticApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LoopUtils;
@@ -125,18 +124,30 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
             ClassWriter classWriter,
             Swc4jAstForOfStmt forOfStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        String labelName = compiler.getMemory().getCompilationContext().popPendingLabelName();
-        // Determine iteration strategy based on compile-time type
+        List<String> labelNames = compiler.getMemory().getCompilationContext().popPendingLabelNames();
+        GenericTypeInfo.ElementType elementType = IterationUtils.getElementType(compiler, forOfStmt);
         String type = compiler.getExpressionProcessor().generateValue(code, classWriter, forOfStmt.getRight(), null);
-        IterationUtils.IterationType iterationType = IterationUtils.resolveIterationType(compiler, type);
+        IterationUtils.IterationType iterationType = IterationUtils.getIterationType(compiler, type);
         if (iterationType == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), forOfStmt.getRight(),
-                    "For-of loops require List, Set, Map, String, or Array type, but got: " + type);
+                    "For-of loops require List, Set, Map, String, or Array type, but got: "
+                            + TypeConversionUtils.descriptorToTypeName(type));
         }
         switch (iterationType) {
-            case LIST, SET, MAP -> generateIteratorIteration(code, classWriter, forOfStmt, labelName, returnTypeInfo, iterationType);
-            case STRING -> generateStringIteration(code, classWriter, forOfStmt, labelName, returnTypeInfo);
-            case ARRAY -> generateArrayIteration(code, classWriter, forOfStmt, labelName, returnTypeInfo, type);
+            case ERASED -> {
+                // The value is checked at runtime
+                code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                        ArrayStaticApiUtils.class.getName().replace('.', '/'),
+                        "toIterable", "(Ljava/lang/Object;)Ljava/lang/Iterable;"));
+                generateIteratorIteration(
+                        code, classWriter, forOfStmt, labelNames, returnTypeInfo, iterationType, elementType);
+            }
+            case ITERABLE, MAP -> generateIteratorIteration(
+                    code, classWriter, forOfStmt, labelNames, returnTypeInfo, iterationType, elementType);
+            case STRING -> generateStringIteration(
+                    code, classWriter, forOfStmt, labelNames, returnTypeInfo, elementType);
+            case ARRAY -> generateArrayIteration(
+                    code, classWriter, forOfStmt, labelNames, returnTypeInfo, type, elementType);
         }
     }
 
@@ -144,11 +155,11 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstForOfStmt forOfStmt,
-            String labelName,
+            List<String> labelNames,
             ReturnTypeInfo returnTypeInfo,
-            String arrayType) throws Swc4jByteCodeCompilerException {
+            String arrayType,
+            GenericTypeInfo.ElementType elementType) throws Swc4jByteCodeCompilerException {
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        String elementType = TypeConversionUtils.getArrayElementType(arrayType);
         int arraySlot = localVariableTable.allocateTemporary(arrayType);
         code.astore(arraySlot);
         int counterSlot = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
@@ -157,7 +168,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelName, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
                 () -> {
                     code.iload(counterSlot);
                     code.aload(arraySlot);
@@ -166,7 +177,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
                     code.if_icmpge(0);
                     code.aload(arraySlot);
                     code.iload(counterSlot);
-                    CodeGeneratorUtils.loadArrayElement(code, elementType);
+                    CodeGeneratorUtils.loadArrayElement(code, elementType.type());
                     LoopUtils.storeIterationValue(compiler, code, classWriter, forOfStmt.getLeft(), elementType);
                 },
                 () -> code.iinc(counterSlot, 1));
@@ -178,9 +189,10 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstForOfStmt forOfStmt,
-            String labelName,
+            List<String> labelNames,
             ReturnTypeInfo returnTypeInfo,
-            IterationUtils.IterationType iterationType) throws Swc4jByteCodeCompilerException {
+            IterationUtils.IterationType iterationType,
+            GenericTypeInfo.ElementType elementType) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
         boolean isMap = iterationType == IterationUtils.IterationType.MAP;
@@ -191,12 +203,14 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelName, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
                 () -> {
                     endBranches.add(IterationUtils.loadNext(code, classWriter, iteratorSlot));
-                    String elementType = ConstantJavaType.LJAVA_LANG_OBJECT;
                     if (isMap) {
-                        elementType = generateMapEntry(code, classWriter, forOfStmt);
+                        generateMapEntry(code, classWriter, forOfStmt);
+                    } else {
+                        ValueConversionUtils.convertElement(
+                                compiler, code, classWriter, forOfStmt.getLeft(), elementType.type());
                     }
                     LoopUtils.storeIterationValue(compiler, code, classWriter, forOfStmt.getLeft(), elementType);
                 },
@@ -208,19 +222,15 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
     /**
      * Turn the entry of a map on the stack into the pair that a pattern takes apart.
      */
-    private String generateMapEntry(CodeBuilder code, ClassWriter classWriter, Swc4jAstForOfStmt forOfStmt)
+    private void generateMapEntry(CodeBuilder code, ClassWriter classWriter, Swc4jAstForOfStmt forOfStmt)
             throws Swc4jByteCodeCompilerException {
         ValueConversionUtils.convert(compiler, code, classWriter, forOfStmt,
                 ConstantJavaType.LJAVA_LANG_OBJECT, ConstantJavaType.LJAVA_UTIL_MAP_ENTRY);
-        ISwc4jAst target = forOfStmt.getLeft() instanceof Swc4jAstVarDecl varDecl && !varDecl.getDecls().isEmpty()
-                ? varDecl.getDecls().get(0).getName() : forOfStmt.getLeft();
-        if (!(target instanceof Swc4jAstArrayPat)) {
-            return ConstantJavaType.LJAVA_UTIL_MAP_ENTRY;
+        if (IterationUtils.isPattern(forOfStmt.getLeft())) {
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAYLIST_API_UTILS,
+                    "ofEntry", "(Ljava/util/Map$Entry;)Ljava/util/List;"));
         }
-        code.invokestatic(classWriter.getConstantPool().addMethodRef(
-                ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAYLIST_API_UTILS,
-                "ofEntry", "(Ljava/util/Map$Entry;)Ljava/util/List;"));
-        return ConstantJavaType.LJAVA_UTIL_LIST;
     }
 
     /**
@@ -230,8 +240,9 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstForOfStmt forOfStmt,
-            String labelName,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+            List<String> labelNames,
+            ReturnTypeInfo returnTypeInfo,
+            GenericTypeInfo.ElementType elementType) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
         int stringSlot = localVariableTable.allocateTemporary(ConstantJavaType.LJAVA_LANG_STRING);
@@ -242,7 +253,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelName, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
                 () -> {
                     code.iload(counterSlot);
                     code.aload(stringSlot);
@@ -260,7 +271,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
                     code.iload(counterSlot);
                     code.iadd();
                     code.istore(counterSlot);
-                    LoopUtils.storeIterationValue(compiler, code, classWriter, forOfStmt.getLeft(), ConstantJavaType.LJAVA_LANG_STRING);
+                    LoopUtils.storeIterationValue(compiler, code, classWriter, forOfStmt.getLeft(), elementType);
                 },
                 null);
         localVariableTable.exitScope();

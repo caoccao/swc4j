@@ -14,22 +14,29 @@
  * limitations under the License.
  */
 
+
 package com.caoccao.swc4j.compiler.memory;
 
 import com.caoccao.swc4j.compiler.utils.ClassResolver;
 
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Stack;
 
 /**
  * Manages Java type registrations (classes, interfaces, enums) in a scoped manner.
  * Each scope represents a file being compiled, preventing import leakage between files.
- * Also tracks class method signatures for type inference.
+ * <p>
+ * A type is registered under its qualified name, an imported class under its local name.
  */
 public final class ScopedJavaTypeRegistry {
-    // Scoped map from "qualifiedClassName.methodName(paramDescriptors)" to return type descriptor
-    // Example: "com.example.MyClass.test()" -> "I"
-    private final Stack<Map<String, String>> classMethodToReturnTypeMap;
-    private final Stack<Map<String, JavaTypeInfo>> scopeStack;
+    /**
+     * The class expressions around the current position that have a name. The name is only known inside.
+     */
+    private final Deque<Map.Entry<String, JavaTypeInfo>> localTypes = new ArrayDeque<>();
+    private final Stack<Scope> scopeStack;
     /**
      * The class resolver used for reflective lookups, replaced by the compiler with one that
      * resolves through the class loader configured in the options.
@@ -45,10 +52,8 @@ public final class ScopedJavaTypeRegistry {
      */
     public ScopedJavaTypeRegistry() {
         scopeStack = new Stack<>();
-        classMethodToReturnTypeMap = new Stack<>();
         // Push global scope
-        scopeStack.push(new HashMap<>());
-        classMethodToReturnTypeMap.push(new HashMap<>());
+        scopeStack.push(new Scope());
         classResolver = new ClassResolver(null);
     }
 
@@ -56,22 +61,33 @@ public final class ScopedJavaTypeRegistry {
      * Clears all scopes except the global scope.
      */
     public void clear() {
-        while (scopeStack.size() > 1) {
-            scopeStack.pop();
-        }
-        scopeStack.peek().clear();
-        while (classMethodToReturnTypeMap.size() > 1) {
-            classMethodToReturnTypeMap.pop();
-        }
-        classMethodToReturnTypeMap.peek().clear();
+        scopeStack.clear();
+        scopeStack.push(new Scope());
+        localTypes.clear();
+    }
+
+    /**
+     * Enter a class expression that has a name.
+     *
+     * @param name     the name, which is known inside the class only
+     * @param typeInfo the class
+     */
+    public void enterLocalType(String name, JavaTypeInfo typeInfo) {
+        localTypes.push(Map.entry(name, typeInfo));
     }
 
     /**
      * Enters a new scope (typically for a new file).
      */
     public void enterScope() {
-        scopeStack.push(new HashMap<>());
-        classMethodToReturnTypeMap.push(new HashMap<>());
+        scopeStack.push(new Scope());
+    }
+
+    /**
+     * Exit a class expression that has a name.
+     */
+    public void exitLocalType() {
+        localTypes.pop();
     }
 
     /**
@@ -82,46 +98,18 @@ public final class ScopedJavaTypeRegistry {
         if (scopeStack.size() > 1) {
             scopeStack.pop();
         }
-        if (classMethodToReturnTypeMap.size() > 1) {
-            classMethodToReturnTypeMap.pop();
-        }
     }
 
     /**
-     * Gets all enum names from all scopes (used for fallback resolution).
+     * Get the class expression around the current position that has a name.
      *
-     * @return set of all registered enum names
+     * @param name the name
+     * @return the class or null if there is none
      */
-    public Set<String> getAllEnumNames() {
-        Set<String> allNames = new HashSet<>();
-        for (Map<String, JavaTypeInfo> scope : scopeStack) {
-            for (Map.Entry<String, JavaTypeInfo> entry : scope.entrySet()) {
-                if (entry.getValue().isEnum()) {
-                    allNames.add(entry.getKey());
-                }
-            }
-        }
-        return allNames;
-    }
-
-    /**
-     * Gets the ordinal value for an enum member.
-     * Searches from innermost to outermost scope.
-     *
-     * @param enumName   enum name (qualified or simple)
-     * @param memberName enum member name (e.g., "RED")
-     * @return ordinal value, or null if not found
-     */
-    public Integer getEnumMemberOrdinal(String enumName, String memberName) {
-        // Search from innermost to outermost scope
-        for (int i = scopeStack.size() - 1; i >= 0; i--) {
-            Map<String, JavaTypeInfo> scope = scopeStack.get(i);
-            JavaTypeInfo typeInfo = scope.get(enumName);
-            if (typeInfo != null && typeInfo.isEnum()) {
-                Integer ordinal = typeInfo.getEnumMemberOrdinal(memberName);
-                if (ordinal != null) {
-                    return ordinal;
-                }
+    public JavaTypeInfo getLocalType(String name) {
+        for (Map.Entry<String, JavaTypeInfo> localType : localTypes) {
+            if (localType.getKey().equals(name)) {
+                return localType.getValue();
             }
         }
         return null;
@@ -137,68 +125,65 @@ public final class ScopedJavaTypeRegistry {
     }
 
     /**
-     * Check if a type can be used in the current namespace.
+     * Get the type that is registered under a name and that can be used in the current namespace.
      *
-     * @param typeInfo the type
+     * @param name the qualified name of a type or the local name of an imported class
+     * @return the type or null if there is none
+     */
+    public JavaTypeInfo getVisibleType(String name) {
+        // Search from innermost to outermost scope
+        for (int i = scopeStack.size() - 1; i >= 0; i--) {
+            JavaTypeInfo typeInfo = scopeStack.get(i).typesByName.get(name);
+            if (typeInfo != null) {
+                return isVisible(typeInfo.isExported(), typeInfo.getPackageName()) ? typeInfo : null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Check if a declaration can be used in the current namespace.
+     *
+     * @param isExported  true if the declaration is exported
+     * @param packageName the namespace of the declaration
      * @return true if it is exported or if the current namespace is inside its namespace
      */
-    public boolean isVisible(JavaTypeInfo typeInfo) {
-        String packageName = typeInfo.getPackageName();
-        return typeInfo.isExported() || scopedPackage == null || packageName.isEmpty()
+    public boolean isVisible(boolean isExported, String packageName) {
+        return isExported || scopedPackage == null || packageName.isEmpty()
                 || (scopedPackage.getCurrentPackage() + ".").startsWith(packageName + ".");
     }
 
     /**
      * Registers a Java type in the current scope.
      *
-     * @param alias        the alias/name used in imports
+     * @param name         the qualified name of the type or the local name of an imported class
      * @param javaTypeInfo the Java type metadata
      */
-    public void registerClass(String alias, JavaTypeInfo javaTypeInfo) {
+    public void registerClass(String name, JavaTypeInfo javaTypeInfo) {
         javaTypeInfo.setClassResolver(classResolver);
-        scopeStack.peek().put(alias, javaTypeInfo);
+        Scope scope = scopeStack.peek();
+        scope.typesByName.put(name, javaTypeInfo);
+        scope.typesByInternalName.put(javaTypeInfo.getInternalName(), javaTypeInfo);
     }
 
     /**
      * Registers an enum with its members in the current scope.
      *
-     * @param enumName       the qualified enum name
-     * @param memberOrdinals map of member name to ordinal value
+     * @param enumName   the qualified enum name
+     * @param enumValues the declared values of the members by name, in the order of their declaration
      * @return the registered JavaTypeInfo
      */
-    public JavaTypeInfo registerEnum(String enumName, Map<String, Integer> memberOrdinals) {
+    public JavaTypeInfo registerEnum(String enumName, Map<String, Object> enumValues) {
         // Extract simple name and package
         int lastDot = enumName.lastIndexOf('.');
         String simpleName = lastDot >= 0 ? enumName.substring(lastDot + 1) : enumName;
         String packageName = lastDot >= 0 ? enumName.substring(0, lastDot) : "";
-        String internalName = enumName.replace('.', '/');
-
-        JavaTypeInfo enumInfo = new JavaTypeInfo(simpleName, packageName, internalName, JavaType.ENUM);
-        enumInfo.setClassResolver(classResolver);
+        JavaTypeInfo enumInfo =
+                new JavaTypeInfo(simpleName, packageName, enumName.replace('.', '/'), JavaType.ENUM);
         enumInfo.setDeclaredInTypeScript(true);
-        enumInfo.setEnumValues(memberOrdinals);
-        scopeStack.peek().put(enumName, enumInfo);
+        enumInfo.getEnumValues().putAll(enumValues);
+        registerClass(enumName, enumInfo);
         return enumInfo;
-    }
-
-    /**
-     * Resolves a Java type by alias, searching from innermost to outermost scope.
-     *
-     * @param className the class alias to resolve
-     * @return the JavaTypeInfo or null if not found
-     */
-    public JavaTypeInfo resolve(String className) {
-        // The innermost namespace that has the name wins
-        String packageName = scopedPackage == null ? "" : scopedPackage.getCurrentPackage();
-        while (!packageName.isEmpty()) {
-            JavaTypeInfo info = resolveExact(packageName + "." + className);
-            if (info != null) {
-                return info;
-            }
-            packageName = packageName.substring(0, Math.max(0, packageName.lastIndexOf('.')));
-        }
-        JavaTypeInfo info = resolveExact(className);
-        return info != null && isVisible(info) ? info : null;
     }
 
     /**
@@ -209,22 +194,9 @@ public final class ScopedJavaTypeRegistry {
      */
     public JavaTypeInfo resolveByInternalName(String internalName) {
         for (int i = scopeStack.size() - 1; i >= 0; i--) {
-            Map<String, JavaTypeInfo> scope = scopeStack.get(i);
-            for (JavaTypeInfo info : scope.values()) {
-                if (internalName.equals(info.getInternalName())) {
-                    return info;
-                }
-            }
-        }
-        return null;
-    }
-
-    private JavaTypeInfo resolveExact(String className) {
-        // Search from innermost to outermost scope
-        for (int i = scopeStack.size() - 1; i >= 0; i--) {
-            JavaTypeInfo info = scopeStack.get(i).get(className);
-            if (info != null) {
-                return info;
+            JavaTypeInfo typeInfo = scopeStack.get(i).typesByInternalName.get(internalName);
+            if (typeInfo != null) {
+                return typeInfo;
             }
         }
         return null;
@@ -246,5 +218,10 @@ public final class ScopedJavaTypeRegistry {
      */
     public void setScopedPackage(ScopedPackage scopedPackage) {
         this.scopedPackage = scopedPackage;
+    }
+
+    private static final class Scope {
+        private final Map<String, JavaTypeInfo> typesByInternalName = new HashMap<>();
+        private final Map<String, JavaTypeInfo> typesByName = new HashMap<>();
     }
 }
