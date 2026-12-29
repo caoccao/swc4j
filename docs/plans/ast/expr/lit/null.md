@@ -678,7 +678,7 @@ This is the **only** bytecode instruction needed for null literals. The JVM hand
 2. **null in conditionals** (if, while, ternary) - Requires control flow
 3. **null coalescing** (??) - Requires special operator support
 4. **Optional chaining** (?.) - Requires member expression support
-5. **Type guards** - Requires type narrowing system
+5. **Type guards** - ✅ Implemented by `TypeGuardUtils` and `TypeNarrowing`. `T | null` has the type `T`
 6. **Primitive type null assignment** - Should be prevented by type system
 7. **Generic types** (List<T>, Map<K,V>) - Requires generic type system
 8. **Interface types** - Requires interface support

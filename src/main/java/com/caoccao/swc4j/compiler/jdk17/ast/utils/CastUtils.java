@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -22,6 +21,8 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -33,15 +34,14 @@ public final class CastUtils {
     }
 
     /**
-     * Generate an expression and cast it. A cast can change the value of a number, e.g. {@code 300 as byte}, which
-     * is an error without a cast.
+     * Generate an expression with a type assertion.
      *
      * @param compiler    the compiler
-     * @param code        the code
+     * @param code        the code builder
      * @param classWriter the class writer
      * @param expr        the expression
-     * @param tsType      the type
-     * @throws Swc4jByteCodeCompilerException if the expression cannot be cast
+     * @param tsType      the asserted type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static void generateCast(
             ByteCodeCompiler compiler,
@@ -49,18 +49,43 @@ public final class CastUtils {
             ClassWriter classWriter,
             ISwc4jAstExpr expr,
             ISwc4jAstTsType tsType) throws Swc4jByteCodeCompilerException {
-        String targetType = compiler.getTypeResolver().mapTsTypeToDescriptor(tsType);
+        GenericTypeInfo.ElementType target = compiler.getTypeResolver().toValueType(tsType);
+        String targetType = target.type();
+        if (LiteralUtils.isContextual(expr)) {
+            compiler.getExpressionProcessor().generateValue(
+                    code, classWriter, expr, targetType, target.genericTypeInfo());
+            return;
+        }
         String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
-        // A number is calculated without the target, so that a literal in it does not have to fit
         boolean isNumber = type != null
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(targetType));
         if (isNumber) {
+            // The explicit cast can lose a part of the number, which no other conversion of a literal does
             type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
             ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
+        } else if (type != null && isUncheckedCast(compiler, type, targetType)) {
+            // A subclass can implement the interface
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+            ValueConversionUtils.generateCast(compiler, code, classWriter, type, targetType);
         } else {
-            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, targetType,
-                    compiler.getTypeResolver().getGenericTypeInfo(tsType));
+            compiler.getExpressionProcessor().generateValue(
+                    code, classWriter, expr, targetType, target.genericTypeInfo());
         }
+    }
+
+    private static boolean isUncheckedCast(ByteCodeCompiler compiler, String type, String targetType)
+            throws Swc4jByteCodeCompilerException {
+        if (!TypeConversionUtils.isObjectDescriptor(type) || !TypeConversionUtils.isObjectDescriptor(targetType)
+                || ClassHierarchyUtils.isAssignable(compiler, type, targetType)) {
+            return false;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
+                .resolveByInternalName(TypeConversionUtils.descriptorToInternalName(type));
+        return typeInfo != null && typeInfo.isDeclaredInTypeScript() && !typeInfo.isEnum()
+                && ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(targetType))
+                && !compiler.getFunctionTypeResolver().isAdaptable(type, targetType)
+                && (!compiler.getInterfaceAdapterResolver().isAdaptable(type, targetType)
+                || compiler.getInterfaceAdapterResolver().findMissingMember(type, targetType) != null);
     }
 }

@@ -1,0 +1,375 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler.jdk17;
+
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.*;
+import com.caoccao.swc4j.compiler.memory.*;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.io.IOException;
+import java.util.*;
+
+/**
+ * Uses an object as an interface that its class does not implement.
+ * <p>
+ * An object fits an interface in TypeScript if it has the members of the interface. The JVM needs a class that implements
+ * the interface, so the compiler generates an adapter that reads and calls the members of the object at runtime.
+ */
+public final class InterfaceAdapterResolver {
+    private static final int ACC_PRIVATE_FINAL = 0x0012;
+    private static final int ACC_PUBLIC_FINAL_SUPER_SYNTHETIC = 0x1031;
+    private static final String ADAPTED_VALUE = "com/caoccao/swc4j/compiler/jdk17/ast/utils/AdaptedValue";
+    private static final String FIELD_OBJECT = "object";
+    private static final String FUNCTION_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils";
+    private static final String METHOD_ADAPT = "adapt";
+    private static final String OBJECT_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils";
+    private final ByteCodeCompiler compiler;
+
+    /**
+     * Instantiates a new interface adapter resolver.
+     *
+     * @param compiler the compiler
+     */
+    public InterfaceAdapterResolver(ByteCodeCompiler compiler) {
+        this.compiler = compiler;
+    }
+
+    private void collectMembers(String internalName, Map<String, Member> members, Set<String> visitedTypes) {
+        JavaTypeInfo typeInfo = getDeclaredType("L" + internalName + ";");
+        if (typeInfo == null || !visitedTypes.add(internalName)) {
+            return;
+        }
+        Map<MethodInfo, String> accessors = new IdentityHashMap<>();
+        typeInfo.getProperties().forEach((name, propertyInfo) -> {
+            for (MethodInfo methodInfo : Arrays.asList(propertyInfo.getter(), propertyInfo.setter())) {
+                if (methodInfo != null) {
+                    accessors.put(methodInfo, name);
+                }
+            }
+        });
+        typeInfo.getMethods().forEach((name, methodInfos) -> methodInfos.stream().filter(MethodInfo::isAbstract).forEach(
+                methodInfo -> members.putIfAbsent(methodInfo.methodName() + methodInfo.descriptor(), new Member(
+                        accessors.getOrDefault(methodInfo, name), methodInfo, accessors.containsKey(methodInfo),
+                        typeInfo.isOptionalMethod(methodInfo)))));
+        for (JavaTypeInfo parentTypeInfo : typeInfo.getParentTypeInfos()) {
+            collectMembers(parentTypeInfo.getInternalName(), members, visitedTypes);
+        }
+    }
+
+    /**
+     * Find a member of an interface that a class does not have, so that its instances do not fit the interface.
+     *
+     * @param fromType the class
+     * @param toType   the interface
+     * @return the name of the member or null if the instances fit
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public String findMissingMember(String fromType, String toType) throws Swc4jByteCodeCompilerException {
+        String owner = TypeConversionUtils.descriptorToInternalName(fromType);
+        for (Member member : getMembers(toType).values()) {
+            MethodInfo methodInfo = member.methodInfo;
+            List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+            boolean isFound;
+            if (JavaTypeInfo.INDEX_PROPERTY.equals(member.name)) {
+                isFound = false;
+            } else if (member.isAccessor) {
+                GenericTypeInfo.ElementType type = compiler.getTypeResolver()
+                        .getMemberType(new GenericTypeInfo.ElementType(fromType, null), member.name);
+                isFound = type != null && compiler.getMemberResolver().isConvertible(
+                        type.type(), paramTypes.isEmpty() ? methodInfo.returnType() : paramTypes.get(0))
+                        || type == null && !paramTypes.isEmpty();
+            } else {
+                isFound = compiler.getMemberResolver().getMethods(owner, member.name).stream()
+                        .map(MemberResolver.ResolvedMethod::methodInfo)
+                        .anyMatch(candidate -> !candidate.isStatic() && candidate.access() == MemberAccess.PUBLIC
+                                && ForwardingUtils.isForwardable(
+                                compiler, paramTypes, methodInfo.returnType(), candidate))
+                        || compiler.getTypeResolver().getMemberType(
+                        new GenericTypeInfo.ElementType(fromType, null), member.name) != null;
+            }
+            if (!isFound && !member.isOptional) {
+                return member.name;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Find a member of an interface that an object literal without a declared type does not have.
+     *
+     * @param genericTypeInfo the type of the literal or null if it is not known
+     * @param toType          the interface
+     * @return the name of the member or null if all members are present or can be present
+     */
+    public String findMissingMember(GenericTypeInfo genericTypeInfo, String toType) {
+        Map<String, GenericTypeInfo.ElementType> types = genericTypeInfo == null ? null : genericTypeInfo.getMembers();
+        for (Member member : types == null ? List.<Member>of() : getMembers(toType).values()) {
+            if (!member.isOptional && !JavaTypeInfo.INDEX_PROPERTY.equals(member.name) && !types.containsKey(member.name)) {
+                return member.name;
+            }
+        }
+        return null;
+    }
+
+    private void generateAdaptMethod(ClassWriter adapterWriter, ISwc4jAst ast, String toType)
+            throws Swc4jByteCodeCompilerException {
+        var cp = adapterWriter.getConstantPool();
+        int interfaceClass = cp.addClass(TypeConversionUtils.descriptorToInternalName(toType));
+        String className = adapterWriter.getClassName();
+        CodeBuilder code = new CodeBuilder();
+        List<Integer> castBranches = new ArrayList<>();
+        code.aload(0);
+        castBranches.add(code.getCurrentOffset());
+        code.ifnull(0);
+        code.aload(0);
+        code.instanceof_(interfaceClass);
+        castBranches.add(code.getCurrentOffset());
+        code.ifne(0);
+        code.aload(0);
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "unwrap",
+                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
+        code.astore(0);
+        code.aload(0);
+        code.instanceof_(interfaceClass);
+        castBranches.add(code.getCurrentOffset());
+        code.ifne(0);
+        code.aload(0);
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "isAdaptable", ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
+        // The cast reports a value without members
+        castBranches.add(code.getCurrentOffset());
+        code.ifeq(0);
+        code.newInstance(cp.addClass(className));
+        code.dup();
+        code.aload(0);
+        code.invokespecial(cp.addMethodRef(className, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/Object;)V"));
+        code.areturn();
+        CodeGeneratorUtils.patchBranches(code, castBranches);
+        code.aload(0);
+        code.checkcast(interfaceClass);
+        code.areturn();
+        MethodGenerationUtils.addMethod(compiler, adapterWriter, code,
+                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
+                METHOD_ADAPT, "(Ljava/lang/Object;)" + toType, ast, null);
+    }
+
+    /**
+     * Convert the object on the stack to an interface. An object that implements the interface stays the same.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param ast         the expression for messages
+     * @param toType      the interface
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public void generateAdaptation(CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String toType)
+            throws Swc4jByteCodeCompilerException {
+        String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
+        String prefix = currentClass == null ? "" : currentClass;
+        String key = "object " + toType + prefix.substring(0, Math.max(0, prefix.lastIndexOf('/')));
+        String className = compiler.getMemory().getFunctionAdapterNames().get(key);
+        if (className == null) {
+            className = compiler.getMemory().getUniqueClassName(prefix + "$Adapter$");
+            compiler.getMemory().getFunctionAdapterNames().put(key, className);
+            generateClass(className, classWriter, ast, toType);
+        }
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                className, METHOD_ADAPT, "(Ljava/lang/Object;)" + toType));
+    }
+
+    private void generateClass(String className, ClassWriter outerClassWriter, ISwc4jAst ast, String toType)
+            throws Swc4jByteCodeCompilerException {
+        String interfaceName = TypeConversionUtils.descriptorToInternalName(toType);
+        ClassWriter adapterWriter = new ClassWriter(className, ConstantJavaType.JAVA_LANG_OBJECT);
+        adapterWriter.setAccessFlags(ACC_PUBLIC_FINAL_SUPER_SYNTHETIC);
+        adapterWriter.addInterface(interfaceName);
+        adapterWriter.addInterface(ADAPTED_VALUE);
+        adapterWriter.joinNest(outerClassWriter);
+        adapterWriter.addField(ACC_PRIVATE_FINAL, FIELD_OBJECT, ConstantJavaType.LJAVA_LANG_OBJECT);
+        JavaTypeInfo typeInfo = new JavaTypeInfo(className, "", className);
+        typeInfo.setDeclaredInTypeScript(true);
+        typeInfo.addParentTypeInfo(new JavaTypeInfo(interfaceName, "", interfaceName, JavaType.INTERFACE));
+        compiler.getMemory().getScopedJavaTypeRegistry().registerClass(className, typeInfo);
+        compiler.getMemory().pushCompilationContext(false);
+        try {
+            for (Member member : getMembers(toType).values()) {
+                generateMember(adapterWriter, ast, member);
+            }
+        } finally {
+            compiler.getMemory().popCompilationContext();
+        }
+        var cp = adapterWriter.getConstantPool();
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        code.invokespecial(cp.addMethodRef(
+                ConstantJavaType.JAVA_LANG_OBJECT, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        code.aload(0);
+        code.aload(1);
+        code.putfield(cp.addFieldRef(className, FIELD_OBJECT, ConstantJavaType.LJAVA_LANG_OBJECT));
+        code.returnVoid();
+        MethodGenerationUtils.addMethod(compiler, adapterWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/Object;)V", ast, null);
+        generateAdaptMethod(adapterWriter, ast, toType);
+        generateObjectMethod(adapterWriter, ast, "getAdaptedValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, null, null);
+        generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z,
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "isEqual");
+        generateObjectMethod(adapterWriter, ast, "hashCode", ConstantJavaDescriptor.__I,
+                ConstantJavaType.JAVA_UTIL_OBJECTS, "hashCode");
+        generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_TO_STRING, ConstantJavaDescriptor.__LJAVA_LANG_STRING,
+                ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF);
+        try {
+            compiler.getMemory().addByteCode(className, adapterWriter.toByteArray(), ast);
+        } catch (IOException | IllegalStateException e) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
+                    "Failed to generate the class of an adapter: " + e.getMessage(), e);
+        }
+    }
+
+    private void generateMember(ClassWriter adapterWriter, ISwc4jAst ast, Member member)
+            throws Swc4jByteCodeCompilerException {
+        var cp = adapterWriter.getConstantPool();
+        MethodInfo methodInfo = member.methodInfo;
+        String returnType = methodInfo.returnType();
+        boolean isIndexed = JavaTypeInfo.INDEX_PROPERTY.equals(member.name);
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        compiler.getMemory().resetCompilationContext(false);
+        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, adapterWriter);
+        int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
+        code.aload(0);
+        code.getfield(cp.addFieldRef(
+                adapterWriter.getClassName(), FIELD_OBJECT, ConstantJavaType.LJAVA_LANG_OBJECT));
+        if (!isIndexed) {
+            code.ldc(cp.addString(member.name));
+        }
+        if (!member.isAccessor) {
+            CodeGeneratorUtils.loadInt(code, adapterWriter, slots.length);
+            CodeGeneratorUtils.newArray(code, adapterWriter, ConstantJavaType.LJAVA_LANG_OBJECT);
+        }
+        for (int i = 0; i < slots.length; i++) {
+            if (!member.isAccessor) {
+                code.dup();
+                CodeGeneratorUtils.loadInt(code, adapterWriter, i);
+            }
+            CodeGeneratorUtils.loadParameter(code, slots[i], paramTypes.get(i));
+            ValueConversionUtils.convert(compiler, code, adapterWriter, ast, paramTypes.get(i),
+                    ConstantJavaType.LJAVA_LANG_OBJECT);
+            if (!member.isAccessor) {
+                code.aastore();
+            }
+        }
+        boolean isVoid = ConstantJavaType.ABBR_VOID.equals(returnType);
+        if (!member.isAccessor) {
+            code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, "callMember",
+                    "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"));
+        } else if (isVoid) {
+            code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "setMember",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"));
+        } else {
+            code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "getMember",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
+        }
+        if (isVoid) {
+            code.discardTo(0);
+        } else {
+            ValueConversionUtils.convertElement(compiler, code, adapterWriter, ast, returnType);
+        }
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(returnType));
+        MethodGenerationUtils.addMethod(compiler, adapterWriter, code,
+                MethodGenerationUtils.ACC_PUBLIC | (methodInfo.isVarArgs() ? MethodGenerationUtils.ACC_VARARGS : 0),
+                methodInfo.methodName(), methodInfo.descriptor(), ast);
+    }
+
+    private void generateObjectMethod(
+            ClassWriter adapterWriter, ISwc4jAst ast, String name, String descriptor, String helperOwner, String helperName)
+            throws Swc4jByteCodeCompilerException {
+        var cp = adapterWriter.getConstantPool();
+        String returnType = descriptor.substring(descriptor.indexOf(')') + 1);
+        boolean hasParameter = !descriptor.startsWith("()");
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        code.getfield(cp.addFieldRef(
+                adapterWriter.getClassName(), FIELD_OBJECT, ConstantJavaType.LJAVA_LANG_OBJECT));
+        if (hasParameter) {
+            code.aload(1);
+        }
+        if (helperOwner != null) {
+            code.invokestatic(cp.addMethodRef(helperOwner, helperName, "(Ljava/lang/Object;"
+                    + (hasParameter ? ConstantJavaType.LJAVA_LANG_OBJECT : "") + ")" + returnType));
+        }
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(returnType));
+        MethodGenerationUtils.addMethod(
+                compiler, adapterWriter, code, MethodGenerationUtils.ACC_PUBLIC, name, descriptor, ast, null);
+    }
+
+    private JavaTypeInfo getDeclaredType(String type) {
+        JavaTypeInfo typeInfo = !TypeConversionUtils.isObjectDescriptor(type) ? null
+                : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(type));
+        return typeInfo != null && typeInfo.isDeclaredInTypeScript() ? typeInfo : null;
+    }
+
+    private Map<String, Member> getMembers(String type) {
+        Map<String, Member> members = new LinkedHashMap<>();
+        String internalName = TypeConversionUtils.descriptorToInternalName(type);
+        collectMembers(internalName, members, new HashSet<>());
+        var samInfo = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(internalName);
+        if (samInfo != null) {
+            // A Java interface with one method
+            members.putIfAbsent(samInfo.methodName() + samInfo.methodDescriptor(), new Member(
+                    samInfo.methodName(), new MethodInfo(samInfo.methodName(), samInfo.methodDescriptor(),
+                    samInfo.returnType(), false, samInfo.isVarArgs()), false, false));
+        }
+        return members;
+    }
+
+    /**
+     * Can a value be used as an interface that its class does not implement.
+     *
+     * @param fromType the type of the value
+     * @param toType   the type to convert to
+     * @return true : yes, false : no
+     */
+    public boolean isAdaptable(String fromType, String toType) {
+        JavaTypeInfo toInfo = getDeclaredType(toType);
+        boolean isInterface = toInfo != null && toInfo.isInterface();
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
+            return isInterface || compiler.getFunctionTypeResolver().isFunctionType(toType);
+        }
+        JavaTypeInfo fromInfo = getDeclaredType(fromType);
+        if (isInterface && compiler.getFunctionTypeResolver().isFunctionType(fromType)) {
+            // A function is no object with other members
+            return fromInfo == null && !compiler.getFunctionTypeResolver().isFunctionType(toType)
+                    && !ClassHierarchyUtils.isAssignable(compiler, toType, fromType);
+        }
+        return isInterface && (fromInfo != null && !fromInfo.isEnum() || fromInfo == null
+                && ClassHierarchyUtils.isAssignable(compiler, fromType, ConstantJavaType.LJAVA_UTIL_MAP));
+    }
+
+    private record Member(String name, MethodInfo methodInfo, boolean isAccessor, boolean isOptional) {
+    }
+}

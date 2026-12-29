@@ -26,6 +26,8 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.utils.RegexPatternUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.JsRangeError;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
@@ -47,62 +49,6 @@ public final class StringApiUtils {
      * Private constructor to prevent instantiation.
      */
     private StringApiUtils() {
-    }
-
-    /**
-     * Append operand to string builder.
-     *
-     * @param sourceCode   the source code
-     * @param code         the code
-     * @param classWriter  the class writer
-     * @param operand      the operand
-     * @param operandType  the operand type
-     * @param appendString the append string
-     * @param appendInt    the append int
-     * @param appendChar   the append char
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
-     */
-    public static void appendOperandToStringBuilder(
-            String sourceCode,
-            CodeBuilder code,
-            ClassWriter classWriter,
-            ISwc4jAstExpr operand,
-            String operandType,
-            int appendString,
-            int appendInt,
-            int appendChar) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        switch (operandType) {
-            case ConstantJavaType.LJAVA_LANG_STRING -> code.invokevirtual(appendString);
-            case ConstantJavaType.ABBR_INTEGER, ConstantJavaType.ABBR_BYTE, ConstantJavaType.ABBR_SHORT ->
-                    code.invokevirtual(appendInt); // int, byte, short all use append(int)
-            case ConstantJavaType.ABBR_CHARACTER -> code.invokevirtual(appendChar);
-            case ConstantJavaType.ABBR_LONG -> {
-                // long
-                int appendLong = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.J__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendLong);
-            }
-            case ConstantJavaType.ABBR_FLOAT -> {
-                // float
-                int appendFloat = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.F__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendFloat);
-            }
-            case ConstantJavaType.ABBR_DOUBLE -> {
-                // double
-                int appendDouble = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.D__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendDouble);
-            }
-            case ConstantJavaType.ABBR_BOOLEAN -> {
-                // boolean
-                int appendBoolean = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.Z__LJAVA_LANG_STRINGBUILDER);
-                code.invokevirtual(appendBoolean);
-            }
-            default -> {
-                // For any other object type, use append(Object)
-                int appendObject = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/Object;)Ljava/lang/StringBuilder;");
-                code.invokevirtual(appendObject);
-            }
-        }
     }
 
     /**
@@ -157,35 +103,15 @@ public final class StringApiUtils {
         return index >= 0 && index < str.length() ? String.valueOf(str.charAt(index)) : null;
     }
 
-    /**
-     * Collect operands.
-     *
-     * @param compiler     the compiler
-     * @param expr         the expr
-     * @param operands     the operands
-     * @param operandTypes the operand types
-     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
-     */
-    public static void collectOperands(
-            ByteCodeCompiler compiler,
-            ISwc4jAstExpr expr,
-            List<ISwc4jAstExpr> operands,
-            List<String> operandTypes) throws Swc4jByteCodeCompilerException {
-        // If this expression is a binary Add that results in a String, collect its operands
-        if (expr instanceof Swc4jAstBinExpr binExpr && binExpr.getOp() == Swc4jAstBinaryOp.Add) {
-            String exprType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-            if (ConstantJavaType.LJAVA_LANG_STRING.equals(exprType)) {
-                // This is a string concatenation - collect operands recursively
-                collectOperands(compiler, binExpr.getLeft(), operands, operandTypes);
-                collectOperands(compiler, binExpr.getRight(), operands, operandTypes);
-                return;
-            }
+    private static void collectOperands(ByteCodeCompiler compiler, ISwc4jAstExpr expr, List<ISwc4jAstExpr> operands)
+            throws Swc4jByteCodeCompilerException {
+        if (expr instanceof Swc4jAstBinExpr binExpr && binExpr.getOp() == Swc4jAstBinaryOp.Add
+                && ConstantJavaType.LJAVA_LANG_STRING.equals(compiler.getTypeResolver().inferTypeFromExpr(expr))) {
+            collectOperands(compiler, binExpr.getLeft(), operands);
+            operands.add(binExpr.getRight());
+        } else {
+            operands.add(expr);
         }
-        // Not a string concatenation - add this expression as an operand
-        operands.add(expr);
-        String operandType = compiler.getTypeResolver().inferTypeFromExpr(expr);
-        // If type is null (e.g., for null literal), default to Object
-        operandTypes.add(operandType != null ? operandType : ConstantJavaType.LJAVA_LANG_OBJECT);
     }
 
     private static Pattern compilePattern(String str, String pattern) {
@@ -200,21 +126,33 @@ public final class StringApiUtils {
     }
 
     /**
-     * Convert the value on the stack to a string.
+     * Convert the value on the stack to the text that JavaScript uses.
      *
      * @param code        the code builder
      * @param classWriter the class writer
      * @param type        the type of the value
      */
     public static void convertToString(CodeBuilder code, ClassWriter classWriter, String type) {
+        boolean isFloatingPoint = ConstantJavaType.ABBR_FLOAT.equals(type) || ConstantJavaType.ABBR_DOUBLE.equals(type);
         String parameterType = switch (type) {
             case ConstantJavaType.ABBR_BYTE, ConstantJavaType.ABBR_SHORT -> ConstantJavaType.ABBR_INTEGER;
             case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_CHARACTER, ConstantJavaType.ABBR_INTEGER,
                     ConstantJavaType.ABBR_LONG, ConstantJavaType.ABBR_FLOAT, ConstantJavaType.ABBR_DOUBLE -> type;
             default -> ConstantJavaType.LJAVA_LANG_OBJECT;
         };
-        code.invokestatic(classWriter.getConstantPool().addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
-                ConstantJavaMethod.METHOD_VALUE_OF, "(" + parameterType + ")" + ConstantJavaType.LJAVA_LANG_STRING));
+        String descriptor = "(" + parameterType + ")" + ConstantJavaType.LJAVA_LANG_STRING;
+        // The text of these types is the same in Java
+        boolean isJavaText = !isFloatingPoint && TypeConversionUtils.isPrimitiveType(type) || switch (type) {
+            case ConstantJavaType.LJAVA_LANG_BOOLEAN, ConstantJavaType.LJAVA_LANG_CHARACTER,
+                 ConstantJavaType.LJAVA_LANG_INTEGER, ConstantJavaType.LJAVA_LANG_LONG,
+                 ConstantJavaType.LJAVA_LANG_STRING, ConstantJavaType.LJAVA_MATH_BIGINTEGER -> true;
+            default -> false;
+        };
+        code.invokestatic(isJavaText
+                ? classWriter.getConstantPool().addMethodRef(
+                ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF, descriptor)
+                : classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "toText", descriptor));
     }
 
     /**
@@ -256,61 +194,46 @@ public final class StringApiUtils {
     }
 
     /**
-     * Generate concat.
+     * Generate the concatenation of two operands. The operands of a left operand that is a concatenation, too, are
+     * appended to the same text.
      *
-     * @param sourceCode  the source code
      * @param compiler    the compiler
-     * @param code        the code
+     * @param code        the code builder
      * @param classWriter the class writer
-     * @param left        the left
-     * @param right       the right
-     * @param leftType    the left type
-     * @param rightType   the right type
+     * @param left        the left operand
+     * @param right       the right operand
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static void generateConcat(
-            String sourceCode,
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAstExpr left,
-            ISwc4jAstExpr right,
-            String leftType,
-            String rightType) throws Swc4jByteCodeCompilerException {
+            ISwc4jAstExpr right) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        // Use StringBuilder for string concatenation
-        // new StringBuilder
-        int stringBuilderClass = cp.addClass(ConstantJavaType.JAVA_LANG_STRINGBUILDER);
-        int stringBuilderInit = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V);
-        int appendString = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
-        int appendInt = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.I__LJAVA_LANG_STRINGBUILDER);
-        int appendChar = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, ConstantJavaDescriptor.C__LJAVA_LANG_STRINGBUILDER);
-        int toString = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_TO_STRING, ConstantJavaDescriptor.__LJAVA_LANG_STRING);
-
-        code.newInstance(stringBuilderClass)
+        code.newInstance(cp.addClass(ConstantJavaType.JAVA_LANG_STRINGBUILDER))
                 .dup()
-                .invokespecial(stringBuilderInit);
-
-        // Flatten the operands - if left is also a string concatenation, collect all operands
+                .invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER,
+                        ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
         List<ISwc4jAstExpr> operands = new ArrayList<>();
-        List<String> operandTypes = new ArrayList<>();
-
-        // Collect operands from left side
-        collectOperands(compiler, left, operands, operandTypes);
-
-        // Add right operand
+        collectOperands(compiler, left, operands);
         operands.add(right);
-        operandTypes.add(rightType);
-
-        // Append all operands
-        for (int i = 0; i < operands.size(); i++) {
-            ISwc4jAstExpr operand = operands.get(i);
-            compiler.getExpressionProcessor().generateValue(code, classWriter, operand, null);
-            appendOperandToStringBuilder(sourceCode, code, classWriter, operand, operandTypes.get(i), appendString, appendInt, appendChar);
+        for (ISwc4jAstExpr operand : operands) {
+            String type = compiler.getExpressionProcessor().generateValue(code, classWriter, operand, null);
+            String parameterType = switch (type) {
+                case ConstantJavaType.ABBR_BYTE, ConstantJavaType.ABBR_SHORT -> ConstantJavaType.ABBR_INTEGER;
+                case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_CHARACTER, ConstantJavaType.ABBR_INTEGER,
+                     ConstantJavaType.ABBR_LONG -> type;
+                default -> ConstantJavaType.LJAVA_LANG_STRING;
+            };
+            if (ConstantJavaType.LJAVA_LANG_STRING.equals(parameterType) && !parameterType.equals(type)) {
+                convertToString(code, classWriter, type);
+            }
+            code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER,
+                    ConstantJavaMethod.METHOD_APPEND, "(" + parameterType + ")Ljava/lang/StringBuilder;"));
         }
-
-        // Call toString()
-        code.invokevirtual(toString);
+        code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER,
+                ConstantJavaMethod.METHOD_TO_STRING, ConstantJavaDescriptor.__LJAVA_LANG_STRING));
     }
 
     private static ArrayList<String> getGroups(Matcher matcher) {
@@ -462,6 +385,20 @@ public final class StringApiUtils {
     }
 
     /**
+     * Repeat a string.
+     *
+     * @param str   the string
+     * @param count the count
+     * @return the repeated string
+     */
+    public static String repeat(String str, int count) {
+        if (count < 0) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Invalid count value: " + count));
+        }
+        return str.repeat(count);
+    }
+
+    /**
      * Replace first occurrence only (JavaScript behavior).
      * Treats search string as literal, not regex.
      *
@@ -519,7 +456,7 @@ public final class StringApiUtils {
      * @return the string with all matches replaced
      */
     public static String replaceAll(String str, String search, StringReplacer replacer) {
-        return replaceAll(str, search, index -> String.valueOf(replacer.call(search, index, str)));
+        return replaceAll(str, search, index -> ObjectApiUtils.toText(replacer.call(search, index, str)));
     }
 
     private static String replaceAll(String str, String search, IntFunction<String> replacement) {

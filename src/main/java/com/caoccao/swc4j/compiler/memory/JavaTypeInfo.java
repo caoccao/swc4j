@@ -16,10 +16,13 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.utils.ClassResolver;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,7 +49,12 @@ import java.util.Set;
  * For enums, this class stores the declared values of the enum members in the enumValues map.
  */
 public final class JavaTypeInfo {
+    /**
+     * The name of the property that stands for the index signature of an interface.
+     */
+    public static final String INDEX_PROPERTY = "[]";
     private final String alias;
+    private final List<CapturedVariable> capturedVariables = new ArrayList<>();
     private final Map<String, Object> enumValues;
     private final Map<String, FieldInfo> fields;
     private final String internalName;
@@ -56,16 +64,25 @@ public final class JavaTypeInfo {
      */
     private final Set<MethodInfo> optionalMethods = new HashSet<>();
     private final String packageName;
+    private final List<String> pendingMethods = new ArrayList<>();
+    private final Map<String, List<GenericTypeInfo.ElementType>> parentTypeArguments = new HashMap<>();
     private final List<JavaTypeInfo> parentTypeInfos;
     private final Map<String, PropertyInfo> properties = new LinkedHashMap<>();
+    private final Set<String> redeclaredFields = new HashSet<>();
+    private final Set<String> hiddenNames = new HashSet<>();
     private final JavaType type;
+    private final List<Swc4jAstTsTypeParam> typeParams = new ArrayList<>();
+    private boolean abstractClass;
     /**
      * The class resolver used for reflective lookups, replaced by the registry with one that
      * resolves through the class loader configured in the options.
      */
-    private boolean abstractClass;
     private ClassResolver classResolver;
     private boolean declaredInTypeScript;
+    /**
+     * True for the generated class of an arrow function or a function reference.
+     */
+    private boolean function;
     /**
      * False if the type can only be used in its own namespace.
      */
@@ -114,6 +131,15 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Add the name of a function or a variable that is only visible in its namespace.
+     *
+     * @param name the name
+     */
+    public void addHiddenName(String name) {
+        hiddenNames.add(name);
+    }
+
+    /**
      * Adds a method to this type.
      *
      * @param methodName the method name
@@ -152,12 +178,30 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Add the name of a field that a subclass declares again, so that the subclass can set it.
+     *
+     * @param fieldName the name in the class file
+     */
+    public void addRedeclaredField(String fieldName) {
+        redeclaredFields.add(fieldName);
+    }
+
+    /**
      * Gets the import alias for this type.
      *
      * @return the alias
      */
     public String getAlias() {
         return alias;
+    }
+
+    /**
+     * Get the variables around a class expression that the class uses. Each constructor has a parameter for each of them.
+     *
+     * @return the modifiable list of captured variables
+     */
+    public List<CapturedVariable> getCapturedVariables() {
+        return capturedVariables;
     }
 
     /**
@@ -238,12 +282,32 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Get the type arguments that the declaration passes to a superclass or an interface.
+     *
+     * @param internalName the internal name of the superclass or the interface
+     * @return the type arguments
+     */
+    public List<GenericTypeInfo.ElementType> getParentTypeArguments(String internalName) {
+        return parentTypeArguments.getOrDefault(internalName, List.of());
+    }
+
+    /**
      * Gets the list of parent type infos (from extends and implements).
      *
      * @return the list of parent type infos
      */
     public List<JavaTypeInfo> getParentTypeInfos() {
         return parentTypeInfos;
+    }
+
+    /**
+     * Get the names of the methods whose return types are being inferred. The name of an overloaded method occurs several
+     * times.
+     *
+     * @return the modifiable list of names
+     */
+    public List<String> getPendingMethods() {
+        return pendingMethods;
     }
 
     /**
@@ -272,6 +336,15 @@ public final class JavaTypeInfo {
      */
     public JavaType getType() {
         return type;
+    }
+
+    /**
+     * Get the type parameters.
+     *
+     * @return the modifiable list of type parameters
+     */
+    public List<Swc4jAstTsTypeParam> getTypeParams() {
+        return typeParams;
     }
 
     /**
@@ -376,6 +449,25 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Checks if this type is the generated class of a function.
+     *
+     * @return true if the only purpose of the type is to be called
+     */
+    public boolean isFunction() {
+        return function;
+    }
+
+    /**
+     * Is a function or a variable only visible in its namespace.
+     *
+     * @param name the name
+     * @return true : yes, false : no
+     */
+    public boolean isHiddenName(String name) {
+        return hiddenNames.contains(name);
+    }
+
+    /**
      * Check if the type is a Java class that the program imports.
      *
      * @return true if the program imports the class
@@ -401,6 +493,26 @@ public final class JavaTypeInfo {
      */
     public boolean isOptionalMethod(MethodInfo methodInfo) {
         return optionalMethods.contains(methodInfo);
+    }
+
+    /**
+     * Is the return type of a method being inferred.
+     *
+     * @param name the name of the method
+     * @return true : yes, false : no
+     */
+    public boolean isPendingMethod(String name) {
+        return pendingMethods.contains(name);
+    }
+
+    /**
+     * Does a subclass declare a field again.
+     *
+     * @param fieldName the name in the class file
+     * @return true : yes, false : no
+     */
+    public boolean isRedeclaredField(String fieldName) {
+        return redeclaredFields.contains(fieldName);
     }
 
     /**
@@ -440,11 +552,30 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Marks this type as the generated class of a function.
+     *
+     * @param function whether the type is a function
+     */
+    public void setFunction(boolean function) {
+        this.function = function;
+    }
+
+    /**
      * Set if the type is a Java class that the program imports.
      *
      * @param imported true if the program imports the class
      */
     public void setImported(boolean imported) {
         this.imported = imported;
+    }
+
+    /**
+     * Set the type arguments that the declaration passes to a superclass or an interface.
+     *
+     * @param internalName  the internal name of the superclass or the interface
+     * @param typeArguments the type arguments
+     */
+    public void setParentTypeArguments(String internalName, List<GenericTypeInfo.ElementType> typeArguments) {
+        parentTypeArguments.put(internalName, typeArguments);
     }
 }

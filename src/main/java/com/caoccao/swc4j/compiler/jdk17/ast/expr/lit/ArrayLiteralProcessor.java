@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.lit;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
@@ -26,7 +25,9 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrayStaticApiUtils;
@@ -51,6 +52,29 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
         super(compiler);
     }
 
+    private static boolean isCharacter(GenericTypeInfo.ElementType type) {
+        return ConstantJavaType.ABBR_CHARACTER.equals(TypeConversionUtils.getPrimitiveType(type.type()));
+    }
+
+    /**
+     * Get the type of a list with elements of a type. The type of integers is not known, because the list can get
+     * fractions later.
+     *
+     * @param compiler    the compiler
+     * @param elementType the type of the elements or null
+     * @return the type information or null if the type is not known
+     */
+    public static GenericTypeInfo toElementTypeInfo(ByteCodeCompiler compiler, GenericTypeInfo.ElementType elementType) {
+        if (elementType == null || elementType.type() == null || ConstantJavaType.ABBR_VOID.equals(elementType.type())
+                || ArithmeticUtils.isErased(compiler, elementType.type())) {
+            return null;
+        }
+        String primitiveType = TypeConversionUtils.getPrimitiveType(elementType.type());
+        return TypeConversionUtils.isNumericPrimitive(primitiveType) && !ArithmeticUtils.isFloatingPoint(primitiveType)
+                ? null : GenericTypeInfo.ofArray(
+                new GenericTypeInfo.ElementType(elementType.getBoxedType(), elementType.withoutLiterals()));
+    }
+
     @Override
     public void generate(
             CodeBuilder code,
@@ -61,7 +85,10 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
         GenericTypeInfo genericTypeInfo = returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo();
         List<Optional<Swc4jAstExprOrSpread>> elems = arrayLit.getElems();
         if (TypeConversionUtils.isArrayDescriptor(targetType)) {
-            generateJavaArray(code, classWriter, arrayLit, TypeConversionUtils.getArrayElementType(targetType));
+            generateJavaArray(code, classWriter, arrayLit, new GenericTypeInfo.ElementType(
+                    TypeConversionUtils.getArrayElementType(targetType),
+                    genericTypeInfo == null || genericTypeInfo.getElementType() == null
+                            ? null : genericTypeInfo.getElementType().genericTypeInfo()));
             return;
         }
         var cp = classWriter.getConstantPool();
@@ -94,7 +121,7 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
                 continue;
             } else {
                 compiler.getExpressionProcessor().generateElement(code, classWriter, elem.getExpr(),
-                        genericTypeInfo == null || genericTypeInfo.isRecord()
+                        genericTypeInfo == null || !genericTypeInfo.isArray()
                                 ? null : genericTypeInfo.getElementType(i));
             }
             code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST,
@@ -104,8 +131,9 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
     }
 
     private void generateJavaArray(
-            CodeBuilder code, ClassWriter classWriter, Swc4jAstArrayLit arrayLit, String elementType)
+            CodeBuilder code, ClassWriter classWriter, Swc4jAstArrayLit arrayLit, GenericTypeInfo.ElementType type)
             throws Swc4jByteCodeCompilerException {
+        String elementType = type.type();
         List<Optional<Swc4jAstExprOrSpread>> elems = arrayLit.getElems();
         CodeGeneratorUtils.loadInt(code, classWriter, elems.size());
         CodeGeneratorUtils.newArray(code, classWriter, elementType);
@@ -126,8 +154,44 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
             }
             code.dup();
             CodeGeneratorUtils.loadInt(code, classWriter, i);
-            compiler.getExpressionProcessor().generateValue(code, classWriter, elem.getExpr(), elementType);
+            compiler.getExpressionProcessor().generateValue(
+                    code, classWriter, elem.getExpr(), elementType, type.genericTypeInfo());
             CodeGeneratorUtils.storeArrayElement(code, elementType);
         }
+    }
+
+    /**
+     * Infer the type of the elements of a literal. The type of integers is not known, because the list can get fractions
+     * later.
+     *
+     * @param arrayLit the array literal
+     * @return the type information or null if the elements have no common type
+     */
+    public GenericTypeInfo inferTypeInfo(Swc4jAstArrayLit arrayLit) {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        GenericTypeInfo.ElementType elementType = null;
+        try {
+            for (Optional<Swc4jAstExprOrSpread> elem : arrayLit.getElems()) {
+                if (elem.isEmpty()) {
+                    continue;
+                }
+                GenericTypeInfo.ElementType type = typeResolver.inferElementType(elem.get().getExpr());
+                if (elem.get().getSpread().isPresent()) {
+                    type = IterationUtils.getSpreadType(compiler, type);
+                }
+                if (type.type() == null) {
+                    continue;
+                }
+                if (ConstantJavaType.ABBR_VOID.equals(type.type()) || ArithmeticUtils.isErased(compiler, type.type())
+                        || elementType != null && isCharacter(type) != isCharacter(elementType)) {
+                    return null;
+                }
+                elementType = typeResolver.getCommonType(elementType, type);
+            }
+        } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+            // The error is reported when the element is generated
+            return null;
+        }
+        return toElementTypeInfo(compiler, elementType);
     }
 }

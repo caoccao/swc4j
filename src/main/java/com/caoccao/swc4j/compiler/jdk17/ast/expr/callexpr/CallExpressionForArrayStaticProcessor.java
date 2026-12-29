@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdentName;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -26,8 +26,11 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.expr.lit.ArrayLiteralProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -138,6 +141,27 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
             code.invokevirtual(arrayListAdd);
             code.pop();
         }
+    }
+
+    /**
+     * Infer the types of the elements of the result.
+     *
+     * @param callExpr the call
+     * @return the type information or null if the elements are not known
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo inferTypeInfo(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+        boolean isFrom = callExpr.getCallee() instanceof Swc4jAstMemberExpr memberExpr
+                && ConstantJavaMethod.METHOD_FROM.equals(compiler.getTypeResolver().extractMemberExprPropName(memberExpr));
+        GenericTypeInfo.ElementType elementType = null;
+        for (Swc4jAstExprOrSpread arg : callExpr.getArgs()) {
+            GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(arg.getExpr());
+            if (isFrom) {
+                return ArrayLiteralProcessor.toElementTypeInfo(compiler, IterationUtils.getSpreadType(compiler, type));
+            }
+            elementType = compiler.getTypeResolver().getCommonType(elementType, type);
+        }
+        return ArrayLiteralProcessor.toElementTypeInfo(compiler, elementType);
     }
 
 }

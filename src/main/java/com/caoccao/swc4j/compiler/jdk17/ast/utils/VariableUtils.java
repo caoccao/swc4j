@@ -20,10 +20,13 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Reads and writes variables. A variable that is shared with a nested function lives in a holder, which
@@ -59,6 +62,24 @@ public final class VariableUtils {
             throw new Swc4jByteCodeCompilerException(
                     compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
         }
+    }
+
+    /**
+     * Get the type that a type guard gives to a variable. A function that captures the variable keeps the type if the
+     * variable never changes.
+     *
+     * @param compiler the compiler
+     * @param name     the name of the variable
+     * @return the type or null if there is no type guard
+     */
+    public static GenericTypeInfo.ElementType getNarrowedType(ByteCodeCompiler compiler, String name) {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        LocalVariable localVariable = context.getLocalVariableTable().getVariable(name);
+        CapturedVariable capturedVariable = localVariable == null ? context.getCapturedVariable(name) : null;
+        boolean isShared = localVariable != null ? localVariable.needsHolder()
+                : capturedVariable == null || capturedVariable.isHolder();
+        return isShared || context.getTypeNarrowing().isEmpty() ? null : context.getTypeNarrowing().getType(
+                List.of(localVariable != null ? localVariable : capturedVariable));
     }
 
     /**

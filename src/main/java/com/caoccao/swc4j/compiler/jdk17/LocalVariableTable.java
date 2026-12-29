@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 
 import java.util.*;
 
@@ -45,6 +46,7 @@ public class LocalVariableTable {
      */
     private CodeBuilder codeBuilder;
     private int nextIndex;
+    private int version;
 
     /**
      * Instantiates a new Local variable table.
@@ -91,6 +93,22 @@ public class LocalVariableTable {
     }
 
     /**
+     * Declares a variable around a class expression that is a parameter of the constructor. The array of a variable that
+     * closures share is the holder of the parameter.
+     *
+     * @param capturedVariable the captured variable
+     * @param slot             the slot of the parameter
+     */
+    public void declareCapturedVariable(CapturedVariable capturedVariable, int slot) {
+        boolean isHolder = capturedVariable.isHolder();
+        LocalVariable localVariable = new LocalVariable(capturedVariable.name(), capturedVariable.originalType(),
+                isHolder ? allocateTemporary(capturedVariable.originalType()) : slot, capturedVariable.isMutable(),
+                isHolder ? slot : -1, capturedVariable.details());
+        scopes.get(scopes.size() - 1).put(capturedVariable.name(), localVariable);
+        version++;
+    }
+
+    /**
      * Declares a variable in the current scope.
      *
      * @param declaration the declaration
@@ -108,11 +126,35 @@ public class LocalVariableTable {
             boolean mutable,
             boolean needsHolder,
             LocalVariable.Details details) {
-        int index = allocateTemporary(type);
+        return declareVariable(declaration, name, type, allocateTemporary(type), mutable, needsHolder, details);
+    }
+
+    /**
+     * Declares a variable with a slot in the current scope. The JVM passes parameters in consecutive slots, so the slots
+     * of all parameters are allocated before the first one is declared.
+     *
+     * @param declaration the declaration
+     * @param name        the name
+     * @param type        the type descriptor
+     * @param index       the slot
+     * @param mutable     true if the variable can be assigned
+     * @param needsHolder true if closures share the variable
+     * @param details     what is known beyond the type
+     * @return the variable
+     */
+    public LocalVariable declareVariable(
+            ISwc4jAst declaration,
+            String name,
+            String type,
+            int index,
+            boolean mutable,
+            boolean needsHolder,
+            LocalVariable.Details details) {
         int holderIndex = needsHolder ? allocateTemporary(ConstantJavaType.ARRAY_PREFIX + type) : -1;
         LocalVariable localVariable = new LocalVariable(name, type, index, mutable, holderIndex, details);
         scopes.get(scopes.size() - 1).put(name, localVariable);
         declaredVariables.put(declaration, localVariable);
+        version++;
         return localVariable;
     }
 
@@ -125,6 +167,7 @@ public class LocalVariableTable {
     public LocalVariable enterDeclaration(ISwc4jAst declaration) {
         LocalVariable localVariable = declaredVariables.get(declaration);
         if (localVariable != null && !isHoisted(localVariable)) {
+            version++;
             scopes.get(scopes.size() - 1).put(localVariable.name(), localVariable);
         }
         return localVariable;
@@ -136,6 +179,7 @@ public class LocalVariableTable {
      * @return the current scopes for {@link #exitFunctionScope(Scopes)}
      */
     public Scopes enterFunctionScope() {
+        version++;
         Scopes currentScopes = getScopes();
         scopes.clear();
         scopes.add(new HashMap<>());
@@ -166,7 +210,9 @@ public class LocalVariableTable {
      */
     public void exitScope() {
         if (scopes.size() > 1) {
-            closeScope(scopes.remove(scopes.size() - 1));
+            Map<String, LocalVariable> scope = scopes.remove(scopes.size() - 1);
+            version += scope.isEmpty() ? 0 : 1;
+            closeScope(scope);
         }
     }
 
@@ -246,6 +292,25 @@ public class LocalVariableTable {
     }
 
     /**
+     * Gets a variable of the current scope.
+     *
+     * @param name the name
+     * @return the variable or null if the current scope does not declare it
+     */
+    public LocalVariable getVariableInScope(String name) {
+        return scopes.get(scopes.size() - 1).get(name);
+    }
+
+    /**
+     * Get a number that changes with the visible variables.
+     *
+     * @return the version
+     */
+    public int getVersion() {
+        return version;
+    }
+
+    /**
      * Declare a variable of the current scope for the whole function, as var does.
      *
      * @param localVariable the variable
@@ -256,6 +321,7 @@ public class LocalVariableTable {
             scopes.get(scopes.size() - 1).remove(localVariable.name());
         }
         hoistedVariables.add(localVariable);
+        version++;
     }
 
     /**
@@ -292,6 +358,7 @@ public class LocalVariableTable {
         parameterSlots.clear();
         scopes.add(new HashMap<>());
         nextIndex = isStatic ? 0 : 1;
+        version++;
     }
 
     /**
@@ -318,6 +385,7 @@ public class LocalVariableTable {
     public void setScopes(Scopes newScopes) {
         scopes.clear();
         scopes.addAll(newScopes.scopes);
+        version++;
     }
 
     /**

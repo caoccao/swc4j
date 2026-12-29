@@ -296,27 +296,14 @@ public final class ArrayApiUtils {
     }
 
     /**
-     * Join double array elements into a string with the specified separator.
-     * JavaScript equivalent: arr.join(separator)
+     * Joins all elements of a double array into a string with the specified separator.
      *
      * @param array     the double array to join
-     * @param separator the separator string (default is "," if null)
+     * @param separator the separator string (null defaults to ",")
      * @return the joined string
      */
     public static String join(double[] array, String separator) {
-        if (array == null || array.length == 0) {
-            return "";
-        }
-
-        String sep = (separator != null) ? separator : ",";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < array.length; i++) {
-            if (i > 0) {
-                sb.append(sep);
-            }
-            sb.append(array[i]);
-        }
-        return sb.toString();
+        return array == null ? "" : ObjectApiUtils.toText(array, separator == null ? "," : separator);
     }
 
     /**
@@ -344,30 +331,14 @@ public final class ArrayApiUtils {
     }
 
     /**
-     * Join Object array elements into a string with the specified separator.
-     * JavaScript equivalent: arr.join(separator)
+     * Joins all elements of an Object array into a string with the specified separator.
      *
      * @param array     the Object array to join
-     * @param separator the separator string (default is "," if null)
-     * @return the joined string
+     * @param separator the separator string (null defaults to ",")
+     * @return the joined string, in which null is empty
      */
     public static String join(Object[] array, String separator) {
-        if (array == null || array.length == 0) {
-            return "";
-        }
-
-        String sep = (separator != null) ? separator : ",";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < array.length; i++) {
-            if (i > 0) {
-                sb.append(sep);
-            }
-            // JavaScript renders null and undefined as an empty string
-            if (array[i] != null) {
-                sb.append(array[i]);
-            }
-        }
-        return sb.toString();
+        return array == null ? "" : ObjectApiUtils.toText(array, separator == null ? "," : separator);
     }
 
     /**
@@ -594,7 +565,7 @@ public final class ArrayApiUtils {
                 if (o1 == null) return -1;
                 if (o2 == null) return 1;
                 // Convert to strings and compare (JavaScript behavior)
-                return o1.toString().compareTo(o2.toString());
+                return ObjectApiUtils.toText(o1).compareTo(ObjectApiUtils.toText(o2));
             });
         }
         return array;

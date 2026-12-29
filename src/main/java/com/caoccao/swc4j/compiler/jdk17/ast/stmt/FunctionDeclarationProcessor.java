@@ -39,7 +39,11 @@ import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Processes the functions and the variables that are declared outside of classes. Each namespace gets one class for
@@ -80,6 +84,15 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             }
         }
         var javaTypeRegistry = compiler.getMemory().getScopedJavaTypeRegistry();
+        Map<String, Set<String>> hiddenNames = new HashMap<>();
+        for (DeclarationCollector.Declaration declaration : declarations) {
+            Set<String> names = hiddenNames.computeIfAbsent(declaration.packageName(), key -> new HashSet<>());
+            if (!declaration.isExported() && declaration.decl() instanceof Swc4jAstFnDecl fnDecl) {
+                names.add(fnDecl.getIdent().getSym());
+            } else if (!declaration.isExported() && declaration.decl() instanceof Swc4jAstVarDecl varDecl) {
+                varDecl.getDecls().forEach(declarator -> names.add(getName(declarator)));
+            }
+        }
         for (String packageName : registry.getPackages()) {
             String className = "$";
             for (int i = 1; javaTypeRegistry.resolveByInternalName(getInternalName(packageName, className)) != null; i++) {
@@ -88,6 +101,7 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             registry.setDummyClassName(packageName, className);
             JavaTypeInfo typeInfo = new JavaTypeInfo(className, packageName, getInternalName(packageName, className));
             typeInfo.setDeclaredInTypeScript(true);
+            hiddenNames.getOrDefault(packageName, Set.of()).forEach(typeInfo::addHiddenName);
             javaTypeRegistry.registerClass(typeInfo.getInternalName().replace('/', '.'), typeInfo);
             for (Swc4jAstVarDecl varDecl : registry.getVariables(packageName)) {
                 for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
@@ -181,13 +195,6 @@ public final class FunctionDeclarationProcessor extends BaseAstProcessor<Swc4jAs
             for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
                 String name = getName(declarator);
                 FieldInfo fieldInfo = typeInfo.getField(name);
-                if (fieldInfo.descriptor() == null) {
-                    // This reports why the type could not be collected
-                    compiler.getTypeResolver().extractType(
-                            (Swc4jAstBindingIdent) declarator.getName(), declarator.getInit());
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(), declarator,
-                            "The type of the variable " + name + " cannot be inferred. Add a type annotation");
-                }
                 classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
                         name, fieldInfo.descriptor());
                 if (declarator.getInit().isPresent()) {

@@ -33,6 +33,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.memory.CleanupScope;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -102,6 +103,8 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
             context.pushCleanupScope(catchScope);
         }
         compiler.getStatementProcessor().generate(code, classWriter, tryStmt.getBlock(), returnTypeInfo);
+        // The other clauses run after some of the assignments
+        TypeGuardUtils.exitStatement(compiler, tryStmt.getBlock());
         int tryEndPc = code.getCurrentOffset();
         if (catchScope != null) {
             context.popCleanupScope();
@@ -134,7 +137,7 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
             code.beginHandler(ConstantJavaType.LJAVA_LANG_THROWABLE);
             int exceptionSlot = context.getLocalVariableTable().allocateTemporary(ConstantJavaType.LJAVA_LANG_THROWABLE);
             code.astore(exceptionSlot);
-            compiler.getStatementProcessor().generate(code, classWriter, finallyBlock.get(), returnTypeInfo);
+            CleanupUtils.generateFinallyBlock(compiler, code, classWriter, finallyBlock.get(), returnTypeInfo);
             if (code.isReachable()) {
                 code.aload(exceptionSlot);
                 code.athrow();
@@ -175,6 +178,7 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
                     new GenericTypeInfo.ElementType(catchType, null), Swc4jAstVarDeclKind.Let);
         }
         compiler.getStatementProcessor().generate(code, classWriter, catchClause.getBody(), returnTypeInfo);
+        TypeGuardUtils.exitStatement(compiler, catchClause.getBody());
         localVariableTable.exitScope();
         return catchType;
     }
@@ -190,7 +194,7 @@ public final class TryStatementProcessor extends BaseAstProcessor<Swc4jAstTryStm
             List<Integer> endBranches) throws Swc4jByteCodeCompilerException {
         if (code.isReachable()) {
             if (finallyBlock.isPresent()) {
-                compiler.getStatementProcessor().generate(code, classWriter, finallyBlock.get(), returnTypeInfo);
+                CleanupUtils.generateFinallyBlock(compiler, code, classWriter, finallyBlock.get(), returnTypeInfo);
             }
             endBranches.addAll(CodeGeneratorUtils.generateGoto(code));
         }

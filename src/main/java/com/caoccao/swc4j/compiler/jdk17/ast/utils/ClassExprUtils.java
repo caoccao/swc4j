@@ -14,17 +14,20 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.ClassCollector;
+import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -50,6 +53,9 @@ public final class ClassExprUtils {
         if (classExprInfo.isGenerated()) {
             return typeInfo;
         }
+        // The analysis does not know which variables are shared with closures
+        typeInfo.getCapturedVariables().clear();
+        typeInfo.getCapturedVariables().addAll(findCapturedVariables(compiler, classExpr));
         compiler.getMemory().getClassExprInfos().put(classExpr, new ClassExprInfo(typeInfo, true));
         String localName = classExpr.getIdent().map(Swc4jAstIdent::getSym).orElse(null);
         var registry = compiler.getMemory().getScopedJavaTypeRegistry();
@@ -68,6 +74,22 @@ public final class ClassExprUtils {
             compiler.getMemory().popCompilationContext();
         }
         return typeInfo;
+    }
+
+    /**
+     * Find the variables around a class expression that its members use.
+     */
+    private static List<CapturedVariable> findCapturedVariables(ByteCodeCompiler compiler, Swc4jAstClassExpr classExpr) {
+        List<CapturedVariable> capturedVariables = new ArrayList<>();
+        for (String name : BindingAnalyzer.findFreeNames(List.of(), classExpr)) {
+            CapturedVariable capturedVariable = VariableUtils.resolveCapture(compiler, null, null, name);
+            if (capturedVariable != null && !"this".equals(name)) {
+                capturedVariables.add(new CapturedVariable(name, "captured$" + name, capturedVariable.type(),
+                        capturedVariable.isHolder(), capturedVariable.originalType(), capturedVariable.isMutable(),
+                        capturedVariable.details()));
+            }
+        }
+        return capturedVariables;
     }
 
     /**
@@ -90,8 +112,8 @@ public final class ClassExprUtils {
             // The name in the source code only helps to read a stack trace
             String internalName =
                     compiler.getMemory().getUniqueClassName(prefix) + (localName == null ? "" : "$" + localName);
-            classExprInfo = new ClassExprInfo(new ClassCollector(compiler).registerClassExpr(
-                    classExpr.getClazz(), localName, currentPackage, internalName), false);
+            classExprInfo = new ClassExprInfo(new ClassCollector(compiler).registerClassExpr(classExpr.getClazz(),
+                    localName, currentPackage, internalName, findCapturedVariables(compiler, classExpr)), false);
             classExprInfos.put(classExpr, classExprInfo);
         }
         return classExprInfo.typeInfo();

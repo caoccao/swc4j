@@ -25,6 +25,8 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,18 @@ import java.util.stream.IntStream;
  * Tests for the class files: frames, initializers and limits in compiled programs.
  */
 public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
+    private static String repeat(String prefix, String middle, String suffix, int count) {
+        return prefix.repeat(count) + middle + suffix.repeat(count);
+    }
+
+    /**
+     * Compile a program whose costs must not grow exponentially.
+     */
+    private void compileInTime(JdkVersion jdkVersion, String program) {
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                Duration.ofSeconds(10), () -> compile(jdkVersion, program, false));
+    }
+
     /**
      * Get the table of the local variables of a method from the disassembler.
      */
@@ -147,6 +161,47 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                     return this.x + a
                   }
                 }""", "A", "f").stream().map(row -> row[2] + row[3])).containsExactlyInAnyOrder("0this", "1a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDeeplyNestedCode(JdkVersion jdkVersion) {
+        StringBuilder tupleTypes = new StringBuilder("type T0 = int;\n");
+        StringBuilder unionTypes = new StringBuilder("type T0 = int;\n");
+        StringBuilder variables = new StringBuilder("let v0 = 0;\n");
+        StringBuilder assignments = new StringBuilder();
+        for (int i = 1; i <= 200; i++) {
+            tupleTypes.append("type T%d = [T%d, T%d];\n".formatted(i, i - 1, i - 1));
+            unionTypes.append("type T%d = T%d | T%d | String;\n".formatted(i, i - 1, i - 1));
+            variables.append("let v%d = 0;\n".formatted(i));
+            assignments.append("v%d = v%d;\n".formatted(i - 1, i));
+        }
+        String function = """
+                export function f(): Object {
+                  const a = [0];
+                  let x = 0;
+                  %s;
+                  return x
+                }""";
+        List<String> programs = List.of(
+                function.formatted(repeat("a[", "0", "]", 40) + " = 1"),
+                function.formatted(repeat("a[", "0", "]", 40) + " += 1"),
+                function.formatted(repeat("a[", "0", "]++", 40)),
+                tupleTypes + function.formatted("const g = (t: T200): int => 1"),
+                unionTypes + function.formatted("const g = (t: T200): int => 1"),
+                function.formatted(variables + assignments.toString().repeat(2) + "v200 = 1.5; x = v0"),
+                // A function needs one class for all copies of the blocks
+                function.formatted(repeat("try { x = 1 } finally { const h = () => {", "x = 2", "}; h() }", 14)));
+        for (String program : programs) {
+            Assertions.assertThatCode(() -> compileInTime(jdkVersion, program)).as(program).doesNotThrowAnyException();
+        }
+        // Each level doubles the size of the code
+        for (int depth : new int[]{16, 60}) {
+            String program = function.formatted(repeat("try { x = 1 } finally {", "x = 2", "}", depth));
+            Assertions.assertThatThrownBy(() -> compileInTime(jdkVersion, program))
+                    .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                    .hasStackTraceContaining("each exit from a 'try' statement has a copy of the 'finally' block");
+        }
     }
 
     @ParameterizedTest
@@ -354,6 +409,101 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMessagesWithoutInternalNames(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                import {AutoCloseable} from 'java.lang';
+                let s = "";
+                class R implements AutoCloseable {
+                  close(): void {
+                    s += "0"
+                  }
+                }
+                export function f(): string {
+                  for (using r of [new R()]) {}
+                  return s
+                }""", "A using declaration is not supported as a loop variable");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  function g(x: int): int {
+                    return x+1
+                  }
+                  return g(2)
+                }""", "Functions inside of functions are not supported");
+        assertNotCompilable(jdkVersion, """
+                function g(x: number) {
+                  return "i"
+                }
+                function g(x: double) {
+                  return "d"
+                }
+                export function f(): Object {
+                  return g(1)
+                }""", "Failed to generate method 'g': Duplicate method g(double): String in class $");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(x: number) {
+                    return "i"
+                  }
+                  g(x: double) {
+                    return "d"
+                  }
+                }
+                export function f(): Object {
+                  return new A().g(1)
+                }""", "Failed to generate method 'g': Duplicate method g(double): String in class A");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  constructor(x: number) {}
+                  constructor(x: double) {}
+                }
+                export function f(): Object {
+                  return new A(1)
+                }""", "Failed to generate method '<init>': Duplicate method <init>(double): void in class A");
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  return -"a"
+                }""", "Unary - is not supported for type: String");
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  return "a"()
+                }""", "Call expression not yet supported: the type of the callee is String");
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  const s = "a";
+                  return s?.foo
+                }""", "Cannot resolve member 'foo' on type String");
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  name: string
+                }
+                class A implements I {}
+                export function f(): Object {
+                  return 1
+                }""", "Class A is not abstract and does not implement getName(): String of I");
+        assertNotCompilable(jdkVersion, """
+                import {Comparator} from 'java.util';
+                class A implements Comparator<int> {}
+                export function f(): Object {
+                  return 1
+                }""", "Class A is not abstract and does not implement compare(Object, Object): int of java.util.Comparator");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(x: int) {}
+                }
+                export function f(): Object {
+                  return new A().g("a", [1], {}, null, undefined, (x) => x)
+                }""", "Method not found: A.g with argument types [String, ArrayList, LinkedHashMap, null, undefined, function]");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  constructor(x: int) {}
+                }
+                export function f(): Object {
+                  return new A("a", [1], {})
+                }""", "Constructor not found: A with argument types [String, ArrayList, LinkedHashMap]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testParameterSlots(JdkVersion jdkVersion) throws Exception {
         for (int count : new int[]{127, 128}) {
             String params = IntStream.range(0, count).mapToObj("v%d: long"::formatted).collect(Collectors.joining(", "));
@@ -367,6 +517,52 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
             } else {
                 assertNotCompilable(jdkVersion, function);
                 assertNotCompilable(jdkVersion, method);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testReusedCompiler(JdkVersion jdkVersion) throws Exception {
+        List<String> programs = List.of("""
+                class A {
+                  s: string = "a";
+                  n = this.s.length
+                }
+                export function f(): Object {
+                  return new A().n+1
+                }""", """
+                class A {
+                  k: int = 1;
+                  g = (x: int) => x+this.k
+                }
+                export function f(): Object {
+                  return new A().g(3)
+                }""", """
+                let sum = 0;
+                export function f(): Object {
+                  sum += 1.5;
+                  return sum
+                }""", """
+                export function f(): Object {
+                  const e = unknown;
+                  return e
+                }""");
+        List<Object> results = Arrays.asList(2, 4, 1.5D, null);
+        ByteCodeCompiler byteCodeCompiler = ByteCodeCompiler.of(
+                ByteCodeCompilerOptions.builder().jdkVersion(jdkVersion).build());
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < programs.size(); j++) {
+                String program = programs.get(j);
+                if (results.get(j) == null) {
+                    // An error does not change how the next program is compiled
+                    Assertions.assertThatThrownBy(() -> byteCodeCompiler.compile(program))
+                            .isInstanceOf(Swc4jByteCodeCompilerException.class)
+                            .hasMessageContaining("Unresolved identifier: unknown");
+                } else {
+                    Assertions.assertThat(byteCodeCompiler.compile(program).getClass("$").getMethod("f").invoke(null))
+                            .as(program).isEqualTo(results.get(j));
+                }
             }
         }
     }

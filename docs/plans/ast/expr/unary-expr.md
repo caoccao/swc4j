@@ -182,7 +182,7 @@ const b: boolean = false
 **Current Implementation Status:** ✅ Implemented
 - ✅ ArrayList element removal: `delete arr[index]`
 - ✅ Map entry removal: `delete map[key]` (Map/HashMap/LinkedHashMap)
-- ❌ Object property deletion: `delete obj.prop` (not supported in Java)
+- ✅ Object property deletion: `delete obj.prop` for objects without a class, maps and values of an unknown type. The field of a class instance cannot be deleted
 - ❌ Array element deletion (Java arrays): throws error (correct)
 
 **JavaScript Behavior:**

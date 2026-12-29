@@ -16,6 +16,8 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstTryStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -81,8 +83,7 @@ public final class CleanupUtils {
                 if (cleanupScope.getResourceSlot() != null) {
                     UsingResourceUtils.generateInlineClose(code, classWriter, cleanupScope.getResourceSlot());
                 } else if (cleanupScope.getFinallyBlock() != null) {
-                    compiler.getStatementProcessor().generate(
-                            code, classWriter, cleanupScope.getFinallyBlock(), returnTypeInfo);
+                    generateFinallyBlock(compiler, code, classWriter, cleanupScope.getFinallyBlock(), returnTypeInfo);
                 }
             });
         }
@@ -91,6 +92,41 @@ public final class CleanupUtils {
         }
         for (CleanupScope cleanupScope : leftScopes) {
             cleanupScope.closeGap(code.getCurrentOffset());
+        }
+    }
+
+    /**
+     * Generate a copy of a finally block. Each exit from the protected region has its own copy, so the size of nested
+     * blocks grows exponentially. This is an error before the copies use up the memory.
+     *
+     * @param compiler       the compiler
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param finallyBlock   the finally block
+     * @param returnTypeInfo the return type of the function
+     * @throws Swc4jByteCodeCompilerException if the block cannot be generated
+     */
+    public static void generateFinallyBlock(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstBlockStmt finallyBlock,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        TypeGuardUtils.enterBlock(compiler);
+        if (finallyBlock.getParent() instanceof Swc4jAstTryStmt tryStmt) {
+            // The block runs after some of the assignments in the other clauses
+            TypeGuardUtils.exitStatement(compiler, tryStmt.getBlock());
+            if (tryStmt.getHandler().isPresent()) {
+                TypeGuardUtils.exitStatement(compiler, tryStmt.getHandler().get().getBody());
+            }
+        }
+        compiler.getStatementProcessor().generate(code, classWriter, finallyBlock, returnTypeInfo);
+        TypeGuardUtils.exit(compiler);
+        // The final code can be smaller, because it has no instructions that are never executed
+        if (code.getCurrentOffset() > 2 * ClassWriter.MAX_CODE_LENGTH) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(),
+                    finallyBlock, "The code of the function has more than " + ClassWriter.MAX_CODE_LENGTH
+                    + " bytes, because each exit from a 'try' statement has a copy of the 'finally' block");
         }
     }
 }

@@ -29,6 +29,8 @@ public class JsError extends Exception {
      * The constant NAME - JavaScript error type name.
      */
     public static final String NAME = "Error";
+    private String assignedMessage;
+    private String assignedName;
 
     /**
      * Instantiates a new Js error.
@@ -71,7 +73,22 @@ public class JsError extends Exception {
     }
 
     /**
-     * Gets the name of this error type.
+     * Gets the name of an error of this type whose name was not changed.
+     *
+     * @return the name
+     * @since 3.0.0
+     */
+    protected String getDefaultName() {
+        return NAME;
+    }
+
+    @Override
+    public String getMessage() {
+        return assignedMessage == null ? super.getMessage() : assignedMessage;
+    }
+
+    /**
+     * Gets the name of this error.
      * <p>
      * Corresponds to JavaScript's {@code Error.prototype.name}.
      *
@@ -79,6 +96,39 @@ public class JsError extends Exception {
      * @since 1.4.0
      */
     public String getName() {
-        return "Error";
+        return assignedName == null ? getDefaultName() : assignedName;
+    }
+
+    /**
+     * Sets the message, as an assignment to the property {@code message} does.
+     *
+     * @param message the message
+     * @since 3.0.0
+     */
+    public void setMessage(String message) {
+        assignedMessage = message;
+    }
+
+    /**
+     * Sets the name, as an assignment to the property {@code name} does.
+     *
+     * @param name the name
+     * @since 3.0.0
+     */
+    public void setName(String name) {
+        assignedName = name;
+    }
+
+    /**
+     * Gets the text of the error, which is {@code name: message}, or only one of them if the other one is empty.
+     *
+     * @return the text
+     */
+    @Override
+    public String toString() {
+        String name = getName();
+        String message = getMessage();
+        return message == null || message.isEmpty() ? String.valueOf(name)
+                : name == null || name.isEmpty() ? message : name + ": " + message;
     }
 }

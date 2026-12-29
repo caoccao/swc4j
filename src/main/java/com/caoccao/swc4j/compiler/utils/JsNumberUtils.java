@@ -80,4 +80,15 @@ public final class JsNumberUtils {
         }
         return toExponentString(value);
     }
+
+    /**
+     * Convert a number of the type float to the shortest text that JavaScript would use for it.
+     *
+     * @param value the number
+     * @return the text
+     */
+    public static String toString(float value) {
+        return Float.isNaN(value) || Float.isInfinite(value)
+                ? toString((double) value) : toString(Double.parseDouble(Float.toString(value)));
+    }
 }

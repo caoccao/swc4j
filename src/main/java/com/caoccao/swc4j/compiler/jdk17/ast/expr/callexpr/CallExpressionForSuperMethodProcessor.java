@@ -22,6 +22,7 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -31,11 +32,13 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MemberAccessorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Generates bytecode for super.method() calls.
@@ -104,25 +107,64 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
         if (!methodInfo.isStatic()) {
             ThisUtils.loadThis(compiler, code, classWriter, callExpr);
         }
-        CallUtils.generateArguments(compiler, code, classWriter, args, methodInfo);
+        Map<Object, GenericTypeInfo.ElementType> typeArguments = getTypeArguments(callExpr, method, args);
+        MemberResolver.ResolvedMethod invokedMethod = CallUtils.generateArguments(
+                compiler, code, classWriter, args, getFullMethod(method), typeArguments, true);
         LineNumberUtils.setLineNumber(compiler, code, callExpr);
-        MemberAccessorUtils.generateSuperCall(compiler, code, classWriter, callExpr, method);
+        MemberAccessorUtils.generateSuperCall(compiler, code, classWriter, callExpr, invokedMethod);
+        String declaredType = CallUtils.getReturnType(method, typeArguments).type();
+        if (!declaredType.equals(methodInfo.returnType())) {
+            ValueConversionUtils.convertElement(
+                    compiler, code, classWriter, callExpr, methodInfo.returnType(), declaredType);
+        }
         if (methodInfo.signature().isReturningThis()) {
             code.checkcast(classWriter.getConstantPool().addClass(context.getLexicalClassInternalName()));
         }
     }
 
     /**
-     * Get the return type of the method. A method that returns {@code this} returns the current object.
+     * Get the method that an overload for omitted arguments stands for. The overload would call an override instead.
+     *
+     * @param method the method that the arguments select
+     * @return the method with all parameters
+     */
+    private MemberResolver.ResolvedMethod getFullMethod(MemberResolver.ResolvedMethod method) {
+        MethodInfo methodInfo = method.methodInfo();
+        if (!methodInfo.isDefaultOverload() || methodInfo.isStatic()) {
+            return method;
+        }
+        for (MemberResolver.ResolvedMethod fullMethod : compiler.getMemberResolver()
+                .getMethodsByJvmName(method.owner(), methodInfo.methodName())) {
+            MethodInfo fullMethodInfo = fullMethod.methodInfo();
+            if (fullMethodInfo.descriptor().equals(methodInfo.signature().fullDescriptor())) {
+                return new MemberResolver.ResolvedMethod(method.owner(), fullMethodInfo, method.isInterface());
+            }
+        }
+        return method;
+    }
+
+    private Map<Object, GenericTypeInfo.ElementType> getTypeArguments(
+            Swc4jAstCallExpr callExpr, MemberResolver.ResolvedMethod method, List<Argument> args)
+            throws Swc4jByteCodeCompilerException {
+        return CallUtils.getTypeArguments(compiler, new GenericTypeInfo.ElementType("L" + compiler.getMemory()
+                        .getCompilationContext().getLexicalClassInternalName() + ";", null), method,
+                callExpr.getTypeArgs(), args);
+    }
+
+    /**
+     * Infer the type of a call of a method of the superclass.
      *
      * @param callExpr the call
-     * @return the type descriptor
-     * @throws Swc4jByteCodeCompilerException if no method matches
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String inferType(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        MethodInfo methodInfo = findMethod(callExpr,
-                CallUtils.inferArguments(compiler, callExpr.getArgs(), "super method calls")).methodInfo();
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstCallExpr callExpr)
+            throws Swc4jByteCodeCompilerException {
+        List<Argument> args = CallUtils.inferArguments(compiler, callExpr.getArgs(), "super method calls");
+        MemberResolver.ResolvedMethod method = findMethod(callExpr, args);
+        MethodInfo methodInfo = method.methodInfo();
         return methodInfo.signature().isReturningThis() && !methodInfo.isStatic()
-                ? ThisUtils.getThisType(compiler) : methodInfo.returnType();
+                ? new GenericTypeInfo.ElementType(ThisUtils.getThisType(compiler), null)
+                : CallUtils.getReturnType(method, getTypeArguments(callExpr, method, args));
     }
 }

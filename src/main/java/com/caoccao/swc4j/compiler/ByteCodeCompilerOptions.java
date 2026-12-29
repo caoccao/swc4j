@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TemplateStringsArray;
 import com.caoccao.swc4j.compiler.utils.json.JsonProvider;
 import com.caoccao.swc4j.exceptions.*;
 
@@ -94,6 +95,7 @@ public record ByteCodeCompilerOptions(
                 JsEvalError.NAME, JsEvalError.class.getName(),
                 JsAggregateError.NAME, JsAggregateError.class.getName()
         ));
+        DEFAULT_TYPE_ALIAS_MAP.put(TemplateStringsArray.class.getSimpleName(), TemplateStringsArray.class.getName());
     }
 
     /**

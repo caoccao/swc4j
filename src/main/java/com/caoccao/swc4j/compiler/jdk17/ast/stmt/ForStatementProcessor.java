@@ -95,6 +95,7 @@ public final class ForStatementProcessor extends BaseAstProcessor<Swc4jAstForStm
                 classWriter,
                 labelNames,
                 forStmt.getBody(),
+                forStmt.getTest().orElse(null),
                 returnTypeInfo,
                 () -> {
                     if (forStmt.getTest().isPresent()) {

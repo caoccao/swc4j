@@ -38,6 +38,8 @@ import java.util.List;
  * Processes call expressions for JSON static methods (JSON.stringify, JSON.parse).
  */
 public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor<Swc4jAstCallExpr> {
+    private static final String JSON_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/JsonApiUtils";
+
     /**
      * Constructs a processor with the specified compiler.
      *
@@ -106,7 +108,7 @@ public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor
         }
         discardArguments(code, classWriter, callExpr, 1);
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
-                ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_UTILS_JSON_JSON_UTILS,
+                JSON_API_UTILS,
                 ConstantJavaMethod.METHOD_PARSE,
                 ConstantJavaDescriptor.LJAVA_LANG_STRING__LJAVA_LANG_OBJECT));
     }
@@ -143,7 +145,7 @@ public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor
             discardArguments(code, classWriter, callExpr, 3);
         }
         code.invokestatic(cp.addMethodRef(
-                ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_UTILS_JSON_JSON_UTILS,
+                JSON_API_UTILS,
                 ConstantJavaMethod.METHOD_STRINGIFY, descriptor));
     }
 }

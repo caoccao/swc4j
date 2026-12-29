@@ -96,6 +96,11 @@ public class JsAggregateError extends JsError {
         this.errors = new ArrayList<>();
     }
 
+    @Override
+    protected String getDefaultName() {
+        return NAME;
+    }
+
     /**
      * Gets the list of errors wrapped by this aggregate error.
      * <p>
@@ -106,10 +111,5 @@ public class JsAggregateError extends JsError {
      */
     public List<Throwable> getErrors() {
         return Collections.unmodifiableList(errors);
-    }
-
-    @Override
-    public String getName() {
-        return "AggregateError";
     }
 }

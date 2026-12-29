@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 
 import java.util.List;
@@ -88,6 +88,15 @@ public record MethodInfo(
     }
 
     /**
+     * Get the type of the result.
+     *
+     * @return the type
+     */
+    public GenericTypeInfo.ElementType getReturnElementType() {
+        return new GenericTypeInfo.ElementType(returnType, signature.returnTypeInfo());
+    }
+
+    /**
      * Check if the method only passes the default values of its missing parameters to another one.
      *
      * @return true if the compiler adds the method for parameters that a caller can omit
@@ -105,17 +114,21 @@ public record MethodInfo(
      * @param returnTypeInfo    the declared content of the returned collection or null
      * @param parameterTypeInfo the declared content of each parameter that is a collection, null for the others
      * @param defaultParameters the indexes of the parameters that have a default value
+     * @param typeParams        the type parameters of the method
+     * @param typeGuard         the type that the result true gives to a parameter or null
      */
     public record Signature(
             String fullDescriptor,
             boolean isReturningThis,
             GenericTypeInfo returnTypeInfo,
             List<GenericTypeInfo> parameterTypeInfo,
-            Set<Integer> defaultParameters) {
+            Set<Integer> defaultParameters,
+            List<Swc4jAstTsTypeParam> typeParams,
+            TypeGuard typeGuard) {
         /**
          * The signature of a method that declares nothing beyond the descriptor.
          */
-        public static final Signature EMPTY = new Signature(null, false, null, List.of(), Set.of());
+        public static final Signature EMPTY = new Signature(null, false, null, List.of(), Set.of(), List.of(), null);
 
         /**
          * Get the declared content of a parameter.
@@ -126,5 +139,26 @@ public record MethodInfo(
         public GenericTypeInfo getParameterTypeInfo(int index) {
             return index < parameterTypeInfo.size() ? parameterTypeInfo.get(index) : null;
         }
+
+        /**
+         * Can an argument that is undefined select the default value of a parameter although later arguments have
+         * values.
+         *
+         * @return true : yes, false : no
+         */
+        public boolean hasInnerDefaultParameter() {
+            return fullDescriptor == null
+                    && defaultParameters.stream().anyMatch(index -> index < parameterTypeInfo.size() - 1);
+        }
+    }
+
+    /**
+     * The type that a function such as {@code (x: S): x is A} gives to its argument.
+     *
+     * @param index       the index of the parameter
+     * @param elementType the type, or null if the function asserts that the argument is true
+     * @param isAsserted  true if the function only returns if the argument has the type
+     */
+    public record TypeGuard(int index, GenericTypeInfo.ElementType elementType, boolean isAsserted) {
     }
 }

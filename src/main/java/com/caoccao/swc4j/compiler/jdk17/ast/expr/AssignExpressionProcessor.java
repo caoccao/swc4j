@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 import com.caoccao.swc4j.ast.enums.Swc4jAstAssignOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
@@ -30,6 +31,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
@@ -104,13 +106,14 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             generatePattern(code, classWriter, assignExpr, (ISwc4jAstPat) left, hasValue);
             return;
         }
-        ValueLocation location = ValueLocation.of(compiler, left);
+        ValueLocation location = ValueLocation.ofTarget(compiler, left);
         if (location == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), assignExpr, left instanceof Swc4jAstBindingIdent bindingIdent
                     ? "Undefined variable: " + bindingIdent.getId().getSym()
                     : "Cannot resolve the target of the assignment: " + AstUtils.getSourceText(compiler, left));
         }
         location.checkAssignable();
+        widenVariable(assignExpr, location);
         location.generateReceiver(code, classWriter);
         location.generateKey(code, classWriter);
         switch (assignExpr.getOp()) {
@@ -234,24 +237,26 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
     }
 
     /**
-     * Infer the type of an assignment expression.
+     * Infer the type of an assignment.
      *
-     * @param assignExpr the assign expression AST node
-     * @return the type descriptor
-     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
+     * @param assignExpr the assignment
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String inferType(Swc4jAstAssignExpr assignExpr) throws Swc4jByteCodeCompilerException {
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstAssignExpr assignExpr)
+            throws Swc4jByteCodeCompilerException {
+        TypeResolver typeResolver = compiler.getTypeResolver();
         if (assignExpr.getLeft() instanceof Swc4jAstArrayPat || assignExpr.getLeft() instanceof Swc4jAstObjectPat) {
-            // The value of a pattern assignment is the right side
-            return compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight());
+            return typeResolver.inferElementType(assignExpr.getRight());
         }
-        ValueLocation location = ValueLocation.of(compiler, assignExpr.getLeft());
+        ValueLocation location = ValueLocation.ofTarget(compiler, assignExpr.getLeft());
         if (location == null) {
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
+            return GenericTypeInfo.ElementType.OBJECT;
         }
-        // The assigned value of an element with an unknown type is known
+        // An erased location keeps the assigned object, whose type the expression knows
         return location.isErased() && assignExpr.getOp() == Swc4jAstAssignOp.Assign
-                ? compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight()) : location.getType();
+                ? typeResolver.inferElementType(assignExpr.getRight())
+                : new GenericTypeInfo.ElementType(location.getType(), location.getGenericTypeInfo());
     }
 
     private boolean isBooleanOperation(Swc4jAstAssignExpr assignExpr, Swc4jAstBinaryOp op, String type)
@@ -261,5 +266,29 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
                 && rightType != null
                 && ConstantJavaType.ABBR_BOOLEAN.equals(TypeConversionUtils.getPrimitiveType(type))
                 && ConstantJavaType.ABBR_BOOLEAN.equals(TypeConversionUtils.getPrimitiveType(rightType));
+    }
+
+    /**
+     * A variable whose type was inferred adapts to the type of the value.
+     */
+    private void widenVariable(Swc4jAstAssignExpr assignExpr, ValueLocation location)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAst declaration = location.getInferredDeclaration();
+        if (declaration == null) {
+            return;
+        }
+        String type = location.getType();
+        String valueType = compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight());
+        switch (assignExpr.getOp()) {
+            case Assign, AndAssign, OrAssign, NullishAssign -> {
+            }
+            default -> valueType = valueType == null ? null : ArithmeticUtils.getResultType(
+                    compiler, getBinaryOp(assignExpr.getOp()), type, valueType);
+        }
+        if (assignExpr.getOp() == Swc4jAstAssignOp.Assign || assignExpr.getOp() == Swc4jAstAssignOp.AddAssign
+                || assignExpr.getOp() == Swc4jAstAssignOp.SubAssign || assignExpr.getOp() == Swc4jAstAssignOp.MulAssign) {
+            compiler.getTypeResolver().addInferredSources(assignExpr.getRight(), declaration, type);
+        }
+        compiler.getMemory().getInferredTypes().widen(declaration, type, valueType);
     }
 }

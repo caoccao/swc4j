@@ -17,6 +17,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 
@@ -56,11 +57,12 @@ public record LocalVariable(
      *
      * @param genericTypeInfo the declared content of a collection or null
      * @param constantExpr    the initial value of a constant or null
+     * @param declaration     the declaration of a variable whose type was inferred and can become wider, or null
      */
-    public record Details(GenericTypeInfo genericTypeInfo, ISwc4jAstExpr constantExpr) {
+    public record Details(GenericTypeInfo genericTypeInfo, ISwc4jAstExpr constantExpr, ISwc4jAst declaration) {
         /**
          * The details of a variable of which only the type is known.
          */
-        public static final Details EMPTY = new Details(null, null);
+        public static final Details EMPTY = new Details(null, null, null);
     }
 }

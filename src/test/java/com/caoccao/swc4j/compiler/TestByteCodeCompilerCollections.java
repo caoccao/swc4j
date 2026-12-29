@@ -325,6 +325,94 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDelete(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  const o = {a: 1};
+                  delete o.a;
+                  return "a" in o
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o = {a: {b: 1}};
+                  delete o.a["b"];
+                  return o
+                }""")).hasToString("{a={}}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Array<string> = [];
+                  const o = {a: 1, b: 2, c: 3};
+                  for (const k in o) {
+                    if (k === "a") {
+                      delete o.a
+                    }
+                    r.push(k)
+                  }
+                  return r.join()+Object_keys(o)
+                }
+                function Object_keys(o: any): string {
+                  let s = "";
+                  for (const k in o) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("a,b,cbc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o: Record<string, number> = {
+                    a: 1, b: 2
+                  };
+                  let s = "";
+                  for (const k in o) {
+                    s += k;
+                    o[k+"x"] = 1;
+                    delete o.b
+                  }
+                  return [s, JSON.stringify(o)]
+                }""")).hasToString("[a, {\"a\":1,\"ax\":1}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o: Record<number, string> = {
+                    1: "a", 2: "b", 3: "c"
+                  };
+                  let s = "";
+                  for (const k in o) {
+                    s += k;
+                    delete o[2]
+                  }
+                  return s
+                }""")).isEqualTo("13");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o: any = {a: 1, b: 2, c: 3};
+                  const r: Array<string> = [];
+                  for (const k in o) {
+                    if (k === "a") {
+                      delete o.b;
+                      o.b = 9
+                    }
+                    if (k === "b") {
+                      delete o.c
+                    }
+                    r.push(k)
+                  }
+                  return r
+                }""")).hasToString("[a, b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o: Record<string, any> = {
+                    x: null, y: undefined, z: 0
+                  };
+                  let s = "";
+                  for (const k in o) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("xyz");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDestructuredCollections(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class P {
@@ -362,6 +450,89 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
                   const {b, ...r} = {a: 1, b: 2};
                   return r
                 }""")).hasToString("{a=1}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testForIn(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const o = JSON.parse("{\\"a\\":1}");
+                  let r = "";
+                  for (const k in o) {
+                    r += k
+                  }
+                  return r
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const a: int[] = [5, 6, 7];
+                  let s = "";
+                  for (const k in a) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("012");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  x: int = 1;
+                  y: int = 2
+                }
+                export function f(): string {
+                  let s = "";
+                  for (const k in new A()) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("xy");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  let s = "";
+                  const o: Record<string, int> = null;
+                  for (const k in o) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testImportsOfJavaCollections(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {String} from 'java.lang';
+                export function f(): Object {
+                  const a = "a.b";
+                  return a.split(".")
+                }""")).hasToString("[a, b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {String} from 'java.lang';
+                export function f(): string {
+                  const a = "ab";
+                  return a.substring(2, 1)
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {ArrayList} from 'java.util';
+                export function f(): Object {
+                  const a = [3, 1, 2];
+                  return a.sort((x: int, y: int) => x-y)
+                }""")).hasToString("[1, 2, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {ArrayList} from 'java.util';
+                export function f(): Object {
+                  const r: Object[] = [0, 0];
+                  const a = [7, 8];
+                  a.forEach((x, i) => {
+                    r[i] = i
+                  });
+                  return [r[0], r[1]]
+                }""")).hasToString("[0, 1]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {ArrayList} from 'java.util';
+                export function f(): string {
+                  const a = [3, 1];
+                  return a.toString()
+                }""")).isEqualTo("3,1");
     }
 
     @ParameterizedTest
@@ -418,6 +589,132 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testListsAsJavaArrays(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a: string[] = "a,b".split(",");
+                  return a
+                }""")).isEqualTo(new String[]{"a", "b"});
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const a: string[] = "a,b".split(",");
+                  return a.length
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l = [1, 2];
+                  const a: int[] = l;
+                  return a
+                }""")).isEqualTo(new int[]{1, 2});
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l = [1, 2];
+                  const a: int[] = l.map(x => x+1);
+                  return a
+                }""")).isEqualTo(new int[]{2, 3});
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(a: string[]): int {
+                  return a.length
+                }
+                export function f(): int {
+                  const l: Array<string> = ["a"];
+                  return g(l)
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNumericKeys(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const names = {0: "a", 1: "b"};
+                  let r = "";
+                  for (let i: int = 0;i<2;i++) {
+                    r = names[i]
+                  }
+                  return r
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {1: "x"};
+                  return m[1]
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const names = {200: "x"};
+                export function f(): string {
+                  const code: int = 200;
+                  return names[code]
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const c = {};
+                  for (const x of [1, 1, 2]) {
+                    c[x] = (c[x] ?? 0)+1
+                  }
+                  let s = "";
+                  for (const k in c) {
+                    s += k+":"+c[k]+","
+                  }
+                  return s
+                }""")).isEqualTo("1:2,2:1,");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const m = {"1": "x"};
+                  m[1] = "y";
+                  let n: int = 0;
+                  for (const k in m) {
+                    n++
+                  }
+                  return n
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const names: Record<number, string> = {
+                    200: "x"
+                  };
+                  for (const k in names) {
+                    return names[k]
+                  }
+                  return "none"
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = {1: "x"};
+                  delete m[1];
+                  return m
+                }""")).hasToString("{}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const m = JSON.parse("{\\"1\\":\\"x\\"}");
+                  return m[1]
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const c: Record<int, int> = {};
+                  for (const x of [5, 5]) {
+                    c[x] = (c[x] ?? 0)+1
+                  }
+                  let n: int = 0;
+                  for (const k in c) {
+                    n += c[k] ?? 0
+                  }
+                  return n-1
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testObjectPatternsOfLists(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a = [1, 2, 3];
+                  const {0: x} = a;
+                  return x
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testObjectSpread(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): Object {
@@ -454,6 +751,43 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
                   m.put(1, "a");
                   return 1 in m
                 }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOrderOfKeys(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const o = {b: 1, 2: 1, 1: 1};
+                  const r = [];
+                  for (const k in o) {
+                    r.push(k)
+                  }
+                  return r.join(",")
+                }""")).isEqualTo("1,2,b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  let s = "";
+                  for (const k in {
+                    2: 1, 0: 1
+                  }) {
+                    s += k
+                  }
+                  return s
+                }""")).isEqualTo("02");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const o: {[k: string]: number} = {};
+                  o["b"] = 1;
+                  o["2"] = 2;
+                  o["1"] = 3;
+                  o["a"] = 4;
+                  let s = "";
+                  for (const k in o) {
+                    s += k+o[k]+","
+                  }
+                  return s+JSON.stringify(o)
+                }""")).isEqualTo("13,22,b1,a4,{\"1\":3,\"2\":2,\"b\":1,\"a\":4}");
     }
 
     @ParameterizedTest

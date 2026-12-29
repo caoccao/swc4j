@@ -20,13 +20,14 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
@@ -63,7 +64,7 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
         compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
         // The function can call itself by its name, which only exists inside
         compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr, returnTypeInfo,
-                fnExpr.getIdent().map(Swc4jAstIdent::getSym).orElse(null), null);
+                fnExpr.getIdent().map(ident -> new CapturedVariable(ident.getSym(), null, null)).orElse(null));
     }
 
     /**
@@ -91,9 +92,9 @@ public final class FunctionExpressionProcessor extends BaseAstProcessor<Swc4jAst
                 function.getTypeParams().orElse(null),
                 function.getReturnType().orElse(null),
                 function.getSpan());
-        List<String> callbackParameterTypes = compiler.getMemory().getCallbackParameterTypes().get(fnExpr);
-        if (callbackParameterTypes != null) {
-            compiler.getMemory().getCallbackParameterTypes().put(arrowExpr, callbackParameterTypes);
+        GenericTypeInfo callbackType = compiler.getMemory().getCallbackTypes().get(fnExpr);
+        if (callbackType != null) {
+            compiler.getMemory().getCallbackTypes().put(arrowExpr, callbackType);
         }
         return arrowExpr;
     }

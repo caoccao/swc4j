@@ -68,6 +68,7 @@ public final class WhileStatementProcessor extends BaseAstProcessor<Swc4jAstWhil
                 classWriter,
                 labelNames,
                 whileStmt.getBody(),
+                whileStmt.getTest(),
                 returnTypeInfo,
                 () -> endBranches.addAll(
                         ConditionUtils.generateJump(compiler, code, classWriter, whileStmt.getTest(), false, true)),

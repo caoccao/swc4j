@@ -19,12 +19,40 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstBreakStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstContinueStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstReturnStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstThrowStmt;
+import com.caoccao.swc4j.compiler.ByteCodeCompiler;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
  * Utility class for control flow analysis.
  */
 public final class ControlFlowUtils {
     private ControlFlowUtils() {
+    }
+
+    /**
+     * Get the outcome that the condition of an if statement has in the statements after it, because one of its branches
+     * never ends normally.
+     *
+     * @param compiler the compiler
+     * @param stmt     the statement
+     * @return the outcome or null if the statement tells nothing about its condition
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static Boolean getOutcomeAfter(ByteCodeCompiler compiler, ISwc4jAstStmt stmt)
+            throws Swc4jByteCodeCompilerException {
+        if (!(stmt instanceof Swc4jAstIfStmt ifStmt)) {
+            return null;
+        }
+        boolean isConsLeft = isLeft(compiler, ifStmt.getCons());
+        boolean isAltLeft = ifStmt.getAlt().isPresent() && isLeft(compiler, ifStmt.getAlt().get());
+        return isConsLeft == isAltLeft ? null : isAltLeft;
     }
 
     /**
@@ -43,5 +71,25 @@ public final class ControlFlowUtils {
             return number.getValue() != 0;
         }
         return false;
+    }
+
+    /**
+     * Does a statement always leave the block that contains it.
+     */
+    private static boolean isLeft(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
+        if (stmt instanceof Swc4jAstBlockStmt blockStmt) {
+            for (ISwc4jAstStmt innerStmt : blockStmt.getStmts()) {
+                if (isLeft(compiler, innerStmt)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (stmt instanceof Swc4jAstIfStmt ifStmt) {
+            return ifStmt.getAlt().isPresent()
+                    && isLeft(compiler, ifStmt.getCons()) && isLeft(compiler, ifStmt.getAlt().get());
+        }
+        return stmt instanceof Swc4jAstReturnStmt || stmt instanceof Swc4jAstThrowStmt
+                || stmt instanceof Swc4jAstBreakStmt || stmt instanceof Swc4jAstContinueStmt;
     }
 }

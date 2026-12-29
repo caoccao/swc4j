@@ -24,6 +24,7 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
@@ -176,6 +177,17 @@ abstract class BaseApiCallProcessor {
     abstract String getReturnType(String receiverType, String methodName);
 
     /**
+     * Infer the types of the elements of the result.
+     *
+     * @param call the call
+     * @return the type information or null if the elements are not known
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    GenericTypeInfo inferTypeInfo(ApiCall call) throws Swc4jByteCodeCompilerException {
+        return null;
+    }
+
+    /**
      * Check if an argument is a function.
      *
      * @param expr the argument
@@ -203,17 +215,27 @@ abstract class BaseApiCallProcessor {
     /**
      * A call of a JavaScript method.
      *
-     * @param ast          the call
-     * @param receiver     the receiver
-     * @param receiverType the type descriptor of the receiver
-     * @param methodName   the method name
-     * @param args         the arguments
+     * @param ast                 the call
+     * @param receiver            the receiver
+     * @param receiverElementType the type of the receiver
+     * @param methodName          the method name
+     * @param args                the arguments
+     * @param targetTypeInfo      the wanted element types of the result or null
      */
     record ApiCall(
             ISwc4jAst ast,
             ISwc4jAstExpr receiver,
-            String receiverType,
+            GenericTypeInfo.ElementType receiverElementType,
             String methodName,
-            List<Swc4jAstExprOrSpread> args) {
+            List<Swc4jAstExprOrSpread> args,
+            GenericTypeInfo targetTypeInfo) {
+        /**
+         * Get the type descriptor of the receiver.
+         *
+         * @return the type descriptor
+         */
+        String receiverType() {
+            return receiverElementType.type();
+        }
     }
 }

@@ -168,7 +168,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), null, returnTypeInfo,
                 () -> {
                     code.iload(counterSlot);
                     code.aload(arraySlot);
@@ -203,7 +203,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), null, returnTypeInfo,
                 () -> {
                     endBranches.add(IterationUtils.loadNext(code, classWriter, iteratorSlot));
                     if (isMap) {
@@ -253,7 +253,7 @@ public final class ForOfStatementProcessor extends BaseAstProcessor<Swc4jAstForO
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelNames, forOfStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forOfStmt.getBody(), null, returnTypeInfo,
                 () -> {
                     code.iload(counterSlot);
                     code.aload(stringSlot);

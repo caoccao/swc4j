@@ -20,14 +20,11 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstForInStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LoopUtils;
@@ -96,90 +93,49 @@ public final class ForInStatementProcessor extends BaseAstProcessor<Swc4jAstForI
         super(compiler);
     }
 
+    /**
+     * Generate bytecode for a for-in statement. The loop reads the names of the members that the object has when the loop
+     * starts, so the body can add members. It skips the members that the body deletes.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param forInStmt      the for-in statement AST node
+     * @param returnTypeInfo return type information for the enclosing method
+     * @throws Swc4jByteCodeCompilerException if code generation fails
+     */
     @Override
     public void generate(
             CodeBuilder code,
             ClassWriter classWriter,
             Swc4jAstForInStmt forInStmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        // The labels belong to this loop and not to a loop in the header
         List<String> labelNames = compiler.getMemory().getCompilationContext().popPendingLabelNames();
-        // Determine iteration strategy based on compile-time type
-        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, forInStmt.getRight(), null);
-        IterationUtils.IterationType iterationType = IterationUtils.getIterationType(compiler, type);
-        // A for-in loop reads the keys, which only lists, maps and strings have
-        if (iterationType != IterationUtils.IterationType.MAP && iterationType != IterationUtils.IterationType.STRING
-                && !ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST)) {
+        String type = compiler.getTypeResolver().inferTypeFromExpr(forInStmt.getRight());
+        if (type != null && (ConstantJavaType.ABBR_VOID.equals(type)
+                || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(type)))) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), forInStmt.getRight(),
-                    "For-in loops require List, Map, or String type, but got: " + TypeConversionUtils.descriptorToTypeName(type));
+                    "For-in loops require an object, but got: " + TypeConversionUtils.descriptorToTypeName(type));
         }
-        if (iterationType == IterationUtils.IterationType.MAP) {
-            generateKeyIteration(code, classWriter, forInStmt, labelNames, returnTypeInfo);
-        } else {
-            generateIndexIteration(code, classWriter, forInStmt, labelNames, returnTypeInfo, iterationType);
-        }
-    }
-
-    /**
-     * Iterate the indices of a list or a string. The keys of a for-in loop are strings.
-     */
-    private void generateIndexIteration(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstForInStmt forInStmt,
-            List<String> labelNames,
-            ReturnTypeInfo returnTypeInfo,
-            IterationUtils.IterationType iterationType) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, forInStmt.getRight(), ConstantJavaType.LJAVA_LANG_OBJECT);
+        code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils",
+                "getVisitedKeys", "(Ljava/lang/Object;)Ljava/lang/Iterable;"));
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        if (iterationType == IterationUtils.IterationType.STRING) {
-            code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_LENGTH, ConstantJavaDescriptor.__I));
-        } else {
-            code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_LIST, ConstantJavaMethod.METHOD_SIZE, ConstantJavaDescriptor.__I), 1);
-        }
-        int sizeSlot = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
-        code.istore(sizeSlot);
-        int counterSlot = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
-        code.iconst(0);
-        code.istore(counterSlot);
-        List<Integer> endBranches = new ArrayList<>();
-        localVariableTable.enterScope();
-        LoopUtils.generateLoop(
-                compiler, code, classWriter, labelNames, forInStmt.getBody(), returnTypeInfo,
-                () -> {
-                    code.iload(counterSlot);
-                    code.iload(sizeSlot);
-                    endBranches.add(code.getCurrentOffset());
-                    code.if_icmpge(0);
-                    code.iload(counterSlot);
-                    code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.I__LJAVA_LANG_STRING));
-                    LoopUtils.storeIterationValue(compiler, code, classWriter, forInStmt.getLeft(), KEY_TYPE);
-                },
-                () -> code.iinc(counterSlot, 1));
-        localVariableTable.exitScope();
-        CodeGeneratorUtils.patchBranches(code, endBranches);
-    }
-
-    private void generateKeyIteration(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstForInStmt forInStmt,
-            List<String> labelNames,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP, "keySet", ConstantJavaDescriptor.__LJAVA_UTIL_SET), 1);
         int iteratorSlot = IterationUtils.storeIterator(compiler, code, classWriter);
         List<Integer> endBranches = new ArrayList<>();
         localVariableTable.enterScope();
         LoopUtils.generateLoop(
-                compiler, code, classWriter, labelNames, forInStmt.getBody(), returnTypeInfo,
+                compiler, code, classWriter, labelNames, forInStmt.getBody(), null, returnTypeInfo,
                 () -> {
                     endBranches.add(IterationUtils.loadNext(code, classWriter, iteratorSlot));
-                    code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_STRING));
+                    code.checkcast(cp.addClass(ConstantJavaType.JAVA_LANG_STRING));
                     LoopUtils.storeIterationValue(compiler, code, classWriter, forInStmt.getLeft(), KEY_TYPE);
                 },
                 null);
         localVariableTable.exitScope();
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
+
 }

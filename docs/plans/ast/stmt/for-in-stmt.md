@@ -1509,7 +1509,7 @@ CompilationContext must track:
 4. **Prototype Chain:** Not applicable with Java objects
 5. **Sparse Arrays:** ArrayList doesn't support sparse arrays like JavaScript
 6. **Property Descriptors:** Java doesn't have property descriptor metadata
-7. **Concurrent Modification:** No built-in protection for concurrent modification
+7. **Concurrent Modification:** The loop reads the keys at its start. It does not visit keys that the body adds, and it skips keys that the body deletes
 8. **String Iteration:** Iterating string characters may need special handling
 9. **Wide Jumps:** May not handle very large loop bodies initially (>32KB)
 

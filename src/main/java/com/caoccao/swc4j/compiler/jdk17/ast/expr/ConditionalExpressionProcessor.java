@@ -17,15 +17,18 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -50,47 +53,65 @@ public final class ConditionalExpressionProcessor extends BaseAstProcessor<Swc4j
             Swc4jAstCondExpr condExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         // Both branches produce the type that the surroundings want, or their common type
-        String type = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID
-                ? TypeConversionUtils.getReturnDescriptor(returnTypeInfo)
-                : inferType(condExpr);
+        GenericTypeInfo.ElementType type = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID
+                ? returnTypeInfo.toElementType() : inferElementType(condExpr);
+        generateBranches(code, classWriter, condExpr, expr ->
+                compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, expr, type));
+    }
+
+    private void generateBranches(
+            CodeBuilder code, ClassWriter classWriter, Swc4jAstCondExpr condExpr, BranchGenerator branchGenerator)
+            throws Swc4jByteCodeCompilerException {
         List<Integer> alternateBranches =
                 ConditionUtils.generateJump(compiler, code, classWriter, condExpr.getTest(), false, false);
-        compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, condExpr.getCons(), type);
+        generateGuarded(condExpr, true, condExpr.getCons(), branchGenerator);
         List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
         CodeGeneratorUtils.patchBranches(code, alternateBranches);
-        compiler.getExpressionProcessor().generateOptionalValue(code, classWriter, condExpr.getAlt(), type);
+        generateGuarded(condExpr, false, condExpr.getAlt(), branchGenerator);
         CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
     /**
-     * Generates a conditional expression whose result is not used, so the operands do not need a value.
+     * Generate a conditional expression whose value is not used.
      *
-     * @param code        the code
+     * @param code        the code builder
      * @param classWriter the class writer
-     * @param condExpr    the expression
-     * @throws Swc4jByteCodeCompilerException if an operand cannot be generated
+     * @param condExpr    the conditional expression
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public void generateDiscarded(CodeBuilder code, ClassWriter classWriter, Swc4jAstCondExpr condExpr)
             throws Swc4jByteCodeCompilerException {
-        List<Integer> alternateBranches =
-                ConditionUtils.generateJump(compiler, code, classWriter, condExpr.getTest(), false, false);
-        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, condExpr.getCons());
-        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
-        CodeGeneratorUtils.patchBranches(code, alternateBranches);
-        compiler.getExpressionProcessor().generateDiscarded(code, classWriter, condExpr.getAlt());
-        CodeGeneratorUtils.patchBranches(code, endBranches);
+        generateBranches(code, classWriter, condExpr,
+                expr -> compiler.getExpressionProcessor().generateDiscarded(code, classWriter, expr));
+    }
+
+    private void generateGuarded(
+            Swc4jAstCondExpr condExpr, boolean outcome, ISwc4jAstExpr expr, BranchGenerator branchGenerator)
+            throws Swc4jByteCodeCompilerException {
+        TypeGuardUtils.enter(compiler, condExpr.getTest(), outcome, expr);
+        try {
+            branchGenerator.generate(expr);
+        } finally {
+            TypeGuardUtils.exit(compiler);
+        }
     }
 
     /**
      * Infer the type of a conditional expression.
      *
      * @param condExpr the conditional expression
-     * @return the common type of both branches, or null if both are null
-     * @throws Swc4jByteCodeCompilerException if a type is unknown
+     * @return the type, whose descriptor is null if both branches are the null literal
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String inferType(Swc4jAstCondExpr condExpr) throws Swc4jByteCodeCompilerException {
-        return compiler.getTypeResolver().getCommonType(
-                compiler.getTypeResolver().inferTypeFromExpr(condExpr.getCons()),
-                compiler.getTypeResolver().inferTypeFromExpr(condExpr.getAlt()));
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstCondExpr condExpr)
+            throws Swc4jByteCodeCompilerException {
+        return compiler.getTypeResolver().inferCommonType(
+                new TypeResolver.Alternative(condExpr.getCons(), condExpr.getTest(), true),
+                new TypeResolver.Alternative(condExpr.getAlt(), condExpr.getTest(), false));
+    }
+
+    @FunctionalInterface
+    private interface BranchGenerator {
+        void generate(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException;
     }
 }

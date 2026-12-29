@@ -59,7 +59,21 @@ final class CodeLayout {
         Deque<Integer> queue = new ArrayDeque<>();
         queue.add(0);
         List<ClassWriter.ExceptionTableEntry> unusedHandlers = new ArrayList<>(exceptionTable);
-        while (!queue.isEmpty()) {
+        while (true) {
+            if (queue.isEmpty()) {
+                // A handler can be executed if one of the instructions that it protects can be executed
+                unusedHandlers.removeIf(entry -> {
+                    int protectedPc = offsets.nextSetBit(entry.startPc());
+                    boolean used = protectedPc >= 0 && protectedPc < entry.endPc();
+                    if (used) {
+                        queue.add(entry.handlerPc());
+                    }
+                    return used;
+                });
+                if (queue.isEmpty()) {
+                    return offsets;
+                }
+            }
             int pc = queue.remove();
             while (!offsets.get(pc)) {
                 offsets.set(pc);
@@ -69,23 +83,12 @@ final class CodeLayout {
                 for (int target : instructionReader.getTargets(pc)) {
                     queue.add(target);
                 }
-                if (!unusedHandlers.isEmpty()) {
-                    int offset = pc;
-                    unusedHandlers.removeIf(entry -> {
-                        boolean used = offset >= entry.startPc() && offset < entry.endPc();
-                        if (used) {
-                            queue.add(entry.handlerPc());
-                        }
-                        return used;
-                    });
-                }
                 if (!instructionReader.canFallThrough(pc)) {
                     break;
                 }
                 pc += instructionReader.getSize(pc);
             }
         }
-        return offsets;
     }
 
     private int getNewSize(int pc, int newPc, BitSet longBranches) {

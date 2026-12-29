@@ -35,16 +35,18 @@ public final class NumberApiUtils {
     }
 
     /**
-     * Add two numbers, or concatenate two values if one of them is not a number.
+     * Add two values. Anything but two numbers is concatenated as text.
      *
      * @param left  the left operand
      * @param right the right operand
-     * @return the sum or the string
+     * @return the result
      */
     public static Object add(Object left, Object right) {
-        return left instanceof Number && right instanceof Number
-                ? calculate(left, right, '+')
-                : String.valueOf(left) + right;
+        Object leftValue = getEnumValue(left);
+        Object rightValue = getEnumValue(right);
+        return leftValue instanceof Number && rightValue instanceof Number
+                ? calculate(leftValue, rightValue, '+')
+                : ObjectApiUtils.toText(leftValue) + ObjectApiUtils.toText(rightValue);
     }
 
     /**
@@ -181,6 +183,10 @@ public final class NumberApiUtils {
         return calculate(left, right, '/');
     }
 
+    private static Object getEnumValue(Object value) {
+        return value instanceof EnumValue enumValue ? enumValue.getEnumValue() : value;
+    }
+
     private static int getRank(Number number) {
         if (number instanceof BigInteger) {
             return RANK_BIG_INTEGER;
@@ -222,20 +228,31 @@ public final class NumberApiUtils {
     }
 
     /**
-     * Compare two values for equality. Numbers of different types are equal if their values are.
+     * Are two values equal. Numbers of different types can be equal, an enum member is equal to its value, and a
+     * function is equal to its adapters.
      *
-     * @param left  the left operand
-     * @param right the right operand
-     * @return true if the values are equal
+     * @param left  the left value
+     * @param right the right value
+     * @return true : yes, false : no
      */
     public static boolean isEqual(Object left, Object right) {
-        if (left instanceof Number && right instanceof Number) {
-            return compare(left, right) == 0;
+        if (left == right) {
+            return !(left instanceof Double number && number.isNaN() || left instanceof Float value && value.isNaN());
         }
-        if (left instanceof Character && right instanceof String || left instanceof String && right instanceof Character) {
-            return left.toString().equals(right.toString());
+        if (left instanceof EnumValue && right instanceof EnumValue) {
+            return false;
         }
-        return Objects.equals(left, right);
+        Object leftValue = getEnumValue(ObjectApiUtils.unwrap(left));
+        Object rightValue = getEnumValue(ObjectApiUtils.unwrap(right));
+        if (leftValue instanceof Number && rightValue instanceof Number) {
+            return compare(leftValue, rightValue) == 0;
+        }
+        if (leftValue instanceof Character && rightValue instanceof String
+                || leftValue instanceof String && rightValue instanceof Character) {
+            return leftValue.toString().equals(rightValue.toString());
+        }
+        return leftValue instanceof FunctionValue
+                ? FunctionApiUtils.isSame(leftValue, rightValue) : Objects.equals(leftValue, rightValue);
     }
 
     /**

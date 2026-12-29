@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -25,12 +26,18 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
+import com.caoccao.swc4j.compiler.jdk17.ast.expr.lit.ArrayLiteralProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -109,8 +116,11 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
         switch (methodName) {
             case ConstantJavaMethod.METHOD_CONCAT, ConstantJavaMethod.METHOD_PUSH, ConstantJavaMethod.METHOD_UNSHIFT -> {
                 // All arguments are evaluated before the list changes
-                generateElements(code, classWriter, args, 0,
-                        ConstantJavaMethod.METHOD_CONCAT.equals(methodName) ? null : getElementType(call));
+                if (ConstantJavaMethod.METHOD_CONCAT.equals(methodName)) {
+                    generateConcatArguments(code, classWriter, call);
+                } else {
+                    generateElements(code, classWriter, args, 0, getElementType(call));
+                }
                 invokeHelper(code, classWriter, methodName, OBJECT_ARRAY, returnType);
                 usedCount = args.size();
             }
@@ -198,6 +208,10 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
                 usedCount = 2;
             }
             case ConstantJavaMethod.METHOD_SORT, ConstantJavaMethod.METHOD_TO_SORTED -> {
+                if (!args.isEmpty()) {
+                    GenericTypeInfo.ElementType elementType = getCallbackElementType(call);
+                    setCallbackTypes(call, List.of(elementType, elementType), GenericTypeInfo.ElementType.OBJECT);
+                }
                 generateFunctionArgument(code, classWriter, args, 0, COMPARISON);
                 invokeHelper(code, classWriter, methodName, COMPARISON, returnType);
                 usedCount = 1;
@@ -228,15 +242,41 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
         discardArguments(code, classWriter, args, usedCount);
     }
 
-    /**
-     * Generate a call with a callback, which gets each element with its index and the list.
-     */
     private void generateCallback(
             CodeBuilder code, ClassWriter classWriter, ApiCall call, String returnType)
             throws Swc4jByteCodeCompilerException {
-        setCallbackTypes(call, 0);
+        boolean isMap = ConstantJavaMethod.METHOD_MAP.equals(call.methodName());
+        GenericTypeInfo.ElementType resultType =
+                !isMap || call.targetTypeInfo() == null || !call.targetTypeInfo().isArray()
+                        ? null : call.targetTypeInfo().getElementType();
+        // The wanted elements decide how the results of the callback are converted
+        setCallbackTypes(call, getCallbackParameterTypes(call),
+                resultType == null ? GenericTypeInfo.ElementType.OBJECT : resultType);
         compiler.getExpressionProcessor().generateValue(code, classWriter, call.args().get(0).getExpr(), ARRAY_CALLBACK);
         invokeHelper(code, classWriter, call.methodName(), ARRAY_CALLBACK, returnType);
+    }
+
+    /**
+     * Generate the arguments of concat(), which are elements or lists of elements.
+     */
+    private void generateConcatArguments(CodeBuilder code, ClassWriter classWriter, ApiCall call)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo typeInfo = inferTypeInfo(call);
+        GenericTypeInfo.ElementType elementType = typeInfo == null ? null : typeInfo.getElementType();
+        List<Swc4jAstExprOrSpread> args = call.args();
+        CodeGeneratorUtils.loadInt(code, classWriter, args.size());
+        CodeGeneratorUtils.newArray(code, classWriter, OBJECT);
+        for (int i = 0; i < args.size(); i++) {
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            ISwc4jAstExpr expr = args.get(i).getExpr();
+            boolean isList = elementType == null || IterationUtils.isList(
+                    compiler, compiler.getTypeResolver().inferTypeFromExpr(expr));
+            compiler.getExpressionProcessor().generateElement(code, classWriter, expr, !isList ? elementType
+                    : AstUtils.stripParentheses(expr) instanceof Swc4jAstArrayLit
+                    ? new GenericTypeInfo.ElementType(ARRAY_LIST, typeInfo) : null);
+            code.aastore();
+        }
     }
 
     /**
@@ -271,7 +311,10 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
         checkArguments(call, 1, "requires a callback");
         List<Swc4jAstExprOrSpread> args = call.args();
         // The initial value says nothing about the elements, and the result can get another type
-        setCallbackTypes(call, 1);
+        GenericTypeInfo.ElementType accumulatorType = getAccumulatorType(call);
+        List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>(List.of(accumulatorType));
+        paramTypes.addAll(getCallbackParameterTypes(call));
+        setCallbackTypes(call, paramTypes, accumulatorType);
         compiler.getExpressionProcessor().generateValue(code, classWriter, args.get(0).getExpr(), ARRAY_REDUCER);
         if (args.size() > 1) {
             generateObjectArgument(code, classWriter, args, 1);
@@ -280,13 +323,44 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
     }
 
     /**
-     * Get the declared type of the elements.
-     *
-     * @return the type or null if the list can contain everything
+     * Get the type of the accumulator of reduce(). An integer can get a fraction, so its type is not known.
      */
-    private GenericTypeInfo.ElementType getElementType(ApiCall call) throws Swc4jByteCodeCompilerException {
-        GenericTypeInfo genericTypeInfo = compiler.getTypeResolver().inferGenericTypeInfo(call.receiver());
-        return genericTypeInfo == null || genericTypeInfo.isRecord() ? null : genericTypeInfo.getElementType();
+    private GenericTypeInfo.ElementType getAccumulatorType(ApiCall call) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType type = call.args().size() > 1
+                ? compiler.getTypeResolver().inferElementType(call.args().get(1).getExpr()) : getCallbackElementType(call);
+        if (type.type() == null || ConstantJavaType.ABBR_VOID.equals(type.type())
+                || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type.type()))
+                && !ArithmeticUtils.isFloatingPoint(type.type())) {
+            return GenericTypeInfo.ElementType.OBJECT;
+        }
+        return new GenericTypeInfo.ElementType(type.getBoxedType(), type.withoutLiterals());
+    }
+
+    /**
+     * Get the type of the elements that a callback receives.
+     */
+    private GenericTypeInfo.ElementType getCallbackElementType(ApiCall call) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType elementType = getElementType(call);
+        if (elementType == null && AstUtils.stripParentheses(call.receiver()) instanceof Swc4jAstArrayLit arrayLit) {
+            // Nothing else can change the elements of a literal
+            elementType = new GenericTypeInfo.ElementType(
+                    compiler.getTypeResolver().inferArrayElementType(arrayLit), null);
+        }
+        return elementType == null ? GenericTypeInfo.ElementType.OBJECT
+                : new GenericTypeInfo.ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+    }
+
+    private List<GenericTypeInfo.ElementType> getCallbackParameterTypes(ApiCall call)
+            throws Swc4jByteCodeCompilerException {
+        return List.of(getCallbackElementType(call),
+                new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null),
+                new GenericTypeInfo.ElementType(
+                        ConstantJavaType.LJAVA_UTIL_LIST, call.receiverElementType().genericTypeInfo()));
+    }
+
+    private GenericTypeInfo.ElementType getElementType(ApiCall call) {
+        GenericTypeInfo genericTypeInfo = call.receiverElementType().genericTypeInfo();
+        return genericTypeInfo == null || !genericTypeInfo.isArray() ? null : genericTypeInfo.getElementType();
     }
 
     @Override
@@ -315,28 +389,133 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
         };
     }
 
+    private GenericTypeInfo.ElementType inferCallbackResult(ApiCall call) {
+        ISwc4jAstExpr expr = AstUtils.stripParentheses(call.args().get(0).getExpr());
+        try {
+            GenericTypeInfo.ElementType resultType = compiler.getArrowExpressionProcessor().inferReturnType(expr,
+                    new GenericTypeInfo.ElementType(ARRAY_CALLBACK, GenericTypeInfo.ofFunction(
+                            getCallbackParameterTypes(call), GenericTypeInfo.ElementType.OBJECT)));
+            if (resultType == null) {
+                GenericTypeInfo functionTypeInfo = compiler.getFunctionTypeResolver().getFunctionTypeInfo(
+                        compiler.getTypeResolver().inferElementType(expr));
+                resultType = functionTypeInfo == null ? null : functionTypeInfo.getReturnType();
+            }
+            return resultType;
+        } catch (Swc4jByteCodeCompilerException e) {
+            // The error is reported when the callback is generated
+            return null;
+        }
+    }
+
+    private GenericTypeInfo inferConcatTypeInfo(ApiCall call, GenericTypeInfo.ElementType receiverElementType)
+            throws Swc4jByteCodeCompilerException {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        GenericTypeInfo.ElementType elementType = receiverElementType;
+        for (Swc4jAstExprOrSpread arg : call.args()) {
+            GenericTypeInfo.ElementType type = typeResolver.inferElementType(arg.getExpr());
+            if (IterationUtils.isList(compiler, type.type())) {
+                if (AstUtils.stripParentheses(arg.getExpr()) instanceof Swc4jAstArrayLit arrayLit) {
+                    // The elements of a literal are converted to the declared type
+                    String literalType = typeResolver.inferArrayElementType(arrayLit);
+                    if (arrayLit.getElems().isEmpty() || compiler.getMemberResolver().isConvertible(
+                            TypeConversionUtils.getWrapperType(literalType), receiverElementType.getBoxedType())
+                            || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(literalType))
+                            && TypeConversionUtils.isNumericPrimitive(
+                            TypeConversionUtils.getPrimitiveType(receiverElementType.type()))) {
+                        continue;
+                    }
+                }
+                type = IterationUtils.getSpreadType(compiler, type);
+            }
+            if (type.type() != null && ArithmeticUtils.isErased(compiler, type.type())) {
+                return null;
+            }
+            elementType = typeResolver.getCommonType(elementType, type);
+        }
+        return ArithmeticUtils.isErased(compiler, elementType.type()) ? null : GenericTypeInfo.ofArray(elementType);
+    }
+
+    private GenericTypeInfo inferFlatTypeInfo(ApiCall call, GenericTypeInfo receiverTypeInfo) {
+        BigDecimal depth = call.args().isEmpty() ? BigDecimal.ONE : ConstantUtils.getNumber(call.args().get(0).getExpr());
+        GenericTypeInfo typeInfo = toArrayTypeInfo(receiverTypeInfo);
+        if (depth == null || typeInfo == null) {
+            return null;
+        }
+        for (int i = 0; i < depth.intValue() && typeInfo != null
+                && IterationUtils.isList(compiler, typeInfo.getElementType().type()); i++) {
+            typeInfo = toArrayTypeInfo(typeInfo.getElementType().genericTypeInfo());
+        }
+        return typeInfo;
+    }
+
+    @Override
+    GenericTypeInfo inferTypeInfo(ApiCall call) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo receiverTypeInfo = call.receiverElementType().genericTypeInfo();
+        String methodName = call.methodName();
+        if (isReturningSameElements(methodName)) {
+            // The elements of a tuple change their positions
+            return toArrayTypeInfo(receiverTypeInfo);
+        }
+        GenericTypeInfo.ElementType elementType = getElementType(call);
+        switch (methodName) {
+            case ConstantJavaMethod.METHOD_VALUES -> {
+                return toArrayTypeInfo(receiverTypeInfo);
+            }
+            case ConstantJavaMethod.METHOD_ENTRIES -> {
+                return GenericTypeInfo.ofArray(new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_UTIL_LIST,
+                        GenericTypeInfo.ofTuple(List.of(
+                                new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null),
+                                elementType == null ? GenericTypeInfo.ElementType.OBJECT : elementType))));
+            }
+            case ConstantJavaMethod.METHOD_KEYS -> {
+                return GenericTypeInfo.ofArray(
+                        new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_INTEGER, null));
+            }
+            case ConstantJavaMethod.METHOD_FLAT -> {
+                return inferFlatTypeInfo(call, receiverTypeInfo);
+            }
+            case ConstantJavaMethod.METHOD_CONCAT -> {
+                return elementType == null ? null : inferConcatTypeInfo(call, elementType);
+            }
+            case ConstantJavaMethod.METHOD_MAP, ConstantJavaMethod.METHOD_FLAT_MAP -> {
+                GenericTypeInfo.ElementType resultType = call.args().isEmpty() ? null : inferCallbackResult(call);
+                if (resultType != null && ConstantJavaMethod.METHOD_FLAT_MAP.equals(methodName)
+                        && IterationUtils.isList(compiler, resultType.type())) {
+                    resultType = IterationUtils.getSpreadType(compiler, resultType);
+                }
+                return ArrayLiteralProcessor.toElementTypeInfo(compiler, resultType);
+            }
+            default -> {
+                return null;
+            }
+        }
+    }
+
     private void invokeHelper(
             CodeBuilder code, ClassWriter classWriter, String methodName, String paramTypes, String returnType) {
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 ARRAY_LIST_API_UTILS, methodName, "(" + ConstantJavaType.LJAVA_UTIL_LIST + paramTypes + ")" + returnType));
     }
 
+    private void setCallbackTypes(
+            ApiCall call, List<GenericTypeInfo.ElementType> paramTypes, GenericTypeInfo.ElementType returnType) {
+        compiler.getMemory().getCallbackTypes().put(AstUtils.stripParentheses(call.args().get(0).getExpr()),
+                GenericTypeInfo.ofFunction(paramTypes, returnType));
+    }
+
     /**
-     * Give the parameter of the callback the type of the elements if it is known: from a declaration, or because the
-     * receiver is a literal. The list in a variable can have got other elements in the meantime.
-     *
-     * @param call  the call
-     * @param index the index of the parameter that gets the element
+     * Get the type of a list with the elements of another one in another order.
      */
-    private void setCallbackTypes(ApiCall call, int index) throws Swc4jByteCodeCompilerException {
-        GenericTypeInfo.ElementType elementType = getElementType(call);
-        String type = elementType == null ? null : elementType.getBoxedType();
-        if (type == null && AstUtils.stripParentheses(call.receiver()) instanceof Swc4jAstArrayLit arrayLit) {
-            type = compiler.getTypeResolver().inferArrayElementType(arrayLit);
+    private GenericTypeInfo toArrayTypeInfo(GenericTypeInfo typeInfo) {
+        if (typeInfo == null || !typeInfo.isTuple()) {
+            return typeInfo;
         }
-        List<String> types = new ArrayList<>(Collections.nCopies(index, null));
-        types.add(type);
-        compiler.getMemory().getCallbackParameterTypes().put(
-                AstUtils.stripParentheses(call.args().get(0).getExpr()), types);
+        GenericTypeInfo.ElementType elementType = null;
+        for (GenericTypeInfo.ElementType type : typeInfo.getElementTypes()) {
+            elementType = compiler.getTypeResolver().getCommonType(elementType, new GenericTypeInfo.ElementType(
+                    type.getBoxedType(), type.withoutLiterals()));
+        }
+        return elementType == null || ArithmeticUtils.isErased(compiler, elementType.type())
+                ? null : GenericTypeInfo.ofArray(elementType);
     }
 }

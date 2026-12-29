@@ -72,7 +72,7 @@ public class JsTypeError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "TypeError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

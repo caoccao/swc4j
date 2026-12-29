@@ -71,7 +71,7 @@ public class JsRangeError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "RangeError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

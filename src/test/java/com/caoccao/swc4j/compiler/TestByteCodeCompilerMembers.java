@@ -209,6 +209,41 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAccessorsAndFieldsOfSuperclasses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Sh {
+                  abstract name: string;
+                  abstract area(): number;
+                  d(): string {
+                    return this.name+":"+this.area()
+                  }
+                }
+                class Ci extends Sh {
+                  name = "circle";
+                  constructor(private r: number) {
+                    super()
+                  }
+                  area(): number {
+                    return this.r*this.r*3
+                  }
+                }
+                class Sq extends Sh {
+                  name = "square";
+                  constructor(private w: number) {
+                    super()
+                  }
+                  area(): number {
+                    return this.w**2
+                  }
+                }
+                export function f(): Object {
+                  const l: Array<Sh> = [new Ci(1), new Sq(2)];
+                  return l.map(s => s.d())
+                }""")).hasToString("[circle:3, square:4]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testAsyncAndGeneratorFunctions(JdkVersion jdkVersion) {
         assertNotCompilable(jdkVersion, """
                 export function* f(): int {
@@ -329,6 +364,68 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return a()*10+b()
                 }""")).isEqualTo(12);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testClassExpressionsWithOuterVariables(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const k: int = 3;
+                  const c = new (class {
+                    g(): int {
+                      return k
+                    }
+                  })();
+                  return c.g()
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const c = new (class {
+                    v: int = 3;
+                    g = () => this.v
+                  })();
+                  return c.g()
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const c = new (class {
+                    private n = 0;
+                    inc(): this {
+                      this.n++;
+                      return this
+                    }
+                    get v(): number {
+                      return this.n
+                    }
+                  })();
+                  return c.inc().inc().v
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let k = 1;
+                  const g = (d: number) => new (class {
+                    add(x: number): number {
+                      k += d;
+                      return k+x
+                    }
+                  })();
+                  const a = g(10);
+                  const b = g(100);
+                  return [a.add(1), b.add(1), k]
+                }""")).hasToString("[12.0, 112.0, 111.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const p = "x";
+                  class0(p);
+                  return new (class {
+                    constructor(public q: string) {}
+                    t(): string {
+                      return p+this.q
+                    }
+                  })("y").t()
+                }
+                function class0(s: string): void {}""")).isEqualTo("xy");
     }
 
     @ParameterizedTest
@@ -486,6 +583,85 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testIncompatibleOverrides(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(): int {
+                    return 1
+                  }
+                }
+                class B extends A {
+                  private g(): int {
+                    return 2
+                  }
+                }
+                export function f(): int {
+                  const a: A = new B();
+                  return a.g()
+                }""", "The method g of B cannot override the method of A, because its access is weaker");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(): int {
+                    return 1
+                  }
+                }
+                class B extends A {
+                  static g(): int {
+                    return 2
+                  }
+                }
+                export function f(): int {
+                  const a: A = new B();
+                  return a.g()
+                }""", "The method g of B cannot override the method of A, because it is static");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(): int {
+                    return 1
+                  }
+                }
+                class B extends A {
+                  protected g(): int {
+                    return 2
+                  }
+                }
+                export function f(): int {
+                  const a: A = new B();
+                  return a.g()
+                }""", "The method g of B cannot override the method of A, because its access is weaker");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  g(): int {
+                    return 1
+                  }
+                }
+                class B extends A {
+                  g(): string {
+                    return "a"
+                  }
+                }
+                export function f(): int {
+                  const a: A = new B();
+                  return a.g()
+                }""", "The method g of B cannot override the method of A, because its result String does not fit int");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  static g(): int {
+                    return 1
+                  }
+                }
+                class B extends A {
+                  g(): int {
+                    return 2
+                  }
+                }
+                export function f(): int {
+                  return new B().g()+A.g()
+                }""", "The method g of B cannot override the method of A, because the other one is static");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInheritedProtectedFields(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import { AbstractList } from "java.util";
@@ -520,6 +696,80 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return new L().g()
                 }""")).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMembersOfUnknownTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): int {
+                  const l = [new A(), new A()];
+                  let s: int = 0;
+                  for (const a of l) {
+                    s += a.v
+                  }
+                  return s
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                function g(o: any): Object {
+                  return o.v
+                }
+                export function f(): Object {
+                  return g(new A())
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): Object {
+                  const o: any = new A();
+                  o.v = 2;
+                  return o.v
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  get v(): int {
+                    return 1
+                  }
+                }
+                export function f(): Object {
+                  const o: any = new A();
+                  return o.v
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): Object {
+                  const m = {a: new A()};
+                  return m.a.v
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: int
+                }
+                export function f(): Object {
+                  const p: P = {x: 1};
+                  const o: any = p;
+                  return o.x
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class E1 extends Error {
+                  code: int = 5
+                }
+                export function f(): int {
+                  try {
+                    throw new E1("x")
+                  } catch (e: any) {
+                    return e.code
+                  }
+                }""")).isEqualTo(5);
     }
 
     @ParameterizedTest
@@ -805,6 +1055,21 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testPrivateSetters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  get x(): int {
+                    return 1
+                  }
+                  private set x(v: int) {}
+                }
+                export function f(): int {
+                  return new A().x
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testProtectedMethodsInArrowFunctions(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import { AbstractList } from "java.util";
@@ -895,6 +1160,135 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testRedeclaredFields(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  n: string = "A";
+                  hi(): string {
+                    return this.n
+                  }
+                }
+                class B extends A {
+                  n: string = "B"
+                }
+                export function f(): string {
+                  return new B().hi()
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  n: string = "A"
+                }
+                class B extends A {
+                  n: string = "B"
+                }
+                export function f(): string {
+                  const a: A = new B();
+                  return a.n
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class A {
+                  abstract n: string;
+                  hi(): string {
+                    return this.n
+                  }
+                }
+                class B extends A {
+                  n: string = "B"
+                }
+                export function f(): string {
+                  return new B().hi()
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class A {
+                  abstract x: int;
+                  d(): int {
+                    return this.x+1
+                  }
+                }
+                class B extends A {
+                  x: int = 6
+                }
+                export function f(): int {
+                  return new B().d()
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  constructor(public n: string) {}
+                  hi(): string {
+                    return this.n
+                  }
+                }
+                class B extends A {
+                  constructor(public n: string) {
+                    super("A")
+                  }
+                }
+                export function f(): string {
+                  return new B("B").hi()
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  n: string = "A"
+                }
+                class B extends A {
+                  n: string = "B"
+                }
+                function g(a: A): void {
+                  a.n = "c"
+                }
+                export function f(): string {
+                  const b = new B();
+                  g(b);
+                  return b.n
+                }""")).isEqualTo("c");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  n: string = "A";
+                  hi(): string {
+                    return this.n
+                  }
+                }
+                class B extends A {
+                  get n(): string {
+                    return "B"
+                  }
+                }
+                export function f(): string {
+                  return new B().hi()
+                }""", "The field n of A cannot be overridden by a method or an accessor in B, because every instance has the field");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  x: int = 1
+                }
+                class B extends A {
+                  x: int;
+                }
+                export function f(): Object {
+                  const b = new B();
+                  b.x = 3;
+                  return (b as A).x
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Animal {
+                  name: string = "x";
+                  speak(): string {
+                    return "..."
+                  }
+                }
+                class Dog extends Animal {
+                  name: string = "Rex";
+                  speak(): string {
+                    return this.name+" barks"
+                  }
+                }
+                export function f(): Object {
+                  const a: Array<Animal> = [new Animal(), new Dog()];
+                  return a.map(x => x.name+":"+x.speak()).join()
+                }""")).isEqualTo("x:...,Rex:Rex barks");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testReturnTypeThis(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
@@ -934,6 +1328,19 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return new B().add(3).two()
                 }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSettersWithoutParameter(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  set x() {}
+                }
+                export function f(): int {
+                  new A().x = 1;
+                  return 1
+                }""", "The setter x needs exactly one parameter");
     }
 
     @ParameterizedTest

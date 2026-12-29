@@ -9,7 +9,7 @@
 * Changed legacy decorators and their metadata to the behavior of TypeScript 5
 * Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`
 * Fixed bugs in token values, spans, the syntax tree after HTML-style comments, error messages, plugins, the sanitizer, TypeScript CommonJS output, `varDeclImports`, the precompile JSX transform and the code generation of the bytecode compiler
-* Extended the bytecode compiler with accessors, module variables, typed lists and maps, function references, object literals for interfaces and the JavaScript semantics of regular expressions
+* Extended the bytecode compiler with accessors, module variables, typed objects, lists and maps, type arguments, type guards, function references, object literals for interfaces and the JavaScript semantics of text, errors and regular expressions
 * See [Migrate from v2 to v3](migration/migrate_from_v2_to_v3.md) for the migration steps and all changes
 
 ## 2.4.0

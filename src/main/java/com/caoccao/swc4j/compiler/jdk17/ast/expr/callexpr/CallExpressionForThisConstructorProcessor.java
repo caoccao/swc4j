@@ -29,6 +29,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstructorUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Generates bytecode for this() constructor calls (constructor chaining).
@@ -56,6 +57,6 @@ public final class CallExpressionForThisConstructorProcessor extends BaseAstProc
         MemberResolver.ResolvedMethod constructor =
                 CallUtils.findConstructor(compiler, callExpr, owner, args, true);
         code.aload(0);
-        CallUtils.generateCall(compiler, code, classWriter, callExpr, args, constructor);
+        CallUtils.generateCall(compiler, code, classWriter, callExpr, args, constructor, Map.of());
     }
 }

@@ -16,9 +16,11 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstUsingDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -57,6 +59,7 @@ public final class LoopUtils {
             ClassWriter classWriter,
             List<String> labelNames,
             ISwc4jAstStmt body,
+            ISwc4jAstExpr testExpr,
             ReturnTypeInfo returnTypeInfo,
             Part test,
             Part update) throws Swc4jByteCodeCompilerException {
@@ -67,7 +70,16 @@ public final class LoopUtils {
         LoopLabelInfo continueLabel = new LoopLabelInfo(labelNames);
         context.pushBreakLabel(breakLabel);
         context.pushContinueLabel(continueLabel);
-        compiler.getStatementProcessor().generateInScope(code, classWriter, body, returnTypeInfo);
+        if (testExpr != null) {
+            TypeGuardUtils.enter(compiler, testExpr, true);
+        }
+        try {
+            compiler.getStatementProcessor().generateInScope(code, classWriter, body, returnTypeInfo);
+        } finally {
+            if (testExpr != null) {
+                TypeGuardUtils.exit(compiler);
+            }
+        }
         context.popBreakLabel();
         context.popContinueLabel();
         CodeGeneratorUtils.patchLabelPositions(code, continueLabel, code.getCurrentOffset());
@@ -105,7 +117,9 @@ public final class LoopUtils {
         } else {
             throw new Swc4jByteCodeCompilerException(
                     compiler.getMemory().getScopedSourceCode().getSourceCode(), forHead,
-                    "Unsupported loop variable: " + forHead.getClass().getSimpleName());
+                    forHead instanceof Swc4jAstUsingDecl
+                            ? "A using declaration is not supported as a loop variable. Declare the resource in the body"
+                            : "The loop variable is not supported: " + AstUtils.getSourceText(compiler, forHead));
         }
     }
 

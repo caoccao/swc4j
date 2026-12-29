@@ -19,10 +19,14 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -33,7 +37,9 @@ import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Generates bytecode for constructor calls (new expressions).
@@ -69,7 +75,8 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
                 CallUtils.findConstructor(compiler, newExpr, internalName, args, false);
         code.newInstance(classWriter.getConstantPool().addClass(internalName));
         code.dup();
-        CallUtils.generateCall(compiler, code, classWriter, newExpr, args, constructor);
+        CallUtils.generateCall(compiler, code, classWriter, newExpr, args, constructor,
+                compiler.getMemberResolver().getTypeArguments(inferElementType(newExpr), internalName));
     }
 
     /**
@@ -91,6 +98,42 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
                     "Only simple class names, qualified names, or class expressions supported in new expressions");
         }
         return compiler.getTypeResolver().resolveClass(newExpr, qualifiedName).getInternalName();
+    }
+
+    /**
+     * Infer the type of the new instance. The type arguments that the expression does not have come from the arguments.
+     *
+     * @param newExpr the new expression
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstNewExpr newExpr) throws Swc4jByteCodeCompilerException {
+        String internalName = getInternalName(newExpr);
+        String type = "L" + internalName + ";";
+        JavaTypeInfo typeInfo =
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        boolean isDeclared = typeInfo != null && typeInfo.isDeclaredInTypeScript();
+        List<GenericTypeInfo.ElementType> typeArguments = new ArrayList<>();
+        if (newExpr.getTypeArgs().isPresent()) {
+            for (ISwc4jAstTsType typeArg : newExpr.getTypeArgs().get().getParams()) {
+                typeArguments.add(compiler.getTypeResolver().toElementType(typeArg));
+            }
+        } else if (isDeclared && !typeInfo.getTypeParams().isEmpty()) {
+            List<Argument> args = CallUtils.inferArguments(
+                    compiler, newExpr.getArgs().orElse(List.of()), "constructor calls");
+            MemberResolver.ResolvedMethod constructor =
+                    CallUtils.findConstructor(compiler, newExpr, internalName, args, false);
+            Map<Object, GenericTypeInfo.ElementType> types = CallUtils.inferTypeArguments(
+                    compiler, typeInfo.getTypeParams(), constructor.methodInfo(), args, Map.of());
+            for (Swc4jAstTsTypeParam typeParam : typeInfo.getTypeParams()) {
+                // A type parameter without a known type stands for itself
+                typeArguments.add(types.getOrDefault(typeParam, new GenericTypeInfo.ElementType(
+                        ConstantJavaType.LJAVA_LANG_OBJECT, GenericTypeInfo.ofVariable(typeParam, () -> null))));
+            }
+        }
+        // The values of a Java class have the methods of Java
+        return new GenericTypeInfo.ElementType(
+                type, isDeclared && typeArguments.isEmpty() ? null : GenericTypeInfo.ofClass(typeArguments));
     }
 
     private boolean isAbstract(Swc4jAstClassExpr classExpr, String internalName) {

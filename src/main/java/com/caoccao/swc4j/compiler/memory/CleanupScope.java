@@ -36,6 +36,7 @@ public final class CleanupScope {
     private final List<Range> gaps = new ArrayList<>();
     private final LocalVariableTable.Scopes localVariableScopes;
     private final Integer resourceSlot;
+    private final int typeNarrowingDepth;
     private int gapStartPc = -1;
 
     /**
@@ -46,18 +47,21 @@ public final class CleanupScope {
      * @param breakLabelCount     the number of the labels for break
      * @param continueLabelCount  the number of the labels for continue
      * @param localVariableScopes the scopes of the local variables
+     * @param typeNarrowingDepth  the number of the conditions around the region that give types to variables
      */
     CleanupScope(
             Swc4jAstBlockStmt finallyBlock,
             Integer resourceSlot,
             int breakLabelCount,
             int continueLabelCount,
-            LocalVariableTable.Scopes localVariableScopes) {
+            LocalVariableTable.Scopes localVariableScopes,
+            int typeNarrowingDepth) {
         this.finallyBlock = finallyBlock;
         this.resourceSlot = resourceSlot;
         this.breakLabelCount = breakLabelCount;
         this.continueLabelCount = continueLabelCount;
         this.localVariableScopes = localVariableScopes;
+        this.typeNarrowingDepth = typeNarrowingDepth;
     }
 
     /**
@@ -125,6 +129,10 @@ public final class CleanupScope {
      */
     public Integer getResourceSlot() {
         return resourceSlot;
+    }
+
+    int getTypeNarrowingDepth() {
+        return typeNarrowingDepth;
     }
 
     /**

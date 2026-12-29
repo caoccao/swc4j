@@ -23,6 +23,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -45,7 +46,12 @@ public final class ClassExpressionProcessor extends BaseAstProcessor<Swc4jAstCla
             ClassWriter classWriter,
             Swc4jAstClassExpr classExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        code.ldc(classWriter.getConstantPool().addClass(
-                ClassExprUtils.ensureClassGenerated(compiler, classExpr).getInternalName()));
+        JavaTypeInfo typeInfo = ClassExprUtils.ensureClassGenerated(compiler, classExpr);
+        if (!typeInfo.getCapturedVariables().isEmpty()) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), classExpr,
+                    "A class expression that uses the variable " + typeInfo.getCapturedVariables().get(0).name()
+                            + " around it can only be instantiated directly: new (class { ... })()");
+        }
+        code.ldc(classWriter.getConstantPool().addClass(typeInfo.getInternalName()));
     }
 }

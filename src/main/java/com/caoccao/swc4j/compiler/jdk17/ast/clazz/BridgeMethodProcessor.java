@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.clazz;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
@@ -72,17 +72,6 @@ public final class BridgeMethodProcessor {
     }
 
     /**
-     * Check if a class has the method from Object, for example equals in Comparator.
-     */
-    private static boolean isObjectMethod(Method method) {
-        try {
-            return Modifier.isPublic(Object.class.getMethod(method.getName(), method.getParameterTypes()).getModifiers());
-        } catch (NoSuchMethodException e) {
-            return false;
-        }
-    }
-
-    /**
      * Check that a class does not override a final method of a Java class.
      */
     private void checkFinalMethods(ISwc4jAst ast, JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
@@ -98,6 +87,33 @@ public final class BridgeMethodProcessor {
                         && declaredMethods.contains(getKey(MemberResolver.toMethodInfo(method)))) {
                     throw getException(ast, "Class " + typeInfo.getAlias() + " cannot override the final method "
                             + method.getName() + " of " + clazz.getName());
+                }
+            }
+        }
+    }
+
+    /**
+     * Check that a method that overrides another one can replace it: it is not static, its access is not weaker, and its
+     * result fits.
+     */
+    private void checkOverrides(ISwc4jAst ast, JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
+        for (Map.Entry<String, List<MethodInfo>> entry : typeInfo.getMethods().entrySet()) {
+            for (MethodInfo methodInfo : entry.getValue()) {
+                if (methodInfo.isDefaultOverload()
+                        || methodInfo.access() == MemberAccess.PRIVATE && entry.getKey().startsWith("#")
+                        || ConstantJavaMethod.METHOD_INIT.equals(methodInfo.methodName())) {
+                    continue;
+                }
+                for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, typeInfo.getInternalName())) {
+                    for (MemberResolver.ResolvedMethod method : compiler.getMemberResolver().getMethodsByJvmName(
+                            superType, methodInfo.methodName())) {
+                        String message = getOverrideProblem(methodInfo, method.methodInfo());
+                        if (message != null) {
+                            throw getException(ast, "The method " + entry.getKey() + " of " + typeInfo.getAlias()
+                                    + " cannot override the method of " + method.owner().replace('/', '.') + ", because "
+                                    + message);
+                        }
+                    }
                 }
             }
         }
@@ -127,7 +143,7 @@ public final class BridgeMethodProcessor {
                 int modifiers = method.getModifiers();
                 if (!Modifier.isStatic(modifiers) && !method.isBridge()
                         && (Modifier.isPublic(modifiers) || Modifier.isProtected(modifiers))
-                        && !(clazz.isInterface() && isObjectMethod(method))) {
+                        && !(clazz.isInterface() && FunctionApiUtils.isObjectMethod(method))) {
                     methods.putIfAbsent(getKey(MemberResolver.toMethodInfo(method)), new InheritedMethod(
                             owner, method.getName(), MemberResolver.toMethodInfo(method), false, Modifier.isFinal(modifiers)));
                 }
@@ -181,7 +197,9 @@ public final class BridgeMethodProcessor {
                 boolean isSetter = ConstantJavaType.ABBR_VOID.equals(methodInfo.returnType())
                         && methodInfo.methodName().equals(JvmNameUtils.getSetterName(entry.getKey()))
                         && ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).size() == 1;
-                if ((isGetter || isSetter) && !fieldInfo.isStatic() && fieldInfo.access() == MemberAccess.PUBLIC) {
+                boolean isAccessible = fieldInfo.access() == MemberAccess.PUBLIC
+                        || fieldInfo.access() != MemberAccess.PRIVATE && methodInfo.access() != MemberAccess.PUBLIC;
+                if ((isGetter || isSetter) && !fieldInfo.isStatic() && isAccessible) {
                     return new MemberResolver.ResolvedField(owner.getInternalName(), fieldInfo);
                 }
             }
@@ -205,6 +223,8 @@ public final class BridgeMethodProcessor {
             throws Swc4jByteCodeCompilerException {
         String internalName = typeInfo.getInternalName();
         checkFinalMethods(ast, typeInfo);
+        checkOverrides(ast, typeInfo);
+        generateErrorAccessors(classWriter, ast, typeInfo);
         Map<String, InheritedMethod> methods = new LinkedHashMap<>();
         collectMethods(internalName, methods, new HashSet<>());
         // A method with the same descriptor overrides exactly this inherited one
@@ -250,7 +270,8 @@ public final class BridgeMethodProcessor {
                 generateDefaultMethod(classWriter, ast, methodInfo);
             } else if (!isAbstract) {
                 throw getException(ast, "Class " + internalName.replace('/', '.')
-                        + " is not abstract and does not implement " + methodInfo.methodName() + methodInfo.descriptor()
+                        + " is not abstract and does not implement "
+                        + TypeConversionUtils.toMethodText(methodInfo.methodName(), methodInfo.descriptor())
                         + " of " + method.owner.replace('/', '.'));
             }
         }
@@ -260,19 +281,23 @@ public final class BridgeMethodProcessor {
             ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, MemberResolver.ResolvedField field)
             throws Swc4jByteCodeCompilerException {
         FieldInfo fieldInfo = field.fieldInfo();
-        int fieldRef = classWriter.getConstantPool().addFieldRef(field.owner(), fieldInfo.name(), fieldInfo.descriptor());
+        MemberResolver.ResolvedField storedField = field.getStoredField();
+        String storedType = storedField.fieldInfo().descriptor();
+        int fieldRef = classWriter.getConstantPool().addFieldRef(
+                storedField.owner(), storedField.fieldInfo().name(), storedType);
         CodeBuilder code = createCodeBuilder(classWriter);
         code.aload(0);
         if (ConstantJavaType.ABBR_VOID.equals(methodInfo.returnType())) {
             String type = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(0);
             CodeGeneratorUtils.loadParameter(code, 1, type);
             ValueConversionUtils.convert(compiler, code, classWriter, ast, type, fieldInfo.descriptor());
+            ValueConversionUtils.convert(compiler, code, classWriter, ast, fieldInfo.descriptor(), storedType);
             code.putfield(fieldRef);
             code.returnVoid();
         } else {
             code.getfield(fieldRef);
             ForwardingUtils.generateReturn(
-                    compiler, code, classWriter, ast, fieldInfo.descriptor(), methodInfo.returnType());
+                    compiler, code, classWriter, ast, storedType, methodInfo.returnType());
         }
         MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                 methodInfo.methodName(), methodInfo.descriptor(), ast);
@@ -307,6 +332,29 @@ public final class BridgeMethodProcessor {
                 code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
         MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                 methodInfo.methodName(), methodInfo.descriptor(), ast, null);
+    }
+
+    /**
+     * The fields name and message of an error replace the properties of the superclass.
+     */
+    private void generateErrorAccessors(ClassWriter classWriter, ISwc4jAst ast, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
+        if (!ClassHierarchyUtils.isAssignable(compiler, "L" + typeInfo.getInternalName() + ";",
+                "Lcom/caoccao/swc4j/exceptions/JsError;")) {
+            return;
+        }
+        for (String name : List.of("message", "name")) {
+            FieldInfo fieldInfo = typeInfo.getField(name);
+            String getterName = JvmNameUtils.getGetterName(name, false);
+            if (fieldInfo != null && !fieldInfo.isStatic() && fieldInfo.inheritedField() == null
+                    && ConstantJavaType.LJAVA_LANG_STRING.equals(fieldInfo.descriptor())
+                    && typeInfo.getMethodOverloads(getterName).isEmpty()) {
+                MethodInfo getter = new MethodInfo(getterName, ConstantJavaDescriptor.__LJAVA_LANG_STRING,
+                        ConstantJavaType.LJAVA_LANG_STRING, false, false);
+                generateAccessor(classWriter, ast, getter,
+                        new MemberResolver.ResolvedField(typeInfo.getInternalName(), fieldInfo));
+            }
+        }
     }
 
     /**
@@ -371,6 +419,28 @@ public final class BridgeMethodProcessor {
                 .map(MemberResolver.ResolvedMethod::methodInfo)
                 .filter(candidate -> !candidate.isAbstract() && !candidate.isStatic()
                         && candidate.access() == MemberAccess.PUBLIC).toList();
+    }
+
+    private String getOverrideProblem(MethodInfo methodInfo, MethodInfo inheritedMethod) {
+        if (inheritedMethod.access() == MemberAccess.PRIVATE || inheritedMethod.isDefaultOverload()
+                || !methodInfo.getParameterDescriptor().equals(inheritedMethod.getParameterDescriptor())) {
+            return null;
+        }
+        if (methodInfo.isStatic() != inheritedMethod.isStatic()) {
+            return methodInfo.isStatic() ? "it is static" : "the other one is static";
+        }
+        if (methodInfo.access() != MemberAccess.PUBLIC && inheritedMethod.access() == MemberAccess.PUBLIC
+                || methodInfo.access() == MemberAccess.PRIVATE) {
+            return "its access is weaker";
+        }
+        String type = methodInfo.returnType();
+        String inheritedType = inheritedMethod.returnType();
+        return ConstantJavaType.ABBR_VOID.equals(inheritedType) || type.equals(inheritedType)
+                || !ConstantJavaType.ABBR_VOID.equals(type)
+                && compiler.getMemberResolver().isConvertible(type, inheritedType)
+                || ConstantJavaType.ABBR_VOID.equals(type) && !TypeConversionUtils.isPrimitiveType(inheritedType)
+                ? null : "its result " + TypeConversionUtils.descriptorToTypeName(type) + " does not fit "
+                + TypeConversionUtils.descriptorToTypeName(inheritedType);
     }
 
     /**

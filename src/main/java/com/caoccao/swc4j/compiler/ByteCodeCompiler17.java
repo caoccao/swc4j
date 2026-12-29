@@ -24,6 +24,7 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
 import com.caoccao.swc4j.compiler.jdk17.DeclarationCollector;
+import com.caoccao.swc4j.compiler.memory.InferredTypeRegistry;
 import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -61,8 +62,8 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         return declarations;
     }
 
-    @Override
-    void compileProgram(String code, ISwc4jAstProgram<?> program) throws Swc4jByteCodeCompilerException {
+    private void compileOnce(String code, ISwc4jAstProgram<?> program) throws Swc4jByteCodeCompilerException {
+        memory.resetCompilationContexts();
         // Initialize package scope with package prefix if present
         String packagePrefix = options.packagePrefix();
         if (packagePrefix != null && !packagePrefix.isEmpty()) {
@@ -76,8 +77,11 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         try {
             for (DeclarationCollector.Declaration declaration : collect(program.getBody())) {
                 memory.getScopedPackage().enterPackage(declaration.packageName());
-                declProcessor.generate(null, null, declaration.decl(), null);
-                memory.getScopedPackage().exitScope();
+                try {
+                    declProcessor.generate(null, null, declaration.decl(), null);
+                } finally {
+                    memory.getScopedPackage().exitScope();
+                }
             }
             functionDeclarationProcessor.generate(null, null, (Swc4jAstFnDecl) null, null);
         } finally {
@@ -86,6 +90,30 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
             // Exit package prefix scope if it was entered
             if (packagePrefix != null && !packagePrefix.isEmpty()) {
                 memory.getScopedPackage().exitScope();
+            }
+        }
+    }
+
+    @Override
+    void compileProgram(String code, ISwc4jAstProgram<?> program) throws Swc4jByteCodeCompilerException {
+        InferredTypeRegistry inferredTypes = memory.getInferredTypes();
+        inferredTypes.clear();
+        boolean isCompleted = false;
+        while (!isCompleted) {
+            ByteCodeCompilerMemory.Checkpoint checkpoint = memory.createCheckpoint();
+            inferredTypes.start();
+            try {
+                compileOnce(code, program);
+                isCompleted = !inferredTypes.isChanged();
+            } catch (Swc4jByteCodeCompilerException e) {
+                // The error can come from a variable whose type is too narrow
+                if (!inferredTypes.isChanged()) {
+                    throw e;
+                }
+            } finally {
+                if (!isCompleted) {
+                    memory.restore(checkpoint);
+                }
             }
         }
     }

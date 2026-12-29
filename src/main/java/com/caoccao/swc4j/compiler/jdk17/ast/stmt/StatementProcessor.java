@@ -27,11 +27,13 @@ import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CleanupUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstructorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.UsingResourceUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
@@ -70,7 +72,50 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
             ISwc4jAstStmt stmt,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         LineNumberUtils.setLineNumber(compiler, code, stmt);
+        TypeGuardUtils.enterStatement(compiler, stmt);
+        generateByType(code, classWriter, stmt, returnTypeInfo);
+        TypeGuardUtils.exitStatement(compiler, stmt);
+    }
 
+    @Override
+    public void generate(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            List<ISwc4jAstStmt> stmts,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        generateEarlyDeclarations(code, classWriter, stmts);
+        generateStatements(code, classWriter, stmts, returnTypeInfo);
+    }
+
+    /**
+     * Generate bytecode for a block statement.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param blockStmt      the block statement
+     * @param returnTypeInfo return type information
+     * @throws Swc4jByteCodeCompilerException if code generation fails
+     */
+    private void generateBlockStmt(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstBlockStmt blockStmt,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        context.getLocalVariableTable().enterScope();
+        try {
+            // Delegate to generate(List) which handles using declarations
+            generate(code, classWriter, blockStmt.getStmts(), returnTypeInfo);
+        } finally {
+            context.getLocalVariableTable().exitScope();
+        }
+    }
+
+    private void generateByType(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstStmt stmt,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         if (stmt instanceof Swc4jAstVarDecl varDecl) {
             compiler.getVarDeclProcessor().generate(code, classWriter, varDecl, returnTypeInfo);
         } else if (stmt instanceof Swc4jAstExprStmt exprStmt) {
@@ -111,66 +156,14 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
         } else if (stmt instanceof Swc4jAstDebuggerStmt || stmt instanceof Swc4jAstEmptyStmt) {
             // No-op: debugger and empty statements produce no bytecode
         } else {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), stmt,
-                    "Unsupported statement type: " + stmt.getClass().getSimpleName());
-        }
-    }
-
-    /**
-     * Generate bytecode for a list of statements, handling using declarations.
-     * When a using declaration is encountered at position i, the remaining statements
-     * (i+1..end) are delegated to the UsingDeclProcessor for wrapping in try-finally.
-     *
-     * @param code           the code builder
-     * @param classWriter    the class writer
-     * @param stmts          the list of statements
-     * @param returnTypeInfo return type information
-     * @throws Swc4jByteCodeCompilerException if code generation fails
-     */
-    @Override
-    public void generate(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            List<ISwc4jAstStmt> stmts,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        generateEarlyDeclarations(code, classWriter, stmts);
-        for (int i = 0; i < stmts.size(); i++) {
-            ISwc4jAstStmt stmt = stmts.get(i);
-            if (stmt instanceof Swc4jAstUsingDecl usingDecl) {
-                // Delegate to UsingResourceUtils with remaining statements
-                List<ISwc4jAstStmt> remaining = stmts.subList(i + 1, stmts.size());
-                UsingResourceUtils.generateWithRemainingStatements(
-                        compiler, code, classWriter, usingDecl, remaining, returnTypeInfo);
-                return; // UsingResourceUtils handles all remaining statements
-            }
-            generate(code, classWriter, stmt, returnTypeInfo);
-            if (!code.isReachable()) {
-                break; // No statement after this one can be executed
-            }
-        }
-    }
-
-    /**
-     * Generate bytecode for a block statement.
-     *
-     * @param code           the code builder
-     * @param classWriter    the class writer
-     * @param blockStmt      the block statement
-     * @param returnTypeInfo return type information
-     * @throws Swc4jByteCodeCompilerException if code generation fails
-     */
-    private void generateBlockStmt(
-            CodeBuilder code,
-            ClassWriter classWriter,
-            Swc4jAstBlockStmt blockStmt,
-            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        CompilationContext context = compiler.getMemory().getCompilationContext();
-        context.getLocalVariableTable().enterScope();
-        try {
-            // Delegate to generate(List) which handles using declarations
-            generate(code, classWriter, blockStmt.getStmts(), returnTypeInfo);
-        } finally {
-            context.getLocalVariableTable().exitScope();
+            String kind = stmt instanceof Swc4jAstFnDecl ? "Functions" : stmt instanceof Swc4jAstClassDecl ? "Classes"
+                    : stmt instanceof Swc4jAstTsInterfaceDecl ? "Interfaces"
+                    : stmt instanceof Swc4jAstTsTypeAliasDecl ? "Type aliases"
+                    : stmt instanceof Swc4jAstTsEnumDecl ? "Enums" : null;
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), stmt, kind == null
+                    ? "The statement is not supported: " + AstUtils.getSourceText(compiler, stmt)
+                    : kind + " inside of functions are not supported. " + (stmt instanceof Swc4jAstFnDecl
+                    ? "Use an arrow function" : "Move the declaration out of the function"));
         }
     }
 
@@ -256,6 +249,48 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
                 CodeGeneratorUtils.loadParameter(code, returnSlot, returnType);
                 CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
             });
+        }
+    }
+
+    /**
+     * Generate the statements of a block or of a clause of a switch statement, whose variables are declared already.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param stmts          the statements
+     * @param returnTypeInfo return type information for the enclosing method
+     * @throws Swc4jByteCodeCompilerException if code generation fails
+     */
+    public void generateStatements(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            List<ISwc4jAstStmt> stmts,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        int guardCount = 1;
+        TypeGuardUtils.enterBlock(compiler);
+        try {
+            for (int i = 0; i < stmts.size(); i++) {
+                ISwc4jAstStmt stmt = stmts.get(i);
+                if (stmt instanceof Swc4jAstUsingDecl usingDecl) {
+                    // The rest of the block runs while the resource is open
+                    List<ISwc4jAstStmt> remaining = stmts.subList(i + 1, stmts.size());
+                    UsingResourceUtils.generateWithRemainingStatements(
+                            compiler, code, classWriter, usingDecl, remaining, returnTypeInfo);
+                    return;
+                }
+                generate(code, classWriter, stmt, returnTypeInfo);
+                if (!code.isReachable()) {
+                    // Nothing after this statement can run
+                    break;
+                }
+                if (TypeGuardUtils.enterAfter(compiler, stmt)) {
+                    guardCount++;
+                }
+            }
+        } finally {
+            for (; guardCount > 0; guardCount--) {
+                TypeGuardUtils.exit(compiler);
+            }
         }
     }
 }

@@ -72,7 +72,7 @@ public class JsURIError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "URIError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

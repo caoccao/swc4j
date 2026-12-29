@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
@@ -29,6 +28,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.clazz.BridgeMethodProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
@@ -45,7 +45,11 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Selects the functional interface of a function, and converts function values to other functional interfaces.
@@ -59,6 +63,9 @@ public final class FunctionTypeResolver {
     private static final int ACC_PUBLIC_FINAL_SUPER_SYNTHETIC = 0x1031;
     private static final int ACC_PUBLIC_INTERFACE_ABSTRACT = 0x0601;
     private static final String FIELD_FUNCTION = "function";
+    private static final String FIELD_INSTANCE = "INSTANCE";
+    private static final String FUNCTION_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils";
+    private static final String FUNCTION_VALUE = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionValue";
     private static final String METHOD_ADAPT = "adapt";
     private static final String METHOD_CALL = "call";
     private final ByteCodeCompiler compiler;
@@ -139,13 +146,27 @@ public final class FunctionTypeResolver {
         }
     }
 
+    private void collectFunctionInterfaces(String internalName, Set<String> interfaces, Set<String> visited) {
+        for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, internalName)) {
+            if (visited.add(superType)) {
+                if (isFunctionType("L" + superType + ";")) {
+                    interfaces.add(superType);
+                } else {
+                    collectFunctionInterfaces(superType, interfaces, visited);
+                }
+            }
+        }
+    }
+
     private ClassWriter createClass(String className, String interfaceName, ClassWriter outerClassWriter) {
         ClassWriter classWriter = new ClassWriter(className, ConstantJavaType.JAVA_LANG_OBJECT);
         classWriter.setAccessFlags(ACC_PUBLIC_FINAL_SUPER_SYNTHETIC);
         classWriter.addInterface(interfaceName);
+        classWriter.addInterface(FUNCTION_VALUE);
         classWriter.joinNest(outerClassWriter);
         JavaTypeInfo typeInfo = new JavaTypeInfo(className, "", className);
         typeInfo.setDeclaredInTypeScript(true);
+        typeInfo.setFunction(true);
         typeInfo.addParentTypeInfo(new JavaTypeInfo(interfaceName, "", interfaceName, JavaType.INTERFACE));
         compiler.getMemory().getScopedJavaTypeRegistry().registerClass(className, typeInfo);
         return classWriter;
@@ -238,13 +259,14 @@ public final class FunctionTypeResolver {
      * @param code        the code
      * @param classWriter the class writer
      * @param ast         the AST node for messages
-     * @param fromType    the type descriptor of the value
+     * @param valueType   the type descriptor of the value
      * @param toType      the type descriptor of the interface
      * @throws Swc4jByteCodeCompilerException if the adapter cannot be generated
      */
     public void generateAdaptation(
-            CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String fromType, String toType)
+            CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String valueType, String toType)
             throws Swc4jByteCodeCompilerException {
+        String fromType = getFunctionInterface(valueType);
         String interfaceName = TypeConversionUtils.descriptorToInternalName(toType);
         String key = fromType + toType + getPackageName();
         String className = compiler.getMemory().getFunctionAdapterNames().get(key);
@@ -262,7 +284,15 @@ public final class FunctionTypeResolver {
             }, adapterCode -> CallUtils.generateInterfaceCall(adapterCode, adapterWriter,
                     TypeConversionUtils.descriptorToInternalName(fromType), target.methodName(), target.descriptor()));
             generateAdapterConstructor(adapterWriter, ast, fromType);
+            generateIdentityMethods(adapterWriter, ast, adapterCode -> {
+                adapterCode.aload(0);
+                adapterCode.getfield(adapterWriter.getConstantPool().addFieldRef(
+                        adapterWriter.getClassName(), FIELD_FUNCTION, fromType));
+                adapterCode.invokestatic(adapterWriter.getConstantPool().addMethodRef(FUNCTION_API_UTILS, "getIdentity",
+                        ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
+            });
             generateAdaptMethod(adapterWriter, ast, fromType, toType);
+            new BridgeMethodProcessor(compiler).generateOptionalMethods(adapterWriter, ast, interfaceName);
             addClass(adapterWriter, ast);
         }
         code.invokestatic(classWriter.getConstantPool().addMethodRef(className, METHOD_ADAPT, descriptor));
@@ -281,6 +311,49 @@ public final class FunctionTypeResolver {
         code.returnVoid();
         MethodGenerationUtils.addMethod(compiler, adapterWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                 ConstantJavaMethod.METHOD_INIT, "(" + fromType + ")V", ast, null);
+    }
+
+    /**
+     * Generate the methods that make all values of the same function equal.
+     */
+    private void generateIdentityMethods(ClassWriter classWriter, ISwc4jAst ast, CodePart identity)
+            throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        CodeBuilder code = new CodeBuilder();
+        identity.generate(code);
+        code.areturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                "getFunctionIdentity", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, ast, null);
+        code = new CodeBuilder();
+        code.aload(0);
+        code.aload(1);
+        code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, "isSame", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
+        code.ireturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z, ast, null);
+        code = new CodeBuilder();
+        identity.generate(code);
+        code.invokevirtual(cp.addMethodRef(
+                ConstantJavaType.JAVA_LANG_OBJECT, "hashCode", ConstantJavaDescriptor.__I));
+        code.ireturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                "hashCode", ConstantJavaDescriptor.__I, ast, null);
+    }
+
+    private void generateInstanceField(ClassWriter classWriter, ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        String type = "L" + classWriter.getClassName() + ";";
+        classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC
+                | MethodGenerationUtils.ACC_FINAL, FIELD_INSTANCE, type);
+        CodeBuilder code = new CodeBuilder();
+        code.newInstance(cp.addClass(classWriter.getClassName()));
+        code.dup();
+        code.invokespecial(cp.addMethodRef(
+                classWriter.getClassName(), ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        code.putstatic(cp.addFieldRef(classWriter.getClassName(), FIELD_INSTANCE, type));
+        code.returnVoid();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_STATIC,
+                "<clinit>", ConstantJavaDescriptor.__V, ast, null);
     }
 
     /**
@@ -321,7 +394,7 @@ public final class FunctionTypeResolver {
     public void generateReference(
             CodeBuilder code, ClassWriter classWriter, FunctionReference reference, String targetType)
             throws Swc4jByteCodeCompilerException {
-        String type = getSamInfo(targetType) == null ? getReferenceType(reference) : targetType;
+        String type = getSamInfo(targetType) == null ? getReferenceType(reference).type() : targetType;
         ScopedFunctionalInterfaceRegistry.SamMethodInfo samInfo = getSamInfo(type);
         MemberResolver.ResolvedMethod method = findReferencedMethod(reference, samInfo);
         if (method == null) {
@@ -347,12 +420,16 @@ public final class FunctionTypeResolver {
             constructorCode.returnVoid();
             MethodGenerationUtils.addMethod(compiler, referenceWriter, constructorCode, MethodGenerationUtils.ACC_PUBLIC,
                     ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V, reference.expr(), null);
+            String identity = method.owner() + "." + methodInfo.methodName();
+            generateIdentityMethods(referenceWriter, reference.expr(),
+                    referenceCode -> referenceCode.ldc(referenceWriter.getConstantPool().addString(identity)));
+            generateInstanceField(referenceWriter, reference.expr());
+            new BridgeMethodProcessor(compiler).generateOptionalMethods(
+                    referenceWriter, reference.expr(), TypeConversionUtils.descriptorToInternalName(type));
             addClass(referenceWriter, reference.expr());
         }
-        code.newInstance(classWriter.getConstantPool().addClass(className));
-        code.dup();
-        code.invokespecial(classWriter.getConstantPool().addMethodRef(
-                className, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        // A function is one object, so every use of its name has the same value
+        code.getstatic(classWriter.getConstantPool().addFieldRef(className, FIELD_INSTANCE, "L" + className + ";"));
     }
 
     private String getClassPrefix() {
@@ -363,6 +440,68 @@ public final class FunctionTypeResolver {
     private Swc4jByteCodeCompilerException getException(ISwc4jAst ast, String message) {
         return new Swc4jByteCodeCompilerException(
                 compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
+    }
+
+    /**
+     * Get the functional interface of a function type, or the only functional interface that a class implements.
+     */
+    private String getFunctionInterface(String type) {
+        if (!TypeConversionUtils.isObjectDescriptor(type) || getSamInfo(type) != null) {
+            return type;
+        }
+        Set<String> interfaces = new LinkedHashSet<>();
+        collectFunctionInterfaces(TypeConversionUtils.descriptorToInternalName(type), interfaces, new HashSet<>());
+        return interfaces.size() == 1 ? "L" + interfaces.iterator().next() + ";" : type;
+    }
+
+    /**
+     * Get the type of a function with the signature of a method.
+     *
+     * @param methodInfo the method
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType getFunctionType(MethodInfo methodInfo) throws Swc4jByteCodeCompilerException {
+        List<String> types = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
+        for (int i = 0; i < types.size(); i++) {
+            paramTypes.add(new GenericTypeInfo.ElementType(
+                    types.get(i), methodInfo.signature().getParameterTypeInfo(i)));
+        }
+        return new GenericTypeInfo.ElementType(
+                getInterfaceDescriptor(types, methodInfo.returnType(), methodInfo.isVarArgs()),
+                GenericTypeInfo.ofFunction(paramTypes, methodInfo.getReturnElementType()));
+    }
+
+    /**
+     * Get the types of the parameters and of the result of a function type.
+     *
+     * @param functionType the function type or an interface with one abstract method
+     * @return the information or null if only the descriptors are known
+     */
+    public GenericTypeInfo getFunctionTypeInfo(GenericTypeInfo.ElementType functionType) {
+        if (functionType.isKind(GenericTypeInfo.Kind.FUNCTION)) {
+            return functionType.genericTypeInfo();
+        }
+        ScopedFunctionalInterfaceRegistry.SamMethodInfo samInfo = getSamInfo(functionType.type());
+        if (samInfo == null) {
+            return null;
+        }
+        String internalName = TypeConversionUtils.descriptorToInternalName(functionType.type());
+        for (MemberResolver.ResolvedMethod method : compiler.getMemberResolver()
+                .getMethodsByJvmName(internalName, samInfo.methodName())) {
+            MethodInfo methodInfo = method.methodInfo();
+            if (methodInfo.isAbstract() && methodInfo.descriptor().equals(samInfo.methodDescriptor())) {
+                List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
+                for (int i = 0; i < samInfo.paramTypes().size(); i++) {
+                    paramTypes.add(new GenericTypeInfo.ElementType(
+                            samInfo.paramTypes().get(i), methodInfo.signature().getParameterTypeInfo(i)));
+                }
+                return GenericTypeInfo.ofFunction(paramTypes, methodInfo.getReturnElementType())
+                        .substitute(compiler.getMemberResolver().getTypeArguments(functionType, method.owner()));
+            }
+        }
+        return null;
     }
 
     /**
@@ -442,23 +581,21 @@ public final class FunctionTypeResolver {
     }
 
     /**
-     * Get the functional interface with the types of the only overload of a function.
+     * Get the type of a reference if the target type is not known.
      *
-     * @param reference the function
-     * @return the type descriptor of the interface
-     * @throws Swc4jByteCodeCompilerException if the function has several overloads
+     * @param reference the reference
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException if the name has several overloads
      */
-    public String getReferenceType(FunctionReference reference) throws Swc4jByteCodeCompilerException {
+    public GenericTypeInfo.ElementType getReferenceType(FunctionReference reference)
+            throws Swc4jByteCodeCompilerException {
         List<MethodInfo> methodInfos = reference.methods().stream().map(MemberResolver.ResolvedMethod::methodInfo)
                 .filter(methodInfo -> !methodInfo.isDefaultOverload()).toList();
         if (methodInfos.size() != 1) {
             throw getException(reference.expr(), "The type of " + reference.name()
                     + " is ambiguous, because it has several overloads. Add a type annotation");
         }
-        MethodInfo methodInfo = methodInfos.get(0);
-        return getInterfaceDescriptor(
-                ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()),
-                methodInfo.returnType(), methodInfo.isVarArgs());
+        return getFunctionType(methodInfos.get(0));
     }
 
     private ScopedFunctionalInterfaceRegistry.SamMethodInfo getSamInfo(String type) {
@@ -468,16 +605,17 @@ public final class FunctionTypeResolver {
     }
 
     /**
-     * Check if a function value has to be adapted to another functional interface, and if this is possible.
+     * Can a value of a function type be converted to another function type. An instance of a class that implements one
+     * functional interface can be used as a function, too.
      *
-     * @param fromType the type descriptor of the value
-     * @param toType   the type descriptor of the interface
-     * @return true if both are functional interfaces with compatible types, but not subtypes of each other
+     * @param fromType the type of the value
+     * @param toType   the functional interface
+     * @return true : yes, false : no
      */
     public boolean isAdaptable(String fromType, String toType) {
-        var fromInfo = getSamInfo(fromType);
-        var toInfo = fromInfo == null ? null : getSamInfo(toType);
-        return toInfo != null && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)
+        var toInfo = getSamInfo(toType);
+        var fromInfo = toInfo == null ? null : getSamInfo(getFunctionInterface(fromType));
+        return fromInfo != null && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)
                 && ForwardingUtils.isForwardable(
                 compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo));
     }
@@ -507,6 +645,39 @@ public final class FunctionTypeResolver {
             throws Swc4jByteCodeCompilerException {
         FunctionReference reference = findReference(expr);
         return reference == null || findReferencedMethod(reference, getSamInfo(interfaceType)) != null;
+    }
+
+    /**
+     * Is a type a function type, which is an interface with one abstract method that was declared for functions.
+     *
+     * @param type the type descriptor
+     * @return true : yes, false : no
+     */
+    public boolean isFunctionType(String type) {
+        if (getSamInfo(type) == null) {
+            return false;
+        }
+        String internalName = TypeConversionUtils.descriptorToInternalName(type);
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        if (typeInfo != null && typeInfo.isDeclaredInTypeScript()) {
+            return true;
+        }
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(internalName.replace('/', '.'));
+        return clazz != null && clazz.isAnnotationPresent(FunctionalInterface.class);
+    }
+
+    /**
+     * Is a type the type of a function that can only be called. An interface of the program can also be the type of an
+     * object with one method.
+     *
+     * @param type the type descriptor
+     * @return true : yes, false : no
+     */
+    public boolean isPureFunctionType(String type) {
+        JavaTypeInfo typeInfo = !TypeConversionUtils.isObjectDescriptor(type) ? null
+                : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(type));
+        return typeInfo != null && typeInfo.isDeclaredInTypeScript() ? typeInfo.isFunction() : isFunctionType(type);
     }
 
     @FunctionalInterface

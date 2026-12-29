@@ -21,6 +21,7 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -58,6 +59,8 @@ public final class CallExpressionForSuperConstructorProcessor extends BaseAstPro
         MemberResolver.ResolvedMethod constructor =
                 CallUtils.findConstructor(compiler, callExpr, owner, args, true);
         code.aload(0);
-        CallUtils.generateCall(compiler, code, classWriter, callExpr, args, constructor);
+        CallUtils.generateCall(compiler, code, classWriter, callExpr, args, constructor,
+                compiler.getMemberResolver().getTypeArguments(
+                        new GenericTypeInfo.ElementType("L" + currentClass + ";", null), owner));
     }
 }

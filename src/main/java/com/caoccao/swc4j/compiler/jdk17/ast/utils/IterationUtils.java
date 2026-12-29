@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
 import com.caoccao.swc4j.ast.pat.Swc4jAstArrayPat;
@@ -44,34 +44,28 @@ public final class IterationUtils {
     }
 
     /**
-     * Get the type of the values that a for-of loop assigns to its variable or pattern.
+     * Get the type of the values that a for-of loop reads.
      *
      * @param compiler  the compiler
      * @param forOfStmt the loop
      * @return the type
-     * @throws Swc4jByteCodeCompilerException if the type of the collection cannot be resolved
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static ElementType getElementType(ByteCodeCompiler compiler, Swc4jAstForOfStmt forOfStmt)
             throws Swc4jByteCodeCompilerException {
-        String type = compiler.getTypeResolver().inferTypeFromExpr(forOfStmt.getRight());
-        IterationType iterationType = getIterationType(compiler, type);
-        if (iterationType == IterationType.STRING) {
-            return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
+        ElementType iterableType = compiler.getTypeResolver().inferElementType(forOfStmt.getRight());
+        // A loop with a single variable gets the entry of the map itself
+        if (getIterationType(compiler, iterableType.type()) == IterationType.MAP && !isPattern(forOfStmt.getLeft())) {
+            return new ElementType(ConstantJavaType.LJAVA_UTIL_MAP_ENTRY, null);
         }
-        GenericTypeInfo genericTypeInfo = compiler.getTypeResolver().inferGenericTypeInfo(forOfStmt.getRight());
-        ElementType elementType = genericTypeInfo == null ? null : genericTypeInfo.getElementType();
-        if (iterationType == IterationType.ARRAY) {
-            return new ElementType(TypeConversionUtils.getArrayElementType(type),
-                    elementType == null ? null : elementType.genericTypeInfo());
+        ElementType elementType = getSpreadType(compiler, iterableType);
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(elementType.type())
+                && AstUtils.stripParentheses(forOfStmt.getRight()) instanceof Swc4jAstArrayLit arrayLit) {
+            // Nothing else can change the elements of a literal
+            elementType = new ElementType(TypeConversionUtils.getWrapperType(
+                    compiler.getTypeResolver().inferArrayElementType(arrayLit)), null);
         }
-        if (iterationType == IterationType.MAP) {
-            return !isPattern(forOfStmt.getLeft()) ? new ElementType(ConstantJavaType.LJAVA_UTIL_MAP_ENTRY, null)
-                    : new ElementType(ConstantJavaType.LJAVA_UTIL_LIST, elementType == null ? null
-                    : GenericTypeInfo.ofTuple(List.of(new ElementType(genericTypeInfo.keyType(), null), elementType)));
-        }
-        return elementType == null || iterationType != IterationType.ITERABLE
-                ? new ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null)
-                : new ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+        return elementType;
     }
 
     /**
@@ -101,6 +95,44 @@ public final class IterationUtils {
                 ? IterationType.MAP
                 : ClassHierarchyUtils.isAssignable(compiler, typeDescriptor, "Ljava/lang/Iterable;")
                 ? IterationType.ITERABLE : null;
+    }
+
+    /**
+     * Get the type of the values that a value contains.
+     *
+     * @param compiler the compiler
+     * @param type     the type of the list, the array, the map or the string
+     * @return the type
+     */
+    public static ElementType getSpreadType(ByteCodeCompiler compiler, ElementType type) {
+        IterationType iterationType = getIterationType(compiler, type.type());
+        if (iterationType == IterationType.STRING) {
+            return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
+        }
+        GenericTypeInfo genericTypeInfo = type.genericTypeInfo();
+        ElementType elementType = genericTypeInfo == null ? null : genericTypeInfo.getElementType();
+        if (iterationType == IterationType.ARRAY) {
+            return new ElementType(TypeConversionUtils.getArrayElementType(type.type()),
+                    elementType == null ? null : elementType.genericTypeInfo());
+        }
+        if (iterationType == IterationType.MAP) {
+            return new ElementType(ConstantJavaType.LJAVA_UTIL_LIST, elementType == null ? null
+                    : GenericTypeInfo.ofTuple(List.of(new ElementType(genericTypeInfo.getKeyType(), null), elementType)));
+        }
+        return elementType == null || iterationType != IterationType.ITERABLE || !genericTypeInfo.isArray()
+                ? ElementType.OBJECT : new ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
+    }
+
+    /**
+     * Is a type a list or a Java array.
+     *
+     * @param compiler the compiler
+     * @param type     the type descriptor or null
+     * @return true : yes, false : no
+     */
+    public static boolean isList(ByteCodeCompiler compiler, String type) {
+        return TypeConversionUtils.isArrayDescriptor(type) || TypeConversionUtils.isObjectDescriptor(type)
+                && ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST);
     }
 
     /**

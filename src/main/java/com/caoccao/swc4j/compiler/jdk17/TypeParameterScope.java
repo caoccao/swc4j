@@ -40,6 +40,7 @@ public final class TypeParameterScope {
      */
     private final Map<String, GenericTypeInfo.ElementType> typeArguments = new HashMap<>();
     private final Map<String, ISwc4jAstTsType> typeParameterConstraints;
+    private final Map<String, Swc4jAstTsTypeParam> typeParams = new HashMap<>();
 
     /**
      * Instantiates a new Type parameter scope.
@@ -62,6 +63,7 @@ public final class TypeParameterScope {
                 // Constraint is the upper bound, or null for Object
                 ISwc4jAstTsType constraint = param.getConstraint().orElse(null);
                 scope.addTypeParameter(name, constraint);
+                scope.typeParams.put(name, param);
             }
         }
         return scope;
@@ -98,6 +100,25 @@ public final class TypeParameterScope {
      */
     public GenericTypeInfo.ElementType getTypeArgument(String name) {
         return typeArguments.get(name);
+    }
+
+    /**
+     * Get the type arguments that replace the type parameters.
+     *
+     * @return the types by the name of the type parameter
+     */
+    public Map<String, GenericTypeInfo.ElementType> getTypeArguments() {
+        return typeArguments;
+    }
+
+    /**
+     * Get the declaration of a type parameter.
+     *
+     * @param name the type parameter name
+     * @return the declaration, or null if it is not known
+     */
+    public Swc4jAstTsTypeParam getTypeParam(String name) {
+        return typeParams.get(name);
     }
 
     /**

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
@@ -29,6 +28,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
@@ -78,6 +78,7 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         String enumDescriptor = "L" + internalName + ";";
         ClassWriter enumWriter = new ClassWriter(internalName, ConstantJavaType.JAVA_LANG_ENUM);
         enumWriter.setAccessFlags(ENUM_ACCESS_FLAGS);
+        enumWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/EnumValue");
         typeInfo.getFields().values().forEach(fieldInfo ->
                 enumWriter.addField(MEMBER_ACCESS_FLAGS, fieldInfo.name(), enumDescriptor));
         enumWriter.addField(ACC_PRIVATE | MethodGenerationUtils.ACC_FINAL, FIELD_VALUE, valueType);
@@ -89,6 +90,7 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
             generateValuesMethod(enumWriter, tsEnumDecl);
             generateValueOfMethod(enumWriter, tsEnumDecl);
             generateGetValueMethod(enumWriter, tsEnumDecl, valueType);
+            generateGetEnumValueMethod(enumWriter, tsEnumDecl, valueType);
             generateFromValueMethod(enumWriter, tsEnumDecl, valueType);
             compiler.getMemory().addByteCode(internalName, enumWriter.toByteArray(), tsEnumDecl);
         } catch (IOException | IllegalStateException e) {
@@ -173,6 +175,21 @@ public final class TsEnumDeclProcessor extends BaseAstProcessor<Swc4jAstTsEnumDe
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
                 MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_STATIC,
                 "fromValue", "(" + valueType + ")" + enumDescriptor, enumDecl, null);
+    }
+
+    private void generateGetEnumValueMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, String valueType)
+            throws Swc4jByteCodeCompilerException {
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        code.getfield(classWriter.getConstantPool().addFieldRef(classWriter.getClassName(), FIELD_VALUE, valueType));
+        if (TypeConversionUtils.isPrimitiveType(valueType)) {
+            TypeConversionUtils.boxPrimitiveType(
+                    code, classWriter, valueType, TypeConversionUtils.getWrapperType(valueType));
+        }
+        code.areturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC,
+                "getEnumValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, enumDecl, null);
     }
 
     private void generateGetValueMethod(ClassWriter classWriter, Swc4jAstTsEnumDecl enumDecl, String valueType)

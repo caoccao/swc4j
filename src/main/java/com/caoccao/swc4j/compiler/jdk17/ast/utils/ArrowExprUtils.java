@@ -27,13 +27,18 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeNarrowing;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Utility class for arrow expressions.
@@ -43,43 +48,69 @@ public final class ArrowExprUtils {
     }
 
     /**
-     * Analyzes the return type of an arrow function with parameters of the given types.
+     * Get the type of the result of an arrow function.
      *
-     * @param compiler   the bytecode compiler
-     * @param arrowExpr  the arrow expression AST
-     * @param paramTypes the parameter type descriptors
-     * @return the return type information
-     * @throws Swc4jByteCodeCompilerException if return type analysis fails
+     * @param compiler   the compiler
+     * @param arrowExpr  the arrow function
+     * @param paramTypes the types of the parameters
+     * @return the return type info
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static ReturnTypeInfo analyzeReturnType(
-            ByteCodeCompiler compiler, Swc4jAstArrowExpr arrowExpr, List<String> paramTypes)
+            ByteCodeCompiler compiler, Swc4jAstArrowExpr arrowExpr, List<GenericTypeInfo.ElementType> paramTypes)
             throws Swc4jByteCodeCompilerException {
         TypeResolver typeResolver = compiler.getTypeResolver();
         if (arrowExpr.getReturnType().isPresent()) {
             return typeResolver.analyzeReturnTypeFromAnnotation(arrowExpr.getReturnType().get());
         }
-        // The body has its own variables, which must not change those of the surrounding method
         CompilationContext outerContext = compiler.getMemory().getCompilationContext();
+        Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes = new HashMap<>();
+        List<CapturedVariable> capturedVariables = new ArrayList<>();
+        for (String name : BindingAnalyzer.findFreeNames(arrowExpr.getParams(), arrowExpr.getBody())) {
+            String type = outerContext.getInferredType(name, null);
+            if (type != null) {
+                CapturedVariable capturedVariable = new CapturedVariable(
+                        name, null, type, false, type, false, outerContext.getVariableDetails(name));
+                capturedVariables.add(capturedVariable);
+                GenericTypeInfo.ElementType narrowedType = VariableUtils.getNarrowedType(compiler, name);
+                if (narrowedType != null) {
+                    narrowedTypes.put(capturedVariable, narrowedType);
+                }
+            }
+        }
+        // The body can only see the variables that it captures, and its variables do not need slots
         CompilationContext context = compiler.getMemory().pushCompilationContext(false);
         try {
             context.enterNestedFunction(
                     outerContext, outerContext.getCurrentClassInternalName(), outerContext.isStaticContext());
-            for (String name : BindingAnalyzer.findFreeNames(arrowExpr.getParams(), arrowExpr.getBody())) {
-                String type = outerContext.getInferredType(name, null);
-                if (type != null) {
-                    context.getCapturedVariables().put(name, new CapturedVariable(
-                            name, null, type, false, type, false, outerContext.getVariableDetails(name)));
-                }
-            }
+            capturedVariables.forEach(capturedVariable ->
+                    context.getCapturedVariables().put(capturedVariable.name(), capturedVariable));
+            enterNarrowedTypes(context, narrowedTypes);
             compiler.getVariableAnalyzer().analyzeParameters(arrowExpr.getParams(), paramTypes);
             if (arrowExpr.getBody() instanceof Swc4jAstFunctionBody functionBody) {
                 return typeResolver.analyzeReturnType(null, functionBody);
             }
-            return typeResolver.createReturnTypeInfoFromDescriptor(
-                    typeResolver.inferTypeFromExpr((ISwc4jAstExpr) arrowExpr.getBody()));
+            GenericTypeInfo.ElementType returnType =
+                    typeResolver.inferElementType((ISwc4jAstExpr) arrowExpr.getBody());
+            return typeResolver.createReturnTypeInfo(returnType.type() == null
+                    ? GenericTypeInfo.ElementType.OBJECT : returnType);
         } finally {
             compiler.getMemory().popCompilationContext();
         }
+    }
+
+    /**
+     * Give the variables that a function captures the types of the type guards around the function.
+     *
+     * @param context       the compilation context of the function
+     * @param narrowedTypes the types by captured variable
+     */
+    public static void enterNarrowedTypes(
+            CompilationContext context, Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes) {
+        Map<List<Object>, TypeNarrowing.NarrowedType> types = new HashMap<>();
+        narrowedTypes.forEach((capturedVariable, type) -> types.put(
+                List.of(capturedVariable), new TypeNarrowing.NarrowedType(type, List.of(capturedVariable.name()))));
+        context.getTypeNarrowing().enterScope(types);
     }
 
     /**

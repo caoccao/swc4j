@@ -14,11 +14,16 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstSeqExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
@@ -30,6 +35,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
+import java.util.List;
 
 /**
  * Decides which types a literal can get. The source code has no suffix such as {@code 1.5f}, so the type that is
@@ -37,6 +43,36 @@ import java.math.BigDecimal;
  */
 public final class LiteralUtils {
     private LiteralUtils() {
+    }
+
+    /**
+     * Get the value of a constant that a type can consist of.
+     *
+     * @param expr the expression
+     * @return the string, the number as a BigDecimal, the boolean, or null if the expression is something else
+     */
+    public static Object getConstant(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (innerExpr instanceof Swc4jAstStr str) {
+            return str.getValue();
+        }
+        if (innerExpr instanceof Swc4jAstBool bool) {
+            return bool.isValue();
+        }
+        BigDecimal number = ConstantUtils.getNumber(innerExpr);
+        return number == null ? null : number.stripTrailingZeros();
+    }
+
+    /**
+     * Is an expression a literal or a function that adopts the type that its surroundings want.
+     *
+     * @param expr the expression
+     * @return true : yes, false : no
+     */
+    public static boolean isContextual(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        return innerExpr instanceof Swc4jAstArrayLit || innerExpr instanceof Swc4jAstObjectLit
+                || innerExpr instanceof Swc4jAstArrowExpr || innerExpr instanceof Swc4jAstFnExpr;
     }
 
     /**
@@ -61,10 +97,33 @@ public final class LiteralUtils {
             return ConstantJavaType.ABBR_CHARACTER.equals(primitiveType) && str.getValue().length() == 1;
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit) {
-            return compiler.getObjectLiteralProcessor().isInstance(objectLit, type);
+            return ClassHierarchyUtils.isAssignable(compiler, ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, type)
+                    || compiler.getObjectLiteralProcessor().isInstance(objectLit, type);
         }
-        if (!(innerExpr instanceof Swc4jAstArrayLit arrayLit) || !TypeConversionUtils.isArrayDescriptor(type)) {
+        if (innerExpr instanceof Swc4jAstArrowExpr || innerExpr instanceof Swc4jAstFnExpr) {
+            List<String> paramTypes =
+                    compiler.getMemory().getScopedFunctionalInterfaceRegistry().getParamTypes(type);
+            return paramTypes != null
+                    && compiler.getFunctionTypeResolver().getParameterCount(innerExpr) <= paramTypes.size();
+        }
+        if (innerExpr instanceof Swc4jAstCondExpr condExpr) {
+            return isFitting(compiler, condExpr.getCons(), type) && isFitting(compiler, condExpr.getAlt(), type);
+        }
+        if (innerExpr instanceof Swc4jAstBinExpr binExpr) {
+            return switch (binExpr.getOp()) {
+                case LogicalAnd, LogicalOr, NullishCoalescing -> !TypeConversionUtils.isPrimitiveType(type)
+                        && isFitting(compiler, binExpr.getLeft(), type) && isFitting(compiler, binExpr.getRight(), type);
+                default -> false;
+            };
+        }
+        if (innerExpr instanceof Swc4jAstSeqExpr seqExpr && !seqExpr.getExprs().isEmpty()) {
+            return isConvertible(compiler, seqExpr.getExprs().get(seqExpr.getExprs().size() - 1), type);
+        }
+        if (!(innerExpr instanceof Swc4jAstArrayLit arrayLit)) {
             return false;
+        }
+        if (!TypeConversionUtils.isArrayDescriptor(type)) {
+            return ClassHierarchyUtils.isAssignable(compiler, ConstantJavaType.LJAVA_UTIL_ARRAYLIST, type);
         }
         String elementType = TypeConversionUtils.getArrayElementType(type);
         for (var elem : arrayLit.getElems()) {
@@ -82,6 +141,28 @@ public final class LiteralUtils {
             }
         }
         return true;
+    }
+
+    /**
+     * Is an expression an array literal or an object literal without elements, which fits every element type.
+     *
+     * @param expr the expression
+     * @return true : yes, false : no
+     */
+    public static boolean isEmptyLiteral(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        return innerExpr instanceof Swc4jAstArrayLit arrayLit && arrayLit.getElems().isEmpty()
+                || innerExpr instanceof Swc4jAstObjectLit objectLit && objectLit.getProps().isEmpty();
+    }
+
+    private static boolean isFitting(ByteCodeCompiler compiler, ISwc4jAstExpr expr, String type)
+            throws Swc4jByteCodeCompilerException {
+        if (isConvertible(compiler, expr, type)) {
+            return true;
+        }
+        String actualType = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        return actualType == null || CodeBuilder.TYPE_NULL.equals(actualType) ? !TypeConversionUtils.isPrimitiveType(type)
+                : compiler.getMemberResolver().isConvertible(actualType, type);
     }
 
     /**

@@ -26,6 +26,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -139,7 +140,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             }
             case ConstantJavaMethod.METHOD_REPEAT -> {
                 generateIntArgument(code, classWriter, args, 0, 0);
-                invokeString(code, classWriter, methodName, ConstantJavaDescriptor.I__LJAVA_LANG_STRING);
+                invokeHelper(code, classWriter, methodName, "I", ConstantJavaType.LJAVA_LANG_STRING);
                 usedCount = 1;
             }
             case ConstantJavaMethod.METHOD_REPLACE, ConstantJavaMethod.METHOD_REPLACE_ALL -> {
@@ -268,6 +269,18 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                     ConstantJavaType.ABBR_BOOLEAN;
             case ConstantJavaMethod.METHOD_MATCH, ConstantJavaMethod.METHOD_MATCH_ALL,
                     ConstantJavaMethod.METHOD_SPLIT -> ConstantJavaType.LJAVA_UTIL_ARRAYLIST;
+            default -> null;
+        };
+    }
+
+    @Override
+    GenericTypeInfo inferTypeInfo(ApiCall call) {
+        GenericTypeInfo stringListInfo =
+                GenericTypeInfo.ofArray(new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_STRING, null));
+        return switch (call.methodName()) {
+            case ConstantJavaMethod.METHOD_MATCH, ConstantJavaMethod.METHOD_SPLIT -> stringListInfo;
+            case ConstantJavaMethod.METHOD_MATCH_ALL -> GenericTypeInfo.ofArray(
+                    new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_UTIL_LIST, stringListInfo));
             default -> null;
         };
     }

@@ -17,8 +17,10 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 
 import java.util.Optional;
 
@@ -32,6 +34,8 @@ import java.util.Optional;
  * @param access          the access
  * @param isReadonly      whether only the class itself can set the field while it creates the instance or the class
  * @param genericTypeInfo the declared content of a collection or null
+ * @param declaration     the declaration if the type was inferred from the initial value, otherwise null
+ * @param inheritedField  the field of a superclass that this field declares again or null
  */
 public record FieldInfo(
         String name,
@@ -40,7 +44,9 @@ public record FieldInfo(
         Optional<ISwc4jAstExpr> initializer,
         MemberAccess access,
         boolean isReadonly,
-        GenericTypeInfo genericTypeInfo) {
+        GenericTypeInfo genericTypeInfo,
+        ISwc4jAst declaration,
+        MemberResolver.ResolvedField inheritedField) {
     /**
      * Constructs the info of a public field without an initial value.
      *
@@ -49,6 +55,6 @@ public record FieldInfo(
      * @param isStatic   whether the field is static
      */
     public FieldInfo(String name, String descriptor, boolean isStatic) {
-        this(name, descriptor, isStatic, Optional.empty(), MemberAccess.PUBLIC, false, null);
+        this(name, descriptor, isStatic, Optional.empty(), MemberAccess.PUBLIC, false, null, null, null);
     }
 }

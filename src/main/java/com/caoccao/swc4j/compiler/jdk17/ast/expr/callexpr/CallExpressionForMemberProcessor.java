@@ -21,16 +21,21 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstMemberProp;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamInstantiation;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
+import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
@@ -39,6 +44,8 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * Generates the calls of members: the methods of classes, the JavaScript methods of arrays, lists and strings, and
@@ -67,15 +74,32 @@ public final class CallExpressionForMemberProcessor {
     }
 
     /**
-     * Generate the call.
+     * Find the method that a call runs.
      *
-     * @param code        the code
+     * @param ast        the call
+     * @param memberExpr the member
+     * @param args       the arguments
+     * @return the method or null if the member is a function value or a method of JavaScript
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public MemberResolver.ResolvedMethod findMethod(
+            ISwc4jAst ast, Swc4jAstMemberExpr memberExpr, List<Swc4jAstExprOrSpread> args)
+            throws Swc4jByteCodeCompilerException {
+        return resolve(ast, memberExpr, args).method;
+    }
+
+    /**
+     * Generate the call of a member.
+     *
+     * @param code        the code builder
      * @param classWriter the class writer
      * @param ast         the call
-     * @param memberExpr  the callee
+     * @param memberExpr  the member
      * @param args        the arguments
-     * @param hasReceiver true if the receiver is on the stack already
-     * @throws Swc4jByteCodeCompilerException if there is no matching method
+     * @param typeArgs    the type arguments
+     * @param returnTypeInfo the wanted type or null
+     * @param hasReceiver true if the receiver is already on the stack
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public void generate(
             CodeBuilder code,
@@ -83,33 +107,43 @@ public final class CallExpressionForMemberProcessor {
             ISwc4jAst ast,
             Swc4jAstMemberExpr memberExpr,
             List<Swc4jAstExprOrSpread> args,
+            Optional<Swc4jAstTsTypeParamInstantiation> typeArgs,
+            ReturnTypeInfo returnTypeInfo,
             boolean hasReceiver) throws Swc4jByteCodeCompilerException {
         MemberCall call = resolve(ast, memberExpr, args);
         if (call.method != null && call.method.methodInfo().isStatic()) {
-            CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method);
+            CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method,
+                    CallUtils.getTypeArguments(compiler, null, call.method, typeArgs, call.args));
             return;
         }
         if (call.location != null && !hasReceiver) {
+            // The receiver of the member is a part of the location
             call.location.generateValue(code, classWriter);
         } else if (!hasReceiver) {
-            compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), call.receiverType);
+            compiler.getExpressionProcessor().generateValue(
+                    code, classWriter, memberExpr.getObj(), call.valueType);
         } else if (call.location != null) {
             call.location.generateLoad(code, classWriter);
         }
         if (call.location != null) {
-            functionalInterfaceProcessor.generateCall(code, classWriter, ast, call.location.getType(), args);
+            functionalInterfaceProcessor.generateCall(
+                    code, classWriter, ast, call.location.getElementType(), args);
+        } else if (call.isText) {
+            StringApiUtils.convertToString(code, classWriter, call.receiver.type());
         } else if (call.method != null) {
-            CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method);
-            String returnType = getReturnType(call);
-            if (!returnType.equals(call.method.methodInfo().returnType())) {
-                // The method returns its receiver, which has a more specific type here
-                code.checkcast(classWriter.getConstantPool().addClass(
-                        TypeConversionUtils.descriptorToInternalName(returnType)));
-            }
+            ValueConversionUtils.generateCast(compiler, code, classWriter, call.valueType, call.receiver.type());
+            Map<Object, GenericTypeInfo.ElementType> typeArguments =
+                    CallUtils.getTypeArguments(compiler, call.receiver, call.method, typeArgs, call.args);
+            CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method, typeArguments);
+            // A method that returns this keeps the type of the receiver
+            ValueConversionUtils.generateCast(compiler, code, classWriter,
+                    CallUtils.getReturnType(call.method, typeArguments).type(), getReturnType(call, typeArguments).type());
         } else {
+            ValueConversionUtils.generateCast(compiler, code, classWriter, call.valueType, call.receiver.type());
             LineNumberUtils.setLineNumber(compiler, code, ast);
             call.apiProcessor.generateCall(code, classWriter, new BaseApiCallProcessor.ApiCall(
-                    ast, memberExpr.getObj(), call.receiverType, call.methodName, args));
+                    ast, memberExpr.getObj(), call.receiver, call.methodName, args,
+                    returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo()));
             GenericTypeInfo.ElementType elementType = getReturnedElementType(call);
             if (elementType != null) {
                 ValueConversionUtils.convertElement(compiler, code, classWriter, ast, elementType.getBoxedType());
@@ -141,81 +175,92 @@ public final class CallExpressionForMemberProcessor {
                 ? location : null;
     }
 
-    /**
-     * Get the return type of a method. A method that returns {@code this} returns the type of the receiver.
-     */
-    private String getReturnType(MemberCall call) {
+    private GenericTypeInfo.ElementType getReturnType(
+            MemberCall call, Map<Object, GenericTypeInfo.ElementType> typeArguments) {
         MethodInfo methodInfo = call.method.methodInfo();
-        return methodInfo.signature().isReturningThis() && !methodInfo.isStatic()
-                && ClassHierarchyUtils.isAssignable(compiler, call.receiverType, methodInfo.returnType())
-                ? call.receiverType : methodInfo.returnType();
+        if (methodInfo.signature().isReturningThis() && !methodInfo.isStatic()
+                && ClassHierarchyUtils.isAssignable(compiler, call.receiver.type(), methodInfo.returnType())) {
+            return call.receiver;
+        }
+        GenericTypeInfo.ElementType type = CallUtils.getReturnType(call.method, typeArguments);
+        JavaTypeInfo typeInfo =
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(call.method.owner());
+        boolean isJavaCollection = (typeInfo == null || !typeInfo.isDeclaredInTypeScript())
+                && ClassHierarchyUtils.isAssignable(compiler, type.type(), "Ljava/lang/Iterable;");
+        // The collections of Java have the methods of Java
+        return isJavaCollection
+                ? new GenericTypeInfo.ElementType(type.type(), GenericTypeInfo.ofClass(List.of())) : type;
     }
 
-    /**
-     * Get the declared type of the element that a list method returns.
-     *
-     * @return the type or null if the method returns something else or if the type is not declared
-     */
     private GenericTypeInfo.ElementType getReturnedElementType(MemberCall call) {
         if (call.apiProcessor != arrayListProcessor
                 || !CallExpressionForArrayListProcessor.isReturningElement(call.methodName)) {
             return null;
         }
-        return call.receiverTypeInfo == null || call.receiverTypeInfo.isRecord()
-                ? null : call.receiverTypeInfo.getElementType();
+        GenericTypeInfo genericTypeInfo = call.receiver.genericTypeInfo();
+        return genericTypeInfo == null || !genericTypeInfo.isArray() ? null : genericTypeInfo.getElementType();
     }
 
     /**
-     * Infer the type of a method call together with the types of the elements of the result.
+     * Infer the type of the call of a member.
      *
      * @param ast        the call
-     * @param memberExpr the callee
+     * @param memberExpr the member
      * @param args       the arguments
-     * @return the types
-     * @throws Swc4jByteCodeCompilerException if the method cannot be determined
+     * @param typeArgs   the type arguments
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public GenericTypeInfo.ElementType inferElementType(
-            ISwc4jAst ast, Swc4jAstMemberExpr memberExpr, List<Swc4jAstExprOrSpread> args)
-            throws Swc4jByteCodeCompilerException {
+            ISwc4jAst ast,
+            Swc4jAstMemberExpr memberExpr,
+            List<Swc4jAstExprOrSpread> args,
+            Optional<Swc4jAstTsTypeParamInstantiation> typeArgs) throws Swc4jByteCodeCompilerException {
         MemberCall call = resolve(ast, memberExpr, args);
         if (call.location != null) {
-            return new GenericTypeInfo.ElementType(
-                    functionalInterfaceProcessor.getReturnType(call.location.getType()), null);
+            return functionalInterfaceProcessor.getReturnElementType(call.location.getElementType());
+        }
+        if (call.isText) {
+            return new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
         }
         if (call.method != null) {
-            return new GenericTypeInfo.ElementType(
-                    getReturnType(call), call.method.methodInfo().signature().returnTypeInfo());
+            return getReturnType(
+                    call, CallUtils.getTypeArguments(compiler, call.receiver, call.method, typeArgs, call.args));
         }
         GenericTypeInfo.ElementType elementType = getReturnedElementType(call);
         if (elementType != null) {
             return new GenericTypeInfo.ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
         }
-        String returnType = call.apiProcessor.getReturnType(call.receiverType, call.methodName);
-        return new GenericTypeInfo.ElementType(
-                returnType == null ? ConstantJavaType.LJAVA_LANG_OBJECT : returnType,
-                call.apiProcessor == arrayListProcessor
-                        && CallExpressionForArrayListProcessor.isReturningSameElements(call.methodName)
-                        ? call.receiverTypeInfo : null);
+        String returnType = call.apiProcessor.getReturnType(call.receiver.type(), call.methodName);
+        return new GenericTypeInfo.ElementType(returnType == null ? ConstantJavaType.LJAVA_LANG_OBJECT : returnType,
+                call.apiProcessor.inferTypeInfo(new BaseApiCallProcessor.ApiCall(
+                        ast, memberExpr.getObj(), call.receiver, call.methodName, args, null)));
     }
 
     /**
-     * Infer the type of a method call.
-     *
-     * @param ast        the call
-     * @param memberExpr the callee
-     * @param args       the arguments
-     * @return the type descriptor
-     * @throws Swc4jByteCodeCompilerException if the method cannot be determined
+     * Is a value declared with an imported class of Java, so that its own methods go before the ones of JavaScript.
      */
-    public String inferType(ISwc4jAst ast, Swc4jAstMemberExpr memberExpr, List<Swc4jAstExprOrSpread> args)
-            throws Swc4jByteCodeCompilerException {
-        return inferElementType(ast, memberExpr, args).type();
+    private boolean isImported(GenericTypeInfo.ElementType receiverType) {
+        if (!receiverType.isKind(GenericTypeInfo.Kind.CLASS)) {
+            return false;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
+                .resolveByInternalName(TypeConversionUtils.descriptorToInternalName(receiverType.type()));
+        return typeInfo != null && typeInfo.isImported();
     }
 
-    private boolean isImported(String receiverType) {
-        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
-                .resolveByInternalName(TypeConversionUtils.descriptorToInternalName(receiverType));
-        return typeInfo != null && typeInfo.isImported();
+    /**
+     * Is a call {@code value.toString()} for a value whose Java text differs from the one of JavaScript.
+     */
+    private boolean isTextConversion(String receiverType, String methodName, List<Swc4jAstExprOrSpread> args) {
+        return ConstantJavaMethod.METHOD_TO_STRING.equals(methodName) && args.isEmpty() && receiverType != null
+                && !ConstantJavaType.ABBR_VOID.equals(receiverType)
+                && (TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(receiverType))
+                || switch (receiverType) {
+            case ConstantJavaType.LJAVA_LANG_NUMBER, ConstantJavaType.LJAVA_LANG_OBJECT,
+                 ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP -> true;
+            default -> false;
+        });
     }
 
     private MemberCall resolve(ISwc4jAst ast, Swc4jAstMemberExpr memberExpr, List<Swc4jAstExprOrSpread> args)
@@ -225,7 +270,7 @@ public final class CallExpressionForMemberProcessor {
         if (name == null) {
             ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr));
             if (location != null) {
-                return new MemberCall(null, null, null, List.of(), null, null, location);
+                return MemberCall.ofLocation(null, null, location);
             }
             throw getException(memberExpr, "Could not determine method name");
         }
@@ -234,56 +279,77 @@ public final class CallExpressionForMemberProcessor {
         MemberResolver memberResolver = compiler.getMemberResolver();
         String classInternalName = ValueLocation.getClassReference(compiler, memberExpr.getObj());
         if (classInternalName != null) {
+            memberResolver.checkNamespaceMember(ast, classInternalName, memberName);
             MemberResolver.ResolvedMethod method =
                     memberResolver.findMethod(ast, classInternalName, memberName, arguments, null);
             if (method == null) {
                 ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr));
                 if (location == null) {
+                    memberResolver.checkPendingMember(classInternalName, memberName);
                     throw CallUtils.getNotFoundException(
                             compiler, ast, classInternalName.replace('/', '.') + "." + memberName, arguments);
                 }
-                return new MemberCall(null, null, name, arguments, null, null, location);
+                return MemberCall.ofLocation(null, name, location);
             }
             if (!method.methodInfo().isStatic()) {
                 throw getException(ast,
                         "Method is not static: " + classInternalName.replace('/', '.') + "." + memberName);
             }
-            return new MemberCall(null, null, name, arguments, method, null, null);
+            return new MemberCall(null, null, name, arguments, method, null, null, false);
         }
         GenericTypeInfo.ElementType receiver = compiler.getTypeResolver().inferElementType(memberExpr.getObj());
         String receiverType = receiver.type();
+        if (isTextConversion(receiverType, memberName, args)) {
+            return new MemberCall(receiverType, receiver, name, arguments, null, null, null, true);
+        }
         if (receiverType == null || TypeConversionUtils.isPrimitiveType(receiverType)
                 || ConstantJavaType.ABBR_VOID.equals(receiverType)) {
             throw getException(memberExpr, "Method '" + memberName + "' cannot be called on type "
                     + (receiverType == null ? "null" : TypeConversionUtils.descriptorToTypeName(receiverType)));
         }
         BaseApiCallProcessor apiProcessor = getApiProcessor(receiverType);
-        MemberCall apiCall = new MemberCall(receiverType, receiver.genericTypeInfo(), name, arguments, null, apiProcessor, null);
+        MemberCall apiCall = new MemberCall(receiverType, receiver, name, arguments, null, apiProcessor, null, false);
         if (TypeConversionUtils.isArrayDescriptor(receiverType)) {
-            // An element of the array can be a function
             ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr, receiver));
-            return location == null ? apiCall : new MemberCall(receiverType, receiver.genericTypeInfo(), name, arguments, null, null, location);
+            return location == null ? apiCall : MemberCall.ofLocation(receiver, name, location);
         }
-        // An imported class has its Java methods first
-        if (apiProcessor != null && !isImported(receiverType)
-                && apiProcessor.getReturnType(receiverType, name) != null) {
+        if (apiProcessor != null && !isImported(receiver) && apiProcessor.getReturnType(receiverType, name) != null) {
             return apiCall;
         }
-        String owner = TypeConversionUtils.descriptorToInternalName(receiverType);
-        MemberResolver.ResolvedMethod method =
-                memberResolver.findMethod(ast, owner, memberName, arguments, receiverType);
-        if (method != null) {
-            if (method.methodInfo().isStatic()) {
-                throw getException(ast, "Method is static: " + owner.replace('/', '.') + "." + memberName);
+        // The value of an intersection type has the methods of all its types
+        for (GenericTypeInfo.ElementType type : receiver.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                ? receiver.genericTypeInfo().getElementTypes() : List.of(receiver)) {
+            BaseApiCallProcessor typeProcessor = type == receiver ? null : getApiProcessor(type.type());
+            if (typeProcessor != null && typeProcessor.getReturnType(type.type(), name) != null) {
+                return new MemberCall(receiverType, type, name, arguments, null, typeProcessor, null, false);
             }
-            return new MemberCall(receiverType, receiver.genericTypeInfo(), name, arguments, method, null, null);
+            if (!TypeConversionUtils.isObjectDescriptor(type.type())) {
+                continue;
+            }
+            String owner = TypeConversionUtils.descriptorToInternalName(type.type());
+            MemberResolver.ResolvedMethod method =
+                    memberResolver.findMethod(ast, owner, memberName, arguments, type.type());
+            if (method != null) {
+                if (method.methodInfo().isStatic()) {
+                    throw getException(ast, "Method is static: " + owner.replace('/', '.') + "." + memberName);
+                }
+                return new MemberCall(receiverType, type, name, arguments, method, null, null, false);
+            }
         }
+        // A property can hold a function
         ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr, receiver));
         if (location != null) {
-            return new MemberCall(receiverType, receiver.genericTypeInfo(), name, arguments, null, null, location);
+            return MemberCall.ofLocation(receiver, name, location);
         }
         if (apiProcessor != null) {
             return apiCall;
+        }
+        String owner = TypeConversionUtils.descriptorToInternalName(receiverType);
+        memberResolver.checkPendingMember(owner, memberName);
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(receiverType)) {
+            throw getException(ast, "The method " + memberName + "() cannot be called, because the type of "
+                    + AstUtils.getSourceText(compiler, memberExpr.getObj())
+                    + " is not known. Declare its type or cast it");
         }
         throw CallUtils.getNotFoundException(compiler, ast, owner.replace('/', '.') + "." + memberName, arguments);
     }
@@ -292,12 +358,18 @@ public final class CallExpressionForMemberProcessor {
      * The target of a call: a method, a JavaScript method, or a function in a field.
      */
     private record MemberCall(
-            String receiverType,
-            GenericTypeInfo receiverTypeInfo,
+            String valueType,
+            GenericTypeInfo.ElementType receiver,
             String methodName,
             List<Argument> args,
             MemberResolver.ResolvedMethod method,
             BaseApiCallProcessor apiProcessor,
-            ValueLocation location) {
+            ValueLocation location,
+            boolean isText) {
+        private static MemberCall ofLocation(
+                GenericTypeInfo.ElementType receiver, String methodName, ValueLocation location) {
+            return new MemberCall(receiver == null ? null : receiver.type(), receiver, methodName, List.of(), null, null,
+                    location, false);
+        }
     }
 }

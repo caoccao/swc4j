@@ -27,9 +27,11 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
@@ -85,7 +87,7 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
             name = ident.getSym();
         } else {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), taggedTpl,
-                    "Unsupported tag expression type: " + tag.getClass().getSimpleName());
+                    "The tag of a template has to be a function or a method: " + AstUtils.getSourceText(compiler, tag));
         }
         for (String stringsType : List.of(TEMPLATE_STRINGS_ARRAY, ConstantJavaType.ARRAY_LJAVA_LANG_STRING)) {
             args.set(0, Argument.ofType(stringsType));
@@ -160,14 +162,15 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
     }
 
     /**
-     * Infer the type of a tagged template.
+     * Infer the type of a tagged template, which is the result of the tag function.
      *
      * @param taggedTpl the tagged template
-     * @return the type of the result of the tag function
-     * @throws Swc4jByteCodeCompilerException if there is no such function
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String inferType(Swc4jAstTaggedTpl taggedTpl) throws Swc4jByteCodeCompilerException {
-        return findTagFunction(taggedTpl).methodInfo().returnType();
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstTaggedTpl taggedTpl)
+            throws Swc4jByteCodeCompilerException {
+        return findTagFunction(taggedTpl).methodInfo().getReturnElementType();
     }
 
     /**

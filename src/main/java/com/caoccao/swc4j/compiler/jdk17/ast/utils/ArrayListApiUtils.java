@@ -16,6 +16,9 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.exceptions.JsRangeError;
+import com.caoccao.swc4j.exceptions.JsTypeError;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -162,7 +165,7 @@ public final class ArrayListApiUtils {
             if (o2 == null) {
                 return -1;
             }
-            return o1.toString().compareTo(o2.toString());
+            return ObjectApiUtils.toText(o1).compareTo(ObjectApiUtils.toText(o2));
         };
     }
 
@@ -436,34 +439,14 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * Join ArrayList elements into a string with the specified separator.
-     * JavaScript equivalent: arr.join(separator)
+     * Join the elements to a text.
      *
-     * @param list      the ArrayList to join
-     * @param separator the separator string (default is "," if null)
-     * @return the joined string
+     * @param list      the list
+     * @param separator the text between the elements, null stands for a comma
+     * @return the text, in which null is empty and a nested list is joined by commas
      */
     public static String join(List<?> list, String separator) {
-        if (list == null || list.isEmpty()) {
-            return "";
-        }
-
-        // Use "," as default separator if not provided
-        String sep = (separator != null) ? separator : ",";
-
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < list.size(); i++) {
-            if (i > 0) {
-                sb.append(sep);
-            }
-            // JavaScript renders null and undefined as an empty string
-            Object element = list.get(i);
-            if (element != null) {
-                sb.append(element);
-            }
-        }
-
-        return sb.toString();
+        return list == null ? "" : ObjectApiUtils.toText(list, separator == null ? "," : separator);
     }
 
     /**
@@ -558,7 +541,8 @@ public final class ArrayListApiUtils {
      */
     public static Object reduce(List<?> list, ArrayReducer callback) {
         if (list.isEmpty()) {
-            throw new IllegalArgumentException("reduce() requires a non-empty array when no initial value is provided");
+            throw ErrorApiUtils.getUnchecked(
+                    new JsTypeError("reduce() requires a non-empty array when no initial value is provided"));
         }
         return reduce(list, callback, list.get(0), 1);
     }
@@ -592,7 +576,8 @@ public final class ArrayListApiUtils {
      */
     public static Object reduceRight(List<?> list, ArrayReducer callback) {
         if (list.isEmpty()) {
-            throw new IllegalArgumentException("reduceRight() requires a non-empty array when no initial value is provided");
+            throw ErrorApiUtils.getUnchecked(
+                    new JsTypeError("reduceRight() requires a non-empty array when no initial value is provided"));
         }
         return reduceRight(list, callback, list.get(list.size() - 1), list.size() - 2);
     }
@@ -656,7 +641,7 @@ public final class ArrayListApiUtils {
      */
     public static void setLength(List<Object> list, int length) {
         if (length < 0) {
-            throw new IllegalArgumentException("Invalid array length " + length);
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Invalid array length " + length));
         }
         if (length < list.size()) {
             list.subList(length, list.size()).clear();

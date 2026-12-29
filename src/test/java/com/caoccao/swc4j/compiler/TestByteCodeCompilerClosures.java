@@ -695,6 +695,191 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testReassignedParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, b: int, c: int): int {
+                  const g = () => {
+                    a = a+1
+                  };
+                  g();
+                  return a+b
+                }
+                export function f(): int {
+                  return h(1, 3, 100)
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, b: string, c: string): string {
+                  const g = () => {
+                    a = a+1
+                  };
+                  g();
+                  return b
+                }
+                export function f(): string {
+                  return h(1, "b", "c")
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  h(a: int, b: string, c: string): string {
+                    [1].forEach(x => {
+                      a += x
+                    });
+                    return b
+                  }
+                }
+                export function f(): string {
+                  return new A().h(1, "b", "c")
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  constructor(a: int, public b: int, c: int) {
+                    const g = () => {
+                      a++
+                    };
+                    g()
+                  }
+                }
+                export function f(): int {
+                  return new A(1, 3, 100).b
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(n: int, k: int, z: int): int {
+                  let r: int = k;
+                  const step = () => {
+                    n--;
+                    r += 5
+                  };
+                  while (n>0) {
+                    step()
+                  }
+                  return r
+                }
+                export function f(): int {
+                  return h(2, 3, 50)
+                }""")).isEqualTo(13);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, b: int): int {
+                  const g = () => {
+                    a = a+1
+                  };
+                  g();
+                  return a+b
+                }
+                export function f(): int {
+                  return h(2, 3)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const h = (a: int, b: int) => {
+                    const g = () => {
+                      a = a+1
+                    };
+                    g();
+                    return a+b
+                  };
+                  return h(2, 3)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, b: int = 3): int {
+                  const g = () => {
+                    a = a+1
+                  };
+                  g();
+                  return a+b
+                }
+                export function f(): int {
+                  return h(2)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, ...b: int[]): int {
+                  const g = () => {
+                    a = a+1
+                  };
+                  g();
+                  return a+b[0]
+                }
+                export function f(): int {
+                  return h(2, 3)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r = [3, 1];
+                  return r.sort((a, b) => {
+                    const g = () => {
+                      a = a
+                    };
+                    g();
+                    return a-b
+                  })
+                }""")).hasToString("[1, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const l: Array<int> = [1, 2];
+                  return l.reduce((acc, x) => {
+                    [1, 1].forEach(y => {
+                      acc += x
+                    });
+                    return acc
+                  }, 1)
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: int, b: int, z: int = b, c: () => int = () => {
+                  a = a+1;
+                  return a
+                }): int {
+                  return z
+                }
+                export function f(): int {
+                  return h(0, 2)
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: number, b: string, c: Array<number>, d: boolean): string {
+                  const g = () => {
+                    a += 1;
+                    c = [a];
+                    d = !d
+                  };
+                  g();
+                  b += "!";
+                  return a+b+c.join()+d
+                }
+                export function f(): Object {
+                  return h(1, "b", [2, 3], true)
+                }""")).isEqualTo("2b!2false");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function h(a: number, b: number, c: number): number {
+                  const g = () => {
+                    b = b*2
+                  };
+                  g();
+                  const k = () => {
+                    c++;
+                    a--
+                  };
+                  k();
+                  k();
+                  return a*100+b*10+c
+                }
+                export function f(): Object {
+                  return h(5, 2, 1)
+                }""")).isEqualTo(343.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const g = (a: number, b: number, c: number) => {
+                    const k = () => {
+                      a = c;
+                      c = b;
+                      b = 0
+                    };
+                    k();
+                    return [a, b, c]
+                  };
+                  return g(1, 2, 3)
+                }""")).hasToString("[3.0, 0.0, 2.0]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testReturnTypesOfArrowFunctions(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { IntSupplier } from 'java.util.function';

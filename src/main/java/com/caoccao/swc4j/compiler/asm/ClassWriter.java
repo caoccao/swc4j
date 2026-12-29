@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.asm;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -32,7 +33,10 @@ public class ClassWriter {
     private static final int ACC_STATIC = 0x0008;
     private static final int MAGIC = 0xCAFEBABE;
     private static final int MAJOR_VERSION = 61; // Java 17
-    private static final int MAX_CODE_LENGTH = 65535;
+    /**
+     * The largest size of the code of a method in bytes.
+     */
+    public static final int MAX_CODE_LENGTH = 65535;
     private static final int MAX_PARAMETER_SLOTS = 255;
     /**
      * The largest number that fits into two bytes.
@@ -146,7 +150,8 @@ public class ClassWriter {
             String descriptor,
             MethodCode methodCode) {
         if (methods.stream().anyMatch(method -> method.name.equals(name) && method.descriptor.equals(descriptor))) {
-            throw new IllegalStateException("Duplicate method " + name + descriptor + " in class " + className);
+            throw new IllegalStateException("Duplicate method "
+                    + TypeConversionUtils.toMethodText(name, descriptor) + " in class " + className);
         }
         int parameterSlots = (accessFlags & ACC_STATIC) == 0 ? 1 : 0;
         for (String parameterDescriptor : ScoreUtils.parseParameterDescriptors(descriptor)) {

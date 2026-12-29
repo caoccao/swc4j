@@ -62,6 +62,61 @@ public class TestByteCodeCompilerNames extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDuplicateDeclarations(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  let a: int = 1;
+                  let a: int = 2;
+                  return a
+                }""", "Duplicate declaration of a in the same scope");
+        assertNotCompilable(jdkVersion, """
+                function g(a: int, a: int): int {
+                  return a
+                }
+                export function f(): int {
+                  return g(1, 2)
+                }""", "Duplicate declaration of a in the same scope");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  x: int = 1;
+                  x: int = 2
+                }
+                export function f(): int {
+                  return new A().x
+                }""", "Duplicate field x in A");
+        assertNotCompilable(jdkVersion, """
+                class A {
+                  x: int = 1;
+                  x(): int {
+                    return 2
+                  }
+                }
+                export function f(): int {
+                  return new A().x()
+                }""", "Duplicate member x in A: a field and a method have the same name");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  const a: int = 1;
+                  let a: string = "x";
+                  return 1
+                }""", "Duplicate declaration of a in the same scope");
+        assertNotCompilable(jdkVersion, """
+                function g(a: int): int {
+                  let a: int = 2;
+                  return a
+                }
+                export function f(): int {
+                  return g(1)
+                }""", "Duplicate declaration of a in the same scope");
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  const [a, a] = [1, 2];
+                  return a
+                }""", "Duplicate declaration of a in the same scope");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testGlobalConstants(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): boolean {
@@ -304,6 +359,19 @@ public class TestByteCodeCompilerNames extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNestedJavaClasses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import {Map} from 'java.util';
+                export function f(): string {
+                  for (const e of Map.of("a", "b").entrySet()) {
+                    return (e as Map.Entry).getValue() as string
+                  }
+                  return ""
+                }""")).isEqualTo("b");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testQualifiedStaticMembers(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -501,5 +569,28 @@ public class TestByteCodeCompilerNames extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return new n.A()
                 }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUnknownNamesInCalls(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  const x = zz.max(1, 2);
+                  return 1
+                }""", "Unresolved identifier: zz");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace N {
+                  export function g(): int {
+                    return 3
+                  }
+                }
+                export function f(): int {
+                  return N.g()
+                }""")).isEqualTo(3);
+        assertNotCompilable(jdkVersion, """
+                export function f(): int {
+                  return Math.max(1, 2)
+                }""", "Unresolved identifier: Math");
     }
 }

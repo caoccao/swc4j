@@ -73,7 +73,7 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
             ReturnTypeInfo returnTypeInfo,
             boolean hasValue) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr arg = AstUtils.stripParentheses(updateExpr.getArg());
-        ValueLocation location = ValueLocation.of(compiler, arg);
+        ValueLocation location = ValueLocation.ofTarget(compiler, arg);
         if (location == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), updateExpr, arg instanceof Swc4jAstIdent ident
                     ? "Undefined variable: " + ident.getSym()
@@ -192,7 +192,7 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
      * @throws Swc4jByteCodeCompilerException if a type is unknown
      */
     public String inferType(Swc4jAstUpdateExpr updateExpr) throws Swc4jByteCodeCompilerException {
-        ValueLocation location = ValueLocation.of(compiler, updateExpr.getArg());
+        ValueLocation location = ValueLocation.ofTarget(compiler, updateExpr.getArg());
         return location == null ? ConstantJavaType.LJAVA_LANG_OBJECT : location.getType();
     }
 }

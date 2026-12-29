@@ -17,12 +17,15 @@
 package com.caoccao.swc4j.compiler.memory;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
+import com.caoccao.swc4j.compiler.jdk17.TypeNarrowing;
 import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
 
 import java.util.*;
@@ -49,11 +52,15 @@ public class CompilationContext {
      * Those of the shared variables that a nested function captures before their declaration.
      */
     private final Set<ISwc4jAst> earlyDeclarations;
+    private final Map<ISwc4jAstExpr, GenericTypeInfo.ElementType> expressionTypes = new IdentityHashMap<>();
+    private final Map<Object, String> functionClassNames = new HashMap<>();
+    private final TypeNarrowing typeNarrowing = new TypeNarrowing();
     private final Stack<TypeParameterScope> typeParameterScopes;
     /**
      * True if the function is a constructor, which has to call another constructor.
      */
     private boolean constructor;
+    private int expressionTypesVersion;
     /**
      * The class that this and private names belong to inside of a lambda class.
      */
@@ -110,19 +117,20 @@ public class CompilationContext {
     public CleanupScope createCleanupScope(Swc4jAstBlockStmt finallyBlock, Integer resourceSlot) {
         return new CleanupScope(
                 finallyBlock, resourceSlot, breakLabels.size(), continueLabels.size(),
-                localVariableTable.getScopes());
+                localVariableTable.getScopes(), typeNarrowing.getDepth());
     }
 
     /**
-     * Enter a class whose this and private names are used, which is not the current class in a lambda.
+     * Start a member of a class.
      *
      * @param internalName the internal name of the class
-     * @param isStatic     true if there is no this
+     * @param isStatic     true if the member is static
      */
     public void enterClass(String internalName, boolean isStatic) {
         classStack.push(internalName);
         lexicalClassInternalName = internalName;
         staticContext = isStatic;
+        expressionTypes.clear();
     }
 
     /**
@@ -150,11 +158,12 @@ public class CompilationContext {
     }
 
     /**
-     * Get the captured variables map.
+     * Get the variables of the outer functions by name.
      *
-     * @return the captured variables map
+     * @return the captured variables
      */
     public Map<String, CapturedVariable> getCapturedVariables() {
+        expressionTypes.clear();
         return capturedVariables;
     }
 
@@ -211,6 +220,31 @@ public class CompilationContext {
             return null;
         }
         return continueLabels.peek();
+    }
+
+    /**
+     * Get the types of the expressions that are known already. They are valid as long as the visible names do not
+     * change.
+     *
+     * @return the types by expression
+     */
+    public Map<ISwc4jAstExpr, GenericTypeInfo.ElementType> getExpressionTypes() {
+        int version = localVariableTable.getVersion() + typeNarrowing.getVersion();
+        if (version != expressionTypesVersion) {
+            expressionTypes.clear();
+            expressionTypesVersion = version;
+        }
+        return expressionTypes;
+    }
+
+    /**
+     * Get the names of the classes of the nested functions and object literals. A finally block is generated once for
+     * each exit, and its functions need only one class.
+     *
+     * @return the internal names by everything that the content of the class depends on
+     */
+    public Map<Object, String> getFunctionClassNames() {
+        return functionClassNames;
     }
 
     /**
@@ -292,6 +326,39 @@ public class CompilationContext {
             }
         }
         return null;
+    }
+
+    /**
+     * Get the types that type guards give to variables and members.
+     *
+     * @return the type narrowing
+     */
+    public TypeNarrowing getTypeNarrowing() {
+        return typeNarrowing;
+    }
+
+    /**
+     * Get the declaration of a visible type parameter.
+     *
+     * @param typeName the name
+     * @return the declaration or null if it is not known
+     */
+    public Swc4jAstTsTypeParam getTypeParam(String typeName) {
+        for (int i = typeParameterScopes.size() - 1; i >= 0; i--) {
+            if (typeParameterScopes.get(i).isTypeParameter(typeName)) {
+                return typeParameterScopes.get(i).getTypeParam(typeName);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Get the scopes of the visible type parameters.
+     *
+     * @return the scopes from the outermost to the innermost one
+     */
+    public List<TypeParameterScope> getTypeParameterScopes() {
+        return List.copyOf(typeParameterScopes);
     }
 
     /**
@@ -402,12 +469,12 @@ public class CompilationContext {
     }
 
     /**
-     * Pop the current class from the class stack.
-     * Call this when exiting a class scope.
+     * Pop class.
      */
     public void popClass() {
         if (!classStack.isEmpty()) {
             classStack.pop();
+            expressionTypes.clear();
         }
     }
 
@@ -439,12 +506,12 @@ public class CompilationContext {
     }
 
     /**
-     * Pop the current type parameter scope from the stack.
-     * Call this when exiting a generic class or method.
+     * Pop type parameter scope.
      */
     public void popTypeParameterScope() {
         if (!typeParameterScopes.isEmpty()) {
             typeParameterScopes.pop();
+            expressionTypes.clear();
         }
     }
 
@@ -468,13 +535,13 @@ public class CompilationContext {
     }
 
     /**
-     * Push a class onto the class stack.
-     * Call this when entering a class scope.
+     * Push class.
      *
-     * @param internalName the internal class name (e.g., "com/example/MyClass")
+     * @param internalName the internal name
      */
     public void pushClass(String internalName) {
         classStack.push(internalName);
+        expressionTypes.clear();
     }
 
     /**
@@ -506,15 +573,29 @@ public class CompilationContext {
     }
 
     /**
-     * Push a new type parameter scope onto the stack.
-     * Call this when entering a generic class or method.
+     * Push type parameter scope.
      *
-     * @param scope the type parameter scope
+     * @param scope the scope
      */
     public void pushTypeParameterScope(TypeParameterScope scope) {
         if (scope != null && !scope.isEmpty()) {
             typeParameterScopes.push(scope);
+            expressionTypes.clear();
         }
+    }
+
+    /**
+     * Replace the class that {@code this} belongs to.
+     *
+     * @param lexicalClass the class
+     * @return the class before
+     */
+    public LexicalClass replaceLexicalClass(LexicalClass lexicalClass) {
+        LexicalClass outerClass = new LexicalClass(lexicalClassInternalName, staticContext);
+        lexicalClassInternalName = lexicalClass.internalName;
+        staticContext = lexicalClass.isStatic;
+        expressionTypes.clear();
+        return outerClass;
     }
 
     /**
@@ -535,6 +616,8 @@ public class CompilationContext {
         pendingLabelNames.clear();
         captureThisOverrides.clear();
         cleanupScopes.clear();
+        expressionTypes.clear();
+        typeNarrowing.clear();
         sharedDeclarations.clear();
         earlyDeclarations.clear();
         lexicalClassInternalName = null;
@@ -576,9 +659,11 @@ public class CompilationContext {
         List<LoopLabelInfo> innerContinueLabels = removeFrom(continueLabels, cleanupScope.getContinueLabelCount());
         LocalVariableTable.Scopes currentScopes = localVariableTable.getScopes();
         localVariableTable.setScopes(cleanupScope.getLocalVariableScopes());
+        TypeNarrowing innerTypeNarrowing = typeNarrowing.removeFrom(cleanupScope.getTypeNarrowingDepth());
         try {
             action.run();
         } finally {
+            typeNarrowing.addAll(innerTypeNarrowing);
             localVariableTable.setScopes(currentScopes);
             continueLabels.addAll(innerContinueLabels);
             breakLabels.addAll(innerBreakLabels);
@@ -612,6 +697,26 @@ public class CompilationContext {
     public void setSharedDeclarations(BindingAnalyzer.SharedDeclarations declarations) {
         sharedDeclarations.addAll(declarations.declarations());
         earlyDeclarations.addAll(declarations.earlyDeclarations());
+    }
+
+    /**
+     * Replace the scopes of the visible type parameters.
+     *
+     * @param scopes the scopes from the outermost to the innermost one
+     */
+    public void setTypeParameterScopes(List<TypeParameterScope> scopes) {
+        typeParameterScopes.clear();
+        typeParameterScopes.addAll(scopes);
+        expressionTypes.clear();
+    }
+
+    /**
+     * The class that {@code this} belongs to.
+     *
+     * @param internalName the internal name of the class or null for the current class
+     * @param isStatic     true if {@code this} is the class itself
+     */
+    public record LexicalClass(String internalName, boolean isStatic) {
     }
 
     /**

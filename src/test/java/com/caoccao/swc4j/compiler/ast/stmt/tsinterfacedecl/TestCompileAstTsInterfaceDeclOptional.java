@@ -50,15 +50,15 @@ public class TestCompileAstTsInterfaceDeclOptional extends BaseTestCompileSuite 
 
         assertThat(interfaceClass.isInterface()).isTrue();
 
-        // All optional properties should have getters
-        assertThat(interfaceClass.getMethod("getTimeout")).isNotNull();
-        assertThat(interfaceClass.getMethod("getRetries")).isNotNull();
-        assertThat(interfaceClass.getMethod("isVerbose")).isNotNull();
+        // All optional properties should have getters, whose results can be null
+        assertThat(interfaceClass.getMethod("getTimeout").getReturnType()).isEqualTo(Integer.class);
+        assertThat(interfaceClass.getMethod("getRetries").getReturnType()).isEqualTo(Integer.class);
+        assertThat(interfaceClass.getMethod("getVerbose").getReturnType()).isEqualTo(Boolean.class);
 
         // All optional properties should have setters
-        assertThat(interfaceClass.getMethod("setTimeout", int.class)).isNotNull();
-        assertThat(interfaceClass.getMethod("setRetries", int.class)).isNotNull();
-        assertThat(interfaceClass.getMethod("setVerbose", boolean.class)).isNotNull();
+        assertThat(interfaceClass.getMethod("setTimeout", Integer.class)).isNotNull();
+        assertThat(interfaceClass.getMethod("setRetries", Integer.class)).isNotNull();
+        assertThat(interfaceClass.getMethod("setVerbose", Boolean.class)).isNotNull();
     }
 
     @ParameterizedTest

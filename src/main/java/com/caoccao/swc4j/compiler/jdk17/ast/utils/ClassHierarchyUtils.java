@@ -16,15 +16,14 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 
 /**
  * Utility class for class hierarchy resolution operations.
@@ -32,8 +31,31 @@ import java.util.Set;
  * A class of the compiled program is looked up in the type registry, every other class by reflection.
  */
 public final class ClassHierarchyUtils {
-
     private ClassHierarchyUtils() {
+    }
+
+    /**
+     * Check that a class or an interface does not extend itself.
+     *
+     * @param compiler the compiler
+     * @param ast      the declaration
+     * @param typeInfo the class or the interface
+     * @throws Swc4jByteCodeCompilerException if the type is its own supertype
+     */
+    public static void checkHierarchy(ByteCodeCompiler compiler, ISwc4jAst ast, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
+        Deque<String> pendingTypes = new ArrayDeque<>(getSuperTypes(compiler, typeInfo.getInternalName()));
+        Set<String> visitedTypes = new HashSet<>();
+        while (!pendingTypes.isEmpty()) {
+            String superType = pendingTypes.remove();
+            if (superType.equals(typeInfo.getInternalName())) {
+                throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
+                        (typeInfo.isInterface() ? "Interface " : "Class ") + typeInfo.getAlias() + " extends itself");
+            }
+            if (visitedTypes.add(superType)) {
+                pendingTypes.addAll(getSuperTypes(compiler, superType));
+            }
+        }
     }
 
     /**

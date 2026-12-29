@@ -23,6 +23,7 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
@@ -65,13 +66,13 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Generator IIFE are not supported");
         }
         // The function gets an interface with exactly its types, then it is an arrow function like any other
-        String interfaceDescriptor = compiler.getArrowExpressionProcessor().getInterfaceDescriptor(arrowExpr);
+        GenericTypeInfo.ElementType functionType = compiler.getTypeResolver().inferElementType(arrowExpr);
         if (AstUtils.extractFunctionExpr((ISwc4jAstExpr) callExpr.getCallee()) != null) {
             compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
         }
         compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr,
-                ReturnTypeInfo.of(getSourceCode(), arrowExpr, interfaceDescriptor));
-        functionalInterfaceProcessor.generateCall(code, classWriter, callExpr, interfaceDescriptor, callExpr.getArgs());
+                ReturnTypeInfo.of(getSourceCode(), arrowExpr, functionType.type(), functionType.genericTypeInfo()));
+        functionalInterfaceProcessor.generateCall(code, classWriter, callExpr, functionType, callExpr.getArgs());
     }
 
     private Swc4jAstArrowExpr getArrowExpr(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
@@ -85,14 +86,15 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
     }
 
     /**
-     * Infer the type of the result of an immediately invoked function.
+     * Infer the type of the call.
      *
      * @param callExpr the call
-     * @return the descriptor
-     * @throws Swc4jByteCodeCompilerException if a type is unknown
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String inferType(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        return functionalInterfaceProcessor.getReturnType(
-                compiler.getArrowExpressionProcessor().getInterfaceDescriptor(getArrowExpr(callExpr)));
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstCallExpr callExpr)
+            throws Swc4jByteCodeCompilerException {
+        return functionalInterfaceProcessor.getReturnElementType(
+                compiler.getTypeResolver().inferElementType(getArrowExpr(callExpr)));
     }
 }

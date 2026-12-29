@@ -149,6 +149,25 @@ public final class AstUtils {
     }
 
     /**
+     * Get the name of a member of an interface or an object type.
+     *
+     * @param compiler the compiler
+     * @param key      the key of the member
+     * @return the name
+     * @throws Swc4jByteCodeCompilerException if the name is no constant
+     */
+    public static String extractSignatureName(ByteCodeCompiler compiler, ISwc4jAstExpr key)
+            throws Swc4jByteCodeCompilerException {
+        String name = key instanceof Swc4jAstIdent ident ? ident.getSym()
+                : key instanceof ISwc4jAstPropName propName ? extractPropertyName(propName) : null;
+        if (name == null) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), key,
+                    "The name of a member has to be a constant: " + getSourceText(compiler, key));
+        }
+        return name;
+    }
+
+    /**
      * Extracts a property name string from a super property expression.
      *
      * @param sourceCode    the source code string for error reporting

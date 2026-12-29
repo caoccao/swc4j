@@ -62,7 +62,7 @@ public class TestCompileAstTsTypeCoverage extends BaseTestCompileSuite {
                 List.of("keywordUndefined", resolver.mapTsTypeToDescriptor(keyword(Swc4jAstTsKeywordTypeKind.TsUndefinedKeyword)), "Ljava/lang/Object;"),
                 List.of("unionNumericWiden", resolver.mapTsTypeToDescriptor(Swc4jAstTsUnionType.create(List.of(typeRef("int"), keyword(Swc4jAstTsKeywordTypeKind.TsNumberKeyword)))), "D"),
                 List.of("unionMixed", resolver.mapTsTypeToDescriptor(Swc4jAstTsUnionType.create(List.of(keyword(Swc4jAstTsKeywordTypeKind.TsStringKeyword), typeRef("int")))), "Ljava/lang/Object;"),
-                List.of("unionWithVoid", resolver.mapTsTypeToDescriptor(Swc4jAstTsUnionType.create(List.of(typeRef("int"), keyword(Swc4jAstTsKeywordTypeKind.TsVoidKeyword)))), "Ljava/lang/Object;"),
+                List.of("unionWithVoid", resolver.mapTsTypeToDescriptor(Swc4jAstTsUnionType.create(List.of(typeRef("int"), keyword(Swc4jAstTsKeywordTypeKind.TsVoidKeyword)))), "Ljava/lang/Integer;"),
                 List.of("intersectionSingle", resolver.mapTsTypeToDescriptor(Swc4jAstTsIntersectionType.create(List.of(typeRef("int")))), "I"),
                 List.of("intersectionMixed", resolver.mapTsTypeToDescriptor(Swc4jAstTsIntersectionType.create(List.of(keyword(Swc4jAstTsKeywordTypeKind.TsStringKeyword), typeRef("int")))), "Ljava/lang/Object;"),
                 List.of("mappedType", resolver.mapTsTypeToDescriptor(Swc4jAstTsMappedType.create(Swc4jAstTsTypeParam.create(Swc4jAstIdent.create("K")))), "Ljava/util/LinkedHashMap;"),

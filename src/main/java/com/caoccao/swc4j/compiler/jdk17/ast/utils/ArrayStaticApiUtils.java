@@ -105,6 +105,46 @@ public final class ArrayStaticApiUtils {
     }
 
     /**
+     * Copy a Java array to a list.
+     *
+     * @param array the array or null
+     * @return the list or null
+     */
+    public static ArrayList<Object> ofArray(Object array) {
+        return array == null ? null : from(array);
+    }
+
+    /**
+     * Copy a list to a Java array. Numbers are converted to the type of the elements.
+     *
+     * @param list  the list or null
+     * @param array an array whose elements have the same type
+     * @return the array or null
+     */
+    public static Object toArray(List<?> list, Object array) {
+        if (list == null) {
+            return null;
+        }
+        Class<?> elementType = array.getClass().getComponentType();
+        Object result = Array.newInstance(elementType, list.size());
+        int index = 0;
+        for (Object element : list) {
+            Object value = elementType.isArray() && element instanceof List<?> elements
+                    ? toArray(elements, Array.newInstance(elementType.getComponentType(), 0))
+                    : MemberApiUtils.convert(element, elementType);
+            if (value == null && elementType.isPrimitive()) {
+                throw new NullPointerException("null cannot be an element of " + elementType.getName() + "[]");
+            }
+            if (value != null && !elementType.isPrimitive() && !elementType.isInstance(value)) {
+                throw new ClassCastException(value.getClass().getName() + " cannot be an element of "
+                        + elementType.getName() + "[]");
+            }
+            Array.set(result, index++, value);
+        }
+        return result;
+    }
+
+    /**
      * Get the elements of a value for a for-of loop.
      *
      * @param value the value

@@ -71,7 +71,7 @@ public class JsReferenceError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "ReferenceError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

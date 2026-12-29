@@ -16,6 +16,10 @@
 
 package com.caoccao.swc4j.compiler.utils.json;
 
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AdaptedValue;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.EnumValue;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ObjectApiUtils;
+
 import java.lang.reflect.Array;
 import java.math.BigInteger;
 import java.util.*;
@@ -51,6 +55,17 @@ public final class DefaultJsonProvider implements JsonProvider {
             }
             pos[0]++;
         }
+    }
+
+    /**
+     * Get the entries in the order of JavaScript: the indexes first, then the other names in the order of their
+     * creation.
+     */
+    private static Collection<Map.Entry<String, Object>> getEntries(Map<?, ?> map) {
+        Map<String, Object> entries = new LinkedHashMap<>();
+        ObjectApiUtils.getKeys(map).forEach(key -> entries.put(key, null));
+        map.forEach((key, value) -> entries.put(ObjectApiUtils.toText(key), value));
+        return entries.entrySet();
     }
 
     private static ArrayList<Object> parseArray(String json, int[] pos, int depth) {
@@ -413,8 +428,8 @@ public final class DefaultJsonProvider implements JsonProvider {
                 first = false;
             }
         } else if (resolvedReplacer instanceof BiFunction<?, ?, ?> replacerFn) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                String key = String.valueOf(entry.getKey());
+            for (Map.Entry<String, Object> entry : getEntries(map)) {
+                String key = entry.getKey();
                 Object value = ((BiFunction<String, Object, Object>) replacerFn).apply(key, entry.getValue());
                 if (value == JsonUtils.UNDEFINED) {
                     continue;
@@ -434,14 +449,14 @@ public final class DefaultJsonProvider implements JsonProvider {
                 first = false;
             }
         } else {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
+            for (Map.Entry<String, Object> entry : getEntries(map)) {
                 if (!first) {
                     sb.append(',');
                 }
                 if (childIndent != null) {
                     sb.append('\n').append(childIndent);
                 }
-                writeString(sb, String.valueOf(entry.getKey()));
+                writeString(sb, entry.getKey());
                 sb.append(':');
                 if (indent != null) {
                     sb.append(' ');
@@ -470,7 +485,12 @@ public final class DefaultJsonProvider implements JsonProvider {
                 case '\b' -> sb.append("\\b");
                 case '\f' -> sb.append("\\f");
                 default -> {
-                    if (c < 0x20) {
+                    boolean isPair = Character.isHighSurrogate(c) && i + 1 < str.length()
+                            && Character.isLowSurrogate(str.charAt(i + 1));
+                    if (isPair) {
+                        sb.append(c).append(str.charAt(++i));
+                    } else if (c < 0x20 || Character.isSurrogate(c)) {
+                        // A surrogate that is not part of a pair cannot be encoded
                         sb.append("\\u");
                         sb.append(String.format("%04x", (int) c));
                     } else {
@@ -515,13 +535,7 @@ public final class DefaultJsonProvider implements JsonProvider {
                 sb.append("0");
                 return;
             }
-            // Use a representation that avoids trailing zeros for whole numbers
-            if (d == Math.floor(d) && !Double.isInfinite(d) && Math.abs(d) < 1e15) {
-                long asLong = (long) d;
-                sb.append(asLong);
-            } else {
-                sb.append(d);
-            }
+            sb.append(ObjectApiUtils.toText(d));
             return;
         }
         if (value instanceof Float floatVal) {
@@ -534,12 +548,7 @@ public final class DefaultJsonProvider implements JsonProvider {
                 sb.append("0");
                 return;
             }
-            if (f == Math.floor(f) && !Float.isInfinite(f) && Math.abs(f) < 1e7) {
-                int asInt = (int) f;
-                sb.append(asInt);
-            } else {
-                sb.append(f);
-            }
+            sb.append(ObjectApiUtils.toText(f));
             return;
         }
         if (value instanceof Short shortVal) {
@@ -556,6 +565,14 @@ public final class DefaultJsonProvider implements JsonProvider {
         }
         if (value instanceof BigInteger bigInt) {
             sb.append(bigInt);
+            return;
+        }
+        if (value instanceof EnumValue enumValue) {
+            writeValue(sb, enumValue.getEnumValue(), indent, currentIndent, resolvedReplacer, visited, depth);
+            return;
+        }
+        if (value instanceof AdaptedValue adaptedValue) {
+            writeValue(sb, adaptedValue.getAdaptedValue(), indent, currentIndent, resolvedReplacer, visited, depth);
             return;
         }
         if (value instanceof Map<?, ?> map) {

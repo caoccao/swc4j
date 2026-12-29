@@ -25,7 +25,6 @@ import com.caoccao.swc4j.ast.miscs.Swc4jAstOptCall;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -37,6 +36,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Generator for optional chaining expressions.
@@ -113,21 +113,23 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         CallExpressionProcessor callProcessor = compiler.getCallExpressionProcessor();
         List<Swc4jAstExprOrSpread> args = optCall.getArgs();
         ISwc4jAstExpr callee = AstUtils.stripParentheses(optCall.getCallee());
-        String type = inferCallType(optChainExpr, optCall);
+        String type = inferCallType(optChainExpr, optCall).type();
         Swc4jAstMemberExpr memberExpr = getMember(callee);
         boolean isMethod = memberExpr != null && !isFunctionField(memberExpr);
         if (isMethod && ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null) {
-            callProcessor.generateCall(code, classWriter, optChainExpr, memberExpr, args);
+            callProcessor.generateCall(code, classWriter, optChainExpr, memberExpr, args, Optional.empty(), null);
         } else if (isMethod) {
             generateReceiver(code, classWriter, memberExpr.getObj(), nullBranches);
             if (optChainExpr.isOptional() || callee instanceof Swc4jAstOptChainExpr calleeChain && calleeChain.isOptional()) {
                 addNullBranch(code, nullBranches);
             }
-            callProcessor.getMemberProcessor().generate(code, classWriter, optChainExpr, memberExpr, args, true);
+            callProcessor.getMemberProcessor().generate(
+                    code, classWriter, optChainExpr, memberExpr, args, Optional.empty(), null, true);
         } else {
-            String functionType = compiler.getTypeResolver().inferTypeFromExpr(callee);
-            if (callProcessor.getFunctionalInterfaceProcessor().getReturnType(functionType) == null) {
-                callProcessor.generateCall(code, classWriter, optChainExpr, callee, args); // A standalone function
+            GenericTypeInfo.ElementType functionType = compiler.getTypeResolver().inferElementType(callee);
+            if (callProcessor.getFunctionalInterfaceProcessor().getReturnType(functionType.type()) == null) {
+                callProcessor.generateCall(
+                        code, classWriter, optChainExpr, callee, args, Optional.empty(), null); // A standalone function
                 return type;
             }
             generateReceiver(code, classWriter, callee, nullBranches);
@@ -157,7 +159,7 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
             return generateCall(code, classWriter, optChainExpr, optCall, nullBranches);
         }
         throw new Swc4jByteCodeCompilerException(getSourceCode(), optChainExpr,
-                "Unsupported optional chain base type: " + optChainExpr.getBase().getClass().getSimpleName());
+                "The optional chain is not supported: " + AstUtils.getSourceText(compiler, optChainExpr));
     }
 
     private String generateMember(
@@ -169,7 +171,8 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         ValueLocation location = ValueLocation.of(compiler, memberExpr);
         if (location == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), memberExpr, "Cannot resolve member '"
-                    + memberExpr.getProp() + "' on type " + compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj()));
+                    + memberExpr.getProp() + "' on type " + TypeConversionUtils.descriptorToTypeName(
+                    compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj())));
         }
         if (location.getPrefixSize() == 0) {
             location.generateValue(code, classWriter); // A static field has no receiver
@@ -204,43 +207,33 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         }
     }
 
-    private String inferCallType(Swc4jAstOptChainExpr optChainExpr, Swc4jAstOptCall optCall)
+    private GenericTypeInfo.ElementType inferCallType(Swc4jAstOptChainExpr optChainExpr, Swc4jAstOptCall optCall)
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr callee = AstUtils.stripParentheses(optCall.getCallee());
         Swc4jAstMemberExpr memberExpr = getMember(callee);
-        return compiler.getCallExpressionProcessor().inferType(
-                optChainExpr, memberExpr == null ? callee : memberExpr, optCall.getArgs());
+        return compiler.getCallExpressionProcessor().inferElementType(
+                optChainExpr, memberExpr == null ? callee : memberExpr, optCall.getArgs(), Optional.empty());
     }
 
     /**
-     * Infer the type of an optional chain together with the types of its elements.
+     * Infer the type of an optional chain, which is null if a part of the chain is null.
      *
      * @param optChainExpr the optional chain
-     * @return the types
-     * @throws Swc4jByteCodeCompilerException if the type cannot be determined
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public GenericTypeInfo.ElementType inferElementType(Swc4jAstOptChainExpr optChainExpr)
             throws Swc4jByteCodeCompilerException {
-        String type;
-        GenericTypeInfo genericTypeInfo = null;
+        GenericTypeInfo.ElementType elementType;
         if (optChainExpr.getBase() instanceof Swc4jAstMemberExpr memberExpr) {
             ValueLocation location = ValueLocation.of(compiler, memberExpr);
-            type = location == null ? ConstantJavaType.LJAVA_LANG_OBJECT : location.getType();
-            genericTypeInfo = location == null ? null : location.getGenericTypeInfo();
+            elementType = location == null ? GenericTypeInfo.ElementType.OBJECT
+                    : new GenericTypeInfo.ElementType(location.getType(), location.getGenericTypeInfo());
         } else {
-            Swc4jAstOptCall optCall = (Swc4jAstOptCall) optChainExpr.getBase();
-            Swc4jAstMemberExpr memberExpr = getMember(AstUtils.stripParentheses(optCall.getCallee()));
-            if (memberExpr == null) {
-                type = inferCallType(optChainExpr, optCall);
-            } else {
-                GenericTypeInfo.ElementType elementType = compiler.getCallExpressionProcessor().getMemberProcessor()
-                        .inferElementType(optChainExpr, memberExpr, optCall.getArgs());
-                type = elementType.type();
-                genericTypeInfo = elementType.genericTypeInfo();
-            }
+            elementType = inferCallType(optChainExpr, (Swc4jAstOptCall) optChainExpr.getBase());
         }
-        return new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_VOID.equals(type)
-                ? ConstantJavaType.LJAVA_LANG_OBJECT : TypeConversionUtils.getWrapperType(type), genericTypeInfo);
+        // A call without a value has the value null
+        return new GenericTypeInfo.ElementType(elementType.getBoxedType(), elementType.genericTypeInfo());
     }
 
     /**

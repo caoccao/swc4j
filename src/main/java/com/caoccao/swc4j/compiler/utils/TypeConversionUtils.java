@@ -24,6 +24,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * The type Type conversion utils.
@@ -430,6 +431,19 @@ public final class TypeConversionUtils {
             return descriptorToInternalName(typeDescriptor);
         }
         return typeDescriptor;
+    }
+
+    /**
+     * Convert a method to readable text, e.g. {@code g(int, String): boolean}.
+     *
+     * @param name       the name of the method
+     * @param descriptor the method descriptor
+     * @return the text for messages
+     */
+    public static String toMethodText(String name, String descriptor) {
+        return name + ScoreUtils.parseParameterDescriptors(descriptor).stream()
+                .map(TypeConversionUtils::descriptorToTypeName).collect(Collectors.joining(", ", "(", "): "))
+                + descriptorToTypeName(descriptor.substring(descriptor.lastIndexOf(')') + 1));
     }
 
     /**

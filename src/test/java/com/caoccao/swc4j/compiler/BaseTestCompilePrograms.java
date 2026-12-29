@@ -33,17 +33,34 @@ public abstract class BaseTestCompilePrograms extends BaseTestCompileSuite {
     }
 
     /**
+     * Check that a program is reported as wrong.
+     *
+     * @param jdkVersion the JDK version
+     * @param code       the program
+     * @param message    a part of the message
+     */
+    protected void assertNotCompilable(JdkVersion jdkVersion, String code, String message) {
+        Assertions.assertThatThrownBy(() -> compile(jdkVersion, code, false))
+                .as(code).isInstanceOf(Swc4jByteCodeCompilerException.class).hasMessageContaining(message);
+    }
+
+    /**
      * Compile a program and load all of its classes, so that the JVM verifies them.
      *
      * @param jdkVersion the JDK version
      * @param code       the program
-     * @param debug      true to add line numbers and local variables to the class files
+     * @param debug      true to add line numbers and local variables to the class files, false to compile the program
+     *                   twice with the same compiler
      * @return the runner
      * @throws Exception if the program cannot be compiled or a class is invalid
      */
     protected ByteCodeRunner compile(JdkVersion jdkVersion, String code, boolean debug) throws Exception {
         ByteCodeCompiler byteCodeCompiler = ByteCodeCompiler.of(
                 ByteCodeCompilerOptions.builder().jdkVersion(jdkVersion).debug(debug).build());
+        if (!debug) {
+            // A compiler that is used again must create the same program
+            byteCodeCompiler.compile(code);
+        }
         ByteCodeRunner byteCodeRunner = byteCodeCompiler.compile(code);
         for (String name : byteCodeCompiler.getMemory().getByteCodeMap().keySet()) {
             byteCodeRunner.getClass(name).getDeclaredMethods();
@@ -52,7 +69,8 @@ public abstract class BaseTestCompilePrograms extends BaseTestCompileSuite {
     }
 
     /**
-     * Run the function or the method f of a program with and without debug information.
+     * Run the function or the method f of a program with debug information, and without it by a compiler that is used
+     * again.
      *
      * @param jdkVersion the JDK version
      * @param className  the class of f, or $ for a function without a namespace

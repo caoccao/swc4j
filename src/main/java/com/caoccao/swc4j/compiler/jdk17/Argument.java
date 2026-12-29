@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
 /**
  * An argument of a call. The type of a literal is not final before the method is known, e.g. {@code [1, 2]} can be
@@ -57,8 +58,13 @@ public record Argument(ISwc4jAstExpr expr, String type) {
         return CodeBuilder.TYPE_NULL.equals(type) || TYPE_UNDEFINED.equals(type);
     }
 
+    /**
+     * Get the name of the type for messages.
+     *
+     * @return the name
+     */
     @Override
     public String toString() {
-        return type;
+        return isNull() || TYPE_FUNCTION.equals(type) ? type : TypeConversionUtils.descriptorToTypeName(type);
     }
 }

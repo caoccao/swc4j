@@ -109,10 +109,10 @@ public final class UsingResourceUtils {
 
         if (!(name instanceof Swc4jAstBindingIdent bindingIdent)) {
             throw new Swc4jByteCodeCompilerException(sourceCode, declarator,
-                    "Unsupported using declaration pattern: " + name.getClass().getSimpleName());
+                    "A using declaration needs a name: " + AstUtils.getSourceText(compiler, name));
         }
 
-        String varType = compiler.getTypeResolver().extractType(bindingIdent, declarator.getInit());
+        String varType = compiler.getTypeResolver().extractElementType(bindingIdent, declarator.getInit()).type();
         validateAutoCloseableType(compiler, varType, declarator);
         LocalVariable localVar = compiler.getVariableAnalyzer().declareVariable(
                 bindingIdent, declarator, Swc4jAstVarDeclKind.Const);

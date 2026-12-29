@@ -187,7 +187,13 @@ public final class ConditionUtils {
                 boolean decidingValue = op == Swc4jAstBinaryOp.LogicalOr;
                 List<Integer> decidedBranches =
                         generateJump(compiler, code, classWriter, binExpr.getLeft(), decidingValue, false);
-                branches.addAll(generateJump(compiler, code, classWriter, binExpr.getRight(), jumpValue, false));
+                // The right operand is only evaluated if the left one does not decide
+                TypeGuardUtils.enter(compiler, binExpr.getLeft(), !decidingValue, binExpr.getRight());
+                try {
+                    branches.addAll(generateJump(compiler, code, classWriter, binExpr.getRight(), jumpValue, false));
+                } finally {
+                    TypeGuardUtils.exit(compiler);
+                }
                 if (decidingValue == jumpValue) {
                     branches.addAll(decidedBranches);
                 } else {

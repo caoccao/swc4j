@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstArrowFunctionBody;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
@@ -30,6 +31,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnType;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
@@ -48,6 +50,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -59,6 +62,7 @@ import java.util.Map;
  */
 public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArrowExpr> {
     private final BridgeMethodProcessor bridgeMethodProcessor;
+    private ThisObject thisObject;
 
     /**
      * Constructs a new ArrowExpressionProcessor.
@@ -78,12 +82,6 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         return descriptor.append(")V").toString();
     }
 
-    /**
-     * Find the interface that an arrow function implements, and the types of its parameters and its result.
-     *
-     * @param arrowExpr      the arrow function
-     * @param targetTypeInfo the expected type or null
-     */
     private ArrowTypeInfo analyzeArrowType(Swc4jAstArrowExpr arrowExpr, ReturnTypeInfo targetTypeInfo)
             throws Swc4jByteCodeCompilerException {
         List<ISwc4jAstPat> params = arrowExpr.getParams();
@@ -92,26 +90,24 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 arrowExpr.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null);
         context.pushTypeParameterScope(typeParameterScope);
         try {
-            String targetType = targetTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(targetTypeInfo);
+            String targetType =
+                    targetTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(targetTypeInfo);
             var registry = compiler.getMemory().getScopedFunctionalInterfaceRegistry();
             List<String> targetParamTypes = registry.getParamTypes(targetType);
-            List<String> elementTypes = compiler.getMemory().getCallbackParameterTypes().get(arrowExpr);
-            List<String> paramTypes = new ArrayList<>();
+            GenericTypeInfo functionTypeInfo = getFunctionTypeInfo(arrowExpr, targetType, targetTypeInfo);
+            List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
             List<String> interfaceParamTypes = new ArrayList<>();
             for (int i = 0; i < params.size(); i++) {
-                String paramType = compiler.getTypeResolver().extractParameterType(params.get(i));
-                if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType)) {
-                    // The context knows the type of a parameter without an annotation
-                    if (elementTypes != null && i < elementTypes.size() && elementTypes.get(i) != null) {
-                        paramType = elementTypes.get(i);
-                    } else if (targetParamTypes != null && i < targetParamTypes.size()) {
-                        paramType = targetParamTypes.get(i);
-                    }
+                GenericTypeInfo.ElementType paramType =
+                        compiler.getTypeResolver().extractParameterElementType(params.get(i));
+                if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType.type())
+                        && !(params.get(i) instanceof Swc4jAstRestPat)) {
+                    paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
                 }
                 paramTypes.add(paramType);
-                // null stands for a missing argument, so a primitive parameter with a default value is boxed
+                // An omitted argument has to be distinguishable from every value
                 interfaceParamTypes.add(params.get(i) instanceof Swc4jAstAssignPat
-                        ? TypeConversionUtils.getWrapperType(paramType) : paramType);
+                        ? TypeConversionUtils.getWrapperType(paramType.type()) : paramType.type());
             }
             ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, paramTypes);
             String interfaceType = targetParamTypes != null ? targetType
@@ -120,13 +116,13 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     !params.isEmpty() && params.get(params.size() - 1) instanceof Swc4jAstRestPat);
             String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceType);
             SamMethodInfo samInfo = registry.getSamMethodInfo(interfaceName);
-            // A parameter that the interface does not pass has no value
             if (samInfo.paramTypes().size() < params.size()) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "The arrow function has "
                         + params.size() + " parameters, but " + interfaceName.replace('/', '.') + " passes "
                         + samInfo.paramTypes().size());
             }
-            return createArrowTypeInfo(arrowExpr, interfaceName, samInfo, paramTypes, returnInfo);
+            return createArrowTypeInfo(arrowExpr, interfaceName, samInfo, paramTypes, returnInfo,
+                    functionTypeInfo == null ? null : functionTypeInfo.getReturnType());
         } finally {
             if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
                 context.popTypeParameterScope();
@@ -154,27 +150,38 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         return capturedVariables;
     }
 
-    /**
-     * Create the type of an arrow function. The result of the interface method is the contract for the body.
-     */
     private ArrowTypeInfo createArrowTypeInfo(
             Swc4jAstArrowExpr arrowExpr,
             String interfaceName,
             SamMethodInfo samInfo,
-            List<String> paramTypes,
-            ReturnTypeInfo returnInfo) throws Swc4jByteCodeCompilerException {
+            List<GenericTypeInfo.ElementType> paramTypes,
+            ReturnTypeInfo returnInfo,
+            GenericTypeInfo.ElementType targetReturnType) throws Swc4jByteCodeCompilerException {
         String returnType = samInfo.returnType();
-        if (arrowExpr.getReturnType().isPresent() && returnInfo.type() != ReturnType.VOID
-                && !TypeConversionUtils.isPrimitiveType(returnType) && !ConstantJavaType.ABBR_VOID.equals(returnType)) {
-            // The erased result keeps the annotated type, for example Long for a long that is returned as Object
-            String annotatedType = TypeConversionUtils.getWrapperType(TypeConversionUtils.getReturnDescriptor(returnInfo));
-            if (ClassHierarchyUtils.isAssignable(compiler, annotatedType, returnType)) {
-                returnType = annotatedType;
+        GenericTypeInfo returnTypeInfo = returnInfo.genericTypeInfo();
+        boolean isReference = !TypeConversionUtils.isPrimitiveType(returnType) && !ConstantJavaType.ABBR_VOID.equals(returnType);
+        if (arrowExpr.getReturnType().isPresent()) {
+            if (isReference && returnInfo.type() != ReturnType.VOID) {
+                // The declared type decides how the values are converted
+                String annotatedType =
+                        TypeConversionUtils.getWrapperType(TypeConversionUtils.getReturnDescriptor(returnInfo));
+                if (ClassHierarchyUtils.isAssignable(compiler, annotatedType, returnType)) {
+                    returnType = annotatedType;
+                }
+            }
+        } else if (targetReturnType != null && !ConstantJavaType.ABBR_VOID.equals(targetReturnType.type())
+                && !targetReturnType.equals(GenericTypeInfo.ElementType.OBJECT)) {
+            // The place where the function is used decides how the values are converted
+            returnTypeInfo = targetReturnType.genericTypeInfo();
+            if (isReference && ClassHierarchyUtils.isAssignable(compiler, targetReturnType.getBoxedType(), returnType)) {
+                returnType = targetReturnType.getBoxedType();
             }
         }
         return new ArrowTypeInfo(interfaceName, samInfo, paramTypes,
-                ReturnTypeInfo.of(getSourceCode(), arrowExpr, returnType, returnInfo.genericTypeInfo()),
-                returnInfo.type() != ReturnType.VOID);
+                ReturnTypeInfo.of(getSourceCode(), arrowExpr, returnType, returnTypeInfo),
+                returnInfo.type() != ReturnType.VOID,
+                new GenericTypeInfo.ElementType(TypeConversionUtils.getReturnDescriptor(returnInfo),
+                        returnInfo.genericTypeInfo()));
     }
 
     @Override
@@ -183,7 +190,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             ClassWriter classWriter,
             Swc4jAstArrowExpr arrowExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        generate(code, classWriter, arrowExpr, returnTypeInfo, null, null);
+        generate(code, classWriter, arrowExpr, returnTypeInfo, null);
     }
 
     /**
@@ -193,8 +200,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
      * @param classWriter       the class writer
      * @param arrowExpr         the arrow function
      * @param returnTypeInfo    the type of the variable, or null
-     * @param selfReferenceName the name that refers to the function itself in its body, or null
-     * @param selfReferenceType the type descriptor of the name, or null for the type of the function
+     * @param selfReferenceVariable the name that refers to the function itself in its body and its type, which is null for
+     *                              the type of the function, or null
      * @throws Swc4jByteCodeCompilerException if code generation fails
      */
     public void generate(
@@ -202,21 +209,43 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             ClassWriter classWriter,
             Swc4jAstArrowExpr arrowExpr,
             ReturnTypeInfo returnTypeInfo,
-            String selfReferenceName,
-            String selfReferenceType) throws Swc4jByteCodeCompilerException {
+            CapturedVariable selfReferenceVariable) throws Swc4jByteCodeCompilerException {
         if (arrowExpr.isAsync()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Async arrow functions are not supported");
         }
         if (arrowExpr.isGenerator()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "Generator arrow functions are not supported");
         }
+        // The functions in the body belong to the body
+        ThisObject currentThisObject = thisObject;
+        thisObject = null;
         CompilationContext context = compiler.getMemory().getCompilationContext();
-        // A function expression has a this of its own, which is not supported
+        if (currentThisObject != null) {
+            CompilationContext.LexicalClass outerClass =
+                    context.replaceLexicalClass(new CompilationContext.LexicalClass(currentThisObject.className, false));
+            try {
+                generate(code, classWriter, arrowExpr, returnTypeInfo, selfReferenceVariable, currentThisObject);
+            } finally {
+                context.replaceLexicalClass(outerClass);
+            }
+            return;
+        }
+        generate(code, classWriter, arrowExpr, returnTypeInfo, selfReferenceVariable, null);
+    }
+
+    private void generate(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstArrowExpr arrowExpr,
+            ReturnTypeInfo returnTypeInfo,
+            CapturedVariable selfReferenceVariable,
+            ThisObject currentThisObject) throws Swc4jByteCodeCompilerException {
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        // A function expression has a this of its own, which is only known in an object literal
         boolean hasLexicalThis = !Boolean.FALSE.equals(context.popCaptureThisOverride());
         String currentClass = context.getCurrentClassInternalName();
-        String lambdaClassName = compiler.getMemory().getUniqueClassName(
-                (currentClass == null ? "" : currentClass) + "$Lambda$");
-        List<CapturedVariable> capturedVariables = analyzeCapturedVariables(arrowExpr, selfReferenceName);
+        List<CapturedVariable> capturedVariables = analyzeCapturedVariables(
+                arrowExpr, selfReferenceVariable == null ? null : selfReferenceVariable.name());
         String thisClassName = context.getLexicalClassInternalName();
         boolean isStatic = !hasLexicalThis || context.isStaticContext() || thisClassName == null;
         if (!isStatic && (ArrowExprUtils.referencesThis(arrowExpr.getBody())
@@ -224,11 +253,22 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             capturedVariables.add(0, new CapturedVariable("this", "captured$this", "L" + thisClassName + ";"));
         }
         ArrowTypeInfo typeInfo = analyzeArrowType(arrowExpr, returnTypeInfo);
-        registerLambdaClass(lambdaClassName, typeInfo.interfaceName());
-        CapturedVariable selfReference = selfReferenceName == null ? null : new CapturedVariable(selfReferenceName, null,
-                selfReferenceType == null ? "L" + typeInfo.interfaceName() + ";" : selfReferenceType);
-        generateLambdaClass(classWriter, lambdaClassName, arrowExpr, typeInfo, capturedVariables, isStatic, selfReference);
-        generateInstantiation(code, classWriter, arrowExpr, lambdaClassName, capturedVariables);
+        CapturedVariable selfReference = selfReferenceVariable == null || selfReferenceVariable.type() != null
+                ? selfReferenceVariable : new CapturedVariable(
+                selfReferenceVariable.name(), null, "L" + typeInfo.interfaceName() + ";");
+        Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes = getNarrowedTypes(capturedVariables);
+        LambdaKey key = new LambdaKey(arrowExpr.getBody(), typeInfo, List.copyOf(capturedVariables), narrowedTypes,
+                selfReference, isStatic, thisClassName);
+        String lambdaClassName = context.getFunctionClassNames().get(key);
+        if (lambdaClassName == null) {
+            lambdaClassName = compiler.getMemory().getUniqueClassName(
+                    (currentClass == null ? "" : currentClass) + "$Lambda$");
+            registerLambdaClass(lambdaClassName, typeInfo.interfaceName());
+            generateLambdaClass(classWriter, lambdaClassName, arrowExpr, typeInfo, capturedVariables, narrowedTypes,
+                    isStatic, selfReference);
+            context.getFunctionClassNames().put(key, lambdaClassName);
+        }
+        generateInstantiation(code, classWriter, arrowExpr, lambdaClassName, capturedVariables, currentThisObject);
     }
 
     private void generateInstantiation(
@@ -236,12 +276,15 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             ClassWriter classWriter,
             Swc4jAstArrowExpr arrowExpr,
             String lambdaClassName,
-            List<CapturedVariable> capturedVariables) throws Swc4jByteCodeCompilerException {
+            List<CapturedVariable> capturedVariables,
+            ThisObject currentThisObject) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         code.newInstance(cp.addClass(lambdaClassName));
         code.dup();
         for (CapturedVariable captured : capturedVariables) {
-            if ("this".equals(captured.name())) {
+            if ("this".equals(captured.name()) && currentThisObject != null) {
+                code.aload(currentThisObject.slot);
+            } else if ("this".equals(captured.name())) {
                 ThisUtils.loadThis(compiler, code, classWriter, arrowExpr);
             } else {
                 VariableUtils.resolveCapture(compiler, code, classWriter, captured.name());
@@ -257,16 +300,19 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             Swc4jAstArrowExpr arrowExpr,
             ArrowTypeInfo typeInfo,
             List<CapturedVariable> capturedVariables,
+            Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes,
             boolean isStatic,
             CapturedVariable selfReference) throws Swc4jByteCodeCompilerException {
         ClassWriter classWriter = new ClassWriter(lambdaClassName, ConstantJavaType.JAVA_LANG_OBJECT);
         classWriter.addInterface(typeInfo.interfaceName());
+        classWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionValue");
         // The body can use the private members of the class around it
         classWriter.joinNest(outerClassWriter);
         for (CapturedVariable captured : capturedVariables) {
             classWriter.addField(0x0012, captured.fieldName(), captured.type()); // ACC_PRIVATE | ACC_FINAL
         }
-        generateLambdaMethod(classWriter, lambdaClassName, arrowExpr, typeInfo, capturedVariables, isStatic, selfReference);
+        generateLambdaMethod(classWriter, lambdaClassName, arrowExpr, typeInfo, capturedVariables, narrowedTypes,
+                isStatic, selfReference);
         try {
             generateLambdaConstructor(classWriter, lambdaClassName, capturedVariables, arrowExpr);
             bridgeMethodProcessor.generateOptionalMethods(classWriter, arrowExpr, typeInfo.interfaceName());
@@ -304,12 +350,14 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             Swc4jAstArrowExpr arrowExpr,
             ArrowTypeInfo typeInfo,
             List<CapturedVariable> capturedVariables,
+            Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes,
             boolean isStatic,
             CapturedVariable selfReference) throws Swc4jByteCodeCompilerException {
         CompilationContext outerContext = compiler.getMemory().getCompilationContext();
         CompilationContext context = compiler.getMemory().pushCompilationContext(false);
         try {
             context.enterNestedFunction(outerContext, lambdaClassName, isStatic);
+            ArrowExprUtils.enterNarrowedTypes(context, narrowedTypes);
             context.pushTypeParameterScope(arrowExpr.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null));
             context.setSharedDeclarations(
                     BindingAnalyzer.findSharedDeclarations(arrowExpr.getParams(), arrowExpr.getBody()));
@@ -324,8 +372,10 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             generateParameters(code, classWriter, arrowExpr.getParams(), typeInfo);
             ISwc4jAstArrowFunctionBody arrowFunctionBody = arrowExpr.getBody();
             ReturnTypeInfo returnTypeInfo = typeInfo.returnTypeInfo();
+            // The interface returns an object, but the function has no value
+            boolean isReturningUndefined = !typeInfo.hasValue()
+                    && (returnTypeInfo.type() == ReturnType.OBJECT || returnTypeInfo.type() == ReturnType.STRING);
             if (arrowFunctionBody instanceof Swc4jAstFunctionBody functionBody) {
-                boolean isReturningUndefined = !typeInfo.hasValue() && returnTypeInfo.type() == ReturnType.OBJECT;
                 context.setReturningUndefined(isReturningUndefined);
                 compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
                 MethodGenerationUtils.generateBody(compiler, code, classWriter, functionBody.getStmts(), returnTypeInfo);
@@ -334,17 +384,49 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     code.areturn();
                 }
             } else if (arrowFunctionBody instanceof ISwc4jAstExpr expr) {
-                if (returnTypeInfo.type() == ReturnType.VOID) {
+                if (isReturningUndefined || returnTypeInfo.type() == ReturnType.VOID) {
                     compiler.getExpressionProcessor().generateDiscarded(code, classWriter, expr);
+                    if (isReturningUndefined && code.isReachable()) {
+                        code.aconst_null();
+                    }
                 } else {
                     compiler.getExpressionProcessor().generate(code, classWriter, expr, returnTypeInfo);
                 }
-                CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
+                if (code.isReachable()) {
+                    CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
+                }
             }
             MethodGenerationUtils.addMethod(compiler, classWriter, code, 0x0001, typeInfo.samInfo().methodName(),
                     typeInfo.samInfo().methodDescriptor(), arrowExpr);
         } finally {
             compiler.getMemory().popCompilationContext();
+        }
+    }
+
+    /**
+     * Generate a method of an object literal, in whose body {@code this} is the object.
+     *
+     * @param code           the code builder
+     * @param classWriter    the class writer
+     * @param arrowExpr      the function
+     * @param returnTypeInfo the type of the function
+     * @param thisClassName  the internal name of the class of the object
+     * @param thisSlot       the slot of the variable that holds the object
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public void generateMethod(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstArrowExpr arrowExpr,
+            ReturnTypeInfo returnTypeInfo,
+            String thisClassName,
+            int thisSlot) throws Swc4jByteCodeCompilerException {
+        ThisObject outerThisObject = thisObject;
+        thisObject = new ThisObject(thisClassName, thisSlot);
+        try {
+            generate(code, classWriter, arrowExpr, returnTypeInfo, null);
+        } finally {
+            thisObject = outerThisObject;
         }
     }
 
@@ -361,24 +443,22 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
         List<String> slotTypes = typeInfo.samInfo().paramTypes();
-        int[] slots = new int[slotTypes.size()];
-        for (int i = 0; i < slots.length; i++) {
-            slots[i] = i < params.size() && slotTypes.get(i).equals(typeInfo.paramTypes().get(i))
-                    ? variableAnalyzer.analyzeParameter(params.get(i), slotTypes.get(i))
-                    : localVariableTable.allocateTemporary(slotTypes.get(i));
-        }
+        // The slots of the parameters are consecutive, so converted values and holders follow all of them
+        int[] slots = slotTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         localVariableTable.setParameters();
         int[] variableSlots = slots.clone();
         for (int i = 0; i < params.size(); i++) {
-            String type = typeInfo.paramTypes().get(i);
-            if (!slotTypes.get(i).equals(type)) {
-                variableSlots[i] = variableAnalyzer.analyzeParameter(params.get(i), type);
+            GenericTypeInfo.ElementType type = typeInfo.paramTypes().get(i);
+            if (!slotTypes.get(i).equals(type.type())) {
+                variableSlots[i] = localVariableTable.allocateTemporary(type.type());
             }
+            variableAnalyzer.analyzeParameter(params.get(i), type, variableSlots[i]);
         }
         for (int i = 0; i < params.size(); i++) {
             ISwc4jAstPat param = params.get(i);
             String slotType = slotTypes.get(i);
-            String type = typeInfo.paramTypes().get(i);
+            GenericTypeInfo.ElementType paramType = typeInfo.paramTypes().get(i);
+            String type = paramType.type();
             boolean isRest = param instanceof Swc4jAstRestPat && TypeConversionUtils.isArrayDescriptor(type);
             boolean canBeMissing = !TypeConversionUtils.isPrimitiveType(slotType)
                     && (isRest || param instanceof Swc4jAstAssignPat);
@@ -409,26 +489,97 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 CodeGeneratorUtils.storeVariable(code, variableSlots[i], type);
                 CodeGeneratorUtils.patchBranches(code, endBranches);
             }
-            MethodGenerationUtils.generateParameterNames(compiler, code, classWriter, param, type, variableSlots[i]);
+            MethodGenerationUtils.generateParameterNames(
+                    compiler, code, classWriter, param, paramType, variableSlots[i]);
         }
     }
 
     /**
-     * Get the functional interface of an arrow function without a target type.
+     * Get the type of a parameter without an annotation from the place where the function is used.
+     */
+    private GenericTypeInfo.ElementType getContextualType(
+            GenericTypeInfo.ElementType paramType,
+            GenericTypeInfo functionTypeInfo,
+            List<String> targetParamTypes,
+            int index) {
+        List<GenericTypeInfo.ElementType> types = functionTypeInfo == null ? null : functionTypeInfo.getParameterTypes();
+        String slotType = targetParamTypes == null || index >= targetParamTypes.size() ? null : targetParamTypes.get(index);
+        if (types != null && index < types.size() && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(types.get(index).type())
+                && !ConstantJavaType.ABBR_VOID.equals(types.get(index).type())) {
+            GenericTypeInfo.ElementType type = types.get(index);
+            // The argument can be null if it is passed as an object
+            return slotType == null || TypeConversionUtils.isPrimitiveType(slotType) ? type
+                    : new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo());
+        }
+        GenericTypeInfo typeInfo = types == null || index >= types.size() ? null : types.get(index).genericTypeInfo();
+        return slotType == null ? new GenericTypeInfo.ElementType(paramType.type(), typeInfo)
+                : new GenericTypeInfo.ElementType(slotType, typeInfo);
+    }
+
+    private GenericTypeInfo getFunctionTypeInfo(
+            Swc4jAstArrowExpr arrowExpr, String targetType, ReturnTypeInfo targetTypeInfo) {
+        GenericTypeInfo callbackType = compiler.getMemory().getCallbackTypes().get(arrowExpr);
+        return callbackType != null ? callbackType : targetType == null ? null
+                : compiler.getFunctionTypeResolver().getFunctionTypeInfo(
+                new GenericTypeInfo.ElementType(targetType, targetTypeInfo.genericTypeInfo()));
+    }
+
+    /**
+     * Gets the descriptor of the functional interface that an arrow function implements if nothing else is known.
      *
-     * @param arrowExpr the arrow function
-     * @return the type descriptor of the interface
-     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     * @param arrowExpr the arrow expression
+     * @return the interface descriptor
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public String getInterfaceDescriptor(Swc4jAstArrowExpr arrowExpr) throws Swc4jByteCodeCompilerException {
-        // An enclosing arrow function asks again for each of its own type inferences
-        Map<Swc4jAstArrowExpr, String> descriptors = compiler.getMemory().getArrowDescriptors();
-        String descriptor = descriptors.get(arrowExpr);
-        if (descriptor == null) {
-            descriptor = "L" + analyzeArrowType(arrowExpr, null).interfaceName() + ";";
-            descriptors.put(arrowExpr, descriptor);
+        return compiler.getTypeResolver().inferTypeFromExpr(arrowExpr);
+    }
+
+    /**
+     * Get the types that the checks around the function prove for the captured variables.
+     */
+    private Map<CapturedVariable, GenericTypeInfo.ElementType> getNarrowedTypes(
+            List<CapturedVariable> capturedVariables) {
+        Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes = new HashMap<>();
+        for (CapturedVariable captured : capturedVariables) {
+            GenericTypeInfo.ElementType narrowedType = VariableUtils.getNarrowedType(compiler, captured.name());
+            if (narrowedType != null) {
+                narrowedTypes.put(captured, narrowedType);
+            }
         }
-        return descriptor;
+        return narrowedTypes;
+    }
+
+    /**
+     * Infer the function type of an arrow function if nothing else is known.
+     *
+     * @param arrowExpr the arrow expression
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstArrowExpr arrowExpr)
+            throws Swc4jByteCodeCompilerException {
+        ArrowTypeInfo typeInfo = analyzeArrowType(arrowExpr, null);
+        return new GenericTypeInfo.ElementType("L" + typeInfo.interfaceName() + ";",
+                GenericTypeInfo.ofFunction(typeInfo.paramTypes(), typeInfo.valueType()));
+    }
+
+    /**
+     * Infer the type of the result of a function that is passed as an argument.
+     *
+     * @param expr         the function
+     * @param functionType the type of the parameter
+     * @return the type or null if the expression is no arrow function and no function expression
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType inferReturnType(ISwc4jAstExpr expr, GenericTypeInfo.ElementType functionType)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        Swc4jAstArrowExpr arrowExpr = innerExpr instanceof Swc4jAstFnExpr fnExpr
+                ? compiler.getFunctionExpressionProcessor().toArrowExpr(fnExpr)
+                : innerExpr instanceof Swc4jAstArrowExpr innerArrowExpr ? innerArrowExpr : null;
+        return arrowExpr == null ? null : analyzeArrowType(arrowExpr, ReturnTypeInfo.of(
+                getSourceCode(), expr, functionType.type(), functionType.genericTypeInfo())).valueType();
     }
 
     /**
@@ -437,6 +588,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
     private void registerLambdaClass(String lambdaClassName, String interfaceName) {
         JavaTypeInfo typeInfo = new JavaTypeInfo(lambdaClassName, "", lambdaClassName);
         typeInfo.setDeclaredInTypeScript(true);
+        typeInfo.setFunction(true);
         int lastSlash = interfaceName.lastIndexOf('/');
         typeInfo.addParentTypeInfo(new JavaTypeInfo(
                 interfaceName.substring(lastSlash + 1),
@@ -446,13 +598,34 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
     }
 
     /**
-     * Record for arrow function type information.
+     * The object that {@code this} stands for in a method of an object literal.
+     */
+    private record ThisObject(String className, int slot) {
+    }
+
+    /**
+     * Everything that the content of the class of a function depends on. The body stands for the function, because a
+     * function expression becomes a new arrow function each time.
+     */
+    private record LambdaKey(
+            ISwc4jAstArrowFunctionBody body,
+            ArrowTypeInfo typeInfo,
+            List<CapturedVariable> capturedVariables,
+            Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes,
+            CapturedVariable selfReference,
+            boolean isStatic,
+            String thisClassName) {
+    }
+
+    /**
+     * The types of an arrow function.
      */
     private record ArrowTypeInfo(
             String interfaceName,
             SamMethodInfo samInfo,
-            List<String> paramTypes,
+            List<GenericTypeInfo.ElementType> paramTypes,
             ReturnTypeInfo returnTypeInfo,
-            boolean hasValue) {
+            boolean hasValue,
+            GenericTypeInfo.ElementType valueType) {
     }
 }

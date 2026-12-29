@@ -71,7 +71,7 @@ public class JsSyntaxError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "SyntaxError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

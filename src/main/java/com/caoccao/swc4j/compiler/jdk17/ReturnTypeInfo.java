@@ -14,11 +14,11 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -84,5 +84,14 @@ public record ReturnTypeInfo(ReturnType type, int maxStack, String descriptor, G
             return new ReturnTypeInfo(ReturnType.OBJECT, 1, type, genericTypeInfo);
         }
         throw new Swc4jByteCodeCompilerException(sourceCode, ast, "Unsupported object type: " + type);
+    }
+
+    /**
+     * Get the type.
+     *
+     * @return the type
+     */
+    public GenericTypeInfo.ElementType toElementType() {
+        return new GenericTypeInfo.ElementType(TypeConversionUtils.getReturnDescriptor(this), genericTypeInfo);
     }
 }

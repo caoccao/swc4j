@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.utils;
 
 import com.caoccao.swc4j.utils.StringUtils;
@@ -30,6 +29,26 @@ public final class JvmNameUtils {
     private static final String REPLACEMENT_CHARACTERS = "|,?{^_-";
 
     private JvmNameUtils() {
+    }
+
+    /**
+     * Get the name in the source code from a name in a class file.
+     *
+     * @param name the encoded name
+     * @return the name
+     */
+    public static String decode(String name) {
+        if ("\\=".equals(name)) {
+            return "";
+        }
+        StringBuilder decodedName = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            int index = name.charAt(i) != '\\' || i + 1 == name.length()
+                    ? -1 : REPLACEMENT_CHARACTERS.indexOf(name.charAt(i + 1));
+            decodedName.append(index < 0 ? name.charAt(i) : FORBIDDEN_CHARACTERS.charAt(index));
+            i += index < 0 ? 0 : 1;
+        }
+        return decodedName.toString();
     }
 
     /**

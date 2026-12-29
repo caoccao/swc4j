@@ -38,6 +38,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
+import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -67,7 +68,7 @@ public final class VarDeclProcessor extends BaseAstProcessor<Swc4jAstVarDecl> {
                 generatePatternDecl(code, classWriter, varDecl.getKind(), declarator, name);
             } else {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), name,
-                        "Unsupported pattern type in variable declaration: " + name.getClass().getSimpleName());
+                        "The pattern of the declaration is not supported: " + AstUtils.getSourceText(compiler, name));
             }
         }
     }
@@ -95,7 +96,8 @@ public final class VarDeclProcessor extends BaseAstProcessor<Swc4jAstVarDecl> {
             // The arrow function can call itself. It reads a variable with a holder like all other functions.
             compiler.getArrowExpressionProcessor().generate(
                     code, classWriter, arrowExpr, variableTypeInfo,
-                    localVariable.needsHolder() ? null : localVariable.name(), localVariable.type());
+                    localVariable.needsHolder() ? null : new CapturedVariable(localVariable.name(), null,
+                            localVariable.type(), false, localVariable.type(), false, localVariable.details()));
             ValueConversionUtils.convert(
                     compiler, code, classWriter, initExpr, code.getTopType(), localVariable.type());
         } else {

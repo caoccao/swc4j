@@ -20,6 +20,7 @@ import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.ByteCodeCompilerOptions;
 import com.caoccao.swc4j.compiler.JdkVersion;
+import com.caoccao.swc4j.exceptions.JsSyntaxError;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 import com.caoccao.swc4j.utils.SimpleMap;
 import org.junit.jupiter.api.AfterEach;
@@ -416,7 +417,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest
@@ -518,7 +519,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest
@@ -560,7 +561,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest
@@ -679,7 +680,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest
@@ -841,7 +842,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     // ========================================================================
@@ -895,7 +896,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest
@@ -916,7 +917,7 @@ public class TestJsonUtilsBytecode extends BaseTestCompileSuite {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
-        }).isInstanceOf(RuntimeException.class);
+        }).isInstanceOf(JsSyntaxError.class);
     }
 
     @ParameterizedTest

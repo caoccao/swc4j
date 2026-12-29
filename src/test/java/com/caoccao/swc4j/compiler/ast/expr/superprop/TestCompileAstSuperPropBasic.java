@@ -175,7 +175,8 @@ public class TestCompileAstSuperPropBasic extends BaseTestCompileSuite {
                                 instanceRunner.invoke("readSuper"),
                                 instanceRunner.invoke("readThis")))
         ).isEqualTo(
-                Map.of("fields", List.of(10, 100))
+                // Both classes share the property as in JavaScript
+                Map.of("fields", List.of(100, 100))
         );
     }
 

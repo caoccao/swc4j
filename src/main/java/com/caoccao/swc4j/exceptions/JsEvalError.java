@@ -72,7 +72,7 @@ public class JsEvalError extends JsError {
     }
 
     @Override
-    public String getName() {
-        return "EvalError";
+    protected String getDefaultName() {
+        return NAME;
     }
 }

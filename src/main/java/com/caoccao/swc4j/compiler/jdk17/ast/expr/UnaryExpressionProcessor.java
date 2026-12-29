@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBigIntSign;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
@@ -92,43 +93,48 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         ISwc4jAstExpr arg = AstUtils.stripParentheses(unaryExpr.getArg());
-        if (arg instanceof Swc4jAstMemberExpr memberExpr) {
-            String objType = compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj());
+        if (arg instanceof Swc4jAstMemberExpr memberExpr && !(memberExpr.getProp() instanceof Swc4jAstPrivateName)
+                && ValueLocation.getClassReference(compiler, memberExpr.getObj()) == null) {
+            GenericTypeInfo.ElementType elementType =
+                    compiler.getTypeResolver().inferElementType(memberExpr.getObj());
+            String objType = elementType.type();
             ISwc4jAstExpr keyExpr = memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName
                     ? computedPropName.getExpr() : null;
+            String name = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
             if (TypeConversionUtils.isArrayDescriptor(objType)) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
                         "Delete operator not supported on Java arrays - arrays have fixed size");
             }
-            boolean isObject = objType != null && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType);
-            if (isObject && keyExpr != null
-                    && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_LIST)) {
+            boolean isMap = objType != null
+                    && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_MAP);
+            boolean isList = objType != null && keyExpr != null
+                    && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_LIST);
+            if (isMap || isList || ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType)) {
                 compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
-                compiler.getExpressionProcessor().generateValue(
-                        code, classWriter, keyExpr, ConstantJavaType.ABBR_INTEGER);
-                code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_LIST,
-                        ConstantJavaMethod.METHOD_REMOVE, ConstantJavaDescriptor.I__LJAVA_LANG_OBJECT), 2);
-                code.pop();
-                code.iconst(1);
-                return;
-            }
-            if (isObject && keyExpr != null
-                    && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_MAP)) {
-                compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
-                GenericTypeInfo genericTypeInfo =
-                        compiler.getTypeResolver().inferGenericTypeInfo(memberExpr.getObj());
-                ValueLocation.generateRecordKey(compiler, code, classWriter, keyExpr,
-                        genericTypeInfo == null ? null : genericTypeInfo.keyType());
-                code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP,
-                        ConstantJavaMethod.METHOD_REMOVE,
-                        ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);
-                code.pop();
-                code.iconst(1);
+                GenericTypeInfo genericTypeInfo = elementType.genericTypeInfo();
+                if (keyExpr == null) {
+                    code.ldc(cp.addString(name));
+                } else {
+                    ValueLocation.generateRecordKey(compiler, code, classWriter, keyExpr, !isMap || genericTypeInfo == null
+                            ? null : genericTypeInfo.getMembers() != null
+                            ? ConstantJavaType.LJAVA_LANG_STRING : genericTypeInfo.getKeyType());
+                }
+                if (isMap && (genericTypeInfo != null || keyExpr == null)) {
+                    code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP,
+                            ConstantJavaMethod.METHOD_REMOVE,
+                            ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);
+                    code.pop();
+                    code.iconst(1);
+                } else {
+                    code.invokestatic(cp.addMethodRef(
+                            OBJECT_API_UTILS, "deleteMember", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
+                }
                 return;
             }
         }
         throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
-                "Delete operator not yet supported for: " + AstUtils.getSourceText(compiler, arg));
+                "The members of " + AstUtils.getSourceText(compiler, arg instanceof Swc4jAstMemberExpr memberExpr
+                        ? memberExpr.getObj() : arg) + " cannot be deleted. Only the entries of an object, a map or a list can");
     }
 
     private void generateMinus(
@@ -177,7 +183,8 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
         if (type == null) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
                     "Unary " + unaryExpr.getOp().getName() + " is not supported for type: "
-                            + compiler.getTypeResolver().inferTypeFromExpr(unaryExpr.getArg()));
+                            + TypeConversionUtils.descriptorToTypeName(
+                            compiler.getTypeResolver().inferTypeFromExpr(unaryExpr.getArg())));
         }
         ArithmeticUtils.convertOperand(compiler, code, classWriter, unaryExpr.getArg(),
                 compiler.getExpressionProcessor().generateValue(code, classWriter, unaryExpr.getArg(), null), type);
@@ -262,12 +269,10 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         String argType = compiler.getTypeResolver().inferTypeFromExpr(arg);
-        String result = argType == null ? null : TypeConversionUtils.getTypeOfResult(argType);
-        if (result == null && TypeConversionUtils.isObjectDescriptor(argType)
-                && compiler.getMemory().getScopedFunctionalInterfaceRegistry()
-                .isFunctionalInterface(TypeConversionUtils.descriptorToInternalName(argType))) {
-            result = "function";
-        }
+        // An object can be null, and an object with one method is no function
+        String result = compiler.getTypeResolver().isUndefined(arg) ? ConstantJavaType.TYPEOF_UNDEFINED
+                : argType != null && (arg instanceof ISwc4jAstLit || ConstantJavaType.ABBR_VOID.equals(argType)
+                || TypeConversionUtils.isPrimitiveType(argType)) ? TypeConversionUtils.getTypeOfResult(argType) : null;
         if (result == null) {
             compiler.getExpressionProcessor().generateValue(code, classWriter, arg, ConstantJavaType.LJAVA_LANG_OBJECT);
             code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "typeOf", "(Ljava/lang/Object;)Ljava/lang/String;"));
@@ -279,14 +284,14 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
         code.ldc(cp.addString(result));
     }
 
-    private String getOperandType(String argType) {
+    private String getOperandType(String type) {
+        String argType = ArithmeticUtils.getValueType(compiler, type);
         if (ArithmeticUtils.isErased(compiler, argType)) {
             return ConstantJavaType.LJAVA_LANG_OBJECT;
         }
         if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(argType)) {
             return argType;
         }
-        // A number that is narrower than an int becomes an int
         return TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(argType))
                 ? TypeResolver.getWidenedType(argType, argType) : null;
     }

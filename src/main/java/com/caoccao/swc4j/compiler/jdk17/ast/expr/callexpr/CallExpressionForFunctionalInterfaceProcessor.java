@@ -22,9 +22,13 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedFunctionalInterfaceRegistry.SamMethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -32,6 +36,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Generates the calls of functions that are values, such as arrow functions in variables.
@@ -49,22 +54,23 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
     }
 
     /**
-     * Generate a call of a function, which is on the stack.
+     * Generate the arguments and the call of the single abstract method of a functional interface. The function is on the
+     * stack.
      *
-     * @param code                the code builder
-     * @param classWriter         the class writer
-     * @param ast                 the call
-     * @param interfaceDescriptor the type of the function
-     * @param args                the arguments
-     * @throws Swc4jByteCodeCompilerException if the function does not take the arguments
+     * @param code         the code builder
+     * @param classWriter  the class writer
+     * @param ast          the call
+     * @param functionType the type of the function
+     * @param args         the arguments
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public void generateCall(
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAst ast,
-            String interfaceDescriptor,
+            GenericTypeInfo.ElementType functionType,
             List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
-        String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceDescriptor);
+        String interfaceName = TypeConversionUtils.descriptorToInternalName(functionType.type());
         SamMethodInfo samInfo =
                 compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(interfaceName);
         List<Argument> arguments = new ArrayList<>(CallUtils.inferArguments(compiler, args, "function calls"));
@@ -73,23 +79,64 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         if (!samInfo.isVarArgs() && args.size() > fixedCount) {
             throw getException(ast, "Expected " + fixedCount + " arguments but got " + args.size());
         }
+        // An omitted argument is null, which the function replaces by its default value
         for (int i = args.size(); i < fixedCount; i++) {
             if (TypeConversionUtils.isPrimitiveType(paramTypes.get(i))) {
                 throw getException(ast, "Expected at least " + (i + 1) + " arguments but got " + args.size());
             }
-            // The function replaces null by its default value
             arguments.add(new Argument(Swc4jAstNull.create(), CodeBuilder.TYPE_NULL));
         }
-        CallUtils.generateArguments(compiler, code, classWriter, arguments, new MethodInfo(
-                samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(), false, samInfo.isVarArgs()));
+        if (samInfo.isVarArgs()) {
+            MethodInfo methodInfo = new MethodInfo(
+                    samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(), false, true);
+            CallUtils.generateArguments(compiler, code, classWriter, arguments,
+                    new MemberResolver.ResolvedMethod(interfaceName, methodInfo, true), Map.of(), false);
+        } else {
+            GenericTypeInfo functionTypeInfo = compiler.getFunctionTypeResolver().getFunctionTypeInfo(functionType);
+            for (int i = 0; i < fixedCount; i++) {
+                GenericTypeInfo.ElementType declaredType = functionTypeInfo == null
+                        ? null : functionTypeInfo.getParameterTypes().get(i);
+                GenericTypeInfo.ElementType paramType = new GenericTypeInfo.ElementType(
+                        paramTypes.get(i), declaredType == null ? null : declaredType.genericTypeInfo());
+                // A parameter whose type is a type argument is an object in the class file
+                boolean isErased = declaredType != null && !ConstantJavaType.ABBR_VOID.equals(declaredType.type())
+                        && ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType.type());
+                CallUtils.generateArgument(compiler, code, classWriter, arguments.get(i).expr(), paramType,
+                        isErased ? declaredType : paramType);
+            }
+        }
         LineNumberUtils.setLineNumber(compiler, code, ast);
         CallUtils.generateInterfaceCall(
                 code, classWriter, interfaceName, samInfo.methodName(), samInfo.methodDescriptor());
+        String returnType = getReturnElementType(functionType).type();
+        if (!returnType.equals(samInfo.returnType())) {
+            ValueConversionUtils.convertElement(
+                    compiler, code, classWriter, ast, samInfo.returnType(), returnType);
+        }
     }
 
     private Swc4jByteCodeCompilerException getException(ISwc4jAst ast, String message) {
         return new Swc4jByteCodeCompilerException(
                 compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
+    }
+
+    /**
+     * Get the type of the result of a function.
+     *
+     * @param functionType the type of the function
+     * @return the type
+     */
+    public GenericTypeInfo.ElementType getReturnElementType(GenericTypeInfo.ElementType functionType) {
+        String returnType = getReturnType(functionType.type());
+        GenericTypeInfo functionTypeInfo = compiler.getFunctionTypeResolver().getFunctionTypeInfo(functionType);
+        GenericTypeInfo.ElementType declaredType = functionTypeInfo == null ? null : functionTypeInfo.getReturnType();
+        if (declaredType == null) {
+            return new GenericTypeInfo.ElementType(returnType, null);
+        }
+        boolean isErased = ConstantJavaType.LJAVA_LANG_OBJECT.equals(returnType)
+                && !ConstantJavaType.ABBR_VOID.equals(declaredType.type());
+        return new GenericTypeInfo.ElementType(
+                isErased ? declaredType.getBoxedType() : returnType, declaredType.genericTypeInfo());
     }
 
     /**

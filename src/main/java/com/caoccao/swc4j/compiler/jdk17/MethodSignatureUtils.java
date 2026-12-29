@@ -14,12 +14,16 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeAnn;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamDecl;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypePredicate;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
@@ -36,19 +40,20 @@ public final class MethodSignatureUtils {
     }
 
     /**
-     * Get the signatures of a method: the method itself, and one overload for each group of parameters that a call can
-     * omit.
+     * Get the signature of a method and the signatures of the overloads for its omitted parameters.
      *
      * @param compiler        the compiler
-     * @param jvmName         the name in the class file
+     * @param jvmName         the name of the method in the class file
      * @param pats            the parameters
-     * @param returnTypeInfo  the return type
-     * @param isStatic        true for a static method
-     * @param isAbstract      true for a method without a body
+     * @param returnTypeInfo  the return type info
+     * @param isStatic        true if the method is static
+     * @param isAbstract      true if the method has no body
      * @param access          the access
      * @param isReturningThis true if the method returns its receiver
-     * @return the method with all parameters, followed by the overloads
-     * @throws Swc4jByteCodeCompilerException if a type cannot be resolved
+     * @param typeParams      the type parameters
+     * @param returnType      the annotation of the result or null
+     * @return the signatures, the method itself first
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static List<MethodInfo> getSignatures(
             ByteCodeCompiler compiler,
@@ -58,7 +63,9 @@ public final class MethodSignatureUtils {
             boolean isStatic,
             boolean isAbstract,
             MemberAccess access,
-            boolean isReturningThis) throws Swc4jByteCodeCompilerException {
+            boolean isReturningThis,
+            Optional<Swc4jAstTsTypeParamDecl> typeParams,
+            Optional<Swc4jAstTsTypeAnn> returnType) throws Swc4jByteCodeCompilerException {
         TypeResolver typeResolver = compiler.getTypeResolver();
         String returnDescriptor = TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         List<String> paramTypes = new ArrayList<>();
@@ -73,23 +80,43 @@ public final class MethodSignatureUtils {
             if (pat instanceof Swc4jAstAssignPat) {
                 defaultParameters.add(i);
             }
-            paramTypes.add(typeResolver.extractParameterType(pat));
-            paramTypeInfos.add(pat instanceof Swc4jAstRestPat ? null : typeResolver.extractGenericTypeInfo(
-                    typeResolver.getTypeAnn(VariableAnalyzer.getParameterPattern(pat))));
+            GenericTypeInfo.ElementType paramType = typeResolver.extractParameterElementType(pat);
+            paramTypes.add(paramType.type());
+            paramTypeInfos.add(paramType.genericTypeInfo());
         }
         boolean isVarArgs = !pats.isEmpty() && pats.get(pats.size() - 1) instanceof Swc4jAstRestPat;
+        List<Swc4jAstTsTypeParam> methodTypeParams =
+                typeParams.map(Swc4jAstTsTypeParamDecl::getParams).orElse(List.of());
         String fullDescriptor = "(" + String.join("", paramTypes) + ")" + returnDescriptor;
         List<MethodInfo> methodInfos = new ArrayList<>();
         methodInfos.add(new MethodInfo(jvmName, fullDescriptor, returnDescriptor, isStatic, isVarArgs, isAbstract, access,
                 new MethodInfo.Signature(null, isReturningThis, returnTypeInfo.genericTypeInfo(),
-                        Collections.unmodifiableList(paramTypeInfos), defaultParameters)));
+                        Collections.unmodifiableList(paramTypeInfos), defaultParameters, methodTypeParams,
+                        getTypeGuard(compiler, pats, returnType))));
         for (int count : overloadCounts) {
             methodInfos.add(new MethodInfo(
                     jvmName, "(" + String.join("", paramTypes.subList(0, count)) + ")" + returnDescriptor,
                     returnDescriptor, isStatic, false, false, access,
                     new MethodInfo.Signature(fullDescriptor, isReturningThis, returnTypeInfo.genericTypeInfo(),
-                            Collections.unmodifiableList(paramTypeInfos.subList(0, count)), Set.of())));
+                            Collections.unmodifiableList(paramTypeInfos.subList(0, count)), Set.of(),
+                            methodTypeParams, null)));
         }
         return methodInfos;
+    }
+
+    private static MethodInfo.TypeGuard getTypeGuard(
+            ByteCodeCompiler compiler, List<? extends ISwc4jAstPat> pats, Optional<Swc4jAstTsTypeAnn> returnType)
+            throws Swc4jByteCodeCompilerException {
+        if (returnType.isPresent() && returnType.get().getTypeAnn() instanceof Swc4jAstTsTypePredicate typePredicate
+                && typePredicate.getParamName() instanceof Swc4jAstIdent ident) {
+            for (int i = 0; i < pats.size(); i++) {
+                if (ident.getSym().equals(compiler.getTypeResolver().extractParameterName(pats.get(i)))) {
+                    return new MethodInfo.TypeGuard(i, typePredicate.getTypeAnn().isEmpty()
+                            ? null : compiler.getTypeResolver().toValueType(typePredicate.getTypeAnn()),
+                            typePredicate.isAsserts());
+                }
+            }
+        }
+        return null;
     }
 }

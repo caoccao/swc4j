@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -24,6 +25,7 @@ import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -68,14 +70,29 @@ public final class IfStatementProcessor extends BaseAstProcessor<Swc4jAstIfStmt>
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         List<Integer> falseBranches =
                 ConditionUtils.generateJump(compiler, code, classWriter, ifStmt.getTest(), false, false);
-        compiler.getStatementProcessor().generateInScope(code, classWriter, ifStmt.getCons(), returnTypeInfo);
+        generateBranch(code, classWriter, ifStmt, true, ifStmt.getCons(), returnTypeInfo);
         if (ifStmt.getAlt().isEmpty()) {
             CodeGeneratorUtils.patchBranches(code, falseBranches);
             return;
         }
         List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
         CodeGeneratorUtils.patchBranches(code, falseBranches);
-        compiler.getStatementProcessor().generateInScope(code, classWriter, ifStmt.getAlt().get(), returnTypeInfo);
+        generateBranch(code, classWriter, ifStmt, false, ifStmt.getAlt().get(), returnTypeInfo);
         CodeGeneratorUtils.patchBranches(code, endBranches);
+    }
+
+    private void generateBranch(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstIfStmt ifStmt,
+            boolean outcome,
+            ISwc4jAstStmt stmt,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        TypeGuardUtils.enter(compiler, ifStmt.getTest(), outcome);
+        try {
+            compiler.getStatementProcessor().generateInScope(code, classWriter, stmt, returnTypeInfo);
+        } finally {
+            TypeGuardUtils.exit(compiler);
+        }
     }
 }

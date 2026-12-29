@@ -16,6 +16,8 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import java.util.AbstractList;
+
 /**
  * Represents a template strings array for tagged template literals.
  * <p>
@@ -43,7 +45,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
  * // Raw: "Hello\\nWorld" (backslash-n as two characters)
  * }**</pre>
  */
-public final class TemplateStringsArray {
+public final class TemplateStringsArray extends AbstractList<String> {
     /**
      * The number of template string parts.
      */
@@ -75,7 +77,13 @@ public final class TemplateStringsArray {
      * @param index the index
      * @return the cooked string at the index
      */
+    @Override
     public String get(int index) {
         return cooked[index];
+    }
+
+    @Override
+    public int size() {
+        return length;
     }
 }

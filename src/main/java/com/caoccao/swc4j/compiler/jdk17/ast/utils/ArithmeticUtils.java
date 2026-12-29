@@ -29,6 +29,8 @@ import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.Objects;
+
 /**
  * The arithmetic of the binary operators and of the compound assignments, which are the same operations on the
  * same types.
@@ -150,8 +152,8 @@ public final class ArithmeticUtils {
                     ConstantJavaDescriptor.LJAVA_LANG_STRING__LJAVA_LANG_STRING));
             return resultType;
         }
-        checkOperand(compiler, ast, op, leftType, leftType, rightType);
-        checkOperand(compiler, ast, op, rightType, leftType, rightType);
+        checkOperand(compiler, ast, op, getValueType(compiler, leftType), leftType, rightType);
+        checkOperand(compiler, ast, op, getValueType(compiler, rightType), leftType, rightType);
         if (isBigInteger(leftType) && isFloatingPoint(rightType)
                 || isBigInteger(rightType) && isFloatingPoint(leftType)) {
             throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
@@ -264,6 +266,11 @@ public final class ArithmeticUtils {
      * @return the descriptor, which is the one of Object if a type is known at runtime only
      */
     public static String getResultType(ByteCodeCompiler compiler, Swc4jAstBinaryOp op, String leftType, String rightType) {
+        String leftValueType = getValueType(compiler, leftType);
+        String rightValueType = getValueType(compiler, rightType);
+        if (!Objects.equals(leftType, leftValueType) || !Objects.equals(rightType, rightValueType)) {
+            return getResultType(compiler, op, leftValueType, rightValueType);
+        }
         if (op == Swc4jAstBinaryOp.Add && (ConstantJavaType.LJAVA_LANG_STRING.equals(leftType)
                 || ConstantJavaType.LJAVA_LANG_STRING.equals(rightType))) {
             return ConstantJavaType.LJAVA_LANG_STRING;
@@ -290,6 +297,18 @@ public final class ArithmeticUtils {
         String type = TypeResolver.getWidenedType(leftType, rightType);
         boolean isBitwise = op == Swc4jAstBinaryOp.BitAnd || op == Swc4jAstBinaryOp.BitOr || op == Swc4jAstBinaryOp.BitXor;
         return isBitwise && !ConstantJavaType.ABBR_LONG.equals(type) ? ConstantJavaType.ABBR_INTEGER : type;
+    }
+
+    /**
+     * Get the type that an operand has in a calculation, which is the type of the value for a member of an enum.
+     *
+     * @param compiler the compiler
+     * @param type     the type descriptor or null
+     * @return the type descriptor or null
+     */
+    public static String getValueType(ByteCodeCompiler compiler, String type) {
+        String enumValueType = type == null ? null : ValueConversionUtils.getEnumValueType(compiler, type);
+        return enumValueType == null ? type : enumValueType;
     }
 
     private static boolean isBigInteger(String type) {

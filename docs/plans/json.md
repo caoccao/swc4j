@@ -352,7 +352,7 @@ Parses a JSON string into Java objects.
 
 ### JSON.parse
 
-21. **Empty string input**: Throw `RuntimeException` (matches JS `SyntaxError`).
+21. **Empty string input**: Throw `RuntimeException` (matches JS `SyntaxError`). Compiled programs get a `JsSyntaxError` from `JSON.parse()` and a `JsTypeError` from `JSON.stringify()` instead of each `RuntimeException` in this list.
 22. **Whitespace-only input**: Throw `RuntimeException`.
 23. **Trailing content**: After parsing one complete value, remaining non-whitespace characters → throw `RuntimeException`.
 24. **Trailing commas**: `{"a": 1,}` or `[1,]` → throw `RuntimeException` (JSON spec forbids trailing commas).

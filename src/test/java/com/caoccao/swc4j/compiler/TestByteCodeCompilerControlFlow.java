@@ -89,10 +89,10 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                 export function f(): String {
                   try {
                     throw new Error()
-                  } catch ({message = "d"}) {
-                    return message
+                  } catch ({message = "d", cause = "c"}) {
+                    return message + cause
                   }
-                }""")).isEqualTo("d");
+                }""")).isEqualTo("c");
     }
 
     @ParameterizedTest
@@ -204,6 +204,82 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCopiesOfFinallyBlocks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Array<any> = [];
+                  for (let i = 0;i<3;i++) {
+                    try {
+                      if (i == 1)continue;
+                      if (i == 2)break;
+                      r.push("n"+i)
+                    } finally {
+                      const h = () => {
+                        r.push("f"+i)
+                      };
+                      h();
+                      const g = function(k) {
+                        r.push("g"+k+i)
+                      };
+                      g(7)
+                    }
+                  }
+                  return r
+                }""")).hasToString("[n0, f0, g70, f1, g71, f2, g72]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(): number;
+                  v: number
+                }
+                export function f(): Object {
+                  const r: Array<any> = [];
+                  for (let i = 0;i<3;i++) {
+                    try {
+                      if (i == 1)continue;
+                      if (i == 2)break;
+                      r.push("n"+i)
+                    } finally {
+                      const p: P = {v: i, m() {
+                        return this.v*2
+                      }
+                      };
+                      r.push(p.m());
+                      p.v = 9;
+                      r.push(p.m())
+                    }
+                  }
+                  return r
+                }""")).hasToString("[n0, 0.0, 18.0, 2.0, 18.0, 4.0, 18.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Array<any> = [];
+                  let n = 0;
+                  try {
+                    try {
+                      throw new Error("a")
+                    } finally {
+                      const inc = () => {
+                        n++;
+                        return n
+                      };
+                      r.push(inc());
+                      try {
+                        r.push(inc())
+                      } finally {
+                        const d = (k: number): number => k<1?0: 1+d(k-1);
+                        r.push(d(4));
+                        r.push(inc())
+                      }
+                    }
+                  } catch (e) {
+                    r.push(e.message)
+                  }
+                  return r
+                }""")).hasToString("[1, 2, 4.0, 3, a]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testEmptyTryBlocks(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -221,6 +297,153 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                   }
                   return x
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testExhaustiveSwitches(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A, B
+                }
+                function g(e: E): int {
+                  switch (e) {
+                    case E.A: return 2;
+                    case E.B: return 3
+                  }
+                }
+                export function f(): int {
+                  return g(E.B)
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type S = "a"|"b";
+                function g(s: S): string {
+                  switch (s) {
+                    case "a": return "a";
+                    case "b": return "b"
+                  }
+                }
+                export function f(): string {
+                  return g("b")
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function fail(m: string): never {
+                  throw new Error(m)
+                }
+                function g(x: int): int {
+                  if (x>0) {
+                    return x
+                  }
+                  fail("no")
+                }
+                export function f(): string {
+                  try {
+                    g(0)
+                  } catch (e) {
+                    return e.message
+                  }
+                  return ""
+                }""")).isEqualTo("no");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function fail(m: string): never {
+                  throw new Error(m)
+                }
+                export function f(): string {
+                  const g = (x: int): int => {
+                    if (x>0) {
+                      return x
+                    }
+                    fail("no")
+                  };
+                  try {
+                    return ""+g(0)
+                  } catch (e) {
+                    return e.message
+                  }
+                }""")).isEqualTo("no");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A, B, C
+                }
+                function n(e: E): string {
+                  switch (e) {
+                    case E.A: return "a";
+                    case E.B: return "b";
+                    case E.C: return "c"
+                  }
+                }
+                export function f(): Object {
+                  return [n(E.A), n(E.B), n(E.C)]
+                }""")).hasToString("[a, b, c]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInstanceOfError(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  let m = "";
+                  try {
+                    const a: string = null;
+                    a.trim()
+                  } catch (e) {
+                    if (e instanceof Error) {
+                      m = "x"
+                    } else {
+                      m = "other"
+                    }
+                  }
+                  return m
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  let m = "";
+                  try {
+                    const a: Array<int> = [1];
+                    const b: int = 0;
+                    m = ""+(1/b)
+                  } catch (e) {
+                    if (e instanceof Error) {
+                      m = "x"
+                    } else {
+                      m = "other"
+                    }
+                  }
+                  return m
+                }""")).isEqualTo("x");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  try {
+                    return "a".repeat(-1)
+                  } catch (e) {
+                    return e.name
+                  }
+                }""")).isEqualTo("RangeError");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  try {
+                    return JSON.parse("{")+""
+                  } catch (e) {
+                    return e.name
+                  }
+                }""")).isEqualTo("SyntaxError");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  try {
+                    return [].reduce((a, b) => a)+""
+                  } catch (e) {
+                    return e.name
+                  }
+                }""")).isEqualTo("TypeError");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  try {
+                    const o: any = null;
+                    return o.x
+                  } catch (e) {
+                    return e instanceof TypeError
+                  }
+                }""")).isEqualTo(true);
     }
 
     @ParameterizedTest

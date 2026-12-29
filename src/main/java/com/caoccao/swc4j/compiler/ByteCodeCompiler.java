@@ -134,6 +134,10 @@ public sealed abstract class ByteCodeCompiler permits
      */
     protected final FunctionTypeResolver functionTypeResolver;
     /**
+     * The Interface adapter resolver.
+     */
+    protected final InterfaceAdapterResolver interfaceAdapterResolver;
+    /**
      * Processor for function expressions.
      */
     protected final FunctionExpressionProcessor functionExpressionProcessor;
@@ -358,6 +362,7 @@ public sealed abstract class ByteCodeCompiler permits
         forStatementProcessor = new ForStatementProcessor(this);
         functionDeclarationProcessor = new FunctionDeclarationProcessor(this);
         functionTypeResolver = new FunctionTypeResolver(this);
+        interfaceAdapterResolver = new InterfaceAdapterResolver(this);
         functionExpressionProcessor = new FunctionExpressionProcessor(this);
         identifierProcessor = new IdentifierProcessor(this);
         ifStatementProcessor = new IfStatementProcessor(this);
@@ -681,6 +686,15 @@ public sealed abstract class ByteCodeCompiler permits
      */
     public ImportDeclProcessor getImportDeclProcessor() {
         return importDeclProcessor;
+    }
+
+    /**
+     * Gets interface adapter resolver.
+     *
+     * @return the interface adapter resolver
+     */
+    public InterfaceAdapterResolver getInterfaceAdapterResolver() {
+        return interfaceAdapterResolver;
     }
 
     /**
