@@ -357,7 +357,7 @@ public final class CallUtils {
      * @param maskSlots    the slots of the masks with the other bits, or null
      * @return the overload to call
      */
-    static MethodInfo generateDefaultMasks(
+    public static MethodInfo generateDefaultMasks(
             CodeBuilder code, ClassWriter classWriter, MethodInfo methodInfo, int[] defaultMasks, int[] maskSlots) {
         for (int i = 0; i < defaultMasks.length; i++) {
             CodeGeneratorUtils.loadInt(code, classWriter, defaultMasks[i]);

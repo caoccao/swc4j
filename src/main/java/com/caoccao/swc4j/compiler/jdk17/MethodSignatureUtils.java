@@ -31,6 +31,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * Creates the metadata of methods, constructors, functions and interface methods from their parameters.
@@ -84,6 +85,10 @@ public final class MethodSignatureUtils {
                     nullableDefaults.add(i);
                 }
             }
+            if (isAbstract && typeResolver.isOptional(pat) && typeResolver.isNullable(typeResolver.getTypeAnn(pat))) {
+                // An adapter passes null on, because it is no missing argument
+                nullableDefaults.add(i);
+            }
             GenericTypeInfo.ElementType paramType = typeResolver.extractParameterElementType(pat);
             paramTypes.add(paramType.type());
             paramTypeInfos.add(paramType.genericTypeInfo());
@@ -98,12 +103,14 @@ public final class MethodSignatureUtils {
                         Collections.unmodifiableList(paramTypeInfos), defaultParameters, methodTypeParams,
                         getTypeGuard(compiler, pats, returnType), nullableDefaults)));
         for (int count : overloadCounts) {
+            Set<Integer> overloadNullableDefaults = isAbstract
+                    ? nullableDefaults.stream().filter(index -> index < count).collect(Collectors.toSet()) : Set.of();
             methodInfos.add(new MethodInfo(
                     jvmName, "(" + String.join("", paramTypes.subList(0, count)) + ")" + returnDescriptor,
                     returnDescriptor, isStatic, false, false, access,
                     new MethodInfo.Signature(fullDescriptor, isReturningThis, returnTypeInfo.genericTypeInfo(),
                             Collections.unmodifiableList(paramTypeInfos.subList(0, count)), Set.of(),
-                            methodTypeParams, null)));
+                            methodTypeParams, null, overloadNullableDefaults)));
         }
         return methodInfos;
     }

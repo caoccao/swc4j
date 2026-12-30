@@ -58,7 +58,7 @@ public class TestCompileUnaryExprTypeOf extends BaseTestCompileSuite {
                   }
                 }""");
         assertThat(runner.createInstanceRunner("com.A").<Object>invoke("test"))
-                .isEqualTo("number");
+                .isEqualTo("bigint");
     }
 
     @ParameterizedTest

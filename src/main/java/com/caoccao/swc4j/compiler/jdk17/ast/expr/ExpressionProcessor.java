@@ -35,6 +35,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -65,6 +66,25 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
     }
 
     /**
+     * Check that the members of an object without a class fit the interface that it is used as.
+     */
+    private void checkMembers(ISwc4jAstExpr expr, String type, String targetType) throws Swc4jByteCodeCompilerException {
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)
+                || ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_MAP)) {
+            GenericTypeInfo.ElementType elementType = compiler.getTypeResolver().inferElementType(expr);
+            String name = elementType.isKind(GenericTypeInfo.Kind.OBJECT) ? compiler.getInterfaceAdapterResolver()
+                    .findUnfittingMember(elementType.genericTypeInfo(), targetType) : null;
+            if (name != null) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "The object cannot be converted to "
+                        + TypeConversionUtils.descriptorToTypeName(targetType) + ", because the type "
+                        + TypeConversionUtils.descriptorToTypeName(
+                        elementType.genericTypeInfo().getComparedMembers().get(name).type())
+                        + " of its member " + name + " does not fit");
+            }
+        }
+    }
+
+    /**
      * Generate an expression. The type info is the contract for the value on the stack: the value is converted to
      * it. Without a type info, the value has the type that the type resolver infers for the expression.
      *
@@ -81,6 +101,25 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         generateConverted(code, classWriter, expr, returnTypeInfo);
+    }
+
+    /**
+     * Generate an expression for an operation that accepts all types and decides about its result at runtime.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param expr        the expression
+     * @return the type descriptor of the value
+     * @throws Swc4jByteCodeCompilerException if the expression has no value
+     */
+    public String generateAnyValue(CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        boolean isEntered = TypeGuardUtils.enterOperands(compiler, expr);
+        String type = generateValue(code, classWriter, expr, null);
+        if (isEntered) {
+            TypeGuardUtils.exit(compiler);
+        }
+        return type;
     }
 
     private void generateByType(
@@ -172,6 +211,12 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         boolean hasTarget = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID;
+        if (hasTarget && TypeGuardUtils.enterValue(
+                compiler, expr, TypeConversionUtils.getReturnDescriptor(returnTypeInfo))) {
+            String type = generateConverted(code, classWriter, expr, returnTypeInfo);
+            TypeGuardUtils.exit(compiler);
+            return type;
+        }
         if (hasTarget && returnTypeInfo.genericTypeInfo() != null
                 && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.CLASS) {
             ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
@@ -183,6 +228,9 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                 return generateConverted(code, classWriter, expr, ReturnTypeInfo.of(getSourceCode(), expr,
                         TypeConversionUtils.getReturnDescriptor(returnTypeInfo), collectionTypeInfo));
             }
+        }
+        if (hasTarget && returnTypeInfo.genericTypeInfo() != null) {
+            LiteralTypeUtils.checkConstant(compiler, expr, returnTypeInfo.toElementType());
         }
         if (hasTarget && returnTypeInfo.genericTypeInfo() != null && LiteralUtils.isContextual(expr)
                 && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.UNION) {
@@ -226,6 +274,14 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         }
         if (ConstantJavaType.ABBR_VOID.equals(targetType) || CodeBuilder.TYPE_NULL.equals(targetType)) {
             return type;
+        }
+        if (hasTarget && compiler.getObjectLiteralProcessor().isInstanceType(targetType)) {
+            if (isIntersection(expr, targetType)) {
+                // The object has the members of all types of an intersection, but the class file only knows the first one
+                compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, expr, targetType);
+                return targetType;
+            }
+            checkMembers(expr, type, targetType);
         }
         ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
         return targetType;
@@ -407,5 +463,16 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
         return hasTarget && (innerExpr instanceof Swc4jAstArrowExpr || innerExpr instanceof Swc4jAstFnExpr
                 || compiler.getFunctionTypeResolver().findReference(expr) != null);
+    }
+
+    /**
+     * Is an expression an object of several types of which one is the wanted type.
+     */
+    private boolean isIntersection(ISwc4jAstExpr expr, String targetType) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType elementType = LiteralUtils.isContextual(expr)
+                ? null : compiler.getTypeResolver().inferElementType(expr);
+        return elementType != null && elementType.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                && elementType.genericTypeInfo().getElementTypes().stream().anyMatch(
+                type -> ClassHierarchyUtils.isAssignable(compiler, type.type(), targetType));
     }
 }

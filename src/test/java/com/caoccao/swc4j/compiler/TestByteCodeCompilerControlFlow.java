@@ -1102,6 +1102,251 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testSwitchLabelsWithConstants(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: boolean) {
+                  const yes = true;
+                  switch (x) {
+                    case yes:
+                      return 1;
+                    case false:
+                      return 2;
+                  }
+                }
+                function f() {
+                  return g(true);
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A = 1,
+                  B = 2
+                }
+                function g(x: E) {
+                  const k = E.A;
+                  switch (x) {
+                    case k:
+                      return 3;
+                    default:
+                      return 4;
+                  }
+                }
+                function f() {
+                  return g(E.A);
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null) {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    case undefined:
+                      return 4;
+                    default:
+                      return 0;
+                  }
+                }
+                function f() {
+                  return g(undefined);
+                }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchesWithMixedLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: "a" | 1) {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    case 1:
+                      return 2;
+                  }
+                }
+                function f() {
+                  return g(1);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: "a" | 1 | true | null) {
+                  const one = 1;
+                  switch (x) {
+                    case "a":
+                      return "A";
+                    case one:
+                      return "ONE";
+                    case true:
+                      return "T";
+                    default:
+                      return "D";
+                  }
+                }
+                function f() {
+                  return g("a") + g(1) + g(true) + g(null);
+                }""")).isEqualTo("AONETD");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: any) {
+                  switch (x) {
+                    case 1:
+                      return "one";
+                    case "1":
+                      return "text";
+                    case true:
+                      return "true";
+                    case null:
+                      return "null";
+                    case 1.5:
+                      return "frac";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [g(1), g("1"), g(true), g(null), g(1.5), g([1]), g(2)].join();
+                }""")).isEqualTo("one,text,true,null,frac,other,other");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchesWithNull(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                function g(x: boolean | null): int {
+                  switch (x) {
+                    case true:
+                      return 1;
+                    case false:
+                      return 2;
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""", "Function 'g' has to return a value on every path, but its end can be reached");
+        assertNotCompilable(jdkVersion, """
+                function g(x: "a" | "b" | null): int {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    case "b":
+                      return 2;
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""", "Function 'g' has to return a value on every path, but its end can be reached");
+        assertNotCompilable(jdkVersion, """
+                enum E {
+                  A = 2,
+                  B = 3
+                }
+                function g(x: E | null): int {
+                  switch (x) {
+                    case E.A:
+                      return 1;
+                    case E.B:
+                      return 2;
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""", "Function 'g' has to return a value on every path, but its end can be reached");
+        assertNotCompilable(jdkVersion, """
+                function g(x: string | number | null) {
+                  switch (typeof x) {
+                    case "string":
+                      return x.toUpperCase();
+                    case "number":
+                      return "" + x / 2;
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""", "Function 'g' has to return a value on every path, but its end can be reached");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A,
+                  B,
+                }
+                function g(x: E | null): string {
+                  switch (x) {
+                    case E.A:
+                      return "a";
+                    case E.B:
+                      return "b";
+                    case null:
+                      return "n";
+                  }
+                }
+                function f() {
+                  return g(E.A) + g(E.B) + g(null);
+                }""")).isEqualTo("abn");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A,
+                  B,
+                }
+                function g(x: E | null): string {
+                  if (x === null) return "n";
+                  switch (x) {
+                    case E.A:
+                      return "a";
+                    case E.B:
+                      return "b";
+                  }
+                }
+                function h(x?: E): string {
+                  if (!x) return "u";
+                  switch (x) {
+                    case E.A:
+                      return "a";
+                    case E.B:
+                      return "b";
+                  }
+                }
+                function f() {
+                  return g(E.A) + g(null) + h() + h(E.B);
+                }""")).isEqualTo("anub");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: boolean | undefined): string {
+                  x = x ?? false;
+                  switch (x) {
+                    case true:
+                      return "t";
+                    case false:
+                      return "f";
+                  }
+                }
+                function f() {
+                  return g(true) + g(undefined);
+                }""")).isEqualTo("tf");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type K = "a" | "b" | null;
+                function g(x: K): number {
+                  if (x == null) return 0;
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    case "b":
+                      return 2;
+                  }
+                }
+                function f() {
+                  return [g("a"), g("b"), g(null)].join();
+                }""")).isEqualTo("1,2,0");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | number | null) {
+                  switch (typeof x) {
+                    case "string":
+                      return "s";
+                    case "number":
+                      return "n";
+                    case "object":
+                      return "o";
+                  }
+                }
+                function f() {
+                  return g("") + g(1) + g(null);
+                }""")).isEqualTo("sno");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testTerminalStatementsInTryBlocks(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -1208,6 +1453,71 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                   }
                   return R.s
                 }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVariablesOfSwitchesWithoutMatch(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null) {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    default:
+                      let v = 4;
+                      const h = () => ++v;
+                      return h();
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null) {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    case null:
+                      let v = 4;
+                      const h = () => ++v;
+                      return h();
+                    default:
+                      return 3;
+                  }
+                }
+                function f() {
+                  return g(null);
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string) {
+                  switch (x) {
+                    case "a":
+                      return 1;
+                    default:
+                      let v = 4;
+                      const h = () => ++v;
+                      return h();
+                  }
+                }
+                function f() {
+                  return g("b");
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: number | null) {
+                  switch (x) {
+                    case 1:
+                      let a = 1;
+                      const h = () => a + 1;
+                      return h();
+                    default:
+                      let b = 5;
+                      const k = () => b + 1;
+                      return k();
+                  }
+                }
+                function f() {
+                  return [g(1), g(2), g(null)].join();
+                }""")).isEqualTo("2,6,6");
     }
 
     @ParameterizedTest

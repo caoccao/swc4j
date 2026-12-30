@@ -42,6 +42,125 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testHooksInJson(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  toJSON(key: string): string {
+                    return "key=" + key;
+                  }
+                }
+                function f() {
+                  return JSON.stringify({ a: new C() });
+                }""")).isEqualTo("{\"a\":\"key=a\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  toJSON = "data";
+                }
+                function f() {
+                  return JSON.stringify(new C());
+                }""")).isEqualTo("{\"x\":1,\"toJSON\":\"data\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let o = { a: 1, toJSON: () => "yes" };
+                  return JSON.stringify(o);
+                }""")).isEqualTo("\"yes\"");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  toJSON(): C {
+                    return this;
+                  }
+                }
+                function f() {
+                  return JSON.stringify(new C());
+                }""")).isEqualTo("{\"x\":1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  toJSON(): string {
+                    return "ok";
+                  }
+                }
+                function f() {
+                  return JSON.stringify([new C()], (k: string, v: any) => (k === "0" ? typeof v : v));
+                }""")).isEqualTo("[\"string\"]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  toJSON(key: string) {
+                    return "k=" + key;
+                  }
+                }
+                class D {
+                  x = 1;
+                  toJSON() {
+                    return { d: this.x };
+                  }
+                }
+                function f() {
+                  return JSON.stringify({ a: new C(), l: [new C(), new D()], d: new D() }) +
+                    JSON.stringify(new C()) + JSON.stringify([new D()], null, 1);
+                }"""))
+                .isEqualTo("{\"a\":\"k=a\",\"l\":[\"k=0\",{\"d\":1}],\"d\":{\"d\":1}}\"k=\"[\n {\n  \"d\": 1\n }\n]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  toJSON() {
+                    return this;
+                  }
+                }
+                class N {
+                  n: any = null;
+                  toJSON() {
+                    return { n: this.n };
+                  }
+                }
+                function f() {
+                  let a = new N();
+                  a.n = new N();
+                  let r = "";
+                  let o: any = {};
+                  o.o = o;
+                  try {
+                    JSON.stringify(o);
+                  } catch (e) {
+                    r = "cyc";
+                  }
+                  return JSON.stringify([new C(), new C(), a]) + r;
+                }""")).isEqualTo("[{\"x\":1},{\"x\":1},{\"n\":{\"n\":null}}]cyc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let o = { a: 1, toJSON: (k: string) => "yes" + k };
+                  return JSON.stringify(o) + JSON.stringify({ o }) + JSON.stringify([o]);
+                }""")).isEqualTo("\"yes\"{\"o\":\"yeso\"}[\"yes0\"]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  toJSON = "data";
+                  f = () => 1;
+                }
+                function f() {
+                  return JSON.stringify(new C()) + JSON.stringify([() => 1, undefined, null]) +
+                    JSON.stringify({ a: () => 1, b: undefined ?? "u" });
+                }""")).isEqualTo("{\"x\":1,\"toJSON\":\"data\"}[null,null,null]{\"b\":\"u\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  v = 2;
+                  toJSON() {
+                    return [this.v];
+                  }
+                }
+                function f() {
+                  let l: Array<string> = [];
+                  let r = JSON.stringify({ c: new C(), n: 5 }, (k: string, v: any) => {
+                    l.push(k + ":" + typeof v + Array.isArray(v));
+                    return typeof v === "number" ? v * 2 : v;
+                  });
+                  return r + l.join();
+                }""")).isEqualTo("{\"c\":[4],\"n\":10}:objectfalse,c:objecttrue,0:numberfalse,n:numberfalse");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInstancesInJson(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface User {
@@ -332,6 +451,102 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
                   };
                   return o[t]
                 }""")).isEqualTo("x");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testPropertyListsInJson(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                  y: number;
+                }
+                function f() {
+                  let n = 0;
+                  let a: P = {
+                    get x() {
+                      return ++n;
+                    },
+                    get y() {
+                      return ++n;
+                    }
+                  };
+                  let r = JSON.stringify(a, ["y"]);
+                  return r + ":" + n;
+                }""")).isEqualTo("{\"y\":1}:1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                  y: number;
+                }
+                function f() {
+                  let n = 0;
+                  let a: P = {
+                    get x() {
+                      return ++n;
+                    },
+                    get y() {
+                      return ++n;
+                    }
+                  };
+                  let r = JSON.stringify(a, (k: string, v: any) => (k === "x" ? ++n : v));
+                  return r + ":" + n;
+                }""")).isEqualTo("{\"x\":2,\"y\":3}:3");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: Record<number, string> = { 1: "a", 2: "b" };
+                  return JSON.stringify(x, ["2", "1"]);
+                }""")).isEqualTo("{\"2\":\"b\",\"1\":\"a\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = { 1: "a", 2: "b" };
+                  let i: number = 1;
+                  return JSON.stringify(a, [i]);
+                }""")).isEqualTo("{\"1\":\"a\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                  y: number;
+                }
+                function f() {
+                  let l: Array<string> = [];
+                  let a: P = {
+                    get x() {
+                      l.push("x");
+                      return 1;
+                    },
+                    get y() {
+                      l.push("y");
+                      return 2;
+                    },
+                  };
+                  let r = JSON.stringify([a, a], ["y"]) + JSON.stringify(a, ["y", "x", "y", "zz"]);
+                  return r + l.join("");
+                }""")).isEqualTo("[{\"y\":2},{\"y\":2}]{\"y\":2,\"x\":1}yyyx");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: Record<number, string> = { 1: "a", 2: "b", 10: "c" };
+                  let l: any[] = [10, "2", 1.0];
+                  return JSON.stringify(x, l) + JSON.stringify({ a: 1, b: { a: 2, c: 3 } }, ["a", "b"], 2);
+                }"""))
+                .isEqualTo("{\"10\":\"c\",\"2\":\"b\",\"1\":\"a\"}{\n  \"a\": 1,\n  \"b\": {\n    \"a\": 2\n  }\n}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testShortestNumbers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: number = 1e23;
+                  return JSON.stringify([a, 5e-324]);
+                }""")).isEqualTo("[1e+23,5e-324]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return JSON.stringify({ a: [], b: {}, c: [[1], { d: 1 }] }, null, "--") +
+                    JSON.stringify([1.5, -0, 1e21, 1e-7, 123456789012345680000, 0.1 + 0.2, NaN]);
+                }"""))
+                .isEqualTo("{\n--\"a\": [],\n--\"b\": {},\n--\"c\": [\n----[\n------1\n----],\n----{\n------\"d\": 1\n---"
+                        + "-}\n--]\n}[1.5,0,1e+21,1e-7,123456789012345680000,0.30000000000000004,null]");
     }
 
     @ParameterizedTest

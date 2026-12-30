@@ -230,7 +230,7 @@ public final class StringApiUtils {
         collectOperands(compiler, left, operands);
         operands.add(right);
         for (ISwc4jAstExpr operand : operands) {
-            String type = compiler.getExpressionProcessor().generateValue(code, classWriter, operand, null);
+            String type = compiler.getExpressionProcessor().generateAnyValue(code, classWriter, operand);
             String parameterType = switch (type) {
                 case ConstantJavaType.ABBR_BYTE, ConstantJavaType.ABBR_SHORT -> ConstantJavaType.ABBR_INTEGER;
                 case ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.ABBR_CHARACTER, ConstantJavaType.ABBR_INTEGER,

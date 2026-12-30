@@ -43,6 +43,10 @@ public final class GenericTypeInfo {
     private final Lazy<Map<String, ElementType>> members;
     private final Supplier<Set<String>> optionalMembers;
     private final BinaryOperator<ElementType> resolver;
+    /**
+     * The attributes of the declaration that do not make the type another one.
+     */
+    private final Traits traits;
 
     private GenericTypeInfo(
             Kind kind,
@@ -50,7 +54,7 @@ public final class GenericTypeInfo {
             Object key,
             Supplier<List<ElementType>> elementTypes,
             Supplier<Map<String, ElementType>> members) {
-        this(kind, keyType, key, elementTypes, members, Set::of, null);
+        this(kind, keyType, key, elementTypes, members, Set::of, null, Traits.NONE);
     }
 
     private GenericTypeInfo(
@@ -60,7 +64,8 @@ public final class GenericTypeInfo {
             Supplier<List<ElementType>> elementTypes,
             Supplier<Map<String, ElementType>> members,
             Supplier<Set<String>> optionalMembers,
-            BinaryOperator<ElementType> resolver) {
+            BinaryOperator<ElementType> resolver,
+            Traits traits) {
         this.kind = kind;
         this.keyType = keyType;
         this.key = key;
@@ -68,6 +73,7 @@ public final class GenericTypeInfo {
         this.members = members == null ? null : new Lazy<>(members);
         this.optionalMembers = optionalMembers;
         this.resolver = resolver;
+        this.traits = traits;
         // Shared parts make a type a graph, so its hash code cannot be calculated by a walk
         hash = Objects.hash(kind, keyType, key == null ? this.elementTypes.get() : key);
     }
@@ -127,7 +133,7 @@ public final class GenericTypeInfo {
     public static GenericTypeInfo ofIndexedAccess(
             ElementType objectType, ElementType indexType, BinaryOperator<ElementType> resolver) {
         List<ElementType> types = List.of(objectType, indexType);
-        return new GenericTypeInfo(Kind.INDEXED_ACCESS, null, types, () -> types, null, Set::of, resolver);
+        return new GenericTypeInfo(Kind.INDEXED_ACCESS, null, types, () -> types, null, Set::of, resolver, Traits.NONE);
     }
 
     /**
@@ -171,7 +177,7 @@ public final class GenericTypeInfo {
      */
     public static GenericTypeInfo ofObject(
             Object key, Supplier<Map<String, ElementType>> members, Supplier<Set<String>> optionalMembers) {
-        return new GenericTypeInfo(Kind.OBJECT, null, key, List::of, members, optionalMembers, null);
+        return new GenericTypeInfo(Kind.OBJECT, null, key, List::of, members, optionalMembers, null, Traits.NONE);
     }
 
     /**
@@ -217,6 +223,26 @@ public final class GenericTypeInfo {
         return new GenericTypeInfo(Kind.VARIABLE, null, key, () -> List.of(new ElementType(null, bound.get())), null);
     }
 
+    /**
+     * Get the same type for a value that can also be null or undefined.
+     *
+     * @return the information
+     */
+    public GenericTypeInfo asNullable() {
+        return withTraits(new Traits(
+                true, traits.isReadonly, traits.requiredParameterCount, traits.hasRest, traits.numberNames));
+    }
+
+    /**
+     * Get the same type for a value whose elements or members cannot change.
+     *
+     * @return the information
+     */
+    public GenericTypeInfo asReadonly() {
+        return withTraits(new Traits(
+                traits.isNullable, true, traits.requiredParameterCount, traits.hasRest, traits.numberNames));
+    }
+
     private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes) {
         if (!visitedTypes.add(this)) {
             return;
@@ -246,6 +272,23 @@ public final class GenericTypeInfo {
         return object instanceof GenericTypeInfo other && hash == other.hash && kind == other.kind
                 && Objects.equals(keyType, other.keyType) && Objects.equals(key, other.key)
                 && (key != null || elementTypes.get().equals(other.elementTypes.get()));
+    }
+
+    /**
+     * Get the types of the members of an object type for a comparison with another type. An integer of an object literal has
+     * the type {@link Number}.
+     *
+     * @return the types by name or null if the type is no object type
+     */
+    public Map<String, ElementType> getComparedMembers() {
+        Map<String, ElementType> types = getMembers();
+        if (types == null || traits.numberNames.isEmpty()) {
+            return types;
+        }
+        Map<String, ElementType> comparedTypes = new LinkedHashMap<>(types);
+        traits.numberNames.forEach(name -> comparedTypes.computeIfPresent(name, (key, type) ->
+                type.genericTypeInfo() == null ? new ElementType(ConstantJavaType.LJAVA_LANG_NUMBER, null) : type));
+        return comparedTypes;
     }
 
     /**
@@ -392,6 +435,16 @@ public final class GenericTypeInfo {
     }
 
     /**
+     * Get the number of the first arguments that a call of a function needs, or the number of the elements that a tuple
+     * needs.
+     *
+     * @return the number, which is -1 if it is not known
+     */
+    public int getRequiredParameterCount() {
+        return resolve().traits.requiredParameterCount;
+    }
+
+    /**
      * Get the type of the result of a function type.
      *
      * @return the type or null if the type is no function type
@@ -444,6 +497,38 @@ public final class GenericTypeInfo {
      */
     public boolean isConstant() {
         return kind == Kind.LITERAL && ((Literals) key).isConstant;
+    }
+
+    /**
+     * Does the declared type contain null or undefined. This is only known for unions and constant values.
+     *
+     * @return true : yes, false : no, or it is not known
+     */
+    public boolean isNullable() {
+        return traits.isNullable;
+    }
+
+    /**
+     * Is a number of elements possible for a tuple.
+     *
+     * @param minCount the smallest number of elements that a value can have
+     * @param maxCount the largest number of elements that a value can have
+     * @return true : yes, or the declaration of the tuple is not known, false : no
+     */
+    public boolean isPossibleLength(int minCount, int maxCount) {
+        GenericTypeInfo typeInfo = resolve();
+        int requiredCount = typeInfo.traits.requiredParameterCount;
+        return typeInfo.kind != Kind.TUPLE || requiredCount < 0 || maxCount >= requiredCount
+                && (typeInfo.traits.hasRest || minCount <= typeInfo.elementTypes.get().size());
+    }
+
+    /**
+     * Does the type forbid to change the elements or the members of its value.
+     *
+     * @return true : yes, false : no
+     */
+    public boolean isReadonly() {
+        return traits.isReadonly;
     }
 
     /**
@@ -500,13 +585,52 @@ public final class GenericTypeInfo {
         if (key == null) {
             List<ElementType> substitutedTypes = types.get();
             return substitutedTypes.equals(elementTypes.get())
-                    ? this : new GenericTypeInfo(kind, keyType, null, () -> substitutedTypes, null);
+                    ? this : new GenericTypeInfo(kind, keyType, null, () -> substitutedTypes, null).withTraits(traits);
         }
         return new GenericTypeInfo(kind, keyType, List.of(key, typeArguments), types, members == null ? null : () -> {
             Map<String, ElementType> substitutedMembers = new LinkedHashMap<>();
             members.get().forEach((name, type) -> substitutedMembers.put(name, type.substitute(typeArguments)));
             return substitutedMembers;
-        }, optionalMembers, null);
+        }, optionalMembers, null, traits);
+    }
+
+    /**
+     * Get the same tuple type with the number of its elements.
+     *
+     * @param requiredCount the number of the elements that are not optional
+     * @param hasRest       true if other elements can follow
+     * @return the information
+     */
+    public GenericTypeInfo withLength(int requiredCount, boolean hasRest) {
+        return withTraits(new Traits(
+                traits.isNullable, traits.isReadonly, requiredCount, hasRest, traits.numberNames));
+    }
+
+    /**
+     * Get the same object type with the members that are integers.
+     *
+     * @param names the names of the members
+     * @return the information
+     */
+    public GenericTypeInfo withNumberNames(Set<String> names) {
+        return withTraits(new Traits(traits.isNullable, traits.isReadonly, traits.requiredParameterCount, traits.hasRest,
+                Set.copyOf(names)));
+    }
+
+    /**
+     * Get the same function type with the number of the arguments that a call needs.
+     *
+     * @param count the number
+     * @return the information
+     */
+    public GenericTypeInfo withRequiredParameterCount(int count) {
+        return withTraits(new Traits(
+                traits.isNullable, traits.isReadonly, count, traits.hasRest, traits.numberNames));
+    }
+
+    private GenericTypeInfo withTraits(Traits newTraits) {
+        return newTraits.equals(traits) ? this : new GenericTypeInfo(kind, keyType, key, elementTypes::get,
+                members == null ? null : members::get, optionalMembers, resolver, newTraits);
     }
 
     /**
@@ -596,6 +720,26 @@ public final class GenericTypeInfo {
      * @param isConstant true if the type was inferred from the value of a constant
      */
     private record Literals(Set<Object> values, boolean isConstant) {
+    }
+
+    /**
+     * The attributes of a declaration. Two types that only differ in them are equal.
+     *
+     * @param isNullable             true if the value can be null or undefined
+     * @param isReadonly             true if the elements or the members of the value cannot change
+     * @param requiredParameterCount the number of the arguments that a call of a function needs, or the number of the
+     *                               elements that a tuple needs, -1 if it is not known
+     * @param hasRest                true if a tuple can have more elements than the ones whose types are known
+     * @param numberNames            the names of the members that are integers in an object literal. The Java type of such a
+     *                               member is not known, because it can get a fraction later.
+     */
+    private record Traits(
+            boolean isNullable,
+            boolean isReadonly,
+            int requiredParameterCount,
+            boolean hasRest,
+            Set<String> numberNames) {
+        private static final Traits NONE = new Traits(false, false, -1, false, Set.of());
     }
 
     /**

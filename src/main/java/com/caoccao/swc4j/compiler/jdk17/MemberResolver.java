@@ -240,8 +240,11 @@ public final class MemberResolver {
             for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, owner)) {
                 collectMethods(superType, name, methods, visited);
             }
-            // The methods of Object can be called on interfaces, too
-            collectMethods(ConstantJavaType.JAVA_LANG_OBJECT, name, methods, visited);
+            // The methods of Object can be called on interfaces, too. A method such as notify() of the program is another
+            // one.
+            if (methods.isEmpty() || !AccessorNameResolver.isFinalMethodName(name)) {
+                collectMethods(ConstantJavaType.JAVA_LANG_OBJECT, name, methods, visited);
+            }
             return;
         }
         Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(owner.replace('/', '.'));

@@ -16,12 +16,13 @@
 
 package com.caoccao.swc4j.compiler.utils.json;
 
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.AdaptedValue;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrayStaticApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.EnumValue;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.FunctionApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ObjectApiUtils;
 
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.*;
 import java.util.function.BiFunction;
@@ -57,19 +58,6 @@ public final class DefaultJsonProvider implements JsonProvider {
             }
             pos[0]++;
         }
-    }
-
-    /**
-     * Get the entries in the order of JavaScript: the indexes first, then the other names in the order of their
-     * creation.
-     */
-    private static Collection<Map.Entry<String, Object>> getEntries(Map<?, ?> map) {
-        Map<String, Object> entries = new LinkedHashMap<>();
-        ObjectApiUtils.getKeys(map).forEach(key -> entries.put(key, null));
-        map.forEach((key, value) -> entries.put(ObjectApiUtils.toText(key), value));
-        // JSON has no functions
-        entries.values().removeIf(FunctionApiUtils::isFunction);
-        return entries.entrySet();
     }
 
     private static ArrayList<Object> parseArray(String json, int[] pos, int depth) {
@@ -334,17 +322,23 @@ public final class DefaultJsonProvider implements JsonProvider {
         return null;
     }
 
-    private static Set<String> resolveReplacer(Object replacer) {
-        if (replacer instanceof ArrayList<?> list) {
-            Set<String> set = new LinkedHashSet<>();
-            for (Object item : list) {
-                if (item != null) {
-                    set.add(String.valueOf(item));
-                }
-            }
-            return set;
+    /**
+     * Get the names of the only members that the text contains. A number is the name that it has as a key.
+     */
+    private static Set<String> resolveNames(Object replacer) {
+        Object nameList = replacer != null && replacer.getClass().isArray()
+                ? ArrayStaticApiUtils.ofArray(replacer) : replacer;
+        if (!(nameList instanceof List<?> list)) {
+            return null;
         }
-        return null;
+        Set<String> names = new LinkedHashSet<>();
+        for (Object item : list) {
+            if (item instanceof String || item instanceof Number || item instanceof Character
+                    || item instanceof EnumValue) {
+                names.add(ObjectApiUtils.toText(item));
+            }
+        }
+        return names;
     }
 
     private static void skipWhitespace(String json, int[] pos) {
@@ -355,150 +349,6 @@ public final class DefaultJsonProvider implements JsonProvider {
             }
             pos[0]++;
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void writeArray(
-            StringBuilder sb, List<?> list, String indent, String currentIndent,
-            Object resolvedReplacer, IdentityHashMap<Object, Boolean> visited, int depth) {
-        if (depth > MAX_DEPTH) {
-            throw new RuntimeException("Maximum nesting depth exceeded");
-        }
-        if (list.isEmpty()) {
-            sb.append("[]");
-            return;
-        }
-        visited.put(list, Boolean.TRUE);
-        sb.append('[');
-        String childIndent = indent != null ? currentIndent + indent : null;
-        for (int i = 0; i < list.size(); i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            if (childIndent != null) {
-                sb.append('\n').append(childIndent);
-            }
-            Object element = list.get(i);
-            if (resolvedReplacer instanceof BiFunction<?, ?, ?>) {
-                element = ((BiFunction<String, Object, Object>) resolvedReplacer).apply(String.valueOf(i), element);
-                if (element == JsonUtils.UNDEFINED) {
-                    sb.append("null");
-                    continue;
-                }
-            }
-            writeValue(sb, element, indent, childIndent, resolvedReplacer, visited, depth + 1);
-        }
-        if (indent != null) {
-            sb.append('\n').append(currentIndent);
-        }
-        sb.append(']');
-        visited.remove(list);
-    }
-
-    /**
-     * Write an instance of a class as an object with its public properties. The class can have a method toJSON(), whose
-     * result replaces the instance.
-     */
-    private static void writeInstance(
-            StringBuilder sb, Object value, String indent, String currentIndent,
-            Object resolvedReplacer, IdentityHashMap<Object, Boolean> visited, int depth) {
-        if (FunctionApiUtils.isFunction(value)) {
-            sb.append("null");
-            return;
-        }
-        if (visited.containsKey(value)) {
-            throw new RuntimeException("Converting circular structure to JSON");
-        }
-        visited.put(value, Boolean.TRUE);
-        if (ObjectApiUtils.getMember(value, METHOD_TO_JSON) != null) {
-            writeValue(sb, FunctionApiUtils.callMember(value, METHOD_TO_JSON, new Object[0]),
-                    indent, currentIndent, resolvedReplacer, visited, depth + 1);
-        } else {
-            writeObject(sb, ObjectApiUtils.getMembers(value),
-                    indent, currentIndent, resolvedReplacer, visited, depth);
-        }
-        visited.remove(value);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void writeObject(
-            StringBuilder sb, Map<?, ?> map, String indent, String currentIndent,
-            Object resolvedReplacer, IdentityHashMap<Object, Boolean> visited, int depth) {
-        if (depth > MAX_DEPTH) {
-            throw new RuntimeException("Maximum nesting depth exceeded");
-        }
-        if (map.isEmpty()) {
-            sb.append("{}");
-            return;
-        }
-        visited.put(map, Boolean.TRUE);
-        sb.append('{');
-        String childIndent = indent != null ? currentIndent + indent : null;
-        boolean first = true;
-        if (resolvedReplacer instanceof Set<?> replacerSet) {
-            for (Object keyObj : replacerSet) {
-                String key = (String) keyObj;
-                if (!map.containsKey(key) || FunctionApiUtils.isFunction(map.get(key))) {
-                    continue;
-                }
-                Object value = map.get(key);
-                if (!first) {
-                    sb.append(',');
-                }
-                if (childIndent != null) {
-                    sb.append('\n').append(childIndent);
-                }
-                writeString(sb, key);
-                sb.append(':');
-                if (indent != null) {
-                    sb.append(' ');
-                }
-                writeValue(sb, value, indent, childIndent, resolvedReplacer, visited, depth + 1);
-                first = false;
-            }
-        } else if (resolvedReplacer instanceof BiFunction<?, ?, ?> replacerFn) {
-            for (Map.Entry<String, Object> entry : getEntries(map)) {
-                String key = entry.getKey();
-                Object value = ((BiFunction<String, Object, Object>) replacerFn).apply(key, entry.getValue());
-                if (value == JsonUtils.UNDEFINED) {
-                    continue;
-                }
-                if (!first) {
-                    sb.append(',');
-                }
-                if (childIndent != null) {
-                    sb.append('\n').append(childIndent);
-                }
-                writeString(sb, key);
-                sb.append(':');
-                if (indent != null) {
-                    sb.append(' ');
-                }
-                writeValue(sb, value, indent, childIndent, resolvedReplacer, visited, depth + 1);
-                first = false;
-            }
-        } else {
-            for (Map.Entry<String, Object> entry : getEntries(map)) {
-                if (!first) {
-                    sb.append(',');
-                }
-                if (childIndent != null) {
-                    sb.append('\n').append(childIndent);
-                }
-                writeString(sb, entry.getKey());
-                sb.append(':');
-                if (indent != null) {
-                    sb.append(' ');
-                }
-                writeValue(sb, entry.getValue(), indent, childIndent, resolvedReplacer, visited, depth + 1);
-                first = false;
-            }
-        }
-        if (indent != null) {
-            sb.append('\n').append(currentIndent);
-        }
-        sb.append('}');
-        visited.remove(map);
     }
 
     private static void writeString(StringBuilder sb, String str) {
@@ -531,110 +381,6 @@ public final class DefaultJsonProvider implements JsonProvider {
         sb.append('"');
     }
 
-    private static void writeValue(
-            StringBuilder sb, Object value, String indent, String currentIndent,
-            Object resolvedReplacer, IdentityHashMap<Object, Boolean> visited, int depth) {
-        if (value == null) {
-            sb.append("null");
-            return;
-        }
-        if (value instanceof String str) {
-            writeString(sb, str);
-            return;
-        }
-        if (value instanceof Boolean bool) {
-            sb.append(bool.toString());
-            return;
-        }
-        if (value instanceof Integer intVal) {
-            sb.append(intVal.intValue());
-            return;
-        }
-        if (value instanceof Long longVal) {
-            sb.append(longVal.longValue());
-            return;
-        }
-        if (value instanceof Double doubleVal) {
-            double d = doubleVal;
-            if (Double.isNaN(d) || Double.isInfinite(d)) {
-                sb.append("null");
-                return;
-            }
-            if (d == 0.0 && (Double.doubleToRawLongBits(d) & 0x8000000000000000L) != 0) {
-                sb.append("0");
-                return;
-            }
-            sb.append(ObjectApiUtils.toText(d));
-            return;
-        }
-        if (value instanceof Float floatVal) {
-            float f = floatVal;
-            if (Float.isNaN(f) || Float.isInfinite(f)) {
-                sb.append("null");
-                return;
-            }
-            if (f == 0.0f && (Float.floatToRawIntBits(f) & 0x80000000) != 0) {
-                sb.append("0");
-                return;
-            }
-            sb.append(ObjectApiUtils.toText(f));
-            return;
-        }
-        if (value instanceof Short shortVal) {
-            sb.append(shortVal.shortValue());
-            return;
-        }
-        if (value instanceof Byte byteVal) {
-            sb.append(byteVal.byteValue());
-            return;
-        }
-        if (value instanceof Character charVal) {
-            writeString(sb, String.valueOf(charVal));
-            return;
-        }
-        if (value instanceof BigInteger bigInt) {
-            sb.append(bigInt);
-            return;
-        }
-        if (value instanceof EnumValue enumValue) {
-            writeValue(sb, enumValue.getEnumValue(), indent, currentIndent, resolvedReplacer, visited, depth);
-            return;
-        }
-        if (value instanceof AdaptedValue adaptedValue) {
-            writeValue(sb, adaptedValue.getAdaptedValue(), indent, currentIndent, resolvedReplacer, visited, depth);
-            return;
-        }
-        if (value instanceof Map<?, ?> map) {
-            if (visited.containsKey(map)) {
-                throw new RuntimeException("Converting circular structure to JSON");
-            }
-            writeObject(sb, map, indent, currentIndent, resolvedReplacer, visited, depth);
-            return;
-        }
-        if (value instanceof Collection<?> collection) {
-            if (visited.containsKey(collection)) {
-                throw new RuntimeException("Converting circular structure to JSON");
-            }
-            List<?> list = collection instanceof List<?> asList ? asList : new ArrayList<>(collection);
-            writeArray(sb, list, indent, currentIndent, resolvedReplacer, visited, depth);
-            return;
-        }
-        if (value.getClass().isArray()) {
-            if (visited.containsKey(value)) {
-                throw new RuntimeException("Converting circular structure to JSON");
-            }
-            // A Java array serializes like a JavaScript array
-            int length = Array.getLength(value);
-            List<Object> list = new ArrayList<>(length);
-            for (int i = 0; i < length; i++) {
-                list.add(Array.get(value, i));
-            }
-            writeArray(sb, list, indent, currentIndent, resolvedReplacer, visited, depth);
-            return;
-        }
-        writeInstance(sb, value, indent, currentIndent, resolvedReplacer, visited, depth);
-    }
-
     @Override
     public Object parse(String json) {
         if (json == null || json.isEmpty()) {
@@ -657,22 +403,161 @@ public final class DefaultJsonProvider implements JsonProvider {
     @SuppressWarnings("unchecked")
     @Override
     public String stringify(Object value, Object replacer, Object space) {
-        String indent = resolveIndent(space);
-        Object resolvedReplacer;
-        if (replacer instanceof BiFunction<?, ?, ?>) {
-            // Function replacer: call with root key "" first
-            BiFunction<String, Object, Object> fn = (BiFunction<String, Object, Object>) replacer;
-            value = fn.apply("", value);
-            if (value == JsonUtils.UNDEFINED) {
-                return "undefined";
-            }
-            resolvedReplacer = replacer;
-        } else {
-            resolvedReplacer = resolveReplacer(replacer);
+        Writer writer = new Writer(resolveIndent(space),
+                replacer instanceof BiFunction<?, ?, ?> ? (BiFunction<String, Object, Object>) replacer : null,
+                replacer instanceof BiFunction<?, ?, ?> ? null : resolveNames(replacer));
+        Object result = writer.transform("", value);
+        if (result == JsonUtils.UNDEFINED) {
+            return "undefined";
         }
-        IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
-        StringBuilder sb = new StringBuilder();
-        writeValue(sb, value, indent, "", resolvedReplacer, visited, 0);
-        return sb.toString();
+        writer.writeValue(result, "", 0);
+        return writer.text.toString();
+    }
+
+    /**
+     * Writes a value. Each member is read, transformed and written before the next one is read, because reading it can run
+     * code of the program.
+     */
+    private static final class Writer {
+        private final Set<Object> activeObjects = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final String indent;
+        private final Set<String> names;
+        private final BiFunction<String, Object, Object> replacer;
+        private final StringBuilder text = new StringBuilder();
+
+        /**
+         * Instantiates a new writer.
+         *
+         * @param indent   the indentation of a level or null
+         * @param replacer the function that replaces the values or null
+         * @param names    the names of the only members that the text contains or null
+         */
+        private Writer(String indent, BiFunction<String, Object, Object> replacer, Set<String> names) {
+            this.indent = indent;
+            this.names = names;
+            this.replacer = replacer;
+        }
+
+        /**
+         * Get the names of the members of an object with the keys that the object uses for them.
+         */
+        private static Map<String, Object> getKeys(Object object) {
+            Map<String, Object> keys = new LinkedHashMap<>();
+            ObjectApiUtils.getKeys(object).forEach(name -> keys.put(name, name));
+            if (object instanceof Map<?, ?> map) {
+                map.keySet().forEach(key -> keys.put(ObjectApiUtils.toText(key), key));
+            }
+            return keys;
+        }
+
+        private static boolean isPrimitive(Object value) {
+            return value == null || value instanceof String || value instanceof Number || value instanceof Boolean
+                    || value instanceof Character;
+        }
+
+        private void enter(Object object, int depth) {
+            if (depth > MAX_DEPTH) {
+                throw new RuntimeException("Maximum nesting depth exceeded");
+            }
+            if (!activeObjects.add(object)) {
+                throw new RuntimeException("Converting circular structure to JSON");
+            }
+        }
+
+        /**
+         * Get the value that the text contains for a member. The method toJSON() of the value goes first, and the replacer
+         * gets its result.
+         */
+        private Object transform(String key, Object value) {
+            Object result = ObjectApiUtils.unwrap(value);
+            result = result instanceof EnumValue enumValue ? enumValue.getEnumValue() : result;
+            if (!isPrimitive(result) && !(result instanceof Collection<?>) && !result.getClass().isArray()
+                    && !FunctionApiUtils.isFunction(result)) {
+                Object method = ObjectApiUtils.getMember(result, METHOD_TO_JSON);
+                if (FunctionApiUtils.isFunction(method)) {
+                    result = FunctionApiUtils.call(method, new Object[]{key});
+                }
+            }
+            result = replacer == null ? result : replacer.apply(key, result);
+            result = ObjectApiUtils.unwrap(result);
+            return result instanceof EnumValue enumValue ? enumValue.getEnumValue() : result;
+        }
+
+        private void writeArray(Object array, String currentIndent, int depth) {
+            // The elements of other collections have no index
+            Object list = array instanceof Collection<?> collection && !(array instanceof List<?>)
+                    ? new ArrayList<>(collection) : array;
+            int length = list instanceof List<?> elements ? elements.size() : Array.getLength(list);
+            if (length == 0) {
+                text.append("[]");
+                return;
+            }
+            enter(array, depth);
+            String childIndent = indent == null ? null : currentIndent + indent;
+            text.append('[');
+            for (int i = 0; i < length; i++) {
+                text.append(i == 0 ? "" : ",");
+                writeLineBreak(childIndent);
+                Object value = transform(String.valueOf(i), ObjectApiUtils.getMember(list, i));
+                writeValue(value == JsonUtils.UNDEFINED ? null : value, childIndent, depth + 1);
+            }
+            writeLineBreak(indent == null ? null : currentIndent);
+            text.append(']');
+            activeObjects.remove(array);
+        }
+
+        private void writeLineBreak(String lineIndent) {
+            if (lineIndent != null) {
+                text.append('\n').append(lineIndent);
+            }
+        }
+
+        private void writeObject(Object object, String currentIndent, int depth) {
+            enter(object, depth);
+            String childIndent = indent == null ? null : currentIndent + indent;
+            Map<String, Object> keys = getKeys(object);
+            boolean isEmpty = true;
+            text.append('{');
+            for (String name : names == null ? keys.keySet() : names) {
+                Object key = keys.getOrDefault(name, name);
+                // A getter or a replacer can delete a member. A list of names can also contain an accessor.
+                if (names == null ? !ObjectApiUtils.hasOwnMember(object, key) : !ObjectApiUtils.hasMember(key, object)) {
+                    continue;
+                }
+                Object value = transform(name, ObjectApiUtils.getMember(object, key));
+                // JSON has no functions
+                if (value == JsonUtils.UNDEFINED || FunctionApiUtils.isFunction(value)) {
+                    continue;
+                }
+                text.append(isEmpty ? "" : ",");
+                writeLineBreak(childIndent);
+                writeString(text, name);
+                text.append(indent == null ? ":" : ": ");
+                writeValue(value, childIndent, depth + 1);
+                isEmpty = false;
+            }
+            if (!isEmpty) {
+                writeLineBreak(indent == null ? null : currentIndent);
+            }
+            text.append('}');
+            activeObjects.remove(object);
+        }
+
+        private void writeValue(Object value, String currentIndent, int depth) {
+            if (value instanceof String || value instanceof Character) {
+                writeString(text, value.toString());
+            } else if (value instanceof Number number) {
+                text.append(Double.isFinite(number.doubleValue()) || number instanceof BigInteger
+                        || number instanceof BigDecimal ? ObjectApiUtils.toText(number) : "null");
+            } else if (isPrimitive(value)) {
+                text.append(value);
+            } else if (FunctionApiUtils.isFunction(value)) {
+                text.append("null");
+            } else if (value instanceof Collection<?> || value.getClass().isArray()) {
+                writeArray(value, currentIndent, depth);
+            } else {
+                writeObject(value, currentIndent, depth);
+            }
+        }
     }
 }

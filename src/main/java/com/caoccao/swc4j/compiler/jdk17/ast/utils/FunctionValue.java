@@ -14,13 +14,14 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 /**
  * Marks the classes that the compiler generates for functions.
  * <p>
  * A function keeps its identity when it is converted to another function type or when its name is used several times.
+ * <p>
+ * The method has a name that no method of the program gets, because {@code JvmNameUtils} escapes such names.
  */
 public interface FunctionValue {
     /**
@@ -28,7 +29,7 @@ public interface FunctionValue {
      *
      * @return the identity
      */
-    default Object getFunctionIdentity() {
+    default Object swc4j$getFunctionIdentity() {
         return this;
     }
 }

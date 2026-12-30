@@ -35,7 +35,10 @@ public final class JavaGenericsUtils {
             "contains", Collection.class.getTypeParameters()[0],
             "indexOf", Collection.class.getTypeParameters()[0],
             "lastIndexOf", Collection.class.getTypeParameters()[0],
-            ConstantJavaMethod.METHOD_REMOVE, Collection.class.getTypeParameters()[0]);
+            ConstantJavaMethod.METHOD_REMOVE, Collection.class.getTypeParameters()[0],
+            "removeFirstOccurrence", Collection.class.getTypeParameters()[0],
+            "removeLastOccurrence", Collection.class.getTypeParameters()[0],
+            "search", Collection.class.getTypeParameters()[0]);
     private static final Map<String, TypeVariable<?>> MAP_PARAMETERS = Map.of(
             "containsKey", Map.class.getTypeParameters()[0],
             "containsValue", Map.class.getTypeParameters()[1],
@@ -78,10 +81,16 @@ public final class JavaGenericsUtils {
         return new GenericTypeInfo.ElementType(getRawClass(typeVariable).descriptorString(), null);
     }
 
-    private static TypeVariable<?> getCollectionParameter(Executable executable) {
+    private static TypeVariable<?> getCollectionParameter(Executable executable, int index) {
         Class<?> clazz = executable.getDeclaringClass();
-        return Map.class.isAssignableFrom(clazz) ? MAP_PARAMETERS.get(executable.getName())
-                : Collection.class.isAssignableFrom(clazz) ? COLLECTION_PARAMETERS.get(executable.getName()) : null;
+        if (Map.class.isAssignableFrom(clazz)) {
+            // remove(key, value) and replace(key, oldValue, newValue) compare the value, too
+            return index == 0 ? MAP_PARAMETERS.get(executable.getName())
+                    : index == 1 && ConstantJavaMethod.METHOD_REMOVE.equals(executable.getName())
+                    ? Map.class.getTypeParameters()[1] : null;
+        }
+        return index == 0 && Collection.class.isAssignableFrom(clazz)
+                ? COLLECTION_PARAMETERS.get(executable.getName()) : null;
     }
 
     private static Class<?> getRawClass(Type type) {
@@ -113,7 +122,7 @@ public final class JavaGenericsUtils {
             List<GenericTypeInfo> paramTypeInfos = new ArrayList<>();
             for (int i = 0; i < rawParamTypes.length; i++) {
                 TypeVariable<?> typeVariable =
-                        i > 0 || rawParamTypes[i] != Object.class ? null : getCollectionParameter(executable);
+                        rawParamTypes[i] != Object.class ? null : getCollectionParameter(executable, i);
                 // The parameters that the Java compiler adds are not in the generic signature
                 paramTypeInfos.add(typeVariable != null ? toElementType(typeVariable).genericTypeInfo()
                         : paramTypes.length == rawParamTypes.length ? toElementType(paramTypes[i]).genericTypeInfo() : null);

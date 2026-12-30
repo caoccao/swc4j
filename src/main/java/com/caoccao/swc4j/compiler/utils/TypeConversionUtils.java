@@ -329,7 +329,7 @@ public final class TypeConversionUtils {
         if (type == null) return null;
         if (ConstantJavaType.ABBR_VOID.equals(type)) return ConstantJavaType.TYPEOF_UNDEFINED;
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(type)) return ConstantJavaType.TYPEOF_STRING;
-        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) return ConstantJavaType.TYPEOF_NUMBER;
+        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) return ConstantJavaType.TYPEOF_BIGINT;
         if (type.startsWith(ConstantJavaType.ARRAY_PREFIX)) return ConstantJavaType.TYPEOF_OBJECT;
         String primitiveType = getPrimitiveType(type);
         if (ConstantJavaType.ABBR_BOOLEAN.equals(primitiveType)) return ConstantJavaType.TYPEOF_BOOLEAN;

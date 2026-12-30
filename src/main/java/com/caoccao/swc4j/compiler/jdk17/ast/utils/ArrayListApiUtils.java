@@ -25,13 +25,19 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Set;
 import java.util.function.*;
 
 /**
  * Utility class for ArrayList operations similar to JavaScript Array methods.
  */
 public final class ArrayListApiUtils {
+    private static final Set<String> METHODS = Set.of(
+            "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "flat", "flatMap",
+            "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce",
+            "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toLocaleString", "toReversed",
+            "toSorted", "toSpliced", "toString", "unshift", "values", "with");
+
     private ArrayListApiUtils() {
         // Prevent instantiation
     }
@@ -402,6 +408,10 @@ public final class ArrayListApiUtils {
         return index >= 0 && index < list.size() ? list.get(index) : null;
     }
 
+    private static RuntimeException getLengthError(Object length) {
+        return ErrorApiUtils.getUnchecked(new JsRangeError("Invalid array length " + ObjectApiUtils.toText(length)));
+    }
+
     /**
      * JavaScript's Array.includes.
      *
@@ -414,7 +424,7 @@ public final class ArrayListApiUtils {
         for (int i = toStartIndex(fromIndex, list.size()); i < list.size(); i++) {
             Object element = list.get(i);
             // Unlike indexOf, includes finds NaN
-            if (Objects.equals(element, value) || NumberApiUtils.isEqual(element, value)) {
+            if (NumberApiUtils.isSame(element, value)) {
                 return true;
             }
         }
@@ -436,6 +446,16 @@ public final class ArrayListApiUtils {
             }
         }
         return -1;
+    }
+
+    /**
+     * Does a list have a method in JavaScript.
+     *
+     * @param name the name
+     * @return true for the methods that the compiler supports
+     */
+    public static boolean isMethod(String name) {
+        return METHODS.contains(name);
     }
 
     /**
@@ -641,13 +661,23 @@ public final class ArrayListApiUtils {
      */
     public static void setLength(List<Object> list, int length) {
         if (length < 0) {
-            throw ErrorApiUtils.getUnchecked(new JsRangeError("Invalid array length " + length));
+            throw getLengthError(length);
         }
         if (length < list.size()) {
             list.subList(length, list.size()).clear();
         } else if (length > list.size()) {
             list.addAll(Collections.nCopies(length - list.size(), null));
         }
+    }
+
+    /**
+     * Set the length of a list. The list does not change if the number is no length.
+     *
+     * @param list   the list
+     * @param length the new length
+     */
+    public static void setLength(List<Object> list, Object length) {
+        setLength(list, toLength(length));
     }
 
     /**
@@ -755,6 +785,21 @@ public final class ArrayListApiUtils {
         list.addAll(actualStart, Arrays.asList(items));
 
         return removed;
+    }
+
+    /**
+     * Convert a value to the length of a list.
+     *
+     * @param length the value
+     * @return the length
+     */
+    public static int toLength(Object length) {
+        Object value = ObjectApiUtils.toValue(length);
+        double number = value instanceof Number lengthNumber ? lengthNumber.doubleValue() : Double.NaN;
+        if (!(number >= 0 && number <= Integer.MAX_VALUE && number == Math.rint(number))) {
+            throw getLengthError(length);
+        }
+        return (int) number;
     }
 
     /**

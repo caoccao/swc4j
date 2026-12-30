@@ -29,12 +29,14 @@ import com.caoccao.swc4j.ast.ts.Swc4jAstTsIndexSignature;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsThisType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeAnn;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamInstantiation;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -57,6 +59,7 @@ public final class ClassCollector {
      * The collected signatures of each method, which are replaced if the type of the result changes.
      */
     private final Map<ClassMethodInfo, List<MethodInfo>> collectedMethodInfos = new IdentityHashMap<>();
+    private final AccessorNameResolver accessorNameResolver;
     private final ByteCodeCompiler compiler;
     /**
      * The number of declared overloads by class and method. They precede the overloads for default arguments, so
@@ -71,6 +74,7 @@ public final class ClassCollector {
      */
     public ClassCollector(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+        accessorNameResolver = new AccessorNameResolver(compiler);
     }
 
     private static void collectReturnStmts(ISwc4jAst ast, List<Swc4jAstReturnStmt> returnStmts) {
@@ -90,40 +94,11 @@ public final class ClassCollector {
         return JvmNameUtils.encode(publicNames.contains(name) ? MemberResolver.getPrivateName(name) : name);
     }
 
-    /**
-     * Get the name of a method in the class file. A method such as {@code setSize()} gets another name if the class has the
-     * public field {@code size}, which implements the property of an interface, because the interface calls the field then.
-     *
-     * @param compiler       the compiler
-     * @param typeInfo       the class
-     * @param name           the name in the source code
-     * @param parameterCount the number of parameters
-     * @return the name
-     */
-    public static String getMethodName(ByteCodeCompiler compiler, JavaTypeInfo typeInfo, String name, int parameterCount) {
-        String jvmName = JvmNameUtils.encode(name);
-        return isAccessorOfField(compiler, typeInfo, typeInfo, jvmName, parameterCount) ? jvmName + "$" : jvmName;
-    }
-
     private static Set<String> getMethodNames(Swc4jAstClass clazz) {
         Set<String> names = new HashSet<>();
         for (ISwc4jAstClassMember member : clazz.getBody()) {
             if (member instanceof Swc4jAstClassMethod classMethod) {
                 names.add(AstUtils.extractPropertyName(classMethod.getKey()));
-            }
-        }
-        return names;
-    }
-
-    /**
-     * Get the names of the methods of a class with a number of parameters in the class file.
-     */
-    private static Set<String> getMethodNames(Swc4jAstClass clazz, int parameterCount) {
-        Set<String> names = new HashSet<>();
-        for (ISwc4jAstClassMember member : clazz.getBody()) {
-            if (member instanceof Swc4jAstClassMethod classMethod && classMethod.getKind() == Swc4jAstMethodKind.Method
-                    && classMethod.getFunction().getParams().size() == parameterCount) {
-                names.add(JvmNameUtils.encode(String.valueOf(AstUtils.extractPropertyName(classMethod.getKey()))));
             }
         }
         return names;
@@ -138,24 +113,6 @@ public final class ClassCollector {
      */
     public static String getPrivateMethodName(Swc4jAstClass clazz, String name) {
         return getJvmName(name, getMethodNames(clazz));
-    }
-
-    private static boolean isAccessorOfField(
-            ByteCodeCompiler compiler,
-            JavaTypeInfo typeInfo,
-            JavaTypeInfo parentTypeInfo,
-            String jvmName,
-            int parameterCount) {
-        Map<String, PropertyInfo> properties = parentTypeInfo.isInterface() ? parentTypeInfo.getProperties() : Map.of();
-        boolean isAccessor = properties.entrySet().stream().anyMatch(entry -> {
-            MethodInfo accessor = parameterCount == 0 ? entry.getValue().getter()
-                    : parameterCount == 1 ? entry.getValue().setter() : null;
-            MemberResolver.ResolvedField field = accessor == null || !accessor.methodName().equals(jvmName)
-                    ? null : compiler.getMemberResolver().findField(typeInfo.getInternalName(), entry.getKey());
-            return field != null && !field.fieldInfo().isStatic() && field.fieldInfo().access() == MemberAccess.PUBLIC;
-        });
-        return isAccessor || parentTypeInfo.getParentTypeInfos().stream().anyMatch(otherTypeInfo ->
-                isAccessorOfField(compiler, typeInfo, otherTypeInfo, jvmName, parameterCount));
     }
 
     /**
@@ -184,12 +141,13 @@ public final class ClassCollector {
             MemberAccess access,
             boolean isReadonly) throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
+        type = isOptional ? compiler.getTypeResolver().toOptionalType(type) : type;
         // The type of an initializer can depend on methods that are collected later
         boolean isInferred = typeAnn.isEmpty() && initializer.isPresent();
         MemberResolver.ResolvedField inheritedField = isStatic || access == MemberAccess.PRIVATE
                 ? null : findDeclaredField(classInfo.typeInfo, name);
         boolean isPending = isInferred || inheritedField != null && inheritedField.fieldInfo().descriptor() == null;
-        String declaredDescriptor = isOptional ? type.getBoxedType() : type.type();
+        String declaredDescriptor = type.type();
         String descriptor = isPending ? null : declaredDescriptor;
         FieldInfo fieldInfo = new FieldInfo(jvmName, descriptor, isStatic, initializer, access, isReadonly,
                 type.genericTypeInfo(), isInferred && !isReadonly ? declaration : null,
@@ -247,6 +205,7 @@ public final class ClassCollector {
      * @throws Swc4jByteCodeCompilerException if the type of a member cannot be resolved or a class is not valid
      */
     public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+        accessorNameResolver.clear();
         declaredCounts.clear();
         var registry = compiler.getMemory().getScopedJavaTypeRegistry();
         List<ClassInfo> classInfos = new ArrayList<>();
@@ -287,12 +246,14 @@ public final class ClassCollector {
             throw getException(classProp, "Only an abstract class can have the abstract property " + name);
         }
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(classProp.getTypeAnn());
-        if (classProp.isOptional()) {
-            type = new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo());
-        }
+        type = classProp.isOptional() ? compiler.getTypeResolver().toOptionalType(type) : type;
         MemberAccess access = MemberAccess.of(classProp.getAccessibility());
         MethodInfo getter = TsInterfaceCollector.ofGetter(name, type, true, access);
+        getter = getter.withName(
+                accessorNameResolver.getName(classInfo.typeInfo, name, getter.methodName(), true));
         MethodInfo setter = classProp.isReadonly() ? null : TsInterfaceCollector.ofSetter(name, type, true, access);
+        setter = setter == null ? null : setter.withName(
+                accessorNameResolver.getName(classInfo.typeInfo, name, setter.methodName(), false));
         classInfo.typeInfo.addMethod(getter.methodName(), getter);
         if (setter != null) {
             classInfo.typeInfo.addMethod(setter.methodName(), setter);
@@ -438,11 +399,17 @@ public final class ClassCollector {
 
     private void collectMembers(List<ClassInfo> classInfos, List<PendingMember> pendingMembers)
             throws Swc4jByteCodeCompilerException {
+        // The declaration of a parent can follow
+        classInfos.forEach(classInfo -> classInfo.clazz.getTypeParams().ifPresent(
+                typeParams -> classInfo.typeInfo.getTypeParams().addAll(typeParams.getParams())));
         for (ClassInfo classInfo : classInfos) {
             inClass(classInfo, () -> collectParents(classInfo));
         }
         for (ClassInfo classInfo : classInfos) {
             ClassHierarchyUtils.checkHierarchy(compiler, classInfo.clazz, classInfo.typeInfo);
+        }
+        for (ClassInfo classInfo : classInfos) {
+            inClass(classInfo, () -> accessorNameResolver.addClass(classInfo.typeInfo, classInfo.clazz));
         }
         Map<String, ClassInfo> pendingFields = new LinkedHashMap<>();
         for (ClassInfo classInfo : classInfos) {
@@ -466,9 +433,11 @@ public final class ClassCollector {
                     if (classMethod.isAbstract() && !classInfo.clazz.isAbstract()) {
                         throw getException(classMethod, "Only an abstract class can have the abstract method " + name);
                     }
+                    inClass(classInfo, () -> classInfo.typeInfo.setJvmName(classMethod, classMethod.isStatic()
+                            ? JvmNameUtils.encode(name) : accessorNameResolver.getMethodName(classInfo.typeInfo, name,
+                            classMethod.getFunction().getParams().stream().map(Swc4jAstParam::getPat).toList())));
                     ClassMethodInfo method = new ClassMethodInfo(classInfo, classMethod.getFunction(), name,
-                            getMethodName(compiler, classInfo.typeInfo, name,
-                                    classMethod.getFunction().getParams().size()),
+                            classInfo.typeInfo.getJvmName(classMethod),
                             classMethod.isStatic(), classMethod.isAbstract(),
                             MemberAccess.of(classMethod.getAccessibility()), classMethod.getKind());
                     checkAccessorParameters(classMethod, method);
@@ -505,12 +474,11 @@ public final class ClassCollector {
         List<ISwc4jAstPat> pats = method.function.getParams().stream().map(Swc4jAstParam::getPat).toList();
         String jvmName = method.jvmName;
         if (method.kind == Swc4jAstMethodKind.Getter) {
-            jvmName = AccessorNameResolver.getName(method.classInfo.typeInfo, method.name,
-                    JvmNameUtils.getGetterName(method.name, returnTypeInfo.type() == ReturnType.BOOLEAN), true,
-                    getMethodNames(method.classInfo.clazz, 0));
+            jvmName = accessorNameResolver.getName(method.classInfo.typeInfo, method.name,
+                    JvmNameUtils.getGetterName(method.name, returnTypeInfo.type() == ReturnType.BOOLEAN), true);
         } else if (method.kind == Swc4jAstMethodKind.Setter) {
-            jvmName = AccessorNameResolver.getName(method.classInfo.typeInfo, method.name,
-                    JvmNameUtils.getSetterName(method.name), false, getMethodNames(method.classInfo.clazz, 1));
+            jvmName = accessorNameResolver.getName(
+                    method.classInfo.typeInfo, method.name, JvmNameUtils.getSetterName(method.name), false);
             returnTypeInfo = compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID);
         }
         List<MethodInfo> methodInfos = MethodSignatureUtils.getSignatures(
@@ -550,7 +518,6 @@ public final class ClassCollector {
     private void collectParents(ClassInfo classInfo) throws Swc4jByteCodeCompilerException {
         JavaTypeInfo typeInfo = classInfo.typeInfo;
         typeInfo.setAbstract(classInfo.clazz.isAbstract());
-        classInfo.clazz.getTypeParams().ifPresent(typeParams -> typeInfo.getTypeParams().addAll(typeParams.getParams()));
         if (classInfo.clazz.getSuperClass().isPresent()) {
             ISwc4jAstExpr superClassExpr = classInfo.clazz.getSuperClass().get();
             JavaTypeInfo superTypeInfo = resolveParentTypeInfo(superClassExpr);
@@ -566,6 +533,8 @@ public final class ClassCollector {
                         + " cannot extend the final class " + superTypeInfo.getInternalName().replace('/', '.'));
             }
             typeInfo.addParentTypeInfo(superTypeInfo);
+            HeritageUtils.checkTypeArguments(compiler, superClassExpr, superTypeInfo, classInfo.clazz.getSuperTypeParams()
+                    .map(Swc4jAstTsTypeParamInstantiation::getParams).orElse(List.of()));
             typeInfo.setParentTypeArguments(superTypeInfo.getInternalName(),
                     compiler.getTypeResolver().toTypeArguments(classInfo.clazz.getSuperTypeParams()));
         }
@@ -575,12 +544,7 @@ public final class ClassCollector {
                 throw getException(implementsExpr, "Class " + typeInfo.getAlias() + " cannot implement "
                         + interfaceTypeInfo.getAlias() + ", because it is not an interface");
             }
-            if (typeInfo.getParentTypeInfos().stream().noneMatch(
-                    parent -> parent.getInternalName().equals(interfaceTypeInfo.getInternalName()))) {
-                typeInfo.addParentTypeInfo(interfaceTypeInfo);
-                typeInfo.setParentTypeArguments(interfaceTypeInfo.getInternalName(),
-                        compiler.getTypeResolver().toTypeArguments(implementsExpr.getTypeArgs()));
-            }
+            HeritageUtils.addInterface(compiler, typeInfo, implementsExpr, interfaceTypeInfo);
         }
     }
 

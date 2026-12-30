@@ -20,6 +20,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdentName;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -30,8 +31,13 @@ import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.expr.lit.ArrayLiteralProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Processes call expressions for Array static methods.
@@ -65,8 +71,8 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         }
         switch (methodName) {
             case ConstantJavaMethod.METHOD_IS_ARRAY -> generateIsArray(code, classWriter, callExpr);
-            case ConstantJavaMethod.METHOD_FROM -> generateFrom(code, classWriter, callExpr);
-            case ConstantJavaMethod.METHOD_OF -> generateOf(code, classWriter, callExpr);
+            case ConstantJavaMethod.METHOD_FROM -> generateFrom(code, classWriter, callExpr, returnTypeInfo);
+            case ConstantJavaMethod.METHOD_OF -> generateOf(code, classWriter, callExpr, returnTypeInfo);
             default ->
                     throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Array." + methodName + "() not supported");
         }
@@ -75,7 +81,8 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
     private void generateFrom(
             CodeBuilder code,
             ClassWriter classWriter,
-            Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+            Swc4jAstCallExpr callExpr,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         if (callExpr.getArgs().isEmpty()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "Array.from() requires an argument");
         }
@@ -86,9 +93,18 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         if (arg.getSpread().isPresent()) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported");
         }
+        var cp = classWriter.getConstantPool();
+        GenericTypeInfo.ElementType elementType = getDeclaredElementType(callExpr, returnTypeInfo);
+        if (elementType != null) {
+            generateTypedList(code, classWriter, arg, elementType);
+            code.ldc(cp.addClass(TypeConversionUtils.toInternalName(elementType.type())));
+            code.invokestatic(cp.addMethodRef(
+                    ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
+                    ConstantJavaMethod.METHOD_FROM, "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/util/ArrayList;"));
+            return;
+        }
         compiler.getExpressionProcessor().generateValue(
                 code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
-        var cp = classWriter.getConstantPool();
         int fromMethod = cp.addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
                 ConstantJavaMethod.METHOD_FROM,
@@ -110,6 +126,13 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         }
         compiler.getExpressionProcessor().generateValue(
                 code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+        for (Swc4jAstExprOrSpread otherArg : callExpr.getArgs().subList(1, callExpr.getArgs().size())) {
+            // The function ignores the other arguments, but the call evaluates them
+            if (otherArg.getSpread().isPresent()) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), otherArg, "Spread arguments not supported");
+            }
+            compiler.getExpressionProcessor().generateDiscarded(code, classWriter, otherArg.getExpr());
+        }
         var cp = classWriter.getConstantPool();
         int isArrayMethod = cp.addMethodRef(
                 ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
@@ -121,7 +144,9 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
     private void generateOf(
             CodeBuilder code,
             ClassWriter classWriter,
-            Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+            Swc4jAstCallExpr callExpr,
+            ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType elementType = getDeclaredElementType(callExpr, returnTypeInfo);
         var cp = classWriter.getConstantPool();
         int arrayListClass = cp.addClass(ConstantJavaType.JAVA_UTIL_ARRAYLIST);
         int arrayListInit = cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST, ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V);
@@ -136,11 +161,49 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "Spread arguments not supported");
             }
             code.dup();
-            compiler.getExpressionProcessor().generateValue(
-                code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+            compiler.getExpressionProcessor().generateElement(code, classWriter, arg.getExpr(), elementType);
             code.invokevirtual(arrayListAdd);
             code.pop();
         }
+    }
+
+    /**
+     * Generate the argument of from(), whose elements have to fit the declared type.
+     */
+    private void generateTypedList(
+            CodeBuilder code, ClassWriter classWriter, Swc4jAstExprOrSpread arg, GenericTypeInfo.ElementType elementType)
+            throws Swc4jByteCodeCompilerException {
+        if (AstUtils.stripParentheses(arg.getExpr()) instanceof Swc4jAstArrayLit) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, arg.getExpr(),
+                    ConstantJavaType.LJAVA_UTIL_LIST, GenericTypeInfo.ofArray(elementType));
+            return;
+        }
+        GenericTypeInfo.ElementType sourceType = compiler.getTypeResolver().inferElementType(arg.getExpr());
+        if (sourceType.type() != null && IterationUtils.getIterationType(compiler, sourceType.type()) != null
+                && !LiteralTypeUtils.isFittingType(
+                compiler, IterationUtils.getSpreadType(compiler, sourceType), elementType)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), arg, "The elements of "
+                    + AstUtils.getSourceText(compiler, arg.getExpr()) + " do not fit the type "
+                    + TypeConversionUtils.descriptorToTypeName(elementType.type()));
+        }
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, arg.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+    }
+
+    /**
+     * Get the declared type of the elements of the result.
+     *
+     * @return the type or null if the arguments decide about it
+     */
+    private GenericTypeInfo.ElementType getDeclaredElementType(Swc4jAstCallExpr callExpr, ReturnTypeInfo returnTypeInfo)
+            throws Swc4jByteCodeCompilerException {
+        List<GenericTypeInfo.ElementType> typeArguments =
+                compiler.getTypeResolver().toTypeArguments(callExpr.getTypeArgs());
+        GenericTypeInfo typeInfo = returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo();
+        GenericTypeInfo.ElementType type = !typeArguments.isEmpty() ? typeArguments.get(0)
+                : typeInfo != null && typeInfo.isArray() ? typeInfo.getElementType() : null;
+        return type == null || ConstantJavaType.ABBR_VOID.equals(type.type()) ? null
+                : new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo());
     }
 
     /**
@@ -151,6 +214,10 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public GenericTypeInfo inferTypeInfo(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType declaredType = getDeclaredElementType(callExpr, null);
+        if (declaredType != null) {
+            return GenericTypeInfo.ofArray(declaredType);
+        }
         boolean isFrom = callExpr.getCallee() instanceof Swc4jAstMemberExpr memberExpr
                 && ConstantJavaMethod.METHOD_FROM.equals(compiler.getTypeResolver().extractMemberExprPropName(memberExpr));
         GenericTypeInfo.ElementType elementType = null;
@@ -163,5 +230,4 @@ public final class CallExpressionForArrayStaticProcessor extends BaseAstProcesso
         }
         return ArrayLiteralProcessor.toElementTypeInfo(compiler, elementType);
     }
-
 }

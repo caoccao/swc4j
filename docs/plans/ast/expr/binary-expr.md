@@ -19,10 +19,10 @@ This document outlines the implementation plan for supporting all 25 binary oper
 - ✅ **BitAnd (`&`)** - Fully implemented with type widening and bitwise AND operation
 - ✅ **BitOr (`|`)** - Fully implemented with type widening and bitwise OR operation
 - ✅ **BitXor (`^`)** - Fully implemented with type widening and bitwise XOR operation
-- ✅ **EqEq (`==`)** - Fully implemented with primitive value equality and Objects.equals() for objects
-- ✅ **EqEqEq (`===`)** - Fully implemented, identical to EqEq in Java (both use value equality)
+- ✅ **EqEq (`==`)** - Fully implemented with primitive value equality and identity for objects. A BigInt is equal to a number with the same value
+- ✅ **EqEqEq (`===`)** - Fully implemented like EqEq, but a BigInt is not equal to a number
 - ✅ **NotEq (`!=`)** - Fully implemented with inverted logic from EqEq
-- ✅ **NotEqEq (`!==`)** - Fully implemented, identical to NotEq in Java
+- ✅ **NotEqEq (`!==`)** - Fully implemented with inverted logic from EqEqEq
 - ✅ **Lt (`<`)** - Fully implemented with primitive comparisons using if_icmpge/ifge for branching
 - ✅ **LtEq (`<=`)** - Fully implemented with primitive comparisons using if_icmpgt/ifgt for branching
 - ✅ **Gt (`>`)** - Fully implemented with primitive comparisons using if_icmple/ifle for branching

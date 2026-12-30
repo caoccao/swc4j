@@ -18,8 +18,10 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.exceptions.JsRangeError;
+import com.caoccao.swc4j.exceptions.JsTypeError;
 
 import java.lang.reflect.Array;
+import java.math.BigInteger;
 import java.util.*;
 
 /**
@@ -27,37 +29,128 @@ import java.util.*;
  */
 public final class ObjectApiUtils {
     private static final String LENGTH = "length";
+    /**
+     * The largest index of an array in JavaScript.
+     */
+    private static final long MAX_INDEX = 4294967294L;
 
     private ObjectApiUtils() {
     }
 
     /**
+     * Add the members of a spread object to an object literal for an interface. The literal has fields for the members of
+     * the interface already, but it also has the other members of the spread object.
+     *
+     * @param target  the object literal
+     * @param members the members of the spread object by name
+     */
+    public static void addMembers(IndexedValue target, Map<Object, Object> members) {
+        Map<Object, Object> indexedMembers = target.swc4j$getIndexedMembers();
+        members.forEach((name, value) -> {
+            if (MemberApiUtils.isDeclared(target, (String) name)) {
+                indexedMembers.putIfAbsent(name, null);
+            } else {
+                indexedMembers.put(name, value);
+            }
+        });
+    }
+
+    /**
+     * Remember the position of a member of an object literal for an interface.
+     *
+     * @param target the object literal
+     * @param name   the name of the member
+     */
+    public static void addName(IndexedValue target, String name) {
+        target.swc4j$getIndexedMembers().putIfAbsent(name, null);
+    }
+
+    /**
+     * Check that the spread objects of an object literal had a member that its interface requires.
+     *
+     * @param target the object literal
+     * @param name   the name of the member
+     */
+    public static void checkMember(IndexedValue target, String name) {
+        if (!target.swc4j$getIndexedMembers().containsKey(name)) {
+            throw FunctionApiUtils.getTypeError("The spread objects do not have the property " + name);
+        }
+    }
+
+    /**
+     * Convert the members that a spread object has copied to an object with a declared type.
+     *
+     * @param target the object
+     * @param names  the names of the members
+     * @param types  the types of the members
+     */
+    public static void convertMembers(Map<Object, Object> target, String[] names, Class<?>[] types) {
+        for (int i = 0; i < names.length; i++) {
+            Class<?> type = types[i];
+            target.computeIfPresent(names[i], (name, value) -> toElement(value, type));
+        }
+    }
+
+    /**
      * Copy the entries of an object into an object literal, as {@code {...source}} does.
      *
-     * @param target  the new object
-     * @param source  the object, null has no entries
-     * @param keyType the type of the keys of the new object, or null if they stay the same
+     * @param target    the new object
+     * @param source    the object, null has no entries
+     * @param keyType   the type of the keys of the new object, or null if they stay the same
+     * @param valueType the type of the values of the new object, or null if they stay the same
      */
-    public static void copyMembers(Map<Object, Object> target, Object source, Class<?> keyType) {
+    public static void copyMembers(Map<Object, Object> target, Object source, Class<?> keyType, Class<?> valueType) {
+        copyMembers(target, target, source, keyType, valueType, Set.of(), Set.of());
+    }
+
+    /**
+     * Copy the entries of an object into an object literal in which other members follow.
+     *
+     * @param target        the new object
+     * @param source        the object, null has no entries
+     * @param keyType       the type of the keys of the new object, or null if they stay the same
+     * @param valueType     the type of the values of the new object, or null if they stay the same
+     * @param replacedNames the names of the members that follow, so the values of the object can have another type
+     */
+    public static void copyMembers(
+            Map<Object, Object> target, Object source, Class<?> keyType, Class<?> valueType, String[] replacedNames) {
+        copyMembers(target, target, source, keyType, valueType, Set.of(), Set.of(replacedNames));
+    }
+
+    /**
+     * Copy the own members of an object. Each member is read once in the order of the object.
+     */
+    private static void copyMembers(
+            Map<Object, Object> target,
+            Object receiver,
+            Object source,
+            Class<?> keyType,
+            Class<?> valueType,
+            Set<String> excludedNames,
+            Set<String> replacedNames) {
         Object object = unwrap(source);
-        if (object instanceof Map<?, ?> map) {
-            // A map never has two forms of the same key
-            map.forEach((key, value) -> target.put(keyType == null ? key
-                    : keyType == String.class ? toText(key) : toKey(key, keyType), value));
-        } else if (object != null) {
-            if (object instanceof List<?> || object instanceof String || object.getClass().isArray()
-                    || !isInstance(object)) {
-                throw new ClassCastException("Cannot spread " + object.getClass().getName() + " in an object");
-            }
-            for (String name : MemberApiUtils.getNames(object)) {
-                target.put(keyType == null || keyType == String.class
-                        ? name : toKey(name, keyType), getMember(object, name));
+        if (object == null) {
+            return;
+        }
+        if (!(object instanceof Map<?, ?>) && (object instanceof List<?> || object.getClass().isArray()
+                || !isInstance(object))) {
+            throw new ClassCastException("Cannot spread " + object.getClass().getName() + " in an object");
+        }
+        // A map never has two forms of the same key
+        Collection<?> keys = object instanceof Map<?, ?> map ? new ArrayList<>(map.keySet()) : getKeys(object);
+        for (Object key : keys) {
+            if (excludedNames.isEmpty() || !excludedNames.contains(toText(key))) {
+                Object value = object instanceof Map<?, ?> map ? map.get(key) : getMember(object, key);
+                boolean isReplaced = !replacedNames.isEmpty() && replacedNames.contains(toText(key));
+                target.put(keyType == null ? key : keyType == String.class ? toText(key) : toKey(key, keyType),
+                        toElement(FunctionApiUtils.bind(value, receiver), isReplaced ? null : valueType));
             }
         }
     }
 
     /**
-     * Delete a member of an object. An element of a list is removed.
+     * Delete a member of an object. An element of a list is removed. The fields of an instance exist as long as the
+     * instance, unless an object literal does not mention an optional property.
      *
      * @param object the object
      * @param key    the key
@@ -65,18 +158,23 @@ public final class ObjectApiUtils {
      */
     public static boolean deleteMember(Object object, Object key) {
         Object target = unwrap(object);
+        if (target == null) {
+            throw getAccessException(null, key);
+        }
         if (target instanceof Map<?, ?> map) {
-            Object otherKey = map.containsKey(key) ? null : getOtherKey(map, key);
-            map.remove(otherKey == null ? key : otherKey);
+            Object actualKey = normalizeKey(key);
+            Object otherKey = map.containsKey(actualKey) ? null : getOtherKey(map, actualKey);
+            map.remove(otherKey == null ? actualKey : otherKey);
         } else if (target instanceof List<?> list) {
             int index = toIndex(key);
             if (index >= 0 && index < list.size()) {
                 list.remove(index);
             }
         } else if (target instanceof IndexedValue indexedValue && !MemberApiUtils.isDeclared(target, toText(key))) {
-            indexedValue.getIndexedMembers().remove(toText(key));
-        } else if (target == null || !MemberApiUtils.setProperty(target, toText(key), null)) {
-            throw getAccessException(target, key);
+            indexedValue.swc4j$getIndexedMembers().remove(toText(key));
+        } else if (!isInstance(target) || !MemberApiUtils.deleteMember(target, toText(key))) {
+            throw ErrorApiUtils.getUnchecked(new JsTypeError("Cannot delete the member " + toText(key) + " of "
+                    + target.getClass().getName() + ", because its class declares it"));
         }
         return true;
     }
@@ -96,7 +194,7 @@ public final class ObjectApiUtils {
      * @return the names
      */
     public static List<String> getKeys(Object value) {
-        Object object = unwrap(value);
+        Object object = toValue(value);
         int length = object instanceof List<?> list ? list.size() : object instanceof String string ? string.length()
                 : object != null && object.getClass().isArray() ? Array.getLength(object) : -1;
         List<String> keys = new ArrayList<>();
@@ -123,10 +221,12 @@ public final class ObjectApiUtils {
      * @return the value, null if the object does not have the member
      */
     public static Object getMember(Object value, Object key) {
-        Object object = unwrap(value);
+        // A member of an enum has the members of its value
+        Object object = toValue(value);
         if (object instanceof Map<?, ?> map) {
-            Object entry = map.get(key);
-            Object otherKey = entry != null || map.containsKey(key) ? null : getOtherKey(map, key);
+            Object actualKey = normalizeKey(key);
+            Object entry = map.get(actualKey);
+            Object otherKey = entry != null || map.containsKey(actualKey) ? null : getOtherKey(map, actualKey);
             return otherKey == null ? entry : map.get(otherKey);
         }
         if (object instanceof List<?> list) {
@@ -164,22 +264,10 @@ public final class ObjectApiUtils {
         if (property.isPresent()) {
             return property.get()[0];
         }
-        if (object instanceof IndexedValue indexedValue && indexedValue.getIndexedMembers().containsKey(name)) {
-            return indexedValue.getIndexedMembers().get(name);
+        if (object instanceof IndexedValue indexedValue && indexedValue.swc4j$getIndexedMembers().containsKey(name)) {
+            return indexedValue.swc4j$getIndexedMembers().get(name);
         }
         return MemberApiUtils.hasMethod(object, name) ? new MethodValue(object, name) : null;
-    }
-
-    /**
-     * Get the public properties of an instance of any class with their values.
-     *
-     * @param object the object
-     * @return the values by name
-     */
-    public static Map<String, Object> getMembers(Object object) {
-        Map<String, Object> members = new LinkedHashMap<>();
-        getKeys(object).forEach(name -> members.put(name, getMember(object, name)));
-        return members;
     }
 
     /**
@@ -198,6 +286,59 @@ public final class ObjectApiUtils {
     }
 
     /**
+     * Get the members of an object that the other parts of an object pattern do not read, as {@code {x, ...rest}} does.
+     *
+     * @param source       the object
+     * @param excludedKeys the keys that the other parts read
+     * @return the new object
+     */
+    public static LinkedHashMap<Object, Object> getRest(Object source, Object[] excludedKeys) {
+        Set<String> excludedNames = new HashSet<>();
+        for (Object key : excludedKeys) {
+            excludedNames.add(toText(key));
+        }
+        LinkedHashMap<Object, Object> target = new LinkedHashMap<>();
+        copyMembers(target, target, source, null, null, excludedNames, Set.of());
+        return target;
+    }
+
+    /**
+     * Read the members of a spread object.
+     *
+     * @param source the object, null has no members
+     * @param target the object literal that gets the members
+     * @return the members by name
+     */
+    public static Map<Object, Object> getSpreadMembers(Object source, Object target) {
+        Map<Object, Object> members = new LinkedHashMap<>();
+        copyMembers(members, target, source, String.class, null, Set.of(), Set.of());
+        return members;
+    }
+
+    /**
+     * Find the type of a union that an object has.
+     *
+     * @param value the object
+     * @param types the types
+     * @return the index of the first type that the class of the object has, or else of the first interface whose members the
+     * object has, or -1
+     */
+    public static int getTypeIndex(Object value, Class<?>[] types) {
+        Object object = unwrap(value);
+        for (int i = 0; i < types.length; i++) {
+            if (types[i].isInstance(value) || types[i].isInstance(object)) {
+                return i;
+            }
+        }
+        for (int i = 0; i < types.length; i++) {
+            if (object != null && MemberApiUtils.hasMembers(object, types[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Get the names of the members that a for-in loop visits. The loop does not visit members that its body adds, or
      * that its body deletes before their turn.
      *
@@ -206,8 +347,9 @@ public final class ObjectApiUtils {
      */
     public static Iterable<String> getVisitedKeys(Object value) {
         List<String> keys = getKeys(value);
-        return unwrap(value) instanceof Map<?, ?>
-                ? () -> keys.stream().filter(key -> hasMember(key, value)).iterator() : keys;
+        Object object = unwrap(value);
+        return object instanceof String ? keys : () -> keys.stream().filter(key -> object instanceof List<?> list
+                ? isIndex(key, list.size()) : object.getClass().isArray() || hasOwnMember(object, key)).iterator();
     }
 
     /**
@@ -230,17 +372,18 @@ public final class ObjectApiUtils {
     public static boolean hasMember(Object key, Object value) {
         Object object = unwrap(value);
         if (object instanceof Map<?, ?> map) {
-            Object otherKey = map.containsKey(key) ? key : getOtherKey(map, key);
+            Object actualKey = normalizeKey(key);
+            Object otherKey = map.containsKey(actualKey) ? actualKey : getOtherKey(map, actualKey);
             return otherKey != null && map.containsKey(otherKey);
         }
         if (object instanceof List<?> list) {
-            return isIndex(key, list.size());
+            return isIndex(key, list.size()) || isListMember(key);
         }
         if (object instanceof String string) {
             return isIndex(key, string.length());
         }
         if (object != null && object.getClass().isArray()) {
-            return isIndex(key, Array.getLength(object));
+            return isIndex(key, Array.getLength(object)) || isListMember(key);
         }
         if (object == null) {
             throw new NullPointerException("Cannot use 'in' to search for " + toText(key) + " in null");
@@ -249,16 +392,32 @@ public final class ObjectApiUtils {
     }
 
     /**
-     * Does a spread object have a member. {@code {...null}} has no members.
+     * Does an object itself have a member, so that a spread, a loop and JSON contain it. {@code {...null}} has no members.
      *
      * @param object the object or null
-     * @param name   the name of the member
+     * @param key    the name of the member, or the key of a map
      * @return true : yes, false : no
      */
-    public static boolean hasSpreadMember(Object object, String name) {
+    public static boolean hasOwnMember(Object object, Object key) {
         Object source = unwrap(object);
-        return source instanceof Map<?, ?> ? hasMember(name, source)
-                : source != null && isInstance(source) && MemberApiUtils.hasOwnMember(source, name);
+        return source instanceof Map<?, ?> ? hasMember(key, source)
+                : source != null && isInstance(source) && MemberApiUtils.hasOwnMember(source, toText(key));
+    }
+
+    /**
+     * Does an object have the private members of a class.
+     *
+     * @param value    the object
+     * @param owner    the class that declares the member
+     * @param isStatic true if the class itself has the member and not its instances
+     * @return true : yes, false : no
+     */
+    public static boolean hasPrivateMember(Object value, Class<?> owner, boolean isStatic) {
+        Object object = unwrap(value);
+        if (object == null || !isInstance(object)) {
+            throw FunctionApiUtils.getTypeError("Cannot use 'in' to search for a private member in " + toText(object));
+        }
+        return isStatic ? object == owner : owner.isInstance(object);
     }
 
     /**
@@ -273,22 +432,28 @@ public final class ObjectApiUtils {
     }
 
     private static boolean isIndex(Object key, int length) {
-        double index;
-        if (key instanceof Number number) {
-            index = number.doubleValue();
-        } else {
-            try {
-                index = Integer.parseInt(toText(key));
-            } catch (NumberFormatException e) {
-                return false;
-            }
-        }
-        return index >= 0 && index < length && index == Math.rint(index);
+        int index = toIndex(key);
+        return index >= 0 && index < length;
     }
 
     private static boolean isInstance(Object object) {
         return !(object instanceof String || object instanceof Number || object instanceof Boolean
                 || object instanceof Character);
+    }
+
+    private static boolean isListMember(Object key) {
+        return LENGTH.equals(key) || key instanceof String name && ArrayListApiUtils.isMethod(name);
+    }
+
+    /**
+     * Normalize the key of a record. Both zeros are the same key.
+     *
+     * @param key the key
+     * @return the key, or the positive zero for the negative one
+     */
+    public static Object normalizeKey(Object key) {
+        return key instanceof Double number && number == 0 ? (Object) 0.0
+                : key instanceof Float floatNumber && floatNumber == 0 ? (Object) 0.0F : key;
     }
 
     /**
@@ -302,35 +467,55 @@ public final class ObjectApiUtils {
     public static void setMember(Object object, Object key, Object value) {
         Object target = unwrap(object);
         if (target instanceof Map<?, ?> map) {
-            Object otherKey = map.containsKey(key) ? null : getOtherKey(map, key);
-            ((Map<Object, Object>) map).put(otherKey == null ? key : otherKey, value);
+            Object actualKey = normalizeKey(key);
+            Object otherKey = map.containsKey(actualKey) ? null : getOtherKey(map, actualKey);
+            ((Map<Object, Object>) map).put(otherKey == null ? actualKey : otherKey, value);
         } else if (target instanceof List<?> list) {
             if (LENGTH.equals(key)) {
-                ArrayListApiUtils.setLength((List<Object>) list, ((Number) value).intValue());
+                ArrayListApiUtils.setLength((List<Object>) list, value);
             } else {
                 ArrayListApiUtils.set((List<Object>) list, toIndex(key), value);
             }
         } else if (target != null && target.getClass().isArray()) {
             Array.set(target, toIndex(key), value);
         } else if (target instanceof IndexedValue indexedValue && !MemberApiUtils.isDeclared(target, toText(key))) {
-            indexedValue.getIndexedMembers().put(toText(key), value);
+            indexedValue.swc4j$getIndexedMembers().put(toText(key), value);
         } else if (target == null || !isInstance(target) || !MemberApiUtils.setProperty(target, toText(key), value)) {
             throw getAccessException(target, key);
         }
     }
 
     private static void sortKeys(List<String> keys) {
-        List<Integer> indexes = new ArrayList<>();
+        List<Long> indexes = new ArrayList<>();
         keys.removeIf(key -> {
             boolean isIndex = !key.isEmpty() && key.length() <= 10 && key.chars().allMatch(c -> c >= '0' && c <= '9')
-                    && (key.length() == 1 || key.charAt(0) != '0') && Long.parseLong(key) < Integer.MAX_VALUE;
+                    && (key.length() == 1 || key.charAt(0) != '0') && Long.parseLong(key) <= MAX_INDEX;
             if (isIndex) {
-                indexes.add(Integer.parseInt(key));
+                indexes.add(Long.parseLong(key));
             }
             return isIndex;
         });
         Collections.sort(indexes);
         keys.addAll(0, indexes.stream().map(String::valueOf).toList());
+    }
+
+    /**
+     * Convert a value to the type of the elements of an object or a list.
+     *
+     * @param value the value
+     * @param type  the type of the elements or null
+     * @return the element
+     */
+    static Object toElement(Object value, Class<?> type) {
+        if (type == null || value == null || type.isInstance(value)) {
+            return value;
+        }
+        Object element = type.isEnum() ? toEnumMember(value, type) : MemberApiUtils.convert(value, type);
+        if (!type.isInstance(element)) {
+            throw new ClassCastException(
+                    "Cannot convert " + value.getClass().getName() + " to " + type.getName());
+        }
+        return element;
     }
 
     /**
@@ -354,14 +539,17 @@ public final class ObjectApiUtils {
     }
 
     /**
-     * Convert a key to an index. A key that is no non-negative integer becomes -1, so it names no element.
+     * Convert a key to an index. A key that is no non-negative integer becomes -1, so it names no element. The text of an
+     * index has only one form, so that {@code "01"} is another key.
      */
     private static int toIndex(Object key) {
         if (key instanceof Number number) {
             return toIndex(number.doubleValue());
         }
+        String text = toText(key);
         try {
-            return Integer.parseInt(toText(key));
+            int index = Integer.parseInt(text);
+            return String.valueOf(index).equals(text) ? index : -1;
         } catch (NumberFormatException e) {
             return -1;
         }
@@ -402,6 +590,8 @@ public final class ObjectApiUtils {
                 return key;
             }
         }
+        // Both zeros are the same key
+        number += 0.0;
         if (type == Double.class) {
             return number;
         }
@@ -493,14 +683,29 @@ public final class ObjectApiUtils {
     }
 
     /**
+     * Get the value that a reference stands for: the object behind an adapter, or the value of a member of an enum.
+     *
+     * @param object the reference
+     * @return the value
+     */
+    public static Object toValue(Object object) {
+        Object value = unwrap(object);
+        return value instanceof EnumValue enumValue ? enumValue.getEnumValue() : value;
+    }
+
+    /**
      * Get the type of a value as the operator {@code typeof} names it.
      *
-     * @param value the value
+     * @param object the value
      * @return the name of the type
      */
-    public static String typeOf(Object value) {
+    public static String typeOf(Object object) {
+        Object value = unwrap(object);
         if (value instanceof String) {
             return "string";
+        }
+        if (value instanceof BigInteger) {
+            return "bigint";
         }
         if (value instanceof Number || value instanceof Character) {
             return "number";
@@ -518,6 +723,6 @@ public final class ObjectApiUtils {
      * @return the object, or the value itself if it is no adapter
      */
     public static Object unwrap(Object value) {
-        return value instanceof AdaptedValue adaptedValue ? adaptedValue.getAdaptedValue() : value;
+        return value instanceof AdaptedValue adaptedValue ? adaptedValue.swc4j$getAdaptedValue() : value;
     }
 }

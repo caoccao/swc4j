@@ -112,9 +112,9 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
             return;
         }
         String propertyName = AstUtils.extractPropertyName(classMethod.getKey());
-        String name = classMethod.getKind() == Swc4jAstMethodKind.Method ? ClassCollector.getMethodName(compiler,
-                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(classWriter.getClassName()),
-                propertyName, classMethod.getFunction().getParams().size())
+        String name = classMethod.getKind() == Swc4jAstMethodKind.Method
+                ? compiler.getMemory().getScopedJavaTypeRegistry()
+                .resolveByInternalName(classWriter.getClassName()).getJvmName(classMethod)
                 : getAccessorName(compiler, classWriter, propertyName, classMethod.getKind());
         int accessFlags = MemberAccess.of(classMethod.getAccessibility()).getAccessFlag()
                 | (classMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0)

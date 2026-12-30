@@ -20,6 +20,8 @@ import java.util.Map;
 
 /**
  * An instance of a class with an index signature, which can have members with any name.
+ * <p>
+ * The method has a name that no method of the program gets, because {@code JvmNameUtils} escapes such names.
  */
 public interface IndexedValue {
     /**
@@ -27,5 +29,5 @@ public interface IndexedValue {
      *
      * @return the modifiable values by name
      */
-    Map<Object, Object> getIndexedMembers();
+    Map<Object, Object> swc4j$getIndexedMembers();
 }

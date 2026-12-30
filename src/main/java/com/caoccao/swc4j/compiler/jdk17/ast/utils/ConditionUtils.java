@@ -209,7 +209,7 @@ public final class ConditionUtils {
                 return branches;
             }
         }
-        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+        String type = compiler.getExpressionProcessor().generateAnyValue(code, classWriter, expr);
         convertToCondition(compiler, code, classWriter, expr, type);
         branches.add(code.getCurrentOffset());
         if (jumpValue) {

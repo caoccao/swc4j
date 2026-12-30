@@ -31,6 +31,7 @@ import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.asm.MethodCode;
 import com.caoccao.swc4j.compiler.asm.UnassignedVariableException;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
@@ -44,6 +45,7 @@ import com.caoccao.swc4j.compiler.jdk17.VariableAnalyzer;
 import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -350,6 +352,41 @@ public final class MethodGenerationUtils {
                 compiler.getMemory().getCompilationContext().getLocalVariableTable().getHoistedVariables()) {
             VariableUtils.storeDefaultValue(code, classWriter, localVariable);
         }
+    }
+
+    /**
+     * Generate the map of the members that a class does not declare. It is created as soon as it is needed.
+     *
+     * @param compiler    the compiler
+     * @param classWriter the class writer
+     * @param ast         the declaration for messages
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static void generateIndexedMembers(ByteCodeCompiler compiler, ClassWriter classWriter, ISwc4jAst ast)
+            throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        String fieldName = JvmNameUtils.getInternalName("members");
+        String type = ConstantJavaType.LJAVA_UTIL_MAP;
+        classWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue");
+        classWriter.addField(ACC_PRIVATE | ACC_SYNTHETIC, fieldName, type);
+        int fieldRef = cp.addFieldRef(classWriter.getClassName(), fieldName, type);
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        code.getfield(fieldRef);
+        List<Integer> presentBranches = List.of(code.getCurrentOffset());
+        code.ifnonnull(0);
+        code.aload(0);
+        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
+        code.dup();
+        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
+                ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        code.putfield(fieldRef);
+        CodeGeneratorUtils.patchBranches(code, presentBranches);
+        code.aload(0);
+        code.getfield(fieldRef);
+        code.areturn();
+        addMethod(compiler, classWriter, code, ACC_PUBLIC | ACC_SYNTHETIC,
+                "swc4j$getIndexedMembers", "()" + type, ast, null);
     }
 
     /**

@@ -28,6 +28,17 @@ import java.util.List;
 public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms {
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAdditionalArgumentsOfIsArray(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let n = 0;
+                  Array.isArray([], ++n);
+                  return n;
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCallbackOfReplace(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): string {
@@ -216,6 +227,96 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
                   [a, b] = [b, a];
                   return a*10+b
                 }""")).isEqualTo(21);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testElementTypesOfArrayFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = Array.of<number>(5);
+                  return x[0] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = Array.from<number>([5]);
+                  return x[0] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = Array.of<{ x: number }>({ x: 5 });
+                  return a[0].x / 2;
+                }""")).isEqualTo(2.5D);
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let a = Array.of<string>(1);
+                  return JSON.stringify(a);
+                }""", "Type int cannot be converted to String");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = Array.of<number>(5, 6);
+                  let b = Array.from<number>([5, 7]);
+                  let c: Array<number> = Array.of(3);
+                  let d: any = c;
+                  let e = Array.from("ab");
+                  let n = 0;
+                  Array.isArray([], ++n, ++n);
+                  let g = Array.from<string>("xy");
+                  return [a[0] / 2, b[1] / 2, d[0] / 2, e.join("-"), n, g[1].toUpperCase()].join();
+                }""")).isEqualTo("2.5,3.5,1.5,a-b,2,Y");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testElementTypesOfSpreadLists(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: Array<number> = [...[5]];
+                  let y: any = x;
+                  return y[0] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = { x: 5 };
+                  let x: Record<string, number> = { ...a };
+                  let y: any = x;
+                  return y.x / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = [5];
+                  let x: Array<number> = [...a];
+                  let y: any = x;
+                  return (y[0] as Object).getClass().getName();
+                }""")).isEqualTo("java.lang.Double");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = { x: 5 };
+                  let x: Record<string, number> = { ...a };
+                  let y: any = x;
+                  return (y.x as Object).getClass().getName();
+                }""")).isEqualTo("java.lang.Double");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: Array<number> = [...["wrong"]];
+                  return JSON.stringify(x);
+                }""", "Type String cannot be converted to Double");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: Record<string, number> = { ...{ a: "wrong" } };
+                  return JSON.stringify(x);
+                }""", "Property 'a' has type String, but Record requires double");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: Array<number> = [...[5], ...[1, 2].map((v) => v), 7];
+                  let y: any = x;
+                  let z: number[] = [1];
+                  let w: Array<number> = [...z, 3];
+                  let q: any = w;
+                  let n: Array<Array<number>> = [...[[5]]];
+                  let m: any = n;
+                  return [y[0] / 2, y[1] / 2, y[3] / 2, q[0] / 2, q[1] / 2, m[0][0] / 2].join();
+                }""")).isEqualTo("2.5,0.5,3.5,0.5,1.5,2.5");
     }
 
     @ParameterizedTest

@@ -16,9 +16,14 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstGetterProp;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstKeyValueProp;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstMethodProp;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstSetterProp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstSpreadElement;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
@@ -31,11 +36,15 @@ import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Decides which of the types that surround a literal it gets, because an object literal, an array literal or a function
@@ -43,6 +52,37 @@ import java.util.Set;
  */
 public final class LiteralTypeUtils {
     private LiteralTypeUtils() {
+    }
+
+    /**
+     * Check that a constant is one of the values of a declared type, such as {@code "a" | "b"}.
+     *
+     * @param compiler   the compiler
+     * @param expr       the expression
+     * @param targetType the declared type
+     * @throws Swc4jByteCodeCompilerException if the constant is another one
+     */
+    public static void checkConstant(ByteCodeCompiler compiler, ISwc4jAstExpr expr, GenericTypeInfo.ElementType targetType)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo typeInfo = targetType.genericTypeInfo();
+        Set<?> literals = typeInfo == null || typeInfo.isConstant() ? null : typeInfo.getLiterals();
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (literals == null) {
+            return;
+        }
+        Object constant = LiteralUtils.getConstant(innerExpr);
+        if (constant == null && innerExpr instanceof Swc4jAstMemberExpr
+                && LiteralUtils.getConstant(compiler, innerExpr) instanceof GenericTypeInfo.EnumMember enumMember) {
+            constant = enumMember;
+        }
+        if (constant != null && !isContained(compiler, literals, constant)) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), expr,
+                    "The value " + AstUtils.getSourceText(compiler, innerExpr) + " is not one of the values "
+                            + literals.stream().map(literal -> literal instanceof String text ? '"' + text + '"'
+                            : literal instanceof GenericTypeInfo.EnumMember enumMember ? enumMember.name()
+                            : literal instanceof BigDecimal number ? number.toPlainString() : String.valueOf(literal))
+                            .sorted().collect(Collectors.joining(", ")) + " of the declared type");
+        }
     }
 
     /**
@@ -59,6 +99,13 @@ public final class LiteralTypeUtils {
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType bestType = null;
         int bestCount = Integer.MAX_VALUE;
+        if (AstUtils.stripParentheses(expr) instanceof Swc4jAstObjectLit) {
+            GenericTypeInfo.ElementType ownType = compiler.getTypeResolver().inferElementType(expr);
+            if (unionType.genericTypeInfo().getElementTypes().contains(ownType)) {
+                // The union is the common type of several literals
+                return ownType;
+            }
+        }
         for (GenericTypeInfo.ElementType type : unionType.genericTypeInfo().getElementTypes()) {
             if (!ArithmeticUtils.isUnknown(compiler, type) && isFitting(compiler, expr, type)) {
                 int count = getDifferenceCount(compiler, expr, type);
@@ -75,18 +122,25 @@ public final class LiteralTypeUtils {
      * Get the type of {@code literal as const}, which is the value of the literal. The elements of an array and the
      * members of an object have their values as types, too.
      *
-     * @param expr the literal
-     * @param type the type of the literal without the assertion
-     * @return the type
+     * @param compiler the compiler
+     * @param expr     the literal
+     * @param type     the type of the literal without the assertion
+     * @return the type, whose elements and members cannot change
      */
-    public static GenericTypeInfo.ElementType getConstantType(ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) {
+    public static GenericTypeInfo.ElementType getConstantType(
+            ByteCodeCompiler compiler, ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
         Object constant = LiteralUtils.getConstant(innerExpr);
         if (constant != null) {
             return type.withTypeInfo(GenericTypeInfo.ofLiterals(Set.of(constant)));
         }
         GenericTypeInfo typeInfo = type.genericTypeInfo();
-        if (innerExpr instanceof Swc4jAstArrayLit arrayLit && typeInfo != null && typeInfo.isArray()) {
+        if (innerExpr instanceof Swc4jAstArrayLit && typeInfo == null) {
+            // The type of integers is not known, but the list is read-only
+            return type.withTypeInfo(GenericTypeInfo.ofArray(GenericTypeInfo.ElementType.OBJECT).asReadonly());
+        }
+        if (innerExpr instanceof Swc4jAstArrayLit arrayLit && typeInfo.isArray()) {
+            type = type.withTypeInfo(typeInfo.asReadonly());
             Set<Object> values = new HashSet<>();
             for (Optional<Swc4jAstExprOrSpread> elem : arrayLit.getElems()) {
                 Object value = elem.isEmpty() || elem.get().getSpread().isPresent()
@@ -97,7 +151,7 @@ public final class LiteralTypeUtils {
                 values.add(value);
             }
             return values.isEmpty() ? type : type.withTypeInfo(GenericTypeInfo.ofArray(
-                    typeInfo.getElementType().withTypeInfo(GenericTypeInfo.ofLiterals(values))));
+                    typeInfo.getElementType().withTypeInfo(GenericTypeInfo.ofLiterals(values))).asReadonly());
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit && typeInfo != null && typeInfo.getMembers() != null) {
             Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>(typeInfo.getMembers());
@@ -106,11 +160,11 @@ public final class LiteralTypeUtils {
                 // The number of an integer is not known to be a fraction, so its type stays unknown
                 if (prop instanceof Swc4jAstKeyValueProp keyValueProp && members.containsKey(name)
                         && members.get(name).type() != null
-                        && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(members.get(name).type())) {
-                    members.put(name, getConstantType(keyValueProp.getValue(), members.get(name)));
+                        && !ArithmeticUtils.isUnknown(compiler, members.get(name))) {
+                    members.put(name, getConstantType(compiler, keyValueProp.getValue(), members.get(name)));
                 }
             }
-            return type.withTypeInfo(GenericTypeInfo.ofObject(members, () -> members));
+            return type.withTypeInfo(GenericTypeInfo.ofObject(members, () -> members).asReadonly());
         }
         return type;
     }
@@ -136,6 +190,45 @@ public final class LiteralTypeUtils {
         return differentNames.size();
     }
 
+    /**
+     * Get the elements that an array literal has with the ones of its spread arrays.
+     *
+     * @param compiler the compiler
+     * @param elems    the elements of the literal
+     * @return the elements
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static List<Element> getElements(ByteCodeCompiler compiler, List<Optional<Swc4jAstExprOrSpread>> elems)
+            throws Swc4jByteCodeCompilerException {
+        List<Element> elements = new ArrayList<>();
+        for (Optional<Swc4jAstExprOrSpread> elem : elems) {
+            if (elem.isEmpty()) {
+                elements.add(new Element(null, new GenericTypeInfo.ElementType(null, null), false));
+                continue;
+            }
+            ISwc4jAstExpr expr = AstUtils.stripParentheses(elem.get().getExpr());
+            if (elem.get().getSpread().isEmpty()) {
+                elements.add(new Element(expr, null, false));
+            } else if (expr instanceof Swc4jAstArrayLit spreadLit) {
+                elements.addAll(getElements(compiler, spreadLit.getElems()));
+            } else {
+                GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(expr);
+                if (type.isKind(GenericTypeInfo.Kind.TUPLE) && type.genericTypeInfo().getRequiredParameterCount()
+                        == type.genericTypeInfo().getElementTypes().size()
+                        && type.genericTypeInfo().isPossibleLength(0, Integer.MAX_VALUE)) {
+                    type.genericTypeInfo().getElementTypes().forEach(
+                            elementType -> elements.add(new Element(null, elementType, false)));
+                } else {
+                    GenericTypeInfo.ElementType elementType = type.type() == null
+                            ? null : IterationUtils.getSpreadType(compiler, type);
+                    elements.add(new Element(null, elementType == null
+                            ? GenericTypeInfo.ElementType.OBJECT : elementType, true));
+                }
+            }
+        }
+        return elements;
+    }
+
     private static Set<String> getNames(Swc4jAstObjectLit objectLit) {
         Set<String> names = new HashSet<>();
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
@@ -152,12 +245,18 @@ public final class LiteralTypeUtils {
      * everything that the literal does not say, such as the type of its integers.
      *
      * @param compiler     the compiler
+     * @param expr         the literal, or null if only its type is known
      * @param type         the type of the literal
      * @param declaredType the declared type
      * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static GenericTypeInfo.ElementType getSatisfiedType(
-            ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, GenericTypeInfo.ElementType declaredType) {
+            ByteCodeCompiler compiler,
+            ISwc4jAstExpr expr,
+            GenericTypeInfo.ElementType type,
+            GenericTypeInfo.ElementType declaredType) throws Swc4jByteCodeCompilerException {
+        ISwc4jAstExpr innerExpr = expr == null ? null : AstUtils.stripParentheses(expr);
         if (type.type() == null || ArithmeticUtils.isUnknown(compiler, type)
                 || compiler.getFunctionTypeResolver().isFunctionType(type.type())) {
             return new GenericTypeInfo.ElementType(declaredType.getBoxedType(), declaredType.genericTypeInfo());
@@ -169,23 +268,37 @@ public final class LiteralTypeUtils {
         }
         boolean isList = ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_UTIL_LIST);
         if (declaredType.isKind(GenericTypeInfo.Kind.UNION)) {
-            // The type of the union that has the same form decides
-            return declaredTypeInfo.getElementTypes().stream().filter(unionType -> isList
-                            ? unionType.genericTypeInfo() != null && unionType.genericTypeInfo().isArray()
-                            : typeInfo != null && typeInfo.getMembers() != null && unionType.genericTypeInfo() != null
-                            && (unionType.genericTypeInfo().getMembers() != null || unionType.genericTypeInfo().isRecord()))
-                    .findFirst().map(unionType -> getSatisfiedType(compiler, type, unionType)).orElse(type);
+            // The type of the union that the literal fits decides
+            GenericTypeInfo.ElementType unionType = null;
+            if (innerExpr != null) {
+                unionType = findUnionType(compiler, innerExpr, declaredType);
+            } else {
+                for (GenericTypeInfo.ElementType otherType : declaredTypeInfo.getElementTypes()) {
+                    unionType = unionType == null && isFittingType(compiler, type, otherType) ? otherType : unionType;
+                }
+            }
+            return unionType == null ? type : getSatisfiedType(compiler, innerExpr, type, unionType);
+        }
+        if (innerExpr instanceof Swc4jAstObjectLit objectLit
+                && compiler.getObjectLiteralProcessor().isInstanceType(declaredType.type())
+                && objectLit.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstMethodProp
+                || prop instanceof Swc4jAstGetterProp || prop instanceof Swc4jAstSetterProp)) {
+            // Only an instance of the interface can have methods and accessors
+            return declaredType;
         }
         Map<String, GenericTypeInfo.ElementType> members = typeInfo == null ? null : typeInfo.getMembers();
         if (members != null) {
             Map<String, GenericTypeInfo.ElementType> satisfiedMembers = new LinkedHashMap<>();
-            members.forEach((name, memberType) -> {
+            ObjectShape shape = innerExpr instanceof Swc4jAstObjectLit objectLit ? getShape(compiler, objectLit) : null;
+            for (Map.Entry<String, GenericTypeInfo.ElementType> entry : members.entrySet()) {
                 GenericTypeInfo.ElementType declaredMemberType =
                         declaredTypeInfo != null && declaredTypeInfo.isRecord() ? declaredTypeInfo.getElementType()
-                                : compiler.getTypeResolver().getMemberType(declaredType, name);
-                satisfiedMembers.put(name, declaredMemberType == null
-                        ? memberType : getSatisfiedType(compiler, memberType, declaredMemberType));
-            });
+                                : compiler.getTypeResolver().getMemberType(declaredType, entry.getKey());
+                Element element = shape == null ? null : shape.members.get(entry.getKey());
+                satisfiedMembers.put(entry.getKey(), declaredMemberType == null ? entry.getValue()
+                        : getSatisfiedType(compiler, element == null ? null : element.expr, entry.getValue(),
+                        declaredMemberType));
+            }
             return new GenericTypeInfo.ElementType(
                     type.type(), GenericTypeInfo.ofObject(satisfiedMembers, () -> satisfiedMembers));
         }
@@ -193,11 +306,61 @@ public final class LiteralTypeUtils {
             GenericTypeInfo.ElementType elementType = typeInfo == null ? null : typeInfo.getElementType();
             return new GenericTypeInfo.ElementType(type.type(), elementType == null || declaredTypeInfo.isTuple()
                     ? declaredTypeInfo : GenericTypeInfo.ofArray(
-                    getSatisfiedType(compiler, elementType, declaredTypeInfo.getElementType())));
+                    getSatisfiedType(compiler, null, elementType, declaredTypeInfo.getElementType())));
         }
         boolean isNumber = TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type.type()))
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(declaredType.type()));
         return isNumber ? new GenericTypeInfo.ElementType(declaredType.getBoxedType(), null) : type;
+    }
+
+    /**
+     * Get the members that an object literal has with the ones of its spread objects. A later member replaces an earlier
+     * one.
+     */
+    private static ObjectShape getShape(ByteCodeCompiler compiler, Swc4jAstObjectLit objectLit)
+            throws Swc4jByteCodeCompilerException {
+        Map<String, Element> members = new LinkedHashMap<>();
+        boolean hasUnknownMembers = false;
+        for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
+            String name = AstUtils.extractMemberName(prop);
+            if (name != null) {
+                members.put(name, prop instanceof Swc4jAstKeyValueProp keyValueProp
+                        ? new Element(keyValueProp.getValue(), null, false)
+                        : prop instanceof Swc4jAstIdent ident ? new Element(ident, null, false)
+                        : new Element(null, GenericTypeInfo.ElementType.OBJECT, false));
+                continue;
+            }
+            if (!(prop instanceof Swc4jAstSpreadElement spreadElement)) {
+                // The type of a member does not depend on a calculated key
+                hasUnknownMembers = true;
+                continue;
+            }
+            ISwc4jAstExpr expr = AstUtils.stripParentheses(spreadElement.getExpr());
+            if (expr instanceof Swc4jAstObjectLit spreadLit) {
+                ObjectShape shape = getShape(compiler, spreadLit);
+                members.putAll(shape.members);
+                hasUnknownMembers |= shape.hasUnknownMembers;
+                continue;
+            }
+            GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(expr);
+            if (typeInfo == null || typeInfo.getKind() != GenericTypeInfo.Kind.OBJECT) {
+                // Any member can have another value now
+                hasUnknownMembers = true;
+                members.replaceAll((key, element) -> new Element(null, GenericTypeInfo.ElementType.OBJECT, false));
+                continue;
+            }
+            typeInfo.getComparedMembers().forEach((key, memberType) -> {
+                if (!typeInfo.getOptionalMembers().contains(key)) {
+                    members.put(key, new Element(null, memberType, false));
+                }
+            });
+        }
+        return new ObjectShape(members, hasUnknownMembers);
+    }
+
+    private static boolean isContained(ByteCodeCompiler compiler, Set<?> literals, Object constant) {
+        Object value = TypeGuardUtils.getValue(compiler, constant);
+        return literals.stream().anyMatch(literal -> value.equals(TypeGuardUtils.getValue(compiler, literal)));
     }
 
     /**
@@ -222,7 +385,7 @@ public final class LiteralTypeUtils {
         Set<?> literals = typeInfo == null ? null : typeInfo.getLiterals();
         Object constant = literals == null ? null : LiteralUtils.getConstant(compiler, innerExpr);
         if (constant != null) {
-            return literals.contains(constant);
+            return isContained(compiler, literals, constant);
         }
         if (type.isKind(GenericTypeInfo.Kind.UNION)) {
             for (GenericTypeInfo.ElementType unionType : typeInfo.getElementTypes()) {
@@ -244,9 +407,9 @@ public final class LiteralTypeUtils {
         if (LiteralUtils.isContextual(innerExpr)) {
             return false;
         }
-        String actualType = compiler.getTypeResolver().inferTypeFromExpr(innerExpr);
-        return actualType == null || compiler.getMemberResolver().isConvertible(
-                new Argument(innerExpr, actualType), type.type());
+        GenericTypeInfo.ElementType actualType = compiler.getTypeResolver().inferElementType(innerExpr);
+        return actualType.type() == null || compiler.getMemberResolver().isConvertible(
+                new Argument(innerExpr, actualType.type()), type.type()) && isFittingType(compiler, actualType, type);
     }
 
     private static boolean isFittingArray(
@@ -256,16 +419,38 @@ public final class LiteralTypeUtils {
             return false;
         }
         GenericTypeInfo typeInfo = type.genericTypeInfo();
-        for (int i = 0; i < arrayLit.getElems().size(); i++) {
-            Swc4jAstExprOrSpread elem = arrayLit.getElems().get(i).orElse(null);
+        if (typeInfo == null || !typeInfo.isArray()) {
+            return true;
+        }
+        List<Element> elements = getElements(compiler, arrayLit.getElems());
+        int repeatedIndex = 0;
+        while (repeatedIndex < elements.size() && !elements.get(repeatedIndex).isRepeated) {
+            repeatedIndex++;
+        }
+        boolean isKnownLength = repeatedIndex == elements.size();
+        int minCount = (int) elements.stream().filter(element -> !element.isRepeated).count();
+        if (!typeInfo.isPossibleLength(minCount, isKnownLength ? minCount : Integer.MAX_VALUE)) {
+            return false;
+        }
+        for (int i = 0; i < elements.size(); i++) {
+            // The position of the elements after a list is not known
             GenericTypeInfo.ElementType elementType =
-                    typeInfo == null || !typeInfo.isArray() ? null : typeInfo.getElementType(i);
-            if (elem != null && elem.getSpread().isEmpty() && elementType != null
-                    && !isFitting(compiler, elem.getExpr(), elementType)) {
+                    i < repeatedIndex ? typeInfo.getElementType(i) : typeInfo.getElementType();
+            if (elementType != null && !isFittingElement(compiler, elements.get(i), elementType)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Can an element or a member be a value of a type.
+     */
+    private static boolean isFittingElement(
+            ByteCodeCompiler compiler, Element element, GenericTypeInfo.ElementType type)
+            throws Swc4jByteCodeCompilerException {
+        return element.expr != null
+                ? isFitting(compiler, element.expr, type) : isFittingType(compiler, element.type, type);
     }
 
     private static boolean isFittingObject(
@@ -279,20 +464,95 @@ public final class LiteralTypeUtils {
         }
         GenericTypeInfo typeInfo = type.genericTypeInfo();
         Map<String, GenericTypeInfo.ElementType> members = typeInfo == null ? null : typeInfo.getMembers();
-        boolean hasUnknownMembers = false;
-        for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
-            String name = AstUtils.extractMemberName(prop);
-            ISwc4jAstExpr valueExpr = prop instanceof Swc4jAstKeyValueProp keyValueProp ? keyValueProp.getValue()
-                    : prop instanceof Swc4jAstIdent ident ? ident : null;
-            GenericTypeInfo.ElementType memberType = members != null ? members.get(name)
+        ObjectShape shape = getShape(compiler, objectLit);
+        for (Map.Entry<String, Element> entry : shape.members.entrySet()) {
+            GenericTypeInfo.ElementType memberType = members != null ? members.get(entry.getKey())
                     : typeInfo != null && typeInfo.isRecord() ? typeInfo.getElementType() : null;
-            hasUnknownMembers |= name == null;
-            if (valueExpr != null && memberType != null && !isFitting(compiler, valueExpr, memberType)) {
+            if (memberType != null && !isFittingElement(compiler, entry.getValue(), memberType)) {
                 return false;
             }
         }
-        Set<String> names = getNames(objectLit);
-        return hasUnknownMembers || members == null || members.keySet().stream().allMatch(name ->
-                names.contains(name) || typeInfo.getOptionalMembers().contains(name));
+        return shape.hasUnknownMembers || members == null || members.keySet().stream().allMatch(name ->
+                shape.members.containsKey(name) || typeInfo.getOptionalMembers().contains(name));
+    }
+
+    /**
+     * Can a value of a type be used as a value of another type. Something that is not known fits.
+     *
+     * @param compiler   the compiler
+     * @param type       the type of the value
+     * @param targetType the other type
+     * @return true : yes, false : no
+     */
+    public static boolean isFittingType(
+            ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, GenericTypeInfo.ElementType targetType) {
+        return isFittingType(compiler, type, targetType, new HashSet<>());
+    }
+
+    private static boolean isFittingType(
+            ByteCodeCompiler compiler,
+            GenericTypeInfo.ElementType type,
+            GenericTypeInfo.ElementType targetType,
+            Set<List<GenericTypeInfo.ElementType>> comparedTypes) {
+        if (type.type() == null || type.equals(targetType) || !comparedTypes.add(List.of(type, targetType))) {
+            return true;
+        }
+        boolean isNumber = ConstantJavaType.LJAVA_LANG_NUMBER.equals(type.type());
+        if (!isNumber && ArithmeticUtils.isUnknown(compiler, type) || ArithmeticUtils.isUnknown(compiler, targetType)) {
+            return true;
+        }
+        if (type.isKind(GenericTypeInfo.Kind.UNION)) {
+            return type.genericTypeInfo().getElementTypes().stream()
+                    .allMatch(unionType -> isFittingType(compiler, unionType, targetType, comparedTypes));
+        }
+        if (targetType.isKind(GenericTypeInfo.Kind.UNION)) {
+            return targetType.genericTypeInfo().getElementTypes().stream()
+                    .anyMatch(unionType -> isFittingType(compiler, type, unionType, new HashSet<>(comparedTypes)));
+        }
+        if (isNumber) {
+            // The number of an object literal, whose Java type is not known
+            return TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(targetType.type()));
+        }
+        GenericTypeInfo typeInfo = type.genericTypeInfo();
+        GenericTypeInfo targetTypeInfo = targetType.genericTypeInfo();
+        Map<String, GenericTypeInfo.ElementType> members = typeInfo == null ? null : typeInfo.getComparedMembers();
+        Map<String, GenericTypeInfo.ElementType> targetMembers =
+                targetTypeInfo == null ? null : targetTypeInfo.getComparedMembers();
+        if (targetMembers != null) {
+            return members == null ? !TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(type.type()))
+                    : targetMembers.entrySet().stream().allMatch(entry -> members.containsKey(entry.getKey())
+                    ? isFittingType(compiler, members.get(entry.getKey()), entry.getValue(), comparedTypes)
+                    : targetTypeInfo.getOptionalMembers().contains(entry.getKey()));
+        }
+        if (typeInfo != null && targetTypeInfo != null && typeInfo.isArray() && targetTypeInfo.isArray()
+                && typeInfo.getElementType() != null && targetTypeInfo.getElementType() != null) {
+            return isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes);
+        }
+        if (members != null && targetTypeInfo != null && targetTypeInfo.isRecord()) {
+            return members.values().stream().allMatch(
+                    memberType -> isFittingType(compiler, memberType, targetTypeInfo.getElementType(), comparedTypes));
+        }
+        return compiler.getMemberResolver().isConvertible(type.type(), targetType.type())
+                || compiler.getInterfaceAdapterResolver().isAdaptable(type.type(), targetType.type())
+                || ValueConversionUtils.isArrayConversion(compiler, type.type(), targetType.type());
+    }
+
+    /**
+     * The members of an object literal.
+     *
+     * @param members           the members by name
+     * @param hasUnknownMembers true if the literal can have other members, too
+     */
+    private record ObjectShape(Map<String, Element> members, boolean hasUnknownMembers) {
+    }
+
+    /**
+     * An element of an array literal or a member of an object literal.
+     *
+     * @param expr       the expression, or null if only the type is known
+     * @param type       the type, or null if the expression is known
+     * @param isRepeated true if it stands for any number of elements
+     */
+    public record Element(ISwc4jAstExpr expr, GenericTypeInfo.ElementType type, boolean isRepeated) {
     }
 }

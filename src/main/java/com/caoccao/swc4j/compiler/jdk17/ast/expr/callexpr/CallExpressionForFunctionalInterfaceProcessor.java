@@ -30,6 +30,7 @@ import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
@@ -61,6 +62,20 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
     }
 
     /**
+     * Get the bits of the arguments that a call omits or that are undefined.
+     */
+    private static int getOmittedArguments(List<Argument> arguments, List<String> paramTypes) {
+        int omittedArguments = 0;
+        for (int i = 0; i < Math.min(paramTypes.size(), Integer.SIZE); i++) {
+            if (!TypeConversionUtils.isPrimitiveType(paramTypes.get(i))
+                    && (i >= arguments.size() || Argument.TYPE_UNDEFINED.equals(arguments.get(i).type()))) {
+                omittedArguments |= 1 << i;
+            }
+        }
+        return omittedArguments;
+    }
+
+    /**
      * Generate the arguments and the call of the single abstract method of a functional interface. The function is on the
      * stack.
      *
@@ -86,6 +101,19 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         if (!samInfo.isVarArgs() && args.size() > fixedCount) {
             throw getException(ast, "Expected " + fixedCount + " arguments but got " + args.size());
         }
+        GenericTypeInfo functionTypeInfo = compiler.getFunctionTypeResolver().getFunctionTypeInfo(functionType);
+        int requiredCount = functionTypeInfo == null ? 0 : functionTypeInfo.getRequiredParameterCount();
+        if (args.size() < requiredCount) {
+            throw getException(ast, "Expected at least " + requiredCount + " arguments but got " + args.size());
+        }
+        int omittedArguments = getOmittedArguments(arguments, paramTypes.subList(0, fixedCount));
+        int functionSlot = -1;
+        if (omittedArguments != 0) {
+            functionSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                    .allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+            code.dup();
+            code.astore(functionSlot);
+        }
         // An omitted argument is null, which the function replaces by its default value
         for (int i = args.size(); i < fixedCount; i++) {
             if (TypeConversionUtils.isPrimitiveType(paramTypes.get(i))) {
@@ -99,7 +127,6 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
             CallUtils.generateArguments(compiler, code, classWriter, arguments,
                     new MemberResolver.ResolvedMethod(interfaceName, methodInfo, true), Map.of(), false);
         } else {
-            GenericTypeInfo functionTypeInfo = compiler.getFunctionTypeResolver().getFunctionTypeInfo(functionType);
             for (int i = 0; i < fixedCount; i++) {
                 GenericTypeInfo.ElementType declaredType = functionTypeInfo == null
                         ? null : functionTypeInfo.getParameterTypes().get(i);
@@ -111,6 +138,13 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
                 CallUtils.generateArgument(compiler, code, classWriter, arguments.get(i).expr(), paramType,
                         isErased ? declaredType : paramType);
             }
+        }
+        if (omittedArguments != 0) {
+            var cp = classWriter.getConstantPool();
+            code.aload(functionSlot);
+            CodeGeneratorUtils.loadInt(code, classWriter, omittedArguments);
+            code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
+                    "omitArguments", "(Ljava/lang/Object;I)V"));
         }
         LineNumberUtils.setLineNumber(compiler, code, ast);
         CallUtils.generateInterfaceCall(
@@ -206,5 +240,4 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         }
         return functionType.withTypeInfo(functionTypeInfo.substitute(typeArguments));
     }
-
 }

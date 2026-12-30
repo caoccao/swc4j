@@ -44,7 +44,10 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
+import com.caoccao.swc4j.compiler.memory.FieldInfo;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
+import com.caoccao.swc4j.compiler.memory.PropertyInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -86,6 +89,16 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
         return ConstantJavaType.ABBR_BOOLEAN.equals(type) || ConstantJavaType.LJAVA_LANG_BOOLEAN.equals(type);
     }
 
+    /**
+     * Do the values of the operands decide which operation the operator is.
+     */
+    private static boolean isCalculation(Swc4jAstBinaryOp op) {
+        return switch (op) {
+            case In, InstanceOf, LogicalAnd, LogicalOr, NullishCoalescing -> false;
+            default -> true;
+        };
+    }
+
     private static boolean isPlainText(String type) {
         return type == null || ConstantJavaType.LJAVA_LANG_STRING.equals(type);
     }
@@ -121,6 +134,8 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
             ClassWriter classWriter,
             Swc4jAstBinExpr binExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
+        boolean isEntered = isCalculation(binExpr.getOp())
+                && TypeGuardUtils.enterOperands(compiler, binExpr.getLeft(), binExpr.getRight());
         switch (binExpr.getOp()) {
             case EqEq, EqEqEq, NotEq, NotEqEq -> generateEquality(code, classWriter, binExpr);
             case Lt, LtEq, Gt, GtEq -> generateRelation(code, classWriter, binExpr);
@@ -129,6 +144,9 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
             case In -> generateIn(code, classWriter, binExpr);
             case InstanceOf -> generateInstanceOf(code, classWriter, binExpr);
             default -> generateArithmetic(code, classWriter, binExpr, returnTypeInfo);
+        }
+        if (isEntered) {
+            TypeGuardUtils.exit(compiler);
         }
     }
 
@@ -212,7 +230,9 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                     "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
         } else {
             // Numbers of different types can be equal, and a member of an enum is equal to its value
-            code.invokestatic(cp.addMethodRef(NUMBER_API_UTILS, "isEqual", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
+            boolean isStrict = binExpr.getOp() == Swc4jAstBinaryOp.EqEqEq || binExpr.getOp() == Swc4jAstBinaryOp.NotEqEq;
+            code.invokestatic(cp.addMethodRef(NUMBER_API_UTILS, isStrict ? "isEqual" : "isLooselyEqual",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
         }
         if (!isEqual) {
             code.iconst(1);
@@ -240,8 +260,17 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), binExpr,
                         "The class does not declare the private member " + name);
             }
+            FieldInfo fieldInfo = typeInfo.getField(name);
+            PropertyInfo propertyInfo = typeInfo.getProperty(name);
+            MethodInfo methodInfo = propertyInfo == null ? null
+                    : propertyInfo.getter() != null ? propertyInfo.getter() : propertyInfo.setter();
+            boolean isStatic = fieldInfo != null ? fieldInfo.isStatic()
+                    : methodInfo != null ? methodInfo.isStatic() : typeInfo.getMethodOverloads(name).get(0).isStatic();
             generateObject(code, classWriter, rightExpr);
-            code.instanceof_(cp.addClass(owner));
+            code.ldc(cp.addClass(owner));
+            code.iconst(isStatic ? 1 : 0);
+            code.invokestatic(cp.addMethodRef(
+                    OBJECT_API_UTILS, "hasPrivateMember", "(Ljava/lang/Object;Ljava/lang/Class;Z)Z"));
             return;
         }
         if (TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(rightType))) {
@@ -505,8 +534,15 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                         && !TypeConversionUtils.isPrimitiveType(String.valueOf(type.type())) ? leftType : type;
             }
             default -> {
-                return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(
-                        compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight()), null);
+                boolean isEntered = TypeGuardUtils.enterOperands(compiler, binExpr.getLeft(), binExpr.getRight());
+                try {
+                    return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(
+                            compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight()), null);
+                } finally {
+                    if (isEntered) {
+                        TypeGuardUtils.exit(compiler);
+                    }
+                }
             }
         }
     }

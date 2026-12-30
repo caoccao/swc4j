@@ -91,7 +91,7 @@ public final class IterationUtils {
         if (!TypeConversionUtils.isObjectDescriptor(typeDescriptor)) {
             return null;
         }
-        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(typeDescriptor)) {
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(typeDescriptor) || isStringEnum(compiler, typeDescriptor)) {
             return IterationType.ERASED;
         }
         return ClassHierarchyUtils.isAssignable(compiler, typeDescriptor, ConstantJavaType.LJAVA_UTIL_MAP)
@@ -109,7 +109,7 @@ public final class IterationUtils {
      */
     public static ElementType getSpreadType(ByteCodeCompiler compiler, ElementType type) {
         IterationType iterationType = getIterationType(compiler, type.type());
-        if (iterationType == IterationType.STRING) {
+        if (iterationType == IterationType.STRING || isStringEnum(compiler, type.type())) {
             return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
         }
         GenericTypeInfo genericTypeInfo = compiler.getMemberResolver().getCollectionTypeInfo(type);
@@ -148,6 +148,13 @@ public final class IterationUtils {
         ISwc4jAst target = forHead instanceof Swc4jAstVarDecl varDecl && !varDecl.getDecls().isEmpty()
                 ? varDecl.getDecls().get(0).getName() : forHead;
         return target instanceof Swc4jAstArrayPat;
+    }
+
+    /**
+     * Is a type an enum whose members are used as strings. The runtime converts them to iterate over the characters.
+     */
+    static boolean isStringEnum(ByteCodeCompiler compiler, String type) {
+        return ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, type));
     }
 
     /**

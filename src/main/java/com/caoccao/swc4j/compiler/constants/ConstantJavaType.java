@@ -786,6 +786,10 @@ public final class ConstantJavaType {
      */
     public static final String TYPEOF_BOOLEAN = "boolean";
     /**
+     * The constant TYPEOF_BIGINT.
+     */
+    public static final String TYPEOF_BIGINT = "bigint";
+    /**
      * The constant TYPEOF_NUMBER - JavaScript typeof result for numeric values.
      */
     public static final String TYPEOF_NUMBER = "number";

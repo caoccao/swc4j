@@ -133,7 +133,7 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
                 if (isBooleanOperation(assignExpr, op, type)) {
                     resultType = ConstantJavaType.ABBR_BOOLEAN;
                 }
-                ValueConversionUtils.convert(compiler, code, classWriter, assignExpr, resultType, type);
+                location.convertAssignedValue(code, classWriter, assignExpr, resultType);
                 generateStore(code, classWriter, location, hasValue);
             }
         }
@@ -219,6 +219,11 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             // A number that is assigned to a string becomes a string
             compiler.getExpressionProcessor().generateValue(code, classWriter, assignExpr.getRight(), null);
             StringApiUtils.convertToString(code, classWriter, rightType);
+            return;
+        }
+        if (location.isCheckingValue()) {
+            location.convertAssignedValue(code, classWriter, assignExpr.getRight(),
+                    compiler.getExpressionProcessor().generateValue(code, classWriter, assignExpr.getRight(), null));
             return;
         }
         compiler.getExpressionProcessor().generateValue(

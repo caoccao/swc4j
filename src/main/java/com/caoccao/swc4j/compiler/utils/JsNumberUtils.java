@@ -17,6 +17,9 @@
 package com.caoccao.swc4j.compiler.utils;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
+import java.util.function.Predicate;
 
 /**
  * Converts numbers to strings the way JavaScript does.
@@ -27,24 +30,81 @@ import java.math.BigDecimal;
  * Java's own {@code Double.toString} disagrees on every one of those points.
  */
 public final class JsNumberUtils {
-    private static final double EXPONENT_LOWER_BOUND = 1e-6;
-    private static final double EXPONENT_UPPER_BOUND = 1e21;
+    /**
+     * All numbers with so many digits have different doubles, so a text with so many digits is the only one.
+     */
+    private static final int DOUBLE_DIGITS = 15;
+    private static final int FLOAT_DIGITS = 6;
+    /**
+     * The largest integer up to which all integers are exact.
+     */
+    private static final double MAX_SAFE_INTEGER = 0x1p53;
 
     private JsNumberUtils() {
     }
 
-    private static String toExponentString(double value) {
-        String text = Double.toString(value); // for example 1.0E21 or 1.0E-7
-        int exponentIndex = text.indexOf('E');
-        if (exponentIndex < 0) {
-            return text;
+    /**
+     * Write a positive number as JavaScript does: without an exponent from 1e-6 to 1e21.
+     */
+    private static String format(BigDecimal value) {
+        BigDecimal number = value.stripTrailingZeros();
+        String digits = number.unscaledValue().toString();
+        int count = digits.length();
+        // The position of the decimal point
+        int position = count - number.scale();
+        if (position > 21 || position <= -6) {
+            int exponent = position - 1;
+            return digits.charAt(0) + (count == 1 ? "" : "." + digits.substring(1))
+                    + "e" + (exponent < 0 ? "-" : "+") + Math.abs(exponent);
         }
-        String mantissa = text.substring(0, exponentIndex);
-        if (mantissa.endsWith(".0")) {
-            mantissa = mantissa.substring(0, mantissa.length() - 2);
+        if (position >= count) {
+            return digits + "0".repeat(position - count);
         }
-        String exponent = text.substring(exponentIndex + 1);
-        return mantissa + "e" + (exponent.startsWith("-") ? exponent : "+" + exponent);
+        return position > 0 ? digits.substring(0, position) + "." + digits.substring(position)
+                : "0." + "0".repeat(-position) + digits;
+    }
+
+    /**
+     * Get the number with a count of digits that is the closest one to a value and that is read as the value again.
+     *
+     * @return the number or null if there is none
+     */
+    private static BigDecimal getClosest(BigDecimal exactValue, int digits, Predicate<BigDecimal> filter) {
+        BigDecimal lower = exactValue.round(new MathContext(digits, RoundingMode.DOWN));
+        BigDecimal upper = exactValue.round(new MathContext(digits, RoundingMode.UP));
+        boolean isLower = filter.test(lower);
+        boolean isUpper = filter.test(upper);
+        if (!isLower || !isUpper) {
+            return isLower ? lower : isUpper ? upper : null;
+        }
+        int comparison = exactValue.subtract(lower).compareTo(upper.subtract(exactValue));
+        return comparison < 0 || comparison == 0 && !lower.unscaledValue().testBit(0) ? lower : upper;
+    }
+
+    /**
+     * Get the shortest number that is read as a value again, and the closest one of them. Java writes more digits than
+     * necessary for some numbers.
+     *
+     * @param text       the text of Java
+     * @param exactValue the exact value
+     * @param isUnique   true if a text with a few digits is the shortest one
+     * @param maxDigits  the count of the digits that are always different numbers
+     * @param filter     tests if a number is read as the value
+     */
+    private static BigDecimal getShortest(
+            String text, BigDecimal exactValue, boolean isUnique, int maxDigits, Predicate<BigDecimal> filter) {
+        BigDecimal number = new BigDecimal(text).stripTrailingZeros();
+        if (isUnique && number.precision() <= maxDigits) {
+            return number;
+        }
+        for (int digits = number.precision(); digits > 0; digits--) {
+            BigDecimal shorterNumber = getClosest(exactValue, digits, filter);
+            if (shorterNumber == null) {
+                break;
+            }
+            number = shorterNumber;
+        }
+        return number;
     }
 
     /**
@@ -68,17 +128,12 @@ public final class JsNumberUtils {
             return "0";
         }
         double absoluteValue = Math.abs(value);
-        if (absoluteValue >= EXPONENT_LOWER_BOUND && absoluteValue < EXPONENT_UPPER_BOUND) {
-            if (value == Math.rint(value) && absoluteValue < 1e18) {
-                return Long.toString((long) value);
-            }
-            String text = Double.toString(value);
-            if (text.indexOf('E') >= 0) {
-                return new BigDecimal(text).stripTrailingZeros().toPlainString();
-            }
-            return text.endsWith(".0") ? text.substring(0, text.length() - 2) : text;
+        if (value == Math.rint(value) && absoluteValue <= MAX_SAFE_INTEGER) {
+            return Long.toString((long) value);
         }
-        return toExponentString(value);
+        return (value < 0 ? "-" : "") + format(getShortest(Double.toString(absoluteValue),
+                new BigDecimal(absoluteValue), absoluteValue >= Double.MIN_NORMAL, DOUBLE_DIGITS,
+                number -> number.doubleValue() == absoluteValue));
     }
 
     /**
@@ -88,7 +143,12 @@ public final class JsNumberUtils {
      * @return the text
      */
     public static String toString(float value) {
-        return Float.isNaN(value) || Float.isInfinite(value)
-                ? toString((double) value) : toString(Double.parseDouble(Float.toString(value)));
+        if (Float.isNaN(value) || Float.isInfinite(value) || value == 0) {
+            return toString((double) value);
+        }
+        float absoluteValue = Math.abs(value);
+        return (value < 0 ? "-" : "") + format(getShortest(Float.toString(absoluteValue),
+                new BigDecimal(absoluteValue), absoluteValue >= Float.MIN_NORMAL, FLOAT_DIGITS,
+                number -> number.floatValue() == absoluteValue));
     }
 }

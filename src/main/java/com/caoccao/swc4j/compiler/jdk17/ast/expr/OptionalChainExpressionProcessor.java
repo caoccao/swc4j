@@ -36,7 +36,6 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 
 /**
  * Generator for optional chaining expressions.
@@ -65,9 +64,11 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
     }
 
     private static void addNullBranch(CodeBuilder code, List<Integer> nullBranches) {
-        code.dup();
-        nullBranches.add(code.getCurrentOffset());
-        code.ifnull(0);
+        if (!TypeConversionUtils.isPrimitiveType(code.getTopType())) {
+            code.dup();
+            nullBranches.add(code.getCurrentOffset());
+            code.ifnull(0);
+        }
     }
 
     /**
@@ -117,27 +118,29 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         Swc4jAstMemberExpr memberExpr = getMember(callee);
         boolean isMethod = memberExpr != null && !isFunctionField(memberExpr);
         if (isMethod && ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null) {
-            callProcessor.generateCall(code, classWriter, optChainExpr, memberExpr, args, Optional.empty(), null);
+            callProcessor.generateCall(code, classWriter, optChainExpr, memberExpr, args, optCall.getTypeArgs(), null);
         } else if (isMethod) {
             generateReceiver(code, classWriter, memberExpr.getObj(), nullBranches);
-            if (optChainExpr.isOptional() || callee instanceof Swc4jAstOptChainExpr calleeChain && calleeChain.isOptional()) {
+            if (callee instanceof Swc4jAstOptChainExpr calleeChain && calleeChain.isOptional()) {
+                // In a.m?.(), only the method can be missing, but its class has it
                 addNullBranch(code, nullBranches);
             }
             callProcessor.getMemberProcessor().generate(
-                    code, classWriter, optChainExpr, memberExpr, args, Optional.empty(), null, true);
+                    code, classWriter, optChainExpr, memberExpr, args, optCall.getTypeArgs(), null, true);
         } else {
             GenericTypeInfo.ElementType functionType = compiler.getTypeResolver().inferElementType(callee);
             if (callProcessor.getFunctionalInterfaceProcessor().getReturnType(functionType.type()) == null) {
                 callProcessor.generateCall(
-                        code, classWriter, optChainExpr, callee, args, Optional.empty(), null); // A standalone function
+                        code, classWriter, optChainExpr, callee, args, optCall.getTypeArgs(), null); // A standalone function
                 return type;
             }
             generateReceiver(code, classWriter, callee, nullBranches);
             if (optChainExpr.isOptional()) {
                 addNullBranch(code, nullBranches);
             }
-            callProcessor.getFunctionalInterfaceProcessor().generateCall(
-                    code, classWriter, optChainExpr, functionType, args);
+            callProcessor.getFunctionalInterfaceProcessor().generateCall(code, classWriter, optChainExpr,
+                    callProcessor.getFunctionalInterfaceProcessor().resolveTypeArguments(
+                            functionType, optCall.getTypeArgs(), args), args);
         }
         return type;
     }
@@ -212,7 +215,7 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         ISwc4jAstExpr callee = AstUtils.stripParentheses(optCall.getCallee());
         Swc4jAstMemberExpr memberExpr = getMember(callee);
         return compiler.getCallExpressionProcessor().inferElementType(
-                optChainExpr, memberExpr == null ? callee : memberExpr, optCall.getArgs(), Optional.empty());
+                optChainExpr, memberExpr == null ? callee : memberExpr, optCall.getArgs(), optCall.getTypeArgs());
     }
 
     /**

@@ -258,6 +258,9 @@ public final class ValueConversionUtils {
         }
         if (isAdapterPossible(compiler, fromType, toType)) {
             generateUnwrapping(code, classWriter);
+        } else if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)
+                && ConstantJavaType.LJAVA_LANG_STRING.equals(toType)) {
+            generateValueOfReference(code, classWriter);
         }
         code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));
         return true;
@@ -285,13 +288,26 @@ public final class ValueConversionUtils {
      * @param compiler    the compiler
      * @param code        the code builder
      * @param classWriter the class writer
+     * @param ast         the AST node for messages
      * @param fromType    the type of the value
      * @param toType      the type to cast to
+     * @throws Swc4jByteCodeCompilerException if the adapter of an interface cannot be generated
      */
     public static void generateCast(
-            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            String fromType,
+            String toType) throws Swc4jByteCodeCompilerException {
         if (!TypeConversionUtils.isPrimitiveType(toType) && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
             JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
+            JavaTypeInfo toInfo = getDeclaredType(compiler, toType);
+            if (fromInfo != null && fromInfo.isInterface() && toInfo != null && toInfo.isInterface()) {
+                // The object has the members of both interfaces, although its class does not have to implement them
+                compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, ast, toType);
+                return;
+            }
             if (isAdapterPossible(compiler, fromType, toType) || fromInfo != null && fromInfo.isInterface()) {
                 generateUnwrapping(code, classWriter);
             }
@@ -321,6 +337,15 @@ public final class ValueConversionUtils {
     private static void generateUnwrapping(CodeBuilder code, ClassWriter classWriter) {
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "unwrap",
+                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
+    }
+
+    /**
+     * Replace a member of an enum on the stack by its value, and an adapter by the object that it stands for.
+     */
+    private static void generateValueOfReference(CodeBuilder code, ClassWriter classWriter) {
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "toValue",
                 ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
     }
 
@@ -396,8 +421,9 @@ public final class ValueConversionUtils {
         JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
         boolean isToInterface = TypeConversionUtils.isObjectDescriptor(toType)
                 && ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(toType));
-        return fromInfo != null && !fromInfo.isInterface() && isToInterface
-                || getDeclaredType(compiler, toType) != null
+        boolean isFromClass = ConstantJavaType.LJAVA_LANG_STRING.equals(fromType)
+                || fromInfo != null && !fromInfo.isInterface();
+        return isFromClass && isToInterface || getDeclaredType(compiler, toType) != null
                 && ClassHierarchyUtils.isAssignable(compiler, fromType, ConstantJavaType.LJAVA_UTIL_LIST);
     }
 
@@ -452,6 +478,9 @@ public final class ValueConversionUtils {
             return false;
         }
         // The value has an erased type. A number may have another width than the place.
+        if (isNumber && ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
+            generateValueOfReference(code, classWriter);
+        }
         code.checkcast(classWriter.getConstantPool().addClass(
                 isNumber ? ConstantJavaType.JAVA_LANG_NUMBER : TypeConversionUtils.descriptorToInternalName(wrapperType)));
         if (isNumber) {

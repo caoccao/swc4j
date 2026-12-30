@@ -16,9 +16,10 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.exceptions.JsRangeError;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.util.Objects;
 
 /**
  * Arithmetic at runtime for values whose static type is erased, such as the elements of a list. The result has
@@ -30,6 +31,10 @@ public final class NumberApiUtils {
     private static final int RANK_FLOAT = 2;
     private static final int RANK_INTEGER = 0;
     private static final int RANK_LONG = 1;
+    /**
+     * The largest number of bits of a BigInt, which is the one of V8.
+     */
+    private static final int MAX_BIG_INTEGER_SIZE = 1 << 30;
 
     private NumberApiUtils() {
     }
@@ -42,8 +47,8 @@ public final class NumberApiUtils {
      * @return the result
      */
     public static Object add(Object left, Object right) {
-        Object leftValue = getEnumValue(left);
-        Object rightValue = getEnumValue(right);
+        Object leftValue = ObjectApiUtils.toValue(left);
+        Object rightValue = ObjectApiUtils.toValue(right);
         return leftValue instanceof Number && rightValue instanceof Number
                 ? calculate(leftValue, rightValue, '+')
                 : ObjectApiUtils.toText(leftValue) + ObjectApiUtils.toText(rightValue);
@@ -156,25 +161,41 @@ public final class NumberApiUtils {
     }
 
     /**
-     * Compare two numbers.
+     * Check the number of bits of a result before it is calculated, because the memory is limited.
+     */
+    private static void checkSize(BigInteger bitCount) {
+        if (bitCount.compareTo(BigInteger.valueOf(MAX_BIG_INTEGER_SIZE)) > 0) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Maximum BigInt size exceeded"));
+        }
+    }
+
+    /**
+     * Compare two numbers or two strings. A member of an enum is compared by its value.
      *
      * @param left  the left operand
      * @param right the right operand
      * @return the comparison result as a double, or NaN if one of them is NaN
      */
     public static double compare(Object left, Object right) {
-        if (left instanceof String leftString && right instanceof String rightString) {
-            return leftString.compareTo(rightString);
+        Object leftObject = ObjectApiUtils.toValue(left);
+        Object rightObject = ObjectApiUtils.toValue(right);
+        if (isText(leftObject) && isText(rightObject)
+                && (leftObject instanceof String || rightObject instanceof String)) {
+            return leftObject.toString().compareTo(rightObject.toString());
         }
-        Number leftNumber = toNumber(left);
-        Number rightNumber = toNumber(right);
+        Number leftNumber = toNumber(leftObject);
+        Number rightNumber = toNumber(rightObject);
         double leftValue = leftNumber.doubleValue();
         double rightValue = rightNumber.doubleValue();
         if (Double.isNaN(leftValue) || Double.isNaN(rightValue)) {
             return Double.NaN;
         }
-        if (Double.isInfinite(leftValue) || Double.isInfinite(rightValue)) {
-            return Double.compare(leftValue, rightValue);
+        boolean isExact = isExact(leftNumber) && isExact(rightNumber);
+        if (!isExact && (Double.isInfinite(leftValue) || Double.isInfinite(rightValue))) {
+            // A BigInt can be outside of the range of a double, but it is less than infinity
+            return isInfinite(leftNumber) || isInfinite(rightNumber)
+                    ? Double.compare(isInfinite(leftNumber) ? leftValue : 0, isInfinite(rightNumber) ? rightValue : 0)
+                    : toBigDecimal(leftNumber).compareTo(toBigDecimal(rightNumber));
         }
         return toBigDecimal(leftNumber).compareTo(toBigDecimal(rightNumber));
     }
@@ -188,10 +209,6 @@ public final class NumberApiUtils {
      */
     public static Object divide(Object left, Object right) {
         return calculate(left, right, '/');
-    }
-
-    private static Object getEnumValue(Object value) {
-        return value instanceof EnumValue enumValue ? enumValue.getEnumValue() : value;
     }
 
     private static int getRank(Number number) {
@@ -210,56 +227,96 @@ public final class NumberApiUtils {
     /**
      * Increment or decrement a number.
      *
-     * @param value the number
+     * @param value the number, or a member of an enum with a number
      * @param delta 1 or -1
      * @return the new number, which has the type of the old one
      */
     public static Object increment(Object value, int delta) {
-        if (value instanceof Integer integerValue) {
+        Object number = ObjectApiUtils.toValue(value);
+        if (number instanceof Integer integerValue) {
             return integerValue + delta;
         }
-        if (value instanceof Byte byteValue) {
+        if (number instanceof Byte byteValue) {
             return (byte) (byteValue + delta);
         }
-        if (value instanceof Short shortValue) {
+        if (number instanceof Short shortValue) {
             return (short) (shortValue + delta);
         }
-        if (value instanceof Character characterValue) {
+        if (number instanceof Character characterValue) {
             return (char) (characterValue + delta);
         }
-        if (value instanceof Number) {
-            return calculate(value, delta, '+');
+        if (number instanceof Number) {
+            return calculate(number, delta, '+');
         }
         throw new IllegalArgumentException("Cannot apply " + (delta > 0 ? "++" : "--") + " to a value of type "
                 + (value == null ? "null" : value.getClass().getName()));
     }
 
     /**
-     * Are two values equal. Numbers of different types can be equal, an enum member is equal to its value, and a
-     * function is equal to its adapters.
+     * Are two values equal as the operator {@code ===} says. Numbers of different Java types can be equal, but a BigInt is
+     * never equal to another number. A member of an enum is equal to its value, a function to its adapters, and an object
+     * only to itself.
      *
      * @param left  the left value
      * @param right the right value
      * @return true : yes, false : no
      */
     public static boolean isEqual(Object left, Object right) {
-        if (left == right) {
-            return !(left instanceof Double number && number.isNaN() || left instanceof Float value && value.isNaN());
+        Object leftValue = ObjectApiUtils.toValue(left);
+        Object rightValue = ObjectApiUtils.toValue(right);
+        if (leftValue == rightValue) {
+            return !isNaN(leftValue);
         }
-        if (left instanceof EnumValue && right instanceof EnumValue) {
-            return false;
+        if (leftValue instanceof Number leftNumber && rightValue instanceof Number rightNumber) {
+            return leftNumber instanceof BigInteger == rightNumber instanceof BigInteger
+                    && compare(leftNumber, rightNumber) == 0;
         }
-        Object leftValue = getEnumValue(ObjectApiUtils.unwrap(left));
-        Object rightValue = getEnumValue(ObjectApiUtils.unwrap(right));
-        if (leftValue instanceof Number && rightValue instanceof Number) {
-            return compare(leftValue, rightValue) == 0;
-        }
-        if (leftValue instanceof Character && rightValue instanceof String
-                || leftValue instanceof String && rightValue instanceof Character) {
+        if (isText(leftValue) && isText(rightValue)) {
             return leftValue.toString().equals(rightValue.toString());
         }
-        return leftValue instanceof FunctionValue
-                ? FunctionApiUtils.isSame(leftValue, rightValue) : Objects.equals(leftValue, rightValue);
+        return leftValue instanceof Boolean ? leftValue.equals(rightValue)
+                : leftValue instanceof FunctionValue && FunctionApiUtils.isSame(leftValue, rightValue);
+    }
+
+    private static boolean isExact(Number number) {
+        return !(number instanceof Double) && !(number instanceof Float);
+    }
+
+    private static boolean isInfinite(Number number) {
+        return !isExact(number) && Double.isInfinite(number.doubleValue());
+    }
+
+    /**
+     * Are two values equal as the operator {@code ==} says. Unlike {@code ===}, a BigInt is equal to the same number.
+     *
+     * @param left  the left value
+     * @param right the right value
+     * @return true : yes, false : no
+     */
+    public static boolean isLooselyEqual(Object left, Object right) {
+        Object leftValue = ObjectApiUtils.toValue(left);
+        Object rightValue = ObjectApiUtils.toValue(right);
+        return leftValue instanceof Number && rightValue instanceof Number
+                ? compare(leftValue, rightValue) == 0 : isEqual(leftValue, rightValue);
+    }
+
+    private static boolean isNaN(Object value) {
+        return value instanceof Double number && number.isNaN() || value instanceof Float floatNumber && floatNumber.isNaN();
+    }
+
+    /**
+     * Are two values the same as the method includes() says. Unlike {@code ===}, NaN is the same as itself.
+     *
+     * @param left  the left value
+     * @param right the right value
+     * @return true : yes, false : no
+     */
+    public static boolean isSame(Object left, Object right) {
+        return isEqual(left, right) || isNaN(left) && isNaN(right);
+    }
+
+    private static boolean isText(Object value) {
+        return value instanceof String || value instanceof Character;
     }
 
     /**
@@ -327,10 +384,28 @@ public final class NumberApiUtils {
     public static Object power(Object left, Object right) {
         Number leftNumber = toNumber(left);
         Number rightNumber = toNumber(right);
-        if (leftNumber instanceof BigInteger leftValue) {
-            return leftValue.pow(rightNumber.intValue());
+        return leftNumber instanceof BigInteger leftValue ? power(leftValue, rightNumber)
+                : (Object) Math.pow(leftNumber.doubleValue(), rightNumber.doubleValue());
+    }
+
+    /**
+     * Calculate a power of a BigInt.
+     *
+     * @param base     the base
+     * @param exponent the exponent
+     * @return the power
+     */
+    public static BigInteger power(BigInteger base, Object exponent) {
+        BigInteger count = toCount(exponent);
+        if (count.signum() < 0) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Exponent must be non-negative"));
         }
-        return Math.pow(leftNumber.doubleValue(), rightNumber.doubleValue());
+        if (base.bitLength() <= 1 && base.abs().compareTo(BigInteger.ONE) <= 0) {
+            // 0, 1 and -1 have a power for each exponent
+            return count.signum() == 0 || base.signum() < 0 && !count.testBit(0) ? BigInteger.ONE : base;
+        }
+        checkSize(count.multiply(BigInteger.valueOf(base.abs().bitLength() - 1L)));
+        return base.pow(count.intValue());
     }
 
     /**
@@ -346,13 +421,13 @@ public final class NumberApiUtils {
 
     private static Object shift(Object value, Object distance, char operator) {
         Number number = toNumber(value);
-        int bits = getRank(toNumber(distance)) >= RANK_FLOAT
-                ? toInt32(toNumber(distance).doubleValue()) : toNumber(distance).intValue();
         if (number instanceof BigInteger bigInteger) {
-            return operator == '<' ? bigInteger.shiftLeft(bits) : bigInteger.shiftRight(bits);
+            BigInteger count = toCount(distance);
+            return shift(bigInteger, operator == '<' ? count : count.negate());
         }
+        int bits = toInt32(distance);
         boolean isNumber = getRank(number) >= RANK_FLOAT || getRank(toNumber(distance)) >= RANK_FLOAT;
-        int intValue = getRank(number) >= RANK_FLOAT ? toInt32(number.doubleValue()) : number.intValue();
+        int intValue = toInt32(number);
         int result = switch (operator) {
             case '<' -> intValue << bits;
             case '>' -> intValue >> bits;
@@ -360,6 +435,25 @@ public final class NumberApiUtils {
         };
         long longResult = operator == 'u' ? Integer.toUnsignedLong(result) : result;
         return isNumber ? (Object) (double) longResult : number instanceof Long ? (Object) longResult : result;
+    }
+
+    /**
+     * Shift a BigInt.
+     *
+     * @param value the BigInt
+     * @param count the number of bits to the left, or to the right if it is negative
+     * @return the result
+     */
+    private static BigInteger shift(BigInteger value, BigInteger count) {
+        if (count.signum() > 0) {
+            if (value.signum() != 0) {
+                checkSize(count.add(BigInteger.valueOf(value.bitLength())));
+            }
+            return value.signum() == 0 ? value : value.shiftLeft(count.intValue());
+        }
+        // Only the sign is left if all bits are shifted out
+        return count.negate().compareTo(BigInteger.valueOf(value.bitLength())) > 0
+                ? BigInteger.valueOf(value.signum() < 0 ? -1 : 0) : value.shiftRight(count.negate().intValue());
     }
 
     /**
@@ -374,6 +468,17 @@ public final class NumberApiUtils {
     }
 
     /**
+     * Shift a BigInt to the left.
+     *
+     * @param value    the BigInt
+     * @param distance the number of bits
+     * @return the result
+     */
+    public static BigInteger shiftLeft(BigInteger value, Object distance) {
+        return shift(value, toCount(distance));
+    }
+
+    /**
      * Shift a number to the right and keep its sign.
      *
      * @param value    the number
@@ -382,6 +487,17 @@ public final class NumberApiUtils {
      */
     public static Object shiftRight(Object value, Object distance) {
         return shift(value, distance, '>');
+    }
+
+    /**
+     * Shift a BigInt to the right.
+     *
+     * @param value    the BigInt
+     * @param distance the number of bits
+     * @return the result
+     */
+    public static BigInteger shiftRight(BigInteger value, Object distance) {
+        return shift(value, toCount(distance).negate());
     }
 
     /**
@@ -430,6 +546,15 @@ public final class NumberApiUtils {
     }
 
     /**
+     * Convert the right operand of a shift or a power of a BigInt.
+     */
+    private static BigInteger toCount(Object value) {
+        Number number = toNumber(value);
+        return number instanceof BigInteger bigInteger ? bigInteger
+                : BigInteger.valueOf(getRank(number) >= RANK_FLOAT ? toInt32(number.doubleValue()) : number.longValue());
+    }
+
+    /**
      * Convert a number.
      *
      * @param value the number or null
@@ -457,7 +582,7 @@ public final class NumberApiUtils {
      * @return the integer
      */
     public static int toInt(Object value, int defaultValue) {
-        return value == null ? defaultValue : toNumber(getEnumValue(value)).intValue();
+        return value == null ? defaultValue : toNumber(value).intValue();
     }
 
     /**
@@ -470,6 +595,18 @@ public final class NumberApiUtils {
     public static int toInt32(double value) {
         // The remainder is exact, and it is NaN if the number is not finite
         return (int) (long) (value % 4294967296.0);
+    }
+
+    /**
+     * Convert a value of an unknown type to an integer of 32 bits as the bit operators of JavaScript do.
+     *
+     * @param value the number
+     * @return the integer
+     */
+    public static int toInt32(Object value) {
+        Number number = toNumber(value);
+        return getRank(number) == RANK_FLOAT || getRank(number) == RANK_DOUBLE
+                ? toInt32(number.doubleValue()) : number.intValue();
     }
 
     /**
@@ -501,6 +638,9 @@ public final class NumberApiUtils {
         }
         if (value instanceof Boolean booleanValue) {
             return booleanValue ? 1 : 0;
+        }
+        if (value instanceof EnumValue enumValue) {
+            return toNumber(enumValue.getEnumValue());
         }
         throw new IllegalArgumentException(
                 "A number is required, but got " + (value == null ? "null" : value.getClass().getName()));

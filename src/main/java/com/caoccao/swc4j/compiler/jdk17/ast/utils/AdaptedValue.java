@@ -14,11 +14,12 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 /**
  * Marks the classes that the compiler generates to use an object as an interface that its class does not implement.
+ * <p>
+ * The method has a name that no method of the program gets, because {@code JvmNameUtils} escapes such names.
  */
 public interface AdaptedValue {
     /**
@@ -26,5 +27,5 @@ public interface AdaptedValue {
      *
      * @return the object
      */
-    Object getAdaptedValue();
+    Object swc4j$getAdaptedValue();
 }

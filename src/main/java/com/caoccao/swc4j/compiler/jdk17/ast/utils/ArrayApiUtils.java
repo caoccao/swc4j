@@ -19,7 +19,6 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 import java.lang.reflect.Array;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.function.BiFunction;
 
 /**
@@ -180,7 +179,7 @@ public final class ArrayApiUtils {
             return false;
         }
         for (int i = toBound(fromIndex, array.length); i < array.length; i++) {
-            if (Objects.equals(array[i], value) || NumberApiUtils.isEqual(array[i], value)) {
+            if (NumberApiUtils.isSame(array[i], value)) {
                 return true;
             }
         }

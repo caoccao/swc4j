@@ -105,7 +105,7 @@ public final class TemplateLiteralProcessor extends BaseAstProcessor<Swc4jAstTpl
 
                 // Infer the type of the expression
                 StringApiUtils.convertToString(code, classWriter,
-                        compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null));
+                        compiler.getExpressionProcessor().generateAnyValue(code, classWriter, expr));
                 // Append the String
                 int appendString = cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRINGBUILDER, ConstantJavaMethod.METHOD_APPEND, "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
                 code.invokevirtual(appendString);

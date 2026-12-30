@@ -25,11 +25,14 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.*;
 import com.caoccao.swc4j.compiler.memory.*;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.*;
 
 /**
@@ -44,8 +47,12 @@ public final class InterfaceAdapterResolver {
     private static final String ADAPTED_VALUE = "com/caoccao/swc4j/compiler/jdk17/ast/utils/AdaptedValue";
     private static final String FIELD_OBJECT = "object";
     private static final String FUNCTION_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils";
-    private static final String METHOD_ADAPT = "adapt";
+    private static final String METHOD_ADAPT = JvmNameUtils.getInternalName("adapt");
     private static final String OBJECT_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils";
+    /**
+     * The pairs of types that are being compared. Two types that refer to themselves fit if their other members do.
+     */
+    private final Set<List<String>> comparedTypes = new HashSet<>();
     private final ByteCodeCompiler compiler;
 
     /**
@@ -55,6 +62,20 @@ public final class InterfaceAdapterResolver {
      */
     public InterfaceAdapterResolver(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+    }
+
+    /**
+     * Collect the methods of a Java interface that an implementation has to have.
+     */
+    private void collectJavaMembers(String internalName, Map<String, Member> members) {
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(internalName.replace('/', '.'));
+        for (Method method : clazz == null ? new Method[0] : clazz.getMethods()) {
+            if (Modifier.isAbstract(method.getModifiers()) && !FunctionApiUtils.isObjectMethod(method)) {
+                MethodInfo methodInfo = MemberResolver.toMethodInfo(method);
+                members.putIfAbsent(methodInfo.methodName() + methodInfo.descriptor(),
+                        new Member(method.getName(), methodInfo, false, false));
+            }
+        }
     }
 
     private void collectMembers(String internalName, Map<String, Member> members, Set<String> visitedTypes) {
@@ -74,8 +95,16 @@ public final class InterfaceAdapterResolver {
                 methodInfo -> members.putIfAbsent(methodInfo.methodName() + methodInfo.descriptor(), new Member(
                         accessors.getOrDefault(methodInfo, name), methodInfo, accessors.containsKey(methodInfo),
                         typeInfo.isOptionalMethod(methodInfo)))));
+        // An overload for omitted arguments is not the full method with null
+        typeInfo.getMethods().forEach((name, methodInfos) -> methodInfos.stream().filter(MethodInfo::isDefaultOverload)
+                .forEach(methodInfo -> members.putIfAbsent(methodInfo.methodName() + methodInfo.descriptor(),
+                        new Member(name, methodInfo, false, true))));
         for (JavaTypeInfo parentTypeInfo : typeInfo.getParentTypeInfos()) {
-            collectMembers(parentTypeInfo.getInternalName(), members, visitedTypes);
+            if (parentTypeInfo.isDeclaredInTypeScript()) {
+                collectMembers(parentTypeInfo.getInternalName(), members, visitedTypes);
+            } else {
+                collectJavaMembers(parentTypeInfo.getInternalName(), members);
+            }
         }
     }
 
@@ -111,8 +140,9 @@ public final class InterfaceAdapterResolver {
                         ? methodInfo.returnType() : paramTypes.get(0), visitedTypes)
                         || type == null && (!paramTypes.isEmpty() || isMethodOfFunctionType(owner, member));
             } else {
-                isFound = compiler.getTypeResolver().getMemberType(
-                        new GenericTypeInfo.ElementType(fromType, null), member.name) != null;
+                GenericTypeInfo.ElementType type = compiler.getTypeResolver().getMemberType(
+                        new GenericTypeInfo.ElementType(fromType, null), member.name);
+                isFound = type != null && isCallable(type);
                 for (MemberResolver.ResolvedMethod candidate
                         : compiler.getMemberResolver().getMethods(owner, member.name)) {
                     isFound |= isFittingMethod(candidate.methodInfo(), methodInfo, visitedTypes);
@@ -131,11 +161,38 @@ public final class InterfaceAdapterResolver {
      * @param genericTypeInfo the type of the literal or null if it is not known
      * @param toType          the interface
      * @return the name of the member or null if all members are present or can be present
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public String findMissingMember(GenericTypeInfo genericTypeInfo, String toType) {
-        Map<String, GenericTypeInfo.ElementType> types = genericTypeInfo == null ? null : genericTypeInfo.getMembers();
+    public String findMissingMember(GenericTypeInfo genericTypeInfo, String toType) throws Swc4jByteCodeCompilerException {
+        Map<String, GenericTypeInfo.ElementType> types =
+                genericTypeInfo == null ? null : genericTypeInfo.getComparedMembers();
         for (Member member : types == null ? List.<Member>of() : getMembers(toType).values()) {
-            if (!member.isOptional && !JavaTypeInfo.INDEX_PROPERTY.equals(member.name) && !types.containsKey(member.name)) {
+            GenericTypeInfo.ElementType type = types.get(member.name);
+            if (JavaTypeInfo.INDEX_PROPERTY.equals(member.name) || member.isOptional && type == null) {
+                continue;
+            }
+            if (type == null || !isFitting(type, member)) {
+                return member.name;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Find a member of an object whose known type does not fit the interface. A missing member is undefined.
+     *
+     * @param genericTypeInfo the type of the object or null if it is not known
+     * @param toType          the interface
+     * @return the name of the member or null if there is none
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public String findUnfittingMember(GenericTypeInfo genericTypeInfo, String toType)
+            throws Swc4jByteCodeCompilerException {
+        Map<String, GenericTypeInfo.ElementType> types =
+                genericTypeInfo == null ? null : genericTypeInfo.getComparedMembers();
+        for (Member member : types == null ? List.<Member>of() : getMembers(toType).values()) {
+            GenericTypeInfo.ElementType type = types.get(member.name);
+            if (type != null && !JavaTypeInfo.INDEX_PROPERTY.equals(member.name) && !isFitting(type, member)) {
                 return member.name;
             }
         }
@@ -241,7 +298,8 @@ public final class InterfaceAdapterResolver {
         MethodGenerationUtils.addMethod(compiler, adapterWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                 ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/Object;)V", ast, null);
         generateAdaptMethod(adapterWriter, ast, toType);
-        generateObjectMethod(adapterWriter, ast, "getAdaptedValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, null, null);
+        generateObjectMethod(
+                adapterWriter, ast, "swc4j$getAdaptedValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, null, null);
         // The interface can declare these methods itself
         Set<String> declaredMethods = getMembers(toType).keySet();
         if (!declaredMethods.contains(ConstantJavaMethod.METHOD_EQUALS + ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z)) {
@@ -296,13 +354,24 @@ public final class InterfaceAdapterResolver {
             ValueConversionUtils.convert(compiler, code, adapterWriter, ast, paramTypes.get(i),
                     ConstantJavaType.LJAVA_LANG_OBJECT);
             if (!member.isAccessor) {
+                if (!TypeConversionUtils.isPrimitiveType(paramTypes.get(i))
+                        && !methodInfo.signature().nullableDefaults().contains(i)) {
+                    // The type of the parameter does not contain null, so null stands for undefined
+                    code.dup();
+                    List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                    code.ifnonnull(0);
+                    code.pop();
+                    code.getstatic(cp.addFieldRef(FUNCTION_API_UTILS, "OMITTED", ConstantJavaType.LJAVA_LANG_OBJECT));
+                    CodeGeneratorUtils.patchBranches(code, presentBranches);
+                }
                 code.aastore();
             }
         }
         boolean isVoid = ConstantJavaType.ABBR_VOID.equals(returnType);
         if (!member.isAccessor) {
-            code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, member.isOptional ? "callOptionalMember" : "callMember",
-                    "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"));
+            code.ldc(cp.addString(methodInfo.descriptor()));
+            code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, "callMember",
+                    "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"));
         } else if (isVoid) {
             code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "setMember",
                     "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"));
@@ -393,6 +462,16 @@ public final class InterfaceAdapterResolver {
     }
 
     /**
+     * Can the value of a property be called, or is its type only known at runtime.
+     */
+    private boolean isCallable(GenericTypeInfo.ElementType type) {
+        return compiler.getFunctionTypeResolver().isFunctionType(type.type())
+                || ArithmeticUtils.isErased(compiler, type.type())
+                && !ConstantJavaType.LJAVA_LANG_NUMBER.equals(type.type()) && (type.genericTypeInfo() == null
+                || type.genericTypeInfo().getMembers() == null && type.genericTypeInfo().getLiterals() == null);
+    }
+
+    /**
      * Can a value be converted to a type, possibly as an object with the same members.
      */
     private boolean isFitting(String fromType, String toType, Set<List<String>> visitedTypes)
@@ -400,6 +479,23 @@ public final class InterfaceAdapterResolver {
         return compiler.getMemberResolver().isConvertible(fromType, toType)
                 || isAdaptable(fromType, toType) && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)
                 && (getDeclaredType(fromType) == null || findMissingMember(fromType, toType, visitedTypes) == null);
+    }
+
+    /**
+     * Can the value of a property be used as a member of an interface.
+     */
+    private boolean isFitting(GenericTypeInfo.ElementType type, Member member) throws Swc4jByteCodeCompilerException {
+        if (!member.isAccessor) {
+            return isCallable(type);
+        }
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(member.methodInfo.descriptor());
+        String memberType = paramTypes.isEmpty() ? member.methodInfo.returnType() : paramTypes.get(0);
+        return ArithmeticUtils.isErased(compiler, type.type()) && !ConstantJavaType.LJAVA_LANG_NUMBER.equals(type.type())
+                || ArithmeticUtils.isErased(compiler, memberType)
+                || ConstantJavaType.LJAVA_LANG_NUMBER.equals(type.type()) && TypeConversionUtils.isNumericPrimitive(
+                TypeConversionUtils.getPrimitiveType(memberType))
+                || isFitting(type.type(), memberType, new HashSet<>())
+                || ValueConversionUtils.isArrayConversion(compiler, type.type(), memberType);
     }
 
     private boolean isFittingMethod(MethodInfo candidate, MethodInfo methodInfo, Set<List<String>> visitedTypes)
@@ -433,8 +529,12 @@ public final class InterfaceAdapterResolver {
     private boolean isLengthInterface(String type) {
         List<Member> members = getDeclaredType(type) == null ? List.of()
                 : getMembers(type).values().stream().filter(member -> !member.isOptional).toList();
-        return !members.isEmpty() && members.stream().allMatch(
-                member -> member.isAccessor && ConstantJavaMethod.METHOD_LENGTH.equals(member.name));
+        return !members.isEmpty() && members.stream().allMatch(member -> {
+            String returnType = member.methodInfo.returnType();
+            return member.isAccessor && ConstantJavaMethod.METHOD_LENGTH.equals(member.name)
+                    && (ConstantJavaType.ABBR_VOID.equals(returnType) || ArithmeticUtils.isErased(compiler, returnType)
+                    || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(returnType)));
+        });
     }
 
     /**
@@ -449,6 +549,30 @@ public final class InterfaceAdapterResolver {
                 .map(MemberResolver.ResolvedMethod::methodInfo).anyMatch(methodInfo -> !methodInfo.isStatic()
                         && methodInfo.access() == MemberAccess.PUBLIC && ForwardingUtils.isForwardable(
                         compiler, samInfo.paramTypes(), samInfo.returnType(), methodInfo));
+    }
+
+    /**
+     * Has a class all members of an interface that it does not implement.
+     *
+     * @param fromType the class
+     * @param toType   the interface
+     * @return true : yes, false : no
+     */
+    public boolean isStructurallyConvertible(String fromType, String toType) {
+        if (getDeclaredType(fromType) == null || getDeclaredType(toType) == null || !isAdaptable(fromType, toType)) {
+            return false;
+        }
+        List<String> types = List.of(fromType, toType);
+        if (!comparedTypes.add(types)) {
+            return true;
+        }
+        try {
+            return findMissingMember(fromType, toType) == null;
+        } catch (Swc4jByteCodeCompilerException e) {
+            return false;
+        } finally {
+            comparedTypes.remove(types);
+        }
     }
 
     private boolean isWithLength(String type) {

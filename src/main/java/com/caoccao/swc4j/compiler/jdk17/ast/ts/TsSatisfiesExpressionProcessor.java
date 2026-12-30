@@ -53,7 +53,7 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
             Swc4jAstTsSatisfiesExpr satisfiesExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = satisfiesExpr.getExpr();
-        if (LiteralUtils.isContextual(expr) && !LiteralTypeUtils.isFitting(
+        if (!LiteralTypeUtils.isFitting(
                 compiler, expr, compiler.getTypeResolver().toValueType(satisfiesExpr.getTypeAnn()))) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), satisfiesExpr,
                     "The expression does not satisfy the type "
@@ -61,7 +61,8 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
         }
         boolean isTyped = returnTypeInfo != null
                 && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
-        if (isTyped || !LiteralUtils.isContextual(expr)) {
+        if (!LiteralUtils.isContextual(expr)
+                || isTyped && !compiler.getObjectLiteralProcessor().isInstanceType(inferElementType(satisfiesExpr).type())) {
             compiler.getExpressionProcessor().generate(code, classWriter, expr, returnTypeInfo);
         } else {
             GenericTypeInfo.ElementType type = inferElementType(satisfiesExpr);
@@ -87,7 +88,7 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
         // The parameters of a function get their types from the declared type
         boolean isFunction = expr instanceof Swc4jAstArrowExpr || expr instanceof Swc4jAstFnExpr;
         return isFunction ? declaredType : LiteralTypeUtils.getSatisfiedType(
-                compiler, compiler.getTypeResolver().inferElementType(expr), declaredType);
+                compiler, expr, compiler.getTypeResolver().inferElementType(expr), declaredType);
     }
 
 }

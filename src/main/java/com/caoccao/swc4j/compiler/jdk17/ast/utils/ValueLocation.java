@@ -77,6 +77,22 @@ public abstract class ValueLocation {
     }
 
     /**
+     * Check that the declaration of an object allows to change its members.
+     *
+     * @param compiler   the compiler
+     * @param memberExpr the member that changes
+     * @throws Swc4jByteCodeCompilerException if the object is the value of {@code as const}
+     */
+    public static void checkWritable(ByteCodeCompiler compiler, Swc4jAstMemberExpr memberExpr)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(memberExpr.getObj());
+        if (typeInfo != null && typeInfo.isReadonly()) {
+            throw getException(compiler, memberExpr, "Cannot change " + AstUtils.getSourceText(compiler, memberExpr)
+                    + ", because its object is read-only");
+        }
+    }
+
+    /**
      * Push the key of an entry.
      * <p>
      * The keys of a record have its key type, and the keys of other objects are strings, as in JavaScript. A Java map
@@ -104,7 +120,16 @@ public abstract class ValueLocation {
             return;
         }
         String wrapperKeyType = TypeConversionUtils.getWrapperType(keyType);
-        if (TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))
+        boolean isZeroPossible = ArithmeticUtils.isFloatingPoint(type) && ConstantUtils.getNumber(keyExpr) == null;
+        if (isZeroPossible && TypeConversionUtils.isPrimitiveType(type)) {
+            // Both zeros are the same key, and the sum of them is the positive one
+            ValueConversionUtils.convert(compiler, code, classWriter, keyExpr, type, ConstantJavaType.ABBR_DOUBLE);
+            code.dconst(0);
+            code.dadd();
+            ValueConversionUtils.convert(compiler, code, classWriter, keyExpr, ConstantJavaType.ABBR_DOUBLE, type);
+            isZeroPossible = false;
+        }
+        if (!isZeroPossible && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))
                 && TypeResolver.isAssignable(type, primitiveKeyType)) {
             ValueConversionUtils.convert(compiler, code, classWriter, keyExpr, type, wrapperKeyType);
             return;
@@ -144,6 +169,21 @@ public abstract class ValueLocation {
         }
         JavaTypeInfo typeInfo = compiler.getTypeResolver().resolveClass(qualifiedName);
         return typeInfo == null ? getNamespaceClass(compiler, qualifiedName) : typeInfo.getInternalName();
+    }
+
+    /**
+     * Get the name of a member that is known at compile time, also as a string or a constant in brackets.
+     *
+     * @param compiler   the compiler
+     * @param memberExpr the member expression
+     * @return the name or null if the key is something else
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    static String getConstantName(ByteCodeCompiler compiler, Swc4jAstMemberExpr memberExpr)
+            throws Swc4jByteCodeCompilerException {
+        return !(memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName)
+                ? getMemberName(compiler, memberExpr)
+                : LiteralUtils.getConstant(compiler, computedPropName.getExpr()) instanceof String name ? name : null;
     }
 
     private static Swc4jByteCodeCompilerException getException(ByteCodeCompiler compiler, ISwc4jAst ast, String message) {
@@ -206,7 +246,8 @@ public abstract class ValueLocation {
             }
             return variable == null ? null : List.of(variable);
         }
-        if (ast instanceof Swc4jAstMemberExpr memberExpr && !(memberExpr.getProp() instanceof Swc4jAstComputedPropName)) {
+        String memberName = ast instanceof Swc4jAstMemberExpr memberExpr ? getConstantName(compiler, memberExpr) : null;
+        if (ast instanceof Swc4jAstMemberExpr memberExpr && memberName != null) {
             List<Object> receiver = getReference(compiler, memberExpr.getObj());
             if (receiver == null) {
                 String className = getClassReference(compiler, memberExpr.getObj());
@@ -214,7 +255,7 @@ public abstract class ValueLocation {
             }
             if (receiver != null) {
                 List<Object> reference = new ArrayList<>(receiver);
-                reference.add(getMemberName(compiler, memberExpr));
+                reference.add(memberName);
                 return reference;
             }
         }
@@ -283,7 +324,8 @@ public abstract class ValueLocation {
                         compiler.getExpressionProcessor().generateValue(
                                 code, classWriter, memberExpr.getObj(), objType.type());
                         // The members of the other types of an intersection need a cast
-                        ValueConversionUtils.generateCast(compiler, code, classWriter, objType.type(), type.type());
+                        ValueConversionUtils.generateCast(
+                                compiler, code, classWriter, memberExpr, objType.type(), type.type());
                     });
             if (location != null) {
                 return narrow(compiler, memberExpr, location);
@@ -388,9 +430,18 @@ public abstract class ValueLocation {
                 return location;
             }
         }
-        if (isLength
-                && ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, objType))) {
-            return new LengthLocation(compiler, ast, receiver, objType);
+        if (ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, objType))) {
+            // A member of an enum is used like its value
+            if (isLength) {
+                return new LengthLocation(compiler, ast, receiver, objType);
+            }
+            if (keyExpr != null) {
+                return new CharacterLocation(compiler, ast, (code, classWriter) -> {
+                    receiver.generate(code, classWriter);
+                    ValueConversionUtils.convert(
+                            compiler, code, classWriter, ast, objType, ConstantJavaType.LJAVA_LANG_STRING);
+                }, keyExpr);
+            }
         }
         GenericTypeInfo indexTypeInfo =
                 name != null && name.startsWith("#") ? null : memberResolver.findIndexTypeInfo(owner);
@@ -489,6 +540,10 @@ public abstract class ValueLocation {
     public static ValueLocation ofTarget(ByteCodeCompiler compiler, ISwc4jAst ast)
             throws Swc4jByteCodeCompilerException {
         ValueLocation location = of(compiler, ast);
+        ISwc4jAst innerAst = ast instanceof ISwc4jAstExpr expr ? AstUtils.stripParentheses(expr) : ast;
+        if (innerAst instanceof Swc4jAstMemberExpr memberExpr && getClassReference(compiler, memberExpr.getObj()) == null) {
+            checkWritable(compiler, memberExpr);
+        }
         return location instanceof NarrowedLocation narrowedLocation ? narrowedLocation.location : location;
     }
 
@@ -511,6 +566,20 @@ public abstract class ValueLocation {
      * @throws Swc4jByteCodeCompilerException if an assignment is not allowed
      */
     public void checkAssignable() throws Swc4jByteCodeCompilerException {
+    }
+
+    /**
+     * Convert the value on the stack that is assigned to the location.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param ast         the AST node to report an error at
+     * @param type        the type of the value
+     * @throws Swc4jByteCodeCompilerException if the value has another type
+     */
+    public void convertAssignedValue(CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String type)
+            throws Swc4jByteCodeCompilerException {
+        ValueConversionUtils.convert(compiler, code, classWriter, ast, type, getType());
     }
 
     /**
@@ -672,6 +741,15 @@ public abstract class ValueLocation {
      */
     public String getType() {
         return elementType.type();
+    }
+
+    /**
+     * Does the location check the assigned value before it is converted.
+     *
+     * @return true : yes, false : no
+     */
+    public boolean isCheckingValue() {
+        return false;
     }
 
     /**
@@ -1110,6 +1188,19 @@ public abstract class ValueLocation {
         }
 
         @Override
+        public void convertAssignedValue(CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String type)
+                throws Swc4jByteCodeCompilerException {
+            if (!ArithmeticUtils.isFloatingPoint(type) && !ArithmeticUtils.isErased(compiler, type)) {
+                super.convertAssignedValue(code, classWriter, ast, type);
+                return;
+            }
+            // The number can have a fraction, which is no length
+            ValueConversionUtils.convert(compiler, code, classWriter, ast, type, ConstantJavaType.LJAVA_LANG_OBJECT);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    ARRAY_LIST_API_UTILS, "toLength", "(Ljava/lang/Object;)I"));
+        }
+
+        @Override
         public void generateLoad(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
             var cp = classWriter.getConstantPool();
             boolean isEnum = ValueConversionUtils.getEnumValueType(compiler, objType) != null;
@@ -1133,6 +1224,11 @@ public abstract class ValueLocation {
         public void generateStore(CodeBuilder code, ClassWriter classWriter) {
             code.invokestatic(classWriter.getConstantPool().addMethodRef(
                     ARRAY_LIST_API_UTILS, "setLength", "(Ljava/util/List;I)V"));
+        }
+
+        @Override
+        public boolean isCheckingValue() {
+            return true;
         }
     }
 
@@ -1228,6 +1324,7 @@ public abstract class ValueLocation {
 
         @Override
         public void generateStore(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
+            // A member of an enum is stored as its value, which has the narrowed type
             ValueConversionUtils.convert(compiler, code, classWriter, ast, getType(), location.getType());
             location.generateStore(code, classWriter);
         }

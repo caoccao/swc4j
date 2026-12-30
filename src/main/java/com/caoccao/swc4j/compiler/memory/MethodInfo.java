@@ -116,6 +116,17 @@ public record MethodInfo(
     }
 
     /**
+     * Get the same method with other parameter types.
+     *
+     * @param newDescriptor the descriptor
+     * @return the method
+     */
+    public MethodInfo withDescriptor(String newDescriptor) {
+        return new MethodInfo(
+                methodName, newDescriptor, returnType, isStatic, isVarArgs, isAbstract, access, signature);
+    }
+
+    /**
      * Get the same method with another name in the class file.
      *
      * @param name the name
@@ -136,7 +147,8 @@ public record MethodInfo(
      * @param defaultParameters the indexes of the parameters that have a default value
      * @param typeParams        the type parameters of the method, which are type variables for a method of a Java class
      * @param typeGuard         the type that the result true gives to a parameter or null
-     * @param nullableDefaults  the indexes of the parameters with a default value whose declared type contains null
+     * @param nullableDefaults  the indexes of the parameters with a default value whose declared type contains null, and the
+     *                          ones of the optional parameters of an abstract method
      */
     public record Signature(
             String fullDescriptor,

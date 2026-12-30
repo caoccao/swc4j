@@ -115,7 +115,12 @@ public final class ArithmeticUtils {
     public static void convertToInt32(
             ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String fromType)
             throws Swc4jByteCodeCompilerException {
-        if (isFloatingPoint(fromType)) {
+        if (isErased(compiler, fromType)) {
+            // The value can have a fraction or be larger than an integer
+            convertOperand(compiler, code, classWriter, ast, fromType, ConstantJavaType.LJAVA_LANG_OBJECT);
+            code.invokestatic(
+                    classWriter.getConstantPool().addMethodRef(NUMBER_API_UTILS, "toInt32", "(Ljava/lang/Object;)I"));
+        } else if (isFloatingPoint(fromType)) {
             convertOperand(compiler, code, classWriter, ast, fromType, ConstantJavaType.ABBR_DOUBLE);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(NUMBER_API_UTILS, "toInt32", "(D)I"));
         } else {
@@ -124,23 +129,25 @@ public final class ArithmeticUtils {
     }
 
     private static void generateBigIntegerOperation(CodeBuilder code, ClassWriter classWriter, Swc4jAstBinaryOp op) {
+        if (op == Swc4jAstBinaryOp.Exp || isShift(op)) {
+            // The number of bits of the result is checked at runtime
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(NUMBER_API_UTILS,
+                    op == Swc4jAstBinaryOp.Exp ? "power" : op == Swc4jAstBinaryOp.LShift ? "shiftLeft" : "shiftRight",
+                    "(Ljava/math/BigInteger;Ljava/lang/Object;)Ljava/math/BigInteger;"));
+            return;
+        }
         String methodName = switch (op) {
             case Add -> ConstantJavaMethod.METHOD_ADD;
             case Sub -> ConstantJavaMethod.METHOD_SUBTRACT;
             case Mul -> ConstantJavaMethod.METHOD_MULTIPLY;
             case Div -> ConstantJavaMethod.METHOD_DIVIDE;
             case Mod -> ConstantJavaMethod.METHOD_REMAINDER;
-            case Exp -> ConstantJavaMethod.METHOD_POW;
             case BitAnd -> ConstantJavaMethod.METHOD_AND;
             case BitOr -> ConstantJavaMethod.METHOD_OR;
-            case BitXor -> ConstantJavaMethod.METHOD_XOR;
-            case LShift -> ConstantJavaMethod.METHOD_SHIFT_LEFT;
-            default -> ConstantJavaMethod.METHOD_SHIFT_RIGHT;
+            default -> ConstantJavaMethod.METHOD_XOR;
         };
-        String descriptor = op == Swc4jAstBinaryOp.Exp || isShift(op)
-                ? ConstantJavaDescriptor.I__LJAVA_MATH_BIGINTEGER : BIG_INTEGER_OPERATION;
         code.invokevirtual(classWriter.getConstantPool().addMethodRef(
-                ConstantJavaType.JAVA_MATH_BIGINTEGER, methodName, descriptor));
+                ConstantJavaType.JAVA_MATH_BIGINTEGER, methodName, BIG_INTEGER_OPERATION));
     }
 
     /**
@@ -194,9 +201,9 @@ public final class ArithmeticUtils {
         } else {
             convertOperand(compiler, code, classWriter, ast, leftType, leftOperandType);
         }
-        String rightOperandType = ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType) ? resultType
-                : isShift(op) || op == Swc4jAstBinaryOp.Exp && isBigInteger(resultType)
-                ? ConstantJavaType.ABBR_INTEGER : leftOperandType;
+        boolean isCount = isBigInteger(resultType) && (isShift(op) || op == Swc4jAstBinaryOp.Exp);
+        String rightOperandType = ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType) || isCount
+                ? ConstantJavaType.LJAVA_LANG_OBJECT : isShift(op) ? ConstantJavaType.ABBR_INTEGER : leftOperandType;
         String rightValueType = compiler.getExpressionProcessor().generateValue(code, classWriter, rightExpr, null);
         if (isBitwise(op) && ConstantJavaType.ABBR_INTEGER.equals(rightOperandType)) {
             convertToInt32(compiler, code, classWriter, rightExpr, rightValueType);

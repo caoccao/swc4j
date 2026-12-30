@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.JsTypeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -126,6 +127,123 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultOverloadsOfInterfaces(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x?: number): number;
+                }
+                function f() {
+                  let p: P = {
+                    m(x: number = 5) {
+                      return x;
+                    }
+                  };
+                  return p.m();
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x?: number): number;
+                }
+                function f() {
+                  let p: P = {
+                    m(x: number = 5) {
+                      return x;
+                    }
+                  };
+                  return p.m(3);
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x?: int): int;
+                }
+                interface B {
+                  m(x?: int): int;
+                }
+                interface I extends A, B {}
+                function f() {
+                  let i: I = {
+                    m(x?: int) {
+                      return x ?? 1;
+                    }
+                  };
+                  return i.m();
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m(x: int = 5) {
+                    return x;
+                  }
+                }
+                class B extends A {
+                  m(x?: int) {
+                    return x ?? 7;
+                  }
+                }
+                function f() {
+                  let b = new B();
+                  let a: A = b;
+                  return a.m() + ":" + b.m();
+                }""")).isEqualTo("7:7");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x?: number): number;
+                }
+                class C implements P {
+                  m(x: number = 5) {
+                    return x;
+                  }
+                }
+                class D extends C {
+                  m(x: number = 7) {
+                    return x;
+                  }
+                }
+                function f() {
+                  let p: P = new D();
+                  let c: C = new D();
+                  return [p.m(), c.m(), p.m(2), new C().m(), c.m(undefined)].join();
+                }""")).isEqualTo("7,7,2,5,7");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x?: int): int;
+                }
+                interface B {
+                  m(x?: int): int;
+                }
+                class C implements A, B {
+                  m(x?: int) {
+                    return x ?? 1;
+                  }
+                }
+                function f() {
+                  let a: A = new C();
+                  let b: B = new C();
+                  return [a.m(), b.m(), a.m(4), b.m(undefined)].join();
+                }""")).isEqualTo("1,1,4,1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x?: int): int;
+                }
+                interface B {
+                  m(x?: int): int;
+                }
+                interface I extends A, B {
+                  n: int;
+                }
+                class C {
+                  n = 3;
+                  m(x: int = 9) {
+                    return x + this.n;
+                  }
+                }
+                function f() {
+                  let i: I = new C();
+                  return [i.m(), i.m(1), i.n].join();
+                }""")).isEqualTo("12,4,3");
     }
 
     @ParameterizedTest
@@ -420,6 +538,85 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFinalMethodsOfObject(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  notify(): void;
+                }
+                function f() {
+                  let p: P = { notify() {} };
+                  p.notify();
+                  return 1;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  class: java.lang.Class;
+                }
+                class C implements P {
+                  class: java.lang.Class = "s".getClass();
+                }
+                function f() {
+                  return new C().class.getName();
+                }""")).isEqualTo("java.lang.String");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface S {
+                  notify(): string;
+                  wait(ms: number): string;
+                  notifyAll(): string;
+                }
+                class C implements S {
+                  notify() {
+                    return "n";
+                  }
+                  wait(ms: number) {
+                    return "w" + ms;
+                  }
+                  notifyAll() {
+                    return "a";
+                  }
+                }
+                function f() {
+                  let s: S = new C();
+                  let t: S = {
+                    notify() {
+                      return "1";
+                    },
+                    wait(x) {
+                      return "2";
+                    },
+                    notifyAll() {
+                      return "3";
+                    },
+                  };
+                  return s.notify() + s.wait(5) + s.notifyAll() + t.notify() + t.wait(1) + t.notifyAll();
+                }""")).isEqualTo("nw5a123");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Subject {
+                  l: Array<() => void> = [];
+                  n = 0;
+                  notify() {
+                    this.l.forEach((g) => g());
+                  }
+                }
+                class T extends Subject {
+                  notify() {
+                    this.n++;
+                    super.notify();
+                  }
+                }
+                function f() {
+                  let s: Subject = new T();
+                  s.l.push(() => {
+                    s.n += 10;
+                  });
+                  s.notify();
+                  s.notify();
+                  return s.n;
+                }""")).isEqualTo(22);
     }
 
     @ParameterizedTest
@@ -1675,7 +1872,7 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isNull();
-        Assertions.assertThat(run(jdkVersion, "n.Test", """
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "n.Test", """
                 namespace n {
                   export interface I {
                     a(x: int): int;
@@ -1693,7 +1890,7 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                       return i.c(1)
                     }
                   }
-                }""")).isEqualTo(0);
+                }""")).isInstanceOf(JsTypeError.class).hasMessage("c is not a function");
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {
                   export interface I {
@@ -1728,7 +1925,7 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(3);
-        Assertions.assertThat(run(jdkVersion, "n.Test", """
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "n.Test", """
                 namespace n {
                   export interface I {
                     a(x: int): int;
@@ -1740,7 +1937,7 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                       return i.c(2)
                     }
                   }
-                }""")).isNull();
+                }""")).isInstanceOf(JsTypeError.class).hasMessage("c is not a function");
     }
 
     @ParameterizedTest
@@ -1820,6 +2017,37 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRepeatedInterfaces(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {}
+                interface B extends A, A {}
+                function f() {
+                  return 1;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface C extends java.util.List<string>, java.util.List<string> {}
+                function f() {
+                  return 1;
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSealedJavaInterfaces(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface I extends java.lang.constant.ConstantDesc {}
+                function f() {
+                  return 1;
+                }""", "The interface java.lang.constant.ConstantDesc is sealed and does not permit I as a subtype");
+        assertNotCompilable(jdkVersion, """
+                abstract class C implements java.lang.constant.ConstantDesc {}
+                function f() {
+                  return 1;
+                }""", "The interface java.lang.constant.ConstantDesc is sealed and does not permit C as a subtype");
     }
 
     @ParameterizedTest
@@ -2041,5 +2269,157 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTypeArgumentsOfParents(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class B extends A<string> {
+                  x: int = 1;
+                }
+                class A<T> {
+                  v: T | null = null;
+                }
+                export function f(): int {
+                  return new B().x;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface B extends A<string> {
+                  x: int;
+                }
+                interface A<T> {
+                  v: T;
+                }
+                class C implements D<int>, B {
+                  v = "s";
+                  x = 1;
+                  w = 5;
+                }
+                interface D<T> {
+                  w: T;
+                }
+                export function f(): int {
+                  return new C().x;
+                }""")).isEqualTo(1);
+        assertNotCompilable(jdkVersion, """
+                class B extends A<string, int> {
+                  x: int = 1;
+                }
+                class A<T> {
+                  v: T | null = null;
+                }
+                export function f(): int {
+                  return new B().x;
+                }""", "The type A needs 1 type arguments, but got 2");
+        assertNotCompilable(jdkVersion, """
+                interface B extends A<string, int> {
+                  x: int;
+                }
+                interface A<T> {
+                  v: T;
+                }
+                export function f(): int {
+                  return 1;
+                }""", "The type A needs 1 type arguments, but got 2");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace n {
+                  export class B extends m.A<string> {
+                    x: int = 1;
+                  }
+                }
+                namespace m {
+                  export class A<T> {
+                    v: T | null = null;
+                  }
+                }
+                export function f(): int {
+                  return new n.B().x;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface B<T> extends A<C<T>> {
+                  x: int;
+                }
+                interface A<T> {
+                  v: T;
+                }
+                class C<T> {
+                  y: int = 1;
+                }
+                class D implements B<string> {
+                  x = 1;
+                  v = new C<string>();
+                }
+                export function f(): int {
+                  const d: A<C<string>> = new D();
+                  return d.v.y;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class E extends D {}
+                class D extends B<int> {
+                  w = "a";
+                }
+                class B<U> extends A<string, U> {}
+                class A<T, U = T> {
+                  v: T | null = null;
+                  u: U | null = null;
+                }
+                export function f(): string {
+                  let e = new E();
+                  e.u = 1;
+                  e.v = "a";
+                  return e.v + e.u;
+                }""")).isEqualTo("a1");
+        assertNotCompilable(jdkVersion, """
+                class A<T> {
+                  v: T | null = null;
+                }
+                class B extends A<string, int> {}
+                export function f(): int {
+                  return 1;
+                }""", "The type A needs 1 type arguments, but got 2");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { ArrayList, HashMap } from "java.util";
+                class A<T, U = T> {
+                  v: T | null = null;
+                }
+                class B extends A<string> {}
+                class C extends A<int, string> {}
+                class D<T> extends A<T> {}
+                class E extends A {}
+                class F extends ArrayList<string> {}
+                class G extends HashMap<string, int> {}
+                class H extends HashMap {}
+                export function f(): int {
+                  return 1;
+                }""")).isEqualTo(1);
+        assertNotCompilable(jdkVersion, """
+                import { HashMap } from "java.util";
+                class G extends HashMap<string> {}
+                export function f(): int {
+                  return 1;
+                }""", "The type java.util.HashMap needs 2 type arguments, but got 1");
+        assertNotCompilable(jdkVersion, """
+                interface A<T = string, U> {}
+                interface B<T> extends A<T> {}
+                export function f(): int {
+                  return 1;
+                }""", "The type A needs 2 type arguments, but got 1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testVoidAsTypeArgument(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface B<T extends void> {}
+                function f() {
+                  return 1;
+                }""", "The constraint of the type parameter T cannot be void");
+        assertNotCompilable(jdkVersion, """
+                interface A<T> {}
+                interface B<T> extends A<T, string> {}
+                function f() {
+                  return 1;
+                }""", "The type A needs 1 type arguments, but got 2");
     }
 }

@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.asm;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
@@ -30,7 +31,12 @@ import java.util.*;
  * This is a minimal implementation to support basic class generation.
  */
 public class ClassWriter {
+    private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_STATIC = 0x0008;
+    /**
+     * The start of the names of accessors in Java.
+     */
+    private static final List<String> ACCESSOR_PREFIXES = List.of("can", "get", "has", "is", "set");
     private static final int MAGIC = 0xCAFEBABE;
     private static final int MAJOR_VERSION = 61; // Java 17
     /**
@@ -43,12 +49,20 @@ public class ClassWriter {
      */
     private static final int MAX_U2 = 65535;
     private static final int MINOR_VERSION = 0;
+    /**
+     * The annotation with the names of the methods in the source code.
+     */
+    private static final String SOURCE_NAMES = "Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/SourceNames;";
     private final String className;
     private final ConstantPool constantPool;
     private final List<FieldInfo> fields = new ArrayList<>();
     private final List<String> interfaces = new ArrayList<>();
     private final List<MethodInfo> methods = new ArrayList<>();
     private final Set<String> nestMembers = new LinkedHashSet<>();
+    /**
+     * The names that methods have in the source code, by the name in the class file.
+     */
+    private final Map<String, String> sourceNames = new TreeMap<>();
     private final String superClassName;
     private int accessFlags = 0x0021; // ACC_PUBLIC | ACC_SUPER (default)
     private String classSignature; // Generic signature for the class
@@ -149,7 +163,7 @@ public class ClassWriter {
             String name,
             String descriptor,
             MethodCode methodCode) {
-        if (methods.stream().anyMatch(method -> method.name.equals(name) && method.descriptor.equals(descriptor))) {
+        if (hasMethod(name, descriptor)) {
             throw new IllegalStateException("Duplicate method "
                     + TypeConversionUtils.toMethodText(name, descriptor) + " in class " + className);
         }
@@ -170,6 +184,21 @@ public class ClassWriter {
     }
 
     /**
+     * Add the name that a method has in the source code.
+     *
+     * @param name           the name in the class file
+     * @param parameterCount the number of parameters
+     * @param kind           the kind of the member
+     * @param sourceName     the name of the member
+     * @param isOptional     true if an object does not have to have the member
+     */
+    public void addSourceName(
+            String name, int parameterCount, SourceNameKind kind, String sourceName, boolean isOptional) {
+        sourceNames.putIfAbsent(name + ";" + parameterCount,
+                kind.symbol + ";" + JvmNameUtils.encode(sourceName) + (isOptional ? ";?" : ""));
+    }
+
+    /**
      * Gets the class name.
      *
      * @return the internal name of the class
@@ -185,6 +214,49 @@ public class ClassWriter {
      */
     public ConstantPool getConstantPool() {
         return constantPool;
+    }
+
+    /**
+     * Get the names that the methods of the class have in the source code, which the runtime needs if the name in the class
+     * file is another one or looks like the name of an accessor.
+     *
+     * @return the names, or null if the names in the class file of a class are clear
+     */
+    private List<String> getSourceNames() {
+        List<String> names = new ArrayList<>();
+        boolean isUnclear = isInterface();
+        for (MethodInfo method : methods) {
+            if ((method.accessFlags & ACC_STATIC) != 0 || method.name.startsWith("<")) {
+                continue;
+            }
+            isUnclear |= ACCESSOR_PREFIXES.stream().anyMatch(method.name::startsWith);
+            String key = method.name + ";" + ScoreUtils.parseParameterDescriptors(method.descriptor).size();
+            String sourceName = sourceNames.get(key);
+            if (sourceName != null) {
+                names.add(key + ";" + sourceName);
+            }
+        }
+        return isUnclear || !names.isEmpty() ? names : null;
+    }
+
+    /**
+     * Has the class a method already.
+     *
+     * @param name       the name
+     * @param descriptor the descriptor
+     * @return true : yes, false : no
+     */
+    public boolean hasMethod(String name, String descriptor) {
+        return methods.stream().anyMatch(method -> method.name.equals(name) && method.descriptor.equals(descriptor));
+    }
+
+    /**
+     * Is the type an interface.
+     *
+     * @return true : yes, false : no
+     */
+    public boolean isInterface() {
+        return (accessFlags & ACC_INTERFACE) != 0;
     }
 
     /**
@@ -274,13 +346,28 @@ public class ClassWriter {
         for (MethodInfo method : methods) {
             writeMethod(out, method);
         }
-        out.writeShort((classSignature == null ? 0 : 1) + (nestHost == null ? 0 : 1)
+        List<String> names = getSourceNames();
+        out.writeShort((classSignature == null ? 0 : 1) + (names == null ? 0 : 1) + (nestHost == null ? 0 : 1)
                 + (nestMembers.isEmpty() ? 0 : 1) + (sourceFileName == null ? 0 : 1));
         if (sourceFileName != null) {
             writeAttribute(out, "SourceFile", attribute -> attribute.writeShort(constantPool.addUtf8(sourceFileName)));
         }
         if (classSignature != null) {
             writeAttribute(out, "Signature", attribute -> attribute.writeShort(constantPool.addUtf8(classSignature)));
+        }
+        if (names != null) {
+            writeAttribute(out, "RuntimeVisibleAnnotations", attribute -> {
+                attribute.writeShort(1);
+                attribute.writeShort(constantPool.addUtf8(SOURCE_NAMES));
+                attribute.writeShort(1);
+                attribute.writeShort(constantPool.addUtf8("value"));
+                attribute.writeByte('[');
+                attribute.writeShort(names.size());
+                for (String name : names) {
+                    attribute.writeByte('s');
+                    attribute.writeShort(constantPool.addUtf8(name));
+                }
+            });
         }
         if (nestHost != null) {
             writeAttribute(out, "NestHost", attribute -> attribute.writeShort(constantPool.addClass(nestHost.className)));
@@ -366,6 +453,39 @@ public class ClassWriter {
             } else if (type.getTag() == VerificationType.TAG_UNINITIALIZED) {
                 out.writeShort(type.getOffset());
             }
+        }
+    }
+
+    /**
+     * The kinds of members that a method of a class file stands for.
+     */
+    public enum SourceNameKind {
+        /**
+         * The getter or the setter of a property.
+         */
+        ACCESSOR("a"),
+        /**
+         * The accessor of an index signature.
+         */
+        INDEX("i"),
+        /**
+         * A method.
+         */
+        METHOD("m");
+
+        private final String symbol;
+
+        SourceNameKind(String symbol) {
+            this.symbol = symbol;
+        }
+
+        /**
+         * Get the symbol of the kind in the names of a class.
+         *
+         * @return the symbol
+         */
+        public String getSymbol() {
+            return symbol;
         }
     }
 

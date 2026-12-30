@@ -356,6 +356,24 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testGenericSignaturesOfParents(JdkVersion jdkVersion) throws Exception {
+        Map<String, String> parents = Map.of(
+                "interface A<T> {} interface B<T> extends A<void> {}", "A<java.lang.Void>",
+                "interface A<T, U = string> {} interface B<T> extends A<T> {}", "A<T, java.lang.String>",
+                "interface A<T, U = Array<T>> {} interface B<T> extends A<T> {}", "A<T, java.util.List<T>>",
+                "interface A<T> {} interface B<T> extends A<A<T>> {}", "A<A<T>>",
+                "interface B<T> extends A<A<T>> {} interface A<T> {}", "A<A<T>>",
+                "interface A<T> {} class C<T> {} interface B<T> extends A<C<T>> {}", "A<C>",
+                "interface A<T> {} interface B extends A<string> {}", "A<java.lang.String>",
+                "interface A<T> {} interface B extends A<int[]> {}", "A<int[]>");
+        for (Map.Entry<String, String> entry : parents.entrySet()) {
+            Class<?> clazz = compile(jdkVersion, entry.getKey(), false).getClass("B");
+            Assertions.assertThat(clazz.getGenericInterfaces()[0]).as(entry.getKey()).hasToString(entry.getValue());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInterfaceCallsWithWideArguments(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {

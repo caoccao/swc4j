@@ -32,6 +32,22 @@ public final class ArrayStaticApiUtils {
     }
 
     /**
+     * Add the elements of a spread value to a list.
+     *
+     * @param target the list
+     * @param source the value
+     * @param types  the type of all elements, or the types of a tuple by position, null for elements that stay the same
+     */
+    public static void addElements(List<Object> target, Object source, Class<?>[] types) {
+        int index = 0;
+        for (Object element : new ArrayList<Object>(toList(source))) {
+            Class<?> type = types.length == 1 ? types[0] : index < types.length ? types[index] : null;
+            target.add(ObjectApiUtils.toElement(element, type));
+            index++;
+        }
+    }
+
+    /**
      * JavaScript-compatible Array.from() that creates an ArrayList from an array-like or iterable object.
      * <p>
      * Supports:
@@ -40,10 +56,11 @@ public final class ArrayStaticApiUtils {
      * - Iterable - copies all elements
      * - Java arrays - copies all elements
      *
-     * @param value the object to convert to an ArrayList
+     * @param object the object to convert to an ArrayList
      * @return ArrayList containing elements from the source, or empty list if null/unsupported
      */
-    public static ArrayList<Object> from(Object value) {
+    public static ArrayList<Object> from(Object object) {
+        Object value = ObjectApiUtils.toValue(object);
         ArrayList<Object> result = new ArrayList<>();
         if (value == null) {
             return result;
@@ -85,16 +102,30 @@ public final class ArrayStaticApiUtils {
     }
 
     /**
+     * JavaScript-compatible Array.from() with a declared type of the elements.
+     *
+     * @param object the object to convert to an ArrayList
+     * @param type   the type of the elements
+     * @return the new list
+     */
+    public static ArrayList<Object> from(Object object, Class<?> type) {
+        ArrayList<Object> result = from(object);
+        result.replaceAll(element -> ObjectApiUtils.toElement(element, type));
+        return result;
+    }
+
+    /**
      * JavaScript-compatible Array.isArray() that checks if an object is an array.
      * <p>
      * Returns true for:
      * - List instances (including ArrayList)
      * - Java native arrays (e.g., int[], Object[])
      *
-     * @param value the object to check
+     * @param object the object to check
      * @return true if the value is an array or List, false otherwise
      */
-    public static boolean isArray(Object value) {
+    public static boolean isArray(Object object) {
+        Object value = ObjectApiUtils.unwrap(object);
         if (value == null) {
             return false;
         }
@@ -107,21 +138,23 @@ public final class ArrayStaticApiUtils {
     /**
      * Copy a Java array to a list.
      *
-     * @param value the array, or another value
+     * @param object the array, or another value
      * @return the list, or the value itself if it is no array
      */
-    public static Object ofArray(Object value) {
+    public static Object ofArray(Object object) {
+        Object value = ObjectApiUtils.unwrap(object);
         return value != null && value.getClass().isArray() ? from(value) : value;
     }
 
     /**
      * Copy a list, or an array with other elements, to a Java array. Numbers are converted to the type of the elements.
      *
-     * @param value     the list, the array or another value
+     * @param object    the list, the array or another value
      * @param arrayType the type of the array
      * @return the array, or the value itself if it has the type already or if it has no elements
      */
-    public static Object toArray(Object value, Class<?> arrayType) {
+    public static Object toArray(Object object, Class<?> arrayType) {
+        Object value = ObjectApiUtils.unwrap(object);
         boolean isArray = value != null && value.getClass().isArray();
         if (arrayType.isInstance(value) || !isArray && !(value instanceof List<?>)) {
             return value;
@@ -148,20 +181,22 @@ public final class ArrayStaticApiUtils {
     /**
      * Get the elements of a value for a for-of loop.
      *
-     * @param value the value
+     * @param object the value
      * @return the value itself if it is iterable, otherwise its elements
      */
-    public static Iterable<?> toIterable(Object value) {
+    public static Iterable<?> toIterable(Object object) {
+        Object value = ObjectApiUtils.toValue(object);
         return value instanceof Iterable<?> iterable ? iterable : toList(value);
     }
 
     /**
      * Get the elements of a value for an array pattern.
      *
-     * @param value the value
+     * @param object the value
      * @return the value itself if it is a list, otherwise a list of its elements
      */
-    public static List<?> toList(Object value) {
+    public static List<?> toList(Object object) {
+        Object value = ObjectApiUtils.toValue(object);
         if (value instanceof List<?> list) {
             return list;
         }

@@ -71,6 +71,17 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
     }
 
     /**
+     * Check if a method changes the list.
+     */
+    private static boolean isChanging(String methodName) {
+        return isReturningReceiver(methodName) || switch (methodName) {
+            case ConstantJavaMethod.METHOD_POP, ConstantJavaMethod.METHOD_PUSH, ConstantJavaMethod.METHOD_SHIFT,
+                 ConstantJavaMethod.METHOD_SPLICE, ConstantJavaMethod.METHOD_UNSHIFT -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Check if a method changes the list and returns it.
      */
     private static boolean isReturningReceiver(String methodName) {
@@ -106,6 +117,11 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
     void generateCall(CodeBuilder code, ClassWriter classWriter, ApiCall call) throws Swc4jByteCodeCompilerException {
         List<Swc4jAstExprOrSpread> args = call.args();
         String methodName = call.methodName();
+        GenericTypeInfo listTypeInfo = compiler.getTypeResolver().inferGenericTypeInfo(call.receiver());
+        if (isChanging(methodName) && listTypeInfo != null && listTypeInfo.isReadonly()) {
+            throw getException(call.ast(), methodName + "() cannot change "
+                    + AstUtils.getSourceText(compiler, call.receiver()) + ", because it is read-only");
+        }
         String returnType = isReturningReceiver(methodName)
                 ? ConstantJavaType.LJAVA_UTIL_LIST : getReturnType(call.receiverType(), methodName);
         int usedCount = 0;

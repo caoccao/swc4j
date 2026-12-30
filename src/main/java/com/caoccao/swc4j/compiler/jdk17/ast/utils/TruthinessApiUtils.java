@@ -16,6 +16,8 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import java.math.BigInteger;
+
 /**
  * Decides at runtime if a value that is no boolean is true as a condition. The generated code calls it.
  */
@@ -36,12 +38,16 @@ public final class TruthinessApiUtils {
     /**
      * Check if an object is true as a condition.
      *
-     * @param value the object
-     * @return false for null, false, zero, NaN and an empty string
+     * @param object the object
+     * @return false for null, false, zero, NaN and an empty string, also as the value of a member of an enum
      */
-    public static boolean isTruthy(Object value) {
+    public static boolean isTruthy(Object object) {
+        Object value = ObjectApiUtils.toValue(object);
         if (value instanceof Boolean booleanValue) {
             return booleanValue;
+        }
+        if (value instanceof BigInteger number) {
+            return number.signum() != 0;
         }
         if (value instanceof Number number) {
             return isTruthy(number.doubleValue());

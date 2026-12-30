@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -33,6 +34,7 @@ import java.util.function.Predicate;
  */
 public final class TypeNarrowing {
     private final List<Map<List<Object>, NarrowedType>> scopes = new ArrayList<>();
+    private boolean isTrusting;
     private int version;
 
     /**
@@ -51,6 +53,29 @@ public final class TypeNarrowing {
     public void clear() {
         scopes.clear();
         version++;
+    }
+
+    /**
+     * Remember that references may have another value than the type guard has seen, because a function that is called or an
+     * assignment to another name of the same object can change them.
+     *
+     * @param filter tests a reference and its names
+     */
+    public void doubt(BiPredicate<List<Object>, List<String>> filter) {
+        Map<List<Object>, NarrowedType> doubtfulTypes = new HashMap<>();
+        Set<List<Object>> references = new HashSet<>();
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            scopes.get(i).forEach((reference, narrowedType) -> {
+                if (references.add(reference) && narrowedType.type != null && !narrowedType.isDoubtful
+                        && filter.test(reference, narrowedType.path)) {
+                    doubtfulTypes.put(reference, new NarrowedType(narrowedType.type, narrowedType.path, true));
+                }
+            });
+        }
+        if (!doubtfulTypes.isEmpty()) {
+            scopes.get(scopes.size() - 1).putAll(doubtfulTypes);
+            version++;
+        }
     }
 
     /**
@@ -103,19 +128,30 @@ public final class TypeNarrowing {
     }
 
     /**
+     * Get the type of a reference in the current part of the function and how certain it is.
+     *
+     * @param reference the reference
+     * @return the type or null if no type guard applies
+     */
+    public NarrowedType getNarrowedType(List<Object> reference) {
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            NarrowedType narrowedType = scopes.get(i).get(reference);
+            if (narrowedType != null) {
+                return narrowedType;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Get the type of a reference in the current part of the function.
      *
      * @param reference the reference
      * @return the type or null if no type guard applies
      */
     public GenericTypeInfo.ElementType getType(List<Object> reference) {
-        for (int i = scopes.size() - 1; i >= 0; i--) {
-            NarrowedType narrowedType = scopes.get(i).get(reference);
-            if (narrowedType != null) {
-                return narrowedType.type;
-            }
-        }
-        return null;
+        NarrowedType narrowedType = getNarrowedType(reference);
+        return narrowedType == null ? null : narrowedType.type;
     }
 
     /**
@@ -137,6 +173,15 @@ public final class TypeNarrowing {
     }
 
     /**
+     * Is a doubtful type used like a certain one.
+     *
+     * @return true : yes, false : no
+     */
+    public boolean isTrusting() {
+        return isTrusting;
+    }
+
+    /**
      * End the last parts of the function.
      *
      * @param depth the number of the parts that stay
@@ -152,11 +197,41 @@ public final class TypeNarrowing {
     }
 
     /**
+     * Use a doubtful type like a certain one, for example to find out what the source code expects.
+     *
+     * @param isTrusting true : yes, false : no
+     */
+    public void setTrusting(boolean isTrusting) {
+        this.isTrusting = isTrusting;
+        version++;
+    }
+
+    /**
+     * Set types in the current part of the function.
+     *
+     * @param types the types by reference
+     */
+    public void setTypes(Map<List<Object>, NarrowedType> types) {
+        scopes.get(scopes.size() - 1).putAll(types);
+        version++;
+    }
+
+    /**
      * The type that a type guard gives to a reference.
      *
-     * @param type the type or null for the declared type
-     * @param path the names of the variable and the members
+     * @param type       the type or null for the declared type
+     * @param path       the names of the variable and the members
+     * @param isDoubtful true if other code can have changed the value since the type guard
      */
-    public record NarrowedType(GenericTypeInfo.ElementType type, List<String> path) {
+    public record NarrowedType(GenericTypeInfo.ElementType type, List<String> path, boolean isDoubtful) {
+        /**
+         * Constructs a type that is certain.
+         *
+         * @param type the type or null for the declared type
+         * @param path the names of the variable and the members
+         */
+        public NarrowedType(GenericTypeInfo.ElementType type, List<String> path) {
+            this(type, path, false);
+        }
     }
 }

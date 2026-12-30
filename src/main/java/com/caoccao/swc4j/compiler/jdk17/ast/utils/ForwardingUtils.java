@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
@@ -28,6 +27,7 @@ import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -66,8 +66,16 @@ public final class ForwardingUtils {
         int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         List<String> targetTypes = ScoreUtils.parseParameterDescriptors(target.descriptor());
         int fixedCount = getFixedCount(compiler, paramTypes, target);
-        boolean isMasked = target.hasMaskedOverload()
-                && IntStream.range(0, fixedCount).anyMatch(i -> isUndefinedPossible(paramTypes.get(i), target, i));
+        // The instance of a function knows if the caller omits an argument whose parameter can also be null
+        boolean isOmissionPossible = target.isStatic() && !target.signature().nullableDefaults().isEmpty();
+        int omissionSlot = !isOmissionPossible ? -1 : localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        if (isOmissionPossible) {
+            generateOmittedArguments(code, classWriter);
+            code.istore(omissionSlot);
+        }
+        boolean isMasked = target.hasMaskedOverload() && IntStream.range(0, fixedCount).anyMatch(
+                i -> isUndefinedPossible(paramTypes.get(i), target, i)
+                        || isOmissionPossible && isNullableDefault(paramTypes.get(i), target, i));
         int[] maskSlots = new int[isMasked ? DefaultMaskUtils.getMaskCount(targetTypes.size()) : 0];
         for (int i = 0; i < maskSlots.length; i++) {
             maskSlots[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
@@ -76,10 +84,18 @@ public final class ForwardingUtils {
         }
         for (int i = 0; i < fixedCount; i++) {
             List<Integer> endBranches = List.of();
-            if (isUndefinedPossible(paramTypes.get(i), target, i)) {
+            boolean isNullable = isOmissionPossible && isNullableDefault(paramTypes.get(i), target, i);
+            if (isNullable || isUndefinedPossible(paramTypes.get(i), target, i)) {
                 code.aload(slots[i]);
-                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                List<Integer> presentBranches = new ArrayList<>(List.of(code.getCurrentOffset()));
                 code.ifnonnull(0);
+                if (isNullable) {
+                    code.iload(omissionSlot);
+                    CodeGeneratorUtils.loadInt(code, classWriter, 1 << i);
+                    code.iand();
+                    presentBranches.add(code.getCurrentOffset());
+                    code.ifeq(0);
+                }
                 if (isMasked) {
                     CallUtils.generateMaskBit(code, classWriter, maskSlots, i);
                     CodeGeneratorUtils.loadDefaultValue(code, targetTypes.get(i));
@@ -110,6 +126,19 @@ public final class ForwardingUtils {
         invocation.generate(isMasked ? CallUtils.generateDefaultMasks(
                 code, classWriter, target, new int[maskSlots.length], maskSlots) : target);
         generateReturn(compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
+    }
+
+    /**
+     * Push the bits of the arguments that the caller of the current function omits.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     */
+    public static void generateOmittedArguments(CodeBuilder code, ClassWriter classWriter) {
+        code.aload(0);
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils", "takeOmittedArguments",
+                "(Ljava/lang/Object;)I"));
     }
 
     /**
@@ -174,7 +203,8 @@ public final class ForwardingUtils {
         for (int i = 0; i < count; i++) {
             String targetType = i < fixedCount ? targetTypes.get(i)
                     : TypeConversionUtils.getArrayElementType(targetTypes.get(fixedCount));
-            if (!compiler.getMemberResolver().isConvertible(paramTypes.get(i), targetType)) {
+            if (!compiler.getMemberResolver().isConvertible(paramTypes.get(i), targetType)
+                    && !compiler.getInterfaceAdapterResolver().isStructurallyConvertible(paramTypes.get(i), targetType)) {
                 return false;
             }
         }
@@ -183,7 +213,16 @@ public final class ForwardingUtils {
         }
         return ConstantJavaType.ABBR_VOID.equals(target.returnType())
                 ? !TypeConversionUtils.isPrimitiveType(returnType)
-                : compiler.getMemberResolver().isConvertible(target.returnType(), returnType);
+                : compiler.getMemberResolver().isConvertible(target.returnType(), returnType)
+                || compiler.getInterfaceAdapterResolver().isStructurallyConvertible(target.returnType(), returnType);
+    }
+
+    /**
+     * Has a parameter a default value that does not replace null, so only an omitted argument selects it.
+     */
+    private static boolean isNullableDefault(String paramType, MethodInfo target, int index) {
+        return index < Integer.SIZE && target.signature().defaultParameters().contains(index)
+                && !TypeConversionUtils.isPrimitiveType(paramType) && !isUndefinedPossible(paramType, target, index);
     }
 
     /**

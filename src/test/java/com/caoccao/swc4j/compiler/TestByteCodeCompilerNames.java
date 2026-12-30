@@ -202,6 +202,94 @@ public class TestByteCodeCompilerNames extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMembersNamedLikeGeneratedOnes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  m(x: int = 5, y: int = 4) {
+                    return x + y;
+                  }
+                }
+                class D extends C {
+                  m$default(x: int, y: int, n: int) {
+                    return 9;
+                  }
+                }
+                function f() {
+                  let c: C = new D();
+                  return c.m(undefined, 6);
+                }""")).isEqualTo(11);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  m(x: int = 5) {
+                    return x;
+                  }
+                }
+                class D extends C {
+                  m$default(x: int, n: int) {
+                    return 9;
+                  }
+                }
+                function f() {
+                  let x: any = undefined;
+                  let c: C = new D();
+                  return c.m(x);
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  getAdaptedValue(): any;
+                }
+                class C {
+                  getAdaptedValue(): any {
+                    return 1;
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  return p.getAdaptedValue();
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  getIndexedMembers(): java.util.Map {
+                    return new java.util.HashMap();
+                  }
+                  [k: string]: any;
+                }
+                function f() {
+                  return new A().x;
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  [k: string]: any;
+                }
+                function f() {
+                  let a = new A();
+                  a.foo = 7;
+                  return "indexedMembers" in a;
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  [k: string]: any;
+                }
+                function f() {
+                  let a = new A();
+                  a.indexedMembers = 42;
+                  return a.indexedMembers;
+                }""")).isEqualTo(42);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  indexedMembers = 5;
+                  [k: string]: any;
+                }
+                function f() {
+                  let c = new C();
+                  c.getIndexedMembers = "x";
+                  c.foo = 1;
+                  return JSON.stringify(c) + c.indexedMembers + ("adaptedValue" in c);
+                }""")).isEqualTo("{\"indexedMembers\":5,\"getIndexedMembers\":\"x\",\"foo\":1}5false");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testModuleVariables(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 class A {

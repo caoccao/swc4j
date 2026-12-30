@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.utils.ClassResolver;
@@ -24,6 +25,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +72,7 @@ public final class JavaTypeInfo {
     private final Map<String, PropertyInfo> properties = new LinkedHashMap<>();
     private final Set<String> redeclaredFields = new HashSet<>();
     private final Set<String> hiddenNames = new HashSet<>();
+    private final Map<ISwc4jAst, String> jvmNames = new IdentityHashMap<>();
     private final JavaType type;
     private final List<Swc4jAstTsTypeParam> typeParams = new ArrayList<>();
     private boolean abstractClass;
@@ -261,6 +264,16 @@ public final class JavaTypeInfo {
      */
     public String getInternalName() {
         return internalName;
+    }
+
+    /**
+     * Get the name of a declared method in the class file.
+     *
+     * @param ast the declaration of the method
+     * @return the name or null if the class does not declare the method
+     */
+    public String getJvmName(ISwc4jAst ast) {
+        return jvmNames.get(ast);
     }
 
     /**
@@ -586,6 +599,16 @@ public final class JavaTypeInfo {
      */
     public void setIndexTypeInfo(GenericTypeInfo indexTypeInfo) {
         this.indexTypeInfo = indexTypeInfo;
+    }
+
+    /**
+     * Set the name of a declared method in the class file.
+     *
+     * @param ast     the declaration of the method
+     * @param jvmName the name
+     */
+    public void setJvmName(ISwc4jAst ast, String jvmName) {
+        jvmNames.put(ast, jvmName);
     }
 
     /**

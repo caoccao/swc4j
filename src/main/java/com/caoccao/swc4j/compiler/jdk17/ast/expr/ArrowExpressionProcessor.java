@@ -45,6 +45,7 @@ import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedFunctionalInterfaceRegistry.SamMethodInfo;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -61,6 +62,7 @@ import java.util.Map;
  * that implement a functional interface (e.g., java.util.function.IntUnaryOperator).
  */
 public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArrowExpr> {
+    private static final String FUNCTION_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils";
     private final BridgeMethodProcessor bridgeMethodProcessor;
     private ThisObject thisObject;
 
@@ -224,7 +226,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         CompilationContext context = compiler.getMemory().getCompilationContext();
         if (currentThisObject != null) {
             CompilationContext.LexicalClass outerClass =
-                    context.replaceLexicalClass(new CompilationContext.LexicalClass(currentThisObject.className, false));
+                    context.replaceLexicalClass(new CompilationContext.LexicalClass(currentThisObject.className,
+                            currentThisObject.genericTypeInfo, false));
             try {
                 generate(code, classWriter, arrowExpr, returnTypeInfo, selfReferenceVariable, currentThisObject);
             } finally {
@@ -267,7 +270,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     (currentClass == null ? "" : currentClass) + "$Lambda$");
             registerLambdaClass(lambdaClassName, typeInfo.interfaceName());
             generateLambdaClass(classWriter, lambdaClassName, arrowExpr, typeInfo, capturedVariables, narrowedTypes,
-                    isStatic, selfReference);
+                    isStatic, selfReference, currentThisObject != null);
             context.getFunctionClassNames().put(key, lambdaClassName);
         }
         generateInstantiation(code, classWriter, arrowExpr, lambdaClassName, capturedVariables, currentThisObject);
@@ -304,10 +307,13 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             List<CapturedVariable> capturedVariables,
             Map<CapturedVariable, GenericTypeInfo.ElementType> narrowedTypes,
             boolean isStatic,
-            CapturedVariable selfReference) throws Swc4jByteCodeCompilerException {
+            CapturedVariable selfReference,
+            boolean isMethod) throws Swc4jByteCodeCompilerException {
         ClassWriter classWriter = new ClassWriter(lambdaClassName, ConstantJavaType.JAVA_LANG_OBJECT);
         classWriter.addInterface(typeInfo.interfaceName());
-        classWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionValue");
+        boolean hasReceiver = isMethod && !capturedVariables.isEmpty() && "this".equals(capturedVariables.get(0).name());
+        classWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/"
+                + (hasReceiver ? "ReceiverFunction" : "FunctionValue"));
         // The body can use the private members of the class around it
         classWriter.joinNest(outerClassWriter);
         for (CapturedVariable captured : capturedVariables) {
@@ -317,6 +323,9 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 isStatic, selfReference);
         try {
             generateLambdaConstructor(classWriter, lambdaClassName, capturedVariables, arrowExpr);
+            if (hasReceiver) {
+                generateReceiverMethods(classWriter, lambdaClassName, capturedVariables, arrowExpr);
+            }
             bridgeMethodProcessor.generateOptionalMethods(classWriter, arrowExpr, typeInfo.interfaceName());
             compiler.getMemory().addByteCode(lambdaClassName, classWriter.toByteArray(), arrowExpr);
         } catch (IOException | IllegalStateException e) {
@@ -412,7 +421,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
      * @param classWriter    the class writer
      * @param arrowExpr      the function
      * @param returnTypeInfo the type of the function
-     * @param thisClassName  the internal name of the class of the object
+     * @param thisType       the type of the object
      * @param thisSlot       the slot of the variable that holds the object
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
@@ -421,10 +430,11 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             ClassWriter classWriter,
             Swc4jAstArrowExpr arrowExpr,
             ReturnTypeInfo returnTypeInfo,
-            String thisClassName,
+            GenericTypeInfo.ElementType thisType,
             int thisSlot) throws Swc4jByteCodeCompilerException {
         ThisObject outerThisObject = thisObject;
-        thisObject = new ThisObject(thisClassName, thisSlot);
+        thisObject = new ThisObject(TypeConversionUtils.descriptorToInternalName(thisType.type()),
+                thisType.genericTypeInfo(), thisSlot);
         try {
             generate(code, classWriter, arrowExpr, returnTypeInfo, null);
         } finally {
@@ -456,6 +466,15 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             }
             variableAnalyzer.analyzeParameter(params.get(i), type, variableSlots[i]);
         }
+        // Null is a value of some parameters, so only the caller knows that it omits the argument
+        int omissionSlot = -1;
+        if (params.stream().anyMatch(this::isNullableDefault)) {
+            omissionSlot = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+            code.aload(0);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    FUNCTION_API_UTILS, "takeOmittedArguments", "(Ljava/lang/Object;)I"));
+            code.istore(omissionSlot);
+        }
         for (int i = 0; i < params.size(); i++) {
             ISwc4jAstPat param = params.get(i);
             String slotType = slotTypes.get(i);
@@ -467,7 +486,17 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             boolean isConverted = variableSlots[i] != slots[i];
             List<Integer> missingBranches = List.of();
             List<Integer> endBranches = List.of();
-            if (canBeMissing) {
+            if (canBeMissing && isNullableDefault(param) && i < Integer.SIZE) {
+                code.aload(slots[i]);
+                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                code.ifnonnull(0);
+                code.iload(omissionSlot);
+                CodeGeneratorUtils.loadInt(code, classWriter, 1 << i);
+                code.iand();
+                missingBranches = List.of(code.getCurrentOffset());
+                code.ifne(0);
+                CodeGeneratorUtils.patchBranches(code, presentBranches);
+            } else if (canBeMissing) {
                 code.aload(slots[i]);
                 missingBranches = List.of(code.getCurrentOffset());
                 code.ifnull(0);
@@ -494,6 +523,70 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             MethodGenerationUtils.generateParameterNames(
                     compiler, code, classWriter, param, paramType, variableSlots[i]);
         }
+    }
+
+    /**
+     * Generate the methods that create the same function for another object, which has the members of the first object.
+     */
+    private void generateReceiverMethods(
+            ClassWriter classWriter,
+            String lambdaClassName,
+            List<CapturedVariable> capturedVariables,
+            Swc4jAstArrowExpr arrowExpr) throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        String thisType = capturedVariables.get(0).type();
+        String thisClassName = TypeConversionUtils.descriptorToInternalName(thisType);
+        String fieldName = JvmNameUtils.getInternalName("identity");
+        classWriter.addField(0x1002, fieldName, ConstantJavaType.LJAVA_LANG_OBJECT); // ACC_PRIVATE | ACC_SYNTHETIC
+        int fieldRef = cp.addFieldRef(lambdaClassName, fieldName, ConstantJavaType.LJAVA_LANG_OBJECT);
+        CodeBuilder identityCode = new CodeBuilder();
+        identityCode.aload(0);
+        identityCode.getfield(fieldRef);
+        List<Integer> copyBranches = List.of(identityCode.getCurrentOffset());
+        identityCode.ifnonnull(0);
+        identityCode.aload(0);
+        identityCode.areturn();
+        CodeGeneratorUtils.patchBranches(identityCode, copyBranches);
+        identityCode.aload(0);
+        identityCode.getfield(fieldRef);
+        identityCode.areturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, identityCode, 0x0001,
+                "swc4j$getFunctionIdentity", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, arrowExpr, null);
+        CodeBuilder code = new CodeBuilder();
+        if (!ClassHierarchyUtils.isInterface(compiler, thisClassName)) {
+            // The function uses the fields of the class, so it stays the one of the first object
+            code.aload(1);
+            code.instanceof_(cp.addClass(thisClassName));
+            List<Integer> instanceBranches = List.of(code.getCurrentOffset());
+            code.ifne(0);
+            code.aload(0);
+            code.areturn();
+            CodeGeneratorUtils.patchBranches(code, instanceBranches);
+        }
+        code.newInstance(cp.addClass(lambdaClassName));
+        code.dup();
+        for (CapturedVariable captured : capturedVariables) {
+            if ("this".equals(captured.name())) {
+                code.aload(1);
+                ValueConversionUtils.convert(
+                        compiler, code, classWriter, arrowExpr, ConstantJavaType.LJAVA_LANG_OBJECT, thisType);
+            } else {
+                code.aload(0);
+                code.getfield(cp.addFieldRef(lambdaClassName, captured.fieldName(), captured.type()));
+            }
+        }
+        code.invokespecial(cp.addMethodRef(
+                lambdaClassName, ConstantJavaMethod.METHOD_INIT, getConstructorDescriptor(capturedVariables)));
+        code.astore(2);
+        code.aload(2);
+        code.aload(0);
+        code.invokevirtual(cp.addMethodRef(
+                lambdaClassName, "swc4j$getFunctionIdentity", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT));
+        code.putfield(fieldRef);
+        code.aload(2);
+        code.areturn();
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, 0x0001, "swc4j$withReceiver",
+                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT, arrowExpr, null);
     }
 
     /**
@@ -563,7 +656,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             throws Swc4jByteCodeCompilerException {
         ArrowTypeInfo typeInfo = analyzeArrowType(arrowExpr, null);
         return new GenericTypeInfo.ElementType("L" + typeInfo.interfaceName() + ";",
-                GenericTypeInfo.ofFunction(typeInfo.paramTypes(), typeInfo.valueType()));
+                GenericTypeInfo.ofFunction(typeInfo.paramTypes(), typeInfo.valueType()).withRequiredParameterCount(
+                        compiler.getTypeResolver().getRequiredParameterCount(arrowExpr.getParams())));
     }
 
     /**
@@ -585,6 +679,15 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
     }
 
     /**
+     * Has a parameter a default value although null is one of its values.
+     */
+    private boolean isNullableDefault(ISwc4jAstPat pat) {
+        return pat instanceof Swc4jAstAssignPat assignPat
+                && compiler.getTypeResolver().getTypeAnn(assignPat.getLeft()).isPresent()
+                && compiler.getTypeResolver().isNullable(compiler.getTypeResolver().getTypeAnn(assignPat.getLeft()));
+    }
+
+    /**
      * Register a lambda class, so that its super types are known.
      */
     private void registerLambdaClass(String lambdaClassName, String interfaceName) {
@@ -602,7 +705,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
     /**
      * The object that {@code this} stands for in a method of an object literal.
      */
-    private record ThisObject(String className, int slot) {
+    private record ThisObject(String className, GenericTypeInfo genericTypeInfo, int slot) {
     }
 
     /**

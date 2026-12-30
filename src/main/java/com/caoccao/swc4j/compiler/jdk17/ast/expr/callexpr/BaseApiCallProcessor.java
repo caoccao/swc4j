@@ -164,7 +164,7 @@ abstract class BaseApiCallProcessor {
         if (isFunction(expr)) {
             throw getException(expr, "A function cannot be converted to a string argument");
         }
-        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+        String type = compiler.getExpressionProcessor().generateAnyValue(code, classWriter, expr);
         if (AstUtils.isStringLiteral(expr)) {
             return;
         }

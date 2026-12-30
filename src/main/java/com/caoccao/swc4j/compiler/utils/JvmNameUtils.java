@@ -23,18 +23,15 @@ import com.caoccao.swc4j.utils.StringUtils;
  */
 public final class JvmNameUtils {
     /**
-     * The start of the name of the field that holds the getter of an object literal.
-     */
-    public static final String GETTER_PREFIX = "get ";
-    /**
-     * The start of the name of the field that holds the setter of an object literal.
-     */
-    public static final String SETTER_PREFIX = "set ";
-    /**
      * The characters that a class file does not allow in the name of a method or a field, and the backslash.
      */
     private static final String FORBIDDEN_CHARACTERS = "/.;[<>\\";
     private static final String REPLACEMENT_CHARACTERS = "|,?{^_-";
+    /**
+     * The start of the names of the methods that the runtime of the compiler calls. No member of the program has such a
+     * name in the class file.
+     */
+    private static final String SUPPORT_PREFIX = "swc4j$";
 
     private JvmNameUtils() {
     }
@@ -48,6 +45,9 @@ public final class JvmNameUtils {
     public static String decode(String name) {
         if ("\\=".equals(name)) {
             return "";
+        }
+        if (name.startsWith("\\" + SUPPORT_PREFIX)) {
+            return decode(name.substring(1));
         }
         StringBuilder decodedName = new StringBuilder(name.length());
         for (int i = 0; i < name.length(); i++) {
@@ -71,6 +71,9 @@ public final class JvmNameUtils {
             return "\\=";
         }
         StringBuilder encodedName = new StringBuilder(name.length());
+        if (name.startsWith(SUPPORT_PREFIX)) {
+            encodedName.append('\\');
+        }
         for (int i = 0; i < name.length(); i++) {
             int index = FORBIDDEN_CHARACTERS.indexOf(name.charAt(i));
             if (index < 0) {
@@ -83,14 +86,36 @@ public final class JvmNameUtils {
     }
 
     /**
+     * Get the name of the field of an object literal that holds the function of an accessor.
+     *
+     * @param name     the name of the property
+     * @param isGetter true for the getter
+     * @return the name in the class file
+     */
+    public static String getAccessorFieldName(String name, boolean isGetter) {
+        return getAccessorFieldPrefix(isGetter) + encode(name);
+    }
+
+    /**
+     * Get the start of the names of the fields that hold the functions of accessors.
+     *
+     * @param isGetter true for the getters
+     * @return the start of the names in the class file
+     */
+    public static String getAccessorFieldPrefix(boolean isGetter) {
+        return getInternalName(isGetter ? "get " : "set ");
+    }
+
+    /**
      * Get the name of an accessor if another member has its usual name.
      *
      * @param name     the name of the property
      * @param isGetter true for the method that reads the property
+     * @param count    the number of the characters that make the name different
      * @return the name in the class file
      */
-    public static String getDistinctAccessorName(String name, boolean isGetter) {
-        return (isGetter ? "get$" : "set$") + encode(name);
+    public static String getDistinctAccessorName(String name, boolean isGetter, int count) {
+        return (isGetter ? "get" : "set") + "$".repeat(count) + encode(name);
     }
 
     /**
@@ -105,6 +130,17 @@ public final class JvmNameUtils {
             return encode(name);
         }
         return (isBoolean ? "is" : "get") + encode(StringUtils.capitalize(name));
+    }
+
+    /**
+     * Get the name of a member that the compiler adds and that only the compiler uses. No member of the program and no
+     * identifier of Java has such a name.
+     *
+     * @param name the name
+     * @return the name in the class file
+     */
+    public static String getInternalName(String name) {
+        return "\\" + name;
     }
 
     /**

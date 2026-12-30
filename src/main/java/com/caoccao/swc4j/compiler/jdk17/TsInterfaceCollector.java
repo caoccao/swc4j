@@ -27,6 +27,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.FunctionApiUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
@@ -36,7 +37,6 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +47,7 @@ import java.util.Set;
  * Collects the members of the interfaces of the program. A property becomes a getter and a setter.
  */
 public final class TsInterfaceCollector {
+    private final AccessorNameResolver accessorNameResolver;
     private final ByteCodeCompiler compiler;
 
     /**
@@ -56,6 +57,7 @@ public final class TsInterfaceCollector {
      */
     public TsInterfaceCollector(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+        accessorNameResolver = new AccessorNameResolver(compiler);
     }
 
     /**
@@ -118,10 +120,17 @@ public final class TsInterfaceCollector {
                         declaration.getQualifiedName(interfaceDecl.getId().getSym()).replace('.', '/')));
             }
         }
+        // The declaration of a parent can follow
+        typeInfos.forEach((interfaceDecl, typeInfo) -> interfaceDecl.getTypeParams().ifPresent(
+                typeParams -> typeInfo.getTypeParams().addAll(typeParams.getParams())));
         for (DeclarationCollector.Declaration declaration : declarations) {
             if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl interfaceDecl && typeInfos.containsKey(interfaceDecl)) {
                 collectInterface(declaration, interfaceDecl, typeInfos.get(interfaceDecl), this::processParents);
             }
+        }
+        accessorNameResolver.clear();
+        for (Swc4jAstTsInterfaceDecl interfaceDecl : typeInfos.keySet()) {
+            accessorNameResolver.addInterface(interfaceDecl);
         }
         // The other steps follow the parents
         for (Map.Entry<Swc4jAstTsInterfaceDecl, JavaTypeInfo> entry : typeInfos.entrySet()) {
@@ -214,20 +223,6 @@ public final class TsInterfaceCollector {
                 compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
     }
 
-    /**
-     * Get the names of the methods of an interface with a number of parameters in the class file.
-     */
-    private Set<String> getMethodNames(Swc4jAstTsInterfaceDecl interfaceDecl, int parameterCount)
-            throws Swc4jByteCodeCompilerException {
-        Set<String> names = new HashSet<>();
-        for (ISwc4jAstTsTypeElement element : interfaceDecl.getBody().getBody()) {
-            if (element instanceof Swc4jAstTsMethodSignature method && method.getParams().size() == parameterCount) {
-                names.add(JvmNameUtils.encode(getPropertyName(method.getKey())));
-            }
-        }
-        return names;
-    }
-
     private String getPropertyName(ISwc4jAstExpr key) throws Swc4jByteCodeCompilerException {
         String name = key instanceof Swc4jAstIdent ident ? ident.getSym()
                 : key instanceof ISwc4jAstPropName propName ? AstUtils.extractPropertyName(propName) : null;
@@ -242,18 +237,16 @@ public final class TsInterfaceCollector {
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
         // An optional property can be undefined
-        return isOptional ? new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo()) : type;
+        return isOptional ? compiler.getTypeResolver().toOptionalType(type) : type;
     }
 
     private void processGetter(
             String name,
             Optional<Swc4jAstTsTypeAnn> typeAnn,
             boolean isOptional,
-            JavaTypeInfo typeInfo,
-            Swc4jAstTsInterfaceDecl interfaceDecl) throws Swc4jByteCodeCompilerException {
+            JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
         MethodInfo getter = ofGetter(name, mapType(typeAnn, isOptional), true, MemberAccess.PUBLIC);
-        getter = getter.withName(AccessorNameResolver.getName(
-                typeInfo, name, getter.methodName(), true, getMethodNames(interfaceDecl, 0)));
+        getter = getter.withName(accessorNameResolver.getName(typeInfo, name, getter.methodName(), true));
         addMethod(typeInfo, getter.methodName(), getter, isOptional);
         typeInfo.addProperty(name, new PropertyInfo(getter, null));
     }
@@ -283,21 +276,22 @@ public final class TsInterfaceCollector {
         for (ISwc4jAstTsTypeElement element : interfaceDecl.getBody().getBody()) {
             if (element instanceof Swc4jAstTsPropertySignature property) {
                 String name = getPropertyName(property.getKey());
-                processGetter(name, property.getTypeAnn(), property.isOptional(), typeInfo, interfaceDecl);
+                processGetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
                 if (!property.isReadonly()) {
-                    processSetter(name, property.getTypeAnn(), property.isOptional(), typeInfo, interfaceDecl);
+                    processSetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
                 }
             } else if (element instanceof Swc4jAstTsMethodSignature method) {
                 processSignature(getPropertyName(method.getKey()), method.getTypeParams(), method.getParams(),
                         method.getTypeAnn(), ConstantJavaType.ABBR_VOID, method.isOptional(), typeInfo);
             } else if (element instanceof Swc4jAstTsGetterSignature getter) {
-                processGetter(getPropertyName(getter.getKey()), getter.getTypeAnn(), false, typeInfo, interfaceDecl);
+                processGetter(getPropertyName(getter.getKey()), getter.getTypeAnn(), false, typeInfo);
             } else if (element instanceof Swc4jAstTsSetterSignature setter) {
                 processSetter(getPropertyName(setter.getKey()), compiler.getTypeResolver().getTypeAnn(
-                        (ISwc4jAstPat) setter.getParam()), false, typeInfo, interfaceDecl);
+                        (ISwc4jAstPat) setter.getParam()), false, typeInfo);
             } else if (element instanceof Swc4jAstTsIndexSignature indexSignature) {
                 processIndexSignature(indexSignature, typeInfo);
             } else if (element instanceof Swc4jAstTsCallSignatureDecl callSignature) {
+                typeInfo.setFunction(true);
                 processSignature("call", callSignature.getTypeParams(), callSignature.getParams(),
                         callSignature.getTypeAnn(), ConstantJavaType.ABBR_VOID, false, typeInfo);
             } else if (element instanceof Swc4jAstTsConstructSignatureDecl constructSignature) {
@@ -309,7 +303,6 @@ public final class TsInterfaceCollector {
 
     private void processParents(Swc4jAstTsInterfaceDecl interfaceDecl, JavaTypeInfo typeInfo)
             throws Swc4jByteCodeCompilerException {
-        interfaceDecl.getTypeParams().ifPresent(typeParams -> typeInfo.getTypeParams().addAll(typeParams.getParams()));
         for (Swc4jAstTsExprWithTypeArgs extendsExpr : interfaceDecl.getExtends()) {
             String qualifiedName = AstUtils.extractQualifiedName(extendsExpr.getExpr());
             JavaTypeInfo parentTypeInfo = compiler.getTypeResolver().resolveClass(extendsExpr, qualifiedName);
@@ -317,9 +310,7 @@ public final class TsInterfaceCollector {
                 throw getException(extendsExpr, "Interface " + typeInfo.getAlias() + " cannot extend "
                         + parentTypeInfo.getAlias() + ", because it is not an interface");
             }
-            typeInfo.addParentTypeInfo(parentTypeInfo);
-            typeInfo.setParentTypeArguments(parentTypeInfo.getInternalName(),
-                    compiler.getTypeResolver().toTypeArguments(extendsExpr.getTypeArgs()));
+            HeritageUtils.addInterface(compiler, typeInfo, extendsExpr, parentTypeInfo);
         }
     }
 
@@ -327,11 +318,9 @@ public final class TsInterfaceCollector {
             String name,
             Optional<Swc4jAstTsTypeAnn> typeAnn,
             boolean isOptional,
-            JavaTypeInfo typeInfo,
-            Swc4jAstTsInterfaceDecl interfaceDecl) throws Swc4jByteCodeCompilerException {
+            JavaTypeInfo typeInfo) throws Swc4jByteCodeCompilerException {
         MethodInfo setter = ofSetter(name, mapType(typeAnn, isOptional), true, MemberAccess.PUBLIC);
-        setter = setter.withName(AccessorNameResolver.getName(
-                typeInfo, name, setter.methodName(), false, getMethodNames(interfaceDecl, 1)));
+        setter = setter.withName(accessorNameResolver.getName(typeInfo, name, setter.methodName(), false));
         addMethod(typeInfo, setter.methodName(), setter, isOptional);
         typeInfo.addProperty(name, new PropertyInfo(null, setter));
     }
@@ -357,9 +346,7 @@ public final class TsInterfaceCollector {
             boolean isReturningThis = typeAnn.isPresent() && typeAnn.get().getTypeAnn() instanceof Swc4jAstTsThisType;
             List<ISwc4jAstPat> pats = params.stream().map(ISwc4jAstPat.class::cast).toList();
             String encodedName = JvmNameUtils.encode(name);
-            // An accessor of a parent can have the name already
-            String jvmName = typeInfo.getParentTypeInfos().stream().anyMatch(parentTypeInfo ->
-                    AccessorNameResolver.isAccessorName(parentTypeInfo, encodedName, pats.size()))
+            String jvmName = AccessorNameResolver.isFinalMethod(compiler, encodedName, pats)
                     ? encodedName + "$" : encodedName;
             for (MethodInfo methodInfo : MethodSignatureUtils.getSignatures(compiler, jvmName, pats,
                     returnTypeInfo, false, true, MemberAccess.PUBLIC, isReturningThis, typeParams, typeAnn)) {

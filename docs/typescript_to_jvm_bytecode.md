@@ -42,7 +42,7 @@ This feature provides a compiler that:
 **Functions:**
 - Standalone functions (compiled to static methods in a default `$` class), which other functions and classes can call by name
 - Method parameters with type annotations
-- Default and optional parameters (compiled to method overloads). A default value can use the parameters before it, and `undefined` selects it, also if a variable is only `undefined` at runtime. A parameter with a default value can precede required ones. A declared overload wins over a compiled one
+- Default and optional parameters (compiled to method overloads). A default value can use the parameters before it, and `undefined` selects it, also if a variable is only `undefined` at runtime, and in calls of functions in variables. `null` only selects it if the type of the parameter does not contain `null`. A parameter with a default value can precede required ones. A declared overload wins over a compiled one
 - Rest parameters, which are lists unless they are declared as a Java array such as `...a: int[]`, and destructured parameters
 - Overloads are selected as in Java: conversions without boxing first, then with boxing, then rest parameters. If the type of an argument is only known at runtime and several overloads fit, the call is an error and needs a cast
 - Variables and constants at the top level or in a namespace (compiled to static fields of the class `$`)
@@ -53,27 +53,27 @@ This feature provides a compiler that:
 
 **Type System:**
 - Type inference for variables and expressions, including the members of objects, the elements of lists and the results of functions
-- Type guards: `instanceof`, `typeof`, `in`, `Array.isArray()`, the comparison with a literal member of a union, a member that is `true` or `false`, functions with the result `x is T` or `asserts x is T`, and their combinations. They work in `if`, `switch`, conditional expressions and loops, after a branch that ends with `return`, `throw` or the call of a function with the result `never`, and in a constant such as `const isText = typeof x === "string"`. A variable has the narrowed type until it is assigned
+- Type guards: `instanceof`, `typeof`, `in`, `Array.isArray()`, the comparison with a literal member of a union, a member that is `true` or `false`, functions with the result `x is T` or `asserts x is T`, and their combinations. They work in `if`, `switch`, conditional expressions and loops, after a branch that ends with `return`, `throw` or the call of a function with the result `never`, and in a constant such as `const isText = typeof x === "string"`, also if another constant has its value. A variable has the narrowed type until it is assigned. If a function that is called in between or another name of the same object can have changed a value, operators, conditions and conversions to the declared type use the value that it has at runtime
 - Union and intersection types. A method that all types of a union have can be called. `T | null` and `T | undefined` have the type `T`, or its wrapper type for a primitive. The object type in `string & { __brand: "id" }` is only a mark
 - Explicit type annotations with Java types
 - Primitive types and wrapper types (boxing/unboxing)
 - Type aliases (`type MyInt = int`, also for arrays, functions and with type parameters, or via `typeAliasMap`)
 - `keyof T`, `T[K]`, `typeof x` and members of an enum as types
 - Import Java types with `import { ArrayList } from 'java.util'` or `import { ArrayList as List } from 'java.util'`. Default imports and `import *` are not supported
-- `as` type assertions, `as const` and `satisfies`, which checks a literal and gives types to its elements and parameters
+- `as` type assertions, `as const`, whose lists and objects cannot be changed, and `satisfies`, which checks a value and gives types to the elements and the parameters of a literal. In a union, the type that fits the literal decides
 
 **Control Flow:**
 - `if` / `else if` / `else`
 - `while` and `do-while` loops
 - `for` loops (C-style, `for-in`, `for-of`). `for-of` accepts every `Iterable`, maps, arrays and strings
-- `switch` statements with numbers, strings, booleans, enum members and the constants of Java enums. All clauses share one scope. If the clauses cover all members of an enum or a union and leave the function, no `return` is necessary after them
+- `switch` statements with numbers, strings, booleans, enum members, `null` and the constants of Java enums, also with labels of several types and with constants as labels. All clauses share one scope. If the clauses cover all members of an enum or a union, including `null` if the type contains it, and leave the function, no `return` is necessary after them
 - `try` / `catch` / `finally`. The type of a `catch` clause is a `Throwable`, `any` or `unknown`
 - `break` and `continue`, also with several labels
 - `throw`
 
 **Expressions:**
 - Arithmetic operators (`+`, `-`, `*`, `/`, `%`, `**`)
-- Comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`, `===`, `!==`)
+- Comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`, `===`, `!==`). Objects, lists and maps are only equal to themselves, as in JavaScript, and so they are for `indexOf()`, `includes()` and `switch`. `5n === 5` is `false`, but `5n == 5` is `true`
 - Logical operators (`&&`, `||`, `!`, `??`)
 - Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`). A `number` is converted to an integer of 32 bits, and the result is a `number`. `int` and `long` have the rules of Java
 - Unary operators (`-`, `+`, `!`, `~`, `++`, `--`)
@@ -85,29 +85,31 @@ This feature provides a compiler that:
 - Optional chaining (`?.`)
 - `new` expressions with qualified names
 - Member expressions and method calls
-- `delete` for the entries of objects, maps and lists. The fields of a class and the properties of an interface cannot be deleted
+- `delete` for the entries of objects, maps and lists. The fields of a class and the properties of an interface cannot be deleted. If the type of the object is not known, this throws a `TypeError`
 
 **Literals:**
-- Numbers (`int`, `long`, `float`, `double`)
+- Numbers (`int`, `long`, `float`, `double`). A literal with a decimal point or an exponent is a `double`, e.g. `5.0` and `1e3`
 - Strings (basic, escape sequences, character literals)
 - Booleans (`true`, `false`)
 - `null`
-- BigInt (compiled to `BigInteger`, also the type `bigint`)
+- BigInt (compiled to `BigInteger`, also the type `bigint`). A shift or a power whose result has more than 2^30 bits throws a `RangeError`
 - `undefined`, which is `null`, `NaN` and `Infinity`
 - Regular expressions, which are translated to Java patterns with the meaning that they have in JavaScript. Constructs without a Java equivalent are errors
 - Arrays
-- Objects, which are maps, or instances of an interface of the program if this is the declared type. An object literal for an interface can have methods, accessors and spreads, and `this` is the object
+- Objects, which are maps, or instances of an interface of the program if this is the declared type. An object literal for an interface can have methods, accessors and spreads, and `this` is the object. If the object is spread, the methods of the new object use the new one
 - Template literals
 
 **TypeScript-Specific:**
 - TypeScript interfaces compiled to Java interfaces
-- Interface property declarations generate abstract getter/setter methods. A public field with the name of the property or an accessor implements them, and `p.x` calls them
+- Interface property declarations generate abstract getter/setter methods. A public field with the name of the property or an accessor implements them, and `p.x` calls them. An assignment to a property that is a `readonly` field or only has a getter in the class throws a `TypeError`
+- The call of an optional method that an object does not have throws a `TypeError`. `o.m?.()` is `undefined`
 - Interface extends (single and multiple)
 - Optional properties of a primitive type, whose accessors have the wrapper type, because the value can be `undefined`, e.g. `x?: int` becomes `Integer getX()`. An optional property that an object does not have can be assigned later
-- An accessor whose name is taken, e.g. for the properties `x` and `X`, or for `x` next to the method `getX()`, gets the name `get$X()` or `set$X()`
-- An interface that only requires `length` accepts strings, lists and arrays
+- An accessor whose name is taken, e.g. for the property `X` next to `x`, or for `x` next to the method `getX()`, gets the name `get$X()` or `get$x()`, and the next free one with more `$` if this one is taken as well. A property has the same name in all interfaces of a program and in the classes that extend each other. If a class has a method with the name of an accessor that it inherits from an interface, the method gets the name `getX$()`
+- The final methods of `java.lang.Object` cannot be overridden, so a method `notify()` or `notifyAll()` gets the name `notify$()` or `notifyAll$()`, and the property `class` the accessor `get$class()`
+- An interface that only requires a numeric `length` accepts strings, lists and arrays
 - Interfaces with an index signature
-- TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`. The values are strings or fit into an `int`. In expressions, in text, in JSON and as keys, a member is used as its value, and the members of a string enum have the methods of strings. A number that is assigned to an enum becomes the member with this value. If there is none, this throws a `RangeError`
+- TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`. The values are strings or fit into an `int`. In expressions, conditions, `typeof`, text, JSON and as keys, a member is used as its value, so members with the same value are equal, and `0` and `""` are false. The members of a string enum have the methods and the characters of strings, e.g. in a `for-of` loop. A number that is assigned to an enum becomes the member with this value. If there is none, this throws a `RangeError`
 - `using` declarations (resource management)
 - Destructuring patterns (array, object, rest)
 
@@ -120,9 +122,10 @@ This feature provides a compiler that:
 - No conditional types and no utility types such as `Partial<T>` and `Pick<T, K>`. The members of a mapped type are not known
 - Statements outside of functions and classes are not supported, except declarations
 - A method of a value whose type is not known can only be called after a cast. Its members can be read and written. A member that an instance does not have is `undefined`, but it cannot be created unless the class has an index signature
-- An integer literal is an `int`, also for a variable without a declared type. `5 / 2` is `2`, and `h >>> 0` does not change an `int`. Declare the type `number` to calculate as in JavaScript
+- An integer literal is an `int`, also for a variable without a declared type. `5 / 2` is `2`, but `5.0 / 2` is `2.5`, and `h >>> 0` does not change an `int`. Declare the type `number` to calculate as in JavaScript
 - A combination of flags such as `E.A | E.B` is no member of an enum. Declare the variable as `number` or `int`
-- `null` and `undefined` are the same value. `typeof` returns `"object"` for it, but `typeof x === "undefined"` is true
+- `null` and `undefined` are the same value. `typeof` returns `"object"` for it, but `typeof x === "undefined"` is true. A method that is called through an interface cannot tell an argument `undefined` in front of another argument from `null` if the type of the parameter contains `null`
+- A variable or a function without a declared type has the narrowed type of its value. If other code has changed the value to another type since the type guard, this throws a `ClassCastException`. Declare the type of the variable or the result
 - The list of a `for-of` loop cannot change during the loop, which throws a `ConcurrentModificationException`
 - No getters, setters and methods in object literals without an interface type
 - No methods of `RegExp` such as `test()`, and no regular expressions in `replace()` and `split()`. Use the methods of `java.util.regex.Pattern`
@@ -342,7 +345,7 @@ Specialized processors for each AST node type:
 
 **Type Inference:**
 - Integer literals → `int`, or `long` if they need it
-- Decimal literals → `double`
+- Decimal literals, also `5.0` and `1e3` → `double`
 - String literals → `String`
 - Boolean literals → `boolean`
 - `null` → the type of the surroundings, or `Object` for a variable or a return value
@@ -366,18 +369,18 @@ Specialized processors for each AST node type:
 - Elements of `Array<T>`, tuples and `Record<K, V>` are converted to the declared type when they are stored, e.g. `const r: Record<string, number> = {a: 1}` contains the `double` `1.0`
 - Values whose type is not known have the type `Object`. The compiler converts them where a type is known, e.g. `let x: int = a[0]`, and calculates with their types at runtime, e.g. in `a[0] += 2`. Their members are the entries of a map, the elements of a list, or public fields and accessors
 - A list that is assigned to a Java array such as `int[]` is copied, and a Java array that is assigned to a list as well
-- An object that has the members of an interface of the program can be used as this interface, although its class does not implement it. The generated adapter changes the object itself, and it is equal to it. If a member is missing, this is an error at compile time for a class, and the value `undefined` for a map. A cast back to the class gives the object itself
+- An object that has the members of an interface of the program can be used as this interface, although its class does not implement it. The generated adapter changes the object itself, and it is equal to it. The arguments and the results of its methods are adapted, too, a method can have fewer parameters than the one of the interface, and the arguments select an overload at runtime. If a member is missing or no method fits, this is an error at compile time for a class, and the value `undefined` for a map. A cast back to the class gives the object itself, and a cast to another interface checks the object at runtime
 - String concatenation via `StringBuilder`
 
 **Text:** Template literals, `+`, `join()` and `toString()` write values as JavaScript does. A `double` without a fraction has no `.0`, the elements of a list are joined with commas, and an object literal is `[object Object]`. Other Java objects have the text of `toString()`.
 
 **Conditions:** `if`, loops, `!`, `&&`, `||` and `? :` follow JavaScript. `null`, `0`, `NaN`, `""` and `false` are false, also as wrapper types.
 
-**Objects:** An object literal without an interface type is a `LinkedHashMap`. Its keys are strings, and `Record<number, V>` has numbers as keys, which `o[1]` and `o["1"]` both find. `for-in` and `JSON.stringify()` write integer keys first, as in JavaScript. Spreads, `for-in` and `JSON.stringify()` use the public fields of an instance, but no accessors and no methods. `JSON.stringify()` calls `toJSON()` if the class has it. An optional property that is not in the object literal and has no value does not exist for them and for `in`. The fields of a class always exist, so `undefined` is written as `null`.
+**Objects:** An object literal without an interface type is a `LinkedHashMap`. Its keys are strings, and `Record<number, V>` has numbers as keys, which `o[1]` and `o["1"]` both find. `for-in` and `JSON.stringify()` write integer keys first, as in JavaScript. Spreads, `for-in` and `JSON.stringify()` use the public fields of an instance, but no accessors and no methods. A spread reads each member once and in the order of the object, a later member replaces an earlier one, and the new object has all members of the other one, also if its interface does not declare them. `JSON.stringify()` calls `toJSON(key)` if the object has this method, before the replacer gets the value. A list as the replacer selects the members and their order. Members are read as soon as they are written, and the ones that are left out are not read. An optional property that is not in the object literal and has no value does not exist for them and for `in`. The fields of a class always exist, so `undefined` is written as `null`.
 
 **Errors:** `new Error("m")` creates a `JsError`, whose `name` and `message` can be assigned. Exceptions of the JVM are errors, too: `e instanceof Error` is true for them, a `NullPointerException` and a `ClassCastException` are a `TypeError`, and an `ArithmeticException` is a `RangeError`. `JSON.parse()` throws a `SyntaxError`.
 
-**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. The size of a Java array such as `int[]` is fixed.
+**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. A `length` that is negative or no integer throws a `RangeError`. `in` finds the indexes, `length` and the methods of a list, and `l["1"]` is an element, but `l["01"]` is not. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. The size of a Java array such as `int[]` is fixed.
 
 ## Testing
 
@@ -415,10 +418,12 @@ If you get a compilation exception:
 - **"is ambiguous"**: Cast the argument to the type of the overload
 - **"is used before it has a value"**: Initialize the variable on every path
 - **"does not fit the type"**: Use a larger type, or a cast with `as` if the value may change
+- **"is not one of the values"**: A constant is assigned to a type such as `0 | 1` or `"a" | "b"` that does not contain it
+- **"type arguments, but got"**: An interface or a class is extended with too few or too many type arguments
 - **"is not accessible here"**: A private or protected member of another class is used
 - **"Duplicate declaration"**: Two classes, interfaces, enums, variables or parameters of a scope have the same name
 - **"cannot be converted to"**: Use a cast with `as`, or a variable of a fitting type
-- **"does not satisfy the type"**: The literal in front of `satisfies` does not have the members or the values of the type
+- **"does not satisfy the type"**: The value in front of `satisfies` does not have the members, the elements or the values of the type
 - **"cannot follow an optional parameter"**: Move the required parameter to the front, or give the optional one a default value
 - **"it is not mutable"**: A `const` variable is assigned
 - **"but the limit is"**: Split the method or the program. The class file format allows 65,535 bytes of code and 255 parameter slots per method, and 65,535 constant pool entries per class

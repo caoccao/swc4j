@@ -66,6 +66,10 @@ public class CompilationContext {
      */
     private String lexicalClassInternalName;
     /**
+     * The type arguments of the class that this belongs to or null.
+     */
+    private GenericTypeInfo lexicalClassTypeInfo;
+    /**
      * True if the function returns undefined, but its interface wants an object.
      */
     private boolean returningUndefined;
@@ -129,6 +133,7 @@ public class CompilationContext {
     public void enterClass(String internalName, boolean isStatic) {
         classStack.push(internalName);
         lexicalClassInternalName = internalName;
+        lexicalClassTypeInfo = null;
         staticContext = isStatic;
         expressionTypes.clear();
     }
@@ -143,6 +148,7 @@ public class CompilationContext {
     public void enterNestedFunction(CompilationContext outerContext, String internalName, boolean staticContext) {
         classStack.push(internalName);
         lexicalClassInternalName = outerContext.getLexicalClassInternalName();
+        lexicalClassTypeInfo = outerContext.lexicalClassTypeInfo;
         typeParameterScopes.addAll(outerContext.typeParameterScopes);
         this.staticContext = staticContext;
     }
@@ -302,6 +308,15 @@ public class CompilationContext {
      */
     public String getLexicalClassInternalName() {
         return lexicalClassInternalName != null ? lexicalClassInternalName : getCurrentClassInternalName();
+    }
+
+    /**
+     * Get the type arguments of the class that {@code this} belongs to.
+     *
+     * @return the type information or null if there are no type arguments
+     */
+    public GenericTypeInfo getLexicalClassTypeInfo() {
+        return lexicalClassTypeInfo;
     }
 
     /**
@@ -591,8 +606,9 @@ public class CompilationContext {
      * @return the class before
      */
     public LexicalClass replaceLexicalClass(LexicalClass lexicalClass) {
-        LexicalClass outerClass = new LexicalClass(lexicalClassInternalName, staticContext);
+        LexicalClass outerClass = new LexicalClass(lexicalClassInternalName, lexicalClassTypeInfo, staticContext);
         lexicalClassInternalName = lexicalClass.internalName;
+        lexicalClassTypeInfo = lexicalClass.genericTypeInfo;
         staticContext = lexicalClass.isStatic;
         expressionTypes.clear();
         return outerClass;
@@ -621,6 +637,7 @@ public class CompilationContext {
         sharedDeclarations.clear();
         earlyDeclarations.clear();
         lexicalClassInternalName = null;
+        lexicalClassTypeInfo = null;
         returningUndefined = false;
         staticContext = isStatic;
         // Note: classStack and typeParameterScopes are NOT cleared - class context persists across method resets
@@ -713,10 +730,11 @@ public class CompilationContext {
     /**
      * The class that {@code this} belongs to.
      *
-     * @param internalName the internal name of the class or null for the current class
-     * @param isStatic     true if {@code this} is the class itself
+     * @param internalName    the internal name of the class or null for the current class
+     * @param genericTypeInfo the type arguments of the class or null
+     * @param isStatic        true if {@code this} is the class itself
      */
-    public record LexicalClass(String internalName, boolean isStatic) {
+    public record LexicalClass(String internalName, GenericTypeInfo genericTypeInfo, boolean isStatic) {
     }
 
     /**

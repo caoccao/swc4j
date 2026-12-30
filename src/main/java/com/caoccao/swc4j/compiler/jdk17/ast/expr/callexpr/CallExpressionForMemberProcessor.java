@@ -17,9 +17,22 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
+import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstSuperPropExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTaggedTpl;
+import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstUpdateExpr;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstMemberProp;
@@ -80,6 +93,36 @@ public final class CallExpressionForMemberProcessor {
         arrayListProcessor = new CallExpressionForArrayListProcessor(compiler);
         arrayProcessor = new CallExpressionForArrayProcessor(compiler);
         stringProcessor = new CallExpressionForStringProcessor(compiler);
+    }
+
+    /**
+     * Get the index of the first literal whose evaluation has to stay in order with the arguments after it.
+     *
+     * @return the index, which is the number of the arguments if there is no such literal
+     */
+    private static int getDependentLiteralIndex(List<Swc4jAstExprOrSpread> args) {
+        for (int i = 0; i < args.size(); i++) {
+            ISwc4jAstExpr expr = AstUtils.stripParentheses(args.get(i).getExpr());
+            boolean isLiteral = expr instanceof Swc4jAstArrayLit || expr instanceof Swc4jAstObjectLit;
+            if (isLiteral && !isConstant(expr) && args.subList(i + 1, args.size()).stream()
+                    .anyMatch(arg -> !isConstant(AstUtils.stripParentheses(arg.getExpr())))) {
+                return i;
+            }
+        }
+        return args.size();
+    }
+
+    /**
+     * Does an expression have the same value whenever it is evaluated, or does its evaluation run no code of the program.
+     */
+    private static boolean isConstant(ISwc4jAst ast) {
+        return ast instanceof Swc4jAstArrowExpr || ast instanceof Swc4jAstFnExpr
+                || !(ast instanceof Swc4jAstIdent || ast instanceof Swc4jAstMemberExpr || ast instanceof Swc4jAstThisExpr
+                || ast instanceof Swc4jAstCallExpr || ast instanceof Swc4jAstNewExpr || ast instanceof Swc4jAstOptChainExpr
+                || ast instanceof Swc4jAstAssignExpr || ast instanceof Swc4jAstUpdateExpr
+                || ast instanceof Swc4jAstTaggedTpl || ast instanceof Swc4jAstSuperPropExpr
+                || ast instanceof Swc4jAstClassExpr)
+                && ast.getChildNodes().stream().allMatch(CallExpressionForMemberProcessor::isConstant);
     }
 
     /**
@@ -147,8 +190,37 @@ public final class CallExpressionForMemberProcessor {
     }
 
     /**
+     * Find the type of the union that an object has if one of them is an interface, which the class of the object does not
+     * have to declare.
+     *
+     * @return the slot of the index of the type, or -1 if each type is a class
+     */
+    private int generateAlternativeIndex(CodeBuilder code, ClassWriter classWriter, int receiverSlot, MemberCall call) {
+        List<String> types = call.alternatives.stream().map(alternative -> alternative.receiver.type()).toList();
+        if (types.stream().noneMatch(type -> compiler.getObjectLiteralProcessor().isInstanceType(type))) {
+            return -1;
+        }
+        var cp = classWriter.getConstantPool();
+        code.aload(receiverSlot);
+        CodeGeneratorUtils.loadInt(code, classWriter, types.size());
+        CodeGeneratorUtils.newArray(code, classWriter, "Ljava/lang/Class;");
+        for (int i = 0; i < types.size(); i++) {
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            code.ldc(cp.addClass(TypeConversionUtils.toInternalName(types.get(i))));
+            code.aastore();
+        }
+        code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils",
+                "getTypeIndex", "(Ljava/lang/Object;[Ljava/lang/Class;)I"));
+        int indexSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        code.istore(indexSlot);
+        return indexSlot;
+    }
+
+    /**
      * Generate the call of a method that several types of a union have. The type of the receiver on the stack selects the
-     * method, and the arguments are only evaluated once.
+     * method, and the arguments are only evaluated once and from left to right.
      */
     private void generateAlternatives(
             CodeBuilder code,
@@ -166,15 +238,24 @@ public final class CallExpressionForMemberProcessor {
         code.astore(receiverSlot);
         localVariableTable.enterScope();
         try {
+            // The arguments are evaluated in their order. A literal gets its type from each call, so it and the arguments
+            // after it are evaluated there if this is a difference.
+            int literalIndex = getDependentLiteralIndex(args);
             List<Swc4jAstExprOrSpread> evaluatedArgs = new ArrayList<>();
-            for (Swc4jAstExprOrSpread arg : args) {
-                evaluatedArgs.add(generateArgumentVariable(code, classWriter, arg));
+            for (int i = 0; i < args.size(); i++) {
+                evaluatedArgs.add(i < literalIndex ? generateArgumentVariable(code, classWriter, args.get(i)) : args.get(i));
             }
+            int indexSlot = generateAlternativeIndex(code, classWriter, receiverSlot, call);
             List<Integer> endBranches = new ArrayList<>();
             for (int i = 0; i < call.alternatives.size(); i++) {
                 GenericTypeInfo.ElementType type = call.alternatives.get(i).receiver;
                 List<Integer> nextBranches = List.of();
-                if (i < call.alternatives.size() - 1) {
+                if (i < call.alternatives.size() - 1 && indexSlot >= 0) {
+                    code.iload(indexSlot);
+                    CodeGeneratorUtils.loadInt(code, classWriter, i);
+                    nextBranches = List.of(code.getCurrentOffset());
+                    code.if_icmpne(0);
+                } else if (i < call.alternatives.size() - 1) {
                     code.aload(receiverSlot);
                     code.instanceof_(classWriter.getConstantPool().addClass(
                             TypeConversionUtils.toInternalName(type.type())));
@@ -224,7 +305,8 @@ public final class CallExpressionForMemberProcessor {
         compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type.type(), type.genericTypeInfo());
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        String name = "$argument" + localVariableTable.getMaxLocals();
+        // No identifier of the program contains a space
+        String name = "argument " + localVariableTable.getMaxLocals();
         LocalVariable localVariable = localVariableTable.declareVariable(
                 Swc4jAstBindingIdent.create(Swc4jAstIdent.create(name)), name, type.type(), false, false,
                 new LocalVariable.Details(type.genericTypeInfo(), null, null));
@@ -250,19 +332,19 @@ public final class CallExpressionForMemberProcessor {
         } else if (call.isText) {
             StringApiUtils.convertToString(code, classWriter, call.receiver.type());
         } else if (call.method != null) {
-            ValueConversionUtils.generateCast(compiler, code, classWriter, call.valueType, call.receiver.type());
+            ValueConversionUtils.generateCast(compiler, code, classWriter, ast, call.valueType, call.receiver.type());
             Map<Object, GenericTypeInfo.ElementType> typeArguments =
                     CallUtils.getTypeArguments(compiler, call.receiver, call.method, typeArgs, call.args);
             CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method, typeArguments);
             // A method that returns this keeps the type of the receiver
-            ValueConversionUtils.generateCast(compiler, code, classWriter,
+            ValueConversionUtils.generateCast(compiler, code, classWriter, ast,
                     CallUtils.getReturnType(call.method, typeArguments).type(), getReturnType(call, typeArguments).type());
         } else {
             if (ValueConversionUtils.getEnumValueType(compiler, call.valueType) != null) {
                 ValueConversionUtils.convert(
                         compiler, code, classWriter, ast, call.valueType, call.receiver.type());
             } else {
-                ValueConversionUtils.generateCast(compiler, code, classWriter, call.valueType, call.receiver.type());
+                ValueConversionUtils.generateCast(compiler, code, classWriter, ast, call.valueType, call.receiver.type());
             }
             LineNumberUtils.setLineNumber(compiler, code, ast);
             BaseApiCallProcessor.ApiCall apiCall = new BaseApiCallProcessor.ApiCall(

@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler;
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
+import com.caoccao.swc4j.compiler.jdk17.AssignmentAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
 import com.caoccao.swc4j.compiler.memory.*;
@@ -36,6 +37,7 @@ import java.util.Set;
  */
 public final class ByteCodeCompilerMemory {
     private final Map<String, byte[]> byteCodeMap;
+    private final Map<ISwc4jAst, AssignmentAnalyzer> assignmentAnalyzers = new IdentityHashMap<>();
     private final Map<ISwc4jAst, GenericTypeInfo> callbackTypes = new IdentityHashMap<>();
     private final Map<String, Integer> classCounters = new HashMap<>();
     private final Map<Swc4jAstClassExpr, ClassExprUtils.ClassExprInfo> classExprInfos = new IdentityHashMap<>();
@@ -109,6 +111,7 @@ public final class ByteCodeCompilerMemory {
     }
 
     private void clearFile() {
+        assignmentAnalyzers.clear();
         callbackTypes.clear();
         typeAliasTypes.clear();
         classExprInfos.clear();
@@ -152,6 +155,16 @@ public final class ByteCodeCompilerMemory {
         scopedSourceCode.exitScope();
         scopedStandaloneFunctionRegistry.exitScope();
         scopedTypeAliasRegistry.exitScope();
+    }
+
+    /**
+     * Get the assignments of a program.
+     *
+     * @param program the program
+     * @return the assignments
+     */
+    public AssignmentAnalyzer getAssignmentAnalyzer(ISwc4jAst program) {
+        return assignmentAnalyzers.computeIfAbsent(program, AssignmentAnalyzer::new);
     }
 
     /**

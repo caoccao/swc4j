@@ -117,7 +117,7 @@ public final class PatternExtractionUtils {
                     boolean isRest = elem.get() instanceof Swc4jAstRestPat;
                     declare(compiler, isRest ? ((Swc4jAstRestPat) elem.get()).getArg() : elem.get(),
                             isRest ? getRestType(arrayType, false) : getDefaultedType(compiler, getArrayElementType(
-                                    arrayType, i, isAnnotated(compiler, pat)), elem.get(), Optional.empty()), kind);
+                                    compiler, arrayType, i, isAnnotated(compiler, pat)), elem.get(), Optional.empty()), kind);
                 }
             }
         } else if (pat instanceof Swc4jAstObjectPat objectPat) {
@@ -176,7 +176,8 @@ public final class PatternExtractionUtils {
                     // An element that does not exist is undefined
                     code.invokestatic(cp.addMethodRef(
                             ARRAY_LIST_API_UTILS, "elementAt", "(Ljava/util/List;I)Ljava/lang/Object;"));
-                    ElementType elementType = getArrayElementType(arrayType, index, isAnnotated(compiler, arrayPat));
+                    ElementType elementType =
+                            getArrayElementType(compiler, arrayType, index, isAnnotated(compiler, arrayPat));
                     generateErasedElement(compiler, code, classWriter, pat, kind == null ? elementType
                             : getDefaultedType(compiler, elementType, pat, Optional.empty()), Optional.empty(), kind);
                 }
@@ -355,23 +356,17 @@ public final class PatternExtractionUtils {
      */
     private static void generateObjectRest(
             CodeBuilder code, ClassWriter classWriter, int objectSlot, List<Integer> keySlots) {
-        var cp = classWriter.getConstantPool();
-        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
-        code.dup();
-        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
-                ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
-        code.dup();
         code.aload(objectSlot);
-        code.aconst_null();
-        code.invokestatic(cp.addMethodRef(
-                OBJECT_API_UTILS, "copyMembers", "(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Class;)V"));
-        for (int keySlot : keySlots) {
+        CodeGeneratorUtils.loadInt(code, classWriter, keySlots.size());
+        CodeGeneratorUtils.newArray(code, classWriter, ConstantJavaType.LJAVA_LANG_OBJECT);
+        for (int i = 0; i < keySlots.size(); i++) {
             code.dup();
-            code.aload(keySlot);
-            code.invokestatic(cp.addMethodRef(
-                    OBJECT_API_UTILS, "deleteMember", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
-            code.pop();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            code.aload(keySlots.get(i));
+            code.aastore();
         }
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                OBJECT_API_UTILS, "getRest", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/util/LinkedHashMap;"));
     }
 
     private static void generatePropertyKey(
@@ -405,7 +400,7 @@ public final class PatternExtractionUtils {
         location.checkAssignable();
         // A variable whose type was inferred adapts to the type of the value
         compiler.getMemory().getInferredTypes().widen(location.getInferredDeclaration(), location.getType(), type);
-        ValueConversionUtils.convert(compiler, code, classWriter, target, type, location.getType());
+        location.convertAssignedValue(code, classWriter, target, type);
         if (location.getPrefixSize() > 0) {
             // The receiver and the key have to be below the value
             int slot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
@@ -418,7 +413,8 @@ public final class PatternExtractionUtils {
         location.generateStore(code, classWriter);
     }
 
-    private static ElementType getArrayElementType(ElementType arrayType, int index, boolean isAnnotated) {
+    private static ElementType getArrayElementType(
+            ByteCodeCompiler compiler, ElementType arrayType, int index, boolean isAnnotated) {
         if (arrayType.genericTypeInfo() != null && arrayType.genericTypeInfo().isArray()) {
             ElementType elementType = arrayType.genericTypeInfo().getElementType(index);
             return elementType == null ? OBJECT : isAnnotated ? elementType
@@ -428,7 +424,9 @@ public final class PatternExtractionUtils {
             return new ElementType(TypeConversionUtils.getWrapperType(
                     TypeConversionUtils.getArrayElementType(arrayType.type())), null);
         }
-        return ConstantJavaType.LJAVA_LANG_STRING.equals(arrayType.type()) ? arrayType : OBJECT;
+        return ConstantJavaType.LJAVA_LANG_STRING.equals(arrayType.type())
+                || IterationUtils.isStringEnum(compiler, arrayType.type())
+                ? new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null) : OBJECT;
     }
 
     /**

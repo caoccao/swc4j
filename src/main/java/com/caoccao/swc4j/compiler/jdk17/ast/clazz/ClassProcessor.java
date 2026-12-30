@@ -28,7 +28,6 @@ import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
@@ -60,7 +59,6 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
     private static final int ACC_PRIVATE_STATIC_SYNTHETIC = 0x100A;
     private static final String METHOD_CLASS_INIT = "<clinit>";
     private static final String METHOD_STATIC_INIT = "$staticInit";
-    private static final int ACC_PRIVATE_SYNTHETIC = 0x1002;
     private static final String TEMPLATE_STRINGS_ARRAY =
             ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY;
     private final BridgeMethodProcessor bridgeMethodProcessor;
@@ -198,7 +196,7 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
             }
             bridgeMethodProcessor.generate(classWriter, clazz, clazz.isAbstract(), typeInfo);
             if (typeInfo.getIndexTypeInfo() != null) {
-                generateIndexedMembers(classWriter, clazz);
+                MethodGenerationUtils.generateIndexedMembers(compiler, classWriter, clazz);
             }
             boolean hasTemplates = generateStaticInitializer(classWriter, clazz, typeInfo);
             generateFields(classWriter, typeInfo, hasTemplates);
@@ -421,37 +419,6 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
                                 ScoreUtils.parseParameterDescriptors(constructor.descriptor()).size()) + ")"), false);
             }
         }
-    }
-
-    /**
-     * Generate the map of the members that an index signature allows. It is created as soon as it is needed.
-     */
-    private void generateIndexedMembers(ClassWriter classWriter, Swc4jAstClass clazz)
-            throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        String fieldName = "$members";
-        String type = ConstantJavaType.LJAVA_UTIL_MAP;
-        classWriter.addInterface("com/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue");
-        classWriter.addField(ACC_PRIVATE_SYNTHETIC, fieldName, type);
-        int fieldRef = cp.addFieldRef(classWriter.getClassName(), fieldName, type);
-        CodeBuilder code = new CodeBuilder();
-        code.aload(0);
-        code.getfield(fieldRef);
-        List<Integer> presentBranches = List.of(code.getCurrentOffset());
-        code.ifnonnull(0);
-        code.aload(0);
-        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
-        code.dup();
-        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
-                ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
-        code.putfield(fieldRef);
-        CodeGeneratorUtils.patchBranches(code, presentBranches);
-        code.aload(0);
-        code.getfield(fieldRef);
-        code.areturn();
-        MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC,
-                "getIndexedMembers", "()" + type, clazz, null);
     }
 
     /**

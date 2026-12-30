@@ -43,6 +43,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.FieldInfo;
@@ -66,6 +67,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
@@ -565,8 +567,10 @@ public final class TypeResolver {
      */
     public GenericTypeInfo.ElementType extractParameterElementType(ISwc4jAstPat pat)
             throws Swc4jByteCodeCompilerException {
-        return new GenericTypeInfo.ElementType(extractParameterType(pat), pat instanceof Swc4jAstAssignPat assignPat
+        GenericTypeInfo.ElementType type = new GenericTypeInfo.ElementType(
+                extractParameterType(pat), pat instanceof Swc4jAstAssignPat assignPat
                 ? extractGenericTypeInfo(getTypeAnn(assignPat.getLeft())) : extractGenericTypeInfo(getTypeAnn(pat)));
+        return isOptional(pat) ? toOptionalType(type) : type;
     }
 
     /**
@@ -1006,6 +1010,20 @@ public final class TypeResolver {
         return types;
     }
 
+    /**
+     * Get the number of the first arguments that a call needs.
+     *
+     * @param pats the parameters
+     * @return the number
+     */
+    public int getRequiredParameterCount(List<? extends ISwc4jAstPat> pats) {
+        int count = pats.size() - (!pats.isEmpty() && pats.get(pats.size() - 1) instanceof Swc4jAstRestPat ? 1 : 0);
+        while (count > 0 && isOmittable(pats, count - 1)) {
+            count--;
+        }
+        return count;
+    }
+
     private String getSourceCode() {
         return compiler.getMemory().getScopedSourceCode().getSourceCode();
     }
@@ -1043,8 +1061,8 @@ public final class TypeResolver {
         for (ISwc4jAstTsTypeElement element : typeLit.getMembers()) {
             if (element instanceof Swc4jAstTsPropertySignature property) {
                 GenericTypeInfo.ElementType type = toValueType(property.getTypeAnn());
-                members.put(AstUtils.extractSignatureName(compiler, property.getKey()), !property.isOptional() ? type
-                        : new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo()));
+                members.put(AstUtils.extractSignatureName(compiler, property.getKey()),
+                        property.isOptional() ? toOptionalType(type) : type);
             } else if (element instanceof Swc4jAstTsMethodSignature method) {
                 members.put(AstUtils.extractSignatureName(compiler, method.getKey()),
                         toFunctionType(method.getTypeParams(), method.getParams(), method.getTypeAnn()));
@@ -1316,8 +1334,13 @@ public final class TypeResolver {
      */
     public GenericTypeInfo.ElementType inferDeclaredType(
             ISwc4jAst declaration, Optional<ISwc4jAstExpr> init, boolean isConst) throws Swc4jByteCodeCompilerException {
+        // A constant can have the declared type of its value, because the type guard applies to the constant, too
+        boolean isEntered = isConst && init.isPresent() && TypeGuardUtils.enterOperands(compiler, init.get());
         GenericTypeInfo.ElementType elementType = init.isEmpty()
                 ? GenericTypeInfo.ElementType.OBJECT : inferElementType(init.get());
+        if (isEntered) {
+            TypeGuardUtils.exit(compiler);
+        }
         if (elementType.type() == null || ConstantJavaType.ABBR_VOID.equals(elementType.type())
                 || elementType.isKind(GenericTypeInfo.Kind.NEVER)) {
             return GenericTypeInfo.ElementType.OBJECT;
@@ -1360,9 +1383,11 @@ public final class TypeResolver {
             return inferElementType(tsNonNullExpr.getExpr());
         } else if (expr instanceof Swc4jAstTsConstAssertion tsConstAssertion) {
             return LiteralTypeUtils.getConstantType(
-                    tsConstAssertion.getExpr(), inferElementType(tsConstAssertion.getExpr()));
+                    compiler, tsConstAssertion.getExpr(), inferElementType(tsConstAssertion.getExpr()));
         } else if (expr instanceof Swc4jAstTsInstantiation tsInstantiation) {
-            return inferElementType(tsInstantiation.getExpr());
+            // The type arguments of a function belong to the value, whatever its calls pass
+            return compiler.getCallExpressionProcessor().getFunctionalInterfaceProcessor().resolveTypeArguments(
+                    inferElementType(tsInstantiation.getExpr()), Optional.of(tsInstantiation.getTypeArgs()), List.of());
         } else if (expr instanceof Swc4jAstTsAsExpr tsAsExpr) {
             return toValueType(tsAsExpr.getTypeAnn());
         } else if (expr instanceof Swc4jAstTsTypeAssertion tsTypeAssertion) {
@@ -1421,7 +1446,8 @@ public final class TypeResolver {
         } else if (expr instanceof Swc4jAstRegex) {
             type = ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN;
         } else if (expr instanceof Swc4jAstThisExpr) {
-            type = ThisUtils.getThisType(compiler);
+            return new GenericTypeInfo.ElementType(ThisUtils.getThisType(compiler),
+                    compiler.getMemory().getCompilationContext().getLexicalClassTypeInfo());
         } else if (expr instanceof Swc4jAstUpdateExpr updateExpr) {
             type = compiler.getUpdateExpressionProcessor().inferType(updateExpr);
         } else if (expr instanceof Swc4jAstUnaryExpr unaryExpr) {
@@ -1611,14 +1637,22 @@ public final class TypeResolver {
         }
         if (tsType instanceof Swc4jAstTsTupleType tupleType) {
             List<GenericTypeInfo.ElementType> elementTypes = new ArrayList<>();
+            int requiredCount = 0;
+            boolean hasRest = false;
             for (Swc4jAstTsTupleElement tupleElement : tupleType.getElemTypes()) {
-                if (tupleElement.getTy() instanceof Swc4jAstTsRestType) {
-                    // Only the elements before a rest element have a fixed position
-                    break;
+                boolean isRest = tupleElement.getTy() instanceof Swc4jAstTsRestType
+                        || tupleElement.getLabel().orElse(null) instanceof Swc4jAstRestPat;
+                hasRest |= isRest;
+                boolean isOptional = tupleElement.getTy() instanceof Swc4jAstTsOptionalType
+                        || tupleElement.getLabel().orElse(null) instanceof Swc4jAstBindingIdent bindingIdent
+                        && isOptional(bindingIdent);
+                requiredCount += isRest || isOptional ? 0 : 1;
+                // Only the elements before a rest element have a fixed position
+                if (!hasRest) {
+                    elementTypes.add(toValueType(tupleElement.getTy()));
                 }
-                elementTypes.add(toValueType(tupleElement.getTy()));
             }
-            return elementTypes.isEmpty() ? null : GenericTypeInfo.ofTuple(elementTypes);
+            return elementTypes.isEmpty() ? null : GenericTypeInfo.ofTuple(elementTypes).withLength(requiredCount, hasRest);
         }
         if (tsType instanceof Swc4jAstTsFnType fnType) {
             return toFunctionType(fnType.getTypeParams(), fnType.getParams(), Optional.of(fnType.getTypeAnn()))
@@ -1629,11 +1663,16 @@ public final class TypeResolver {
         }
         if (tsType instanceof Swc4jAstTsUnionType unionType) {
             List<GenericTypeInfo.ElementType> elementTypes = getUnionTypes(unionType);
-            if (elementTypes.size() == 1) {
-                return elementTypes.get(0).genericTypeInfo();
+            if (elementTypes.isEmpty()) {
+                return null;
             }
-            return elementTypes.isEmpty() ? null
-                    : GenericTypeInfo.ofUnion(List.copyOf(elementTypes), () -> elementTypes);
+            GenericTypeInfo.ElementType elementType = elementTypes.size() == 1
+                    ? elementTypes.get(0) : GenericTypeInfo.ElementType.OBJECT.withTypeInfo(
+                    GenericTypeInfo.ofUnion(List.copyOf(elementTypes), () -> elementTypes));
+            boolean isNullable = unionType.getTypes().stream().anyMatch(TypeResolver::isNullType)
+                    || elementTypes.stream().anyMatch(type -> type.genericTypeInfo() != null
+                    && type.genericTypeInfo().isNullable());
+            return isNullable ? toNullableInfo(elementType) : elementType.genericTypeInfo();
         }
         if (tsType instanceof Swc4jAstTsIntersectionType intersectionType) {
             return mapIntersectionInfo(intersectionType);
@@ -2203,12 +2242,42 @@ public final class TypeResolver {
                     : toElementType(typeAnn.get().getTypeAnn());
             return new GenericTypeInfo.ElementType(compiler.getFunctionTypeResolver().getInterfaceDescriptor(
                     paramTypes.stream().map(GenericTypeInfo.ElementType::type).toList(), returnType.type(), isVarArgs),
-                    GenericTypeInfo.ofFunction(paramTypes, returnType));
+                    GenericTypeInfo.ofFunction(paramTypes, returnType).withRequiredParameterCount(
+                            getRequiredParameterCount(params.stream().map(ISwc4jAstPat.class::cast).toList())));
         } finally {
             if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
                 context.popTypeParameterScope();
             }
         }
+    }
+
+    /**
+     * Add null to a type that consists of several values or types. The descriptor does not tell it.
+     */
+    private GenericTypeInfo toNullableInfo(GenericTypeInfo.ElementType type) {
+        GenericTypeInfo typeInfo = type.genericTypeInfo();
+        if (typeInfo != null) {
+            return typeInfo.isConstant() || typeInfo.getLiterals() == null && !type.isKind(GenericTypeInfo.Kind.UNION)
+                    ? typeInfo : typeInfo.asNullable();
+        }
+        if (ConstantJavaType.LJAVA_LANG_BOOLEAN.equals(type.getBoxedType())) {
+            return GenericTypeInfo.ofLiterals(Set.of(true, false)).asNullable();
+        }
+        JavaTypeInfo enumTypeInfo = ValueConversionUtils.getEnumValueType(compiler, type.type()) == null ? null
+                : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(type.type()));
+        return enumTypeInfo == null ? null : GenericTypeInfo.ofLiterals(enumTypeInfo.getEnumValues().keySet().stream()
+                .map(name -> new GenericTypeInfo.EnumMember(type.type(), name)).collect(Collectors.toSet())).asNullable();
+    }
+
+    /**
+     * Get the type of an optional parameter or property, whose value can be undefined.
+     *
+     * @param type the declared type
+     * @return the type
+     */
+    public GenericTypeInfo.ElementType toOptionalType(GenericTypeInfo.ElementType type) {
+        return new GenericTypeInfo.ElementType(type.getBoxedType(), toNullableInfo(type));
     }
 
     /**

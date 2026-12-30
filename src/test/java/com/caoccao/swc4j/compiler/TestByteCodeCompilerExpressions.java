@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.JsRangeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1075,6 +1076,40 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDecimalLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return 5.0 / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = 5.0;
+                  return x + 2147483647;
+                }""")).isEqualTo(2.147483652E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: number = 1;
+                  return a / -0.0;
+                }""")).isEqualTo(Double.NEGATIVE_INFINITY);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return [
+                    5.0 / 2,
+                    1e3 / 3,
+                    7.0,
+                    3.0 + 4,
+                    -0.0 === 0,
+                    1 / -0.0,
+                    2.50,
+                    0x10 / 3 | 0,
+                    .5 + 1.,
+                    1_000.0 / 3,
+                  ].join();
+                }""")).isEqualTo("2.5,333.3333333333333,7,7,true,-Infinity,2.5,5,1.5,333.3333333333333");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDiscardedValues(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -1209,6 +1244,77 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                   const a: int[] = [1, 2];
                   return (a[0] = 3, a[0]+4)
                 }""")).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testEqualityOfObjects(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = { x: 1 };
+                  let b: any = { x: 1 };
+                  return a === b;
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = [1];
+                  let b = [1];
+                  return a === b;
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = [1];
+                  let b = [1];
+                  return [a].indexOf(b);
+                }""")).isEqualTo(-1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = {};
+                  a.a = a;
+                  let b: any = {};
+                  b.a = b;
+                  return a === b;
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = 1n;
+                  return x === 1;
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = [1n];
+                  return a.includes(1);
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = { x: 1, y: 2 };
+                  let l = [a, { x: 1, y: 2 }];
+                  return [
+                    l.indexOf(a),
+                    l.indexOf({ x: 1, y: 2 } as any),
+                    l.includes(a),
+                    a === l[0],
+                    [1] === ([1] as any),
+                    [[1]].includes([1]),
+                    a == l[1],
+                  ].join();
+                }""")).isEqualTo("0,-1,true,true,false,false,false");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                }
+                class C {
+                  x = 1;
+                }
+                function f() {
+                  let c = new C();
+                  let p: P = c;
+                  let q: P = c;
+                  let l: P[] = [p];
+                  let m = [c];
+                  return [p === q, (p as any) === c, l.indexOf(q), m.includes(p as any), l.includes({ x: 1 })]
+                    .join();
+                }""")).isEqualTo("true,true,0,true,false");
     }
 
     @ParameterizedTest
@@ -1727,6 +1833,40 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOptionalCallsOfRequiredReceivers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                class A {
+                  m(): string {
+                    return "ok";
+                  }
+                }
+                function f() {
+                  let a: A | null = null;
+                  return a.m?.() ?? "no";
+                }"""))
+                .isInstanceOf(NullPointerException.class);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m() {
+                    return "ok";
+                  }
+                  f: (() => string) | null = null;
+                }
+                function f() {
+                  let a = new A();
+                  let b: A | null = null;
+                  let r = "";
+                  try {
+                    r = (b as any as A).m?.();
+                  } catch (e) {
+                    r = "npe";
+                  }
+                  return [r, b?.m?.() ?? "u", a.m?.(), a.f?.() ?? "nf", a?.f?.() ?? "nf2"].join();
+                }""")).isEqualTo("npe,u,ok,nf,nf2");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOptionalChains(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): Integer {
@@ -1944,6 +2084,93 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testShiftsByLargeNumbers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: number = 1;
+                  let y: any = 1e20;
+                  return x << y;
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: number = 1;
+                  let y: any = Infinity;
+                  return x << y;
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = 1n;
+                  return a >> 4294967296n;
+                }""")).hasToString("0");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = 1n;
+                  return a >> 4294967296n;
+                }""")).hasToString("0");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let a = 2n;
+                  return a ** 4294967296n;
+                }"""))
+                .isInstanceOf(JsRangeError.class).hasMessage("Maximum BigInt size exceeded");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = 5n;
+                  let b: any = 7n;
+                  return [
+                    typeof a,
+                    typeof b,
+                    a === 5n,
+                    (a as any) === 5,
+                    (a as any) == 5,
+                    a < b,
+                    a < 6,
+                    b > 6.5,
+                    [a].includes(5n),
+                    [a as any].includes(5),
+                    a << 2n,
+                    a >> 100n,
+                    -a >> 100n,
+                    a ** 2n,
+                    (0n) ** 99999999999n,
+                    (-1n) ** 3n,
+                    (1n) ** 99999999999999999999n,
+                  ].join();
+                }""")).isEqualTo("bigint,bigint,true,false,true,true,true,true,true,false,20,0,-1,25,0,-1,1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let r: string[] = ["", "", ""];
+                  try {
+                    (2n) ** (-1n);
+                  } catch (e) {
+                    r[0] = (e as Error).name;
+                  }
+                  try {
+                    (1n) << 99999999999n;
+                  } catch (e) {
+                    r[1] = (e as Error).name;
+                  }
+                  let a: any = 3n;
+                  try {
+                    a ** 9999999999n;
+                  } catch (e) {
+                    r[2] = (e as Error).name;
+                  }
+                  return r.join();
+                }""")).isEqualTo("RangeError,RangeError,RangeError");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: number = 1;
+                  let y: any = 4294967297;
+                  let z: any = -1;
+                  let q: any = 2.9;
+                  let i: int = 8;
+                  return [x << y, x >> z, x >>> z, i >> q, i << y, 1 << q, x & y, i | q].join();
+                }""")).isEqualTo("2,0,0,2,16,4,1,10");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testTaggedTemplates(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {
@@ -2013,6 +2240,28 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return void 0
                 }""")).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTypeofBigIntegers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = 1n;
+                  return typeof a;
+                }""")).isEqualTo("bigint");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = 1n;
+                  return typeof a;
+                }""")).isEqualTo("bigint");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: number | bigint) {
+                  return typeof x === "bigint" ? x * 2n : x / 2;
+                }
+                function f() {
+                  return [g(5), g(5n)].join();
+                }""")).isEqualTo("2.5,10");
     }
 
     @ParameterizedTest

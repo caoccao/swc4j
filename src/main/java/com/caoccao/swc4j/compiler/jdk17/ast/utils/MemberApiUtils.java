@@ -16,20 +16,49 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 
-import java.lang.reflect.*;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The public members of the instances of any class at runtime. A property is a field or a pair of accessors.
+ * Reads and writes the members of instances whose class is only known at runtime.
+ * <p>
+ * The classes of the program tell which of their methods are accessors. The classes of Java follow the naming convention of
+ * JavaBeans.
  */
 final class MemberApiUtils {
+    private static final int COST_ADAPTATION = 20;
+    private static final int COST_CONVERSION = 4;
+    private static final int COST_LOSS = 40;
+    private static final int COST_MISSING_ARGUMENT = 10000;
+    private static final int COST_SUPER_TYPE = 2;
+    private static final int COST_SURPLUS_ARGUMENT = 1000;
+    private static final ClassValue<Map<String, List<Method>>> METHODS = new ClassValue<>() {
+        @Override
+        protected Map<String, List<Method>> computeValue(Class<?> clazz) {
+            return new ConcurrentHashMap<>();
+        }
+    };
+    private static final List<Class<?>> NUMBER_TYPES = List.of(
+            Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class);
     private static final ClassValue<Map<String, Property>> PROPERTIES = new ClassValue<>() {
         @Override
         protected Map<String, Property> computeValue(Class<?> clazz) {
             return new ConcurrentHashMap<>();
+        }
+    };
+    private static final ClassValue<Optional<Map<String, SourceName>>> SOURCE_NAMES = new ClassValue<>() {
+        @Override
+        protected Optional<Map<String, SourceName>> computeValue(Class<?> clazz) {
+            return readSourceNames(clazz);
         }
     };
 
@@ -37,15 +66,47 @@ final class MemberApiUtils {
     }
 
     /**
+     * Use an object as an interface that its class does not implement.
+     *
+     * @param object the object or the function
+     * @param type   the interface
+     * @return the adapter
+     */
+    private static Object adapt(Object object, Class<?> type) {
+        return Proxy.newProxyInstance(type.getClassLoader(), FunctionApiUtils.isFunction(object)
+                        ? new Class<?>[]{type, AdaptedValue.class, FunctionValue.class}
+                        : new Class<?>[]{type, AdaptedValue.class},
+                new InterfaceInvocationHandler(object));
+    }
+
+    /**
      * Convert a value to the type of a parameter, a field or an element of an array.
      *
      * @param value the value
      * @param type  the type
-     * @return the value, which is unchanged if it is no number
+     * @return the value, which is unchanged if there is no conversion
      */
     static Object convert(Object value, Class<?> type) {
-        Object actualValue = value instanceof EnumValue enumValue && !type.isInstance(value)
-                ? enumValue.getEnumValue() : value;
+        if (value == null || type.isInstance(value)) {
+            return value;
+        }
+        Object object = ObjectApiUtils.unwrap(value);
+        if (type.isInstance(object)) {
+            return object;
+        }
+        if (type.isArray()) {
+            return ArrayStaticApiUtils.toArray(object, type);
+        }
+        if (object.getClass().isArray() && type.isAssignableFrom(ArrayList.class)) {
+            return ArrayStaticApiUtils.ofArray(object);
+        }
+        if (type.isEnum() && EnumValue.class.isAssignableFrom(type)) {
+            return ObjectApiUtils.toEnumMember(object, type);
+        }
+        if (isAdaptable(object, type)) {
+            return adapt(object, type);
+        }
+        Object actualValue = ObjectApiUtils.toValue(object);
         if (type == char.class && actualValue instanceof String string && string.length() == 1) {
             return string.charAt(0);
         }
@@ -89,6 +150,26 @@ final class MemberApiUtils {
     }
 
     /**
+     * Delete a member of an object. Only the field of an optional property that the source code of the object does not
+     * mention can lose its value.
+     *
+     * @param object the object
+     * @param name   the name
+     * @return false if the object has a member that cannot be deleted
+     */
+    static boolean deleteMember(Object object, String name) {
+        Field field = findProperty(object.getClass(), name).field;
+        try {
+            if (field != null && field.isSynthetic()) {
+                field.set(object, null);
+            }
+        } catch (IllegalAccessException e) {
+            return false;
+        }
+        return !hasOwnMember(object, name);
+    }
+
+    /**
      * Find the declaration of a method in a public class or interface, because the class itself can be hidden.
      */
     private static Method findAccessibleMethod(Class<?> clazz, Method method) {
@@ -111,35 +192,59 @@ final class MemberApiUtils {
         return null;
     }
 
-    private static Method findAccessor(Class<?> clazz, String name, int parameterCount) {
-        Method method = findJvmMethod(clazz, name, parameterCount);
-        return method == null || parameterCount == 0 && method.getReturnType() == void.class ? null : method;
-    }
-
-    private static Method findJvmMethod(Class<?> clazz, String name, int parameterCount) {
-        for (Method method : clazz.getMethods()) {
-            if (method.getName().equals(name) && method.getParameterCount() == parameterCount
-                    && !Modifier.isStatic(method.getModifiers()) && !method.isBridge()
-                    && method.getDeclaringClass() != Object.class) {
-                Method accessibleMethod = findAccessibleMethod(clazz, method);
-                if (accessibleMethod != null) {
-                    return accessibleMethod;
-                }
+    private static Method findAccessor(Class<?> clazz, String name, boolean isGetter) {
+        Method accessor = null;
+        String getterName = JvmNameUtils.getGetterName(name, false);
+        for (Method method : getMethods(clazz, isGetter ? 0 : 1)) {
+            if (isGetter == (method.getReturnType() == void.class)) {
+                continue;
             }
+            Map<String, SourceName> sourceNames = SOURCE_NAMES.get(method.getDeclaringClass()).orElse(null);
+            boolean isAccessor;
+            if (sourceNames != null) {
+                SourceName sourceName = getSourceName(method);
+                isAccessor = sourceName.isAccessor() && sourceName.name.equals(name);
+            } else if (isGetter) {
+                isAccessor = method.getName().equals(getterName) || accessor == null
+                        && method.getReturnType() == boolean.class
+                        && method.getName().equals(JvmNameUtils.getGetterName(name, true));
+            } else {
+                isAccessor = method.getName().equals(JvmNameUtils.getSetterName(name));
+            }
+            Method accessibleMethod = isAccessor ? findAccessibleMethod(clazz, method) : null;
+            accessor = accessibleMethod == null ? accessor : accessibleMethod;
         }
-        return null;
+        return accessor;
     }
 
     /**
-     * Find a method by its name.
+     * Find the method that fits the arguments best.
      *
-     * @param clazz         the class
-     * @param name          the name in the source code
-     * @param argumentCount the count of the arguments
+     * @param clazz the class
+     * @param name  the name in the source code
+     * @param args  the arguments, omitted ones are {@link FunctionApiUtils#OMITTED}
+     * @param types the descriptors of the reference types that the caller declares for the arguments, or null
      * @return the method or null if there is none
      */
-    static Method findMethod(Class<?> clazz, String name, int argumentCount) {
-        return findJvmMethod(clazz, JvmNameUtils.encode(name), argumentCount);
+    static Method findMethod(Class<?> clazz, String name, Object[] args, List<String> types) {
+        Method bestMethod = null;
+        int bestCost = -1;
+        boolean isAmbiguous = false;
+        for (Method method : getMethods(clazz, name)) {
+            int cost = getCost(method, args, types);
+            if (cost >= 0 && (bestCost < 0 || cost < bestCost)) {
+                bestMethod = method;
+                bestCost = cost;
+                isAmbiguous = false;
+            } else if (cost >= 0 && cost == bestCost) {
+                isAmbiguous |= !Arrays.equals(method.getParameterTypes(), bestMethod.getParameterTypes());
+            }
+        }
+        if (isAmbiguous) {
+            throw FunctionApiUtils.getTypeError("Several methods " + name + " of " + clazz.getName()
+                    + " fit the arguments");
+        }
+        return bestMethod;
     }
 
     private static Property findProperty(Class<?> clazz, String name) {
@@ -154,17 +259,7 @@ final class MemberApiUtils {
             } catch (NoSuchFieldException e) {
                 // The property can have accessors
             }
-            Method getter = findAccessor(clazz, JvmNameUtils.getDistinctAccessorName(key, true), 0);
-            getter = getter != null ? getter : findAccessor(clazz, JvmNameUtils.getGetterName(key, false), 0);
-            if (getter == null) {
-                getter = findAccessor(clazz, JvmNameUtils.getGetterName(key, true), 0);
-                if (getter != null && getter.getReturnType() != boolean.class) {
-                    getter = null;
-                }
-            }
-            Method setter = findAccessor(clazz, JvmNameUtils.getDistinctAccessorName(key, false), 1);
-            return new Property(field, getter,
-                    setter != null ? setter : findAccessor(clazz, JvmNameUtils.getSetterName(key), 1));
+            return new Property(field, findAccessor(clazz, key, true), findAccessor(clazz, key, false));
         });
     }
 
@@ -177,8 +272,104 @@ final class MemberApiUtils {
      * @return the method or null if there is none
      */
     static Method findSyntheticMethod(Class<?> clazz, String jvmName, int argumentCount) {
-        Method method = findJvmMethod(clazz, jvmName, argumentCount);
-        return method == null || !method.isSynthetic() ? null : method;
+        return getMethods(clazz, argumentCount).stream()
+                .filter(method -> method.isSynthetic() && method.getName().equals(jvmName)).findFirst()
+                .map(method -> findAccessibleMethod(clazz, method)).orElse(null);
+    }
+
+    /**
+     * Get the cost of passing a value to a parameter.
+     *
+     * @return the cost, which is higher for a worse conversion and negative if there is none
+     */
+    private static int getCost(Object arg, String argType, Class<?> type) {
+        Class<?> targetType = getWrapperClass(type);
+        if (targetType.descriptorString().equals(argType)) {
+            // The caller declares the same type
+            return 0;
+        }
+        if (arg == null || arg == FunctionApiUtils.OMITTED) {
+            return type.isPrimitive() ? COST_LOSS : COST_SUPER_TYPE;
+        }
+        Object object = ObjectApiUtils.unwrap(arg);
+        if (targetType.isInstance(arg) || targetType.isInstance(object)) {
+            return targetType == object.getClass() ? 1 : targetType == Object.class ? 2 * COST_SUPER_TYPE : COST_SUPER_TYPE;
+        }
+        Object value = ObjectApiUtils.toValue(object);
+        if (value != object && targetType.isInstance(value)) {
+            return COST_CONVERSION;
+        }
+        if (value instanceof Number number && NUMBER_TYPES.contains(targetType)) {
+            int distance = NUMBER_TYPES.indexOf(targetType) - NUMBER_TYPES.indexOf(number.getClass());
+            return distance > 0 && NUMBER_TYPES.contains(number.getClass()) ? COST_CONVERSION + distance
+                    : NumberApiUtils.isEqual(number, convert(number, targetType))
+                    ? 2 * COST_CONVERSION - distance : COST_LOSS;
+        }
+        if (value instanceof Character && targetType == String.class
+                || value instanceof String text && targetType == Character.class && text.length() == 1) {
+            return COST_CONVERSION;
+        }
+        if (type.isArray() && (object instanceof List<?> || object.getClass().isArray())
+                || object.getClass().isArray() && type.isAssignableFrom(ArrayList.class)
+                || EnumValue.class.isAssignableFrom(type) && (value instanceof Number || value instanceof String)) {
+            return COST_ADAPTATION;
+        }
+        return isAdaptable(object, type) ? COST_ADAPTATION : -1;
+    }
+
+    private static int getCost(Method method, Object[] args, List<String> argTypes) {
+        Class<?>[] types = method.getParameterTypes();
+        int fixedCount = method.isVarArgs() ? types.length - 1 : types.length;
+        int cost = method.isVarArgs() ? COST_LOSS : 0;
+        int count = args.length;
+        while (count > 0 && args[count - 1] == FunctionApiUtils.OMITTED) {
+            count--;
+        }
+        for (int i = 0; i < Math.max(count, fixedCount); i++) {
+            if (i >= args.length) {
+                if (types[i].isPrimitive()) {
+                    return -1;
+                }
+                cost += COST_MISSING_ARGUMENT;
+                continue;
+            }
+            String argType = argTypes == null ? null : argTypes.get(i);
+            if (i >= count) {
+                // An overload with fewer parameters calculates the default value
+                cost += COST_LOSS;
+            } else if (i < fixedCount || method.isVarArgs()) {
+                int argCost = i < fixedCount ? getCost(args[i], argType, types[i])
+                        : args.length == types.length && types[i].isInstance(args[i])
+                        ? 0 : getCost(args[i], argType, types[fixedCount].getComponentType());
+                if (argCost < 0) {
+                    return -1;
+                }
+                cost += argCost;
+            } else {
+                cost += COST_SURPLUS_ARGUMENT;
+            }
+        }
+        return cost;
+    }
+
+    /**
+     * Get the public instance methods that are no method of {@link Object}.
+     */
+    private static List<Method> getMethods(Class<?> clazz, int parameterCount) {
+        return Arrays.stream(clazz.getMethods()).filter(method ->
+                (parameterCount < 0 || method.getParameterCount() == parameterCount)
+                        && !Modifier.isStatic(method.getModifiers()) && !method.isBridge()
+                        && method.getDeclaringClass() != Object.class).toList();
+    }
+
+    /**
+     * Get the methods with a name in the source code, which excludes the methods that the compiler adds.
+     */
+    private static List<Method> getMethods(Class<?> clazz, String name) {
+        return METHODS.get(clazz).computeIfAbsent(name, key -> getMethods(clazz, -1).stream().filter(method -> {
+            SourceName sourceName = getSourceName(method);
+            return !method.isSynthetic() && sourceName.isMethod() && sourceName.name.equals(key);
+        }).map(method -> findAccessibleMethod(clazz, method)).filter(Objects::nonNull).toList());
     }
 
     /**
@@ -194,6 +385,13 @@ final class MemberApiUtils {
             classes.push(clazz);
         }
         Set<String> names = new LinkedHashSet<>();
+        Map<Object, Object> indexedMembers =
+                object instanceof IndexedValue indexedValue ? indexedValue.swc4j$getIndexedMembers() : Map.of();
+        if (object.getClass().isSynthetic()) {
+            // An object literal with a spread knows the order of its members
+            indexedMembers.keySet().stream().map(String.class::cast)
+                    .filter(name -> hasOwnMember(object, name)).forEach(names::add);
+        }
         for (Class<?> clazz : classes) {
             for (Field field : clazz.getDeclaredFields()) {
                 String name = getPropertyName(field);
@@ -203,9 +401,8 @@ final class MemberApiUtils {
                 }
             }
         }
-        if (object instanceof IndexedValue indexedValue) {
-            indexedValue.getIndexedMembers().keySet().forEach(name -> names.add((String) name));
-        }
+        indexedMembers.keySet().stream().map(String.class::cast)
+                .filter(name -> !names.contains(name) && hasOwnMember(object, name)).forEach(names::add);
         return names;
     }
 
@@ -235,10 +432,30 @@ final class MemberApiUtils {
      * its accessors.
      */
     private static String getPropertyName(Field field) {
-        String name = JvmNameUtils.decode(field.getName());
-        boolean isAccessor = field.getDeclaringClass().isSynthetic()
-                && (name.startsWith(JvmNameUtils.GETTER_PREFIX) || name.startsWith(JvmNameUtils.SETTER_PREFIX));
-        return isAccessor ? name.substring(JvmNameUtils.GETTER_PREFIX.length()) : name;
+        for (boolean isGetter : new boolean[]{true, false}) {
+            String prefix = JvmNameUtils.getAccessorFieldPrefix(isGetter);
+            if (field.getName().startsWith(prefix)) {
+                return JvmNameUtils.decode(field.getName().substring(prefix.length()));
+            }
+        }
+        return JvmNameUtils.decode(field.getName());
+    }
+
+    /**
+     * Get the name of a method in the source code.
+     *
+     * @param method the method
+     * @return the name
+     */
+    static SourceName getSourceName(Method method) {
+        SourceName sourceName = SOURCE_NAMES.get(method.getDeclaringClass()).map(
+                sourceNames -> sourceNames.get(method.getName() + ";" + method.getParameterCount())).orElse(null);
+        return sourceName != null ? sourceName
+                : new SourceName(ClassWriter.SourceNameKind.METHOD, JvmNameUtils.decode(method.getName()), false);
+    }
+
+    private static Class<?> getWrapperClass(Class<?> type) {
+        return type.isPrimitive() && type != void.class ? Array.get(Array.newInstance(type, 1), 0).getClass() : type;
     }
 
     /**
@@ -261,6 +478,21 @@ final class MemberApiUtils {
     }
 
     /**
+     * Has an object all members that an interface of the program requires.
+     *
+     * @param object the object
+     * @param type   the interface
+     * @return true : yes, false : no
+     */
+    static boolean hasMembers(Object object, Class<?> type) {
+        return type.isInterface() && isDeclaredInTypeScript(type) && ObjectApiUtils.isAdaptable(object)
+                && Arrays.stream(type.getMethods())
+                .filter(method -> Modifier.isAbstract(method.getModifiers()) && !FunctionApiUtils.isObjectMethod(method))
+                .map(MemberApiUtils::getSourceName).allMatch(sourceName -> sourceName.isIndex()
+                        || sourceName.isOptional || ObjectApiUtils.hasMember(sourceName.name, object));
+    }
+
+    /**
      * Does a class have a method, which excludes the methods that the compiler adds for optional members.
      *
      * @param object the object
@@ -268,10 +500,7 @@ final class MemberApiUtils {
      * @return true : yes, false : no
      */
     static boolean hasMethod(Object object, String name) {
-        String jvmName = JvmNameUtils.encode(name);
-        return Arrays.stream(object.getClass().getMethods()).anyMatch(method -> method.getName().equals(jvmName)
-                && !Modifier.isStatic(method.getModifiers()) && !method.isSynthetic()
-                && method.getDeclaringClass() != Object.class);
+        return !getMethods(object.getClass(), name).isEmpty();
     }
 
     /**
@@ -285,18 +514,26 @@ final class MemberApiUtils {
     static boolean hasOwnMember(Object object, String name) {
         Class<?> clazz = object.getClass();
         Field field = findProperty(clazz, name).field;
-        if (field == null && object instanceof IndexedValue indexedValue
-                && indexedValue.getIndexedMembers().containsKey(name)) {
-            return true;
-        }
         try {
-            return field != null ? !field.isSynthetic() || field.get(object) != null
-                    : clazz.isSynthetic() && Arrays.stream(clazz.getFields()).anyMatch(
-                    accessorField -> !accessorField.getName().equals(JvmNameUtils.encode(name))
-                            && getPropertyName(accessorField).equals(name));
+            if (field != null && (!field.isSynthetic() || field.get(object) != null)) {
+                return true;
+            }
         } catch (IllegalAccessException e) {
             return false;
         }
+        return clazz.isSynthetic() && Arrays.stream(clazz.getFields()).anyMatch(accessorField ->
+                accessorField.getName().equals(JvmNameUtils.getAccessorFieldName(name, true))
+                        || accessorField.getName().equals(JvmNameUtils.getAccessorFieldName(name, false)))
+                || field == null && object instanceof IndexedValue indexedValue
+                && indexedValue.swc4j$getIndexedMembers().containsKey(name);
+    }
+
+    /**
+     * Can an object be used as an interface that its class does not implement.
+     */
+    private static boolean isAdaptable(Object object, Class<?> type) {
+        return type.isInterface() && (FunctionApiUtils.isFunction(object) ? FunctionApiUtils.isFunctionType(type)
+                : SOURCE_NAMES.get(type).isPresent() && ObjectApiUtils.isAdaptable(object));
     }
 
     /**
@@ -309,6 +546,35 @@ final class MemberApiUtils {
     static boolean isDeclared(Object object, String name) {
         Property property = findProperty(object.getClass(), name);
         return property.field != null || property.getter != null || property.setter != null;
+    }
+
+    /**
+     * Did the compiler generate an interface from the source code of a program.
+     *
+     * @param clazz the class
+     * @return true : yes, false : no
+     */
+    static boolean isDeclaredInTypeScript(Class<?> clazz) {
+        return SOURCE_NAMES.get(clazz).isPresent();
+    }
+
+    private static Optional<Map<String, SourceName>> readSourceNames(Class<?> clazz) {
+        SourceNames annotation = clazz.getDeclaredAnnotation(SourceNames.class);
+        if (annotation == null) {
+            // A class of Java, or a class whose names are clear
+            return Optional.empty();
+        }
+        Map<String, SourceName> sourceNames = new HashMap<>();
+        for (String entry : annotation.value()) {
+            String[] parts = entry.split(";", -1);
+            for (ClassWriter.SourceNameKind kind : ClassWriter.SourceNameKind.values()) {
+                if (kind.getSymbol().equals(parts[2])) {
+                    sourceNames.put(parts[0] + ";" + parts[1],
+                            new SourceName(kind, JvmNameUtils.decode(parts[3]), parts.length > 4));
+                }
+            }
+        }
+        return Optional.of(sourceNames);
     }
 
     /**
@@ -346,5 +612,26 @@ final class MemberApiUtils {
     }
 
     private record Property(Field field, Method getter, Method setter) {
+    }
+
+    /**
+     * The name of a method in the source code.
+     *
+     * @param kind       the kind of the member
+     * @param name       the name of the method or the property
+     * @param isOptional true if an object does not have to have the member
+     */
+    record SourceName(ClassWriter.SourceNameKind kind, String name, boolean isOptional) {
+        boolean isAccessor() {
+            return kind == ClassWriter.SourceNameKind.ACCESSOR;
+        }
+
+        boolean isIndex() {
+            return kind == ClassWriter.SourceNameKind.INDEX;
+        }
+
+        boolean isMethod() {
+            return kind == ClassWriter.SourceNameKind.METHOD;
+        }
     }
 }

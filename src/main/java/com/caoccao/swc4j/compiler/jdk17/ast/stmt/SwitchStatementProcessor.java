@@ -17,7 +17,6 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -37,12 +36,14 @@ import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
@@ -86,6 +87,30 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
     }
 
     /**
+     * Add the members of an enum that have the same value as one of the labels. The dispatch uses the positions of the
+     * members, but the program compares their values.
+     */
+    private void addEnumAliases(String type, Map<Object, Integer> labels) {
+        JavaTypeInfo typeInfo = ValueConversionUtils.getEnumValueType(compiler, type) == null ? null
+                : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(type));
+        if (typeInfo != null) {
+            Map<Object, Integer> indexes = new HashMap<>();
+            typeInfo.getEnumValues().forEach((name, value) -> {
+                Integer index = labels.get(typeInfo.getEnumMemberOrdinal(name));
+                if (index != null) {
+                    indexes.merge(value, index, Math::min);
+                }
+            });
+            typeInfo.getEnumValues().forEach((name, value) -> {
+                if (indexes.containsKey(value)) {
+                    labels.put(typeInfo.getEnumMemberOrdinal(name), indexes.get(value));
+                }
+            });
+        }
+    }
+
+    /**
      * Collect the labels of the cases.
      *
      * @return the indices of the cases by their labels. A label that no value of the type equals is missing.
@@ -99,7 +124,9 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
                 continue;
             }
             Object label = getLabel(switchCase.getTest().get(), type);
-            if (label != null && labels.putIfAbsent(label, i) != null) {
+            Integer otherIndex = label == null ? null : labels.putIfAbsent(label, i);
+            if (otherIndex != null && !isOtherEnumMember(
+                    switchStmt.getCases().get(otherIndex).getTest().get(), switchCase.getTest().get())) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), switchCase,
                         "Duplicate case value: " + (label == NULL_LABEL ? "null" : label));
             }
@@ -166,12 +193,16 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             jumps.add(new ArrayList<>());
         }
         List<Jump> defaultJumps = jumps.get(defaultIndex < 0 ? cases.size() : defaultIndex);
+        Integer nullIndex = null;
         if (!TypeConversionUtils.isPrimitiveType(discriminantType)) {
             // Null matches no case but case null
             int slot = localVariableTable.allocateTemporary(discriminantType);
             code.astore(slot);
+            // A jump must not skip the variables that functions share
+            localVariableTable.enterScope();
+            declareVariables(code, classWriter, cases);
             code.aload(slot);
-            Integer nullIndex = labels.remove(NULL_LABEL);
+            nullIndex = labels.remove(NULL_LABEL);
             jumps.get(nullIndex != null ? nullIndex : defaultIndex < 0 ? cases.size() : defaultIndex)
                     .add(new Jump(code.getCurrentOffset(), Jump.BRANCH));
             code.ifnull(0);
@@ -179,9 +210,10 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             TypeConversionUtils.unboxWrapperType(code, classWriter, discriminantType);
         } else {
             labels.remove(NULL_LABEL);
+            localVariableTable.enterScope();
+            declareVariables(code, classWriter, cases);
         }
-        localVariableTable.enterScope();
-        declareVariables(code, classWriter, cases);
+        addEnumAliases(type, labels);
         generateDispatch(code, classWriter, type, labels, jumps, defaultJumps);
         LoopLabelInfo breakLabel = new LoopLabelInfo(labelNames);
         context.pushBreakLabel(breakLabel);
@@ -201,7 +233,10 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         context.popBreakLabel();
         boolean isEndReachable = code.isReachable() || !breakLabel.getPatchPositions().isEmpty();
         patch(code, jumps.get(cases.size()));
-        if (!isEndReachable && defaultIndex < 0 && code.isReachable() && (isExhaustive(discriminant, type, labels)
+        boolean isNullPossible = nullIndex == null && TypeGuardUtils.isNullPossible(
+                compiler, switchStmt, switchStmt.getDiscriminant(), discriminant);
+        if (!isEndReachable && defaultIndex < 0 && code.isReachable()
+                && (!isNullPossible && isExhaustive(discriminant, type, labels)
                 || TypeGuardUtils.isExhaustive(compiler, switchStmt))) {
             // All values have a clause that leaves the function, so only a wrong value can get here
             generateUnexpectedValue(code, classWriter);
@@ -292,7 +327,9 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
                     generateStringSwitch(code, classWriter, labels, jumps, defaultJumps);
             default -> {
                 // The other types with labels are enums
-                if (labels.keySet().iterator().next() instanceof String) {
+                if (ArithmeticUtils.isErased(compiler, type)) {
+                    generateObjectComparisons(code, classWriter, labels, jumps, defaultJumps);
+                } else if (labels.keySet().iterator().next() instanceof String) {
                     generateConstantComparisons(code, classWriter, type, labels, jumps, defaultJumps);
                 } else {
                     code.invokevirtual(cp.addMethodRef(
@@ -308,6 +345,41 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         Map<Integer, List<Jump>> targets = new TreeMap<>();
         labels.forEach((label, index) -> targets.put((Integer) label, jumps.get(index)));
         generateSwitchInstruction(code, targets, defaultJumps);
+    }
+
+    /**
+     * Compare a value whose type is only known at runtime with each label.
+     */
+    private void generateObjectComparisons(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Map<Object, Integer> labels,
+            List<List<Jump>> jumps,
+            List<Jump> defaultJumps) {
+        var cp = classWriter.getConstantPool();
+        int slot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+        code.astore(slot);
+        for (Map.Entry<Object, Integer> entry : labels.entrySet()) {
+            code.aload(slot);
+            if (entry.getKey() instanceof String text) {
+                code.ldc(cp.addString(text));
+            } else if (entry.getKey() instanceof Boolean bool) {
+                code.iconst(bool ? 1 : 0);
+                TypeConversionUtils.boxPrimitiveType(
+                        code, classWriter, ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.LJAVA_LANG_BOOLEAN);
+            } else {
+                code.ldc2_w(cp.addDouble(((BigDecimal) entry.getKey()).doubleValue()));
+                TypeConversionUtils.boxPrimitiveType(
+                        code, classWriter, ConstantJavaType.ABBR_DOUBLE, ConstantJavaType.LJAVA_LANG_DOUBLE);
+            }
+            code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils",
+                    "isEqual", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
+            jumps.get(entry.getValue()).add(new Jump(code.getCurrentOffset(), Jump.BRANCH));
+            code.ifne(0);
+        }
+        defaultJumps.add(new Jump(code.getCurrentOffset(), Jump.BRANCH));
+        code.gotoLabel(0);
     }
 
     /**
@@ -378,19 +450,18 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
     }
 
     /**
-     * Get the enum member that a label refers to.
+     * Get the enum member that a label refers to, by its own name or by the name of a constant.
      *
      * @return the member, or null if the label is something else
      */
     private EnumMember getEnumMember(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
-        String name = expr instanceof Swc4jAstMemberExpr memberExpr
-                ? compiler.getTypeResolver().extractMemberExprPropName(memberExpr) : null;
-        String owner = name == null
-                ? null : ValueLocation.getClassReference(compiler, ((Swc4jAstMemberExpr) expr).getObj());
-        JavaTypeInfo typeInfo = owner == null
-                ? null : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
-        return typeInfo == null || !typeInfo.getEnumValues().containsKey(name) ? null : new EnumMember(
-                "L" + owner + ";", typeInfo.getEnumMemberOrdinal(name), typeInfo.getEnumValues().get(name));
+        if (!(LiteralUtils.getConstant(compiler, expr) instanceof GenericTypeInfo.EnumMember member)) {
+            return null;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(member.type()));
+        return new EnumMember(member.type(), member.name(), typeInfo.getEnumMemberOrdinal(member.name()),
+                typeInfo.getEnumValues().get(member.name()));
     }
 
     /**
@@ -416,7 +487,7 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      */
     private Object getLabel(ISwc4jAstExpr testExpr, String type) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = AstUtils.stripParentheses(testExpr);
-        if (expr instanceof Swc4jAstNull) {
+        if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
             return NULL_LABEL;
         }
         EnumMember enumMember = getEnumMember(expr);
@@ -429,14 +500,19 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             return constant;
         }
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(type)) {
-            if (expr instanceof Swc4jAstStr str) {
-                return str.getValue();
-            } else if (enumMember != null && enumMember.value instanceof String value) {
+            if (enumMember != null && enumMember.value instanceof String value) {
                 return value;
             }
         } else if (ConstantJavaType.ABBR_BOOLEAN.equals(type)) {
-            if (expr instanceof Swc4jAstBool bool) {
-                return bool.isValue() ? 1 : 0;
+            if (constant instanceof Boolean bool) {
+                return bool ? 1 : 0;
+            }
+        } else if (ArithmeticUtils.isErased(compiler, type)) {
+            // The type of the value is only known at runtime, and a member of an enum is equal to its value
+            Object value = enumMember == null ? constant : enumMember.value instanceof Integer number
+                    ? new BigDecimal(number).stripTrailingZeros() : enumMember.value;
+            if (value != null) {
+                return value;
             }
         } else if (TypeConversionUtils.isPrimitiveType(type)) {
             BigDecimal number = ConstantUtils.getNumber(expr);
@@ -474,6 +550,11 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
                 : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
                 TypeConversionUtils.descriptorToInternalName(type));
         Set<?> literals = discriminant.genericTypeInfo() == null ? null : discriminant.genericTypeInfo().getLiterals();
+        if (ArithmeticUtils.isErased(compiler, type)) {
+            // The labels are the values of the members of an enum
+            return literals != null && !literals.isEmpty() && literals.stream().allMatch(literal -> labels.containsKey(
+                    TypeGuardUtils.getValue(compiler, literal)));
+        }
         if (typeInfo != null && typeInfo.isEnum()) {
             return labels.size() == typeInfo.getEnumValues().size() || literals != null && literals.stream().allMatch(
                     literal -> literal instanceof GenericTypeInfo.EnumMember enumMember
@@ -481,6 +562,15 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         }
         return literals != null && !literals.isEmpty() && literals.stream().allMatch(literal -> labels.containsKey(
                 literal instanceof BigDecimal number ? getNumericLabel(number, type) : literal));
+    }
+
+    /**
+     * Are two labels different members of an enum, which can have the same value. The first clause gets it then.
+     */
+    private boolean isOtherEnumMember(ISwc4jAstExpr expr, ISwc4jAstExpr otherExpr) throws Swc4jByteCodeCompilerException {
+        EnumMember enumMember = getEnumMember(expr);
+        EnumMember otherEnumMember = getEnumMember(otherExpr);
+        return enumMember != null && otherEnumMember != null && !enumMember.equals(otherEnumMember);
     }
 
     private void patch(CodeBuilder code, List<Jump> jumps) {
@@ -506,10 +596,11 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      * An enum member in a label.
      *
      * @param type    the type descriptor of the enum
+     * @param name    the name of the member
      * @param ordinal the position of the member
      * @param value   the declared value
      */
-    private record EnumMember(String type, int ordinal, Object value) {
+    private record EnumMember(String type, String name, int ordinal, Object value) {
     }
 
     /**

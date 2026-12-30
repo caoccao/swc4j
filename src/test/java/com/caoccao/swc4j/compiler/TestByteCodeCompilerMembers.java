@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.JsTypeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -44,14 +45,18 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return 1
                 }""");
-        assertNotCompilable(jdkVersion, """
+        Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
-                  notify(): void {}
+                  n: int = 0;
+                  notify(): void {
+                    this.n++
+                  }
                 }
                 export function f(): int {
-                  new A();
-                  return 1
-                }""");
+                  const a = new A();
+                  a.notify();
+                  return a.n
+                }""")).isEqualTo(1);
         assertNotCompilable(jdkVersion, """
                 interface I {}
                 class A extends I {}
@@ -240,6 +245,52 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                   const l: Array<Sh> = [new Ci(1), new Sq(2)];
                   return l.map(s => s.d())
                 }""")).hasToString("[circle:3, square:4]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAccessorsAsBackingMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface P {
+                  a?: string;
+                }
+                class C implements P {
+                  get a(): string {
+                    return "s";
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  p.a = "t";
+                  return p.a;
+                }"""))
+                .isInstanceOf(JsTypeError.class).hasMessage("Cannot set property a of C which has only a getter");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  a?: string;
+                }
+                class C implements P {
+                  get a(): string {
+                    return "s";
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  return "a" in p;
+                }""")).isEqualTo(true);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface P {
+                  x?: int;
+                }
+                class C implements P {
+                  x = 2;
+                }
+                function f() {
+                  let p: P = new C();
+                  p.x = undefined;
+                  return p.x;
+                }"""))
+                .isInstanceOf(JsTypeError.class).hasMessage("Cannot assign undefined to the property x of C, because its type is int");
     }
 
     @ParameterizedTest
@@ -518,6 +569,22 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return new B(true).x
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDeleteOfDeclaredFields(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                class A {
+                  a: string = "abc";
+                }
+                function f() {
+                  let p = new A();
+                  let a: any = p;
+                  delete a.a;
+                  return ("a" in p) + ":" + p.a;
+                }"""))
+                .isInstanceOf(JsTypeError.class).hasMessage("Cannot delete the member a of A, because its class declares it");
     }
 
     @ParameterizedTest
@@ -1019,6 +1086,85 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNamesOfDynamicMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                }
+                class C {
+                  x = 1;
+                  getX(): number {
+                    return 7;
+                  }
+                }
+                function f() {
+                  let c = new C();
+                  let p: P = c;
+                  return c.x + ":" + p.x + ":" + JSON.stringify(c);
+                }""")).isEqualTo("1:1:{\"x\":1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class P {
+                  x = 1;
+                  setX(v: int): void {
+                    this.x = v + 10;
+                  }
+                }
+                function f() {
+                  let p = new P();
+                  let q: any = p;
+                  q.x = 3;
+                  return p.x;
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface X {
+                  "get foo": string;
+                }
+                function f() {
+                  let p: X = { "get foo": "yes" };
+                  return JSON.stringify(p);
+                }""")).isEqualTo("{\"get foo\":\"yes\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  "get foo": string;
+                  "set foo": number;
+                  foo: string;
+                }
+                function f() {
+                  let p: P = {
+                    "get foo": "yes",
+                    "set foo": 4,
+                    get foo() {
+                      return "real";
+                    },
+                  };
+                  let s = "";
+                  for (let k in p) s += k + ";";
+                  return s + JSON.stringify(p) + JSON.stringify({ ...p });
+                }"""))
+                .isEqualTo("get foo;set foo;foo;{\"get foo\":\"yes\",\"set foo\":4,\"foo\":\"real\"}{\"get foo\":\"yes\","
+                        + "\"set foo\":4,\"foo\":\"real\"}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  y?: number;
+                  getY() {
+                    return 9;
+                  }
+                  setX(v: int) {
+                    this.x = -v;
+                  }
+                }
+                function f() {
+                  let c = new C();
+                  let q: any = c;
+                  q.x = 3;
+                  q.y = 4;
+                  return [c.x, c.y, q.x, q.y, JSON.stringify(c), "getY" in q, "Y" in q].join();
+                }""")).isEqualTo("3,4,3,4,{\"x\":3,\"y\":4},true,false");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNamesOfMembers(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
@@ -1190,6 +1336,78 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                   const a: Object = new A();
                   return a.equals(new A())
                 }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testPrivateNamesOfOtherClasses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                }
+                class C {
+                  x = 1;
+                  #id = 2;
+                  static is(o: any) {
+                    return #id in o;
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  return C.is(p) + ":" + (p instanceof C);
+                }""")).isEqualTo("true:true");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  static #id = 2;
+                  static is(o: any) {
+                    return #id in o;
+                  }
+                }
+                function f() {
+                  return C.is(new C());
+                }""")).isEqualTo(false);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                class C {
+                  #id = 2;
+                  static is(o: any) {
+                    return #id in o;
+                  }
+                }
+                function f() {
+                  return C.is(null);
+                }"""))
+                .isInstanceOf(JsTypeError.class).hasMessage("Cannot use 'in' to search for a private member in null");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  #id = 2;
+                  static #s = 1;
+                  static is(o: any) {
+                    return #id in o;
+                  }
+                  static st(o: any) {
+                    return #s in o;
+                  }
+                  #m() {}
+                  hm(o: any) {
+                    return #m in o;
+                  }
+                  get #g() {
+                    return 1;
+                  }
+                  hg(o: any) {
+                    return #g in o;
+                  }
+                }
+                class D extends C {}
+                function f() {
+                  let r = "";
+                  try {
+                    C.is(5);
+                  } catch (e) {
+                    r = "te";
+                  }
+                  return [C.is(new D()), C.is({}), C.st(new C()), new C().hm(new D()), new C().hg({}), r].join();
+                }""")).isEqualTo("true,false,false,true,false,te");
     }
 
     @ParameterizedTest

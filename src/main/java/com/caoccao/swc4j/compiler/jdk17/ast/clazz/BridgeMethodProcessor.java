@@ -23,6 +23,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.*;
 import com.caoccao.swc4j.compiler.memory.*;
@@ -34,6 +35,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.*;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -57,6 +59,102 @@ public final class BridgeMethodProcessor {
         this.compiler = compiler;
     }
 
+    private static void addSourceName(
+            ClassWriter classWriter, MethodInfo methodInfo, String name, String propertyName, boolean isOptional) {
+        int parameterCount = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).size();
+        if (propertyName != null) {
+            classWriter.addSourceName(methodInfo.methodName(), parameterCount,
+                    JavaTypeInfo.INDEX_PROPERTY.equals(propertyName) ? ClassWriter.SourceNameKind.INDEX
+                            : ClassWriter.SourceNameKind.ACCESSOR, propertyName, isOptional);
+        } else if (isOptional || !JvmNameUtils.encode(name).equals(methodInfo.methodName())) {
+            classWriter.addSourceName(
+                    methodInfo.methodName(), parameterCount, ClassWriter.SourceNameKind.METHOD, name, isOptional);
+        }
+    }
+
+    /**
+     * Tell the runtime the names that the methods of a class or an interface have in the source code.
+     *
+     * @param classWriter the class writer
+     * @param typeInfo    the class or the interface, whose accessors are the ones that it declares
+     */
+    public static void addSourceNames(ClassWriter classWriter, JavaTypeInfo typeInfo) {
+        Set<MethodInfo> accessors = Collections.newSetFromMap(new IdentityHashMap<>());
+        typeInfo.getProperties().forEach((name, propertyInfo) -> {
+            for (MethodInfo accessor : Arrays.asList(propertyInfo.getter(), propertyInfo.setter())) {
+                if (accessor != null && !accessor.isStatic()) {
+                    accessors.add(accessor);
+                    addSourceName(classWriter, accessor, name, name, typeInfo.isOptionalMethod(accessor));
+                }
+            }
+        });
+        typeInfo.getMethods().forEach((name, methodInfos) -> methodInfos.stream()
+                .filter(methodInfo -> !accessors.contains(methodInfo) && !methodInfo.isStatic())
+                .forEach(methodInfo -> addSourceName(
+                        classWriter, methodInfo, name, null, typeInfo.isOptionalMethod(methodInfo))));
+    }
+
+    /**
+     * Generate the overload of a method for its omitted parameters, which are null.
+     *
+     * @param compiler    the compiler
+     * @param classWriter the class writer
+     * @param ast         the declaration for messages
+     * @param methodInfo  the overload
+     * @param isVarArgs   true if the last parameter of the full method is a rest parameter
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static void generateDefaultOverload(
+            ByteCodeCompiler compiler, ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, boolean isVarArgs)
+            throws Swc4jByteCodeCompilerException {
+        String fullDescriptor = methodInfo.signature().fullDescriptor();
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<String> fullParamTypes = ScoreUtils.parseParameterDescriptors(fullDescriptor);
+        CodeBuilder code = new CodeBuilder();
+        code.aload(0);
+        int slot = 1;
+        for (int i = 0; i < fullParamTypes.size(); i++) {
+            String type = fullParamTypes.get(i);
+            if (i < paramTypes.size()) {
+                CodeGeneratorUtils.loadParameter(code, slot, type);
+                slot += CodeGeneratorUtils.getSlotSize(type);
+            } else if (isVarArgs && i == fullParamTypes.size() - 1) {
+                code.iconst(0);
+                CodeGeneratorUtils.newArray(code, classWriter, TypeConversionUtils.getArrayElementType(type));
+            } else {
+                code.aconst_null();
+            }
+        }
+        if (classWriter.isInterface()) {
+            CallUtils.generateInterfaceCall(
+                    code, classWriter, classWriter.getClassName(), methodInfo.methodName(), fullDescriptor);
+        } else {
+            code.invokevirtual(classWriter.getConstantPool().addMethodRef(
+                    classWriter.getClassName(), methodInfo.methodName(), fullDescriptor));
+        }
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                methodInfo.methodName(), methodInfo.descriptor(), ast, null);
+    }
+
+    /**
+     * Generate the code that throws a TypeError.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param message     the message
+     */
+    public static void generateTypeError(CodeBuilder code, ClassWriter classWriter, String message) {
+        var cp = classWriter.getConstantPool();
+        String errorClass = "com/caoccao/swc4j/exceptions/JsTypeError";
+        code.newInstance(cp.addClass(errorClass));
+        code.dup();
+        code.ldc(cp.addString(message));
+        code.invokespecial(cp.addMethodRef(errorClass, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;)V"));
+        code.athrow();
+    }
+
     private static String getKey(MethodInfo methodInfo) {
         return methodInfo.methodName() + methodInfo.descriptor();
     }
@@ -69,6 +167,28 @@ public final class BridgeMethodProcessor {
                 : accessorName.startsWith("is") ? 2 : 0;
         return prefixLength == 0 || accessorName.length() == prefixLength ? accessorName
                 : Character.toLowerCase(accessorName.charAt(prefixLength)) + accessorName.substring(prefixLength + 1);
+    }
+
+    /**
+     * Does an overload for omitted arguments belong to a method with a rest parameter.
+     *
+     * @param typeInfo   the interface
+     * @param name       the name in the source code
+     * @param methodInfo the overload
+     * @return true : yes, false : no
+     */
+    public static boolean hasRestParameter(JavaTypeInfo typeInfo, String name, MethodInfo methodInfo) {
+        return typeInfo.getMethodOverloads(name).stream().anyMatch(fullMethodInfo -> fullMethodInfo.isVarArgs()
+                && fullMethodInfo.descriptor().equals(methodInfo.signature().fullDescriptor()));
+    }
+
+    /**
+     * Are two methods of different interfaces with the same descriptor different members of an object.
+     */
+    private static boolean isAmbiguous(InheritedMethod method, InheritedMethod otherMethod) {
+        return method.methodInfo.isAbstract() && otherMethod.methodInfo.isAbstract()
+                && !Objects.equals(method.propertyName, otherMethod.propertyName)
+                && (method.propertyName != null || otherMethod.propertyName != null);
     }
 
     /**
@@ -122,7 +242,8 @@ public final class BridgeMethodProcessor {
     /**
      * Collect the instance methods that a class can override, those of the class itself first.
      */
-    private void collectMethods(String owner, Map<String, InheritedMethod> methods, Set<String> visited) {
+    private void collectMethods(ISwc4jAst ast, String owner, Map<String, InheritedMethod> methods, Set<String> visited)
+            throws Swc4jByteCodeCompilerException {
         if (!visited.add(owner)) {
             return;
         }
@@ -137,8 +258,17 @@ public final class BridgeMethodProcessor {
                 for (MethodInfo methodInfo : entry.getValue()) {
                     if (!methodInfo.isStatic() && methodInfo.access() != MemberAccess.PRIVATE
                             && !ConstantJavaMethod.METHOD_INIT.equals(methodInfo.methodName())) {
-                        methods.putIfAbsent(getKey(methodInfo), new InheritedMethod(owner, entry.getKey(), methodInfo,
-                                propertyNames.get(methodInfo), typeInfo.isOptionalMethod(methodInfo), false));
+                        InheritedMethod method = new InheritedMethod(owner, entry.getKey(), methodInfo,
+                                propertyNames.get(methodInfo), typeInfo.isOptionalMethod(methodInfo), false);
+                        InheritedMethod otherMethod = methods.putIfAbsent(getKey(methodInfo), method);
+                        if (otherMethod != null && typeInfo.isInterface() && isAmbiguous(method, otherMethod)) {
+                            // The interfaces were compiled at different times
+                            throw getException(ast, "The members " + method.name + " of " + owner.replace('/', '.')
+                                    + " and " + otherMethod.name + " of " + otherMethod.owner.replace('/', '.')
+                                    + " have the same method " + TypeConversionUtils.toMethodText(
+                                    methodInfo.methodName(), methodInfo.descriptor())
+                                    + ", so a class cannot implement both interfaces");
+                        }
                     }
                 }
             }
@@ -156,10 +286,10 @@ public final class BridgeMethodProcessor {
             }
         }
         for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, owner)) {
-            collectMethods(superType, methods, visited);
+            collectMethods(ast, superType, methods, visited);
         }
         if (!ClassHierarchyUtils.isInterface(compiler, owner)) {
-            collectMethods(ConstantJavaType.JAVA_LANG_OBJECT, methods, visited);
+            collectMethods(ast, ConstantJavaType.JAVA_LANG_OBJECT, methods, visited);
         }
     }
 
@@ -268,21 +398,25 @@ public final class BridgeMethodProcessor {
         checkOverrides(ast, typeInfo);
         generateErrorAccessors(classWriter, ast, typeInfo);
         Map<String, InheritedMethod> methods = new LinkedHashMap<>();
-        collectMethods(internalName, methods, new HashSet<>());
+        collectMethods(ast, internalName, methods, new HashSet<>());
         Set<String> optionalFields = new HashSet<>();
         // A method with the same descriptor overrides exactly this inherited one
         Set<String> inheritedKeys = new HashSet<>();
         Map<String, InheritedMethod> inheritedMethods = new LinkedHashMap<>();
         for (String superType : ClassHierarchyUtils.getSuperTypes(compiler, internalName)) {
-            collectMethods(superType, inheritedMethods, new HashSet<>(Set.of(internalName)));
+            collectMethods(ast, superType, inheritedMethods, new HashSet<>(Set.of(internalName)));
         }
-        collectMethods(ConstantJavaType.JAVA_LANG_OBJECT, inheritedMethods, new HashSet<>(Set.of(internalName)));
+        collectMethods(ast, ConstantJavaType.JAVA_LANG_OBJECT, inheritedMethods, new HashSet<>(Set.of(internalName)));
         inheritedMethods.values().stream().filter(method -> !method.methodInfo.isDefaultOverload())
                 .forEach(method -> inheritedKeys.add(getKey(method.methodInfo)));
         for (Map.Entry<String, InheritedMethod> entry : methods.entrySet()) {
             InheritedMethod method = entry.getValue();
             MethodInfo methodInfo = method.methodInfo;
+            addSourceName(classWriter, methodInfo, method.name, method.propertyName, false);
             if (method.owner.equals(internalName) || method.isFinal) {
+                continue;
+            }
+            if (methodInfo.isDefaultOverload() && generateDefaultOverload(classWriter, ast, typeInfo, method)) {
                 continue;
             }
             if (!methodInfo.isAbstract()) {
@@ -293,6 +427,7 @@ public final class BridgeMethodProcessor {
                                         && !candidate.isDefaultOverload() && !inheritedKeys.contains(getKey(candidate))));
                 if (override.isPresent()) {
                     generateBridgeMethod(classWriter, ast, methodInfo, override.get());
+                    generateMaskedBridgeMethod(classWriter, ast, methodInfo, override.get());
                 }
                 continue;
             }
@@ -306,9 +441,11 @@ public final class BridgeMethodProcessor {
                 generateAccessor(classWriter, ast, methodInfo, propertyField);
                 continue;
             }
-            List<MethodInfo> implementations = Stream.concat(Stream.of(method.name, getPropertyName(method.name))
-                            .flatMap(name -> getImplementations(internalName, name).stream()),
-                    getPropertyImplementation(internalName, method).stream()).toList();
+            Optional<MethodInfo> accessor = getPropertyImplementation(internalName, method);
+            // Without a property, a method with the name of the accessor implements it
+            List<MethodInfo> implementations = accessor.map(List::of).orElseGet(
+                    () -> Stream.of(method.name, getPropertyName(method.name))
+                            .flatMap(name -> getImplementations(internalName, name).stream()).toList());
             if (implementations.stream().anyMatch(candidate -> getKey(candidate).equals(getKey(methodInfo)))) {
                 continue;
             }
@@ -323,13 +460,15 @@ public final class BridgeMethodProcessor {
                 generateAccessor(classWriter, ast, methodInfo, field);
             } else if (method.propertyName != null && isFunctionProperty(internalName, method)) {
                 generateMethodValue(classWriter, ast, method);
+            } else if (!isAbstract && isReadOnlyProperty(internalName, method)) {
+                // The property can be optional, but the class has it
+                generateErrorMethod(classWriter, ast, methodInfo, "Cannot set property " + method.propertyName + " of "
+                        + TypeConversionUtils.descriptorToTypeName("L" + internalName + ";") + " which has only a getter");
             } else if (method.isOptional && method.propertyName != null) {
                 generateOptionalProperty(classWriter, ast, method, optionalFields);
             } else if (method.isOptional) {
-                generateDefaultMethod(classWriter, ast, methodInfo);
-            } else if (!isAbstract && isReadOnlyProperty(internalName, method)) {
-                generateErrorMethod(classWriter, ast, methodInfo, "Cannot set property " + method.propertyName + " of "
-                        + TypeConversionUtils.descriptorToTypeName("L" + internalName + ";") + " which has only a getter");
+                // The runtime knows by the synthetic method that the object does not have the member
+                generateErrorMethod(classWriter, ast, methodInfo, method.name + " is not a function");
             } else if (!isAbstract && isAssertedLiteral) {
                 generateErrorMethod(classWriter, ast, methodInfo, method.name + " is not a function");
             } else if (!isAbstract) {
@@ -353,6 +492,22 @@ public final class BridgeMethodProcessor {
         code.aload(0);
         if (ConstantJavaType.ABBR_VOID.equals(methodInfo.returnType())) {
             String type = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(0);
+            if (fieldInfo.isReadonly() || storedField.fieldInfo().isReadonly()) {
+                generateErrorMethod(classWriter, ast, methodInfo,
+                        "Cannot assign to read only property " + JvmNameUtils.decode(fieldInfo.name()) + " of "
+                                + classWriter.getClassName().replace('/', '.'));
+                return;
+            }
+            if (TypeConversionUtils.isPrimitiveType(storedType) && !TypeConversionUtils.isPrimitiveType(type)) {
+                // The property of the interface is optional, but the field always has a value
+                code.aload(1);
+                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                code.ifnonnull(0);
+                generateTypeError(code, classWriter, "Cannot assign undefined to the property "
+                        + JvmNameUtils.decode(fieldInfo.name()) + " of " + classWriter.getClassName().replace('/', '.')
+                        + ", because its type is " + TypeConversionUtils.descriptorToTypeName(storedType));
+                CodeGeneratorUtils.patchBranches(code, presentBranches);
+            }
             CodeGeneratorUtils.loadParameter(code, 1, type);
             ValueConversionUtils.convert(compiler, code, classWriter, ast, type, fieldInfo.descriptor());
             ValueConversionUtils.convert(compiler, code, classWriter, ast, fieldInfo.descriptor(), storedType);
@@ -392,20 +547,89 @@ public final class BridgeMethodProcessor {
     }
 
     /**
-     * Generate the implementation of an optional member that a class does not have. The method is synthetic, so the runtime
-     * knows that the object does not have the member.
+     * Generate the overload of a method for omitted arguments if the class inherits several ones or if it has another method
+     * for this case.
+     *
+     * @return false if the inherited overload is the right one
      */
-    private void generateDefaultMethod(ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo)
+    private boolean generateDefaultOverload(
+            ClassWriter classWriter, ISwc4jAst ast, JavaTypeInfo typeInfo, InheritedMethod method)
             throws Swc4jByteCodeCompilerException {
-        CodeBuilder code = new CodeBuilder();
-        if (!ConstantJavaType.ABBR_VOID.equals(methodInfo.returnType())) {
-            CodeGeneratorUtils.loadDefaultValue(code, methodInfo.returnType());
+        if (ClassHierarchyUtils.isInterface(compiler, method.owner)) {
+            // The overload of an interface calls the full method, which decides about its missing arguments
+            generateDefaultOverloads(classWriter, ast, typeInfo.getInternalName());
+            return true;
         }
-        CodeGeneratorUtils.generateReturn(
-                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
-        MethodGenerationUtils.addMethod(compiler, classWriter, code,
-                MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC,
-                methodInfo.methodName(), methodInfo.descriptor(), ast, null);
+        MethodInfo methodInfo = method.methodInfo;
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        MethodInfo override = typeInfo.getMethodOverloads(method.name).stream().filter(candidate ->
+                        candidate.isDefaultOverload() && !candidate.isStatic() && ScoreUtils
+                                .parseParameterDescriptors(candidate.descriptor()).size() == paramTypes.size()
+                                && isImplementation(candidate, methodInfo))
+                .findFirst().orElse(null);
+        if (override == null) {
+            return false;
+        }
+        List<String> types = ScoreUtils.parseParameterDescriptors(override.descriptor());
+        List<String> fullTypes = ScoreUtils.parseParameterDescriptors(methodInfo.signature().fullDescriptor());
+        boolean isUndefinedPossible = IntStream.range(0, types.size()).anyMatch(i ->
+                TypeConversionUtils.isPrimitiveType(types.get(i))
+                        && !TypeConversionUtils.isPrimitiveType(paramTypes.get(i)));
+        if (isUndefinedPossible && fullTypes.subList(paramTypes.size(), fullTypes.size()).stream()
+                .noneMatch(TypeConversionUtils::isPrimitiveType)) {
+            // The other arguments can be undefined, too, which the full method checks
+            generateDefaultOverload(compiler, classWriter, ast, methodInfo, false);
+        } else {
+            generateBridgeMethod(classWriter, ast, methodInfo, override);
+        }
+        return true;
+    }
+
+    /**
+     * Generate the overloads for omitted arguments that a type inherits from several interfaces of which none extends the
+     * other, because the JVM does not select one of them.
+     *
+     * @param classWriter  the class writer
+     * @param ast          the declaration for messages
+     * @param internalName the internal name of the class or the interface
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public void generateDefaultOverloads(ClassWriter classWriter, ISwc4jAst ast, String internalName)
+            throws Swc4jByteCodeCompilerException {
+        Map<String, List<DefaultOverload>> overloads = new LinkedHashMap<>();
+        Set<String> implementedKeys = new HashSet<>();
+        Deque<String> pendingTypes = new ArrayDeque<>(List.of(internalName));
+        Set<String> visitedTypes = new HashSet<>();
+        while (!pendingTypes.isEmpty()) {
+            String owner = pendingTypes.remove();
+            JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+            if (!visitedTypes.add(owner) || typeInfo == null || !typeInfo.isDeclaredInTypeScript()) {
+                continue;
+            }
+            typeInfo.getMethods().forEach((name, methodInfos) -> methodInfos.stream()
+                    .filter(methodInfo -> !methodInfo.isStatic() && !methodInfo.isAbstract()).forEach(methodInfo -> {
+                        if (typeInfo.isInterface() && !owner.equals(internalName)) {
+                            overloads.computeIfAbsent(getKey(methodInfo), key -> new ArrayList<>())
+                                    .add(new DefaultOverload(
+                                            owner, methodInfo, hasRestParameter(typeInfo, name, methodInfo)));
+                        } else {
+                            implementedKeys.add(getKey(methodInfo));
+                        }
+                    }));
+            pendingTypes.addAll(ClassHierarchyUtils.getSuperTypes(compiler, owner));
+        }
+        for (Map.Entry<String, List<DefaultOverload>> entry : overloads.entrySet()) {
+            List<DefaultOverload> candidates = entry.getValue();
+            List<DefaultOverload> specificCandidates = candidates.stream().filter(candidate -> candidates.stream().noneMatch(
+                    otherCandidate -> !otherCandidate.owner.equals(candidate.owner) && ClassHierarchyUtils.isAssignable(
+                            compiler, "L" + otherCandidate.owner + ";", "L" + candidate.owner + ";"))).toList();
+            MethodInfo methodInfo = candidates.get(0).methodInfo;
+            if (specificCandidates.size() > 1 && !implementedKeys.contains(entry.getKey())
+                    && !classWriter.hasMethod(methodInfo.methodName(), methodInfo.descriptor())) {
+                generateDefaultOverload(compiler, classWriter, ast,
+                        specificCandidates.get(0).methodInfo, specificCandidates.get(0).isVarArgs);
+            }
+        }
     }
 
     /**
@@ -436,14 +660,8 @@ public final class BridgeMethodProcessor {
      */
     private void generateErrorMethod(ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, String message)
             throws Swc4jByteCodeCompilerException {
-        var cp = classWriter.getConstantPool();
-        String errorClass = "com/caoccao/swc4j/exceptions/JsTypeError";
         CodeBuilder code = new CodeBuilder();
-        code.newInstance(cp.addClass(errorClass));
-        code.dup();
-        code.ldc(cp.addString(message));
-        code.invokespecial(cp.addMethodRef(errorClass, ConstantJavaMethod.METHOD_INIT, "(Ljava/lang/String;)V"));
-        code.athrow();
+        generateTypeError(code, classWriter, message);
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
                 MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC,
                 methodInfo.methodName(), methodInfo.descriptor(), ast, null);
@@ -498,6 +716,65 @@ public final class BridgeMethodProcessor {
     }
 
     /**
+     * Generate the overload with masks of an inherited method whose parameters have default values. The method that
+     * overrides it decides about undefined arguments, although its descriptor is another one.
+     */
+    private void generateMaskedBridgeMethod(
+            ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, MethodInfo implementation)
+            throws Swc4jByteCodeCompilerException {
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<String> types = ScoreUtils.parseParameterDescriptors(implementation.descriptor());
+        if (!methodInfo.hasMaskedOverload() || methodInfo.isVarArgs() || implementation.isVarArgs()) {
+            return;
+        }
+        for (int index : methodInfo.signature().defaultParameters()) {
+            if (index < types.size() && TypeConversionUtils.isPrimitiveType(types.get(index))
+                    && !implementation.hasMaskedOverload()) {
+                // The method always needs a value, which is the default value of the inherited method
+                return;
+            }
+        }
+        CodeBuilder code = createCodeBuilder(classWriter);
+        LocalVariableTable localVariableTable =
+                compiler.getMemory().getCompilationContext().getLocalVariableTable();
+        int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
+        int[] maskSlots = new int[DefaultMaskUtils.getMaskCount(paramTypes.size())];
+        for (int i = 0; i < maskSlots.length; i++) {
+            maskSlots[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        }
+        code.aload(0);
+        for (int i = 0; i < types.size(); i++) {
+            List<Integer> endBranches = List.of();
+            if (methodInfo.signature().defaultParameters().contains(i)) {
+                code.iload(maskSlots[i / DefaultMaskUtils.MASK_SIZE]);
+                CodeGeneratorUtils.loadInt(code, classWriter, DefaultMaskUtils.getBit(i));
+                code.iand();
+                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                code.ifeq(0);
+                CodeGeneratorUtils.loadDefaultValue(code, types.get(i));
+                endBranches = CodeGeneratorUtils.generateGoto(code);
+                CodeGeneratorUtils.patchBranches(code, presentBranches);
+            }
+            CodeGeneratorUtils.loadParameter(code, slots[i], paramTypes.get(i));
+            ValueConversionUtils.convert(compiler, code, classWriter, ast, paramTypes.get(i), types.get(i));
+            CodeGeneratorUtils.patchBranches(code, endBranches);
+        }
+        MethodInfo target = implementation;
+        if (implementation.hasMaskedOverload()) {
+            target = CallUtils.generateDefaultMasks(code, classWriter, implementation,
+                    new int[DefaultMaskUtils.getMaskCount(types.size())], maskSlots);
+        }
+        code.invokevirtual(classWriter.getConstantPool().addMethodRef(
+                classWriter.getClassName(), target.methodName(), target.descriptor()));
+        ForwardingUtils.generateReturn(
+                compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
+        MethodGenerationUtils.addMethod(compiler, classWriter, code,
+                methodInfo.access().getAccessFlag() | ACC_BRIDGE_SYNTHETIC,
+                DefaultMaskUtils.getMaskedName(methodInfo.methodName()), methodInfo.descriptor().replace(")",
+                        DefaultMaskUtils.getMaskedParameters(false, paramTypes.size()) + ")"), ast);
+    }
+
+    /**
      * Generate an accessor whose value is a method of the class.
      */
     private void generateMethodValue(ClassWriter classWriter, ISwc4jAst ast, InheritedMethod method)
@@ -535,13 +812,14 @@ public final class BridgeMethodProcessor {
     public void generateOptionalMethods(ClassWriter classWriter, ISwc4jAst ast, String interfaceName)
             throws Swc4jByteCodeCompilerException {
         Map<String, InheritedMethod> methods = new LinkedHashMap<>();
-        collectMethods(interfaceName, methods, new HashSet<>());
+        collectMethods(ast, interfaceName, methods, new HashSet<>());
+        generateDefaultOverloads(classWriter, ast, interfaceName);
         Set<String> optionalFields = new HashSet<>();
         for (InheritedMethod method : methods.values()) {
             if (method.isOptional && method.propertyName != null) {
                 generateOptionalProperty(classWriter, ast, method, optionalFields);
             } else if (method.isOptional) {
-                generateDefaultMethod(classWriter, ast, method.methodInfo);
+                generateErrorMethod(classWriter, ast, method.methodInfo, method.name + " is not a function");
             }
         }
     }
@@ -593,7 +871,10 @@ public final class BridgeMethodProcessor {
     }
 
     private List<MethodInfo> getImplementations(String internalName, String name) {
+        // The overload of an interface for omitted arguments calls the method, so it does not implement it
         return compiler.getMemberResolver().getMethods(internalName, name).stream()
+                .filter(method -> !method.methodInfo().isDefaultOverload()
+                        || !ClassHierarchyUtils.isInterface(compiler, method.owner()))
                 .map(MemberResolver.ResolvedMethod::methodInfo)
                 .filter(candidate -> !candidate.isAbstract() && !candidate.isStatic()
                         && candidate.access() == MemberAccess.PUBLIC).toList();
@@ -615,7 +896,8 @@ public final class BridgeMethodProcessor {
         String inheritedType = inheritedMethod.returnType();
         return ConstantJavaType.ABBR_VOID.equals(inheritedType) || type.equals(inheritedType)
                 || !ConstantJavaType.ABBR_VOID.equals(type)
-                && compiler.getMemberResolver().isConvertible(type, inheritedType)
+                && (compiler.getMemberResolver().isConvertible(type, inheritedType)
+                || compiler.getInterfaceAdapterResolver().isStructurallyConvertible(type, inheritedType))
                 || ConstantJavaType.ABBR_VOID.equals(type) && !TypeConversionUtils.isPrimitiveType(inheritedType)
                 ? null : "its result " + TypeConversionUtils.descriptorToTypeName(type) + " does not fit "
                 + TypeConversionUtils.descriptorToTypeName(inheritedType);
@@ -629,8 +911,7 @@ public final class BridgeMethodProcessor {
                 : compiler.getMemberResolver().findProperty(internalName, method.propertyName);
         MethodInfo accessor = property == null ? null : ConstantJavaType.ABBR_VOID.equals(method.methodInfo.returnType())
                 ? property.propertyInfo().setter() : property.propertyInfo().getter();
-        return Optional.ofNullable(accessor).filter(candidate -> !candidate.isAbstract() && !candidate.isStatic()
-                && !candidate.methodName().equals(method.methodInfo.methodName()));
+        return Optional.ofNullable(accessor).filter(candidate -> !candidate.isAbstract() && !candidate.isStatic());
     }
 
     /**
@@ -670,6 +951,16 @@ public final class BridgeMethodProcessor {
                 compiler.getMemberResolver().findProperty(internalName, method.propertyName);
         MethodInfo getter = property == null ? null : property.propertyInfo().getter();
         return getter != null && !getter.isStatic() && !getter.isAbstract();
+    }
+
+    /**
+     * An overload for omitted arguments that an interface has.
+     *
+     * @param owner      the internal name of the interface
+     * @param methodInfo the overload
+     * @param isVarArgs  true if the last parameter of the full method is a rest parameter
+     */
+    private record DefaultOverload(String owner, MethodInfo methodInfo, boolean isVarArgs) {
     }
 
     /**

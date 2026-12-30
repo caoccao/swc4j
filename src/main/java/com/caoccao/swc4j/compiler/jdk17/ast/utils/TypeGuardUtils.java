@@ -20,32 +20,44 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstClassMethod;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
+import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstParenExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTaggedTpl;
 import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsAsExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsNonNullExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUpdateExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.miscs.Swc4jAstOptCall;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstSwitchCase;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstDoWhileStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForInStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForOfStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstForStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstReturnStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstSwitchStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTryStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstWhileStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.AssignmentAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.TypeNarrowing;
@@ -57,6 +69,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
 import java.util.*;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -75,7 +88,7 @@ public final class TypeGuardUtils {
             Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
         List<Object> reference = type == null ? null : ValueLocation.getReference(compiler, expr);
         if (reference != null) {
-            types.put(reference, new TypeNarrowing.NarrowedType(type, getPath(expr)));
+            types.put(reference, new TypeNarrowing.NarrowedType(type, getPath(compiler, expr)));
         }
     }
 
@@ -87,7 +100,7 @@ public final class TypeGuardUtils {
             Swc4jAstMemberExpr memberExpr,
             Predicate<Set<?>> filter,
             Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
-        String memberName = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
+        String memberName = ValueLocation.getConstantName(compiler, memberExpr);
         GenericTypeInfo.ElementType type = memberName == null ? null : getType(compiler, memberExpr.getObj());
         if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
             add(compiler, memberExpr.getObj(), select(compiler, type, unionType -> {
@@ -96,6 +109,34 @@ public final class TypeGuardUtils {
                         ? null : memberType.genericTypeInfo().getLiterals();
                 return literals == null || filter.test(literals);
             }), types);
+        }
+    }
+
+    /**
+     * Give the variables that are initialized with a doubtful value the type that the source code expects, because the
+     * declared type of the value does not have the same members.
+     */
+    private static void addVariableTypes(ByteCodeCompiler compiler, Swc4jAstVarDecl varDecl)
+            throws Swc4jByteCodeCompilerException {
+        TypeNarrowing typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
+        Map<List<Object>, TypeNarrowing.NarrowedType> types = new HashMap<>();
+        for (Swc4jAstVarDeclarator declarator : varDecl.getDecls()) {
+            if (declarator.getInit().isPresent() && declarator.getName() instanceof Swc4jAstBindingIdent bindingIdent
+                    && bindingIdent.getTypeAnn().isEmpty() && hasDoubtfulOperand(compiler, declarator.getInit().get())) {
+                List<Object> reference = ValueLocation.getReference(compiler, bindingIdent);
+                String type = compiler.getTypeResolver().inferTypeFromExpr(bindingIdent.getId());
+                typeNarrowing.setTrusting(true);
+                GenericTypeInfo.ElementType expectedType =
+                        compiler.getTypeResolver().inferElementType(declarator.getInit().get());
+                typeNarrowing.setTrusting(false);
+                if (reference != null && expectedType.type() != null && !expectedType.type().equals(type)) {
+                    types.put(reference, new TypeNarrowing.NarrowedType(
+                            expectedType, List.of(bindingIdent.getId().getSym()), true));
+                }
+            }
+        }
+        if (!types.isEmpty()) {
+            typeNarrowing.setTypes(types);
         }
     }
 
@@ -114,7 +155,7 @@ public final class TypeGuardUtils {
         } else if (expr instanceof Swc4jAstMemberExpr memberExpr) {
             // The member is true or false in each type of the union, as in result.ok
             addMemberTypes(compiler, memberExpr, literals -> literals.stream().anyMatch(
-                    value -> isTruthy(value) == outcome), types);
+                    value -> isTruthy(getValue(compiler, value)) == outcome), types);
         } else if (expr instanceof Swc4jAstCallExpr callExpr) {
             MethodInfo.TypeGuard typeGuard = compiler.getCallExpressionProcessor().findTypeGuard(callExpr);
             if (typeGuard != null && typeGuard.index() < callExpr.getArgs().size()) {
@@ -143,6 +184,7 @@ public final class TypeGuardUtils {
                     if (outcome == (binExpr.getOp() == Swc4jAstBinaryOp.LogicalAnd)) {
                         // Both operands have the outcome
                         collect(compiler, binExpr.getLeft(), outcome, types);
+                        doubt(compiler, binExpr.getRight(), types);
                         collectNext(compiler, types, nextTypes ->
                                 collect(compiler, binExpr.getRight(), outcome, nextTypes));
                     } else {
@@ -151,6 +193,7 @@ public final class TypeGuardUtils {
                         collect(compiler, binExpr.getLeft(), outcome, leftTypes);
                         Map<List<Object>, TypeNarrowing.NarrowedType> rightTypes = new HashMap<>();
                         collect(compiler, binExpr.getLeft(), !outcome, rightTypes);
+                        doubt(compiler, binExpr.getRight(), rightTypes);
                         collectNext(compiler, rightTypes, nextTypes ->
                                 collect(compiler, binExpr.getRight(), outcome, nextTypes));
                         types.putAll(join(compiler, leftTypes, rightTypes));
@@ -192,7 +235,7 @@ public final class TypeGuardUtils {
 
     /**
      * Collect the types of a condition that a constant holds, as in {@code const isText = typeof x === "string"}. They are
-     * only valid if nothing changes the variables of the condition.
+     * only valid if nothing changes the variables of the condition before the constant is used.
      */
     private static void collectAlias(
             ByteCodeCompiler compiler,
@@ -203,7 +246,8 @@ public final class TypeGuardUtils {
         CompilationContext context = compiler.getMemory().getCompilationContext();
         ISwc4jAstExpr constantExpr = context.getInferredType(name, null) == null
                 ? null : context.getVariableDetails(name).constantExpr();
-        if (constantExpr == null || AstUtils.stripParentheses(constantExpr) instanceof Swc4jAstIdent) {
+        if (constantExpr == null || AstUtils.stripParentheses(constantExpr) instanceof Swc4jAstIdent aliasIdent
+                && aliasIdent.getSym().equals(name)) {
             return;
         }
         ISwc4jAst root = ident;
@@ -211,6 +255,11 @@ public final class TypeGuardUtils {
             root = root.getParent();
         }
         ISwc4jAst function = root;
+        if (AstUtils.stripParentheses(constantExpr) instanceof Swc4jAstIdent aliasIdent
+                && AssignmentAnalyzer.getDeclarationCount(function, aliasIdent.getSym()) > 1) {
+            // The name can be another constant here
+            return;
+        }
         Map<List<Object>, TypeNarrowing.NarrowedType> aliasTypes = new HashMap<>();
         try {
             collect(compiler, constantExpr, outcome, aliasTypes);
@@ -218,8 +267,8 @@ public final class TypeGuardUtils {
             // A function that uses the constant does not have to know the variables of its condition
             return;
         }
-        aliasTypes.values().removeIf(type -> isAssigned(function, type.path())
-                || getDeclarationCount(function, type.path().get(0)) > 1);
+        aliasTypes.values().removeIf(type -> isAssignedBetween(compiler, function, constantExpr, ident, type.path())
+                || AssignmentAnalyzer.getDeclarationCount(function, type.path().get(0)) > 1);
         types.putAll(aliasTypes);
     }
 
@@ -240,8 +289,12 @@ public final class TypeGuardUtils {
                     narrowToTypeOf(compiler, getType(compiler, unaryExpr.getArg()), name, isEqual), types);
             return;
         }
-        Predicate<Set<?>> filter = literals ->
-                isEqual ? literals.contains(value) : literals.size() > 1 || !literals.contains(value);
+        Object comparedValue = getValue(compiler, value);
+        Predicate<Set<?>> filter = literals -> {
+            boolean isContained = literals.stream().anyMatch(
+                    literal -> comparedValue.equals(getValue(compiler, literal)));
+            return isEqual ? isContained : literals.size() > 1 || !isContained;
+        };
         GenericTypeInfo.ElementType type = getType(compiler, innerExpr);
         if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
             add(compiler, innerExpr, select(compiler, type, unionType -> {
@@ -286,6 +339,26 @@ public final class TypeGuardUtils {
     }
 
     /**
+     * Remember the variables and the members that the next operand of a condition can change without naming them.
+     */
+    private static void doubt(
+            ByteCodeCompiler compiler, ISwc4jAstExpr expr, Map<List<Object>, TypeNarrowing.NarrowedType> types) {
+        if (!types.isEmpty()) {
+            BiPredicate<List<Object>, List<String>> filter = getHiddenChanges(compiler, expr);
+            types.replaceAll((reference, narrowedType) -> narrowedType.type() == null
+                    || !filter.test(reference, narrowedType.path()) ? narrowedType
+                    : new TypeNarrowing.NarrowedType(narrowedType.type(), narrowedType.path(), true));
+        }
+    }
+
+    /**
+     * Remember the variables and the members that a statement can change without naming them.
+     */
+    private static void doubt(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) {
+        compiler.getMemory().getCompilationContext().getTypeNarrowing().doubt(getHiddenChanges(compiler, stmt));
+    }
+
+    /**
      * Start a part of a function in which a condition has an outcome. {@link #exit} ends it. The statements in this part
      * call {@link #enterStatement} and {@link #exitStatement}, so a variable has the type until it changes.
      *
@@ -296,7 +369,7 @@ public final class TypeGuardUtils {
      */
     public static void enter(ByteCodeCompiler compiler, ISwc4jAstExpr testExpr, boolean outcome)
             throws Swc4jByteCodeCompilerException {
-        enter(compiler, testExpr, outcome, path -> isAssigned(testExpr, path));
+        enter(compiler, testExpr, outcome, path -> isAssigned(compiler, testExpr, path));
     }
 
     /**
@@ -311,7 +384,8 @@ public final class TypeGuardUtils {
     public static void enter(
             ByteCodeCompiler compiler, ISwc4jAstExpr testExpr, boolean outcome, ISwc4jAstExpr expr)
             throws Swc4jByteCodeCompilerException {
-        enter(compiler, testExpr, outcome, path -> isAssigned(testExpr, path) || isAssignedEarly(expr, path));
+        enter(compiler, testExpr, outcome,
+                path -> isAssigned(compiler, testExpr, path) || isAssignedEarly(compiler, expr, path));
     }
 
     private static void enter(
@@ -346,7 +420,8 @@ public final class TypeGuardUtils {
             // The statements after the switch statement only run if no label has the value
             boolean isLeft = ControlFlowUtils.isLeftByAllClauses(compiler, switchStmt);
             if (isLeft) {
-                enter(compiler, types -> collectNoLabel(compiler, switchStmt, types), path -> isAssigned(stmt, path));
+                enter(compiler, types -> collectNoLabel(compiler, switchStmt, types),
+                        path -> isAssigned(compiler, stmt, path));
             }
             return isLeft;
         }
@@ -359,7 +434,7 @@ public final class TypeGuardUtils {
             testExpr = exprStmt.getExpr();
         }
         if (testExpr != null) {
-            enter(compiler, testExpr, outcome == null || outcome, path -> isAssigned(stmt, path));
+            enter(compiler, testExpr, outcome == null || outcome, path -> isAssigned(compiler, stmt, path));
         }
         return testExpr != null;
     }
@@ -404,8 +479,43 @@ public final class TypeGuardUtils {
                 commonTypes = commonTypes == null ? caseTypes : join(compiler, commonTypes, caseTypes);
             }
             types.putAll(commonTypes);
-        }, path -> isAssigned(switchStmt.getDiscriminant(), path) || activeCases.subList(0, activeCases.size() - 1)
-                .stream().anyMatch(switchCase -> isAssigned(switchCase, path)));
+        }, path -> isAssigned(compiler, switchStmt.getDiscriminant(), path) || activeCases
+                .subList(0, activeCases.size() - 1).stream().anyMatch(switchCase -> isAssigned(compiler, switchCase, path)));
+    }
+
+    /**
+     * Start an operator whose operands decide about its result at runtime. An operand that other code can have changed since
+     * the last type guard has its declared type. {@link #exit} ends it.
+     *
+     * @param compiler the compiler
+     * @param exprs    the operands
+     * @return false if there is no such operand, so nothing has to be ended
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static boolean enterOperands(ByteCodeCompiler compiler, ISwc4jAstExpr... exprs)
+            throws Swc4jByteCodeCompilerException {
+        TypeNarrowing typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
+        if (typeNarrowing.isEmpty() || typeNarrowing.isTrusting()) {
+            return false;
+        }
+        Map<List<Object>, TypeNarrowing.NarrowedType> types = new HashMap<>();
+        for (ISwc4jAstExpr expr : exprs) {
+            ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+            while (innerExpr instanceof Swc4jAstTsAsExpr tsAsExpr) {
+                innerExpr = AstUtils.stripParentheses(tsAsExpr.getExpr());
+            }
+            List<Object> reference = innerExpr instanceof Swc4jAstIdent || innerExpr instanceof Swc4jAstMemberExpr
+                    ? ValueLocation.getReference(compiler, innerExpr) : null;
+            TypeNarrowing.NarrowedType narrowedType = reference == null ? null : typeNarrowing.getNarrowedType(reference);
+            if (narrowedType != null && narrowedType.isDoubtful() && narrowedType.type() != null) {
+                types.put(reference, new TypeNarrowing.NarrowedType(null, narrowedType.path()));
+            }
+        }
+        if (types.isEmpty()) {
+            return false;
+        }
+        typeNarrowing.enterScope(types);
+        return true;
     }
 
     /**
@@ -417,8 +527,34 @@ public final class TypeGuardUtils {
     public static void enterStatement(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) {
         TypeNarrowing typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
         if (!typeNarrowing.isEmpty()) {
-            typeNarrowing.forget(path -> isAssignedEarly(stmt, path));
+            typeNarrowing.forget(path -> isAssignedEarly(compiler, stmt, path));
+            if (!(stmt instanceof Swc4jAstBlockStmt || stmt instanceof Swc4jAstIfStmt || stmt instanceof Swc4jAstTryStmt)) {
+                doubt(compiler, stmt);
+            }
         }
+    }
+
+    /**
+     * Start an expression whose value is converted to a type. A value that other code can have changed since the last type
+     * guard has its declared type if the wanted type accepts it. {@link #exit} ends it.
+     *
+     * @param compiler   the compiler
+     * @param expr       the expression
+     * @param targetType the wanted type
+     * @return false if the expression keeps its type, so nothing has to be ended
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static boolean enterValue(ByteCodeCompiler compiler, ISwc4jAstExpr expr, String targetType)
+            throws Swc4jByteCodeCompilerException {
+        if (!enterOperands(compiler, expr)) {
+            return false;
+        }
+        String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        if (type != null && ClassHierarchyUtils.isAssignable(compiler, type, targetType)) {
+            return true;
+        }
+        exit(compiler);
+        return false;
     }
 
     /**
@@ -435,28 +571,53 @@ public final class TypeGuardUtils {
      *
      * @param compiler the compiler
      * @param stmt     the statement
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public static void exitStatement(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) {
+    public static void exitStatement(ByteCodeCompiler compiler, ISwc4jAstStmt stmt)
+            throws Swc4jByteCodeCompilerException {
         TypeNarrowing typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
         if (!typeNarrowing.isEmpty()) {
-            typeNarrowing.forget(path -> isAssigned(stmt, path));
+            typeNarrowing.forget(path -> isAssigned(compiler, stmt, path));
+            doubt(compiler, stmt);
+            if (stmt instanceof Swc4jAstVarDecl varDecl) {
+                addVariableTypes(compiler, varDecl);
+            }
         }
     }
 
-    private static int getDeclarationCount(ISwc4jAst ast, String name) {
-        int count = ast instanceof Swc4jAstBindingIdent bindingIdent && name.equals(bindingIdent.getId().getSym()) ? 1 : 0;
-        for (ISwc4jAst child : ast.getChildNodes()) {
-            count += getDeclarationCount(child, name);
-        }
-        return count;
+    /**
+     * Get the variables and the members that an expression or a loop assigns itself.
+     */
+    private static ISwc4jAst getAssignedTarget(ISwc4jAst ast) {
+        ISwc4jAst target = ast instanceof Swc4jAstAssignExpr assignExpr ? assignExpr.getLeft()
+                : ast instanceof Swc4jAstUpdateExpr updateExpr ? updateExpr.getArg()
+                : ast instanceof Swc4jAstForInStmt forInStmt ? forInStmt.getLeft()
+                : ast instanceof Swc4jAstForOfStmt forOfStmt ? forOfStmt.getLeft() : null;
+        return target instanceof Swc4jAstVarDecl ? null : target;
     }
 
-    private static List<String> getPath(ISwc4jAst ast) {
+    /**
+     * Get a filter for the references that a part of the program can change without naming them: a function that it calls
+     * can change them, or an assignment uses another name of the same object.
+     */
+    private static BiPredicate<List<Object>, List<String>> getHiddenChanges(ByteCodeCompiler compiler, ISwc4jAst ast) {
+        boolean hasCall = hasCall(ast);
+        ISwc4jAst root = ast;
+        while (hasCall && root.getParent() != null) {
+            root = root.getParent();
+        }
+        AssignmentAnalyzer assignmentAnalyzer = hasCall ? compiler.getMemory().getAssignmentAnalyzer(root) : null;
+        return (reference, path) -> path.size() > 1 && isMemberAssigned(compiler, ast, path)
+                || assignmentAnalyzer != null && assignmentAnalyzer.isChangedByCall(
+                ast, path, reference.get(0) instanceof String name && !"this".equals(name));
+    }
+
+    private static List<String> getPath(ByteCodeCompiler compiler, ISwc4jAst ast) {
         if (ast instanceof Swc4jAstParenExpr parenExpr) {
-            return getPath(parenExpr.getExpr());
+            return getPath(compiler, parenExpr.getExpr());
         }
         if (ast instanceof Swc4jAstTsNonNullExpr tsNonNullExpr) {
-            return getPath(tsNonNullExpr.getExpr());
+            return getPath(compiler, tsNonNullExpr.getExpr());
         }
         if (ast instanceof Swc4jAstThisExpr) {
             return List.of("this");
@@ -467,12 +628,19 @@ public final class TypeGuardUtils {
         if (ast instanceof Swc4jAstBindingIdent bindingIdent) {
             return List.of(bindingIdent.getId().getSym());
         }
-        List<String> path = ast instanceof Swc4jAstMemberExpr memberExpr ? getPath(memberExpr.getObj()) : null;
+        List<String> path = ast instanceof Swc4jAstMemberExpr memberExpr ? getPath(compiler, memberExpr.getObj()) : null;
         if (path == null) {
             return null;
         }
+        String name;
+        try {
+            name = ValueLocation.getConstantName(compiler, (Swc4jAstMemberExpr) ast);
+        } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+            // The key can be a variable that a later statement declares
+            name = null;
+        }
         List<String> memberPath = new ArrayList<>(path);
-        memberPath.add(((Swc4jAstMemberExpr) ast).getProp().toString());
+        memberPath.add(name == null ? AssignmentAnalyzer.ANY_NAME : name);
         return memberPath;
     }
 
@@ -484,18 +652,69 @@ public final class TypeGuardUtils {
                 ? null : new GenericTypeInfo.ElementType(location.getType(), location.getGenericTypeInfo());
     }
 
+    /**
+     * Get the value that a constant of a type has at runtime.
+     *
+     * @param compiler the compiler
+     * @param constant the constant
+     * @return the value of a member of an enum, or the constant itself
+     */
+    public static Object getValue(ByteCodeCompiler compiler, Object constant) {
+        if (!(constant instanceof GenericTypeInfo.EnumMember enumMember)) {
+            return constant;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(enumMember.type()));
+        Object value = typeInfo == null ? null : typeInfo.getEnumValues().get(enumMember.name());
+        return value == null ? constant
+                : value instanceof Integer number ? new BigDecimal(number).stripTrailingZeros() : value;
+    }
+
+    private static boolean hasCall(ISwc4jAst ast) {
+        return ast instanceof Swc4jAstCallExpr || ast instanceof Swc4jAstNewExpr || ast instanceof Swc4jAstOptCall
+                || ast instanceof Swc4jAstTaggedTpl || ast.getChildNodes().stream().anyMatch(TypeGuardUtils::hasCall);
+    }
+
+    /**
+     * Does the result of an operator or a reference depend on a value that other code can have changed.
+     */
+    private static boolean hasDoubtfulOperand(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (innerExpr instanceof Swc4jAstBinExpr binExpr) {
+            return hasDoubtfulOperand(compiler, binExpr.getLeft()) || hasDoubtfulOperand(compiler, binExpr.getRight());
+        }
+        boolean isEntered = enterOperands(compiler, innerExpr);
+        if (isEntered) {
+            exit(compiler);
+        }
+        return isEntered;
+    }
+
     private static boolean isArray(ByteCodeCompiler compiler, String type) {
         return TypeConversionUtils.isArrayDescriptor(type)
                 || ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST);
     }
 
-    private static boolean isAssigned(ISwc4jAst ast, List<String> path) {
-        ISwc4jAst target = ast instanceof Swc4jAstAssignExpr assignExpr ? assignExpr.getLeft()
-                : ast instanceof Swc4jAstUpdateExpr updateExpr ? updateExpr.getArg()
-                : ast instanceof Swc4jAstForInStmt forInStmt ? forInStmt.getLeft()
-                : ast instanceof Swc4jAstForOfStmt forOfStmt ? forOfStmt.getLeft() : null;
-        return target != null && !(target instanceof Swc4jAstVarDecl) && isTarget(target, path)
-                || ast.getChildNodes().stream().anyMatch(child -> isAssigned(child, path));
+    private static boolean isAssigned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        ISwc4jAst target = getAssignedTarget(ast);
+        return target != null && isTarget(compiler, target, path)
+                || ast.getChildNodes().stream().anyMatch(child -> isAssigned(compiler, child, path));
+    }
+
+    /**
+     * Can a variable or a member change between the calculation of a condition that a constant holds and the use of the
+     * constant. An assignment after the use only matters in a loop around the use, and one in another function can run at
+     * any time.
+     */
+    private static boolean isAssignedBetween(
+            ByteCodeCompiler compiler, ISwc4jAst ast, ISwc4jAstExpr constantExpr, Swc4jAstIdent use, List<String> path) {
+        ISwc4jAst target = getAssignedTarget(ast);
+        if (target != null && isTarget(compiler, target, path) && isRunningBetween(ast, constantExpr, use)) {
+            return true;
+        }
+        return ast.getChildNodes().stream()
+                .anyMatch(child -> isAssignedBetween(compiler, child, constantExpr, use, path));
     }
 
     /**
@@ -503,24 +722,51 @@ public final class TypeGuardUtils {
      * calculated before, and the statements of a block, of the branches of an if statement and of a try statement are
      * checked on their own.
      */
-    private static boolean isAssignedEarly(ISwc4jAst ast, List<String> path) {
-        if (!isAssigned(ast, path)) {
+    private static boolean isAssignedEarly(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        if (!isAssigned(compiler, ast, path)) {
             return false;
         }
         if (ast instanceof Swc4jAstExprStmt exprStmt) {
-            return isAssignedEarly(exprStmt.getExpr(), path);
+            return isAssignedEarly(compiler, exprStmt.getExpr(), path);
         }
         if (ast instanceof Swc4jAstReturnStmt returnStmt) {
-            return isAssignedEarly(returnStmt.getArg().get(), path);
+            return isAssignedEarly(compiler, returnStmt.getArg().get(), path);
         }
         if (ast instanceof Swc4jAstParenExpr parenExpr) {
-            return isAssignedEarly(parenExpr.getExpr(), path);
+            return isAssignedEarly(compiler, parenExpr.getExpr(), path);
         }
         if (ast instanceof Swc4jAstAssignExpr assignExpr) {
-            return getPath(assignExpr.getLeft()) == null || isAssigned(assignExpr.getRight(), path);
+            return getPath(compiler, assignExpr.getLeft()) == null || isAssigned(compiler, assignExpr.getRight(), path);
         }
-        return ast instanceof Swc4jAstIfStmt ifStmt ? isAssigned(ifStmt.getTest(), path)
+        return ast instanceof Swc4jAstIfStmt ifStmt ? isAssigned(compiler, ifStmt.getTest(), path)
                 : !(ast instanceof Swc4jAstUpdateExpr || ast instanceof Swc4jAstBlockStmt || ast instanceof Swc4jAstTryStmt);
+    }
+
+    /**
+     * Does a function assign a variable or a member, or does it compare or test the value.
+     */
+    private static boolean isChecked(
+            ByteCodeCompiler compiler, ISwc4jAst ast, ISwc4jAstExpr ignoredExpr, List<String> path) {
+        if (ast == ignoredExpr) {
+            return false;
+        }
+        ISwc4jAst target = getAssignedTarget(ast);
+        if (target != null && isTarget(compiler, target, path)) {
+            return true;
+        }
+        List<? extends ISwc4jAst> tests = ast instanceof Swc4jAstIfStmt ifStmt ? List.of(ifStmt.getTest())
+                : ast instanceof Swc4jAstCondExpr condExpr ? List.of(condExpr.getTest())
+                : ast instanceof Swc4jAstWhileStmt whileStmt ? List.of(whileStmt.getTest())
+                : ast instanceof Swc4jAstDoWhileStmt doWhileStmt ? List.of(doWhileStmt.getTest())
+                : ast instanceof Swc4jAstForStmt forStmt ? forStmt.getTest().stream().toList()
+                : ast instanceof Swc4jAstUnaryExpr unaryExpr && unaryExpr.getOp() == Swc4jAstUnaryOp.Bang
+                ? List.of(unaryExpr.getArg())
+                : ast instanceof Swc4jAstBinExpr binExpr && isTest(binExpr.getOp())
+                ? List.of(binExpr.getLeft(), binExpr.getRight())
+                : ast instanceof Swc4jAstExprStmt exprStmt && exprStmt.getExpr() instanceof Swc4jAstCallExpr callExpr
+                ? callExpr.getArgs().stream().map(Swc4jAstExprOrSpread::getExpr).toList() : List.of();
+        return tests.stream().anyMatch(test -> isMentioned(compiler, test, path)) || ast.getChildNodes().stream()
+                .anyMatch(child -> isChecked(compiler, child, ignoredExpr, path));
     }
 
     private static boolean isClass(ByteCodeCompiler compiler, String type) {
@@ -538,9 +784,9 @@ public final class TypeGuardUtils {
      */
     public static boolean isExhaustive(ByteCodeCompiler compiler, Swc4jAstSwitchStmt switchStmt)
             throws Swc4jByteCodeCompilerException {
-        GenericTypeInfo.ElementType type =
-                AstUtils.stripParentheses(switchStmt.getDiscriminant()) instanceof Swc4jAstUnaryExpr unaryExpr
-                        && unaryExpr.getOp() == Swc4jAstUnaryOp.TypeOf ? getType(compiler, unaryExpr.getArg()) : null;
+        ISwc4jAstExpr expr = AstUtils.stripParentheses(switchStmt.getDiscriminant()) instanceof Swc4jAstUnaryExpr unaryExpr
+                && unaryExpr.getOp() == Swc4jAstUnaryOp.TypeOf ? unaryExpr.getArg() : null;
+        GenericTypeInfo.ElementType type = expr == null ? null : getType(compiler, expr);
         if (type == null || !type.isKind(GenericTypeInfo.Kind.UNION)) {
             return false;
         }
@@ -549,15 +795,115 @@ public final class TypeGuardUtils {
             labels.add(switchCase.getTest().isEmpty()
                     ? null : LiteralUtils.getConstant(compiler, switchCase.getTest().get()));
         }
+        if (!labels.contains("object") && isNullPossible(compiler, switchStmt, expr, type)) {
+            return false;
+        }
         return type.genericTypeInfo().getElementTypes().stream().allMatch(unionType -> labels.stream().anyMatch(
                 label -> label instanceof String name && isTypeOf(compiler, unionType, name)));
     }
 
-    private static boolean isTarget(ISwc4jAst target, List<String> path) {
-        List<String> targetPath = getPath(target);
-        return targetPath != null
-                ? targetPath.size() <= path.size() && targetPath.equals(path.subList(0, targetPath.size()))
-                : target.getChildNodes().stream().anyMatch(child -> isTarget(child, path));
+    /**
+     * Does a statement assign a member with the name of one of the members of a reference.
+     */
+    private static boolean isMemberAssigned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        ISwc4jAst target = getAssignedTarget(ast);
+        List<String> targetPath = target instanceof Swc4jAstMemberExpr ? getPath(compiler, target) : null;
+        String name = target instanceof Swc4jAstMemberExpr memberExpr
+                ? targetPath != null ? targetPath.get(targetPath.size() - 1)
+                : compiler.getTypeResolver().extractMemberExprPropName(memberExpr) : null;
+        return target instanceof Swc4jAstMemberExpr && (name == null || AssignmentAnalyzer.ANY_NAME.equals(name)
+                || path.subList(1, path.size()).contains(name))
+                || ast.getChildNodes().stream().anyMatch(child -> isMemberAssigned(compiler, child, path));
+    }
+
+    private static boolean isMentioned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        return path.equals(getPath(compiler, ast))
+                || ast.getChildNodes().stream().anyMatch(child -> isMentioned(compiler, child, path));
+    }
+
+    /**
+     * Can the value of a switch statement be null although no clause checks it. The type guards do not remove null from a
+     * type, so a variable that the function assigns or checks anywhere else counts as checked.
+     *
+     * @param compiler   the compiler
+     * @param switchStmt the switch statement
+     * @param expr       the discriminant or the operand of typeof in it
+     * @param type       the type of the expression
+     * @return true : yes, false : no
+     */
+    public static boolean isNullPossible(
+            ByteCodeCompiler compiler,
+            Swc4jAstSwitchStmt switchStmt,
+            ISwc4jAstExpr expr,
+            GenericTypeInfo.ElementType type) {
+        if (type.genericTypeInfo() == null || !type.genericTypeInfo().isNullable()) {
+            return false;
+        }
+        ISwc4jAst innerExpr = expr;
+        while (innerExpr instanceof Swc4jAstParenExpr parenExpr) {
+            innerExpr = parenExpr.getExpr();
+        }
+        if (innerExpr instanceof Swc4jAstTsNonNullExpr) {
+            return false;
+        }
+        List<String> path = getPath(compiler, innerExpr);
+        ISwc4jAst root = switchStmt;
+        while (path != null && root.getParent() != null
+                && !(root instanceof Swc4jAstFunction && !(root.getParent() instanceof ISwc4jAstExpr))) {
+            root = root.getParent();
+        }
+        return path == null || !isChecked(compiler, root, switchStmt.getDiscriminant(), path);
+    }
+
+    /**
+     * Can an assignment run after an expression and before the use of its value.
+     */
+    private static boolean isRunningBetween(ISwc4jAst assignment, ISwc4jAstExpr expr, Swc4jAstIdent use) {
+        int start = assignment.getSpan().getStart();
+        for (ISwc4jAst parent = assignment; parent != null; parent = parent.getParent()) {
+            boolean isAroundUse = parent.getSpan().getStart() <= use.getSpan().getStart()
+                    && parent.getSpan().getEnd() >= use.getSpan().getEnd();
+            boolean isAroundExpr = parent.getSpan().getStart() <= expr.getSpan().getStart()
+                    && parent.getSpan().getEnd() >= expr.getSpan().getEnd();
+            if (isAroundUse && isAroundExpr) {
+                break;
+            }
+            if (parent instanceof Swc4jAstFunction || parent instanceof Swc4jAstArrowExpr) {
+                return true;
+            }
+            if (isAroundUse && (parent instanceof Swc4jAstWhileStmt || parent instanceof Swc4jAstDoWhileStmt
+                    || parent instanceof Swc4jAstForStmt || parent instanceof Swc4jAstForInStmt
+                    || parent instanceof Swc4jAstForOfStmt)) {
+                return true;
+            }
+        }
+        return start >= expr.getSpan().getStart() && start < use.getSpan().getStart()
+                || use.getSpan().getEnd() <= use.getSpan().getStart();
+    }
+
+    private static boolean isTarget(ByteCodeCompiler compiler, ISwc4jAst target, List<String> path) {
+        List<String> targetPath = getPath(compiler, target);
+        if (targetPath == null) {
+            return target.getChildNodes().stream().anyMatch(child -> isTarget(compiler, child, path));
+        }
+        for (int i = 0; i < Math.min(targetPath.size(), path.size()); i++) {
+            // A key that is not known can be the one of each member
+            if (!targetPath.get(i).equals(path.get(i))
+                    && !(i > 0 && AssignmentAnalyzer.ANY_NAME.equals(targetPath.get(i)))) {
+                return false;
+            }
+        }
+        return targetPath.size() <= path.size();
+    }
+
+    /**
+     * Can an operator tell null from another value.
+     */
+    private static boolean isTest(Swc4jAstBinaryOp op) {
+        return switch (op) {
+            case EqEq, EqEqEq, NotEq, NotEqEq, LogicalAnd, LogicalOr, NullishCoalescing, InstanceOf -> true;
+            default -> false;
+        };
     }
 
     private static boolean isTruthy(Object value) {
@@ -566,9 +912,10 @@ public final class TypeGuardUtils {
     }
 
     private static boolean isTypeOf(ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, String name) {
-        String result = TypeConversionUtils.getTypeOfResult(type.type());
+        // A member of an enum has the type of its value, and an object with one method is no function
+        String result = TypeConversionUtils.getTypeOfResult(ArithmeticUtils.getValueType(compiler, type.type()));
         return name.equals(result != null ? result
-                : compiler.getFunctionTypeResolver().isFunctionType(type.type()) ? "function" : "object");
+                : compiler.getFunctionTypeResolver().isPureFunctionType(type.type()) ? "function" : "object");
     }
 
     /**
@@ -637,6 +984,7 @@ public final class TypeGuardUtils {
             return null;
         }
         String targetType = switch (name) {
+            case "bigint" -> ConstantJavaType.LJAVA_MATH_BIGINTEGER;
             case "boolean" -> ConstantJavaType.LJAVA_LANG_BOOLEAN;
             case "number" -> ConstantJavaType.LJAVA_LANG_NUMBER;
             case "string" -> ConstantJavaType.LJAVA_LANG_STRING;

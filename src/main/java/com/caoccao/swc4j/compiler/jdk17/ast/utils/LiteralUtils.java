@@ -88,7 +88,7 @@ public final class LiteralUtils {
         }
         GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(innerExpr);
         Set<?> literals = typeInfo == null ? null : typeInfo.getLiterals();
-        return literals != null && literals.size() == 1 ? literals.iterator().next() : null;
+        return literals != null && literals.size() == 1 && !typeInfo.isNullable() ? literals.iterator().next() : null;
     }
 
     /**

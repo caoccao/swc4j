@@ -71,9 +71,9 @@ public final class CastUtils {
             compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type);
             ValueConversionUtils.generateEnumConversion(code, classWriter, targetType);
         } else if (type != null && isUncheckedCast(compiler, type, targetType)) {
-            // A subclass can implement the interface
             compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
-            ValueConversionUtils.generateCast(compiler, code, classWriter, type, targetType);
+            // A subclass can implement the interface
+            ValueConversionUtils.generateCast(compiler, code, classWriter, expr, type, targetType);
         } else {
             compiler.getExpressionProcessor().generateValue(
                     code, classWriter, expr, targetType, target.genericTypeInfo());

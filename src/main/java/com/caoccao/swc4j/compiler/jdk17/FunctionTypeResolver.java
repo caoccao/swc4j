@@ -40,6 +40,7 @@ import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedFunctionalInterfaceRegistry;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -66,7 +67,7 @@ public final class FunctionTypeResolver {
     private static final String FIELD_INSTANCE = "INSTANCE";
     private static final String FUNCTION_API_UTILS = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils";
     private static final String FUNCTION_VALUE = "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionValue";
-    private static final String METHOD_ADAPT = "adapt";
+    private static final String METHOD_ADAPT = JvmNameUtils.getInternalName("adapt");
     private static final String METHOD_CALL = "call";
     private final ByteCodeCompiler compiler;
 
@@ -130,6 +131,13 @@ public final class FunctionTypeResolver {
                     : isBoolean ? ConstantJavaType.JAVA_UTIL_FUNCTION_PREDICATE
                     : ConstantJavaType.JAVA_UTIL_FUNCTION_FUNCTION;
         };
+    }
+
+    /**
+     * Has a type a call signature of its own or of one of its parents.
+     */
+    private static boolean isCallable(JavaTypeInfo typeInfo) {
+        return typeInfo.isFunction() || typeInfo.getParentTypeInfos().stream().anyMatch(FunctionTypeResolver::isCallable);
     }
 
     private static MethodInfo toMethodInfo(ScopedFunctionalInterfaceRegistry.SamMethodInfo samInfo) {
@@ -277,10 +285,19 @@ public final class FunctionTypeResolver {
             ClassWriter adapterWriter = createClass(className, interfaceName, classWriter);
             adapterWriter.addField(ACC_PRIVATE_FINAL, FIELD_FUNCTION, fromType);
             MethodInfo target = toMethodInfo(getSamInfo(fromType));
+            boolean isOmissionPossible = !getSamInfo(toType).paramTypes().stream()
+                    .allMatch(TypeConversionUtils::isPrimitiveType);
             generateMethod(adapterWriter, ast, toMethodInfo(getSamInfo(toType)), target, adapterCode -> {
                 adapterCode.aload(0);
                 adapterCode.getfield(adapterWriter.getConstantPool().addFieldRef(
                         adapterWriter.getClassName(), FIELD_FUNCTION, fromType));
+                if (isOmissionPossible) {
+                    // The function decides about the arguments that the caller omits
+                    adapterCode.dup();
+                    ForwardingUtils.generateOmittedArguments(adapterCode, adapterWriter);
+                    adapterCode.invokestatic(adapterWriter.getConstantPool().addMethodRef(
+                            FUNCTION_API_UTILS, "omitArguments", "(Ljava/lang/Object;I)V"));
+                }
             }, (adapterCode, methodInfo) -> CallUtils.generateInterfaceCall(adapterCode, adapterWriter,
                     TypeConversionUtils.descriptorToInternalName(fromType),
                     methodInfo.methodName(), methodInfo.descriptor()));
@@ -324,7 +341,7 @@ public final class FunctionTypeResolver {
         identity.generate(code);
         code.areturn();
         MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
-                "getFunctionIdentity", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, ast, null);
+                "swc4j$getFunctionIdentity", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, ast, null);
         code = new CodeBuilder();
         code.aload(0);
         code.aload(1);
@@ -536,6 +553,7 @@ public final class FunctionTypeResolver {
             interfaceNames.put(key, interfaceName);
             JavaTypeInfo typeInfo = new JavaTypeInfo(interfaceName, "", interfaceName, JavaType.INTERFACE);
             typeInfo.setDeclaredInTypeScript(true);
+            typeInfo.setFunction(true);
             MethodInfo methodInfo = new MethodInfo(
                     METHOD_CALL, methodDescriptor, returnType, false, isVarArgs, true, MemberAccess.PUBLIC);
             typeInfo.addMethod(METHOD_CALL, methodInfo);
@@ -600,7 +618,20 @@ public final class FunctionTypeResolver {
             throw getException(reference.expr(), "The type of " + reference.name()
                     + " is ambiguous, because it has several overloads. Add a type annotation");
         }
-        return getFunctionType(methodInfos.get(0));
+        MethodInfo methodInfo = methodInfos.get(0);
+        List<String> types = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        int requiredCount = reference.methods().stream().map(MemberResolver.ResolvedMethod::methodInfo)
+                .filter(otherMethodInfo -> methodInfo.descriptor().equals(otherMethodInfo.signature().fullDescriptor()))
+                .mapToInt(otherMethodInfo -> ScoreUtils.parseParameterDescriptors(otherMethodInfo.descriptor()).size())
+                .min().orElse(types.size());
+        requiredCount = Math.min(requiredCount, types.size() - (methodInfo.isVarArgs() ? 1 : 0));
+        for (int index : methodInfo.signature().defaultParameters()) {
+            // An omitted argument has to be distinguishable from every value
+            types.set(index, TypeConversionUtils.getWrapperType(types.get(index)));
+        }
+        GenericTypeInfo.ElementType functionType = getFunctionType(methodInfo.withDescriptor(
+                "(" + String.join("", types) + ")" + methodInfo.returnType()));
+        return functionType.withTypeInfo(functionType.genericTypeInfo().withRequiredParameterCount(requiredCount));
     }
 
     private ScopedFunctionalInterfaceRegistry.SamMethodInfo getSamInfo(String type) {
@@ -682,7 +713,7 @@ public final class FunctionTypeResolver {
         JavaTypeInfo typeInfo = !TypeConversionUtils.isObjectDescriptor(type) ? null
                 : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
                 TypeConversionUtils.descriptorToInternalName(type));
-        return typeInfo != null && typeInfo.isDeclaredInTypeScript() ? typeInfo.isFunction() : isFunctionType(type);
+        return typeInfo != null && typeInfo.isDeclaredInTypeScript() ? isCallable(typeInfo) : isFunctionType(type);
     }
 
     @FunctionalInterface

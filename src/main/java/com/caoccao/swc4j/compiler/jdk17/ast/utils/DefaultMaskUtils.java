@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 
 /**
  * Describes the overload that calculates default values. It has all parameters of the method and additional bit masks,
@@ -63,7 +64,8 @@ public final class DefaultMaskUtils {
      * @return the name of the overload
      */
     public static String getMaskedName(String name) {
-        return ConstantJavaMethod.METHOD_INIT.equals(name) ? name : name + "$default";
+        // No method of the program can have this name, so it never overrides the overload
+        return ConstantJavaMethod.METHOD_INIT.equals(name) ? name : name + JvmNameUtils.getInternalName("default");
     }
 
     /**

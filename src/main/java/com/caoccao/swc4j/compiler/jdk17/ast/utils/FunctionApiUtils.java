@@ -14,35 +14,66 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
-import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
+import com.caoccao.swc4j.exceptions.JsTypeError;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
-import java.util.Objects;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Functions at runtime whose static type is erased.
  */
 public final class FunctionApiUtils {
+    /**
+     * Stands for an argument that a call omits, which selects the default value of the parameter. Unlike it, null can be a
+     * value of the parameter.
+     */
+    public static final Object OMITTED = new Object() {
+        @Override
+        public String toString() {
+            return "undefined";
+        }
+    };
     private static final ClassValue<Optional<Method>> FUNCTION_METHODS = new ClassValue<>() {
         @Override
         protected Optional<Method> computeValue(Class<?> clazz) {
             return Optional.ofNullable(findFunctionMethod(clazz));
         }
     };
+    private static final ThreadLocal<Omission> OMISSION = new ThreadLocal<>();
+    private static final Map<String, List<String>> PARAMETER_TYPES = new ConcurrentHashMap<>();
+    /**
+     * Is there a call with an omitted argument in the program. A stale value only costs time.
+     */
+    private static boolean isOmissionUsed;
 
     private FunctionApiUtils() {
     }
 
     /**
-     * Call a function. Missing arguments are null, and additional ones are ignored.
+     * Get a function as the member of another object. The {@code this} of a method of an object literal is the object that
+     * has the method.
+     *
+     * @param value    the value of the member
+     * @param receiver the object that gets the member
+     * @return the function for the object, or the value itself if it is something else
+     */
+    static Object bind(Object value, Object receiver) {
+        return value instanceof ReceiverFunction function ? function.swc4j$withReceiver(receiver) : value;
+    }
+
+    /**
+     * Call a function. Missing arguments are undefined, and additional ones are ignored.
      *
      * @param function the function
      * @param args     the arguments
@@ -50,57 +81,64 @@ public final class FunctionApiUtils {
      */
     public static Object call(Object function, Object[] args) {
         if (function instanceof MethodValue methodValue) {
-            return callMember(methodValue.object(), methodValue.name(), args);
+            return callMember(methodValue.object(), methodValue.name(), args, null);
         }
         Method method = function == null ? null : FUNCTION_METHODS.get(function.getClass()).orElse(null);
         if (method == null) {
             throw function == null ? new NullPointerException("Cannot call null")
                     : new ClassCastException(function.getClass().getName() + " is not a function");
         }
-        return invoke(function, method, args);
+        Object[] actualArgs = args.clone();
+        int omittedArguments = 0;
+        for (int i = 0; i < method.getParameterCount(); i++) {
+            if (i >= args.length || args[i] == OMITTED) {
+                omittedArguments |= i < Integer.SIZE ? 1 << i : 0;
+            }
+            if (i < args.length && args[i] == OMITTED) {
+                actualArgs[i] = null;
+            }
+        }
+        omitArguments(function, omittedArguments);
+        return invoke(function, method, actualArgs);
     }
 
     /**
      * Call a method of an object. The members of a map can be functions.
      *
-     * @param object the object, which can be the function itself
-     * @param name   the name of the method
-     * @param args   the arguments
+     * @param object     the object, which can be the function itself
+     * @param name       the name of the method
+     * @param args       the arguments, omitted ones are {@link #OMITTED}
+     * @param descriptor the descriptor with the declared types of the arguments or null
      * @return the result, which is null if the method returns nothing
      */
-    public static Object callMember(Object object, String name, Object[] args) {
+    public static Object callMember(Object object, String name, Object[] args, String descriptor) {
         if (isFunction(object)) {
             return call(object, args);
         }
-        if (object != null) {
-            // An overload for less arguments calculates the default values of the others
-            for (int count = args.length; count >= 0 && (count == args.length || args[count] == null); count--) {
-                boolean isLast = count == 0 || args[count - 1] != null;
-                Method method = MemberApiUtils.findMethod(object.getClass(), name, count);
-                if (method != null && (isLast || MemberApiUtils.findMethod(object.getClass(), name, count - 1) == null)) {
-                    return invokeWithDefaults(object, method, name, Arrays.copyOf(args, count));
-                }
-            }
+        Method method = object == null ? null : MemberApiUtils.findMethod(object.getClass(), name, args,
+                descriptor == null ? null : PARAMETER_TYPES.computeIfAbsent(descriptor, key -> ScoreUtils
+                        .parseParameterDescriptors(key).stream().map(TypeConversionUtils::getWrapperType).toList()));
+        if (method != null) {
+            return invokeWithDefaults(object, method, args);
         }
-        return call(ObjectApiUtils.getMember(object, name), args);
-    }
-
-    /**
-     * Call an optional method of an object.
-     *
-     * @param object the object, which can be the function itself
-     * @param name   the name of the method
-     * @param args   the arguments
-     * @return the result, which is null if the object has no such method
-     */
-    public static Object callOptionalMember(Object object, String name, Object[] args) {
-        return isFunction(object) || ObjectApiUtils.getMember(object, name) != null ? callMember(object, name, args) : null;
+        // The member is read once, because a getter can return another function the next time
+        Object member = ObjectApiUtils.getMember(object, name);
+        boolean isSameMethod = member instanceof MethodValue methodValue
+                && methodValue.object() == object && methodValue.name().equals(name);
+        if (member == null || isSameMethod) {
+            throw getTypeError(member == null ? name + " is not a function"
+                    : "The method " + name + " of " + object.getClass().getName() + " does not accept the arguments");
+        }
+        return call(member, args);
     }
 
     private static Method findFunctionMethod(Class<?> clazz) {
+        boolean isFunction = FunctionValue.class.isAssignableFrom(clazz) || clazz.isHidden();
         for (Class<?> type = clazz; type != null; type = type.getSuperclass()) {
             for (Class<?> interfaceClass : type.getInterfaces()) {
-                Method method = Modifier.isPublic(interfaceClass.getModifiers()) ? findSingleMethod(interfaceClass) : null;
+                // The only method of an interface such as Comparable does not make an object a function
+                Method method = Modifier.isPublic(interfaceClass.getModifiers())
+                        && (isFunction || isFunctionType(interfaceClass)) ? findSingleMethod(interfaceClass) : null;
                 if (method == null) {
                     method = findFunctionMethod(interfaceClass);
                 }
@@ -133,7 +171,17 @@ public final class FunctionApiUtils {
      */
     public static Object getIdentity(Object function) {
         Object value = ObjectApiUtils.unwrap(function);
-        return value instanceof FunctionValue functionValue ? functionValue.getFunctionIdentity() : value;
+        return value instanceof FunctionValue functionValue ? functionValue.swc4j$getFunctionIdentity() : value;
+    }
+
+    /**
+     * Throw a TypeError.
+     *
+     * @param message the message
+     * @return nothing, so that a caller can write {@code throw getTypeError(message)}
+     */
+    static RuntimeException getTypeError(String message) {
+        return ErrorApiUtils.getUnchecked(new JsTypeError(message));
     }
 
     private static Object invoke(Object object, Method method, Object[] args) {
@@ -147,25 +195,30 @@ public final class FunctionApiUtils {
     }
 
     /**
-     * Call a method. An undefined argument before other ones selects the default value of its parameter.
+     * Call a method. An omitted argument before other ones selects the default value of its parameter, and so does null if
+     * the parameter has a primitive type. The method itself decides about null for the other parameters.
      */
-    private static Object invokeWithDefaults(Object object, Method method, String name, Object[] args) {
+    private static Object invokeWithDefaults(Object object, Method method, Object[] args) {
         Class<?>[] types = method.getParameterTypes();
         int maskCount = DefaultMaskUtils.getMaskCount(types.length);
-        Method defaultMethod = Arrays.stream(args).noneMatch(Objects::isNull) || method.isVarArgs() ? null
-                : MemberApiUtils.findSyntheticMethod(object.getClass(),
-                DefaultMaskUtils.getMaskedName(JvmNameUtils.encode(name)), types.length + maskCount);
-        if (defaultMethod == null) {
-            return invoke(object, method, args);
-        }
-        Object[] maskedArgs = Arrays.copyOf(args, types.length + maskCount);
         int[] masks = new int[maskCount];
+        Object[] actualArgs = args.clone();
+        Object[] maskedArgs = Arrays.copyOf(args, types.length + maskCount);
+        boolean isMasked = false;
         for (int i = 0; i < args.length; i++) {
-            if (args[i] == null) {
+            boolean isOmitted = args[i] == OMITTED;
+            actualArgs[i] = isOmitted ? null : args[i];
+            if (i < types.length && (isOmitted || args[i] == null && types[i].isPrimitive())) {
+                isMasked = true;
                 masks[i / DefaultMaskUtils.MASK_SIZE] |= DefaultMaskUtils.getBit(i);
                 // The value is not used
                 maskedArgs[i] = Array.get(Array.newInstance(types[i], 1), 0);
             }
+        }
+        Method defaultMethod = !isMasked || method.isVarArgs() ? null : MemberApiUtils.findSyntheticMethod(
+                object.getClass(), DefaultMaskUtils.getMaskedName(method.getName()), types.length + maskCount);
+        if (defaultMethod == null) {
+            return invoke(object, method, actualArgs);
         }
         for (int i = 0; i < maskCount; i++) {
             maskedArgs[types.length + i] = masks[i];
@@ -184,6 +237,17 @@ public final class FunctionApiUtils {
         // The JVM generates hidden classes for the lambda expressions of Java
         return function instanceof FunctionValue || function != null && function.getClass().isHidden()
                 && FUNCTION_METHODS.get(function.getClass()).isPresent();
+    }
+
+    /**
+     * Is an interface the type of functions.
+     *
+     * @param interfaceClass the interface
+     * @return true : yes, false : no
+     */
+    static boolean isFunctionType(Class<?> interfaceClass) {
+        return (interfaceClass.isAnnotationPresent(FunctionalInterface.class)
+                || MemberApiUtils.isDeclaredInTypeScript(interfaceClass)) && findSingleMethod(interfaceClass) != null;
     }
 
     /**
@@ -212,8 +276,40 @@ public final class FunctionApiUtils {
         return isFunction(other) && getIdentity(function).equals(getIdentity(other));
     }
 
+    /**
+     * Tell a function that the next call omits arguments. A functional interface has one method with all parameters, so an
+     * omitted argument is null there, which can also be a value.
+     *
+     * @param function  the function
+     * @param arguments the bits of the arguments that the call omits
+     */
+    public static void omitArguments(Object function, int arguments) {
+        if (arguments != 0) {
+            isOmissionUsed = true;
+            OMISSION.set(new Omission(function, arguments));
+        }
+    }
+
+    /**
+     * Get the arguments that a call omits. The function calls this method before any other code runs.
+     *
+     * @param function the function that is called
+     * @return the bits of the arguments that the call omits
+     */
+    public static int takeOmittedArguments(Object function) {
+        Omission omission = isOmissionUsed ? OMISSION.get() : null;
+        if (omission == null || omission.function != function) {
+            return 0;
+        }
+        OMISSION.remove();
+        return omission.arguments;
+    }
+
     @SuppressWarnings("unchecked")
     private static <E extends Throwable> RuntimeException throwUnchecked(Throwable throwable) throws E {
         throw (E) throwable;
+    }
+
+    private record Omission(Object function, int arguments) {
     }
 }

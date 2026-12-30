@@ -45,6 +45,14 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
         super(compiler);
     }
 
+    /**
+     * Is a literal written as a decimal number, so that {@code 5.0} is a double as in Java although its value is an integer.
+     */
+    private static boolean isDecimal(Swc4jAstNumber number) {
+        String raw = number.getRaw().orElse("").toLowerCase();
+        return !raw.startsWith("0x") && (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0);
+    }
+
     @Override
     public void generate(
             CodeBuilder code,
@@ -84,10 +92,12 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
                     + (isNegative ? "-" : "") + AstUtils.getSourceText(compiler, number) + " does not fit the type "
                     + TypeConversionUtils.descriptorToTypeName(targetType));
         }
-        boolean isIntegral = !ConstantJavaType.ABBR_DOUBLE.equals(type);
+        boolean isIntegral = exactValue != null && ConstantUtils.toLong(exactValue) != null;
         if (ConstantJavaType.ABBR_FLOAT.equals(targetType) || ConstantJavaType.ABBR_DOUBLE.equals(targetType)
                 || ConstantJavaType.ABBR_LONG.equals(targetType) && isIntegral) {
             type = targetType;
+        } else if (TypeConversionUtils.isNumericPrimitive(targetType) && isIntegral && returnTypeInfo != null) {
+            type = ConstantJavaType.ABBR_INTEGER;
         }
         double value = isNegative ? -number.getValue() : number.getValue();
         switch (type) {
@@ -126,11 +136,12 @@ public final class NumberLiteralProcessor extends BaseAstProcessor<Swc4jAstNumbe
      *
      * @param number     the number literal
      * @param isNegative true if a unary minus precedes it
-     * @return int if it can hold the value, otherwise long, otherwise double
+     * @return double for a literal with a decimal point or an exponent, otherwise int if it can hold the value, otherwise
+     * long, otherwise double
      */
     public String inferType(Swc4jAstNumber number, boolean isNegative) {
         double value = isNegative ? -number.getValue() : number.getValue();
-        if (value != Math.floor(value) || value < -0x1p63 || value >= 0x1p63 || Double.isNaN(value)) {
+        if (isDecimal(number) || value != Math.floor(value) || value < -0x1p63 || value >= 0x1p63 || Double.isNaN(value)) {
             return ConstantJavaType.ABBR_DOUBLE;
         }
         return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE

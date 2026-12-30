@@ -83,6 +83,22 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         super(compiler);
     }
 
+    private static InstanceMember findMember(List<InstanceMember> members, String name, MemberKind kind) {
+        return members.stream().filter(member -> member.kind == kind && member.name.equals(name)).findFirst().orElse(null);
+    }
+
+    /**
+     * Has an object literal a method or an accessor, which only an instance of an interface can have.
+     */
+    private static boolean hasFunctionMember(Swc4jAstObjectLit objectLit) {
+        return objectLit.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstMethodProp
+                || prop instanceof Swc4jAstGetterProp || prop instanceof Swc4jAstSetterProp);
+    }
+
+    private static boolean hasSpreadElement(Swc4jAstObjectLit objectLit) {
+        return objectLit.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstSpreadElement);
+    }
+
     private static boolean isSymbolExpression(ISwc4jAstExpr expr) {
         if (expr instanceof Swc4jAstIdent ident) {
             return "Symbol".equals(ident.getSym());
@@ -114,22 +130,25 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         }
     }
 
+    /**
+     * Add the members of an interface that a spread object can have.
+     */
     private void addSpreadMembers(
             Swc4jAstSpreadElement spreadElement, ElementTypes interfaceTypes, List<InstanceMember> members)
             throws Swc4jByteCodeCompilerException {
         checkSpreadExpression(spreadElement, null);
-        TypeResolver typeResolver = compiler.getTypeResolver();
-        GenericTypeInfo.ElementType sourceType = typeResolver.inferElementType(spreadElement.getExpr());
+        GenericTypeInfo.ElementType sourceType = compiler.getTypeResolver().inferElementType(spreadElement.getExpr());
+        Set<String> names = new HashSet<>();
         for (JavaTypeInfo interfaceInfo : getInterfaceInfos(interfaceTypes)) {
             for (String name : getMemberNames(interfaceInfo)) {
-                boolean isKnown = isDeclaredType(sourceType.type())
-                        || sourceType.genericTypeInfo() != null && sourceType.genericTypeInfo().getMembers() != null;
-                // The members of other objects are only known at runtime
-                if (!isKnown || typeResolver.getMemberType(sourceType, name) != null) {
+                Presence presence = getPresence(sourceType, name);
+                GenericTypeInfo.ElementType type = presence == Presence.ABSENT || !names.add(name)
+                        ? null : getMemberType(spreadElement, interfaceTypes, name);
+                if (type != null) {
                     boolean isOptional = compiler.getTypeResolver().getOptionalMembers(new GenericTypeInfo.ElementType(
                             "L" + interfaceInfo.getInternalName() + ";", null)).contains(name);
-                    members.add(new InstanceMember(name, name, null, spreadElement,
-                            getMemberType(spreadElement, interfaceTypes, name), null, isOptional));
+                    members.add(new InstanceMember(
+                            name, MemberKind.VALUE, spreadElement, null, type, null, isOptional, presence));
                 }
             }
         }
@@ -167,6 +186,30 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 ? null : compiler.getTypeResolver().inferGenericTypeInfo(spreadElement.getExpr());
         if (sourceTypeInfo != null && sourceTypeInfo.isRecord()) {
             checkSpreadTypes(spreadElement, genericTypeInfo, sourceTypeInfo);
+        }
+    }
+
+    /**
+     * Check that the known members of a spread object fit the declared type of the new object.
+     */
+    private void checkSpreadMembers(
+            Swc4jAstSpreadElement spreadElement, GenericTypeInfo targetTypeInfo, Set<String> replacedNames)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo sourceTypeInfo = targetTypeInfo == null
+                || AstUtils.stripParentheses(spreadElement.getExpr()) instanceof Swc4jAstObjectLit
+                ? null : compiler.getTypeResolver().inferGenericTypeInfo(spreadElement.getExpr());
+        if (sourceTypeInfo == null || sourceTypeInfo.getMembers() == null) {
+            return;
+        }
+        for (Map.Entry<String, GenericTypeInfo.ElementType> entry : sourceTypeInfo.getComparedMembers().entrySet()) {
+            GenericTypeInfo.ElementType type = targetTypeInfo.getMembers() != null
+                    ? targetTypeInfo.getMembers().get(entry.getKey())
+                    : targetTypeInfo.isRecord() ? targetTypeInfo.getElementType() : null;
+            if (type != null && !replacedNames.contains(entry.getKey())
+                    && !LiteralTypeUtils.isFittingType(compiler, entry.getValue(), type)) {
+                throw getMismatchException(spreadElement, "Property", entry.getKey(),
+                        targetTypeInfo.isRecord() ? "Record" : "the object type", type.type(), entry.getValue().type());
+            }
         }
     }
 
@@ -247,19 +290,42 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
                 ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
+            Set<String> replacedNames = getReplacedNames(objectLit, prop);
             if (prop instanceof Swc4jAstSpreadElement spreadElement) {
                 checkSpreadExpression(spreadElement, genericTypeInfo);
+                checkSpreadMembers(spreadElement, targetTypeInfo, replacedNames);
                 code.dup();
-                compiler.getExpressionProcessor().generateValue(
-                        code, classWriter, spreadElement.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+                if (targetTypeInfo != null
+                        && AstUtils.stripParentheses(spreadElement.getExpr()) instanceof Swc4jAstObjectLit spreadLit
+                        && !hasFunctionMember(spreadLit)
+                        && Collections.disjoint(getNames(spreadLit.getProps()), replacedNames)) {
+                    // The declared types are the context of the members of the literal
+                    generate(code, classWriter, spreadLit, returnTypeInfo);
+                } else {
+                    compiler.getExpressionProcessor().generateValue(
+                            code, classWriter, spreadElement.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+                }
                 // An object without declared keys has the keys of the record that it is a copy of
                 GenericTypeInfo literalTypeInfo = targetTypeInfo != null ? genericTypeInfo : inferTypeInfo(objectLit);
                 String copiedKeyType = literalTypeInfo == null || !literalTypeInfo.isRecord()
                         ? ConstantJavaType.LJAVA_LANG_STRING : literalTypeInfo.getKeyType();
                 code.ldc(cp.addClass(TypeConversionUtils.toInternalName(
                         TypeConversionUtils.getWrapperType(copiedKeyType))));
-                code.invokestatic(cp.addMethodRef(
-                        OBJECT_API_UTILS, "copyMembers", "(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Class;)V"));
+                boolean isConverted = recordValueType != null
+                        && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(recordValueType.type());
+                if (isConverted) {
+                    code.ldc(cp.addClass(TypeConversionUtils.toInternalName(recordValueType.getBoxedType())));
+                } else {
+                    code.aconst_null();
+                }
+                boolean isReplaced = isConverted && !replacedNames.isEmpty();
+                if (isReplaced) {
+                    generateNames(code, classWriter, List.copyOf(replacedNames));
+                }
+                code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "copyMembers",
+                        "(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/Class;"
+                                + (isReplaced ? "[Ljava/lang/String;" : "") + ")V"));
+                generateMemberConversion(code, classWriter, memberTypes, replacedNames);
                 continue;
             }
             code.dup();
@@ -286,6 +352,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             if (memberTypes != null) {
                 valueType = name == null ? null : memberTypes.get(name);
             }
+            valueType = name != null && replacedNames.contains(name) ? null : valueType;
             if (valueType != null && !isConvertibleValue(valueExpr, valueType)) {
                 throw getMismatchException(valueExpr, "Property", name,
                         memberTypes == null ? "Record" : "the object type", valueType.type(),
@@ -299,50 +366,112 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     }
 
     /**
-     * Generate the getters and the setters of the literal, which call the functions in the fields.
+     * Call the function of an accessor, which is on the stack.
+     */
+    private void generateAccessorCall(
+            CodeBuilder code, ClassWriter instanceWriter, InstanceMember accessor, MethodInfo methodInfo)
+            throws Swc4jByteCodeCompilerException {
+        if (accessor.kind == MemberKind.SETTER) {
+            String type = accessor.accessorType.type();
+            CodeGeneratorUtils.loadParameter(code, 1, type);
+        }
+        String functionType = TypeConversionUtils.descriptorToInternalName(accessor.type.type());
+        var samInfo = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(functionType);
+        CallUtils.generateInterfaceCall(
+                code, instanceWriter, functionType, samInfo.methodName(), samInfo.methodDescriptor());
+        CodeGeneratorUtils.generateReturn(
+                code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
+    }
+
+    /**
+     * Remove the accessors of a property that gets a value.
+     */
+    private void generateAccessorRemoval(
+            CodeBuilder code, ClassWriter classWriter, String className, int instanceSlot, String name,
+            List<InstanceMember> members) {
+        for (MemberKind kind : List.of(MemberKind.GETTER, MemberKind.SETTER)) {
+            InstanceMember accessor = findMember(members, name, kind);
+            if (accessor != null) {
+                code.aload(instanceSlot);
+                code.aconst_null();
+                code.putfield(classWriter.getConstantPool().addFieldRef(
+                        className, accessor.getFieldName(), accessor.type.type()));
+            }
+        }
+    }
+
+    /**
+     * Generate the getters and the setters of the literal, which call the functions in the fields. A property can get a
+     * value after its accessors, for example by a spread object, and the value replaces them then.
      */
     private void generateAccessors(
             ClassWriter instanceWriter, Swc4jAstObjectLit objectLit, JavaTypeInfo typeInfo, List<InstanceMember> members)
             throws Swc4jByteCodeCompilerException {
-        var cp = instanceWriter.getConstantPool();
-        for (InstanceMember member : members) {
-            if (member.accessorType == null) {
-                continue;
+        Set<String> names = new LinkedHashSet<>();
+        members.stream().filter(member -> member.accessorType != null).forEach(member -> names.add(member.name));
+        for (String name : names) {
+            InstanceMember getter = findMember(members, name, MemberKind.GETTER);
+            InstanceMember setter = findMember(members, name, MemberKind.SETTER);
+            boolean hasValue = typeInfo.getField(name) != null;
+            List<PropertyInfo> properties = typeInfo.getParentTypeInfos().stream()
+                    .map(parentTypeInfo -> compiler.getMemberResolver().findProperty(parentTypeInfo.getInternalName(), name))
+                    .filter(Objects::nonNull).map(MemberResolver.ResolvedProperty::propertyInfo).toList();
+            MethodInfo getterInfo = null;
+            MethodInfo setterInfo = null;
+            if (getter != null) {
+                String type = getter.accessorType.type();
+                // The method has the name of the interface, which can differ from the usual one
+                String methodName = properties.stream().map(PropertyInfo::getter).filter(Objects::nonNull)
+                        .map(MethodInfo::methodName).findFirst().orElseGet(() -> JvmNameUtils.getGetterName(
+                                name, ConstantJavaType.ABBR_BOOLEAN.equals(type)));
+                getterInfo = new MethodInfo(methodName, "()" + type, type, false, false);
+                generateGetter(instanceWriter, objectLit, typeInfo, getter, getterInfo, hasValue);
             }
-            boolean isGetter = member.fieldName.startsWith(JvmNameUtils.GETTER_PREFIX);
-            String type = member.accessorType.type();
-            // The method has the name of the interface, which can differ from the usual one
-            String methodName = typeInfo.getParentTypeInfos().stream().map(parentTypeInfo ->
-                            compiler.getMemberResolver().findProperty(parentTypeInfo.getInternalName(), member.name))
-                    .filter(Objects::nonNull).map(property -> isGetter
-                            ? property.propertyInfo().getter() : property.propertyInfo().setter())
-                    .filter(Objects::nonNull).map(MethodInfo::methodName).findFirst()
-                    .orElseGet(() -> isGetter
-                            ? JvmNameUtils.getGetterName(member.name, ConstantJavaType.ABBR_BOOLEAN.equals(type))
-                            : JvmNameUtils.getSetterName(member.name));
-            MethodInfo methodInfo = new MethodInfo(methodName, isGetter ? "()" + type : "(" + type + ")V",
-                    isGetter ? type : ConstantJavaType.ABBR_VOID, false, false);
-            typeInfo.addMethod(methodName, methodInfo);
-            typeInfo.addProperty(member.name, new PropertyInfo(isGetter ? methodInfo : null, isGetter ? null : methodInfo));
-            compiler.getMemory().resetCompilationContext(false);
-            CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, instanceWriter);
-            code.aload(0);
-            FieldInfo fieldInfo = typeInfo.getField(member.fieldName);
-            code.getfield(cp.addFieldRef(typeInfo.getInternalName(), fieldInfo.name(), fieldInfo.descriptor()));
-            if (!isGetter) {
-                CodeGeneratorUtils.loadParameter(code, compiler.getMemory().getCompilationContext()
-                        .getLocalVariableTable().allocateTemporary(type), type);
+            Optional<String> setterName = properties.stream().map(PropertyInfo::setter).filter(Objects::nonNull)
+                    .map(MethodInfo::methodName).findFirst();
+            if (setter != null || hasValue && setterName.isPresent()) {
+                String type = (setter != null ? setter : getter).accessorType.type();
+                setterInfo = new MethodInfo(setterName.orElseGet(() -> JvmNameUtils.getSetterName(name)),
+                        "(" + type + ")V", ConstantJavaType.ABBR_VOID, false, false);
+                generateSetter(instanceWriter, objectLit, typeInfo, getter, setter, setterInfo, hasValue);
             }
-            var samInfo = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(
-                    TypeConversionUtils.descriptorToInternalName(fieldInfo.descriptor()));
-            CallUtils.generateInterfaceCall(code, instanceWriter,
-                    TypeConversionUtils.descriptorToInternalName(fieldInfo.descriptor()),
-                    samInfo.methodName(), samInfo.methodDescriptor());
-            CodeGeneratorUtils.generateReturn(
-                    code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
-            MethodGenerationUtils.addMethod(compiler, instanceWriter, code, MethodGenerationUtils.ACC_PUBLIC,
-                    methodName, methodInfo.descriptor(), objectLit);
+            for (MethodInfo methodInfo : Arrays.asList(getterInfo, setterInfo)) {
+                if (methodInfo != null) {
+                    typeInfo.addMethod(methodInfo.methodName(), methodInfo);
+                }
+            }
+            typeInfo.addProperty(name, new PropertyInfo(getterInfo, setterInfo));
         }
+    }
+
+    private void generateGetter(
+            ClassWriter instanceWriter,
+            Swc4jAstObjectLit objectLit,
+            JavaTypeInfo typeInfo,
+            InstanceMember getter,
+            MethodInfo methodInfo,
+            boolean hasValue) throws Swc4jByteCodeCompilerException {
+        var cp = instanceWriter.getConstantPool();
+        compiler.getMemory().resetCompilationContext(false);
+        CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, instanceWriter);
+        int functionRef = cp.addFieldRef(typeInfo.getInternalName(), getter.getFieldName(), getter.type.type());
+        if (hasValue) {
+            code.aload(0);
+            code.getfield(functionRef);
+            List<Integer> functionBranches = List.of(code.getCurrentOffset());
+            code.ifnonnull(0);
+            FieldInfo fieldInfo = typeInfo.getField(getter.name);
+            code.aload(0);
+            code.getfield(cp.addFieldRef(typeInfo.getInternalName(), fieldInfo.name(), fieldInfo.descriptor()));
+            ForwardingUtils.generateReturn(compiler, code, instanceWriter, objectLit, fieldInfo.descriptor(),
+                    methodInfo.returnType());
+            CodeGeneratorUtils.patchBranches(code, functionBranches);
+        }
+        code.aload(0);
+        code.getfield(functionRef);
+        generateAccessorCall(code, instanceWriter, getter, methodInfo);
+        MethodGenerationUtils.addMethod(compiler, instanceWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                methodInfo.methodName(), methodInfo.descriptor(), objectLit);
     }
 
     /**
@@ -370,12 +499,12 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         // The copies of a finally block share the class
         Map<Object, String> classNames = compiler.getMemory().getCompilationContext().getFunctionClassNames();
         List<Object> key = List.of(objectLit, targetType, members.stream()
-                .map(member -> List.of(member.fieldName, member.type, member.isOptional)).toList());
+                .map(member -> List.of(member.getFieldName(), member.type, member.isOptional)).toList());
         String className = classNames.get(key);
         JavaTypeInfo typeInfo = className == null ? generateInstanceClass(classWriter, objectLit, interfaceTypes, members)
                 : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(className);
         classNames.put(key, typeInfo.getInternalName());
-        generateInstantiation(code, classWriter, typeInfo, members);
+        generateInstantiation(code, classWriter, objectLit, interfaceTypes, typeInfo, members);
     }
 
     /**
@@ -400,11 +529,17 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         }
         // The functions of the literal can use the private members of the class around it
         instanceWriter.joinNest(classWriter);
+        Set<String> accessorFieldNames = new HashSet<>();
         for (InstanceMember member : members) {
-            if (typeInfo.getField(member.fieldName) == null) {
-                FieldInfo fieldInfo = new FieldInfo(JvmNameUtils.encode(member.fieldName), member.type.type(), false,
+            if (member.accessorType != null) {
+                if (accessorFieldNames.add(member.getFieldName())) {
+                    instanceWriter.addField(
+                            MethodGenerationUtils.ACC_PUBLIC, member.getFieldName(), member.type.type());
+                }
+            } else if (typeInfo.getField(member.name) == null) {
+                FieldInfo fieldInfo = new FieldInfo(member.getFieldName(), member.type.type(), false,
                         Optional.empty(), MemberAccess.PUBLIC, false, member.type.genericTypeInfo(), null, null);
-                typeInfo.addField(member.fieldName, fieldInfo);
+                typeInfo.addField(member.name, fieldInfo);
                 // Only the value tells whether an object has a property that it can get from another object
                 boolean isMissing = member.isOptional && members.stream().noneMatch(
                         otherMember -> otherMember.name.equals(member.name) && !otherMember.isOptional);
@@ -425,6 +560,10 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             generateAccessors(instanceWriter, objectLit, typeInfo, members);
             new BridgeMethodProcessor(compiler).generate(
                     instanceWriter, objectLit, false, assertedLiterals.contains(objectLit), typeInfo);
+            if (hasSpreadElement(objectLit)) {
+                // The object also has the members of the spread object that the interface does not declare
+                MethodGenerationUtils.generateIndexedMembers(compiler, instanceWriter, objectLit);
+            }
             compiler.getMemory().addByteCode(className, instanceWriter.toByteArray(), objectLit);
         } catch (IOException | IllegalStateException e) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit,
@@ -439,11 +578,19 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
      * Create the instance and set its fields in the order of the literal.
      */
     private void generateInstantiation(
-            CodeBuilder code, ClassWriter classWriter, JavaTypeInfo typeInfo, List<InstanceMember> members)
-            throws Swc4jByteCodeCompilerException {
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstObjectLit objectLit,
+            ElementTypes interfaceTypes,
+            JavaTypeInfo typeInfo,
+            List<InstanceMember> members) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
         String className = typeInfo.getInternalName();
+        // The functions of a literal see the interface, so they also work for a copy of the object
+        GenericTypeInfo.ElementType thisType = interfaceTypes.types.size() == 1 ? interfaceTypes.types.get(0)
+                : new GenericTypeInfo.ElementType("L" + className + ";", null);
+        boolean hasSpreadElement = hasSpreadElement(objectLit);
         code.newInstance(cp.addClass(className));
         code.dup();
         code.invokespecial(cp.addMethodRef(
@@ -451,53 +598,50 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         // The functions of the literal need the instance, too
         int instanceSlot = localVariableTable.allocateTemporary("L" + className + ";");
         code.astore(instanceSlot);
-        Map<Swc4jAstSpreadElement, Integer> spreadSlots = new IdentityHashMap<>();
-        for (InstanceMember member : members) {
-            if (member.expr == null && member.spreadElement == null) {
-                // An asserted literal does not have the member yet
+        for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
+            List<InstanceMember> propMembers = members.stream().filter(member -> member.prop == prop).toList();
+            if (prop instanceof Swc4jAstSpreadElement spreadElement) {
+                Set<String> replacedNames = getReplacedNames(objectLit, prop);
+                generateSpread(code, classWriter, spreadElement, typeInfo, instanceSlot, propMembers.stream()
+                        .filter(propMember -> !replacedNames.contains(propMember.name)).toList(), members);
                 continue;
             }
-            FieldInfo fieldInfo = typeInfo.getField(member.fieldName);
-            int fieldRef = cp.addFieldRef(className, fieldInfo.name(), fieldInfo.descriptor());
-            List<Integer> endBranches = List.of();
-            if (member.spreadElement != null) {
-                Integer spreadSlot = spreadSlots.get(member.spreadElement);
-                if (spreadSlot == null) {
-                    spreadSlot = localVariableTable.allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
-                    spreadSlots.put(member.spreadElement, spreadSlot);
-                    compiler.getExpressionProcessor().generateValue(
-                            code, classWriter, member.spreadElement.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
-                    code.astore(spreadSlot);
-                }
-                code.aload(spreadSlot);
-                code.ldc(cp.addString(member.name));
-                code.invokestatic(cp.addMethodRef(
-                        OBJECT_API_UTILS, "hasSpreadMember", "(Ljava/lang/Object;Ljava/lang/String;)Z"));
-                endBranches = List.of(code.getCurrentOffset());
-                code.ifeq(0);
-                code.aload(instanceSlot);
-                code.aload(spreadSlot);
-                code.ldc(cp.addString(member.name));
-                code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "getMember",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
-                ValueConversionUtils.convertElement(
-                        compiler, code, classWriter, member.spreadElement, fieldInfo.descriptor());
-            } else {
-                code.aload(instanceSlot);
-                if (member.expr instanceof Swc4jAstFnExpr fnExpr) {
-                    compiler.getArrowExpressionProcessor().generateMethod(code, classWriter,
-                            compiler.getFunctionExpressionProcessor().toArrowExpr(fnExpr), ReturnTypeInfo.of(
-                                    getSourceCode(), fnExpr, member.type.type(), member.type.genericTypeInfo()),
-                            className, instanceSlot);
-                    ValueConversionUtils.convert(
-                            compiler, code, classWriter, fnExpr, code.getTopType(), fieldInfo.descriptor());
-                } else {
-                    compiler.getExpressionProcessor().generateValue(code, classWriter, member.expr,
-                            fieldInfo.descriptor(), member.type.genericTypeInfo());
-                }
+            InstanceMember member = propMembers.get(0);
+            if (member.kind == MemberKind.VALUE) {
+                generateAccessorRemoval(code, classWriter, className, instanceSlot, member.name, members);
             }
-            code.putfield(fieldRef);
-            CodeGeneratorUtils.patchBranches(code, endBranches);
+            code.aload(instanceSlot);
+            if (member.expr instanceof Swc4jAstFnExpr fnExpr) {
+                compiler.getArrowExpressionProcessor().generateMethod(code, classWriter,
+                        compiler.getFunctionExpressionProcessor().toArrowExpr(fnExpr), ReturnTypeInfo.of(
+                                getSourceCode(), fnExpr, member.type.type(), member.type.genericTypeInfo()),
+                        thisType, instanceSlot);
+                ValueConversionUtils.convert(
+                        compiler, code, classWriter, fnExpr, code.getTopType(), member.type.type());
+            } else {
+                compiler.getExpressionProcessor().generateValue(code, classWriter, member.expr,
+                        member.type.type(), member.type.genericTypeInfo());
+            }
+            code.putfield(cp.addFieldRef(className, member.getFieldName(), member.type.type()));
+            if (hasSpreadElement) {
+                code.aload(instanceSlot);
+                code.ldc(cp.addString(member.name));
+                code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "addName",
+                        "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;Ljava/lang/String;)V"));
+            }
+        }
+        Set<String> checkedNames = new HashSet<>();
+        for (InstanceMember member : members) {
+            // The type of the spread object does not tell if the object itself has the member
+            boolean isUncertain = member.prop instanceof Swc4jAstSpreadElement && !member.isOptional
+                    && TypeConversionUtils.isPrimitiveType(member.type.type()) && members.stream().noneMatch(
+                    otherMember -> otherMember.name.equals(member.name) && otherMember.presence == Presence.CERTAIN);
+            if (isUncertain && checkedNames.add(member.name)) {
+                code.aload(instanceSlot);
+                code.ldc(cp.addString(member.name));
+                code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "checkMember",
+                        "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;Ljava/lang/String;)V"));
+            }
         }
         code.aload(instanceSlot);
     }
@@ -544,7 +688,153 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 key instanceof Swc4jAstNumber ? TypeConversionUtils.getWrapperType(actualType) : actualType, keyType);
         compiler.getExpressionProcessor().generateElement(
                 code, classWriter, keyExpr, new GenericTypeInfo.ElementType(keyType, null));
+        if (name == null && !ConstantJavaType.LJAVA_LANG_STRING.equals(keyType)) {
+            code.invokestatic(cp.addMethodRef(
+                    OBJECT_API_UTILS, "normalizeKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+        }
         return name;
+    }
+
+    /**
+     * Convert the numbers and the members of enums that a spread object copied to an object with a declared type.
+     */
+    private void generateMemberConversion(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Map<String, GenericTypeInfo.ElementType> memberTypes,
+            Set<String> replacedNames) {
+        Map<String, String> types = new LinkedHashMap<>();
+        if (memberTypes != null) {
+            memberTypes.forEach((name, type) -> {
+                if (!replacedNames.contains(name) && (isNumeric(type.type())
+                        || ValueConversionUtils.getEnumValueType(compiler, type.type()) != null)) {
+                    types.put(name, type.getBoxedType());
+                }
+            });
+        }
+        if (types.isEmpty()) {
+            return;
+        }
+        var cp = classWriter.getConstantPool();
+        code.dup();
+        List<String> names = List.copyOf(types.keySet());
+        generateNames(code, classWriter, names);
+        CodeGeneratorUtils.loadInt(code, classWriter, types.size());
+        CodeGeneratorUtils.newArray(code, classWriter, "Ljava/lang/Class;");
+        for (int i = 0; i < names.size(); i++) {
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            code.ldc(cp.addClass(TypeConversionUtils.toInternalName(types.get(names.get(i)))));
+            code.aastore();
+        }
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "convertMembers",
+                "(Ljava/util/Map;[Ljava/lang/String;[Ljava/lang/Class;)V"));
+    }
+
+    private void generateNames(CodeBuilder code, ClassWriter classWriter, List<String> names) {
+        CodeGeneratorUtils.loadInt(code, classWriter, names.size());
+        CodeGeneratorUtils.newArray(code, classWriter, ConstantJavaType.LJAVA_LANG_STRING);
+        for (int i = 0; i < names.size(); i++) {
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, i);
+            code.ldc(classWriter.getConstantPool().addString(names.get(i)));
+            code.aastore();
+        }
+    }
+
+    private void generateSetter(
+            ClassWriter instanceWriter,
+            Swc4jAstObjectLit objectLit,
+            JavaTypeInfo typeInfo,
+            InstanceMember getter,
+            InstanceMember setter,
+            MethodInfo methodInfo,
+            boolean hasValue) throws Swc4jByteCodeCompilerException {
+        var cp = instanceWriter.getConstantPool();
+        String className = typeInfo.getInternalName();
+        String type = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(0);
+        compiler.getMemory().resetCompilationContext(false);
+        CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, instanceWriter);
+        compiler.getMemory().getCompilationContext().getLocalVariableTable().allocateTemporary(type);
+        List<Integer> valueBranches = List.of();
+        if (setter != null) {
+            int functionRef = cp.addFieldRef(className, setter.getFieldName(), setter.type.type());
+            if (hasValue) {
+                code.aload(0);
+                code.getfield(functionRef);
+                valueBranches = List.of(code.getCurrentOffset());
+                code.ifnull(0);
+            }
+            code.aload(0);
+            code.getfield(functionRef);
+            generateAccessorCall(code, instanceWriter, setter, methodInfo);
+        }
+        if (hasValue) {
+            CodeGeneratorUtils.patchBranches(code, valueBranches);
+            if (getter != null) {
+                code.aload(0);
+                code.getfield(cp.addFieldRef(className, getter.getFieldName(), getter.type.type()));
+                List<Integer> writableBranches = List.of(code.getCurrentOffset());
+                code.ifnull(0);
+                BridgeMethodProcessor.generateTypeError(code, instanceWriter, "Cannot set property " + getter.name
+                        + " of " + className.replace('/', '.') + " which has only a getter");
+                CodeGeneratorUtils.patchBranches(code, writableBranches);
+            }
+            FieldInfo fieldInfo = typeInfo.getField(setter != null ? setter.name : getter.name);
+            code.aload(0);
+            CodeGeneratorUtils.loadParameter(code, 1, type);
+            ValueConversionUtils.convert(compiler, code, instanceWriter, objectLit, type, fieldInfo.descriptor());
+            code.putfield(cp.addFieldRef(className, fieldInfo.name(), fieldInfo.descriptor()));
+            code.returnVoid();
+        }
+        MethodGenerationUtils.addMethod(compiler, instanceWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+                methodInfo.methodName(), methodInfo.descriptor(), objectLit);
+    }
+
+    /**
+     * Copy the members of a spread object to an instance. The expression is evaluated, and the members are read once, even
+     * if the interface has none of them.
+     */
+    private void generateSpread(
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstSpreadElement spreadElement,
+            JavaTypeInfo typeInfo,
+            int instanceSlot,
+            List<InstanceMember> spreadMembers,
+            List<InstanceMember> members) throws Swc4jByteCodeCompilerException {
+        var cp = classWriter.getConstantPool();
+        String className = typeInfo.getInternalName();
+        int membersSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                .allocateTemporary(ConstantJavaType.LJAVA_UTIL_MAP);
+        compiler.getExpressionProcessor().generateValue(
+                code, classWriter, spreadElement.getExpr(), ConstantJavaType.LJAVA_LANG_OBJECT);
+        code.aload(instanceSlot);
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "getSpreadMembers",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"));
+        code.astore(membersSlot);
+        for (InstanceMember member : spreadMembers) {
+            code.aload(membersSlot);
+            code.ldc(cp.addString(member.name));
+            code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP, "containsKey",
+                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z), 2);
+            List<Integer> absentBranches = List.of(code.getCurrentOffset());
+            code.ifeq(0);
+            generateAccessorRemoval(code, classWriter, className, instanceSlot, member.name, members);
+            FieldInfo fieldInfo = typeInfo.getField(member.name);
+            code.aload(instanceSlot);
+            code.aload(membersSlot);
+            code.ldc(cp.addString(member.name));
+            code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP, ConstantJavaMethod.METHOD_GET,
+                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);
+            ValueConversionUtils.convertElement(compiler, code, classWriter, spreadElement, fieldInfo.descriptor());
+            code.putfield(cp.addFieldRef(className, fieldInfo.name(), fieldInfo.descriptor()));
+            CodeGeneratorUtils.patchBranches(code, absentBranches);
+        }
+        code.aload(instanceSlot);
+        code.aload(membersSlot);
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "addMembers",
+                "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;Ljava/util/Map;)V"));
     }
 
     /**
@@ -574,14 +864,14 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             }
             InstanceMember member;
             if (prop instanceof Swc4jAstGetterProp getterProp) {
-                member = InstanceMember.ofAccessor(JvmNameUtils.GETTER_PREFIX, name, getterProp.getFunction(),
+                member = InstanceMember.ofAccessor(prop, name, MemberKind.GETTER, getterProp.getFunction(),
                         toFunctionType(List.of(), type), type);
             } else if (prop instanceof Swc4jAstSetterProp setterProp) {
-                member = InstanceMember.ofAccessor(JvmNameUtils.SETTER_PREFIX, name, setterProp.getFunction(),
+                member = InstanceMember.ofAccessor(prop, name, MemberKind.SETTER, setterProp.getFunction(),
                         toFunctionType(List.of(type), new GenericTypeInfo.ElementType(
                                 ConstantJavaType.ABBR_VOID, null)), type);
             } else {
-                member = InstanceMember.of(name, prop instanceof Swc4jAstMethodProp methodProp
+                member = InstanceMember.of(prop, name, prop instanceof Swc4jAstMethodProp methodProp
                         ? Swc4jAstFnExpr.create(methodProp.getFunction())
                         : prop instanceof Swc4jAstKeyValueProp keyValueProp ? keyValueProp.getValue()
                         : (Swc4jAstIdent) prop, type);
@@ -592,7 +882,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             members.add(member);
         }
         Set<String> names = new HashSet<>();
-        members.forEach(member -> names.add(member.name));
+        members.stream().filter(member -> member.presence != Presence.OPTIONAL).forEach(member -> names.add(member.name));
         if (assertedLiterals.contains(objectLit)) {
             for (JavaTypeInfo interfaceInfo : getInterfaceInfos(interfaceTypes)) {
                 for (String name : getMemberNames(interfaceInfo)) {
@@ -600,8 +890,9 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                             interfaceInfo.getInternalName(), name) == null || !names.add(name)
                             ? null : getMemberType(objectLit, interfaceTypes, name);
                     if (type != null) {
-                        members.add(new InstanceMember(name, name, null, null, new GenericTypeInfo.ElementType(
-                                type.getBoxedType(), type.genericTypeInfo()), null, true));
+                        members.add(new InstanceMember(name, MemberKind.VALUE, null, null,
+                                new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo()), null, true,
+                                Presence.OPTIONAL));
                     }
                 }
             }
@@ -615,8 +906,11 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             if (!isRequired) {
                 return null;
             }
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit,
-                    "The property " + missingName + " of the interface " + interfaceName + " is missing");
+            String requiredName = missingName;
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit, "The property " + missingName
+                    + " of the interface " + interfaceName + (members.stream().anyMatch(
+                    member -> member.name.equals(requiredName))
+                    ? " can be missing, because it is optional in the spread object" : " is missing"));
         }
         return members;
     }
@@ -710,6 +1004,84 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                         + ", but " + target + " requires " + TypeConversionUtils.descriptorToTypeName(expectedType));
     }
 
+    /**
+     * Get the names of the members that have a constant name, including the ones that a spread object always has.
+     */
+    private Set<String> getNames(List<ISwc4jAstPropOrSpread> props) throws Swc4jByteCodeCompilerException {
+        Set<String> names = new HashSet<>();
+        for (ISwc4jAstPropOrSpread prop : props) {
+            String name = AstUtils.extractMemberName(prop);
+            if (name != null) {
+                names.add(name);
+            } else if (prop instanceof Swc4jAstSpreadElement spreadElement) {
+                names.addAll(getSpreadNames(spreadElement));
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Does a spread object have a member of its own. The accessors and the methods of a class belong to the class.
+     */
+    private Presence getPresence(GenericTypeInfo.ElementType sourceType, String name) {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        MemberResolver memberResolver = compiler.getMemberResolver();
+        if (isDeclaredType(sourceType.type())) {
+            String owner = TypeConversionUtils.descriptorToInternalName(sourceType.type());
+            boolean isIndexed = memberResolver.findIndexTypeInfo(owner) != null
+                    || memberResolver.findProperty(owner, JavaTypeInfo.INDEX_PROPERTY) != null;
+            boolean isDeclared;
+            if (ClassHierarchyUtils.isInterface(compiler, owner)) {
+                isDeclared = typeResolver.hasMember(sourceType, name);
+            } else {
+                MemberResolver.ResolvedField field = memberResolver.findField(owner, name);
+                isDeclared = field != null && !field.fieldInfo().isStatic()
+                        && field.fieldInfo().access() == MemberAccess.PUBLIC;
+                if (isDeclared) {
+                    return Presence.CERTAIN;
+                }
+            }
+            return !isDeclared ? isIndexed ? Presence.UNKNOWN : Presence.ABSENT
+                    : typeResolver.getOptionalMembers(sourceType).contains(name) ? Presence.OPTIONAL : Presence.UNKNOWN;
+        }
+        Map<String, GenericTypeInfo.ElementType> memberTypes =
+                sourceType.genericTypeInfo() == null ? null : sourceType.genericTypeInfo().getMembers();
+        if (memberTypes == null || sourceType.isKind(GenericTypeInfo.Kind.UNION) && memberTypes.containsKey(name)) {
+            return Presence.UNKNOWN;
+        }
+        return !memberTypes.containsKey(name) ? Presence.ABSENT
+                : typeResolver.getOptionalMembers(sourceType).contains(name) ? Presence.OPTIONAL : Presence.UNKNOWN;
+    }
+
+    /**
+     * Get the names of the members that follow a member or a spread object. They replace members with the same name, whose
+     * values can have another type.
+     */
+    private Set<String> getReplacedNames(Swc4jAstObjectLit objectLit, ISwc4jAstPropOrSpread prop)
+            throws Swc4jByteCodeCompilerException {
+        List<ISwc4jAstPropOrSpread> props = objectLit.getProps();
+        return getNames(props.subList(props.indexOf(prop) + 1, props.size()));
+    }
+
+    private Set<String> getSpreadNames(Swc4jAstSpreadElement spreadElement) throws Swc4jByteCodeCompilerException {
+        if (AstUtils.stripParentheses(spreadElement.getExpr()) instanceof Swc4jAstObjectLit objectLit) {
+            return getNames(objectLit.getProps());
+        }
+        GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(spreadElement.getExpr());
+        Set<String> names = new HashSet<>();
+        if (type.isKind(GenericTypeInfo.Kind.UNION)) {
+            return names; // The object only has the members of one of the types
+        }
+        if (type.genericTypeInfo() != null && type.genericTypeInfo().getMembers() != null) {
+            names.addAll(type.genericTypeInfo().getMembers().keySet());
+        } else if (type.type() != null && isInstanceType(type.type())) {
+            getInterfaceInfos(ElementTypes.of(type)).forEach(
+                    interfaceInfo -> names.addAll(getMemberNames(interfaceInfo)));
+        }
+        names.removeAll(compiler.getTypeResolver().getOptionalMembers(type));
+        return names;
+    }
+
     private Swc4jByteCodeCompilerException getUnsupportedException(ISwc4jAstPropOrSpread prop) {
         String message;
         if (prop instanceof Swc4jAstMethodProp) {
@@ -740,6 +1112,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     public GenericTypeInfo inferTypeInfo(Swc4jAstObjectLit objectLit) {
         TypeResolver typeResolver = compiler.getTypeResolver();
         Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>();
+        Set<String> numberNames = new HashSet<>();
         GenericTypeInfo recordTypeInfo = null;
         boolean isRecord = true;
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
@@ -766,9 +1139,11 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 isRecord = false;
                 if (typeInfo != null && typeInfo.getMembers() != null) {
                     members.putAll(typeInfo.getMembers());
+                    numberNames.removeAll(typeInfo.getMembers().keySet());
                 } else {
                     // The members of the other object can replace the ones before it
                     members.clear();
+                    numberNames.clear();
                 }
                 continue;
             }
@@ -776,6 +1151,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 // The calculated key can replace any of the members before it
                 isRecord = false;
                 members.clear();
+                numberNames.clear();
                 continue;
             }
             isRecord &= recordTypeInfo != null && isRecordValue(recordTypeInfo, type);
@@ -784,9 +1160,13 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                     || ArithmeticUtils.isFloatingPoint(type.type()));
             members.put(name, isKnown ? new GenericTypeInfo.ElementType(type.getBoxedType(), type.withoutLiterals())
                     : GenericTypeInfo.ElementType.OBJECT);
+            numberNames.remove(name);
+            if (!isKnown && isNumeric(type.type())) {
+                numberNames.add(name);
+            }
         }
         return recordTypeInfo != null && isRecord ? recordTypeInfo : GenericTypeInfo.ofObject(
-                List.of(objectLit, members), () -> members);
+                List.of(objectLit, members), () -> members).withNumberNames(numberNames);
     }
 
     /**
@@ -795,6 +1175,11 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     private boolean isConvertibleValue(ISwc4jAstExpr expr, GenericTypeInfo.ElementType elementType)
             throws Swc4jByteCodeCompilerException {
         String type = elementType.type();
+        if (elementType.genericTypeInfo() != null && elementType.genericTypeInfo().getLiterals() != null
+                && LiteralUtils.getConstant(compiler, expr) != null) {
+            // A constant is only one of the values of the declared type
+            return LiteralTypeUtils.isFitting(compiler, expr, elementType);
+        }
         // The parameters of a function get their types from the wanted type, so the body is not analyzed without it
         if (compiler.getTypeResolver().isUndefined(expr) || LiteralUtils.isConvertible(compiler, expr, type)
                 || compiler.getFunctionTypeResolver().findReference(expr) != null) {
@@ -883,36 +1268,77 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     }
 
     /**
+     * The kinds of members of an instance.
+     */
+    private enum MemberKind {
+        GETTER, SETTER, VALUE
+    }
+
+    /**
+     * The knowledge about a member of a spread object.
+     */
+    private enum Presence {
+        /**
+         * The object does not have the member.
+         */
+        ABSENT,
+        /**
+         * The object always has the member.
+         */
+        CERTAIN,
+        /**
+         * The type of the object says that the member can be missing.
+         */
+        OPTIONAL,
+        /**
+         * Only the runtime knows if the object has the member.
+         */
+        UNKNOWN
+    }
+
+    /**
      * A member of an instance.
      *
-     * @param name          the name in the interface
-     * @param fieldName     the name of the field that holds the value or the function of an accessor
-     * @param expr          the value or null for a member of a spread object
-     * @param spreadElement the spread object that can have the member or null
-     * @param type          the type of the field
-     * @param accessorType  the type of the property if the field holds the function of an accessor, otherwise null
-     * @param isOptional    true if the object only has the member if it has a value
+     * @param name         the name in the interface
+     * @param kind         the kind of the member
+     * @param prop         the part of the literal that has the member, or null if the literal omits the member
+     * @param expr         the value or null for a member of a spread object
+     * @param type         the type of the field
+     * @param accessorType the type of the property if the field holds the function of an accessor, otherwise null
+     * @param isOptional   true if the object only has the member if it has a value
+     * @param presence     tells if the part of the literal always has the member
      */
     private record InstanceMember(
             String name,
-            String fieldName,
+            MemberKind kind,
+            ISwc4jAstPropOrSpread prop,
             ISwc4jAstExpr expr,
-            Swc4jAstSpreadElement spreadElement,
             GenericTypeInfo.ElementType type,
             GenericTypeInfo.ElementType accessorType,
-            boolean isOptional) {
-        private static InstanceMember of(String name, ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) {
-            return new InstanceMember(name, name, expr, null, type, null, false);
+            boolean isOptional,
+            Presence presence) {
+        private static InstanceMember of(
+                ISwc4jAstPropOrSpread prop, String name, ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) {
+            return new InstanceMember(name, MemberKind.VALUE, prop, expr, type, null, false, Presence.CERTAIN);
         }
 
         private static InstanceMember ofAccessor(
-                String prefix,
+                ISwc4jAstPropOrSpread prop,
                 String name,
+                MemberKind kind,
                 Swc4jAstFunction function,
                 GenericTypeInfo.ElementType functionType,
                 GenericTypeInfo.ElementType type) {
-            return new InstanceMember(
-                    name, prefix + name, Swc4jAstFnExpr.create(function), null, functionType, type, false);
+            return new InstanceMember(name, kind, prop, Swc4jAstFnExpr.create(function), functionType, type, false,
+                    Presence.CERTAIN);
+        }
+
+        /**
+         * Get the name of the field that holds the value or the function of an accessor.
+         */
+        private String getFieldName() {
+            return kind == MemberKind.VALUE ? JvmNameUtils.encode(name)
+                    : JvmNameUtils.getAccessorFieldName(name, kind == MemberKind.GETTER);
         }
     }
 }

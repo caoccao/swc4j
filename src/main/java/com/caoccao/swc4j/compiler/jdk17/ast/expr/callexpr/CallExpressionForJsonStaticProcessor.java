@@ -102,7 +102,7 @@ public final class CallExpressionForJsonStaticProcessor extends BaseAstProcessor
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr, "JSON.parse() requires at least one argument");
         }
         ISwc4jAstExpr expr = callExpr.getArgs().get(0).getExpr();
-        String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+        String type = compiler.getExpressionProcessor().generateAnyValue(code, classWriter, expr);
         if (!ConstantJavaType.LJAVA_LANG_STRING.equals(type)) {
             StringApiUtils.convertToString(code, classWriter, type);
         }

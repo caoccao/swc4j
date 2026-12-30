@@ -846,6 +846,92 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOmittedArgumentsAndNull(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: string | null): string;
+                }
+                class C {
+                  m(x: string | null = "a") {
+                    return x ?? "null";
+                  }
+                }
+                function f() {
+                  let c: I = new C();
+                  return c.m(null);
+                }""")).isEqualTo("null");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null = "a") {
+                  return x ?? "null";
+                }
+                function f() {
+                  let h: (x?: string | null) => string = g;
+                  return h();
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null = "a") {
+                  return x ?? "null";
+                }
+                function f() {
+                  let h: (x?: string | null) => string = g;
+                  return h(undefined);
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: number = 5, y: string = "d") {
+                  return x + y;
+                }
+                function f() {
+                  const h = g;
+                  let k: (x?: number, y?: string) => string = g;
+                  let o: { x?: number } = {};
+                  return [h(), h(1), h(undefined, "z"), h(o.x), k(), k(2), k(undefined, "q")].join();
+                }""")).isEqualTo("5d,1d,5z,5d,5d,2d,5q");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null = "a", y: number | null = 3) {
+                  return (x ?? "null") + (y ?? "nn");
+                }
+                function f() {
+                  const h = g;
+                  let k: (x?: string | null, y?: number | null) => string = g;
+                  return [
+                    g(),
+                    g(null),
+                    g(null, null),
+                    g(undefined, null),
+                    h(),
+                    h(null),
+                    h(undefined, null),
+                    h(null, undefined),
+                    k(),
+                    k(null),
+                    k("x", null),
+                  ].join();
+                }""")).isEqualTo("a3,null3,nullnn,ann,a3,null3,ann,null3,a3,null3,xnn");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let h = (x: string | null = "a") => x ?? "null";
+                  let k: (x?: string | null) => string = h;
+                  let l: Array<(x?: string | null) => string> = [h];
+                  return [h(), h(null), h(undefined), h("z"), k(), k(null), l[0](), l[0](null)].join();
+                }""")).isEqualTo("a,null,a,z,a,null,a,null");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int = 5, ...xs: number[]) {
+                  return x + xs.length;
+                }
+                class A {
+                  static m(a: string, b: number = 2) {
+                    return a + b;
+                  }
+                }
+                function f() {
+                  let h = g;
+                  let k = A.m;
+                  return [h(), h(1), h(undefined, 1, 2), h(2, 1), k("x"), k("y", 7)].join();
+                }""")).isEqualTo("5,1,7,3,x2,y7");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOmittedArgumentsOfSuperCalls(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
@@ -974,6 +1060,69 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 export function f(): int {
                   return a(5)
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRequiredParametersOfFunctionReferences(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: number = 5) {
+                  return x;
+                }
+                function f() {
+                  const h = g;
+                  return h();
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: number = 5) {
+                  return x;
+                }
+                function f() {
+                  const h = g;
+                  let o: { x?: number } = {};
+                  return h(o.x);
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  static m(x: number = 5) {
+                    return x;
+                  }
+                }
+                function f() {
+                  const h = A.m;
+                  return h();
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int = 5, ...xs: number[]) {
+                  return x + xs.length;
+                }
+                function f() {
+                  let h = g;
+                  return h(undefined, 1, 2);
+                }""")).isEqualTo(7);
+        assertNotCompilable(jdkVersion, """
+                function g(x: string) {
+                  return x.toUpperCase();
+                }
+                function f() {
+                  const h = g;
+                  return h();
+                }""", "Expected at least 1 arguments but got 0");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Fn = (a: number, b?: number) => number;
+                function ap(g: Fn) {
+                  return g(1) + g(1, 2);
+                }
+                function f() {
+                  return ap((a, b) => a + (b ?? 10)) + ap((a, b = 100) => a + b) + ap((a) => a);
+                }""")).isEqualTo(120.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const add = (a: number, b = a * 2) => a + b;
+                  const g: (a: number, b?: number) => number = add;
+                  let u: any = undefined;
+                  return [add(1), add(1, 1), g(2), g(2, undefined), add(3, u)].join();
+                }""")).isEqualTo("3,2,6,6,9");
     }
 
     @ParameterizedTest

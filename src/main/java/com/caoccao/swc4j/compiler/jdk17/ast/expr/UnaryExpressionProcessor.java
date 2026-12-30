@@ -99,6 +99,7 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             GenericTypeInfo.ElementType elementType =
                     compiler.getTypeResolver().inferElementType(memberExpr.getObj());
             String objType = elementType.type();
+            ValueLocation.checkWritable(compiler, memberExpr);
             ISwc4jAstExpr keyExpr = memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName
                     ? computedPropName.getExpr() : null;
             String name = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);

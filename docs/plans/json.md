@@ -270,8 +270,8 @@ Serializes a Java object tree to a JSON string.
    - `null` or absent → no indentation (compact output)
    - `Number` / `Integer` → repeat `' '` that many times (clamped to 0–10)
    - `String` → use first 10 characters as indent prefix
-2. If `replacer` is an `ArrayList`, build a `Set<String>` of allowed property names
-3. If `replacer` is a functional interface (deferred — ignore for now)
+2. If `replacer` is a list or an array, collect the allowed property names in their order. A number is the name that it has as a key
+3. If `replacer` is a function, call it for each member with the key and the value
 4. Call recursive `writeValue(StringBuilder, value, indent, currentIndent, replacer, visited)`
 
 **`writeValue()` dispatch:**
@@ -287,7 +287,8 @@ Serializes a Java object tree to a JSON string.
 | `LinkedHashMap` | `{ "key": value, ... }` |
 | `ArrayList` | `[ value, ... ]` |
 | `BigInteger` | integer literal |
-| Instance of a class or an interface | the result of its method `toJSON()`, or `{ "field": value, ... }` with its public fields |
+| Instance of a class or an interface | `{ "field": value, ... }` with its public fields |
+| Any object with a method `toJSON(key)` | the result of the method |
 | Function | omitted in an object, `null` in a list |
 | Any other object | `{}` (empty object fallback) |
 
@@ -341,14 +342,14 @@ Parses a JSON string into Java objects.
 8. **Non-string, non-number map keys**: `toString()` them. Duplicate keys after stringification keep last value (matches JS behavior).
 9. **Null map values**: Include in output as `"key": null` (matches JS). Do NOT omit.
 10. **Replacer as ArrayList (property whitelist)**: Only include properties whose string name is in the list. Order of output follows the replacer list order, not the map insertion order.
-11. **Replacer as function**: Deferred — not supported initially. If a non-list, non-null replacer is passed, ignore it.
+11. **Replacer as function**: It gets the result of `toJSON()`. Each member is read, transformed and written before the next one is read, and the members that are left out are not read.
 12. **Space parameter clamping**: Numeric space is clamped to `[0, 10]`. String space is truncated to 10 characters. Negative numbers → 0 (no indent).
 13. **Space with `0` or empty string**: Equivalent to no space — compact output.
 14. **Nested indentation**: Each nesting level adds one `space` prefix. Closing `}` / `]` at the outer indentation level.
 15. **Empty object `{}`**: Produces `"{}"` regardless of indentation.
 16. **Empty array `[]`**: Produces `"[]"` regardless of indentation.
 17. **Deeply nested structures**: Stack overflow risk with recursive `writeValue`. Reasonable depth limit (e.g., 512) with `RuntimeException` on overflow.
-18. **`toJSON()` method**: JS objects can define `toJSON()`. Not applicable since our objects are plain `LinkedHashMap`/`ArrayList`. Skip.
+18. **`toJSON()` method**: A class, an object literal for an interface and a function in an object can define `toJSON(key)`. It is called once for a value, also if it returns `this`. A member with this name that is no function is an ordinary member.
 19. **Non-serializable values in arrays**: In JS, `undefined`, functions, and symbols in arrays become `null`. Since our arrays hold boxed Java objects, `null` entries naturally serialize as `null`.
 20. **Non-serializable values in objects**: In JS, properties with `undefined`/function/symbol values are omitted. Since we don't have these types, all non-null values serialize normally. Null values serialize as `null`.
 
