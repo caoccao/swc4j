@@ -662,6 +662,115 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testIndexSignaturesOfClasses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  [k: string]: any;
+                  a: int = 1
+                }
+                export function f(): int {
+                  const b = new Bag();
+                  b.b = 2;
+                  return b.a+(b.b as int)
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  [k: string]: int
+                }
+                export function f(): int {
+                  const b = new Bag();
+                  b["b"] = 2;
+                  return b["b"]
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  [k: string]: number|string;
+                  n: number = 1
+                }
+                export function f(): Object {
+                  const b = new Bag();
+                  b["x"] = 2.5;
+                  b.y = "q";
+                  const k: Array<string> = [];
+                  for (const i in b)k.push(i);
+                  return k.join()+JSON.stringify(b)+((b.x as number)*2)
+                }""")).isEqualTo("n,x,y{\"n\":1,\"x\":2.5,\"y\":\"q\"}5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  [k: string]: any;
+                  a: int = 1
+                }
+                export function f(): Object {
+                  const b = new Bag();
+                  b.b = 2;
+                  b["c"] = "x";
+                  const r: Array<string> = [];
+                  for (const k in b)r.push(k);
+                  return r.join()+JSON.stringify(b)+("b" in b)+("z" in b)+b["a"]
+                }""")).isEqualTo("a,b,c{\"a\":1,\"b\":2,\"c\":\"x\"}truefalse1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  [k: string]: int
+                }
+                class Bag implements I {
+                  [k: string]: int
+                }
+                export function f(): int {
+                  const b: I = new Bag();
+                  b.q = 4;
+                  return b["q"]+b.q
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  [k: string]: int
+                }
+                class Bag {
+                  [k: string]: int
+                }
+                export function f(): int {
+                  const b: I = new Bag();
+                  b.q = 4;
+                  return b["q"]+b.q
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  [k: string]: any;
+                  n: int = 0;
+                  add(k: string, v: int): this {
+                    this[k] = v;
+                    this.n++;
+                    return this
+                  }
+                }
+                export function f(): Object {
+                  const b = new Bag().add("p", 3).add("q", 4);
+                  delete b.p;
+                  return [b.n, b.p, b.q, b.p === undefined]
+                }""")).hasToString("[2, null, 4, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  [k: string]: any
+                }
+                class B extends A {
+                  z: int = 5
+                }
+                export function f(): Object {
+                  const b = new B();
+                  b.w = 1;
+                  const o = {...b};
+                  return JSON.stringify(o)
+                }""")).isEqualTo("{\"z\":5,\"w\":1}");
+        assertNotCompilable(jdkVersion, """
+                class Bag {
+                  static [k: string]: any
+                }
+                export function f(): int {
+                  return 1
+                }""", "Static index signatures are not supported");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInheritedProtectedFields(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import { AbstractList } from "java.util";
@@ -837,6 +946,36 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return new B(true).x
                 }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMissingMembersOfInstances(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): boolean {
+                  const a: any = new A();
+                  return a.w === undefined
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number
+                }
+                export function f(): Object {
+                  const p: P = {x: 1};
+                  return (p as any).y ?? "none"
+                }""")).isEqualTo("none");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface O {
+                  a: number
+                }
+                export function f(): Object {
+                  const o: O = {a: 1};
+                  const p: any = o;
+                  return [p.a, p.zz === undefined, p.zz?.y === undefined, typeof p.zz]
+                }""")).hasToString("[1.0, true, true, object]");
     }
 
     @ParameterizedTest
@@ -1387,5 +1526,88 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                 export function f(): int {
                   return A.z
                 }""")).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSuperCallsWithParentheses(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m(x: int = 1): int {
+                    return x
+                  }
+                }
+                class B extends A {
+                  m(x: int = 1): int {
+                    return 5+super.m!(x)
+                  }
+                }
+                export function f(): Object {
+                  return new B().m(2)
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m(x: int = 1): int {
+                    return x
+                  }
+                }
+                class B extends A {
+                  m(x: int = 1): int {
+                    return 5+(super.m)(x)
+                  }
+                }
+                export function f(): Object {
+                  return new B().m(2)
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  static s(x: int): int {
+                    return x
+                  }
+                  get g(): int {
+                    return 7
+                  }
+                  m(): string {
+                    return "A"
+                  }
+                }
+                class B extends A {
+                  static s(x: int): int {
+                    return 1+(super.s)!(x)
+                  }
+                  get g(): int {
+                    return 1+super.g!
+                  }
+                  m(): string {
+                    const h = () => (super.m!)()+super.m!();
+                    return h()
+                  }
+                }
+                export function f(): Object {
+                  const b = new B();
+                  return [B.s(2), b.g, b.m()]
+                }""")).hasToString("[3, 8, AA]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUnknownMembersOfInstances(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): Object {
+                  const a: any = new A();
+                  return [a.v, a.w, a["x"]]
+                }""")).hasToString("[1, null, null]");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                class A {
+                  v: int = 1
+                }
+                export function f(): Object {
+                  const a: any = new A();
+                  a.w = 4;
+                  return a.w
+                }""")).hasMessage("Cannot set member w, because A has no such member that can be assigned");
     }
 }

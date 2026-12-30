@@ -17,6 +17,10 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstGetterProp;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstKeyValueProp;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstMethodProp;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstSetterProp;
 import com.caoccao.swc4j.ast.expr.*;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
@@ -81,6 +85,20 @@ public final class AstUtils {
             return extractFunctionExpr(parenExpr.getExpr());
         }
         return null;
+    }
+
+    /**
+     * Get the name of a member of an object literal.
+     *
+     * @param prop the member
+     * @return the name, or null for a spread object and for a name that the program calculates
+     */
+    public static String extractMemberName(ISwc4jAstPropOrSpread prop) {
+        return prop instanceof Swc4jAstKeyValueProp keyValueProp ? extractPropertyName(keyValueProp.getKey())
+                : prop instanceof Swc4jAstMethodProp methodProp ? extractPropertyName(methodProp.getKey())
+                : prop instanceof Swc4jAstGetterProp getterProp ? extractPropertyName(getterProp.getKey())
+                : prop instanceof Swc4jAstSetterProp setterProp ? extractPropertyName(setterProp.getKey())
+                : prop instanceof Swc4jAstIdent ident ? ident.getSym() : null;
     }
 
     /**

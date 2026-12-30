@@ -25,6 +25,7 @@ import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
 import com.caoccao.swc4j.ast.stmt.*;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsIndexSignature;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsThisType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeAnn;
@@ -89,11 +90,40 @@ public final class ClassCollector {
         return JvmNameUtils.encode(publicNames.contains(name) ? MemberResolver.getPrivateName(name) : name);
     }
 
+    /**
+     * Get the name of a method in the class file. A method such as {@code setSize()} gets another name if the class has the
+     * public field {@code size}, which implements the property of an interface, because the interface calls the field then.
+     *
+     * @param compiler       the compiler
+     * @param typeInfo       the class
+     * @param name           the name in the source code
+     * @param parameterCount the number of parameters
+     * @return the name
+     */
+    public static String getMethodName(ByteCodeCompiler compiler, JavaTypeInfo typeInfo, String name, int parameterCount) {
+        String jvmName = JvmNameUtils.encode(name);
+        return isAccessorOfField(compiler, typeInfo, typeInfo, jvmName, parameterCount) ? jvmName + "$" : jvmName;
+    }
+
     private static Set<String> getMethodNames(Swc4jAstClass clazz) {
         Set<String> names = new HashSet<>();
         for (ISwc4jAstClassMember member : clazz.getBody()) {
             if (member instanceof Swc4jAstClassMethod classMethod) {
                 names.add(AstUtils.extractPropertyName(classMethod.getKey()));
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Get the names of the methods of a class with a number of parameters in the class file.
+     */
+    private static Set<String> getMethodNames(Swc4jAstClass clazz, int parameterCount) {
+        Set<String> names = new HashSet<>();
+        for (ISwc4jAstClassMember member : clazz.getBody()) {
+            if (member instanceof Swc4jAstClassMethod classMethod && classMethod.getKind() == Swc4jAstMethodKind.Method
+                    && classMethod.getFunction().getParams().size() == parameterCount) {
+                names.add(JvmNameUtils.encode(String.valueOf(AstUtils.extractPropertyName(classMethod.getKey()))));
             }
         }
         return names;
@@ -108,6 +138,24 @@ public final class ClassCollector {
      */
     public static String getPrivateMethodName(Swc4jAstClass clazz, String name) {
         return getJvmName(name, getMethodNames(clazz));
+    }
+
+    private static boolean isAccessorOfField(
+            ByteCodeCompiler compiler,
+            JavaTypeInfo typeInfo,
+            JavaTypeInfo parentTypeInfo,
+            String jvmName,
+            int parameterCount) {
+        Map<String, PropertyInfo> properties = parentTypeInfo.isInterface() ? parentTypeInfo.getProperties() : Map.of();
+        boolean isAccessor = properties.entrySet().stream().anyMatch(entry -> {
+            MethodInfo accessor = parameterCount == 0 ? entry.getValue().getter()
+                    : parameterCount == 1 ? entry.getValue().setter() : null;
+            MemberResolver.ResolvedField field = accessor == null || !accessor.methodName().equals(jvmName)
+                    ? null : compiler.getMemberResolver().findField(typeInfo.getInternalName(), entry.getKey());
+            return field != null && !field.fieldInfo().isStatic() && field.fieldInfo().access() == MemberAccess.PUBLIC;
+        });
+        return isAccessor || parentTypeInfo.getParentTypeInfos().stream().anyMatch(otherTypeInfo ->
+                isAccessorOfField(compiler, typeInfo, otherTypeInfo, jvmName, parameterCount));
     }
 
     /**
@@ -293,7 +341,8 @@ public final class ClassCollector {
         FieldInfo fieldInfo = field.fieldInfo;
         JavaTypeInfo typeInfo = field.classInfo.typeInfo;
         GenericTypeInfo.ElementType type = field.declaredType != null ? field.declaredType
-                : compiler.getTypeResolver().inferDeclaredType(field.declaration, fieldInfo.initializer());
+                : compiler.getTypeResolver().inferDeclaredType(
+                field.declaration, fieldInfo.initializer(), fieldInfo.isReadonly());
         String descriptor = type.type();
         MemberResolver.ResolvedField inheritedField = fieldInfo.isStatic() || fieldInfo.access() == MemberAccess.PRIVATE
                 ? null : findDeclaredField(typeInfo, field.name);
@@ -358,6 +407,12 @@ public final class ClassCollector {
                         }
                     }
                 }
+            } else if (member instanceof Swc4jAstTsIndexSignature indexSignature) {
+                if (indexSignature.isStatic() || !(indexSignature.getParams().get(0) instanceof ISwc4jAstPat pat)) {
+                    throw getException(member, "Static index signatures are not supported");
+                }
+                typeInfo.setIndexTypeInfo(GenericTypeInfo.ofRecord(compiler.getTypeResolver().extractParameterType(pat),
+                        compiler.getTypeResolver().toValueType(indexSignature.getTypeAnn())));
             } else if (member instanceof Swc4jAstAutoAccessor) {
                 throw getException(member, "Auto accessors are not supported. Declare a field or a getter and a setter");
             }
@@ -412,7 +467,9 @@ public final class ClassCollector {
                         throw getException(classMethod, "Only an abstract class can have the abstract method " + name);
                     }
                     ClassMethodInfo method = new ClassMethodInfo(classInfo, classMethod.getFunction(), name,
-                            JvmNameUtils.encode(name), classMethod.isStatic(), classMethod.isAbstract(),
+                            getMethodName(compiler, classInfo.typeInfo, name,
+                                    classMethod.getFunction().getParams().size()),
+                            classMethod.isStatic(), classMethod.isAbstract(),
                             MemberAccess.of(classMethod.getAccessibility()), classMethod.getKind());
                     checkAccessorParameters(classMethod, method);
                     checkDuplicateMember(classMethod, method);
@@ -448,9 +505,12 @@ public final class ClassCollector {
         List<ISwc4jAstPat> pats = method.function.getParams().stream().map(Swc4jAstParam::getPat).toList();
         String jvmName = method.jvmName;
         if (method.kind == Swc4jAstMethodKind.Getter) {
-            jvmName = JvmNameUtils.getGetterName(method.name, returnTypeInfo.type() == ReturnType.BOOLEAN);
+            jvmName = AccessorNameResolver.getName(method.classInfo.typeInfo, method.name,
+                    JvmNameUtils.getGetterName(method.name, returnTypeInfo.type() == ReturnType.BOOLEAN), true,
+                    getMethodNames(method.classInfo.clazz, 0));
         } else if (method.kind == Swc4jAstMethodKind.Setter) {
-            jvmName = JvmNameUtils.getSetterName(method.name);
+            jvmName = AccessorNameResolver.getName(method.classInfo.typeInfo, method.name,
+                    JvmNameUtils.getSetterName(method.name), false, getMethodNames(method.classInfo.clazz, 1));
             returnTypeInfo = compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID);
         }
         List<MethodInfo> methodInfos = MethodSignatureUtils.getSignatures(
@@ -615,7 +675,7 @@ public final class ClassCollector {
         String name = bindingIdent.getId().getSym();
         boolean isConst = variable.varDecl.getKind() == Swc4jAstVarDeclKind.Const;
         GenericTypeInfo.ElementType type =
-                compiler.getTypeResolver().extractElementType(bindingIdent, declarator.getInit());
+                compiler.getTypeResolver().extractElementType(bindingIdent, declarator.getInit(), isConst);
         variable.classInfo.typeInfo.addField(name, new FieldInfo(name, type.type(), true, declarator.getInit(),
                 MemberAccess.PUBLIC, isConst, type.genericTypeInfo(),
                 isConst || bindingIdent.getTypeAnn().isPresent() ? null : bindingIdent, null));

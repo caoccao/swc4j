@@ -257,6 +257,155 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testBitOperatorsWithNumbers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const x: number = 4294967301;
+                  return x|0
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const x: number = 3000000000;
+                  return x>>>0
+                }""")).isEqualTo(3.0E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function hash(s: string): number {
+                  let h: number = 5381;
+                  for (const c of s)h = (h*33)^c.charCodeAt(0);
+                  return h>>>0
+                }
+                export function f(): number {
+                  return hash("hello world")
+                }""")).isEqualTo(4.173747013E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const x: number = -1;
+                  return (x>>>0)/2
+                }""")).isEqualTo(2.1474836475E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  let s: number = 42;
+                  s = (s*1103515245+12345)&0x7fffffff;
+                  return s
+                }""")).isEqualTo(1.250496027E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const x: number = 5;
+                  return ~x
+                }""")).isEqualTo(-6.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const o = {v: 3000000000};
+                  o.v |= 0;
+                  return o.v
+                }""")).isEqualTo(-1.294967296E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): number {
+                  const x: any = 4294967301;
+                  return x|0
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const h = (s: string): number => {
+                    let h = 0;
+                    for (let i = 0;i<s.length;i++)h = (h*31+s.charCodeAt(i))|0;
+                    return h
+                  };
+                  return [h("hello world"), h("")]
+                }""")).hasToString("[1.794106052E9, 0.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let s: number = 12345;
+                  const rnd = (): number => {
+                    s ^= s<<13;
+                    s ^= s>>>17;
+                    s ^= s<<5;
+                    return (s>>>0)/4294967296
+                  };
+                  const r: Array<number> = [];
+                  for (let i = 0;i<4;i++)r.push(rnd());
+                  return r
+                }""")).hasToString("[0.776938705239445, 0.3951726963277906, 0.6557702794671059, 0.455295676831156]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const mul: (a: number, b: number) => number = (a, b) => {
+                    const ah = (a>>>16)&0xffff, al = a&0xffff, bh = (b>>>16)&0xffff, bl = b&0xffff;
+                    return (al*bl+(((ah*bl+al*bh)<<16)>>>0))|0
+                  };
+                  return [mul(123456789, 987654321), mul(-5, 7), ~~3.7, ~~-3.7, 3.7|0, -3.7|0]
+                }""")).hasToString("[-6.7153019E7, -35.0, 3.0, -3.0, 3.0, -3.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const x: number = 5;
+                  const a: Array<string> = ["p", "q", "r"];
+                  const lo: number = 0, hi: number = 2;
+                  return [x>>1, (x|0)/2, a[(lo+hi)>>1], x&1, x<<33, (1.9e10|0), x^2.5, -1>>>28]
+                }""")).hasToString("[2.0, 2.5, q, 1.0, 10.0, 1.820130816E9, 7.0, 15]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const c: number = 0xff8040;
+                  const r = (c>>16)&255, g = (c>>8)&255, b = c&255;
+                  return [r, g, b, "#"+((1<<24)+(r<<16)+(g<<8)+b), (r*0.5|0)]
+                }""")).hasToString("[255.0, 128.0, 64.0, #33521728, 127.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let c = 0;
+                  for (let i = 0;i<9;i++)c = i;
+                  const t: Array<number> = [];
+                  for (let n = 0;n<256;n++) {
+                    let c = n;
+                    for (let k = 0;k<8;k++)c = c&1?0xEDB88320^(c>>>1): c>>>1;
+                    t.push(c)
+                  }
+                  const crc = (s: string): number => {
+                    let r = -1;
+                    for (let i = 0;i<s.length;i++)r = (r>>>8)^t[(r^s.charCodeAt(i))&0xff];
+                    return (r^-1)>>>0
+                  };
+                  return [crc("hello world"), t[1]>>>0, 0xffffffff|0, 0xffffffff>>>0, 0xffffffff&0xf0000000]
+                }""")).hasToString("[2.22957957E8, 1.996959894E9, -1.0, 4.294967295E9, -2.68435456E8]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  let h = 0x811c9dc5;
+                  for (const c of "fnv")h = Math2(h^c.charCodeAt(0));
+                  return h>>>0
+                }
+                function Math2(x: number): number {
+                  const lo = (x&0xffff)*16777619;
+                  const hi = (((x>>>16)*16777619)&0xffff)*65536;
+                  return (lo+hi)|0
+                }""")).isEqualTo(3.002452889E9D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function pop(x: number): number {
+                  let c = 0;
+                  while (x !== 0) {
+                    x &= x-1;
+                    c++
+                  }
+                  return c
+                }
+                function rev(x: number): number {
+                  let r = 0;
+                  for (let i = 0;i<32;i++) {
+                    r = (r<<1)|(x&1);
+                    x >>>= 1
+                  }
+                  return r>>>0
+                }
+                export function f(): Object {
+                  return [pop(255), pop(-1), rev(1), rev(6)]
+                }""")).hasToString("[8.0, 32.0, 2.147483648E9, 1.610612736E9]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const u8 = (x: number) => x&0xff;
+                  const i8 = (x: number) => (x<<24)>>24;
+                  const h = (x: number) => ((x>>>0)%7);
+                  return [u8(-1), i8(200), h(-5), (5.9|0)*2, ((7/2)|0), (-7.5)|0, (2**32+5)|0, (2**53)|0, NaN|0, Infinity>>1]
+                }""")).hasToString("[255.0, -56.0, 6.0, 10.0, 3, -7.0, 5.0, 0.0, 0.0, 0.0]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testBoxedIndices(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {

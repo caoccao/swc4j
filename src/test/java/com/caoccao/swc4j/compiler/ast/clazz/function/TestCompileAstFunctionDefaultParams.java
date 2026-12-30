@@ -108,17 +108,29 @@ public class TestCompileAstFunctionDefaultParams extends BaseTestCompileSuite {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testDefaultParameterBeforeRequiredParameterShouldFail(JdkVersion jdkVersion) {
+    public void testDefaultParameterBeforeRequiredParameter(JdkVersion jdkVersion) throws Exception {
+        assertThat((Object) getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class DefaultOrder {
+                    add(a: int = 1, b: int): int {
+                      return a + b
+                    }
+                    test(): int {
+                      return this.add(undefined, 2) * 100 + this.add(3, 4)
+                    }
+                  }
+                }""").createInstanceRunner("com.DefaultOrder").invoke("test")).isEqualTo(307);
+        // An optional parameter has no value of its own, so it has to be at the end, as in TypeScript
         assertThatThrownBy(() -> getCompiler(jdkVersion).compile("""
                 namespace com {
-                  export class InvalidDefaultOrder {
-                    test(a: int = 1, b: int): int {
-                      return a + b
+                  export class InvalidOptionalOrder {
+                    test(a?: int, b: int): int {
+                      return b
                     }
                   }
                 }"""))
                 .isInstanceOf(Swc4jByteCodeCompilerException.class)
-                .hasMessage("Default parameters must come after all required parameters");
+                .hasMessage("A required parameter cannot follow an optional parameter");
     }
 
     @ParameterizedTest

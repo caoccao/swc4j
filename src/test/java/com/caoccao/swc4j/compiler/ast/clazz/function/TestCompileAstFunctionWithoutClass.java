@@ -29,7 +29,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class TestCompileAstFunctionWithoutClass extends BaseTestCompileSuite {
-
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testMultipleStandaloneFunctions(JdkVersion jdkVersion) throws Exception {
@@ -161,6 +160,18 @@ public class TestCompileAstFunctionWithoutClass extends BaseTestCompileSuite {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testStandaloneFunctionWithDefaultBeforeRequiredParameter(JdkVersion jdkVersion) throws Exception {
+        assertThat((Object) getCompiler(jdkVersion).compile("""
+                function add(a: int = 1, b: int): int {
+                  return a + b
+                }
+                export function test(): int {
+                  return add(undefined, 2)
+                }""").createStaticRunner("$").invoke("test")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testStandaloneFunctionWithDefaultParameters(JdkVersion jdkVersion) throws Exception {
         var runner = getCompiler(jdkVersion).compile("""
                 export function add(a: int, b: int = 10, c: int = 20): int {
@@ -175,17 +186,6 @@ public class TestCompileAstFunctionWithoutClass extends BaseTestCompileSuite {
         ).isEqualTo(
                 Map.of("all", 6, "oneDefault", 23, "twoDefaults", 31)
         );
-    }
-
-    @ParameterizedTest
-    @EnumSource(JdkVersion.class)
-    public void testStandaloneFunctionWithInvalidDefaultOrderShouldFail(JdkVersion jdkVersion) {
-        assertThatThrownBy(() -> getCompiler(jdkVersion).compile("""
-                export function add(a: int = 1, b: int): int {
-                  return a + b
-                }"""))
-                .isInstanceOf(Swc4jByteCodeCompilerException.class)
-                .hasMessageContaining("Default parameters must come after all required parameters");
     }
 
     @ParameterizedTest

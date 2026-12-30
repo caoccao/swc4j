@@ -75,7 +75,12 @@ final class StackMapProcessor {
         for (ClassWriter.ExceptionTableEntry entry : exceptionTable) {
             targets.add(entry.handlerPc());
         }
-        follow(0, initialFrame, targets);
+        if (targets.contains(0)) {
+            // A loop at the start jumps back to the first instruction, so its frame is merged with the initial one
+            enter(0, initialFrame);
+        } else {
+            follow(0, initialFrame, targets);
+        }
         while (!queue.isEmpty()) {
             int pc = queue.remove();
             follow(pc, frames.get(pc).copy(), targets);

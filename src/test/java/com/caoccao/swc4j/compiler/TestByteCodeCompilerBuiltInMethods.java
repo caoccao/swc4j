@@ -28,6 +28,23 @@ import java.util.List;
 public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms {
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCallbackOfReplace(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  return "hello world".replace("world", w => w.toUpperCase())
+                }""")).isEqualTo("hello WORLD");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  return "a-b".replaceAll("a", m => m.toUpperCase())
+                }""")).isEqualTo("A-b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return "hello world foo".replace("world", m => m.toUpperCase()+m.length)+"a.b.a".replaceAll("a", (m, i) => m+i)
+                }""")).isEqualTo("hello WORLD5 fooa0.b.a4");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCallbacks(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -78,6 +95,27 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
                 export function f(): String {
                   return [1, 3, 2].sort((a: int, b: int): int => b-a).join(",")
                 }""")).isEqualTo("3,2,1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCodePointAtOutsideOfText(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  return "abc".codePointAt(9) === undefined
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const s = "a😀b";
+                  const r: Array<number> = [];
+                  let i = 0;
+                  let c: number|undefined;
+                  while ((c = s.codePointAt(i)) !== undefined) {
+                    r.push(c);
+                    i += c>65535?2: 1
+                  }
+                  return r
+                }""")).hasToString("[97.0, 128512.0, 98.0]");
     }
 
     @ParameterizedTest
@@ -696,5 +734,69 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
                 export function f(): String {
                   return "\\u0001a".trim()
                 }""")).isEqualTo("\u0001a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUndefinedArgumentsOfMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(s: string, end?: number): string {
+                  return s.slice(1, end)
+                }
+                export function f(): string {
+                  return g("abc")
+                }""")).isEqualTo("bc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  return "abc".substring(1, undefined)
+                }""")).isEqualTo("bc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(l: Array<string>, sep?: string): string {
+                  return l.join(sep)
+                }
+                export function f(): string {
+                  return g(["a", "b"])
+                }""")).isEqualTo("a,b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(s: string, p?: string): string {
+                  return s.padStart(5, p)
+                }
+                export function f(): string {
+                  return g("abc")
+                }""")).isEqualTo("  abc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(l: Array<int>, end?: int): Array<int> {
+                  return l.slice(0, end)
+                }
+                export function f(): Object {
+                  return g([1, 2, 3])
+                }""")).hasToString("[1, 2, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l: Array<int> = [1, 2, 3];
+                  l.fill(9, 1, undefined);
+                  return l
+                }""")).hasToString("[1, 9, 9]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(s: string, from?: number): int {
+                  return s.indexOf("b", from)
+                }
+                export function f(): int {
+                  return g("abc")
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  return ["abc".slice(1, undefined), "a-b".split(undefined as any).length, "abcabc".indexOf("c", undefined), "x".padEnd(3, undefined)+"|", [1, 2, 3].slice(undefined, 2).join(), [3, 1].join(undefined), "abc".substring(0, undefined)]
+                }""")).hasToString("[bc, 1, 2, x  |, 1,2, 3,1, abc]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function cut(s: string, n?: number, e?: string): string {
+                  return s.substring(0, n)+(e ?? "")+s.lastIndexOf("a", n)+s.startsWith("a", n)
+                }
+                function pg<T>(l: Array<T>, o?: number, n?: number): Array<T> {
+                  return l.slice(o, n)
+                }
+                export function f(): Object {
+                  return cut("banana")+cut("banana", 3, "~")+pg([1, 2, 3]).join()+pg([1, 2, 3], 1).join()+pg([1, 2, 3], 0, 2).join()
+                }""")).isEqualTo("banana5falseban~3true1,2,32,31,2");
     }
 }

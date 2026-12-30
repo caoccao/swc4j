@@ -42,6 +42,127 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInstancesInJson(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface User {
+                  name: string;
+                  age: number
+                }
+                export function f(): string {
+                  const u: User = {name: "Ada", age: 36};
+                  return JSON.stringify(u)
+                }""")).isEqualTo("{\"name\":\"Ada\",\"age\":36}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface User {
+                  name: string
+                }
+                export function f(): string {
+                  const users: Array<User> = [{name: "Ada"}];
+                  return JSON.stringify({users})
+                }""")).isEqualTo("{\"users\":[{\"name\":\"Ada\"}]}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface B {
+                  b: number
+                }
+                interface A {
+                  a: B
+                }
+                export function f(): string {
+                  const x: A = {a: {b: 1}};
+                  return JSON.stringify(x)
+                }""")).isEqualTo("{\"a\":{\"b\":1}}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number
+                }
+                class Point {
+                  x: number = 1
+                }
+                export function f(): string {
+                  const p: P = new Point();
+                  return JSON.stringify(p)
+                }""")).isEqualTo("{\"x\":1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface User {
+                  name: string;
+                  age: number;
+                  tags: Array<string>;
+                  greet(): string
+                }
+                export function f(): Object {
+                  const u: User = {name: "Ada", age: 36, tags: ["x"], greet() {
+                    return "hi "+this.name
+                  }
+                  };
+                  return JSON.stringify(u)+u.greet()
+                }""")).isEqualTo("{\"name\":\"Ada\",\"age\":36,\"tags\":[\"x\"]}hi Ada");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                  y?: number
+                }
+                export function f(): Object {
+                  const p: P = {x: 1};
+                  return JSON.stringify(p, ["x", "y"])+JSON.stringify({p, q: null})
+                }""")).isEqualTo("{\"x\":1}{\"p\":{\"x\":1},\"q\":null}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  v: number
+                }
+                class B {
+                  v: number = 2;
+                  w: string = "w";
+                  private s: number = 1
+                }
+                export function f(): Object {
+                  const a: A = new B();
+                  const o = {...a, z: 1};
+                  return JSON.stringify(o)
+                }""")).isEqualTo("{\"v\":2,\"w\":\"w\",\"z\":1}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface N {
+                  v: number;
+                  p?: N;
+                  kids: Array<N>
+                }
+                export function f(): Object {
+                  const r: N = {v: 1, kids: []};
+                  const c: N = {v: 2, kids: [], p: r};
+                  r.kids.push(c);
+                  let e = "";
+                  try {
+                    JSON.stringify(r)
+                  } catch (x) {
+                    e = x instanceof TypeError?"T": "?"
+                  }
+                  return [e, c.p!.v, r.kids[0].p === r]
+                }""")).hasToString("[T, 1.0, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class T {
+                  private s: number = 5;
+                  d: number = 1;
+                  toJSON() {
+                    return {secs: this.s, d: [this.d, null]}
+                  }
+                }
+                export function f(): Object {
+                  return JSON.stringify([new T(), {t: new T()}])
+                }""")).isEqualTo("[{\"secs\":5,\"d\":[1,null]},{\"t\":{\"secs\":5,\"d\":[1,null]}}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  a: number;
+                  f(): number;
+                  g: (x: number) => number
+                }
+                export function f(): Object {
+                  const i: I = {a: 1, f: () => 2, g: x => x};
+                  const o = {a: 1, h: (x: number) => x, l: [1, (x: number) => x]};
+                  return JSON.stringify(i)+JSON.stringify(o)
+                }""")).isEqualTo("{\"a\":1}{\"a\":1,\"l\":[1,null]}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testListsAndObjects(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): string {

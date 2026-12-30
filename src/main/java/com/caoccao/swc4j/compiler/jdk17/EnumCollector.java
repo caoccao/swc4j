@@ -33,6 +33,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
 import com.caoccao.swc4j.compiler.memory.FieldInfo;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
+import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
@@ -42,6 +43,8 @@ import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Collects the enums of the program with the values of their members, which are constant expressions.
@@ -118,7 +121,9 @@ public final class EnumCollector {
                 throw getException(enumDecl, "Enum members '" + conflictingName + "' and '" + memberName
                         + "' of enum " + enumName + " both map to the Java constant " + javaConstantName);
             }
-            enumTypeInfo.addField(memberName, new FieldInfo(javaConstantName, enumDescriptor, true));
+            enumTypeInfo.addField(memberName, new FieldInfo(javaConstantName, enumDescriptor, true, Optional.empty(),
+                    MemberAccess.PUBLIC, false, GenericTypeInfo.ofConstants(Set.of(
+                    new GenericTypeInfo.EnumMember(enumDescriptor, memberName))), null, null));
         }
         enumTypeInfo.setExported(declaration.isExported());
         enumTypeInfo.addParentTypeInfo(new JavaTypeInfo("Enum", "java.lang", ConstantJavaType.JAVA_LANG_ENUM));

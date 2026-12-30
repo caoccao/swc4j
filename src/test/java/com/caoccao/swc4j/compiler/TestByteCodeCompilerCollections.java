@@ -704,6 +704,51 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNumericKeysAfterSpread(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Record<number, string> = {
+                    1: "a"
+                  };
+                  const o = {x: "y", ...r};
+                  return o[1]
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Record<number, string> = {
+                    1: "a"
+                  };
+                  const o: Record<string, string> = {
+                    x: "y", ...r
+                  };
+                  return o["1"]
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  const r: Record<number, string> = {
+                    1: "a"
+                  };
+                  const o = {x: "y", ...r};
+                  return "1" in o
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const r: Record<number, string> = {
+                    1: "a", 2: "b"
+                  };
+                  const o = {x: "y", ...r};
+                  const p: Record<string, string> = {
+                    ...r, z: "q"
+                  };
+                  const q: Record<number, string> = {
+                    ...r, 3: "c"
+                  };
+                  return [o[1], JSON.stringify(o), p["2"], JSON.stringify(p), q[3], "1" in p, 2 in q]
+                }""")).hasToString("[a, {\"1\":\"a\",\"2\":\"b\",\"x\":\"y\"}, b, {\"1\":\"a\",\"2\":\"b\",\"z\":\"q\"}, c, true, true]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testObjectPatternsOfLists(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): Object {
@@ -891,6 +936,37 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
                   for (const x of a)r.push(x);
                   return r
                 }""")).hasToString("[3, 2, 1]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSortWithMissingElements(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l: Array<number> = [];
+                  l[2] = 1;
+                  l[1] = 5;
+                  l.sort((a, b) => a-b);
+                  return l
+                }""")).hasToString("[1.0, 5.0, null]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): string {
+                  const l: Array<string|undefined> = ["b", undefined, "a"];
+                  l.sort((x, y) => x!<y!?-1: 1);
+                  return l.join()
+                }""")).isEqualTo("a,b,");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l: Array<number> = [1];
+                  l[2] = 3;
+                  return l.toSorted((a, b) => b-a)
+                }""")).hasToString("[3.0, 1.0, null]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const l: Array<number|undefined> = [3, undefined, 1, , 2] as any;
+                  l.sort((a, b) => b!-a!);
+                  return [l.length, l[0], l[2], l[4] === undefined]
+                }""")).hasToString("[5, 3.0, 1.0, true]");
     }
 
     @ParameterizedTest

@@ -285,6 +285,12 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             default -> valueType = valueType == null ? null : ArithmeticUtils.getResultType(
                     compiler, getBinaryOp(assignExpr.getOp()), type, valueType);
         }
+        if (ConstantJavaType.ABBR_INTEGER.equals(ValueConversionUtils.getEnumValueType(compiler, type))
+                && valueType != null
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(valueType))) {
+            compiler.getMemory().getInferredTypes().widenEnum(declaration, ConstantJavaType.ABBR_INTEGER);
+            return;
+        }
         if (assignExpr.getOp() == Swc4jAstAssignOp.Assign || assignExpr.getOp() == Swc4jAstAssignOp.AddAssign
                 || assignExpr.getOp() == Swc4jAstAssignOp.SubAssign || assignExpr.getOp() == Swc4jAstAssignOp.MulAssign) {
             compiler.getTypeResolver().addInferredSources(assignExpr.getRight(), declaration, type);

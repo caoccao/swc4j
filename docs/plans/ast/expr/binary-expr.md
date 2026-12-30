@@ -316,8 +316,8 @@ case Add -> {
 **Operations:** BitAnd (`&`), BitOr (`|`), BitXor (`^`), LShift (`<<`), RShift (`>>`), ZeroFillRShift (`>>>`)
 
 **Implementation Strategy:**
-- **Type constraint:** Bitwise operations work on integers only
-- **JavaScript semantics:** Converts operands to 32-bit signed integers (ToInt32)
+- **`int` and `long`:** Bitwise operations have the rules of Java
+- **`double` (`number`):** Converts the operands to 32-bit signed integers (ToInt32) and the result to a `double`. The result of `>>>` is unsigned
 - Implement conversion: float/double → int (truncate, mask to 32-bit)
 - No type widening: Always operates on `int` or `long`
 
@@ -337,7 +337,7 @@ code.iand(); // Mask to 32-bit
 - **Float/double operands:** Must convert to int32 (JavaScript ToInt32 behavior)
 - **Shift amount masking:** `x << 33` same as `x << 1` (only lower 5 bits used for int, 6 bits for long)
 - **ZeroFillRShift on negative:** `>>>` treats number as unsigned (fills with 0)
-- **Long vs int:** Should bitwise ops promote to long, or always use int?
+- **Long vs int:** Bitwise ops promote to `long` if an operand is a declared `long`. A literal such as `0xffffffff` is a `number` otherwise
 
 **JavaScript ToInt32 Algorithm:**
 1. Convert to number

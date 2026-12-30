@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTpl;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -25,10 +26,12 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -107,7 +110,7 @@ abstract class BaseApiCallProcessor {
      * @param classWriter  the class writer
      * @param args         the arguments
      * @param index        the index of the argument
-     * @param defaultValue the value of a missing argument
+     * @param defaultValue the value of a missing or undefined argument
      * @throws Swc4jByteCodeCompilerException if the argument is no number
      */
     protected void generateIntArgument(
@@ -118,21 +121,33 @@ abstract class BaseApiCallProcessor {
             int defaultValue) throws Swc4jByteCodeCompilerException {
         if (isMissing(args, index)) {
             CodeGeneratorUtils.loadInt(code, classWriter, defaultValue);
+            return;
+        }
+        ISwc4jAstExpr expr = args.get(index).getExpr();
+        String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
+        boolean isNullable = type != null && !TypeConversionUtils.isPrimitiveType(type)
+                && (ArithmeticUtils.isErased(compiler, type)
+                || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type)));
+        if (isNullable) {
+            // The variable of an optional parameter can be undefined
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+            CodeGeneratorUtils.loadInt(code, classWriter, defaultValue);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "toInt", "(Ljava/lang/Object;I)I"));
         } else {
-            compiler.getExpressionProcessor().generateValue(
-                    code, classWriter, args.get(index).getExpr(), ConstantJavaType.ABBR_INTEGER);
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.ABBR_INTEGER);
         }
     }
 
     /**
-     * Generate an argument of the type String. Other values are converted by the rules of JavaScript, so null
+     * Generate an argument of the type String. Other values are converted by the rules of JavaScript, so the literal null
      * becomes "null".
      *
      * @param code         the code
      * @param classWriter  the class writer
      * @param args         the arguments
      * @param index        the index of the argument
-     * @param defaultValue the value of a missing argument, or null if the argument is always there
+     * @param defaultValue the value of a missing or undefined argument, or null if the argument is always there
      * @throws Swc4jByteCodeCompilerException if the argument cannot be generated
      */
     protected void generateStringArgument(
@@ -150,9 +165,22 @@ abstract class BaseApiCallProcessor {
             throw getException(expr, "A function cannot be converted to a string argument");
         }
         String type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
-        if (!AstUtils.isStringLiteral(expr)) {
-            StringApiUtils.convertToString(code, classWriter, type);
+        if (AstUtils.isStringLiteral(expr)) {
+            return;
         }
+        if (defaultValue == null || !isNullable(expr, type)) {
+            StringApiUtils.convertToString(code, classWriter, type);
+            return;
+        }
+        code.dup();
+        List<Integer> presentBranches = List.of(code.getCurrentOffset());
+        code.ifnonnull(0);
+        code.pop();
+        code.ldc(classWriter.getConstantPool().addString(defaultValue));
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, presentBranches);
+        StringApiUtils.convertToString(code, classWriter, type);
+        CodeGeneratorUtils.patchBranches(code, endBranches);
     }
 
     /**
@@ -175,6 +203,17 @@ abstract class BaseApiCallProcessor {
      * @return the type descriptor or null if the method is not supported
      */
     abstract String getReturnType(String receiverType, String methodName);
+
+    /**
+     * Get the type of a result that the class file only knows as an object.
+     *
+     * @param call the call
+     * @return the type or null if it is not known
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    GenericTypeInfo.ElementType getReturnedElementType(ApiCall call) throws Swc4jByteCodeCompilerException {
+        return null;
+    }
 
     /**
      * Infer the types of the elements of the result.
@@ -213,6 +252,18 @@ abstract class BaseApiCallProcessor {
     }
 
     /**
+     * Can an argument be undefined at runtime. The literal null is a value of its own.
+     *
+     * @param expr the argument
+     * @param type the type descriptor of its value
+     * @return true : yes, false : no
+     */
+    protected boolean isNullable(ISwc4jAstExpr expr, String type) {
+        return !TypeConversionUtils.isPrimitiveType(type) && !CodeBuilder.TYPE_NULL.equals(type)
+                && !(AstUtils.stripParentheses(expr) instanceof Swc4jAstTpl);
+    }
+
+    /**
      * A call of a JavaScript method.
      *
      * @param ast                 the call
@@ -221,6 +272,7 @@ abstract class BaseApiCallProcessor {
      * @param methodName          the method name
      * @param args                the arguments
      * @param targetTypeInfo      the wanted element types of the result or null
+     * @param typeArguments       the type arguments of the call, which are empty if it has none
      */
     record ApiCall(
             ISwc4jAst ast,
@@ -228,7 +280,8 @@ abstract class BaseApiCallProcessor {
             GenericTypeInfo.ElementType receiverElementType,
             String methodName,
             List<Swc4jAstExprOrSpread> args,
-            GenericTypeInfo targetTypeInfo) {
+            GenericTypeInfo targetTypeInfo,
+            List<GenericTypeInfo.ElementType> typeArguments) {
         /**
          * Get the type descriptor of the receiver.
          *

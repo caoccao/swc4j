@@ -26,6 +26,7 @@ import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.expr.CallExpressionProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
@@ -57,7 +58,7 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
     private MemberResolver.ResolvedMethod findMethod(Swc4jAstCallExpr callExpr, List<Argument> args)
             throws Swc4jByteCodeCompilerException {
         String methodName = AstUtils.extractSuperPropertyName(
-                getSourceCode(), (Swc4jAstSuperPropExpr) callExpr.getCallee());
+                getSourceCode(), (Swc4jAstSuperPropExpr) CallExpressionProcessor.getCallee(callExpr));
         CompilationContext context = compiler.getMemory().getCompilationContext();
         String currentClass = context.getLexicalClassInternalName();
         if (currentClass == null) {
@@ -108,8 +109,9 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
             ThisUtils.loadThis(compiler, code, classWriter, callExpr);
         }
         Map<Object, GenericTypeInfo.ElementType> typeArguments = getTypeArguments(callExpr, method, args);
-        MemberResolver.ResolvedMethod invokedMethod = CallUtils.generateArguments(
-                compiler, code, classWriter, args, getFullMethod(method), typeArguments, true);
+        // An overload for omitted arguments would call an override
+        MemberResolver.ResolvedMethod invokedMethod = CallUtils.generateArguments(compiler, code, classWriter, args,
+                methodInfo.isStatic() ? method : CallUtils.getFullMethod(compiler, method), typeArguments, true);
         LineNumberUtils.setLineNumber(compiler, code, callExpr);
         MemberAccessorUtils.generateSuperCall(compiler, code, classWriter, callExpr, invokedMethod);
         String declaredType = CallUtils.getReturnType(method, typeArguments).type();
@@ -120,27 +122,6 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
         if (methodInfo.signature().isReturningThis()) {
             code.checkcast(classWriter.getConstantPool().addClass(context.getLexicalClassInternalName()));
         }
-    }
-
-    /**
-     * Get the method that an overload for omitted arguments stands for. The overload would call an override instead.
-     *
-     * @param method the method that the arguments select
-     * @return the method with all parameters
-     */
-    private MemberResolver.ResolvedMethod getFullMethod(MemberResolver.ResolvedMethod method) {
-        MethodInfo methodInfo = method.methodInfo();
-        if (!methodInfo.isDefaultOverload() || methodInfo.isStatic()) {
-            return method;
-        }
-        for (MemberResolver.ResolvedMethod fullMethod : compiler.getMemberResolver()
-                .getMethodsByJvmName(method.owner(), methodInfo.methodName())) {
-            MethodInfo fullMethodInfo = fullMethod.methodInfo();
-            if (fullMethodInfo.descriptor().equals(methodInfo.signature().fullDescriptor())) {
-                return new MemberResolver.ResolvedMethod(method.owner(), fullMethodInfo, method.isInterface());
-            }
-        }
-        return method;
     }
 
     private Map<Object, GenericTypeInfo.ElementType> getTypeArguments(

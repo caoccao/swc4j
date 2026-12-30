@@ -30,6 +30,7 @@ import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -84,7 +85,13 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
         String type = location.getType();
         boolean isErased = ArithmeticUtils.isErased(compiler, type);
         String primitiveType = TypeConversionUtils.getPrimitiveType(type);
-        if (!isErased && !ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)
+        boolean isEnum = ConstantJavaType.ABBR_INTEGER.equals(ValueConversionUtils.getEnumValueType(compiler, type));
+        if (isEnum) {
+            // The variable is a number from now on, unless it was declared with the enum
+            compiler.getMemory().getInferredTypes().widenEnum(
+                    location.getInferredDeclaration(), ConstantJavaType.ABBR_INTEGER);
+        }
+        if (!isEnum && !isErased && !ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)
                 && !TypeConversionUtils.isNumericPrimitive(primitiveType)) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), updateExpr,
                     "Cannot apply " + updateExpr.getOp().getName() + " operator to type: "
@@ -107,7 +114,12 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
         if (hasValue && !isPrefix) {
             location.generateDuplicate(code, type);
         }
-        if (isErased) {
+        if (isEnum) {
+            String valueType = ConstantJavaType.ABBR_INTEGER;
+            ValueConversionUtils.convert(compiler, code, classWriter, updateExpr, type, valueType);
+            generateIncrement(code, classWriter, valueType, valueType, delta);
+            ValueConversionUtils.convert(compiler, code, classWriter, updateExpr, valueType, type);
+        } else if (isErased) {
             code.iconst(delta);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(
                     "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "increment",

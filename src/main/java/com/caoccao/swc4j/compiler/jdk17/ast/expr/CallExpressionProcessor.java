@@ -36,11 +36,13 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
+import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr.*;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -78,7 +80,14 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
         thisConstructorProcessor = new CallExpressionForThisConstructorProcessor(compiler);
     }
 
-    private static ISwc4jAst getCallee(Swc4jAstCallExpr callExpr) {
+    /**
+     * Get the function that an expression calls, without the parentheses, the type arguments and the operator {@code !}
+     * around it.
+     *
+     * @param callExpr the call
+     * @return the function
+     */
+    public static ISwc4jAst getCallee(Swc4jAstCallExpr callExpr) {
         ISwc4jAst callee = callExpr.getCallee();
         while (true) {
             if (callee instanceof Swc4jAstTsInstantiation tsInstantiation) {
@@ -205,7 +214,8 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
                     CallUtils.getTypeArguments(compiler, null, function, typeArgs, arguments));
             return;
         }
-        GenericTypeInfo.ElementType functionType = getFunctionType(ast, callee);
+        GenericTypeInfo.ElementType functionType =
+                functionalInterfaceProcessor.resolveTypeArguments(getFunctionType(ast, callee), typeArgs, args);
         compiler.getExpressionProcessor().generateValue(code, classWriter, callee, functionType.type());
         functionalInterfaceProcessor.generateCall(code, classWriter, ast, functionType, args);
     }
@@ -298,7 +308,8 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
         MemberResolver.ResolvedMethod function = findFunction(ast, callee, arguments);
         return function != null ? CallUtils.getReturnType(function,
                 CallUtils.getTypeArguments(compiler, null, function, typeArgs, arguments))
-                : functionalInterfaceProcessor.getReturnElementType(getFunctionType(ast, callee));
+                : functionalInterfaceProcessor.getReturnElementType(
+                functionalInterfaceProcessor.resolveTypeArguments(getFunctionType(ast, callee), typeArgs, args));
     }
 
     /**
@@ -326,6 +337,48 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
                 && compiler.getMemberResolver().getMethods(CallUtils.getFunctionOwner(compiler, name), name).stream()
                 .map(method -> method.methodInfo().signature().typeGuard())
                 .anyMatch(typeGuard -> typeGuard != null && typeGuard.isAsserted());
+    }
+
+    /**
+     * Is an expression the call of a function that never returns. The arguments are not checked, because the variables in
+     * them do not have to be visible any more.
+     *
+     * @param expr the expression
+     * @return true : yes, false : no
+     */
+    public boolean isReturningNever(ISwc4jAstExpr expr) {
+        if (!(AstUtils.stripParentheses(expr) instanceof Swc4jAstCallExpr callExpr)
+                || !(getCallee(callExpr) instanceof ISwc4jAstExpr callee)) {
+            return false;
+        }
+        try {
+            String name = null;
+            String owner = null;
+            if (callee instanceof Swc4jAstIdent ident
+                    && compiler.getTypeResolver().getVariableType(ident.getSym()) == null) {
+                name = ident.getSym();
+                owner = CallUtils.getFunctionOwner(compiler, name);
+            } else if (callee instanceof Swc4jAstMemberExpr memberExpr) {
+                name = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
+                owner = ValueLocation.getClassReference(compiler, memberExpr.getObj());
+                String type = owner != null || name == null
+                        ? null : compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj());
+                owner = TypeConversionUtils.isObjectDescriptor(type)
+                        ? TypeConversionUtils.descriptorToInternalName(type) : owner;
+            }
+            List<MemberResolver.ResolvedMethod> methods = name == null || owner == null
+                    ? List.of() : compiler.getMemberResolver().getMethods(owner, name);
+            if (methods.isEmpty() && ValueLocation.of(compiler, callee) == null) {
+                return false;
+            }
+            return methods.isEmpty() ? functionalInterfaceProcessor.getReturnElementType(
+                    getFunctionType(callExpr, callee)).isKind(GenericTypeInfo.Kind.NEVER)
+                    : methods.stream().allMatch(method ->
+                    method.methodInfo().getReturnElementType().isKind(GenericTypeInfo.Kind.NEVER));
+        } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+            // The statement itself reports the error
+            return false;
+        }
     }
 
     /**

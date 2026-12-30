@@ -28,6 +28,7 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.jdk17.BindingAnalyzer;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeNarrowing;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
@@ -68,6 +69,13 @@ public final class ArrowExprUtils {
         List<CapturedVariable> capturedVariables = new ArrayList<>();
         for (String name : BindingAnalyzer.findFreeNames(arrowExpr.getParams(), arrowExpr.getBody())) {
             String type = outerContext.getInferredType(name, null);
+            GenericTypeInfo.ElementType laterType =
+                    type != null ? null : compiler.getVariableAnalyzer().inferLaterType(name);
+            if (laterType != null) {
+                // The function can only run after the declaration of the variable
+                capturedVariables.add(new CapturedVariable(name, null, laterType.type(), false, laterType.type(), false,
+                        new LocalVariable.Details(laterType.genericTypeInfo(), null, null)));
+            }
             if (type != null) {
                 CapturedVariable capturedVariable = new CapturedVariable(
                         name, null, type, false, type, false, outerContext.getVariableDetails(name));

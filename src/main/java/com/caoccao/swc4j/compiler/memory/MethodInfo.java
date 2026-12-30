@@ -16,7 +16,6 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
-import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 
 import java.util.List;
@@ -97,12 +96,33 @@ public record MethodInfo(
     }
 
     /**
+     * Has the class an overload that gets a mask of the undefined arguments.
+     *
+     * @return true : yes, false : no, because only the last parameter has a default value and no class can override the
+     * method
+     */
+    public boolean hasMaskedOverload() {
+        boolean isOverridable = !isStatic && access != MemberAccess.PRIVATE && !"<init>".equals(methodName);
+        return isOverridable ? !signature.defaultParameters.isEmpty() : signature.hasInnerDefaultParameter();
+    }
+
+    /**
      * Check if the method only passes the default values of its missing parameters to another one.
      *
      * @return true if the compiler adds the method for parameters that a caller can omit
      */
     public boolean isDefaultOverload() {
         return signature.fullDescriptor != null;
+    }
+
+    /**
+     * Get the same method with another name in the class file.
+     *
+     * @param name the name
+     * @return the method
+     */
+    public MethodInfo withName(String name) {
+        return new MethodInfo(name, descriptor, returnType, isStatic, isVarArgs, isAbstract, access, signature);
     }
 
     /**
@@ -114,8 +134,9 @@ public record MethodInfo(
      * @param returnTypeInfo    the declared content of the returned collection or null
      * @param parameterTypeInfo the declared content of each parameter that is a collection, null for the others
      * @param defaultParameters the indexes of the parameters that have a default value
-     * @param typeParams        the type parameters of the method
+     * @param typeParams        the type parameters of the method, which are type variables for a method of a Java class
      * @param typeGuard         the type that the result true gives to a parameter or null
+     * @param nullableDefaults  the indexes of the parameters with a default value whose declared type contains null
      */
     public record Signature(
             String fullDescriptor,
@@ -123,12 +144,36 @@ public record MethodInfo(
             GenericTypeInfo returnTypeInfo,
             List<GenericTypeInfo> parameterTypeInfo,
             Set<Integer> defaultParameters,
-            List<Swc4jAstTsTypeParam> typeParams,
-            TypeGuard typeGuard) {
+            List<?> typeParams,
+            TypeGuard typeGuard,
+            Set<Integer> nullableDefaults) {
         /**
          * The signature of a method that declares nothing beyond the descriptor.
          */
         public static final Signature EMPTY = new Signature(null, false, null, List.of(), Set.of(), List.of(), null);
+
+        /**
+         * Constructs a signature without parameters whose default value does not replace null.
+         *
+         * @param fullDescriptor    the descriptor of the method with all parameters or null
+         * @param isReturningThis   true if the method returns its receiver
+         * @param returnTypeInfo    the declared content of the returned collection or null
+         * @param parameterTypeInfo the declared content of each parameter
+         * @param defaultParameters the indexes of the parameters that have a default value
+         * @param typeParams        the type parameters of the method
+         * @param typeGuard         the type that the result true gives to a parameter or null
+         */
+        public Signature(
+                String fullDescriptor,
+                boolean isReturningThis,
+                GenericTypeInfo returnTypeInfo,
+                List<GenericTypeInfo> parameterTypeInfo,
+                Set<Integer> defaultParameters,
+                List<?> typeParams,
+                TypeGuard typeGuard) {
+            this(fullDescriptor, isReturningThis, returnTypeInfo, parameterTypeInfo, defaultParameters, typeParams,
+                    typeGuard, Set.of());
+        }
 
         /**
          * Get the declared content of a parameter.

@@ -20,6 +20,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 
 import java.util.*;
+import java.util.function.BinaryOperator;
 import java.util.function.Supplier;
 
 /**
@@ -40,6 +41,8 @@ public final class GenericTypeInfo {
     private final String keyType;
     private final Kind kind;
     private final Lazy<Map<String, ElementType>> members;
+    private final Supplier<Set<String>> optionalMembers;
+    private final BinaryOperator<ElementType> resolver;
 
     private GenericTypeInfo(
             Kind kind,
@@ -47,11 +50,24 @@ public final class GenericTypeInfo {
             Object key,
             Supplier<List<ElementType>> elementTypes,
             Supplier<Map<String, ElementType>> members) {
+        this(kind, keyType, key, elementTypes, members, Set::of, null);
+    }
+
+    private GenericTypeInfo(
+            Kind kind,
+            String keyType,
+            Object key,
+            Supplier<List<ElementType>> elementTypes,
+            Supplier<Map<String, ElementType>> members,
+            Supplier<Set<String>> optionalMembers,
+            BinaryOperator<ElementType> resolver) {
         this.kind = kind;
         this.keyType = keyType;
         this.key = key;
         this.elementTypes = new Lazy<>(elementTypes);
         this.members = members == null ? null : new Lazy<>(members);
+        this.optionalMembers = optionalMembers;
+        this.resolver = resolver;
         // Shared parts make a type a graph, so its hash code cannot be calculated by a walk
         hash = Objects.hash(kind, keyType, key == null ? this.elementTypes.get() : key);
     }
@@ -77,6 +93,17 @@ public final class GenericTypeInfo {
     }
 
     /**
+     * Create the information of constants whose types were inferred. A variable that gets one of them can also get other
+     * values.
+     *
+     * @param values the values
+     * @return the information
+     */
+    public static GenericTypeInfo ofConstants(Set<Object> values) {
+        return new GenericTypeInfo(Kind.LITERAL, null, new Literals(Set.copyOf(values), true), List::of, null);
+    }
+
+    /**
      * Create the information of a function type.
      *
      * @param paramTypes the types of the parameters
@@ -87,6 +114,20 @@ public final class GenericTypeInfo {
         List<ElementType> types = new ArrayList<>(paramTypes);
         types.add(returnType);
         return new GenericTypeInfo(Kind.FUNCTION, null, null, () -> List.copyOf(types), null);
+    }
+
+    /**
+     * Create the information of the type of a member that depends on type parameters, as in {@code T[K]}.
+     *
+     * @param objectType the type of the object
+     * @param indexType  the type of the name
+     * @param resolver   gets the type of the member as soon as the type parameters are replaced
+     * @return the information
+     */
+    public static GenericTypeInfo ofIndexedAccess(
+            ElementType objectType, ElementType indexType, BinaryOperator<ElementType> resolver) {
+        List<ElementType> types = List.of(objectType, indexType);
+        return new GenericTypeInfo(Kind.INDEXED_ACCESS, null, types, () -> types, null, Set::of, resolver);
     }
 
     /**
@@ -106,7 +147,7 @@ public final class GenericTypeInfo {
      * @return the information
      */
     public static GenericTypeInfo ofLiterals(Set<Object> values) {
-        return new GenericTypeInfo(Kind.LITERAL, null, Set.copyOf(values), List::of, null);
+        return new GenericTypeInfo(Kind.LITERAL, null, new Literals(Set.copyOf(values), false), List::of, null);
     }
 
     /**
@@ -117,7 +158,20 @@ public final class GenericTypeInfo {
      * @return the information
      */
     public static GenericTypeInfo ofObject(Object key, Supplier<Map<String, ElementType>> members) {
-        return new GenericTypeInfo(Kind.OBJECT, null, key, List::of, members);
+        return ofObject(key, members, Set::of);
+    }
+
+    /**
+     * Create the information of an object type with optional members.
+     *
+     * @param key             the identity of the type
+     * @param members         calculates the types of the members by name
+     * @param optionalMembers calculates the names of the members that an object does not have to have
+     * @return the information
+     */
+    public static GenericTypeInfo ofObject(
+            Object key, Supplier<Map<String, ElementType>> members, Supplier<Set<String>> optionalMembers) {
+        return new GenericTypeInfo(Kind.OBJECT, null, key, List::of, members, optionalMembers, null);
     }
 
     /**
@@ -163,6 +217,27 @@ public final class GenericTypeInfo {
         return new GenericTypeInfo(Kind.VARIABLE, null, key, () -> List.of(new ElementType(null, bound.get())), null);
     }
 
+    private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes) {
+        if (!visitedTypes.add(this)) {
+            return;
+        }
+        if (kind == Kind.VARIABLE) {
+            variables.add(key);
+            return;
+        }
+        List<ElementType> types = new ArrayList<>(elementTypes.get());
+        // The members of an object type can contain the type itself in other forms, so only the direct ones count
+        if (members != null) {
+            members.get().values().stream().filter(type -> type.genericTypeInfo() != null
+                    && type.genericTypeInfo().kind != Kind.OBJECT).forEach(types::add);
+        }
+        for (ElementType type : types) {
+            if (type.genericTypeInfo() != null) {
+                type.genericTypeInfo().collectVariables(variables, visitedTypes);
+            }
+        }
+    }
+
     @Override
     public boolean equals(Object object) {
         if (this == object) {
@@ -204,12 +279,13 @@ public final class GenericTypeInfo {
 
     /**
      * Get the types that this type consists of: the elements of a tuple, the members of a union or an intersection, or
-     * the type arguments of a class.
+     * the type arguments of a class. A type parameter has the types of its constraint.
      *
      * @return the types
      */
     public List<ElementType> getElementTypes() {
-        return elementTypes.get();
+        GenericTypeInfo typeInfo = resolve();
+        return typeInfo.kind == Kind.VARIABLE ? List.of() : typeInfo.elementTypes.get();
     }
 
     /**
@@ -238,7 +314,7 @@ public final class GenericTypeInfo {
     public Set<?> getLiterals() {
         GenericTypeInfo typeInfo = resolve();
         if (typeInfo.kind == Kind.LITERAL) {
-            return (Set<?>) typeInfo.key;
+            return ((Literals) typeInfo.key).values;
         }
         if (typeInfo.kind != Kind.UNION) {
             return null;
@@ -295,6 +371,16 @@ public final class GenericTypeInfo {
     }
 
     /**
+     * Get the names of the members that an object of this type does not have to have.
+     *
+     * @return the names, which are empty if the type is no object type
+     */
+    public Set<String> getOptionalMembers() {
+        GenericTypeInfo typeInfo = resolve();
+        return typeInfo.kind == Kind.OBJECT ? typeInfo.optionalMembers.get() : Set.of();
+    }
+
+    /**
      * Get the types of the parameters of a function type.
      *
      * @return the types or null if the type is no function type
@@ -325,6 +411,17 @@ public final class GenericTypeInfo {
         return kind == Kind.VARIABLE ? key : null;
     }
 
+    /**
+     * Get the type parameters that the type contains.
+     *
+     * @return the identities of the type parameters
+     */
+    public Set<Object> getVariables() {
+        Set<Object> variables = new LinkedHashSet<>();
+        collectVariables(variables, Collections.newSetFromMap(new IdentityHashMap<>()));
+        return variables;
+    }
+
     @Override
     public int hashCode() {
         return hash;
@@ -338,6 +435,15 @@ public final class GenericTypeInfo {
     public boolean isArray() {
         Kind resolvedKind = getKind();
         return resolvedKind == Kind.ARRAY || resolvedKind == Kind.TUPLE;
+    }
+
+    /**
+     * Is the type the one of a constant that has no type annotation.
+     *
+     * @return true : yes, false : no
+     */
+    public boolean isConstant() {
+        return kind == Kind.LITERAL && ((Literals) key).isConstant;
     }
 
     /**
@@ -386,6 +492,9 @@ public final class GenericTypeInfo {
             ElementType typeArgument = typeArguments.get(key);
             return typeArgument == null ? this : typeArgument.genericTypeInfo();
         }
+        if (kind == Kind.INDEXED_ACCESS) {
+            return ElementType.OBJECT.withTypeInfo(this).substitute(typeArguments).genericTypeInfo();
+        }
         Supplier<List<ElementType>> types = () -> elementTypes.get().stream()
                 .map(elementType -> elementType.substitute(typeArguments)).toList();
         if (key == null) {
@@ -397,7 +506,7 @@ public final class GenericTypeInfo {
             Map<String, ElementType> substitutedMembers = new LinkedHashMap<>();
             members.get().forEach((name, type) -> substitutedMembers.put(name, type.substitute(typeArguments)));
             return substitutedMembers;
-        });
+        }, optionalMembers, null);
     }
 
     /**
@@ -416,6 +525,10 @@ public final class GenericTypeInfo {
          * A function type.
          */
         FUNCTION,
+        /**
+         * The type of a member of a type parameter.
+         */
+        INDEXED_ACCESS,
         /**
          * Several types whose members a value has.
          */
@@ -468,6 +581,24 @@ public final class GenericTypeInfo {
     }
 
     /**
+     * A member of an enum as the value of a type that consists of constants.
+     *
+     * @param type the type descriptor of the enum
+     * @param name the name of the member
+     */
+    public record EnumMember(String type, String name) {
+    }
+
+    /**
+     * The values of a type that consists of constants.
+     *
+     * @param values     the values
+     * @param isConstant true if the type was inferred from the value of a constant
+     */
+    private record Literals(Set<Object> values, boolean isConstant) {
+    }
+
+    /**
      * A type with the information that its descriptor cannot express.
      *
      * @param type            the type descriptor or null for the type of null
@@ -513,8 +644,25 @@ public final class GenericTypeInfo {
             if (variable != null) {
                 return typeArguments.getOrDefault(variable, this);
             }
+            if (genericTypeInfo.kind == Kind.INDEXED_ACCESS) {
+                List<ElementType> types = genericTypeInfo.elementTypes.get();
+                List<ElementType> substitutedTypes =
+                        types.stream().map(elementType -> elementType.substitute(typeArguments)).toList();
+                return substitutedTypes.equals(types)
+                        ? this : genericTypeInfo.resolver.apply(substitutedTypes.get(0), substitutedTypes.get(1));
+            }
             GenericTypeInfo typeInfo = genericTypeInfo.substitute(typeArguments);
             return typeInfo == genericTypeInfo ? this : new ElementType(type, typeInfo);
+        }
+
+        /**
+         * Get the same type with other additional information.
+         *
+         * @param typeInfo the information or null
+         * @return the type
+         */
+        public ElementType withTypeInfo(GenericTypeInfo typeInfo) {
+            return new ElementType(type, typeInfo);
         }
 
         /**

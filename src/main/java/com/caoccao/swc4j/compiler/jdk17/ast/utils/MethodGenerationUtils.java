@@ -61,14 +61,9 @@ public final class MethodGenerationUtils {
     public static final int ACC_FINAL = 0x0010;
     public static final int ACC_PRIVATE = 0x0002;
     public static final int ACC_PUBLIC = 0x0001;
-    /**
-     * The bit of the mask that tells the overload for default values that super calls it.
-     */
-    public static final int MASK_SUPER = 1 << 31;
     public static final int ACC_STATIC = 0x0008;
     public static final int ACC_SYNTHETIC = 0x1000;
     public static final int ACC_VARARGS = 0x0080;
-    private static final String LJAVA_LANG_VOID = "Ljava/lang/Void;";
 
     private MethodGenerationUtils() {
     }
@@ -177,6 +172,23 @@ public final class MethodGenerationUtils {
     }
 
     /**
+     * Check that no required parameter follows an optional one. A parameter with a default value can precede others,
+     * because a call can pass undefined for it.
+     */
+    private static void checkOptionalParameters(ByteCodeCompiler compiler, List<ISwc4jAstPat> pats)
+            throws Swc4jByteCodeCompilerException {
+        boolean hasOptional = false;
+        for (ISwc4jAstPat pat : pats) {
+            boolean isOptional = compiler.getTypeResolver().isOptional(pat);
+            if (hasOptional && !isOptional && !(pat instanceof Swc4jAstAssignPat || pat instanceof Swc4jAstRestPat)) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), pat,
+                        "A required parameter cannot follow an optional parameter");
+            }
+            hasOptional |= isOptional;
+        }
+    }
+
+    /**
      * Create the code of a method. It knows the types of the local variables.
      *
      * @param compiler    the compiler
@@ -247,18 +259,15 @@ public final class MethodGenerationUtils {
             ClassWriter classWriter,
             ISwc4jAstPat pat,
             GenericTypeInfo.ElementType type) throws Swc4jByteCodeCompilerException {
-        TypeResolver typeResolver = compiler.getTypeResolver();
         if (pat instanceof Swc4jAstAssignPat assignPat) {
             compiler.getExpressionProcessor().generateValue(
                     code, classWriter, assignPat.getRight(), type.type(), type.genericTypeInfo());
         } else if (pat instanceof Swc4jAstRestPat) {
             code.iconst(0);
             CodeGeneratorUtils.newArray(code, classWriter, TypeConversionUtils.getArrayElementType(type.type()));
-        } else if (typeResolver.isOptional(pat)) {
-            code.aconst_null();
         } else {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), pat,
-                    "Default parameters must come after all required parameters");
+            // The parameter is optional
+            code.aconst_null();
         }
     }
 
@@ -309,7 +318,14 @@ public final class MethodGenerationUtils {
             }
             compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
             CodeBuilder code = createCodeBuilder(compiler, classWriter);
-            generateParameterNames(compiler, code, classWriter, pats, slots);
+            boolean isOverridable = (accessFlags & (ACC_STATIC | ACC_PRIVATE)) == 0;
+            for (int i = 0; i < slots.length; i++) {
+                GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pats.get(i));
+                if (isOverridable && pats.get(i) instanceof Swc4jAstAssignPat assignPat) {
+                    generateMissingArgument(compiler, code, classWriter, assignPat, type, slots[i]);
+                }
+                generateParameterNames(compiler, code, classWriter, pats.get(i), type, slots[i]);
+            }
             generateBody(compiler, code, classWriter, functionBody.getStmts(), returnTypeInfo);
             addMethod(compiler, classWriter, code, getAccessFlags(accessFlags, pats), name, descriptor, ast);
             generateOverloads(compiler, classWriter, pats, returnTypeInfo, accessFlags, name,
@@ -333,6 +349,29 @@ public final class MethodGenerationUtils {
         for (LocalVariable localVariable :
                 compiler.getMemory().getCompilationContext().getLocalVariableTable().getHoistedVariables()) {
             VariableUtils.storeDefaultValue(code, classWriter, localVariable);
+        }
+    }
+
+    /**
+     * Replace an undefined argument by the default value. A call of an interface or a superclass does not know the default
+     * value of the method. A primitive argument always has a value.
+     */
+    private static void generateMissingArgument(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            Swc4jAstAssignPat assignPat,
+            GenericTypeInfo.ElementType type,
+            int slot) throws Swc4jByteCodeCompilerException {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        if (!TypeConversionUtils.isPrimitiveType(type.type())
+                && !typeResolver.isNullable(typeResolver.getTypeAnn(assignPat.getLeft()))) {
+            code.aload(slot);
+            List<Integer> presentBranches = List.of(code.getCurrentOffset());
+            code.ifnonnull(0);
+            generateDefaultArgument(compiler, code, classWriter, assignPat, type);
+            code.astore(slot);
+            CodeGeneratorUtils.patchBranches(code, presentBranches);
         }
     }
 
@@ -365,9 +404,12 @@ public final class MethodGenerationUtils {
         for (int i = 0; i < count; i++) {
             slots[i] = localVariableTable.allocateTemporary(types.get(i).type());
         }
-        int maskSlot = isMasked ? localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER) : -1;
+        int[] maskSlots = new int[isMasked ? DefaultMaskUtils.getMaskCount(pats.size()) : 0];
+        for (int i = 0; i < maskSlots.length; i++) {
+            maskSlots[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        }
         if (isMasked && isConstructor) {
-            localVariableTable.allocateTemporary(LJAVA_LANG_VOID);
+            localVariableTable.allocateTemporary(ConstantJavaType.LJAVA_LANG_VOID);
         }
         List<CapturedVariable> capturedVariables = isConstructor
                 ? getCapturedVariables(compiler, classWriter.getClassName()) : List.of();
@@ -380,8 +422,8 @@ public final class MethodGenerationUtils {
             if (i >= count) {
                 slots[i] = localVariableTable.allocateTemporary(type);
             } else if (isMasked && pat instanceof Swc4jAstAssignPat) {
-                code.iload(maskSlot);
-                CodeGeneratorUtils.loadInt(code, classWriter, 1 << i);
+                code.iload(maskSlots[i / DefaultMaskUtils.MASK_SIZE]);
+                CodeGeneratorUtils.loadInt(code, classWriter, DefaultMaskUtils.getBit(i));
                 code.iand();
                 presentBranches = List.of(code.getCurrentOffset());
                 code.ifeq(0);
@@ -391,10 +433,12 @@ public final class MethodGenerationUtils {
                 CodeGeneratorUtils.storeVariable(code, slots[i], type);
                 CodeGeneratorUtils.patchBranches(code, presentBranches);
             }
-            // The following default values can use the parameter
-            variableAnalyzer.analyzeParameter(pat, types.get(i), slots[i]);
-            variableAnalyzer.declareParameterNames(pat, types.get(i));
-            generateParameterNames(compiler, code, classWriter, pat, types.get(i), slots[i]);
+            if (!(pat instanceof Swc4jAstRestPat)) {
+                // The following default values can use the parameter
+                variableAnalyzer.analyzeParameter(pat, types.get(i), slots[i]);
+                variableAnalyzer.declareParameterNames(pat, types.get(i));
+                generateParameterNames(compiler, code, classWriter, pat, types.get(i), slots[i]);
+            }
         }
         if (!isStatic) {
             code.aload(0);
@@ -414,7 +458,7 @@ public final class MethodGenerationUtils {
         } else if (isConstructor) {
             code.invokespecial(methodRef);
         } else if (isMasked && (accessFlags & ACC_PRIVATE) == 0) {
-            code.iload(maskSlot);
+            code.iload(maskSlots[0]);
             List<Integer> superBranches = List.of(code.getCurrentOffset());
             code.iflt(0);
             code.invokevirtual(methodRef);
@@ -426,9 +470,9 @@ public final class MethodGenerationUtils {
         }
         CodeGeneratorUtils.generateReturn(code, returnTypeInfo);
         String descriptor = getDescriptor(compiler, pats.subList(0, count), returnTypeInfo).replace(")",
-                (isMasked ? getMaskedParameters(isConstructor) : "") + capturedTypes + ")");
+                (isMasked ? DefaultMaskUtils.getMaskedParameters(isConstructor, pats.size()) : "") + capturedTypes + ")");
         addMethod(compiler, classWriter, code, isMasked ? accessFlags | ACC_SYNTHETIC : accessFlags,
-                isMasked ? getMaskedName(name) : name, descriptor, ast);
+                isMasked ? DefaultMaskUtils.getMaskedName(name) : name, descriptor, ast);
     }
 
     /**
@@ -454,33 +498,22 @@ public final class MethodGenerationUtils {
             String name,
             Set<String> declaredDescriptors,
             ISwc4jAst ast) throws Swc4jByteCodeCompilerException {
-        TypeResolver typeResolver = compiler.getTypeResolver();
-        boolean canOmit = false;
+        checkOptionalParameters(compiler, pats);
         // A call by super has to run this method and not an override, which only this overload can do
         boolean isOverridable = (accessFlags & (ACC_STATIC | ACC_PRIVATE)) == 0
                 && !ConstantJavaMethod.METHOD_INIT.equals(name);
         boolean hasInnerDefault = false;
         for (int count = 0; count < pats.size(); count++) {
-            ISwc4jAstPat firstOmittedPat = pats.get(count);
-            hasInnerDefault |= firstOmittedPat instanceof Swc4jAstAssignPat && (isOverridable || count < pats.size() - 1);
-            if (firstOmittedPat instanceof Swc4jAstRestPat) {
-                // The caller passes an empty array
+            hasInnerDefault |= pats.get(count) instanceof Swc4jAstAssignPat && (isOverridable || count < pats.size() - 1);
+            if (!compiler.getTypeResolver().isOmittable(pats, count)) {
                 continue;
             }
-            if (!typeResolver.isOmittable(firstOmittedPat)) {
-                if (canOmit) {
-                    throw new Swc4jByteCodeCompilerException(getSourceCode(compiler), firstOmittedPat,
-                            "Default parameters must come after all required parameters");
-                }
-                continue;
-            }
-            canOmit = true;
             String descriptor = getDescriptor(compiler, pats.subList(0, count), returnTypeInfo);
             if (!declaredDescriptors.contains(descriptor.substring(0, descriptor.indexOf(')') + 1))) {
                 generateOverload(compiler, classWriter, pats, returnTypeInfo, accessFlags, name, count, false, ast);
             }
         }
-        if (hasInnerDefault && pats.size() < Integer.SIZE - 1) {
+        if (hasInnerDefault) {
             generateOverload(compiler, classWriter, pats, returnTypeInfo, accessFlags, name, pats.size(), true, ast);
         }
     }
@@ -508,6 +541,13 @@ public final class MethodGenerationUtils {
         if (innerPat instanceof Swc4jAstBindingIdent bindingIdent) {
             LocalVariable localVariable = compiler.getMemory().getCompilationContext().getLocalVariableTable()
                     .getVariable(bindingIdent.getId().getSym());
+            if (TypeConversionUtils.isArrayDescriptor(type.type())
+                    && !TypeConversionUtils.isArrayDescriptor(localVariable.type())) {
+                // The function sees the values of a rest parameter as a list
+                CodeGeneratorUtils.loadParameter(code, slot, type.type());
+                ValueConversionUtils.convert(compiler, code, classWriter, pat, type.type(), localVariable.type());
+                code.astore(slot);
+            }
             if (localVariable.needsHolder()) {
                 VariableUtils.wrapInHolder(code, classWriter, localVariable);
             }
@@ -580,27 +620,6 @@ public final class MethodGenerationUtils {
             descriptor.append(compiler.getTypeResolver().extractParameterType(pat));
         }
         return descriptor.append(')').append(TypeConversionUtils.getReturnDescriptor(returnTypeInfo)).toString();
-    }
-
-    /**
-     * Get the name of the overload that gets a bit mask of the parameters whose default values are used.
-     *
-     * @param name the name of the method in the class file
-     * @return the name of the overload
-     */
-    public static String getMaskedName(String name) {
-        return ConstantJavaMethod.METHOD_INIT.equals(name) ? name : name + "$default";
-    }
-
-    /**
-     * Get the additional parameters of the overload that gets a bit mask. The last one of a constructor only
-     * distinguishes it from other constructors.
-     *
-     * @param isConstructor true for a constructor
-     * @return the parameter descriptors
-     */
-    public static String getMaskedParameters(boolean isConstructor) {
-        return ConstantJavaType.ABBR_INTEGER + (isConstructor ? LJAVA_LANG_VOID : "");
     }
 
     private static Set<String> getParameterDescriptors(ByteCodeCompiler compiler, List<Swc4jAstFunction> functions)

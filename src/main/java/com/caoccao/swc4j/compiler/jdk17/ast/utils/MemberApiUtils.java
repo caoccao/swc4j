@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
@@ -113,10 +112,14 @@ final class MemberApiUtils {
     }
 
     private static Method findAccessor(Class<?> clazz, String name, int parameterCount) {
+        Method method = findJvmMethod(clazz, name, parameterCount);
+        return method == null || parameterCount == 0 && method.getReturnType() == void.class ? null : method;
+    }
+
+    private static Method findJvmMethod(Class<?> clazz, String name, int parameterCount) {
         for (Method method : clazz.getMethods()) {
             if (method.getName().equals(name) && method.getParameterCount() == parameterCount
                     && !Modifier.isStatic(method.getModifiers()) && !method.isBridge()
-                    && (parameterCount > 0 || method.getReturnType() != void.class)
                     && method.getDeclaringClass() != Object.class) {
                 Method accessibleMethod = findAccessibleMethod(clazz, method);
                 if (accessibleMethod != null) {
@@ -136,7 +139,7 @@ final class MemberApiUtils {
      * @return the method or null if there is none
      */
     static Method findMethod(Class<?> clazz, String name, int argumentCount) {
-        return findAccessor(clazz, JvmNameUtils.encode(name), argumentCount);
+        return findJvmMethod(clazz, JvmNameUtils.encode(name), argumentCount);
     }
 
     private static Property findProperty(Class<?> clazz, String name) {
@@ -151,20 +154,36 @@ final class MemberApiUtils {
             } catch (NoSuchFieldException e) {
                 // The property can have accessors
             }
-            Method getter = findAccessor(clazz, JvmNameUtils.getGetterName(key, false), 0);
+            Method getter = findAccessor(clazz, JvmNameUtils.getDistinctAccessorName(key, true), 0);
+            getter = getter != null ? getter : findAccessor(clazz, JvmNameUtils.getGetterName(key, false), 0);
             if (getter == null) {
                 getter = findAccessor(clazz, JvmNameUtils.getGetterName(key, true), 0);
                 if (getter != null && getter.getReturnType() != boolean.class) {
                     getter = null;
                 }
             }
-            return new Property(field, getter, findAccessor(clazz, JvmNameUtils.getSetterName(key), 1));
+            Method setter = findAccessor(clazz, JvmNameUtils.getDistinctAccessorName(key, false), 1);
+            return new Property(field, getter,
+                    setter != null ? setter : findAccessor(clazz, JvmNameUtils.getSetterName(key), 1));
         });
     }
 
     /**
+     * Find a method that the compiler added.
+     *
+     * @param clazz         the class
+     * @param jvmName       the name in the class file
+     * @param argumentCount the count of the arguments
+     * @return the method or null if there is none
+     */
+    static Method findSyntheticMethod(Class<?> clazz, String jvmName, int argumentCount) {
+        Method method = findJvmMethod(clazz, jvmName, argumentCount);
+        return method == null || !method.isSynthetic() ? null : method;
+    }
+
+    /**
      * Get the names of the public properties of an object: the fields of the superclasses first, then the accessors of an
-     * interface that the object implements.
+     * object literal. An optional property without a value does not exist.
      *
      * @param object the object
      * @return the names
@@ -177,11 +196,15 @@ final class MemberApiUtils {
         Set<String> names = new LinkedHashSet<>();
         for (Class<?> clazz : classes) {
             for (Field field : clazz.getDeclaredFields()) {
+                String name = getPropertyName(field);
                 if (Modifier.isPublic(field.getModifiers()) && !Modifier.isStatic(field.getModifiers())
-                        && !field.isSynthetic()) {
-                    names.add(JvmNameUtils.decode(field.getName()));
+                        && (!field.isSynthetic() || hasOwnMember(object, name))) {
+                    names.add(name);
                 }
             }
+        }
+        if (object instanceof IndexedValue indexedValue) {
+            indexedValue.getIndexedMembers().keySet().forEach(name -> names.add((String) name));
         }
         return names;
     }
@@ -208,6 +231,17 @@ final class MemberApiUtils {
     }
 
     /**
+     * Get the name of the property that a field belongs to. The class of an object literal has fields for the functions of
+     * its accessors.
+     */
+    private static String getPropertyName(Field field) {
+        String name = JvmNameUtils.decode(field.getName());
+        boolean isAccessor = field.getDeclaringClass().isSynthetic()
+                && (name.startsWith(JvmNameUtils.GETTER_PREFIX) || name.startsWith(JvmNameUtils.SETTER_PREFIX));
+        return isAccessor ? name.substring(JvmNameUtils.GETTER_PREFIX.length()) : name;
+    }
+
+    /**
      * Does a class have a property or a method.
      *
      * @param object the object
@@ -216,9 +250,65 @@ final class MemberApiUtils {
      */
     static boolean hasMember(Object object, String name) {
         Property property = findProperty(object.getClass(), name);
-        return property.field != null || property.getter != null || property.setter != null
-                || Arrays.stream(object.getClass().getMethods()).anyMatch(method ->
-                method.getName().equals(JvmNameUtils.encode(name)) && !Modifier.isStatic(method.getModifiers()));
+        if (property.field != null) {
+            return hasOwnMember(object, name);
+        }
+        if (property.getter != null && property.getter.isSynthetic()) {
+            return getProperty(object, name).orElseThrow()[0] != null;
+        }
+        return property.getter != null || property.setter != null || hasMethod(object, name)
+                || object instanceof IndexedValue && hasOwnMember(object, name);
+    }
+
+    /**
+     * Does a class have a method, which excludes the methods that the compiler adds for optional members.
+     *
+     * @param object the object
+     * @param name   the name in the source code
+     * @return true : yes, false : no
+     */
+    static boolean hasMethod(Object object, String name) {
+        String jvmName = JvmNameUtils.encode(name);
+        return Arrays.stream(object.getClass().getMethods()).anyMatch(method -> method.getName().equals(jvmName)
+                && !Modifier.isStatic(method.getModifiers()) && !method.isSynthetic()
+                && method.getDeclaringClass() != Object.class);
+    }
+
+    /**
+     * Does an object itself have a property, which excludes the accessors and the methods of its class. The field of an
+     * optional property that the source code of the object does not mention is synthetic, and it only counts with a value.
+     *
+     * @param object the object
+     * @param name   the name
+     * @return true : yes, false : no
+     */
+    static boolean hasOwnMember(Object object, String name) {
+        Class<?> clazz = object.getClass();
+        Field field = findProperty(clazz, name).field;
+        if (field == null && object instanceof IndexedValue indexedValue
+                && indexedValue.getIndexedMembers().containsKey(name)) {
+            return true;
+        }
+        try {
+            return field != null ? !field.isSynthetic() || field.get(object) != null
+                    : clazz.isSynthetic() && Arrays.stream(clazz.getFields()).anyMatch(
+                    accessorField -> !accessorField.getName().equals(JvmNameUtils.encode(name))
+                            && getPropertyName(accessorField).equals(name));
+        } catch (IllegalAccessException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Does a class declare a property.
+     *
+     * @param object the object
+     * @param name   the name
+     * @return true : yes, false : no
+     */
+    static boolean isDeclared(Object object, String name) {
+        Property property = findProperty(object.getClass(), name);
+        return property.field != null || property.getter != null || property.setter != null;
     }
 
     /**

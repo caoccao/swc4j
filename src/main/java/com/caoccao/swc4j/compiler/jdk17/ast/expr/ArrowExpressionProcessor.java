@@ -98,15 +98,17 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
             List<String> interfaceParamTypes = new ArrayList<>();
             for (int i = 0; i < params.size(); i++) {
+                ISwc4jAstPat param = params.get(i);
                 GenericTypeInfo.ElementType paramType =
-                        compiler.getTypeResolver().extractParameterElementType(params.get(i));
-                if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType.type())
-                        && !(params.get(i) instanceof Swc4jAstRestPat)) {
+                        compiler.getTypeResolver().extractParameterElementType(param);
+                boolean isAnnotated = compiler.getTypeResolver().getTypeAnn(
+                        param instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : param).isPresent();
+                if (!isAnnotated && !(param instanceof Swc4jAstRestPat)) {
                     paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
                 }
                 paramTypes.add(paramType);
                 // An omitted argument has to be distinguishable from every value
-                interfaceParamTypes.add(params.get(i) instanceof Swc4jAstAssignPat
+                interfaceParamTypes.add(param instanceof Swc4jAstAssignPat
                         ? TypeConversionUtils.getWrapperType(paramType.type()) : paramType.type());
             }
             ReturnTypeInfo returnInfo = ArrowExprUtils.analyzeReturnType(compiler, arrowExpr, paramTypes);

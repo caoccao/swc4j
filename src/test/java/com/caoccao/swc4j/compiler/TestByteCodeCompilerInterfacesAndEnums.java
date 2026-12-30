@@ -28,6 +28,379 @@ import java.util.Arrays;
 public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompilePrograms {
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAccessorNamesThatCollide(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape {
+                  a: string;
+                  A: string
+                }
+                export function f(): string {
+                  const s: Shape = {a: "a", A: "b"};
+                  return s.A
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  ok: boolean;
+                  isOk: boolean
+                }
+                export function f(): boolean {
+                  const i: I = {ok: true, isOk: false};
+                  return i.isOk
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  getValue(): string;
+                  value: string
+                }
+                export function f(): string {
+                  const i: I = {getValue: () => "a", value: "b"};
+                  return i.getValue()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: number
+                }
+                class C implements I {
+                  x: number = 1;
+                  setX(v: number): void {
+                    this.x = v*100
+                  }
+                }
+                export function f(): number {
+                  const c: I = new C();
+                  c.x = 5;
+                  return c.x
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  get x(): int {
+                    return 1
+                  }
+                  get X(): int {
+                    return 5
+                  }
+                }
+                export function f(): int {
+                  const c = new C();
+                  return c.x+c.X
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Point {
+                  x: number;
+                  X: number;
+                  getX(): string
+                }
+                export function f(): Object {
+                  const p: Point = {x: 1, X: 2, getX: () => "g"};
+                  p.X = 7;
+                  p.x = 5;
+                  return p.x+","+p.X+p.getX()+JSON.stringify(p)
+                }""")).isEqualTo("5,7g{\"x\":5,\"X\":7}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x: number = 1;
+                  X: number = 2;
+                  get y(): number {
+                    return 3
+                  }
+                  get Y(): number {
+                    return 4
+                  }
+                  getY(): number {
+                    return 5
+                  }
+                }
+                interface I {
+                  x: number;
+                  X: number;
+                  y: number;
+                  Y: number
+                }
+                export function f(): Object {
+                  const c = new C();
+                  const i: I = c;
+                  return [i.x, i.X, i.y, i.Y, c.getY()]
+                }""")).hasToString("[1.0, 2.0, 3.0, 4.0, 5.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  isOk: boolean;
+                  ok: boolean;
+                  hasX: boolean
+                }
+                class C implements I {
+                  isOk: boolean = true;
+                  ok: boolean = false;
+                  hasX: boolean = true
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  i.ok = true;
+                  i.isOk = false;
+                  return [i.ok, i.isOk, i.hasX]
+                }""")).hasToString("[true, false, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  name: string
+                }
+                interface B extends A {
+                  Name: string;
+                  setName(s: string): void
+                }
+                class C implements B {
+                  name: string = "n";
+                  Name: string = "N";
+                  setName(s: string): void {
+                    this.name = "set"+s
+                  }
+                }
+                export function f(): Object {
+                  const b: B = new C();
+                  b.name = "x";
+                  b.Name = "y";
+                  const r = b.name+b.Name;
+                  b.setName("q");
+                  return r+b.name
+                }""")).isEqualTo("xysetq");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAssertedObjectLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface O {
+                  a: number;
+                  b: string
+                }
+                export function f(): string {
+                  const o = {} as O;
+                  o.a = 5;
+                  o.b = "z";
+                  return o.a+o.b
+                }""")).isEqualTo("5z");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface O {
+                  a: number
+                }
+                class C {
+                  o: O = {} as O;
+                  set(): number {
+                    this.o.a = 1;
+                    return this.o.a
+                  }
+                }
+                export function f(): number {
+                  return new C().set()
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface S {
+                  name: string;
+                  age: number
+                }
+                export function f(): Object {
+                  const s = {} as S;
+                  s.name = "n";
+                  s.age = 1;
+                  const t = {name: "q"} as S;
+                  return [JSON.stringify(s), t.name, "age" in t]
+                }""")).hasToString("[{\"name\":\"n\",\"age\":1}, q, false]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Acc {
+                  sum: number;
+                  max?: number
+                }
+                export function f(): Object {
+                  const r = [3, 1, 2].reduce((a, x) => {
+                    a.sum += x;
+                    a.max = Math2(a.max, x);
+                    return a
+                  }, {sum: 0} as Acc);
+                  return [r.sum, r.max]
+                }
+                function Math2(a: number|undefined, b: number): number {
+                  return a === undefined || b>a?b: a
+                }""")).hasToString("[6.0, 3.0]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCalculatedEnumMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  A, B, C
+                }
+                export function f(): string {
+                  let r = "";
+                  for (let d = D.A;d <= D.C;d++)r += d;
+                  return r
+                }""")).isEqualTo("012");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  A, B, C
+                }
+                export function f(): boolean {
+                  let d: D = D.A;
+                  d = d+1;
+                  return d === D.B
+                }""")).isEqualTo(true);
+        assertNotCompilable(jdkVersion, """
+                enum Flag {
+                  Read = 1, Write = 2, Run = 4
+                }
+                export function f(): boolean {
+                  const p: Flag = Flag.Read|Flag.Run;
+                  return (p&Flag.Run) === Flag.Run
+                }""", "Type int cannot be converted to Flag, because a combination of flags is no member of the enum");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  N, E, S, W
+                }
+                function turn(d: D): D {
+                  return (d+1)%4
+                }
+                export function f(): Object {
+                  let d = D.N;
+                  const r: Array<string> = [];
+                  for (let i = 0;i<5;i++) {
+                    r.push(""+d);
+                    d = turn(d)
+                  }
+                  return r.join()+(d === D.E)
+                }""")).isEqualTo("0,1,2,3,0true");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  A, B, C
+                }
+                export function f(): Object {
+                  let r = "";
+                  for (let d = D.A;d <= D.C;d++)r += d+(d === D.B?"b": "");
+                  let e: D = D.A;
+                  e++;
+                  e += 1;
+                  return r+(e === D.C)+e
+                }""")).isEqualTo("01b2true2");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum F {
+                  R = 1, W = 2, X = 4
+                }
+                export function f(): Object {
+                  let p: number = F.R|F.X;
+                  p |= F.W;
+                  p &= ~F.R;
+                  const has = (f: F): boolean => (p&f) === f;
+                  return [p, has(F.W), has(F.R)]
+                }""")).hasToString("[6.0, true, false]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum P {
+                  R = 1, W = 2, X = 4
+                }
+                function has(p: number, q: P): boolean {
+                  return (p&q) !== 0
+                }
+                export function f(): Object {
+                  const p = P.R|P.X;
+                  return [has(p, P.R), has(p, P.W), p, p&~P.R, P.W<<1]
+                }""")).hasToString("[true, false, 5, 4, 4]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCastsFromInterfaces(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape {
+                  x: number
+                }
+                class Circle {
+                  x: number = 1;
+                  r: number = 2
+                }
+                function radius(s: Shape): number {
+                  if (s instanceof Circle)return s.r;
+                  return 0
+                }
+                export function f(): number {
+                  return radius(new Circle())
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape {
+                  x: number
+                }
+                class Circle {
+                  x: number = 1;
+                  r: number = 2
+                }
+                export function f(): number {
+                  const s: Shape = new Circle();
+                  return (s as Circle).r
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Base {
+                  id: number = 1
+                }
+                interface HasId {
+                  id: number
+                }
+                class User extends Base {
+                  name: string = "u";
+                  toJSON(): Object {
+                    return {n: this.name}
+                  }
+                }
+                export function f(): Object {
+                  const u = new User();
+                  const h: HasId = u;
+                  return [JSON.stringify(u), JSON.stringify([h]), JSON.stringify({u}), (h as User).name]
+                }""")).hasToString("[{\"n\":\"u\"}, [{\"n\":\"u\"}], {\"u\":{\"n\":\"u\"}}, u]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testClassesForPropertiesOfObjectLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number
+                }
+                class A {
+                  x: number = 1
+                }
+                export function f(): number {
+                  const m: Record<string, P> = {
+                    a: new A()
+                  };
+                  return m.a.x
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number
+                }
+                class A {
+                  x: number = 1
+                }
+                type Q = {p: P};
+                export function f(): number {
+                  const q: Q = {p: new A()};
+                  return q.p.x
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  p: {
+                    x: number
+                  }
+                }
+                interface B {
+                  p: C
+                }
+                class C {
+                  x: number = 4
+                }
+                export function f(): Object {
+                  const b: B = {p: new C()};
+                  const a: A = b;
+                  return a.p.x/8
+                }""")).isEqualTo(0.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstantsOfJavaEnumsAsCaseLabels(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import {TimeUnit} from 'java.util.concurrent';
@@ -38,6 +411,124 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   }
                   return 0
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultValuesOfOptionalParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  add(x: number, y?: number): number
+                }
+                class A {
+                  add(x: number, y: number = 2): number {
+                    return x+y
+                  }
+                }
+                export function f(): number {
+                  const p: P = new A();
+                  return p.add(1)
+                }""")).isEqualTo(3.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultValuesThroughInterfaces(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: number, s?: string): string
+                }
+                class C implements I {
+                  m(x: number = 3, s: string = "d"): string {
+                    return x+s
+                  }
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  return i.m()
+                }""")).isEqualTo("3d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: number, s?: string): string
+                }
+                class C implements I {
+                  m(x: number = 3, s: string = "d"): string {
+                    return x+s
+                  }
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  const o: {n?: number} = {};
+                  return i.m(o.n)
+                }""")).isEqualTo("3d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: string, s?: string): string
+                }
+                class C implements I {
+                  m(x: string = "x", s: string = "d"): string {
+                    return x+s
+                  }
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  const o: {n?: string} = {};
+                  return i.m()+i.m(o.n)+i.m("1")+i.m(o.n, "q")+i.m("a", undefined)
+                }""")).isEqualTo("xdxd1dxqad");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class B {
+                  m(x?: number): number {
+                    return x ?? 0
+                  }
+                }
+                class C extends B {
+                  m(x: number = 3): number {
+                    return x
+                  }
+                }
+                export function f(): Object {
+                  const i: B = new C();
+                  const o: {n?: number} = {};
+                  return [i.m(), i.m(o.n), i.m(1)]
+                }""")).hasToString("[3.0, 3.0, 1.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: number, s?: string): string
+                }
+                class C implements I {
+                  m(x: number = 3, s: string = "d"): string {
+                    return x+s
+                  }
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  const o: {n?: number} = {};
+                  return [i.m(), i.m(o.n), i.m(1), i.m(o.n, "q"), i.m(2, undefined)]
+                }""")).hasToString("[3d, 3d, 1d, 3q, 2d]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  m(x?: number, s?: string): string
+                }
+                class C {
+                  m(x: number = 3, s: string = "d"): string {
+                    return x+s
+                  }
+                }
+                export function f(): Object {
+                  const i: I = new C();
+                  const o: {n?: number} = {};
+                  return [i.m(), i.m(o.n), i.m(1), i.m(o.n, "q"), i.m(2, undefined)]
+                }""")).hasToString("[3d, 3d, 1d, 3q, 2d]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Handler {
+                  (x: number): number
+                }
+                function twice(h: Handler): Handler {
+                  return x => h(h(x))
+                }
+                export function f(): Object {
+                  return [twice(x => x/2)(3), twice(twice(x => x+1.5))(0)]
+                }""")).hasToString("[0.75, 6.0]");
     }
 
     @ParameterizedTest
@@ -146,6 +637,53 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   for (const k of ks)s += T[k];
                   return [s, "a" in T]
                 }""")).hasToString("[3.0, true]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testEnumMembersAsTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Kind {
+                  Circle, Square
+                }
+                interface Circle {
+                  kind: Kind.Circle;
+                  r: number
+                }
+                interface Square {
+                  kind: Kind.Square;
+                  s: number
+                }
+                function area(x: Circle|Square): number {
+                  return x.kind === Kind.Circle?x.r*2: x.s*x.s
+                }
+                export function f(): Object {
+                  return [area({kind: Kind.Circle, r: 3}), area({kind: Kind.Square, s: 3})]
+                }""")).hasToString("[6.0, 9.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A = 1, B = 2
+                }
+                type OnlyA = E.A;
+                function g(x: OnlyA): int {
+                  return x+0
+                }
+                export function f(): int {
+                  return g(E.A)
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum L {
+                  Low = "low", High = "high"
+                }
+                type M = {l: L.Low, v: number}| {
+                  l: L.High, v: string
+                };
+                function g(m: M): string {
+                  return m.l === L.Low?""+m.v/2: m.v.toUpperCase()
+                }
+                export function f(): Object {
+                  return g({l: L.Low, v: 1})+g({l: L.High, v: "x"})+L.Low.toUpperCase()+L.High.length
+                }""")).isEqualTo("0.5XLOW4");
     }
 
     @ParameterizedTest
@@ -330,6 +868,246 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testGenericFunctionsWithInterfaceBounds(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: string
+                }
+                function nameOf<T extends Named>(x: T): string {
+                  return x.name
+                }
+                export function f(): string {
+                  return nameOf({name: "Ada", age: 36})
+                }""")).isEqualTo("Ada");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: string
+                }
+                function find<T extends Named>(l: Array<T>, n: string): T|undefined {
+                  return l.find(x => x.name === n)
+                }
+                class User {
+                  constructor(public name: string, public n: number) {}
+                }
+                export function f(): number {
+                  return find([new User("a", 1), new User("b", 2)], "b")!.n
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: number
+                }
+                function index<T extends HasId>(l: Array<T>): Record<number, T> {
+                  const r: Record<number, T> = {};
+                  for (const x of l)r[x.id] = x;
+                  return r
+                }
+                export function f(): string {
+                  return index([{id: 1, n: "a"}, {id: 2, n: "b"}])[2].n
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: string
+                }
+                class Box<T extends Named> {
+                  constructor(public v: T) {}
+                  name(): string {
+                    return this.v.name
+                  }
+                }
+                class User {
+                  constructor(public name: string) {}
+                }
+                export function f(): string {
+                  return new Box(new User("a")).name()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: string
+                }
+                class Dog {
+                  name: string = "rex";
+                  bark(): string {
+                    return "wuf"
+                  }
+                }
+                function all<T extends Named>(l: Array<T>): Array<T> {
+                  return l.filter(x => x.name.length>0)
+                }
+                export function f(): Object {
+                  const r = all([new Dog()]);
+                  return r[0].bark()+r.length
+                }""")).isEqualTo("wuf1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: string
+                }
+                class Repo<T extends Named> {
+                  private items: Array<T> = [];
+                  add(x: T): this {
+                    this.items.push(x);
+                    return this
+                  }
+                  find(n: string): T|undefined {
+                    return this.items.find(i => i.name === n)
+                  }
+                  names(): string {
+                    return this.items.map(i => i.name).join()
+                  }
+                }
+                class U {
+                  constructor(public name: string, public age: number) {}
+                }
+                export function f(): Object {
+                  const r = new Repo<U>().add(new U("a", 3)).add(new U("b", 5));
+                  return r.find("b")!.age/2+r.names()+(r.find("z") === undefined)
+                }""")).isEqualTo("2.5a,btrue");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Eq<T> {
+                  equals(o: T): boolean
+                }
+                class Pt implements Eq<Pt> {
+                  constructor(public x: number) {}
+                  equals(o: Pt): boolean {
+                    return this.x === o.x
+                  }
+                }
+                function idx<T extends Eq<T>>(l: Array<T>, x: T): number {
+                  for (let i = 0;i<l.length;i++)if (l[i].equals(x))return i;
+                  return -1
+                }
+                export function f(): Object {
+                  return [idx([new Pt(1), new Pt(2)], new Pt(2)), idx([new Pt(1)], new Pt(3))]
+                }""")).hasToString("[1.0, -1.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface X {
+                  id: string
+                }
+                const reg: Record<string, X> = {};
+                class R<T extends X> {
+                  private m: Record<string, T> = {};
+                  put(x: T): T {
+                    this.m[x.id] = x;
+                    reg[x.id] = x;
+                    return x
+                  }
+                  get(i: string): T {
+                    return this.m[i]
+                  }
+                }
+                export function f(): Object {
+                  const r = new R< {
+                    id: string, n: number
+                  }
+                  >();
+                  r.put({id: "a", n: 3});
+                  const u = r.put({id: "b", n: 1});
+                  return [r.get("a").n/2, u.n/2, reg["a"].id.toUpperCase()]
+                }""")).hasToString("[1.5, 0.5, A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface X {
+                  id: number
+                }
+                function mx<T extends X>(l: Array<T>, g: (x: T) => number): T {
+                  let m = l[0];
+                  for (const x of l)if (g(x)>g(m))m = x;
+                  return m
+                }
+                class U implements X {
+                  constructor(public id: number, public w: number) {}
+                }
+                export function f(): Object {
+                  const u = mx([new U(1, 5), new U(2, 3)], x => x.w);
+                  const o = mx([{id: 1, q: "a"}, {id: 9, q: "b"}], x => x.id);
+                  return [u.id, u.w/2, o.q.toUpperCase()]
+                }""")).hasToString("[1.0, 2.5, B]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGettersForProperties(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Sized {
+                  size: number
+                }
+                class Bag implements Sized {
+                  get size(): number {
+                    return 3
+                  }
+                }
+                export function f(): number {
+                  const s: Sized = new Bag();
+                  return s.size
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Sized {
+                  size: number
+                }
+                function size(s: Sized): number {
+                  return s.size
+                }
+                export function f(): number {
+                  return size({get size() {
+                    return 3
+                  }})
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Sized {
+                  abstract size: number;
+                  twice(): number {
+                    return this.size*2
+                  }
+                }
+                class Bag extends Sized {
+                  get size(): number {
+                    return 3
+                  }
+                }
+                export function f(): number {
+                  return new Bag().twice()
+                }""")).isEqualTo(6.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Sized {
+                  size: number
+                }
+                class Bag {
+                  private l: Array<string> = ["a"];
+                  get size(): number {
+                    return this.l.length
+                  }
+                  add(s: string): void {
+                    this.l.push(s)
+                  }
+                }
+                function twice(s: Sized): number {
+                  return s.size*2
+                }
+                export function f(): Object {
+                  const b = new Bag();
+                  b.add("q");
+                  return twice(b)+twice({size: 4})
+                }""")).isEqualTo(12.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Bag {
+                  get size(): number {
+                    return 3
+                  }
+                }
+                interface Sized {
+                  size: number
+                }
+                export function f(): Object {
+                  const s: Sized = new Bag();
+                  try {
+                    s.size = 5;
+                    return "no"
+                  } catch (e) {
+                    return e instanceof TypeError
+                  }
+                }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInterfacePropertiesThroughTheInterface(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface I {
@@ -417,6 +1195,53 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInterfacesWithLength(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasLength {
+                  length: int
+                }
+                function n(x: HasLength): int {
+                  return x.length
+                }
+                export function f(): int {
+                  return n("abc")+n([1, 2])
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasLength {
+                  length: number
+                }
+                function longest<T extends HasLength>(x: T, y: T): T {
+                  return x.length >= y.length?x: y
+                }
+                export function f(): string {
+                  return longest("abc", "de")
+                }""")).isEqualTo("abc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasLen {
+                  length: number
+                }
+                function total(...xs: Array<HasLen>): number {
+                  let s = 0;
+                  for (const x of xs)s += x.length;
+                  return s
+                }
+                export function f(): Object {
+                  return total("abc", [1, 2], {length: 10})
+                }""")).isEqualTo(15.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasLen {
+                  length: number
+                }
+                function longest<T extends HasLen>(a: T, b: T): T {
+                  return a.length >= b.length?a: b
+                }
+                export function f(): Object {
+                  return [longest("abc", "de").toUpperCase(), longest([1, 2], [3])[0], longest({length: 5, k: "q"}, {length: 3, k: "z"}).k]
+                }""")).hasToString("[ABC, 1, q]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testMembersOfObjectLiteralsForInterfaces(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface I {
@@ -473,6 +1298,240 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   const p: P = {x: 1};
                   return "x" in p
                 }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMethodsAsPropertiesOfInterfaces(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                interface C {
+                  n: number;
+                  inc(): void
+                }
+                function make(): C {
+                  return {n() {}, inc() {}
+                  }
+                }
+                export function f(): Object {
+                  return make().n
+                }""", "Type function cannot be converted to double");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  f: () => number
+                }
+                class B {
+                  v: number = 2;
+                  f(): number {
+                    return this.v
+                  }
+                }
+                export function f(): Object {
+                  const a: A = new B();
+                  return a.f()/4
+                }""")).isEqualTo(0.5D);
+        assertNotCompilable(jdkVersion, """
+                interface Cmp {
+                  compare(a: number, b: number): number
+                }
+                export function f(): Object {
+                  const c: Cmp = {compare: (a, b) => b-a};
+                  return [3, 1, 2].sort((x, y) => c.compare(x, y)).join()+[1, 2].sort(c.compare).join()
+                }""", "Cannot resolve the member expression: c.compare");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMethodsWithOwnClassAsResult(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number
+                }
+                interface Q {
+                  p: P
+                }
+                class A {
+                  x: number = 3
+                }
+                class B {
+                  p: A = new A()
+                }
+                export function f(): number {
+                  const q: Q = new B();
+                  return q.p.x
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Chain {
+                  add(x: number): Chain
+                }
+                class Sum {
+                  n: number = 0;
+                  add(x: number): Sum {
+                    this.n += x;
+                    return this
+                  }
+                }
+                export function f(): number {
+                  const s = new Sum();
+                  const c: Chain = s;
+                  c.add(1).add(2);
+                  return s.n
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Chain {
+                  add(n: number): Chain;
+                  done(): number
+                }
+                class Impl {
+                  private t: number = 0;
+                  add(n: number): Impl {
+                    this.t += n;
+                    return this
+                  }
+                  done(): number {
+                    return this.t
+                  }
+                }
+                function go(c: Chain): number {
+                  return c.add(1).add(2.5).done()
+                }
+                export function f(): Object {
+                  return go(new Impl())
+                }""")).isEqualTo(3.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMethodsWithResultOfAnyType(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Store<T> {
+                  get(): T
+                }
+                export function f(): Object {
+                  const s: Store<number> = {
+                    get: () => 5
+                  };
+                  return s.get()
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Store<T> {
+                  get(): T;
+                  set(v: T): void
+                }
+                function create<T>(v: T): Store<T> {
+                  let s = v;
+                  return {get: () => s, set: x => {
+                    s = x
+                  }
+                  }
+                }
+                export function f(): Object {
+                  const s = create<number>(1);
+                  s.set(1.5);
+                  return s.get()
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Factory {
+                  make(): any
+                }
+                export function f(): Object {
+                  const m: Factory = {make() {
+                    return "a"
+                  }
+                  };
+                  return m.make()
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Store<T> {
+                  get(): T
+                }
+                class S implements Store<string> {
+                  get = (): string => "a"
+                }
+                export function f(): Object {
+                  const s: Store<string> = new S();
+                  return s.get()
+                }""")).isEqualTo("a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMissingOptionalMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Plugin {
+                  size?(): number
+                }
+                export function f(): Object {
+                  const p: Plugin = {};
+                  return p.size?.() ?? "none"
+                }""")).isEqualTo("none");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Plugin {
+                  ready?(): boolean
+                }
+                export function f(): Object {
+                  const p: Plugin = {};
+                  return p.ready?.()
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Plugin {
+                  size?(): int
+                }
+                function g(p: Plugin): int {
+                  if (p.size)return p.size();
+                  return -1
+                }
+                export function f(): int {
+                  return g({})
+                }""")).isEqualTo(-1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Plugin {
+                  size?(): int
+                }
+                class P implements Plugin {}
+                export function f(): boolean {
+                  const p: Plugin = new P();
+                  return p.size === undefined
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Plugin {
+                  name: string;
+                  start?(): void;
+                  stop?(code: number): string
+                }
+                class Log implements Plugin {
+                  name: string = "log";
+                  n: number = 0;
+                  start(): void {
+                    this.n++
+                  }
+                }
+                export function f(): Object {
+                  const l = new Log();
+                  const ps: Array<Plugin> = [l, {name: "x", stop: c => "s"+c}, {name: "y"}];
+                  const r: Array<string> = [];
+                  for (const p of ps) {
+                    p.start?.();
+                    r.push(p.stop?.(2) ?? "-");
+                    if (p.stop)r.push(p.stop(3))
+                  }
+                  return r.join()+l.n
+                }""")).isEqualTo("-,s2,s3,-1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Visitor {
+                  enter?(n: string): number;
+                  leave?: (n: string) => number
+                }
+                function run(v: Visitor): number {
+                  let s = 0;
+                  if (v.enter)s += v.enter("ab");
+                  if (v.leave)s += v.leave("abc");
+                  return s
+                }
+                export function f(): Object {
+                  return [run({}), run({enter: n => n.length}), run({enter(n) {
+                    return n.length*10
+                  }, leave: n => n.length})]
+                }""")).hasToString("[0.0, 2.0, 23.0]");
     }
 
     @ParameterizedTest
@@ -755,6 +1814,159 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOptionalPropertiesWithLaterValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Options {
+                  retries?: number
+                }
+                export function f(): Object {
+                  const o: Options = {};
+                  o.retries = 5;
+                  return o.retries
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Node {
+                  v: number;
+                  l?: Node;
+                  r?: Node
+                }
+                function add(n: Node|undefined, v: number): Node {
+                  if (!n)return {v};
+                  if (v<n.v)n.l = add(n.l, v);
+                  else n.r = add(n.r, v);
+                  return n
+                }
+                function list(n: Node|undefined): Array<number> {
+                  return n?[...list(n.l), n.v, ...list(n.r)]: []
+                }
+                export function f(): string {
+                  let t: Node|undefined;
+                  for (const v of [3, 1, 2])t = add(t, v);
+                  return list(t).join()
+                }""")).isEqualTo("1,2,3");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  x: number;
+                  next?: P
+                }
+                export function f(): Object {
+                  const a: P = {x: 1};
+                  a.next = {x: 2};
+                  return a.next?.x
+                }""")).isEqualTo(2.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Bag {
+                  items?: Array<string>
+                }
+                export function f(): int {
+                  const b: Bag = {};
+                  b.items ??= [];
+                  b.items.push("a");
+                  return b.items.length
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Options {
+                  retries?: number
+                }
+                class C implements Options {}
+                export function f(): Object {
+                  const o: Options = new C();
+                  o.retries = 5;
+                  return o.retries
+                }""")).isEqualTo(5.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface State {
+                  n: number;
+                  err?: string
+                }
+                export function f(): Object {
+                  const s: State = {n: 1};
+                  s.err = "bad";
+                  return s.err
+                }""")).isEqualTo("bad");
+        assertNotCompilable(jdkVersion, """
+                interface Opt {
+                  a?: number;
+                  b?: number
+                }
+                export function f(): Object {
+                  const o: Opt = {a: 1};
+                  o.b = 2;
+                  const k: Array<string> = [];
+                  for (const x in o)k.push(x);
+                  delete o.a;
+                  return [k.join(), "a" in o, "b" in o, JSON.stringify(o)]
+                }""", "The members of o cannot be deleted");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Node {
+                  value: number;
+                  next?: Node
+                }
+                function push(head: Node|undefined, v: number): Node {
+                  const n: Node = {value: v};
+                  n.next = head;
+                  return n
+                }
+                function sum(n: Node|undefined): number {
+                  let s = 0;
+                  while (n) {
+                    s += n.value;
+                    n = n.next
+                  }
+                  return s
+                }
+                export function f(): Object {
+                  let h: Node|undefined;
+                  for (const v of [1, 2, 3.5])h = push(h, v);
+                  return [sum(h), JSON.stringify(h)]
+                }""")).hasToString("[6.5, {\"value\":3.5,\"next\":{\"value\":2,\"next\":{\"value\":1}}}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Cfg {
+                  host: string;
+                  port?: number;
+                  opts?: {
+                    debug?: boolean;
+                    level: number
+                  }
+                }
+                export function f(): Object {
+                  const c: Cfg = {host: "h"};
+                  c.opts = {level: 2};
+                  c.opts.debug = true;
+                  c.port ??= 80;
+                  return JSON.stringify(c)+c.port/3
+                }""")).isEqualTo("{\"host\":\"h\",\"port\":80,\"opts\":{\"level\":2,\"debug\":true}}26.666666666666668");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface V {
+                  n: number
+                }
+                interface W {
+                  v?: V;
+                  l?: Array<V>
+                }
+                export function f(): Object {
+                  const w: W = {};
+                  w.v = {n: 1};
+                  (w.l ??= []).push({n: 3});
+                  return [w.v.n/2, w.l[0].n/2, w.l.length]
+                }""")).hasToString("[0.5, 1.5, 1]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  isOn: boolean;
+                  on?: boolean;
+                  canGo?: boolean
+                }
+                export function f(): Object {
+                  const i: I = {isOn: true};
+                  const a = i.on === undefined;
+                  i.on = true;
+                  i.canGo = false;
+                  return [a, i.on, i.isOn, i.canGo, JSON.stringify(i)]
+                }""")).hasToString("[true, true, true, false, {\"isOn\":true,\"on\":true,\"canGo\":false}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testRestParametersOfInterfaceMethods(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface L {
@@ -797,6 +2009,199 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   const i: I = new A();
                   return i.s()
                 }""")).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSpreadObjectsWithMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface U {
+                  name: string;
+                  f(): number
+                }
+                export function f(): string {
+                  const u: U = {name: "n", f: () => 3};
+                  const v: U = {...u, name: "m"};
+                  return v.name+v.f()
+                }""")).isEqualTo("m3");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface U {
+                  name: string;
+                  f(): int
+                }
+                class A implements U {
+                  name: string = "n";
+                  f(): int {
+                    return 3
+                  }
+                }
+                export function f(): int {
+                  const v: U = {...new A(), f: () => 3};
+                  const w: U = {...v};
+                  return w.f()
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSpreadObjectsWithOptionalProperties(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Options {
+                  retries?: number;
+                  name?: string
+                }
+                const defaults: Options = {retries: 1, name: "x"};
+                function show(o: Options): string {
+                  const c: Options = {...defaults, ...o};
+                  return c.retries+"/"+c.name
+                }
+                export function f(): string {
+                  return show({name: "y"})
+                }""")).isEqualTo("1/y");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Request {
+                  method?: string;
+                  body?: string
+                }
+                function send(r: Request): Object {
+                  const c: Request = {method: "GET", ...r};
+                  return c.method
+                }
+                export function f(): Object {
+                  return send({body: "b"})
+                }""")).isEqualTo("GET");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Options {
+                  retries?: number
+                }
+                export function f(): boolean {
+                  const o: Options = {};
+                  return "retries" in o
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Opt {
+                  retries?: number;
+                  name?: string;
+                  tags?: Array<string>
+                }
+                function merge(a: Opt, b: Opt): Opt {
+                  return {...a, ...b}
+                }
+                export function f(): Object {
+                  const d: Opt = {retries: 3, name: "d"};
+                  const r = merge(d, {name: "x"});
+                  const e = merge(d, {});
+                  return [r.retries, r.name, r.tags === undefined, e.name, JSON.stringify(r), JSON.stringify(e)]
+                }""")).hasToString("[3.0, x, true, d, {\"retries\":3,\"name\":\"x\"}, {\"retries\":3,\"name\":\"d\"}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface D {
+                  a?: number;
+                  b?: {
+                    c?: string
+                  }
+                }
+                function m(x: D, y: D): D {
+                  return {...x, ...y, b: {...x.b, ...y.b}}
+                }
+                export function f(): Object {
+                  return [JSON.stringify(m({a: 1, b: {c: "x"}}, {})), JSON.stringify(m({}, {a: 2, b: {c: "z"}})), JSON.stringify(m({}, {}))]
+                }""")).hasToString("[{\"a\":1,\"b\":{\"c\":\"x\"}}, {\"a\":2,\"b\":{\"c\":\"z\"}}, {\"b\":{}}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface D {
+                  a: number;
+                  b?: number
+                }
+                export function f(): Object {
+                  const x: D = {a: 1, b: 2};
+                  const y: D = {...x, b: undefined};
+                  const z: D = {...x};
+                  z.b = 5;
+                  return [y.b === undefined, x.b, z.b, z.a/2]
+                }""")).hasToString("[true, 2.0, 5.0, 0.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface D {
+                  a: number;
+                  b?: number
+                }
+                function up(d: D, p: {a?: number, b?: number}): D {
+                  return {...d, ...p}
+                }
+                export function f(): Object {
+                  const d: D = {a: 1};
+                  return [up(d, {b: 3}).b, up(d, {a: 7}).a, up(d, {}).b === undefined, JSON.stringify(up(d, {}))]
+                }""")).hasToString("[3.0, 7.0, true, {\"a\":1}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Cfg {
+                  host: string;
+                  port?: number;
+                  tags?: Array<string>
+                }
+                const D: Cfg = {host: "h", port: 80};
+                function mk(c: Partial2): Cfg {
+                  return {...D, ...c}
+                }
+                type Partial2 = {host?: string, port?: number, tags?: Array<string>};
+                export function f(): Object {
+                  const a = mk({port: 81});
+                  const b = mk({tags: ["x"]});
+                  const c = mk({});
+                  return JSON.stringify([a, b, c])
+                }""")).isEqualTo("[{\"host\":\"h\",\"port\":81},{\"host\":\"h\",\"port\":80,\"tags\":[\"x\"]},{\"host\":\"h\",\"port\":80}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStringMethodsOfEnumMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  Up = "up"
+                }
+                export function f(): string {
+                  return D.Up.toUpperCase()
+                }""")).isEqualTo("UP");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  Up = "up"
+                }
+                function g(d: D): int {
+                  return d.length
+                }
+                export function f(): int {
+                  return g(D.Up)
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum D {
+                  Up = "up", Down = "down"
+                }
+                export function f(): int {
+                  const r: Record<D, int> = {
+                    [D.Up]: 1, [D.Down]: 2
+                  };
+                  return r["down" as D]
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum L {
+                  Info = "info", Err = "error"
+                }
+                function lg(l: L, m: string): string {
+                  return "["+l.toUpperCase()+"] "+m+l.length+l.includes("r")
+                }
+                export function f(): Object {
+                  return lg(L.Info, "a")+lg("error" as L, "b")
+                }""")).isEqualTo("[INFO] a4false[ERROR] b5true");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Color {
+                  Red = "red", Green = "green"
+                }
+                const hex: Record<Color, string> = {
+                  [Color.Red]: "#f00", [Color.Green]: "#0f0"
+                };
+                function g(c: Color): string {
+                  return hex[c]+c.length+c.toUpperCase()
+                }
+                export function f(): Object {
+                  return [g(Color.Red), g(Color.Green), `${Color.Red}!`, Color.Green === "green" as Color]
+                }""")).hasToString("[#f003RED, #0f05GREEN, red!, true]");
     }
 
     @ParameterizedTest

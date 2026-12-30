@@ -107,39 +107,40 @@ public final class ArrayStaticApiUtils {
     /**
      * Copy a Java array to a list.
      *
-     * @param array the array or null
-     * @return the list or null
+     * @param value the array, or another value
+     * @return the list, or the value itself if it is no array
      */
-    public static ArrayList<Object> ofArray(Object array) {
-        return array == null ? null : from(array);
+    public static Object ofArray(Object value) {
+        return value != null && value.getClass().isArray() ? from(value) : value;
     }
 
     /**
-     * Copy a list to a Java array. Numbers are converted to the type of the elements.
+     * Copy a list, or an array with other elements, to a Java array. Numbers are converted to the type of the elements.
      *
-     * @param list  the list or null
-     * @param array an array whose elements have the same type
-     * @return the array or null
+     * @param value     the list, the array or another value
+     * @param arrayType the type of the array
+     * @return the array, or the value itself if it has the type already or if it has no elements
      */
-    public static Object toArray(List<?> list, Object array) {
-        if (list == null) {
-            return null;
+    public static Object toArray(Object value, Class<?> arrayType) {
+        boolean isArray = value != null && value.getClass().isArray();
+        if (arrayType.isInstance(value) || !isArray && !(value instanceof List<?>)) {
+            return value;
         }
-        Class<?> elementType = array.getClass().getComponentType();
+        Class<?> elementType = arrayType.getComponentType();
+        List<?> list = isArray ? from(value) : (List<?>) value;
         Object result = Array.newInstance(elementType, list.size());
         int index = 0;
         for (Object element : list) {
-            Object value = elementType.isArray() && element instanceof List<?> elements
-                    ? toArray(elements, Array.newInstance(elementType.getComponentType(), 0))
-                    : MemberApiUtils.convert(element, elementType);
-            if (value == null && elementType.isPrimitive()) {
+            Object convertedElement = elementType.isArray()
+                    ? toArray(element, elementType) : MemberApiUtils.convert(element, elementType);
+            if (convertedElement == null && elementType.isPrimitive()) {
                 throw new NullPointerException("null cannot be an element of " + elementType.getName() + "[]");
             }
-            if (value != null && !elementType.isPrimitive() && !elementType.isInstance(value)) {
-                throw new ClassCastException(value.getClass().getName() + " cannot be an element of "
+            if (convertedElement != null && !elementType.isPrimitive() && !elementType.isInstance(convertedElement)) {
+                throw new ClassCastException(convertedElement.getClass().getName() + " cannot be an element of "
                         + elementType.getName() + "[]");
             }
-            Array.set(result, index++, value);
+            Array.set(result, index++, convertedElement);
         }
         return result;
     }

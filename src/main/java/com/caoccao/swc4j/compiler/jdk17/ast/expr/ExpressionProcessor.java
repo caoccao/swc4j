@@ -33,6 +33,8 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -170,6 +172,30 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         boolean hasTarget = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID;
+        if (hasTarget && returnTypeInfo.genericTypeInfo() != null
+                && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.CLASS) {
+            ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+            boolean isLiteral = innerExpr instanceof Swc4jAstArrayLit || innerExpr instanceof Swc4jAstObjectLit;
+            GenericTypeInfo collectionTypeInfo = !isLiteral
+                    ? null : compiler.getMemberResolver().getCollectionTypeInfo(returnTypeInfo.toElementType());
+            if (collectionTypeInfo != null && collectionTypeInfo.getKind() != GenericTypeInfo.Kind.CLASS) {
+                // The type arguments of a Java collection are the types of the elements of the literal
+                return generateConverted(code, classWriter, expr, ReturnTypeInfo.of(getSourceCode(), expr,
+                        TypeConversionUtils.getReturnDescriptor(returnTypeInfo), collectionTypeInfo));
+            }
+        }
+        if (hasTarget && returnTypeInfo.genericTypeInfo() != null && LiteralUtils.isContextual(expr)
+                && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.UNION) {
+            // The literal gets the type of the union that fits
+            String targetType = TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+            GenericTypeInfo.ElementType unionType = LiteralTypeUtils.findUnionType(
+                    compiler, expr, new GenericTypeInfo.ElementType(targetType, returnTypeInfo.genericTypeInfo()));
+            if (unionType != null) {
+                String type = generateValue(code, classWriter, expr, unionType.type(), unionType.genericTypeInfo());
+                ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
+                return targetType;
+            }
+        }
         if (hasTarget && generateInstance(code, classWriter, expr, returnTypeInfo)) {
             return TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         }
@@ -282,6 +308,8 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         String targetType = TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         boolean isArray = innerExpr instanceof Swc4jAstArrayLit;
         if (!isArray && !(innerExpr instanceof Swc4jAstObjectLit) || !TypeConversionUtils.isObjectDescriptor(targetType)
+                || isArray && compiler.getInterfaceAdapterResolver().isAdaptable(
+                ConstantJavaType.LJAVA_UTIL_ARRAYLIST, targetType)
                 || ClassHierarchyUtils.isAssignable(compiler,
                 isArray ? ConstantJavaType.LJAVA_UTIL_ARRAYLIST : ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, targetType)) {
             return false;

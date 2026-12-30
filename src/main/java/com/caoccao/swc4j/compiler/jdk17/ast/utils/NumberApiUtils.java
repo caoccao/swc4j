@@ -135,17 +135,24 @@ public final class NumberApiUtils {
                 default -> leftValue.xor(rightValue);
             };
         }
-        long leftValue = leftNumber.longValue();
-        long rightValue = rightNumber.longValue();
-        long value = switch (operator) {
+        if (rank >= RANK_FLOAT) {
+            int leftValue = toInt32(leftNumber.doubleValue());
+            int rightValue = toInt32(rightNumber.doubleValue());
+            return (double) switch (operator) {
+                case '&' -> leftValue & rightValue;
+                case '|' -> leftValue | rightValue;
+                default -> leftValue ^ rightValue;
+            };
+        }
+        // Without a declared type, a long is only a large number of the program
+        int leftValue = leftNumber.intValue();
+        int rightValue = rightNumber.intValue();
+        int value = switch (operator) {
             case '&' -> leftValue & rightValue;
             case '|' -> leftValue | rightValue;
             default -> leftValue ^ rightValue;
         };
-        if (rank == RANK_LONG) {
-            return value;
-        }
-        return (int) value;
+        return rank == RANK_LONG ? (Object) (long) value : value;
     }
 
     /**
@@ -339,23 +346,20 @@ public final class NumberApiUtils {
 
     private static Object shift(Object value, Object distance, char operator) {
         Number number = toNumber(value);
-        int bits = toNumber(distance).intValue();
+        int bits = getRank(toNumber(distance)) >= RANK_FLOAT
+                ? toInt32(toNumber(distance).doubleValue()) : toNumber(distance).intValue();
         if (number instanceof BigInteger bigInteger) {
             return operator == '<' ? bigInteger.shiftLeft(bits) : bigInteger.shiftRight(bits);
         }
-        if (number instanceof Long longValue) {
-            return switch (operator) {
-                case '<' -> longValue << bits;
-                case '>' -> longValue >> bits;
-                default -> longValue >>> bits;
-            };
-        }
-        int intValue = (int) number.longValue();
-        return switch (operator) {
+        boolean isNumber = getRank(number) >= RANK_FLOAT || getRank(toNumber(distance)) >= RANK_FLOAT;
+        int intValue = getRank(number) >= RANK_FLOAT ? toInt32(number.doubleValue()) : number.intValue();
+        int result = switch (operator) {
             case '<' -> intValue << bits;
             case '>' -> intValue >> bits;
             default -> intValue >>> bits;
         };
+        long longResult = operator == 'u' ? Integer.toUnsignedLong(result) : result;
+        return isNumber ? (Object) (double) longResult : number instanceof Long ? (Object) longResult : result;
     }
 
     /**
@@ -443,6 +447,29 @@ public final class NumberApiUtils {
      */
     public static Float toFloat(Object value) {
         return value == null ? null : Float.valueOf(toNumber(value).floatValue());
+    }
+
+    /**
+     * Convert an argument to an integer.
+     *
+     * @param value        the argument
+     * @param defaultValue the value of an undefined argument
+     * @return the integer
+     */
+    public static int toInt(Object value, int defaultValue) {
+        return value == null ? defaultValue : toNumber(getEnumValue(value)).intValue();
+    }
+
+    /**
+     * Convert a number to an integer of 32 bits as the bit operators of JavaScript do: the fraction is removed, and the
+     * higher bits are lost.
+     *
+     * @param value the number
+     * @return the integer, which is 0 for NaN and the infinite numbers
+     */
+    public static int toInt32(double value) {
+        // The remainder is exact, and it is NaN if the number is not finite
+        return (int) (long) (value % 4294967296.0);
     }
 
     /**

@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
+import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -25,6 +26,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -99,6 +101,28 @@ public final class ArithmeticUtils {
         ValueConversionUtils.convert(compiler, code, classWriter, ast, fromType, toType);
     }
 
+    /**
+     * Convert the value on the stack to an operand of a bit operator. A number with a fraction is truncated modulo 2 to the
+     * power of 32.
+     *
+     * @param compiler    the compiler
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param ast         the AST node to report an error at
+     * @param fromType    the type of the value
+     * @throws Swc4jByteCodeCompilerException if the value is not a number
+     */
+    public static void convertToInt32(
+            ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAst ast, String fromType)
+            throws Swc4jByteCodeCompilerException {
+        if (isFloatingPoint(fromType)) {
+            convertOperand(compiler, code, classWriter, ast, fromType, ConstantJavaType.ABBR_DOUBLE);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(NUMBER_API_UTILS, "toInt32", "(D)I"));
+        } else {
+            convertOperand(compiler, code, classWriter, ast, fromType, ConstantJavaType.ABBR_INTEGER);
+        }
+    }
+
     private static void generateBigIntegerOperation(CodeBuilder code, ClassWriter classWriter, Swc4jAstBinaryOp op) {
         String methodName = switch (op) {
             case Add -> ConstantJavaMethod.METHOD_ADD;
@@ -141,8 +165,13 @@ public final class ArithmeticUtils {
             String leftType,
             ISwc4jAstExpr rightExpr) throws Swc4jByteCodeCompilerException {
         String rightType = compiler.getTypeResolver().inferTypeFromExpr(rightExpr);
-        String resultType = getResultType(compiler, op, leftType, rightType);
-        String leftOperandType = getOperandType(op, resultType);
+        ISwc4jAstExpr leftExpr = ast instanceof Swc4jAstBinExpr binExpr ? binExpr.getLeft() : null;
+        String resultType = getResultType(compiler, op,
+                getBitOperandType(op, leftExpr, leftType, rightExpr, rightType),
+                getBitOperandType(op, rightExpr, rightType, leftExpr, leftType));
+        // The operands of bit operators are integers of 32 bits, whatever the result is
+        boolean isNumberOfBits = isBitwise(op) && ConstantJavaType.ABBR_DOUBLE.equals(resultType);
+        String leftOperandType = isNumberOfBits ? ConstantJavaType.ABBR_INTEGER : getOperandType(op, resultType);
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(resultType)) {
             StringApiUtils.convertToString(code, classWriter, leftType);
             StringApiUtils.convertToString(code, classWriter,
@@ -160,12 +189,20 @@ public final class ArithmeticUtils {
                     "Operator " + op.getName() + " cannot be applied to a BigInt and a floating-point number, "
                             + "because the fraction would be lost. Convert one of them explicitly");
         }
-        convertOperand(compiler, code, classWriter, ast, leftType, leftOperandType);
+        if (isNumberOfBits) {
+            convertToInt32(compiler, code, classWriter, ast, leftType);
+        } else {
+            convertOperand(compiler, code, classWriter, ast, leftType, leftOperandType);
+        }
         String rightOperandType = ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType) ? resultType
                 : isShift(op) || op == Swc4jAstBinaryOp.Exp && isBigInteger(resultType)
                 ? ConstantJavaType.ABBR_INTEGER : leftOperandType;
-        convertOperand(compiler, code, classWriter, rightExpr,
-                compiler.getExpressionProcessor().generateValue(code, classWriter, rightExpr, null), rightOperandType);
+        String rightValueType = compiler.getExpressionProcessor().generateValue(code, classWriter, rightExpr, null);
+        if (isBitwise(op) && ConstantJavaType.ABBR_INTEGER.equals(rightOperandType)) {
+            convertToInt32(compiler, code, classWriter, rightExpr, rightValueType);
+        } else {
+            convertOperand(compiler, code, classWriter, rightExpr, rightValueType, rightOperandType);
+        }
         if (isBigInteger(resultType)) {
             generateBigIntegerOperation(code, classWriter, op);
         } else if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType)) {
@@ -173,6 +210,15 @@ public final class ArithmeticUtils {
                     NUMBER_API_UTILS, getObjectMethodName(op), OBJECT_OPERATION));
         } else {
             generatePrimitiveOperation(code, classWriter, op, leftOperandType);
+            if (isNumberOfBits) {
+                if (op == Swc4jAstBinaryOp.ZeroFillRShift) {
+                    code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                            ConstantJavaType.JAVA_LANG_INTEGER, "toUnsignedLong", "(I)J"));
+                    code.l2d();
+                } else {
+                    code.i2d();
+                }
+            }
         }
         return resultType;
     }
@@ -234,6 +280,17 @@ public final class ArithmeticUtils {
         }
     }
 
+    /**
+     * Get the type that an operand has for a bit operator. A literal such as {@code 0xffffffff} is a number for it, unless
+     * the program calculates with a declared long.
+     */
+    private static String getBitOperandType(
+            Swc4jAstBinaryOp op, ISwc4jAstExpr expr, String type, ISwc4jAstExpr otherExpr, String otherType) {
+        return isBitwise(op) && isLongLiteral(expr, type) && (isLongLiteral(otherExpr, otherType) || otherType == null
+                || !ConstantJavaType.ABBR_LONG.equals(TypeConversionUtils.getPrimitiveType(otherType)))
+                ? ConstantJavaType.ABBR_DOUBLE : type;
+    }
+
     private static String getObjectMethodName(Swc4jAstBinaryOp op) {
         return switch (op) {
             case Add -> "add";
@@ -283,7 +340,8 @@ public final class ArithmeticUtils {
                 return ConstantJavaType.LJAVA_LANG_OBJECT;
             }
             return ConstantJavaType.ABBR_LONG.equals(TypeConversionUtils.getPrimitiveType(leftType))
-                    ? ConstantJavaType.ABBR_LONG : ConstantJavaType.ABBR_INTEGER;
+                    ? ConstantJavaType.ABBR_LONG : isFloatingPoint(leftType) || isFloatingPoint(rightType)
+                    ? ConstantJavaType.ABBR_DOUBLE : ConstantJavaType.ABBR_INTEGER;
         }
         if (isErased(compiler, leftType) || isErased(compiler, rightType)) {
             return ConstantJavaType.LJAVA_LANG_OBJECT;
@@ -295,8 +353,28 @@ public final class ArithmeticUtils {
             return ConstantJavaType.LJAVA_MATH_BIGINTEGER;
         }
         String type = TypeResolver.getWidenedType(leftType, rightType);
-        boolean isBitwise = op == Swc4jAstBinaryOp.BitAnd || op == Swc4jAstBinaryOp.BitOr || op == Swc4jAstBinaryOp.BitXor;
-        return isBitwise && !ConstantJavaType.ABBR_LONG.equals(type) ? ConstantJavaType.ABBR_INTEGER : type;
+        // A calculation with a number has a number as its result
+        return !isBitwise(op) || ConstantJavaType.ABBR_LONG.equals(type) ? type
+                : isFloatingPoint(type) ? ConstantJavaType.ABBR_DOUBLE : ConstantJavaType.ABBR_INTEGER;
+    }
+
+    /**
+     * Get the type of the result of an operation.
+     *
+     * @param compiler  the compiler
+     * @param op        the operator
+     * @param leftExpr  the left operand
+     * @param rightExpr the right operand
+     * @return the descriptor, which is the one of Object if a type is known at runtime only
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static String getResultType(
+            ByteCodeCompiler compiler, Swc4jAstBinaryOp op, ISwc4jAstExpr leftExpr, ISwc4jAstExpr rightExpr)
+            throws Swc4jByteCodeCompilerException {
+        String leftType = compiler.getTypeResolver().inferTypeFromExpr(leftExpr);
+        String rightType = compiler.getTypeResolver().inferTypeFromExpr(rightExpr);
+        return getResultType(compiler, op, getBitOperandType(op, leftExpr, leftType, rightExpr, rightType),
+                getBitOperandType(op, rightExpr, rightType, leftExpr, leftType));
     }
 
     /**
@@ -313,6 +391,17 @@ public final class ArithmeticUtils {
 
     private static boolean isBigInteger(String type) {
         return ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type);
+    }
+
+    /**
+     * Is an operator one of the bit operators, which calculate with integers.
+     *
+     * @param op the operator
+     * @return true : yes, false : no
+     */
+    public static boolean isBitwise(Swc4jAstBinaryOp op) {
+        return isShift(op) || op == Swc4jAstBinaryOp.BitAnd
+                || op == Swc4jAstBinaryOp.BitOr || op == Swc4jAstBinaryOp.BitXor;
     }
 
     /**
@@ -339,7 +428,25 @@ public final class ArithmeticUtils {
         return ConstantJavaType.ABBR_FLOAT.equals(primitiveType) || ConstantJavaType.ABBR_DOUBLE.equals(primitiveType);
     }
 
+    private static boolean isLongLiteral(ISwc4jAstExpr expr, String type) {
+        return expr != null && ConstantJavaType.ABBR_LONG.equals(type)
+                && ConstantUtils.getNumber(AstUtils.stripParentheses(expr)) != null;
+    }
+
     private static boolean isShift(Swc4jAstBinaryOp op) {
         return op == Swc4jAstBinaryOp.LShift || op == Swc4jAstBinaryOp.RShift || op == Swc4jAstBinaryOp.ZeroFillRShift;
+    }
+
+    /**
+     * Is nothing known about a value. An object type and a union have the descriptor of Object, too, but their members are
+     * known.
+     *
+     * @param compiler the compiler
+     * @param type     the type
+     * @return true : yes, false : no
+     */
+    public static boolean isUnknown(ByteCodeCompiler compiler, GenericTypeInfo.ElementType type) {
+        return isErased(compiler, type.type())
+                && (type.genericTypeInfo() == null || type.isKind(GenericTypeInfo.Kind.NEVER));
     }
 }

@@ -19,6 +19,9 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamDecl;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamInstantiation;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -29,14 +32,18 @@ import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
+import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedFunctionalInterfaceRegistry.SamMethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Generates the calls of functions that are values, such as arrow functions in variables.
@@ -100,7 +107,7 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
                         paramTypes.get(i), declaredType == null ? null : declaredType.genericTypeInfo());
                 // A parameter whose type is a type argument is an object in the class file
                 boolean isErased = declaredType != null && !ConstantJavaType.ABBR_VOID.equals(declaredType.type())
-                        && ConstantJavaType.LJAVA_LANG_OBJECT.equals(paramType.type());
+                        && !TypeConversionUtils.isPrimitiveType(paramType.type());
                 CallUtils.generateArgument(compiler, code, classWriter, arguments.get(i).expr(), paramType,
                         isErased ? declaredType : paramType);
             }
@@ -133,7 +140,8 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         if (declaredType == null) {
             return new GenericTypeInfo.ElementType(returnType, null);
         }
-        boolean isErased = ConstantJavaType.LJAVA_LANG_OBJECT.equals(returnType)
+        boolean isErased = !TypeConversionUtils.isPrimitiveType(returnType)
+                && !ConstantJavaType.ABBR_VOID.equals(returnType)
                 && !ConstantJavaType.ABBR_VOID.equals(declaredType.type());
         return new GenericTypeInfo.ElementType(
                 isErased ? declaredType.getBoxedType() : returnType, declaredType.genericTypeInfo());
@@ -147,6 +155,56 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
      */
     public String getReturnType(String type) {
         return compiler.getMemory().getScopedFunctionalInterfaceRegistry().getReturnType(type);
+    }
+
+    /**
+     * Replace the type parameters of a generic function, such as {@code <T>(list: Array<T>) => T}, for a call.
+     *
+     * @param functionType the type of the function
+     * @param typeArgs     the type arguments of the call
+     * @param args         the arguments, whose types are used if the call has no type arguments
+     * @return the type of the function in this call
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType resolveTypeArguments(
+            GenericTypeInfo.ElementType functionType,
+            Optional<Swc4jAstTsTypeParamInstantiation> typeArgs,
+            List<Swc4jAstExprOrSpread> args) throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo functionTypeInfo =
+                functionType.isKind(GenericTypeInfo.Kind.FUNCTION) ? functionType.genericTypeInfo() : null;
+        List<Swc4jAstTsTypeParam> typeParams = new ArrayList<>();
+        for (Object variable : functionTypeInfo == null ? Set.of() : functionTypeInfo.getVariables()) {
+            // The type parameters of the functions and classes around the call keep their meaning
+            if (variable instanceof Swc4jAstTsTypeParam typeParam && compiler.getMemory().getCompilationContext()
+                    .getTypeParam(typeParam.getName().getSym()) != typeParam) {
+                typeParams.add(typeParam);
+            }
+        }
+        if (typeParams.isEmpty()) {
+            return functionType;
+        }
+        Map<Object, GenericTypeInfo.ElementType> typeArguments = new HashMap<>();
+        List<GenericTypeInfo.ElementType> types = compiler.getTypeResolver().toTypeArguments(typeArgs);
+        if (types.isEmpty()) {
+            SamMethodInfo samInfo = compiler.getMemory().getScopedFunctionalInterfaceRegistry()
+                    .getSamMethodInfo(TypeConversionUtils.descriptorToInternalName(functionType.type()));
+            List<GenericTypeInfo> paramTypeInfos = new ArrayList<>();
+            functionTypeInfo.getParameterTypes().forEach(paramType -> paramTypeInfos.add(paramType.genericTypeInfo()));
+            MethodInfo methodInfo = new MethodInfo(samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(),
+                    false, samInfo.isVarArgs(), false, MemberAccess.PUBLIC, new MethodInfo.Signature(
+                    null, false, null, paramTypeInfos, Set.of(), typeParams, null));
+            typeArguments.putAll(CallUtils.inferTypeArguments(compiler, typeParams, methodInfo,
+                    CallUtils.inferArguments(compiler, args, "function calls"), Map.of()));
+        } else {
+            for (Swc4jAstTsTypeParam typeParam : typeParams) {
+                int index = typeParam.getParent() instanceof Swc4jAstTsTypeParamDecl typeParamDecl
+                        ? typeParamDecl.getParams().indexOf(typeParam) : -1;
+                if (index >= 0 && index < types.size() && !ConstantJavaType.ABBR_VOID.equals(types.get(index).type())) {
+                    typeArguments.put(typeParam, types.get(index));
+                }
+            }
+        }
+        return functionType.withTypeInfo(functionTypeInfo.substitute(typeArguments));
     }
 
 }

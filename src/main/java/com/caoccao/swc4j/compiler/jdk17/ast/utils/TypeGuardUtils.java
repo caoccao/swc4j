@@ -16,6 +16,8 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstClassMethod;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
@@ -31,6 +33,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstUpdateExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.miscs.Swc4jAstSwitchCase;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
@@ -38,6 +41,7 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstForInStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForOfStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstReturnStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstSwitchStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTryStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -45,11 +49,13 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.TypeNarrowing;
+import com.caoccao.swc4j.compiler.memory.CompilationContext;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.function.Predicate;
 
@@ -73,6 +79,26 @@ public final class TypeGuardUtils {
         }
     }
 
+    /**
+     * Select the types of a union by the constant values that a member can have.
+     */
+    private static void addMemberTypes(
+            ByteCodeCompiler compiler,
+            Swc4jAstMemberExpr memberExpr,
+            Predicate<Set<?>> filter,
+            Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
+        String memberName = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
+        GenericTypeInfo.ElementType type = memberName == null ? null : getType(compiler, memberExpr.getObj());
+        if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
+            add(compiler, memberExpr.getObj(), select(compiler, type, unionType -> {
+                GenericTypeInfo.ElementType memberType = compiler.getTypeResolver().getMemberType(unionType, memberName);
+                Set<?> literals = memberType == null || memberType.genericTypeInfo() == null
+                        ? null : memberType.genericTypeInfo().getLiterals();
+                return literals == null || filter.test(literals);
+            }), types);
+        }
+    }
+
     private static void collect(
             ByteCodeCompiler compiler,
             ISwc4jAstExpr testExpr,
@@ -83,6 +109,12 @@ public final class TypeGuardUtils {
             if (unaryExpr.getOp() == Swc4jAstUnaryOp.Bang) {
                 collect(compiler, unaryExpr.getArg(), !outcome, types);
             }
+        } else if (expr instanceof Swc4jAstIdent ident) {
+            collectAlias(compiler, ident, outcome, types);
+        } else if (expr instanceof Swc4jAstMemberExpr memberExpr) {
+            // The member is true or false in each type of the union, as in result.ok
+            addMemberTypes(compiler, memberExpr, literals -> literals.stream().anyMatch(
+                    value -> isTruthy(value) == outcome), types);
         } else if (expr instanceof Swc4jAstCallExpr callExpr) {
             MethodInfo.TypeGuard typeGuard = compiler.getCallExpressionProcessor().findTypeGuard(callExpr);
             if (typeGuard != null && typeGuard.index() < callExpr.getArgs().size()) {
@@ -100,6 +132,9 @@ public final class TypeGuardUtils {
                 if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
                     add(compiler, argExpr, select(compiler, type, unionType ->
                             isArray(compiler, unionType.type()) == outcome), types);
+                } else if (type != null && outcome && ArithmeticUtils.isUnknown(compiler, type)) {
+                    add(compiler, argExpr, new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_UTIL_LIST,
+                            GenericTypeInfo.ofArray(GenericTypeInfo.ElementType.OBJECT)), types);
                 }
             }
         } else if (expr instanceof Swc4jAstBinExpr binExpr) {
@@ -108,13 +143,29 @@ public final class TypeGuardUtils {
                     if (outcome == (binExpr.getOp() == Swc4jAstBinaryOp.LogicalAnd)) {
                         // Both operands have the outcome
                         collect(compiler, binExpr.getLeft(), outcome, types);
-                        var typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
-                        typeNarrowing.enterScope(types);
-                        try {
-                            collect(compiler, binExpr.getRight(), outcome, types);
-                        } finally {
-                            typeNarrowing.exitScope();
-                        }
+                        collectNext(compiler, types, nextTypes ->
+                                collect(compiler, binExpr.getRight(), outcome, nextTypes));
+                    } else {
+                        // The left operand has the outcome, or only the right one has it
+                        Map<List<Object>, TypeNarrowing.NarrowedType> leftTypes = new HashMap<>();
+                        collect(compiler, binExpr.getLeft(), outcome, leftTypes);
+                        Map<List<Object>, TypeNarrowing.NarrowedType> rightTypes = new HashMap<>();
+                        collect(compiler, binExpr.getLeft(), !outcome, rightTypes);
+                        collectNext(compiler, rightTypes, nextTypes ->
+                                collect(compiler, binExpr.getRight(), outcome, nextTypes));
+                        types.putAll(join(compiler, leftTypes, rightTypes));
+                    }
+                }
+                case In -> {
+                    String name = LiteralUtils.getConstant(
+                            compiler, binExpr.getLeft()) instanceof String text ? text : null;
+                    GenericTypeInfo.ElementType type = name == null ? null : getType(compiler, binExpr.getRight());
+                    if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
+                        add(compiler, binExpr.getRight(), select(compiler, type, unionType -> {
+                            boolean isPresent = compiler.getTypeResolver().hasMember(unionType, name);
+                            return outcome ? isPresent || ArithmeticUtils.isUnknown(compiler, unionType) : !isPresent
+                                    || compiler.getTypeResolver().getOptionalMembers(unionType).contains(name);
+                        }), types);
                     }
                 }
                 case EqEq, EqEqEq, NotEq, NotEqEq -> {
@@ -139,6 +190,39 @@ public final class TypeGuardUtils {
         }
     }
 
+    /**
+     * Collect the types of a condition that a constant holds, as in {@code const isText = typeof x === "string"}. They are
+     * only valid if nothing changes the variables of the condition.
+     */
+    private static void collectAlias(
+            ByteCodeCompiler compiler,
+            Swc4jAstIdent ident,
+            boolean outcome,
+            Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
+        String name = ident.getSym();
+        CompilationContext context = compiler.getMemory().getCompilationContext();
+        ISwc4jAstExpr constantExpr = context.getInferredType(name, null) == null
+                ? null : context.getVariableDetails(name).constantExpr();
+        if (constantExpr == null || AstUtils.stripParentheses(constantExpr) instanceof Swc4jAstIdent) {
+            return;
+        }
+        ISwc4jAst root = ident;
+        while (root.getParent() != null && !(root instanceof Swc4jAstFunction || root instanceof Swc4jAstClassMethod)) {
+            root = root.getParent();
+        }
+        ISwc4jAst function = root;
+        Map<List<Object>, TypeNarrowing.NarrowedType> aliasTypes = new HashMap<>();
+        try {
+            collect(compiler, constantExpr, outcome, aliasTypes);
+        } catch (Swc4jByteCodeCompilerException e) {
+            // A function that uses the constant does not have to know the variables of its condition
+            return;
+        }
+        aliasTypes.values().removeIf(type -> isAssigned(function, type.path())
+                || getDeclarationCount(function, type.path().get(0)) > 1);
+        types.putAll(aliasTypes);
+    }
+
     private static void collectEquality(
             ByteCodeCompiler compiler,
             ISwc4jAstExpr expr,
@@ -146,7 +230,7 @@ public final class TypeGuardUtils {
             boolean isEqual,
             Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
-        Object value = LiteralUtils.getConstant(otherExpr);
+        Object value = LiteralUtils.getConstant(compiler, otherExpr);
         if (value == null) {
             return;
         }
@@ -154,18 +238,49 @@ public final class TypeGuardUtils {
                 && value instanceof String name) {
             add(compiler, unaryExpr.getArg(),
                     narrowToTypeOf(compiler, getType(compiler, unaryExpr.getArg()), name, isEqual), types);
-        } else if (innerExpr instanceof Swc4jAstMemberExpr memberExpr) {
+            return;
+        }
+        Predicate<Set<?>> filter = literals ->
+                isEqual ? literals.contains(value) : literals.size() > 1 || !literals.contains(value);
+        GenericTypeInfo.ElementType type = getType(compiler, innerExpr);
+        if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
+            add(compiler, innerExpr, select(compiler, type, unionType -> {
+                Set<?> literals = unionType.genericTypeInfo() == null ? null : unionType.genericTypeInfo().getLiterals();
+                return literals != null ? filter.test(literals) : !isEqual || value instanceof GenericTypeInfo.EnumMember
+                        || isTypeOf(compiler, unionType, ObjectApiUtils.typeOf(value));
+            }), types);
+        }
+        if (innerExpr instanceof Swc4jAstMemberExpr memberExpr) {
             // The object is one of the types whose member can have the value
-            String memberName = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
-            GenericTypeInfo.ElementType type = memberName == null ? null : getType(compiler, memberExpr.getObj());
-            if (type != null && type.isKind(GenericTypeInfo.Kind.UNION)) {
-                add(compiler, memberExpr.getObj(), select(compiler, type, unionType -> {
-                    GenericTypeInfo.ElementType memberType = compiler.getTypeResolver().getMemberType(unionType, memberName);
-                    Set<?> literals = memberType == null || memberType.genericTypeInfo() == null
-                            ? null : memberType.genericTypeInfo().getLiterals();
-                    return literals == null || (isEqual ? literals.contains(value)
-                            : literals.size() > 1 || !literals.contains(value));
-                }), types);
+            addMemberTypes(compiler, memberExpr, filter, types);
+        }
+    }
+
+    /**
+     * Collect the types of a condition that is only evaluated if the types so far are known.
+     */
+    private static void collectNext(
+            ByteCodeCompiler compiler, Map<List<Object>, TypeNarrowing.NarrowedType> types, TypeCollector collector)
+            throws Swc4jByteCodeCompilerException {
+        TypeNarrowing typeNarrowing = compiler.getMemory().getCompilationContext().getTypeNarrowing();
+        typeNarrowing.enterScope(types);
+        try {
+            collector.collect(types);
+        } finally {
+            typeNarrowing.exitScope();
+        }
+    }
+
+    /**
+     * Collect the types of the case that no label of a switch statement has the value.
+     */
+    private static void collectNoLabel(
+            ByteCodeCompiler compiler, Swc4jAstSwitchStmt switchStmt, Map<List<Object>, TypeNarrowing.NarrowedType> types)
+            throws Swc4jByteCodeCompilerException {
+        for (Swc4jAstSwitchCase switchCase : switchStmt.getCases()) {
+            if (switchCase.getTest().isPresent()) {
+                collectNext(compiler, types, nextTypes -> collectEquality(
+                        compiler, switchStmt.getDiscriminant(), switchCase.getTest().get(), false, nextTypes));
             }
         }
     }
@@ -202,9 +317,14 @@ public final class TypeGuardUtils {
     private static void enter(
             ByteCodeCompiler compiler, ISwc4jAstExpr testExpr, boolean outcome, Predicate<List<String>> filter)
             throws Swc4jByteCodeCompilerException {
+        enter(compiler, types -> collect(compiler, testExpr, outcome, types), filter);
+    }
+
+    private static void enter(ByteCodeCompiler compiler, TypeCollector collector, Predicate<List<String>> filter)
+            throws Swc4jByteCodeCompilerException {
         Map<List<Object>, TypeNarrowing.NarrowedType> types = new HashMap<>();
         try {
-            collect(compiler, testExpr, outcome, types);
+            collector.collect(types);
         } catch (PendingTypeException e) {
             // The types are found as soon as the type of the function is known
         }
@@ -222,6 +342,14 @@ public final class TypeGuardUtils {
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static boolean enterAfter(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
+        if (stmt instanceof Swc4jAstSwitchStmt switchStmt) {
+            // The statements after the switch statement only run if no label has the value
+            boolean isLeft = ControlFlowUtils.isLeftByAllClauses(compiler, switchStmt);
+            if (isLeft) {
+                enter(compiler, types -> collectNoLabel(compiler, switchStmt, types), path -> isAssigned(stmt, path));
+            }
+            return isLeft;
+        }
         Boolean outcome = ControlFlowUtils.getOutcomeAfter(compiler, stmt);
         ISwc4jAstExpr testExpr = null;
         if (outcome != null) {
@@ -243,6 +371,41 @@ public final class TypeGuardUtils {
      */
     public static void enterBlock(ByteCodeCompiler compiler) {
         compiler.getMemory().getCompilationContext().getTypeNarrowing().enterScope(Map.of());
+    }
+
+    /**
+     * Start a clause of a switch statement, in which the value has one of the labels that lead to the clause. {@link #exit}
+     * ends it.
+     *
+     * @param compiler   the compiler
+     * @param switchStmt the switch statement
+     * @param index      the index of the clause
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static void enterClause(ByteCodeCompiler compiler, Swc4jAstSwitchStmt switchStmt, int index)
+            throws Swc4jByteCodeCompilerException {
+        List<Swc4jAstSwitchCase> cases = switchStmt.getCases();
+        int startIndex = index;
+        while (startIndex > 0 && !ControlFlowUtils.isLeft(compiler, cases.get(startIndex - 1).getCons())) {
+            // The clause before this one continues here
+            startIndex--;
+        }
+        List<Swc4jAstSwitchCase> activeCases = cases.subList(startIndex, index + 1);
+        enter(compiler, types -> {
+            Map<List<Object>, TypeNarrowing.NarrowedType> commonTypes = null;
+            for (Swc4jAstSwitchCase switchCase : activeCases) {
+                Map<List<Object>, TypeNarrowing.NarrowedType> caseTypes = new HashMap<>();
+                if (switchCase.getTest().isPresent()) {
+                    collectEquality(
+                            compiler, switchStmt.getDiscriminant(), switchCase.getTest().get(), true, caseTypes);
+                } else {
+                    collectNoLabel(compiler, switchStmt, caseTypes);
+                }
+                commonTypes = commonTypes == null ? caseTypes : join(compiler, commonTypes, caseTypes);
+            }
+            types.putAll(commonTypes);
+        }, path -> isAssigned(switchStmt.getDiscriminant(), path) || activeCases.subList(0, activeCases.size() - 1)
+                .stream().anyMatch(switchCase -> isAssigned(switchCase, path)));
     }
 
     /**
@@ -278,6 +441,14 @@ public final class TypeGuardUtils {
         if (!typeNarrowing.isEmpty()) {
             typeNarrowing.forget(path -> isAssigned(stmt, path));
         }
+    }
+
+    private static int getDeclarationCount(ISwc4jAst ast, String name) {
+        int count = ast instanceof Swc4jAstBindingIdent bindingIdent && name.equals(bindingIdent.getId().getSym()) ? 1 : 0;
+        for (ISwc4jAst child : ast.getChildNodes()) {
+            count += getDeclarationCount(child, name);
+        }
+        return count;
     }
 
     private static List<String> getPath(ISwc4jAst ast) {
@@ -352,6 +523,36 @@ public final class TypeGuardUtils {
                 : !(ast instanceof Swc4jAstUpdateExpr || ast instanceof Swc4jAstBlockStmt || ast instanceof Swc4jAstTryStmt);
     }
 
+    private static boolean isClass(ByteCodeCompiler compiler, String type) {
+        return TypeConversionUtils.isObjectDescriptor(type)
+                && !ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(type));
+    }
+
+    /**
+     * Do the labels of {@code switch (typeof x)} name all types of a union.
+     *
+     * @param compiler   the compiler
+     * @param switchStmt the switch statement
+     * @return true : yes, false : no, or the discriminant is something else
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static boolean isExhaustive(ByteCodeCompiler compiler, Swc4jAstSwitchStmt switchStmt)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType type =
+                AstUtils.stripParentheses(switchStmt.getDiscriminant()) instanceof Swc4jAstUnaryExpr unaryExpr
+                        && unaryExpr.getOp() == Swc4jAstUnaryOp.TypeOf ? getType(compiler, unaryExpr.getArg()) : null;
+        if (type == null || !type.isKind(GenericTypeInfo.Kind.UNION)) {
+            return false;
+        }
+        Set<Object> labels = new HashSet<>();
+        for (Swc4jAstSwitchCase switchCase : switchStmt.getCases()) {
+            labels.add(switchCase.getTest().isEmpty()
+                    ? null : LiteralUtils.getConstant(compiler, switchCase.getTest().get()));
+        }
+        return type.genericTypeInfo().getElementTypes().stream().allMatch(unionType -> labels.stream().anyMatch(
+                label -> label instanceof String name && isTypeOf(compiler, unionType, name)));
+    }
+
     private static boolean isTarget(ISwc4jAst target, List<String> path) {
         List<String> targetPath = getPath(target);
         return targetPath != null
@@ -359,10 +560,38 @@ public final class TypeGuardUtils {
                 : target.getChildNodes().stream().anyMatch(child -> isTarget(child, path));
     }
 
+    private static boolean isTruthy(Object value) {
+        return value instanceof Boolean bool ? bool : value instanceof String text ? !text.isEmpty()
+                : !(value instanceof BigDecimal number) || number.signum() != 0;
+    }
+
     private static boolean isTypeOf(ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, String name) {
         String result = TypeConversionUtils.getTypeOfResult(type.type());
         return name.equals(result != null ? result
                 : compiler.getFunctionTypeResolver().isFunctionType(type.type()) ? "function" : "object");
+    }
+
+    /**
+     * Get the types that the references have if one of two conditions is true.
+     */
+    private static Map<List<Object>, TypeNarrowing.NarrowedType> join(
+            ByteCodeCompiler compiler,
+            Map<List<Object>, TypeNarrowing.NarrowedType> types1,
+            Map<List<Object>, TypeNarrowing.NarrowedType> types2) {
+        Map<List<Object>, TypeNarrowing.NarrowedType> types = new HashMap<>();
+        types1.forEach((reference, narrowedType) -> {
+            TypeNarrowing.NarrowedType otherType = types2.get(reference);
+            if (otherType != null) {
+                Set<GenericTypeInfo.ElementType> unionTypes = new LinkedHashSet<>();
+                for (GenericTypeInfo.ElementType type : List.of(narrowedType.type(), otherType.type())) {
+                    unionTypes.addAll(type.isKind(GenericTypeInfo.Kind.UNION)
+                            ? type.genericTypeInfo().getElementTypes() : List.of(type));
+                }
+                types.put(reference, new TypeNarrowing.NarrowedType(
+                        toUnionType(compiler, List.copyOf(unionTypes)), narrowedType.path()));
+            }
+        });
+        return types;
     }
 
     private static GenericTypeInfo.ElementType narrowToClass(
@@ -382,6 +611,11 @@ public final class TypeGuardUtils {
         if (ClassHierarchyUtils.isAssignable(compiler, type.type(), targetDescriptor)) {
             return null;
         }
+        if (!isUnion && isClass(compiler, type.type()) && isClass(compiler, targetDescriptor)
+                && !ClassHierarchyUtils.isAssignable(compiler, targetDescriptor, type.type())) {
+            // No object is an instance of both classes
+            return null;
+        }
         GenericTypeInfo.ElementType selectedType = !isUnion ? null : select(compiler, type,
                 unionType -> ClassHierarchyUtils.isAssignable(compiler, unionType.getBoxedType(), targetDescriptor));
         return selectedType != null && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(selectedType.type())
@@ -394,10 +628,12 @@ public final class TypeGuardUtils {
         if (type == null || TypeConversionUtils.isPrimitiveType(type.type())) {
             return null;
         }
-        if (type.isKind(GenericTypeInfo.Kind.UNION)) {
+        boolean isUnion = type.isKind(GenericTypeInfo.Kind.UNION);
+        if (isUnion && (!isEqual || type.genericTypeInfo().getElementTypes().stream()
+                .anyMatch(unionType -> isTypeOf(compiler, unionType, name)))) {
             return select(compiler, type, unionType -> isTypeOf(compiler, unionType, name) == isEqual);
         }
-        if (!isEqual || !ConstantJavaType.LJAVA_LANG_OBJECT.equals(type.type())) {
+        if (!isEqual || !isUnion && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(type.type())) {
             return null;
         }
         String targetType = switch (name) {
@@ -415,9 +651,11 @@ public final class TypeGuardUtils {
             Predicate<GenericTypeInfo.ElementType> filter) {
         List<GenericTypeInfo.ElementType> unionTypes = type.genericTypeInfo().getElementTypes();
         List<GenericTypeInfo.ElementType> types = unionTypes.stream().filter(filter).toList();
-        if (types.isEmpty() || types.size() == unionTypes.size()) {
-            return null;
-        }
+        return types.isEmpty() || types.size() == unionTypes.size() ? null : toUnionType(compiler, types);
+    }
+
+    private static GenericTypeInfo.ElementType toUnionType(
+            ByteCodeCompiler compiler, List<GenericTypeInfo.ElementType> types) {
         GenericTypeInfo.ElementType commonType = types.get(0);
         for (GenericTypeInfo.ElementType otherType : types) {
             commonType = compiler.getTypeResolver().getCommonType(commonType, otherType);
@@ -425,5 +663,10 @@ public final class TypeGuardUtils {
         return types.size() == 1
                 ? new GenericTypeInfo.ElementType(commonType.getBoxedType(), commonType.genericTypeInfo())
                 : new GenericTypeInfo.ElementType(commonType.getBoxedType(), GenericTypeInfo.ofUnion(types, () -> types));
+    }
+
+    @FunctionalInterface
+    private interface TypeCollector {
+        void collect(Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException;
     }
 }

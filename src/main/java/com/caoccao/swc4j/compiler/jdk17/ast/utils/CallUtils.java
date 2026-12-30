@@ -16,13 +16,22 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstTsTypeOperatorOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsAsExpr;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeOperator;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParamInstantiation;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -32,6 +41,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.JavaGenericsUtils;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.memory.CapturedVariable;
@@ -41,11 +51,15 @@ import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.lang.reflect.TypeVariable;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
  * Generates the calls of methods, functions and constructors.
@@ -111,6 +125,42 @@ public final class CallUtils {
     }
 
     /**
+     * Generate a call whose last argument can be undefined, so that the overload without the parameter calculates the
+     * default value.
+     */
+    private static void generateAlternativeCalls(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAst ast,
+            List<Argument> args,
+            MemberResolver.ResolvedMethod method,
+            Map<Object, GenericTypeInfo.ElementType> typeArguments) throws Swc4jByteCodeCompilerException {
+        MethodInfo methodInfo = method.methodInfo();
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        int lastIndex = paramTypes.size() - 1;
+        for (int i = 0; i <= lastIndex; i++) {
+            GenericTypeInfo.ElementType paramType = new GenericTypeInfo.ElementType(
+                    i == lastIndex ? TypeConversionUtils.getWrapperType(paramTypes.get(i)) : paramTypes.get(i),
+                    methodInfo.signature().getParameterTypeInfo(i));
+            generateArgument(compiler, code, classWriter, args.get(i).expr(), paramType,
+                    paramType.substitute(typeArguments));
+        }
+        code.dup();
+        List<Integer> presentBranches = List.of(code.getCurrentOffset());
+        code.ifnonnull(0);
+        code.pop();
+        generateInvocation(compiler, code, classWriter, ast, new MemberResolver.ResolvedMethod(
+                method.owner(), getOverloadWithoutLastParameter(methodInfo), method.isInterface()));
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, presentBranches);
+        ValueConversionUtils.convert(compiler, code, classWriter, args.get(lastIndex).expr(),
+                TypeConversionUtils.getWrapperType(paramTypes.get(lastIndex)), paramTypes.get(lastIndex));
+        generateInvocation(compiler, code, classWriter, ast, method);
+        CodeGeneratorUtils.patchBranches(code, endBranches);
+    }
+
+    /**
      * Generate an argument.
      *
      * @param compiler     the compiler
@@ -134,6 +184,9 @@ public final class CallUtils {
         } else {
             // The class file has an object where the source code has the type argument
             compiler.getExpressionProcessor().generateElement(code, classWriter, expr, declaredType);
+            // The constraint of a type parameter can be an interface that the class of the argument does not declare
+            ValueConversionUtils.convert(
+                    compiler, code, classWriter, expr, declaredType.getBoxedType(), paramType.type());
         }
     }
 
@@ -175,14 +228,34 @@ public final class CallUtils {
                 fixedCount--;
             }
         }
-        int defaultMask = 0;
+        int[] defaultMasks = new int[DefaultMaskUtils.getMaskCount(paramTypes.size())];
+        boolean isMasked = false;
+        Set<Integer> nullableArgs = new HashSet<>();
+        for (int i = 0; i < fixedCount; i++) {
+            if (methodInfo.hasMaskedOverload() && isUndefinedPossible(methodInfo, args, i)) {
+                nullableArgs.add(i);
+            }
+        }
+        // Whether a variable is undefined is only known at runtime
+        int[] maskSlots = nullableArgs.isEmpty() ? null : new int[defaultMasks.length];
+        for (int i = 0; maskSlots != null && i < maskSlots.length; i++) {
+            maskSlots[i] = compiler.getMemory().getCompilationContext().getLocalVariableTable()
+                    .allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+            code.iconst(0);
+            code.istore(maskSlots[i]);
+        }
         for (int i = 0; i < fixedCount; i++) {
             GenericTypeInfo.ElementType paramType =
                     new GenericTypeInfo.ElementType(paramTypes.get(i), methodInfo.signature().getParameterTypeInfo(i));
             if (Argument.TYPE_UNDEFINED.equals(args.get(i).type())
                     && methodInfo.signature().defaultParameters().contains(i)) {
-                defaultMask |= 1 << i;
+                defaultMasks[i / DefaultMaskUtils.MASK_SIZE] |= DefaultMaskUtils.getBit(i);
+                isMasked = true;
                 CodeGeneratorUtils.loadDefaultValue(code, paramType.type());
+            } else if (nullableArgs.contains(i)) {
+                generateNullableArgument(compiler, code, classWriter, args.get(i).expr(), paramType,
+                        paramType.substitute(typeArguments), maskSlots, i);
+                isMasked = true;
             } else {
                 generateArgument(compiler, code, classWriter, args.get(i).expr(), paramType,
                         paramType.substitute(typeArguments));
@@ -197,9 +270,12 @@ public final class CallUtils {
             generateVarArgs(compiler, code, classWriter, args.subList(fixedCount, args.size()), componentType,
                     componentType.substitute(typeArguments));
         }
-        return defaultMask == 0 ? method : new MemberResolver.ResolvedMethod(method.owner(),
-                generateDefaultMask(code, classWriter, methodInfo, isSuperCall
-                        ? defaultMask | MethodGenerationUtils.MASK_SUPER : defaultMask), method.isInterface());
+        if (!isMasked) {
+            return method;
+        }
+        defaultMasks[0] |= isSuperCall ? DefaultMaskUtils.MASK_SUPER : 0;
+        return new MemberResolver.ResolvedMethod(method.owner(), generateDefaultMasks(
+                code, classWriter, methodInfo, defaultMasks, maskSlots), method.isInterface());
     }
 
     /**
@@ -222,12 +298,26 @@ public final class CallUtils {
             List<Argument> args,
             MemberResolver.ResolvedMethod method,
             Map<Object, GenericTypeInfo.ElementType> typeArguments) throws Swc4jByteCodeCompilerException {
-        MemberResolver.ResolvedMethod invokedMethod =
-                generateArguments(compiler, code, classWriter, args, method, typeArguments, false);
-        if (ConstantJavaMethod.METHOD_INIT.equals(method.methodInfo().methodName())) {
-            invokedMethod = generateCapturedArguments(compiler, code, classWriter, invokedMethod);
+        MemberResolver.ResolvedMethod fullMethod = getFullMethod(compiler, method);
+        if (fullMethod != method && IntStream.range(0, args.size()).anyMatch(
+                i -> isUndefinedPossible(fullMethod.methodInfo(), args, i))) {
+            method = fullMethod;
         }
-        generateInvocation(compiler, code, classWriter, ast, invokedMethod);
+        int lastIndex = ScoreUtils.parseParameterDescriptors(method.methodInfo().descriptor()).size() - 1;
+        JavaTypeInfo typeInfo =
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
+        if (!method.methodInfo().hasMaskedOverload() && args.size() == lastIndex + 1
+                && isUndefinedPossible(method.methodInfo(), args, lastIndex)
+                && (typeInfo == null || typeInfo.getCapturedVariables().isEmpty())) {
+            generateAlternativeCalls(compiler, code, classWriter, ast, args, method, typeArguments);
+        } else {
+            MemberResolver.ResolvedMethod invokedMethod =
+                    generateArguments(compiler, code, classWriter, args, method, typeArguments, false);
+            if (ConstantJavaMethod.METHOD_INIT.equals(method.methodInfo().methodName())) {
+                invokedMethod = generateCapturedArguments(compiler, code, classWriter, invokedMethod);
+            }
+            generateInvocation(compiler, code, classWriter, ast, invokedMethod);
+        }
         GenericTypeInfo.ElementType returnType = method.methodInfo().getReturnElementType();
         GenericTypeInfo.ElementType declaredType = returnType.substitute(typeArguments);
         if (!declaredType.type().equals(returnType.type()) && !ConstantJavaType.ABBR_VOID.equals(declaredType.type())) {
@@ -257,16 +347,33 @@ public final class CallUtils {
                 methodInfo.access()), false);
     }
 
-    private static MethodInfo generateDefaultMask(
-            CodeBuilder code, ClassWriter classWriter, MethodInfo methodInfo, int defaultMask) {
-        CodeGeneratorUtils.loadInt(code, classWriter, defaultMask);
+    /**
+     * Load the masks of the undefined arguments, which follow the arguments of a call.
+     *
+     * @param code         the code
+     * @param classWriter  the class writer
+     * @param methodInfo   the method
+     * @param defaultMasks the bits that are known at compile time
+     * @param maskSlots    the slots of the masks with the other bits, or null
+     * @return the overload to call
+     */
+    static MethodInfo generateDefaultMasks(
+            CodeBuilder code, ClassWriter classWriter, MethodInfo methodInfo, int[] defaultMasks, int[] maskSlots) {
+        for (int i = 0; i < defaultMasks.length; i++) {
+            CodeGeneratorUtils.loadInt(code, classWriter, defaultMasks[i]);
+            if (maskSlots != null) {
+                code.iload(maskSlots[i]);
+                code.ior();
+            }
+        }
         boolean isConstructor = ConstantJavaMethod.METHOD_INIT.equals(methodInfo.methodName());
         if (isConstructor) {
             code.aconst_null();
         }
         int end = methodInfo.descriptor().indexOf(')');
-        return new MethodInfo(MethodGenerationUtils.getMaskedName(methodInfo.methodName()),
-                methodInfo.descriptor().substring(0, end) + MethodGenerationUtils.getMaskedParameters(isConstructor)
+        return new MethodInfo(DefaultMaskUtils.getMaskedName(methodInfo.methodName()),
+                methodInfo.descriptor().substring(0, end) + DefaultMaskUtils.getMaskedParameters(isConstructor,
+                        ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).size())
                         + methodInfo.descriptor().substring(end),
                 methodInfo.returnType(), methodInfo.isStatic(), false, false, methodInfo.access());
     }
@@ -327,6 +434,51 @@ public final class CallUtils {
         }
     }
 
+    /**
+     * Remember in the masks that an argument is undefined.
+     *
+     * @param code        the code
+     * @param classWriter the class writer
+     * @param maskSlots   the slots of the masks
+     * @param index       the index of the parameter
+     */
+    static void generateMaskBit(CodeBuilder code, ClassWriter classWriter, int[] maskSlots, int index) {
+        int maskSlot = maskSlots[index / DefaultMaskUtils.MASK_SIZE];
+        code.iload(maskSlot);
+        CodeGeneratorUtils.loadInt(code, classWriter, DefaultMaskUtils.getBit(index));
+        code.ior();
+        code.istore(maskSlot);
+    }
+
+    /**
+     * Generate an argument that is only known at runtime to be undefined. The mask gets the bit of the parameter then, so
+     * that the method uses the default value.
+     */
+    private static void generateNullableArgument(
+            ByteCodeCompiler compiler,
+            CodeBuilder code,
+            ClassWriter classWriter,
+            ISwc4jAstExpr expr,
+            GenericTypeInfo.ElementType paramType,
+            GenericTypeInfo.ElementType declaredType,
+            int[] maskSlots,
+            int index) throws Swc4jByteCodeCompilerException {
+        String type = paramType.getBoxedType();
+        generateArgument(compiler, code, classWriter, expr,
+                new GenericTypeInfo.ElementType(type, paramType.genericTypeInfo()),
+                new GenericTypeInfo.ElementType(declaredType.getBoxedType(), declaredType.genericTypeInfo()));
+        code.dup();
+        List<Integer> presentBranches = List.of(code.getCurrentOffset());
+        code.ifnonnull(0);
+        code.pop();
+        generateMaskBit(code, classWriter, maskSlots, index);
+        CodeGeneratorUtils.loadDefaultValue(code, paramType.type());
+        List<Integer> endBranches = CodeGeneratorUtils.generateGoto(code);
+        CodeGeneratorUtils.patchBranches(code, presentBranches);
+        ValueConversionUtils.convert(compiler, code, classWriter, expr, type, paramType.type());
+        CodeGeneratorUtils.patchBranches(code, endBranches);
+    }
+
     private static void generateVarArgs(
             ByteCodeCompiler compiler,
             CodeBuilder code,
@@ -351,6 +503,29 @@ public final class CallUtils {
         String errorPackage = "com/caoccao/swc4j/exceptions/Js";
         return internalName.startsWith(errorPackage)
                 ? internalName.substring(errorPackage.length()) : internalName.replace('/', '.');
+    }
+
+    /**
+     * Get the method that an overload for omitted arguments stands for.
+     *
+     * @param compiler the compiler
+     * @param method   the method that the arguments select
+     * @return the method with all parameters
+     */
+    public static MemberResolver.ResolvedMethod getFullMethod(
+            ByteCodeCompiler compiler, MemberResolver.ResolvedMethod method) {
+        MethodInfo methodInfo = method.methodInfo();
+        if (!methodInfo.isDefaultOverload()) {
+            return method;
+        }
+        for (MemberResolver.ResolvedMethod fullMethod : compiler.getMemberResolver()
+                .getMethodsByJvmName(method.owner(), methodInfo.methodName())) {
+            MethodInfo fullMethodInfo = fullMethod.methodInfo();
+            if (fullMethodInfo.descriptor().equals(methodInfo.signature().fullDescriptor())) {
+                return new MemberResolver.ResolvedMethod(method.owner(), fullMethodInfo, method.isInterface());
+            }
+        }
+        return method;
     }
 
     /**
@@ -393,6 +568,19 @@ public final class CallUtils {
     }
 
     /**
+     * Get the overload that calculates the default value of the last parameter.
+     *
+     * @param methodInfo the method with all parameters
+     * @return the overload
+     */
+    static MethodInfo getOverloadWithoutLastParameter(MethodInfo methodInfo) {
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        return new MethodInfo(methodInfo.methodName(),
+                "(" + String.join("", paramTypes.subList(0, paramTypes.size() - 1)) + ")" + methodInfo.returnType(),
+                methodInfo.returnType(), methodInfo.isStatic(), false, false, methodInfo.access());
+    }
+
+    /**
      * Get the type of the result of a call.
      *
      * @param method        the method
@@ -427,7 +615,7 @@ public final class CallUtils {
             List<Argument> args) throws Swc4jByteCodeCompilerException {
         Map<Object, GenericTypeInfo.ElementType> typeArguments = new HashMap<>(receiverType == null
                 ? Map.of() : compiler.getMemberResolver().getTypeArguments(receiverType, method.owner()));
-        List<Swc4jAstTsTypeParam> typeParams = method.methodInfo().signature().typeParams();
+        List<?> typeParams = method.methodInfo().signature().typeParams();
         if (typeArgs.isPresent()) {
             List<ISwc4jAstTsType> types = typeArgs.get().getParams();
             for (int i = 0; i < Math.min(typeParams.size(), types.size()); i++) {
@@ -437,6 +625,11 @@ public final class CallUtils {
             }
         } else if (!typeParams.isEmpty()) {
             typeArguments.putAll(inferTypeArguments(compiler, typeParams, method.methodInfo(), args, typeArguments));
+        }
+        for (Object typeParam : typeParams) {
+            if (typeParam instanceof TypeVariable<?> typeVariable) {
+                typeArguments.putIfAbsent(typeVariable, JavaGenericsUtils.getBound(typeVariable));
+            }
         }
         return typeArguments;
     }
@@ -500,6 +693,30 @@ public final class CallUtils {
     }
 
     /**
+     * Infer the type of an argument. The type of a constant is its value, which can be the name of a member.
+     */
+    private static GenericTypeInfo.ElementType inferLiteralType(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(expr);
+        if (LiteralUtils.getConstant(compiler, expr) instanceof String name) {
+            return type.withTypeInfo(GenericTypeInfo.ofLiterals(Set.of(name)));
+        }
+        Set<Object> names = new HashSet<>();
+        if (AstUtils.stripParentheses(expr) instanceof Swc4jAstArrayLit arrayLit) {
+            for (Optional<Swc4jAstExprOrSpread> elem : arrayLit.getElems()) {
+                Object name = elem.isEmpty() || elem.get().getSpread().isPresent()
+                        ? null : LiteralUtils.getConstant(compiler, elem.get().getExpr());
+                if (!(name instanceof String)) {
+                    return type;
+                }
+                names.add(name);
+            }
+        }
+        return names.isEmpty() ? type : type.withTypeInfo(GenericTypeInfo.ofArray(new GenericTypeInfo.ElementType(
+                ConstantJavaType.LJAVA_LANG_STRING, GenericTypeInfo.ofLiterals(names))));
+    }
+
+    /**
      * Infer type arguments from the arguments of a call. The type of an integer is not used, because the type parameter
      * can stand for a number with a fraction.
      *
@@ -512,7 +729,7 @@ public final class CallUtils {
      */
     public static Map<Object, GenericTypeInfo.ElementType> inferTypeArguments(
             ByteCodeCompiler compiler,
-            List<Swc4jAstTsTypeParam> typeParams,
+            List<?> typeParams,
             MethodInfo methodInfo,
             List<Argument> args,
             Map<Object, GenericTypeInfo.ElementType> typeArguments) {
@@ -540,12 +757,17 @@ public final class CallUtils {
                         knownTypes.putAll(result);
                         GenericTypeInfo.ElementType returnType = compiler.getArrowExpressionProcessor()
                                 .inferReturnType(arg.expr(), paramType.substitute(knownTypes));
-                        if (returnType != null && paramTypeInfo.getReturnType() != null) {
-                            unify(compiler, typeParams, paramTypeInfo.getReturnType(), returnType, result, true);
+                        if (returnType == null) {
+                            returnType = compiler.getFunctionTypeResolver().getFunctionTypeInfo(
+                                    compiler.getTypeResolver().inferElementType(arg.expr())).getReturnType();
+                        }
+                        GenericTypeInfo functionTypeInfo =
+                                compiler.getFunctionTypeResolver().getFunctionTypeInfo(paramType);
+                        if (functionTypeInfo != null) {
+                            unify(compiler, typeParams, functionTypeInfo.getReturnType(), returnType, result, true);
                         }
                     } else {
-                        unify(compiler, typeParams, paramType,
-                                compiler.getTypeResolver().inferElementType(arg.expr()), result, true);
+                        unify(compiler, typeParams, paramType, inferLiteralType(compiler, arg.expr()), result, true);
                     }
                 } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
                     // The error is reported when the argument is generated
@@ -555,9 +777,42 @@ public final class CallUtils {
         return result;
     }
 
+    /**
+     * Is a type parameter the name of a member, as in {@code K extends keyof T}.
+     */
+    private static boolean isNameOfMember(Object variable) {
+        return variable instanceof Swc4jAstTsTypeParam typeParam && typeParam.getConstraint().isPresent()
+                && typeParam.getConstraint().get() instanceof Swc4jAstTsTypeOperator typeOperator
+                && typeOperator.getOp() == Swc4jAstTsTypeOperatorOp.KeyOf;
+    }
+
+    /**
+     * Can the value of an argument be undefined.
+     */
+    private static boolean isNullable(Argument arg) {
+        if (arg.isNull() || arg.expr() == null || TypeConversionUtils.isPrimitiveType(arg.type())
+                || Argument.TYPE_FUNCTION.equals(arg.type()) || Argument.TYPE_UNDEFINED.equals(arg.type())) {
+            return false;
+        }
+        ISwc4jAstExpr expr = AstUtils.stripParentheses(arg.expr());
+        return expr instanceof Swc4jAstIdent || expr instanceof Swc4jAstMemberExpr || expr instanceof Swc4jAstCallExpr
+                || expr instanceof Swc4jAstOptChainExpr || expr instanceof Swc4jAstCondExpr
+                || expr instanceof Swc4jAstBinExpr || expr instanceof Swc4jAstTsAsExpr;
+    }
+
+    /**
+     * Can an argument be undefined at runtime although its parameter has a default value for this case.
+     */
+    private static boolean isUndefinedPossible(MethodInfo methodInfo, List<Argument> args, int index) {
+        MethodInfo.Signature signature = methodInfo.signature();
+        return index >= 0 && signature.defaultParameters().contains(index) && isNullable(args.get(index))
+                && (!signature.nullableDefaults().contains(index) || TypeConversionUtils.isPrimitiveType(
+                ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(index)));
+    }
+
     private static void unify(
             ByteCodeCompiler compiler,
-            List<Swc4jAstTsTypeParam> typeParams,
+            List<?> typeParams,
             GenericTypeInfo.ElementType paramType,
             GenericTypeInfo.ElementType type,
             Map<Object, GenericTypeInfo.ElementType> result,
@@ -569,16 +824,22 @@ public final class CallUtils {
         Object variable = paramTypeInfo.getVariable();
         if (variable != null) {
             String primitiveType = TypeConversionUtils.getPrimitiveType(type.type());
+            // Java has no numbers without a type
             boolean isInteger = TypeConversionUtils.isNumericPrimitive(primitiveType)
-                    && !ArithmeticUtils.isFloatingPoint(primitiveType);
+                    && !ArithmeticUtils.isFloatingPoint(primitiveType) && !(variable instanceof TypeVariable<?>);
             if (typeParams.stream().anyMatch(typeParam -> typeParam == variable) && !(isValue && isInteger)
-                    && !ArithmeticUtils.isErased(compiler, type.type())) {
-                result.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(), type.withoutLiterals()),
+                    && !ArithmeticUtils.isUnknown(compiler, type)) {
+                result.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(),
+                                isNameOfMember(variable) ? type.genericTypeInfo() : type.withoutLiterals()),
                         (type1, type2) -> compiler.getTypeResolver().getCommonType(type1, type2));
             }
             return;
         }
-        GenericTypeInfo typeInfo = type.genericTypeInfo();
+        if (paramTypeInfo.getKind() == GenericTypeInfo.Kind.CLASS) {
+            unifyClass(compiler, typeParams, paramType, type, result);
+            return;
+        }
+        GenericTypeInfo typeInfo = compiler.getMemberResolver().getCollectionTypeInfo(type);
         if (typeInfo == null) {
             if (paramTypeInfo.isArray() && TypeConversionUtils.isArrayDescriptor(type.type())) {
                 unify(compiler, typeParams, paramTypeInfo.getElementType(), new GenericTypeInfo.ElementType(
@@ -589,14 +850,39 @@ public final class CallUtils {
         boolean isContainer = paramTypeInfo.isArray() && typeInfo.isArray() || paramTypeInfo.isRecord() && typeInfo.isRecord();
         if (isContainer && paramTypeInfo.getElementType() != null && typeInfo.getElementType() != null) {
             unify(compiler, typeParams, paramTypeInfo.getElementType(), typeInfo.getElementType(), result, false);
-        } else if (paramTypeInfo.getKind() == GenericTypeInfo.Kind.CLASS && typeInfo.getKind() == GenericTypeInfo.Kind.CLASS) {
-            for (int i = 0; i < Math.min(
-                    paramTypeInfo.getElementTypes().size(), typeInfo.getElementTypes().size()); i++) {
-                unify(compiler, typeParams, paramTypeInfo.getElementTypes().get(i),
-                        typeInfo.getElementTypes().get(i), result, false);
-            }
         } else if (paramTypeInfo.getReturnType() != null && typeInfo.getReturnType() != null) {
             unify(compiler, typeParams, paramTypeInfo.getReturnType(), typeInfo.getReturnType(), result, true);
+        }
+    }
+
+    /**
+     * Infer type arguments from an argument for a parameter of a class with type arguments.
+     */
+    private static void unifyClass(
+            ByteCodeCompiler compiler,
+            List<?> typeParams,
+            GenericTypeInfo.ElementType paramType,
+            GenericTypeInfo.ElementType type,
+            Map<Object, GenericTypeInfo.ElementType> result) {
+        List<GenericTypeInfo.ElementType> paramTypeArguments = paramType.genericTypeInfo().getElementTypes();
+        GenericTypeInfo typeInfo = type.genericTypeInfo();
+        List<GenericTypeInfo.ElementType> typeArguments = List.of();
+        if (typeInfo != null && typeInfo.isRecord() && paramTypeArguments.size() == 2) {
+            typeArguments = List.of(
+                    new GenericTypeInfo.ElementType(typeInfo.getKeyType(), null), typeInfo.getElementType());
+        } else if (typeInfo != null && typeInfo.isArray() && typeInfo.getElementType() != null
+                && paramTypeArguments.size() == 1) {
+            typeArguments = List.of(typeInfo.getElementType());
+        } else if (TypeConversionUtils.isObjectDescriptor(type.type())
+                && TypeConversionUtils.isObjectDescriptor(paramType.type())) {
+            // The argument can be an instance of a subclass
+            String owner = TypeConversionUtils.descriptorToInternalName(paramType.type());
+            Map<Object, GenericTypeInfo.ElementType> types = compiler.getMemberResolver().getTypeArguments(type, owner);
+            typeArguments = compiler.getMemberResolver().getTypeParameters(owner).stream()
+                    .map(typeParam -> types.getOrDefault(typeParam, GenericTypeInfo.ElementType.OBJECT)).toList();
+        }
+        for (int i = 0; i < Math.min(paramTypeArguments.size(), typeArguments.size()); i++) {
+            unify(compiler, typeParams, paramTypeArguments.get(i), typeArguments.get(i), result, false);
         }
     }
 }

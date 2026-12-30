@@ -36,10 +36,6 @@ public class ByteArrayClassLoader extends ClassLoader {
      * Cache of loaded classes.
      */
     protected final Map<String, Class<?>> classMap;
-    /**
-     * Lock for thread-safe class loading.
-     */
-    protected final Object lock = new Object();
 
     /**
      * Constructs a new bytecode class loader.
@@ -50,8 +46,6 @@ public class ByteArrayClassLoader extends ClassLoader {
     public ByteArrayClassLoader(Map<String, byte[]> byteCodeMap, ClassLoader parent) {
         super(parent);
         this.byteCodeMap = new HashMap<>(byteCodeMap);
-        // A concurrent map, so that a class defined by one thread is visible to the next reader
-        // without holding the lock
         classMap = new ConcurrentHashMap<>();
     }
 
@@ -64,12 +58,9 @@ public class ByteArrayClassLoader extends ClassLoader {
      */
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
-        Class<?> cached = classMap.get(name);
-        if (cached != null) {
-            return cached;
-        }
-        synchronized (lock) {
-            cached = classMap.get(name);
+        // The JVM holds the same lock when it loads a class, so two threads cannot wait for each other
+        synchronized (getClassLoadingLock(name)) {
+            Class<?> cached = classMap.get(name);
             if (cached != null) {
                 return cached;
             }
@@ -83,18 +74,36 @@ public class ByteArrayClassLoader extends ClassLoader {
     }
 
     /**
-     * Gets a class by name.
+     * Gets a class by name. A generated class takes precedence over one of the same name on the parent classpath.
      *
      * @param name the fully qualified class name
      * @return the loaded class
      * @throws ClassNotFoundException if the class cannot be found
      */
     public Class<?> getClass(String name) throws ClassNotFoundException {
-        if (byteCodeMap.containsKey(name) || classMap.containsKey(name)) {
-            // A generated class takes precedence over one of the same name on the parent classpath
-            return findClass(name);
-        }
-        // Everything else goes through the normal parent delegation
         return loadClass(name);
+    }
+
+    /**
+     * Loads a class. The JVM calls this method if a generated class refers to another class, so the generated classes
+     * refer to each other even if the parent class loader has a class of the same name.
+     *
+     * @param name    the fully qualified class name
+     * @param resolve true to link the class
+     * @return the loaded class
+     * @throws ClassNotFoundException if the class cannot be found
+     */
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (!byteCodeMap.containsKey(name)) {
+            return super.loadClass(name, resolve);
+        }
+        synchronized (getClassLoadingLock(name)) {
+            Class<?> clazz = findClass(name);
+            if (resolve) {
+                resolveClass(clazz);
+            }
+            return clazz;
+        }
     }
 }

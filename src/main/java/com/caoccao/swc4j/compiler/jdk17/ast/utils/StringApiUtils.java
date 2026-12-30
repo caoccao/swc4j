@@ -103,6 +103,17 @@ public final class StringApiUtils {
         return index >= 0 && index < str.length() ? String.valueOf(str.charAt(index)) : null;
     }
 
+    /**
+     * JavaScript's String.codePointAt.
+     *
+     * @param str   the string
+     * @param index the index of the first character
+     * @return the code point, or null outside of the string
+     */
+    public static Integer codePointAt(String str, int index) {
+        return index < 0 || index >= str.length() ? null : (Integer) str.codePointAt(index);
+    }
+
     private static void collectOperands(ByteCodeCompiler compiler, ISwc4jAstExpr expr, List<ISwc4jAstExpr> operands)
             throws Swc4jByteCodeCompilerException {
         if (expr instanceof Swc4jAstBinExpr binExpr && binExpr.getOp() == Swc4jAstBinaryOp.Add
@@ -694,6 +705,16 @@ public final class StringApiUtils {
 
     private static int toPosition(int position, String str) {
         return Math.max(0, Math.min(position, str.length()));
+    }
+
+    /**
+     * Convert the separator of split() to a string.
+     *
+     * @param value the separator
+     * @return the string, or null if the separator is undefined
+     */
+    public static String toSeparator(Object value) {
+        return value == null ? null : ObjectApiUtils.toText(value);
     }
 
     /**

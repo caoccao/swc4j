@@ -40,7 +40,9 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.VariableUtils;
 import com.caoccao.swc4j.compiler.memory.CompilationContext;
@@ -186,15 +188,21 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         for (int i = 0; i < cases.size(); i++) {
             patch(code, jumps.get(i));
             if (code.isReachable()) {
-                compiler.getStatementProcessor().generateStatements(
-                        code, classWriter, cases.get(i).getCons(), returnTypeInfo);
+                TypeGuardUtils.enterClause(compiler, switchStmt, i);
+                try {
+                    compiler.getStatementProcessor().generateStatements(
+                            code, classWriter, cases.get(i).getCons(), returnTypeInfo);
+                } finally {
+                    TypeGuardUtils.exit(compiler);
+                }
             }
         }
         localVariableTable.exitScope();
         context.popBreakLabel();
         boolean isEndReachable = code.isReachable() || !breakLabel.getPatchPositions().isEmpty();
         patch(code, jumps.get(cases.size()));
-        if (!isEndReachable && defaultIndex < 0 && code.isReachable() && isExhaustive(discriminant, type, labels)) {
+        if (!isEndReachable && defaultIndex < 0 && code.isReachable() && (isExhaustive(discriminant, type, labels)
+                || TypeGuardUtils.isExhaustive(compiler, switchStmt))) {
             // All values have a clause that leaves the function, so only a wrong value can get here
             generateUnexpectedValue(code, classWriter);
         }
@@ -412,6 +420,14 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             return NULL_LABEL;
         }
         EnumMember enumMember = getEnumMember(expr);
+        Object constant = enumMember != null ? null : LiteralUtils.getConstant(compiler, expr);
+        if (constant instanceof BigDecimal number && TypeConversionUtils.isNumericPrimitive(type)) {
+            return getNumericLabel(number, type);
+        }
+        if (constant instanceof String && ConstantJavaType.LJAVA_LANG_STRING.equals(type)) {
+            // The name of a constant stands for its value
+            return constant;
+        }
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(type)) {
             if (expr instanceof Swc4jAstStr str) {
                 return str.getValue();
@@ -457,10 +473,12 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         JavaTypeInfo typeInfo = !TypeConversionUtils.isObjectDescriptor(type) ? null
                 : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
                 TypeConversionUtils.descriptorToInternalName(type));
-        if (typeInfo != null && typeInfo.isEnum()) {
-            return labels.size() == typeInfo.getEnumValues().size();
-        }
         Set<?> literals = discriminant.genericTypeInfo() == null ? null : discriminant.genericTypeInfo().getLiterals();
+        if (typeInfo != null && typeInfo.isEnum()) {
+            return labels.size() == typeInfo.getEnumValues().size() || literals != null && literals.stream().allMatch(
+                    literal -> literal instanceof GenericTypeInfo.EnumMember enumMember
+                            && labels.containsKey(typeInfo.getEnumMemberOrdinal(enumMember.name())));
+        }
         return literals != null && !literals.isEmpty() && literals.stream().allMatch(literal -> labels.containsKey(
                 literal instanceof BigDecimal number ? getNumericLabel(number, type) : literal));
     }

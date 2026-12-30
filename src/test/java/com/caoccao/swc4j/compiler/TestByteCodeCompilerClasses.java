@@ -1753,7 +1753,7 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
         Assertions.assertThat(clazz.getMethod("f", int.class).invoke(null, 1)).isEqualTo(112L);
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class).invoke(null, 1, 2)).isEqualTo(123L);
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class, long.class).invoke(null, 1, 2, 9L)).isEqualTo(129L);
-        assertNotCompilable(jdkVersion, "export function f(x: int = 1, y: int): int { return y }");
+        assertNotCompilable(jdkVersion, "export function f(x?: int, y: int): int { return y }");
     }
 
     @ParameterizedTest

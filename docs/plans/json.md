@@ -287,6 +287,8 @@ Serializes a Java object tree to a JSON string.
 | `LinkedHashMap` | `{ "key": value, ... }` |
 | `ArrayList` | `[ value, ... ]` |
 | `BigInteger` | integer literal |
+| Instance of a class or an interface | the result of its method `toJSON()`, or `{ "field": value, ... }` with its public fields |
+| Function | omitted in an object, `null` in a list |
 | Any other object | `{}` (empty object fallback) |
 
 **String escaping:**

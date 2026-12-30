@@ -362,6 +362,117 @@ public class TestByteCodeCompilerPrograms extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInterpreters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type J = string|number|boolean|null|Array<J>| {
+                  [k: string]: J
+                };
+                function size(j: J): number {
+                  if (Array.isArray(j)) {
+                    let s = 0;
+                    for (const x of j)s += size(x);
+                    return s
+                  }
+                  if (j !== null && typeof j === "object") {
+                    let s = 0;
+                    for (const k in j)s += size(j[k]);
+                    return s
+                  }
+                  return 1
+                }
+                export function f(): Object {
+                  return size([1, "a", [true, null], {a: 1, b: [2, 3]}])
+                }""")).isEqualTo(7.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = {kind: "leaf", v: number}| {
+                  kind: "node", l: T, r: T
+                };
+                function sum(t: T): number {
+                  return t.kind === "leaf"?t.v: sum(t.l)+sum(t.r)
+                }
+                function depth(t: T): number {
+                  switch (t.kind) {
+                    case "leaf": return 1;
+                    case "node": {
+                      const a = depth(t.l), b = depth(t.r);
+                      return 1+(a>b?a: b)
+                    }
+                  }
+                }
+                export function f(): Object {
+                  const t: T = {kind: "node", l: {kind: "leaf", v: 1}, r: {kind: "node", l: {kind: "leaf", v: 2.5}, r: {kind: "leaf", v: 3}}};
+                  return [sum(t), depth(t)]
+                }""")).hasToString("[6.5, 3.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Tok = {t: "num", v: number}| {
+                  t: "op", v: string
+                };
+                function lex(s: string): Array<Tok> {
+                  const r: Array<Tok> = [];
+                  let i = 0;
+                  while (i<s.length) {
+                    const c = s[i];
+                    if (c >= "0" && c <= "9") {
+                      let n = 0;
+                      while (i<s.length && s[i] >= "0" && s[i] <= "9") {
+                        n = n*10+s.charCodeAt(i)-48;
+                        i++
+                      }
+                      r.push({t: "num", v: n})
+                    } else {
+                      if (c !== " ")r.push({t: "op", v: c});
+                      i++
+                    }
+                  }
+                  return r
+                }
+                export function f(): Object {
+                  return lex("12 + 3*4").map(t => t.t === "num"?t.v/2+"": "<"+t.v.trim()+">").join("")
+                }""")).isEqualTo("6<+>1.5<*>2");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Visitor<R> {
+                  num(n: number): R;
+                  add(a: Expr, b: Expr): R
+                }
+                interface Expr {
+                  accept<R>(v: Visitor<R>): R
+                }
+                class Num implements Expr {
+                  constructor(private n: number) {}
+                  accept<R>(v: Visitor<R>): R {
+                    return v.num(this.n)
+                  }
+                }
+                class Add implements Expr {
+                  constructor(private a: Expr, private b: Expr) {}
+                  accept<R>(v: Visitor<R>): R {
+                    return v.add(this.a, this.b)
+                  }
+                }
+                class Ev2 implements Visitor<number> {
+                  num(n: number): number {
+                    return n
+                  }
+                  add(a: Expr, b: Expr): number {
+                    return a.accept(this)+b.accept(this)
+                  }
+                }
+                class Sh implements Visitor<string> {
+                  num(n: number): string {
+                    return ""+n
+                  }
+                  add(a: Expr, b: Expr): string {
+                    return "("+a.accept(this)+"+"+b.accept(this)+")"
+                  }
+                }
+                export function f(): Object {
+                  const e = new Add(new Num(1), new Add(new Num(2.5), new Num(3)));
+                  return [e.accept(new Ev2()), e.accept(new Sh())]
+                }""")).hasToString("[6.5, (1+(2.5+3))]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testPolymorphism(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 type Shape = {kind: "circle";r: number}| {
@@ -533,6 +644,181 @@ public class TestByteCodeCompilerPrograms extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return new C().v
                 }""")).isEqualTo(20);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testReducers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Act = {type: "inc", by: number}| {
+                  type: "set", to: number
+                }
+                | {
+                  type: "reset"
+                };
+                interface St {
+                  n: number;
+                  log: Array<string>
+                }
+                function red(s: St, a: Act): St {
+                  switch (a.type) {
+                    case "inc": return {...s, n: s.n+a.by, log: [...s.log, "inc"]};
+                    case "set": return {...s, n: a.to};
+                    case "reset": return {n: 0, log: []}
+                  }
+                }
+                export function f(): Object {
+                  const as: Array<Act> = [{type: "inc", by: 2}, {type: "inc", by: 0.5}, {type: "set", to: 7}, {type: "inc", by: 1}];
+                  const s = as.reduce(red, {n: 0, log: []});
+                  return [s.n/2, s.log.join()]
+                }""")).hasToString("[4.0, inc,inc,inc]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Store<S> {
+                  get(): S;
+                  set(s: S): void;
+                  sub(f: (s: S) => void): () => void
+                }
+                function create<S>(init: S): Store<S> {
+                  let s = init;
+                  const fs: Array<(s: S) => void> = [];
+                  return {get: () => s, set: n => {
+                    s = n;
+                    fs.forEach(g => g(s))
+                  }, sub: g => {
+                    fs.push(g);
+                    return () => {
+                      const i = fs.indexOf(g);
+                      fs.splice(i, 1)
+                    }
+                  }
+                  }
+                }
+                export function f(): Object {
+                  const st = create< {
+                    n: number
+                  }
+                  >({n: 1});
+                  const log: Array<number> = [];
+                  const un = st.sub(s => {
+                    log.push(s.n/2)
+                  });
+                  st.set({n: 3});
+                  un();
+                  st.set({n: 9});
+                  return [st.get().n, log.join()]
+                }""")).hasToString("[9.0, 1.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface T {
+                  id: number;
+                  done: boolean;
+                  title: string
+                }
+                function toggle(l: Array<T>, id: number): Array<T> {
+                  return l.map(t => t.id === id?{...t, done: !t.done}: t)
+                }
+                export function f(): Object {
+                  const l: Array<T> = [{id: 1, done: false, title: "a"}, {id: 2, done: false, title: "b"}];
+                  const m = toggle(l, 2);
+                  return [m.filter(t => t.done).map(t => t.title.toUpperCase()).join(), l[1].done, JSON.stringify(m)]
+                }""")).hasToString("[B, false, [{\"id\":1,\"done\":false,\"title\":\"a\"},{\"id\":2,\"done\":true,\"title\":\"b\"}]]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRepositories(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Node2 = {v: number, l?: Node2, r?: Node2};
+                function ins(n: Node2|undefined, v: number): Node2 {
+                  if (!n)return {v};
+                  if (v<n.v)return {...n, l: ins(n.l, v)};
+                  return {...n, r: ins(n.r, v)}
+                }
+                function walk(n: Node2|undefined, o: Array<number>): Array<number> {
+                  if (n) {
+                    walk(n.l, o);
+                    o.push(n.v);
+                    walk(n.r, o)
+                  }
+                  return o
+                }
+                export function f(): Object {
+                  let t: Node2|undefined = undefined;
+                  for (const x of [5, 2.5, 8, 1, 9])t = ins(t, x);
+                  return walk(t, []).join("|")
+                }""")).isEqualTo("1|2.5|5|8|9");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Emitter {
+                  private m: Record<string, Array<(x: number) => void>> = {};
+                  on(n: string, cb: (x: number) => void): this {
+                    (this.m[n] ??= []).push(cb);
+                    return this
+                  }
+                  emit(n: string, x: number): number {
+                    const l = this.m[n] || [];
+                    l.forEach(c => c(x));
+                    return l.length
+                  }
+                }
+                export function f(): Object {
+                  let s = 0;
+                  const e = new Emitter().on("a", x => {
+                    s += x
+                  }).on("a", x => {
+                    s += x*2
+                  });
+                  return [e.emit("a", 1.5), e.emit("b", 1), s]
+                }""")).hasToString("[2.0, 0.0, 4.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function groupBy<T, K extends string>(l: Array<T>, k: (x: T) => K): Record<K, Array<T>> {
+                  const r = {} as Record<K, Array<T>>;
+                  for (const x of l) {
+                    const n = k(x);
+                    if (!r[n])r[n] = [];
+                    r[n].push(x)
+                  }
+                  return r
+                }
+                export function f(): Object {
+                  const g = groupBy([{t: "a", n: 1}, {t: "b", n: 2}, {t: "a", n: 3.5}], x => x.t);
+                  return Object2(g)
+                }
+                function Object2(g: Record<string, Array<{t: string, n: number}>>): string {
+                  let s = "";
+                  for (const k in g)s += k+g[k].map(x => x.n).join("+");
+                  return s
+                }""")).isEqualTo("a1+3.5b2");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Repo<T extends {
+                  id: number
+                }
+                > {
+                  all(): Array<T>;
+                  get(id: number): T|undefined
+                }
+                class Mem<T extends {
+                  id: number
+                }
+                > implements Repo<T> {
+                  private d: Array<T> = [];
+                  add(x: T): this {
+                    this.d.push(x);
+                    return this
+                  }
+                  all(): Array<T> {
+                    return this.d
+                  }
+                  get(id: number): T|undefined {
+                    return this.d.find(x => x.id === id)
+                  }
+                }
+                export function f(): Object {
+                  const r = new Mem< {
+                    id: number, n: string
+                  }
+                  >().add({id: 1, n: "a"}).add({id: 2, n: "b"});
+                  const x = r.get(2);
+                  return [x?.n, r.get(3)?.n === undefined, r.all().length]
+                }""")).hasToString("[b, true, 2]");
     }
 
     @ParameterizedTest

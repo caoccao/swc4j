@@ -21,6 +21,7 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -52,6 +53,7 @@ public final class CastUtils {
         GenericTypeInfo.ElementType target = compiler.getTypeResolver().toValueType(tsType);
         String targetType = target.type();
         if (LiteralUtils.isContextual(expr)) {
+            compiler.getObjectLiteralProcessor().addAssertedLiteral(expr);
             compiler.getExpressionProcessor().generateValue(
                     code, classWriter, expr, targetType, target.genericTypeInfo());
             return;
@@ -64,6 +66,10 @@ public final class CastUtils {
             // The explicit cast can lose a part of the number, which no other conversion of a literal does
             type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
             ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
+        } else if (ConstantJavaType.LJAVA_LANG_STRING.equals(type)
+                && type.equals(ValueConversionUtils.getEnumValueType(compiler, targetType))) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type);
+            ValueConversionUtils.generateEnumConversion(code, classWriter, targetType);
         } else if (type != null && isUncheckedCast(compiler, type, targetType)) {
             // A subclass can implement the interface
             compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);

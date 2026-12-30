@@ -28,6 +28,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -51,7 +52,8 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
 
     private void checkNoRegularExpression(ApiCall call) throws Swc4jByteCodeCompilerException {
         for (Swc4jAstExprOrSpread arg : call.args()) {
-            if (ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN.equals(compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr()))) {
+            if (!LiteralUtils.isContextual(arg.getExpr()) && ConstantJavaType.LJAVA_UTIL_REGEX_PATTERN.equals(
+                    compiler.getTypeResolver().inferTypeFromExpr(arg.getExpr()))) {
                 throw getException(arg, "Regular expressions are not supported in " + call.methodName() + "()");
             }
         }
@@ -80,14 +82,9 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                 usedCount = 1;
             }
             case ConstantJavaMethod.METHOD_CODE_POINT_AT -> {
-                if (args.isEmpty()) {
-                    code.pop();
-                    code.iconst(-1);
-                } else {
-                    generateIntArgument(code, classWriter, args, 0, 0);
-                    invokeString(code, classWriter, methodName, ConstantJavaDescriptor.I__I);
-                    usedCount = 1;
-                }
+                generateIntArgument(code, classWriter, args, 0, 0);
+                invokeHelper(code, classWriter, methodName, "I", ConstantJavaType.LJAVA_LANG_INTEGER);
+                usedCount = 1;
             }
             case ConstantJavaMethod.METHOD_CONCAT -> {
                 for (; usedCount < args.size(); usedCount++) {
@@ -149,6 +146,12 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                     generateStringArgument(code, classWriter, args, 0, null);
                     boolean isFunction = isFunction(args.get(1).getExpr());
                     if (isFunction) {
+                        GenericTypeInfo.ElementType stringType =
+                                new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
+                        compiler.getMemory().getCallbackTypes().put(AstUtils.stripParentheses(args.get(1).getExpr()),
+                                GenericTypeInfo.ofFunction(List.of(stringType,
+                                        new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null),
+                                        stringType), GenericTypeInfo.ElementType.OBJECT));
                         generateFunctionArgument(code, classWriter, args, 1, STRING_REPLACER);
                     } else {
                         generateStringArgument(code, classWriter, args, 1, null);
@@ -163,7 +166,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                 if (!args.isEmpty()) {
                     generateIntArgument(code, classWriter, args, 0, 0);
                     if (args.size() > 1) {
-                        generateIntArgument(code, classWriter, args, 1, 0);
+                        generateIntArgument(code, classWriter, args, 1, Integer.MAX_VALUE);
                     }
                     invokeHelper(code, classWriter, methodName, args.size() > 1 ? "II" : "I",
                             ConstantJavaType.LJAVA_LANG_STRING);
@@ -172,11 +175,7 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             }
             case ConstantJavaMethod.METHOD_SPLIT -> {
                 checkNoRegularExpression(call);
-                if (isMissing(args, 0)) {
-                    code.aconst_null();
-                } else {
-                    generateStringArgument(code, classWriter, args, 0, null);
-                }
+                generateSeparator(code, classWriter, args);
                 // Without a limit, the result has all parts
                 generateIntArgument(code, classWriter, args, 1, -1);
                 invokeHelper(code, classWriter, methodName, ConstantJavaType.LJAVA_LANG_STRING + "I",
@@ -249,6 +248,26 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
         return 2;
     }
 
+    /**
+     * Generate the separator of split(), which is null if it is missing or undefined.
+     */
+    private void generateSeparator(CodeBuilder code, ClassWriter classWriter, List<Swc4jAstExprOrSpread> args)
+            throws Swc4jByteCodeCompilerException {
+        if (isMissing(args, 0)) {
+            code.aconst_null();
+            return;
+        }
+        ISwc4jAstExpr expr = args.get(0).getExpr();
+        String type = isFunction(expr) ? null : compiler.getTypeResolver().inferTypeFromExpr(expr);
+        if (type == null || !isNullable(expr, type)) {
+            generateStringArgument(code, classWriter, args, 0, null);
+            return;
+        }
+        compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                STRING_API_UTILS, "toSeparator", "(Ljava/lang/Object;)Ljava/lang/String;"));
+    }
+
     @Override
     String getReturnType(String receiverType, String methodName) {
         return switch (methodName) {
@@ -261,9 +280,10 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                     ConstantJavaMethod.METHOD_TRIM, ConstantJavaMethod.METHOD_TRIM_END,
                     ConstantJavaMethod.METHOD_TRIM_LEFT, ConstantJavaMethod.METHOD_TRIM_RIGHT,
                     ConstantJavaMethod.METHOD_TRIM_START -> ConstantJavaType.LJAVA_LANG_STRING;
-            case ConstantJavaMethod.METHOD_CHAR_CODE_AT, ConstantJavaMethod.METHOD_CODE_POINT_AT,
-                    ConstantJavaMethod.METHOD_INDEX_OF, ConstantJavaMethod.METHOD_LAST_INDEX_OF,
-                    ConstantJavaMethod.METHOD_SEARCH -> ConstantJavaType.ABBR_INTEGER;
+            case ConstantJavaMethod.METHOD_CHAR_CODE_AT, ConstantJavaMethod.METHOD_INDEX_OF,
+                    ConstantJavaMethod.METHOD_LAST_INDEX_OF, ConstantJavaMethod.METHOD_SEARCH ->
+                    ConstantJavaType.ABBR_INTEGER;
+            case ConstantJavaMethod.METHOD_CODE_POINT_AT -> ConstantJavaType.LJAVA_LANG_INTEGER;
             case ConstantJavaMethod.METHOD_ENDS_WITH, ConstantJavaMethod.METHOD_INCLUDES,
                     ConstantJavaMethod.METHOD_STARTS_WITH, ConstantJavaMethod.METHOD_TEST ->
                     ConstantJavaType.ABBR_BOOLEAN;

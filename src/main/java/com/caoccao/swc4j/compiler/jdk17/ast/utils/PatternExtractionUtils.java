@@ -26,6 +26,7 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.pat.*;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstUsingDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -361,7 +362,9 @@ public final class PatternExtractionUtils {
                 ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
         code.dup();
         code.aload(objectSlot);
-        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "copyMembers", "(Ljava/util/Map;Ljava/lang/Object;)V"));
+        code.aconst_null();
+        code.invokestatic(cp.addMethodRef(
+                OBJECT_API_UTILS, "copyMembers", "(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Class;)V"));
         for (int keySlot : keySlots) {
             code.dup();
             code.aload(keySlot);
@@ -445,6 +448,18 @@ public final class PatternExtractionUtils {
     }
 
     /**
+     * Get the names that a declarator declares.
+     *
+     * @param declarator the declarator
+     * @return the names
+     */
+    public static List<Swc4jAstBindingIdent> getDeclaredNames(Swc4jAstVarDeclarator declarator) {
+        List<Swc4jAstBindingIdent> bindingIdents = new ArrayList<>();
+        addBindingIdents(declarator.getName(), bindingIdents);
+        return bindingIdents;
+    }
+
+    /**
      * Get the type of a variable with a default value, which can have another type than the value that it replaces.
      */
     private static ElementType getDefaultedType(
@@ -492,7 +507,7 @@ public final class PatternExtractionUtils {
     private static ElementType getPatternType(ByteCodeCompiler compiler, ISwc4jAstPat pat, ElementType sourceType)
             throws Swc4jByteCodeCompilerException {
         ElementType patternType = getSourceType(compiler, pat, sourceType);
-        return ConstantJavaType.LJAVA_LANG_OBJECT.equals(patternType.type()) ? sourceType : patternType;
+        return ArithmeticUtils.isUnknown(compiler, patternType) ? sourceType : patternType;
     }
 
     private static ElementType getPropertyType(

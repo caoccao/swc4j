@@ -281,8 +281,9 @@ public final class FunctionTypeResolver {
                 adapterCode.aload(0);
                 adapterCode.getfield(adapterWriter.getConstantPool().addFieldRef(
                         adapterWriter.getClassName(), FIELD_FUNCTION, fromType));
-            }, adapterCode -> CallUtils.generateInterfaceCall(adapterCode, adapterWriter,
-                    TypeConversionUtils.descriptorToInternalName(fromType), target.methodName(), target.descriptor()));
+            }, (adapterCode, methodInfo) -> CallUtils.generateInterfaceCall(adapterCode, adapterWriter,
+                    TypeConversionUtils.descriptorToInternalName(fromType),
+                    methodInfo.methodName(), methodInfo.descriptor()));
             generateAdapterConstructor(adapterWriter, ast, fromType);
             generateIdentityMethods(adapterWriter, ast, adapterCode -> {
                 adapterCode.aload(0);
@@ -365,16 +366,13 @@ public final class FunctionTypeResolver {
             MethodInfo methodInfo,
             MethodInfo target,
             CodePart receiver,
-            CodePart call) throws Swc4jByteCodeCompilerException {
+            CallPart call) throws Swc4jByteCodeCompilerException {
         compiler.getMemory().pushCompilationContext(false);
         try {
             CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
             receiver.generate(code);
-            ForwardingUtils.generateArguments(compiler, code, classWriter, ast,
-                    ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()), target);
-            call.generate(code);
-            ForwardingUtils.generateReturn(
-                    compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
+            ForwardingUtils.generateCall(compiler, code, classWriter, ast, methodInfo, target,
+                    calledMethod -> call.generate(code, calledMethod));
             MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
                     methodInfo.methodName(), methodInfo.descriptor(), ast, null);
         } finally {
@@ -411,8 +409,9 @@ public final class FunctionTypeResolver {
             ClassWriter referenceWriter = createClass(
                     className, TypeConversionUtils.descriptorToInternalName(type), classWriter);
             generateMethod(referenceWriter, reference.expr(), toMethodInfo(samInfo), methodInfo, referenceCode -> {
-            }, referenceCode -> CallUtils.generateInvocation(
-                    compiler, referenceCode, referenceWriter, reference.expr(), method));
+            }, (referenceCode, calledMethod) -> CallUtils.generateInvocation(
+                    compiler, referenceCode, referenceWriter, reference.expr(),
+                    new MemberResolver.ResolvedMethod(method.owner(), calledMethod, method.isInterface())));
             CodeBuilder constructorCode = new CodeBuilder();
             constructorCode.aload(0);
             constructorCode.invokespecial(referenceWriter.getConstantPool().addMethodRef(
@@ -488,8 +487,13 @@ public final class FunctionTypeResolver {
             return null;
         }
         String internalName = TypeConversionUtils.descriptorToInternalName(functionType.type());
-        for (MemberResolver.ResolvedMethod method : compiler.getMemberResolver()
-                .getMethodsByJvmName(internalName, samInfo.methodName())) {
+        List<MemberResolver.ResolvedMethod> methods = new ArrayList<>(
+                compiler.getMemberResolver().getMethodsByJvmName(internalName, samInfo.methodName()));
+        if (methods.isEmpty()) {
+            // A functional interface of Java
+            methods.addAll(compiler.getMemberResolver().getMethods(internalName, samInfo.methodName()));
+        }
+        for (MemberResolver.ResolvedMethod method : methods) {
             MethodInfo methodInfo = method.methodInfo();
             if (methodInfo.isAbstract() && methodInfo.descriptor().equals(samInfo.methodDescriptor())) {
                 List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
@@ -549,7 +553,8 @@ public final class FunctionTypeResolver {
                 String name = interfaceName;
                 generateMethod(interfaceWriter, null, toMethodInfo(registry.getSamMethodInfo(javaInterface)), methodInfo,
                         code -> code.aload(0),
-                        code -> CallUtils.generateInterfaceCall(code, interfaceWriter, name, METHOD_CALL, methodDescriptor));
+                        (code, calledMethod) -> CallUtils.generateInterfaceCall(
+                                code, interfaceWriter, name, METHOD_CALL, methodDescriptor));
             }
             addClass(interfaceWriter, null);
         }
@@ -678,6 +683,11 @@ public final class FunctionTypeResolver {
                 : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
                 TypeConversionUtils.descriptorToInternalName(type));
         return typeInfo != null && typeInfo.isDeclaredInTypeScript() ? typeInfo.isFunction() : isFunctionType(type);
+    }
+
+    @FunctionalInterface
+    private interface CallPart {
+        void generate(CodeBuilder code, MethodInfo methodInfo) throws Swc4jByteCodeCompilerException;
     }
 
     @FunctionalInterface

@@ -42,6 +42,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -109,7 +110,11 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                     && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_MAP);
             boolean isList = objType != null && keyExpr != null
                     && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_LIST);
-            if (isMap || isList || ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType)) {
+            String owner = TypeConversionUtils.isObjectDescriptor(objType)
+                    ? TypeConversionUtils.descriptorToInternalName(objType) : null;
+            boolean isIndexed = owner != null && (compiler.getMemberResolver().findIndexTypeInfo(owner) != null
+                    || compiler.getMemberResolver().findProperty(owner, JavaTypeInfo.INDEX_PROPERTY) != null);
+            if (isMap || isList || isIndexed || ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType)) {
                 compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
                 GenericTypeInfo genericTypeInfo = elementType.genericTypeInfo();
                 if (keyExpr == null) {
@@ -241,13 +246,21 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
         }
         String argType = compiler.getTypeResolver().inferTypeFromExpr(arg);
         String type = getOperandType(argType);
-        if (type == null || ConstantJavaType.ABBR_FLOAT.equals(type) || ConstantJavaType.ABBR_DOUBLE.equals(type)
+        if (type == null || ConstantJavaType.ABBR_FLOAT.equals(type)
                 || ConstantJavaType.ABBR_BOOLEAN.equals(TypeConversionUtils.getPrimitiveType(
                 argType == null ? ConstantJavaType.LJAVA_LANG_OBJECT : argType))) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr,
-                    "Bitwise NOT (~) requires integer type, got: " + argType);
+                    "Bitwise NOT (~) requires integer type, got: "
+                            + (argType == null ? "null" : TypeConversionUtils.descriptorToTypeName(argType)));
         }
         generateOperand(code, classWriter, unaryExpr);
+        if (ConstantJavaType.ABBR_DOUBLE.equals(type)) {
+            ArithmeticUtils.convertToInt32(compiler, code, classWriter, unaryExpr, type);
+            code.iconst(-1);
+            code.ixor();
+            code.i2d();
+            return;
+        }
         switch (type) {
             case ConstantJavaType.ABBR_LONG -> {
                 code.ldc2_w(cp.addLong(-1L));

@@ -21,6 +21,7 @@ import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
@@ -128,7 +129,8 @@ public final class MemberResolver {
                 Modifier.isStatic(modifiers),
                 method.isVarArgs(),
                 Modifier.isAbstract(modifiers),
-                Modifier.isPublic(modifiers) ? MemberAccess.PUBLIC : MemberAccess.PROTECTED);
+                Modifier.isPublic(modifiers) ? MemberAccess.PUBLIC : MemberAccess.PROTECTED,
+                JavaGenericsUtils.getSignature(method));
     }
 
     private void addMethods(List<ResolvedMethod> methods, String owner, List<MethodInfo> methodInfos) {
@@ -342,6 +344,25 @@ public final class MemberResolver {
         return null;
     }
 
+    /**
+     * Find the index signature of a class or one of its superclasses.
+     *
+     * @param owner the internal name of the class
+     * @return the types of the keys and the values, or null if there is no index signature
+     */
+    public GenericTypeInfo findIndexTypeInfo(String owner) {
+        for (String type = owner; type != null; type = ClassHierarchyUtils.getSuperClass(compiler, type)) {
+            JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(type);
+            if (typeInfo == null || !typeInfo.isDeclaredInTypeScript() || typeInfo.isInterface()) {
+                return null;
+            }
+            if (typeInfo.getIndexTypeInfo() != null) {
+                return typeInfo.getIndexTypeInfo();
+            }
+        }
+        return null;
+    }
+
     private ResolvedField findJavaField(String owner, String name) {
         Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(owner.replace('/', '.'));
         if (clazz == null) {
@@ -423,6 +444,31 @@ public final class MemberResolver {
     }
 
     /**
+     * Get the types of the elements of a value whose type is a Java class, such as {@code List<string>} or
+     * {@code HashMap<string, number>}.
+     *
+     * @param type the type
+     * @return the same information as for an array or a record, null if the elements have no known type, or the
+     * information of the type itself if it is no Java class with elements
+     */
+    public GenericTypeInfo getCollectionTypeInfo(GenericTypeInfo.ElementType type) {
+        boolean isMap = type.isKind(GenericTypeInfo.Kind.CLASS)
+                && ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_UTIL_MAP);
+        if (!isMap && !(type.isKind(GenericTypeInfo.Kind.CLASS)
+                && ClassHierarchyUtils.isAssignable(compiler, type.type(), "Ljava/lang/Iterable;"))) {
+            return type.genericTypeInfo();
+        }
+        Class<?> collectionClass = isMap ? Map.class : Iterable.class;
+        Map<Object, GenericTypeInfo.ElementType> typeArguments =
+                getTypeArguments(type, collectionClass.getName().replace('.', '/'));
+        List<GenericTypeInfo.ElementType> types = Arrays.stream(collectionClass.getTypeParameters())
+                .map(typeParam -> typeArguments.getOrDefault(typeParam, GenericTypeInfo.ElementType.OBJECT)).toList();
+        return ArithmeticUtils.isUnknown(compiler, types.get(0)) ? null
+                : isMap ? GenericTypeInfo.ofRecord(types.get(0).type(), types.get(1))
+                : GenericTypeInfo.ofArray(types.get(0));
+    }
+
+    /**
      * Get the constructors of a class.
      *
      * @param owner the internal name of the class
@@ -446,7 +492,8 @@ public final class MemberResolver {
                             false,
                             constructor.isVarArgs(),
                             false,
-                            Modifier.isPublic(modifiers) ? MemberAccess.PUBLIC : MemberAccess.PROTECTED));
+                            Modifier.isPublic(modifiers) ? MemberAccess.PUBLIC : MemberAccess.PROTECTED,
+                            JavaGenericsUtils.getSignature(constructor)));
                 }
             }
         }
@@ -558,6 +605,11 @@ public final class MemberResolver {
         if (phase != PHASE_NONE && phase != PHASE_CAST) {
             return phase;
         }
+        if (ConstantJavaType.ABBR_INTEGER.equals(ValueConversionUtils.getEnumValueType(compiler, paramType))
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(arg.type()))) {
+            // A number stands for the member of an enum that has the value
+            return PHASE_LITERAL;
+        }
         return LiteralUtils.isConvertible(compiler, arg.expr(), paramType)
                 || phase == PHASE_NONE && isFitting(arg, paramType) ? PHASE_LITERAL : phase;
     }
@@ -619,8 +671,14 @@ public final class MemberResolver {
     private Map<Object, GenericTypeInfo.ElementType> getTypeArguments(
             String internalName, List<GenericTypeInfo.ElementType> typeArguments, String owner, Set<String> visited) {
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
-        if (!visited.add(internalName) || typeInfo == null || !typeInfo.isDeclaredInTypeScript()) {
+        if (!visited.add(internalName)) {
             return null;
+        }
+        if (typeInfo == null || !typeInfo.isDeclaredInTypeScript()) {
+            Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(internalName.replace('/', '.'));
+            Class<?> ownerClass = compiler.getMemory().getClassResolver().resolveOrNull(owner.replace('/', '.'));
+            return clazz == null || ownerClass == null || !ownerClass.isAssignableFrom(clazz)
+                    ? null : JavaGenericsUtils.getTypeArguments(clazz, typeArguments);
         }
         Map<Object, GenericTypeInfo.ElementType> result = new HashMap<>();
         for (int i = 0; i < Math.min(typeArguments.size(), typeInfo.getTypeParams().size()); i++) {
@@ -646,6 +704,21 @@ public final class MemberResolver {
             }
         }
         return null;
+    }
+
+    /**
+     * Get the type parameters of a class.
+     *
+     * @param internalName the internal name of the class
+     * @return the type parameters, which are type variables for a Java class
+     */
+    public List<?> getTypeParameters(String internalName) {
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName);
+        if (typeInfo != null && typeInfo.isDeclaredInTypeScript()) {
+            return typeInfo.getTypeParams();
+        }
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(internalName.replace('/', '.'));
+        return clazz == null ? List.of() : List.of(clazz.getTypeParameters());
     }
 
     private int getTypePhase(String argType, String paramType) {
@@ -694,6 +767,19 @@ public final class MemberResolver {
     }
 
     /**
+     * Check if a method can use an argument as a parameter of another type, possibly after a cast or as an object with the
+     * same members.
+     *
+     * @param arg    the argument
+     * @param toType the type descriptor of the parameter
+     * @return true if there is a conversion
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public boolean isConvertible(Argument arg, String toType) throws Swc4jByteCodeCompilerException {
+        return isConvertible(arg.type(), toType) || isFitting(arg, toType);
+    }
+
+    /**
      * Can an argument be converted although its class is not related to the type of the parameter: a list to an array, or
      * an object with the members of an interface.
      */
@@ -702,7 +788,7 @@ public final class MemberResolver {
             return true;
         }
         InterfaceAdapterResolver interfaceAdapterResolver = compiler.getInterfaceAdapterResolver();
-        if (!TypeConversionUtils.isObjectDescriptor(arg.type())
+        if (TypeConversionUtils.isPrimitiveType(arg.type())
                 || !interfaceAdapterResolver.isAdaptable(arg.type(), paramType)) {
             return false;
         }

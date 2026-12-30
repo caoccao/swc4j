@@ -177,7 +177,8 @@ Use those files as the source of truth for current coverage.
 - Default parameter with primitive value
 - Default parameter with expression
 - Default parameter after required parameter
-- Default parameter before required (error)
+- Default parameter before required, which `undefined` selects
+- Optional parameter before required (error)
 - Default parameter with null
 - Default parameter referencing previous parameter
 
@@ -1261,7 +1262,7 @@ return   // void
   - `ClassCollector.java`: Registers overload method signatures so type inference resolves calls that omit defaulted parameters
 - Proper type handling: Each overload generates correct bytecode for its default value type (e.g., double literals generate dconst/ldc2_w, not integer constants)
 - Works for instance methods, static methods, and standalone functions
-- Includes validation that required parameters cannot follow default parameters
+- Includes validation that required parameters cannot follow optional parameters
 - Test coverage in `TestCompileAstFunctionDefaultParams.java` and `TestCompileAstFunctionWithoutClass.java`
 
 **Standalone Functions (Phase 11) Implementation (2026-01-26):**

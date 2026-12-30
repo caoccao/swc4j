@@ -29,6 +29,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 /**
  * Generates methods that pass their parameters to another method with different types: bridge methods, adapters
@@ -39,32 +40,60 @@ public final class ForwardingUtils {
     }
 
     /**
-     * Load the parameters of the current method as the arguments of another method. Additional parameters are
-     * ignored.
+     * Call another method with the parameters of the current method and return its result. Additional parameters are
+     * ignored, and an undefined one selects the default value of the other method. The receiver is on the stack.
      *
      * @param compiler    the compiler
      * @param code        the code
      * @param classWriter the class writer
      * @param ast         the AST node for messages
-     * @param paramTypes  the parameter types of the current method
+     * @param methodInfo  the current method
      * @param target      the method to call
-     * @throws Swc4jByteCodeCompilerException if a parameter cannot be converted
+     * @param invocation  generates the call of a method, which can be an overload of the target
+     * @throws Swc4jByteCodeCompilerException if a parameter or the result cannot be converted
      */
-    public static void generateArguments(
+    public static void generateCall(
             ByteCodeCompiler compiler,
             CodeBuilder code,
             ClassWriter classWriter,
             ISwc4jAst ast,
-            List<String> paramTypes,
-            MethodInfo target) throws Swc4jByteCodeCompilerException {
+            MethodInfo methodInfo,
+            MethodInfo target,
+            Invocation invocation) throws Swc4jByteCodeCompilerException {
+        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
         int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         List<String> targetTypes = ScoreUtils.parseParameterDescriptors(target.descriptor());
         int fixedCount = getFixedCount(compiler, paramTypes, target);
+        boolean isMasked = target.hasMaskedOverload()
+                && IntStream.range(0, fixedCount).anyMatch(i -> isUndefinedPossible(paramTypes.get(i), target, i));
+        int[] maskSlots = new int[isMasked ? DefaultMaskUtils.getMaskCount(targetTypes.size()) : 0];
+        for (int i = 0; i < maskSlots.length; i++) {
+            maskSlots[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+            code.iconst(0);
+            code.istore(maskSlots[i]);
+        }
         for (int i = 0; i < fixedCount; i++) {
+            List<Integer> endBranches = List.of();
+            if (isUndefinedPossible(paramTypes.get(i), target, i)) {
+                code.aload(slots[i]);
+                List<Integer> presentBranches = List.of(code.getCurrentOffset());
+                code.ifnonnull(0);
+                if (isMasked) {
+                    CallUtils.generateMaskBit(code, classWriter, maskSlots, i);
+                    CodeGeneratorUtils.loadDefaultValue(code, targetTypes.get(i));
+                    endBranches = CodeGeneratorUtils.generateGoto(code);
+                } else {
+                    // Only the last parameter has a default value, which the overload without it calculates
+                    invocation.generate(CallUtils.getOverloadWithoutLastParameter(target));
+                    generateReturn(compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
+                }
+                CodeGeneratorUtils.patchBranches(code, presentBranches);
+            }
             CodeGeneratorUtils.loadParameter(code, slots[i], paramTypes.get(i));
             ValueConversionUtils.convert(compiler, code, classWriter, ast, paramTypes.get(i), targetTypes.get(i));
+            CodeGeneratorUtils.patchBranches(code, endBranches);
         }
         if (fixedCount < targetTypes.size()) {
             String elementType = TypeConversionUtils.getArrayElementType(targetTypes.get(fixedCount));
@@ -78,6 +107,9 @@ public final class ForwardingUtils {
                 CodeGeneratorUtils.storeArrayElement(code, elementType);
             }
         }
+        invocation.generate(isMasked ? CallUtils.generateDefaultMasks(
+                code, classWriter, target, new int[maskSlots.length], maskSlots) : target);
+        generateReturn(compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
     }
 
     /**
@@ -152,5 +184,29 @@ public final class ForwardingUtils {
         return ConstantJavaType.ABBR_VOID.equals(target.returnType())
                 ? !TypeConversionUtils.isPrimitiveType(returnType)
                 : compiler.getMemberResolver().isConvertible(target.returnType(), returnType);
+    }
+
+    /**
+     * Can a parameter be undefined although the method to call has a default value for this case.
+     */
+    private static boolean isUndefinedPossible(String paramType, MethodInfo target, int index) {
+        MethodInfo.Signature signature = target.signature();
+        return signature.defaultParameters().contains(index) && !TypeConversionUtils.isPrimitiveType(paramType)
+                && (!signature.nullableDefaults().contains(index) || TypeConversionUtils.isPrimitiveType(
+                ScoreUtils.parseParameterDescriptors(target.descriptor()).get(index)));
+    }
+
+    /**
+     * Generates the call of a method, whose receiver and arguments are on the stack.
+     */
+    @FunctionalInterface
+    public interface Invocation {
+        /**
+         * Generate the call.
+         *
+         * @param methodInfo the method
+         * @throws Swc4jByteCodeCompilerException if the call cannot be generated
+         */
+        void generate(MethodInfo methodInfo) throws Swc4jByteCodeCompilerException;
     }
 }

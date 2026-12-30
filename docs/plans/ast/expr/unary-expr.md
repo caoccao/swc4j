@@ -441,7 +441,8 @@ ixor                    // Stack: [value ^ -1] = ~value
 **Edge Cases:**
 - ❗ Integer types (byte, short, int) - all promoted to int, result is int
 - ❗ Long type - separate lxor instruction
-- ❗ Floating-point types - should throw error (bitwise ops on floats not meaningful)
+- ❗ `double` (`number`) - converted to an `int` modulo 2^32, result is a `double`
+- ❗ `float` - should throw error (bitwise ops on floats not meaningful)
 - ❗ Boolean type - should throw error (use logical NOT `!` instead)
 - ❗ Character type - treated as unsigned int (char is 16-bit unsigned in Java)
 - ❗ Wrapper types - must unbox first

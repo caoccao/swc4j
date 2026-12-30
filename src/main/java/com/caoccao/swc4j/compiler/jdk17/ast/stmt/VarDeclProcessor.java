@@ -28,11 +28,11 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstVarDeclarator;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
-import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariable;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.PatternExtractionUtils;
@@ -118,16 +118,13 @@ public final class VarDeclProcessor extends BaseAstProcessor<Swc4jAstVarDecl> {
         }
         ISwc4jAstExpr initExpr = declarator.getInit().get();
         var typeAnn = compiler.getTypeResolver().getTypeAnn(pat);
-        String type = typeAnn.isEmpty()
-                ? null : compiler.getTypeResolver().mapTsTypeToDescriptor(typeAnn.get().getTypeAnn());
-        GenericTypeInfo genericTypeInfo = typeAnn.isEmpty()
-                ? compiler.getTypeResolver().inferGenericTypeInfo(initExpr)
-                : compiler.getTypeResolver().extractGenericTypeInfo(typeAnn);
-        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)) {
-            type = null;
-        }
+        GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
+        // The type of the value is more precise than any and unknown
+        boolean isTyped = !ArithmeticUtils.isUnknown(compiler, type);
+        GenericTypeInfo genericTypeInfo = isTyped
+                ? type.genericTypeInfo() : compiler.getTypeResolver().inferGenericTypeInfo(initExpr);
         String valueType = compiler.getExpressionProcessor().generateValue(
-                code, classWriter, initExpr, type, type == null ? null : genericTypeInfo);
+                code, classWriter, initExpr, isTyped ? type.type() : null, isTyped ? genericTypeInfo : null);
         PatternExtractionUtils.generateExtraction(
                 compiler, code, classWriter, pat, new GenericTypeInfo.ElementType(valueType, genericTypeInfo), kind);
     }

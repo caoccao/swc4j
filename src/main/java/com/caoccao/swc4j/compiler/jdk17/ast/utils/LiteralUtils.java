@@ -16,10 +16,14 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
+import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstSeqExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
@@ -31,11 +35,13 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Decides which types a literal can get. The source code has no suffix such as {@code 1.5f}, so the type that is
@@ -64,6 +70,28 @@ public final class LiteralUtils {
     }
 
     /**
+     * Get the value of an expression that always has the same one: a constant, or the name of a constant.
+     *
+     * @param compiler the compiler
+     * @param expr     the expression
+     * @return the string, the number as a BigDecimal, the boolean, the member of an enum, or null if the expression is
+     * something else
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static Object getConstant(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        Object constant = getConstant(expr);
+        ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (constant != null || !(innerExpr instanceof Swc4jAstIdent || innerExpr instanceof Swc4jAstMemberExpr)
+                || compiler.getTypeResolver().isUndefined(innerExpr)) {
+            return constant;
+        }
+        GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(innerExpr);
+        Set<?> literals = typeInfo == null ? null : typeInfo.getLiterals();
+        return literals != null && literals.size() == 1 ? literals.iterator().next() : null;
+    }
+
+    /**
      * Is an expression a literal or a function that adopts the type that its surroundings want.
      *
      * @param expr the expression
@@ -88,6 +116,13 @@ public final class LiteralUtils {
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = expr == null ? null : AstUtils.stripParentheses(expr);
         String primitiveType = TypeConversionUtils.getPrimitiveType(type);
+        boolean isInteger = innerExpr instanceof Swc4jAstUnaryExpr unaryExpr && unaryExpr.getOp() == Swc4jAstUnaryOp.Tilde
+                || innerExpr instanceof Swc4jAstBinExpr bitExpr && ArithmeticUtils.isBitwise(bitExpr.getOp())
+                && bitExpr.getOp() != Swc4jAstBinaryOp.ZeroFillRShift;
+        if (isInteger && ConstantJavaType.ABBR_DOUBLE.equals(compiler.getTypeResolver().inferTypeFromExpr(innerExpr))) {
+            // The result of a bit operator is a number that always fits
+            return ConstantJavaType.ABBR_INTEGER.equals(primitiveType) || ConstantJavaType.ABBR_LONG.equals(primitiveType);
+        }
         if (innerExpr instanceof Swc4jAstNumber || innerExpr instanceof Swc4jAstUnaryExpr) {
             BigDecimal value = ConstantUtils.getNumber(innerExpr);
             return value != null && TypeConversionUtils.isNumericPrimitive(primitiveType)
@@ -98,7 +133,8 @@ public final class LiteralUtils {
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit) {
             return ClassHierarchyUtils.isAssignable(compiler, ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, type)
-                    || compiler.getObjectLiteralProcessor().isInstance(objectLit, type);
+                    || compiler.getObjectLiteralProcessor().isInstance(
+                    objectLit, new GenericTypeInfo.ElementType(type, null));
         }
         if (innerExpr instanceof Swc4jAstArrowExpr || innerExpr instanceof Swc4jAstFnExpr) {
             List<String> paramTypes =

@@ -112,7 +112,7 @@ public final class UsingResourceUtils {
                     "A using declaration needs a name: " + AstUtils.getSourceText(compiler, name));
         }
 
-        String varType = compiler.getTypeResolver().extractElementType(bindingIdent, declarator.getInit()).type();
+        String varType = compiler.getTypeResolver().extractElementType(bindingIdent, declarator.getInit(), true).type();
         validateAutoCloseableType(compiler, varType, declarator);
         LocalVariable localVar = compiler.getVariableAnalyzer().declareVariable(
                 bindingIdent, declarator, Swc4jAstVarDeclKind.Const);

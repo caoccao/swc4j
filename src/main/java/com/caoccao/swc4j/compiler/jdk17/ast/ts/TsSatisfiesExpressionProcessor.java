@@ -16,12 +16,21 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.ts;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsSatisfiesExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
+import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 /**
@@ -43,6 +52,42 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
             ClassWriter classWriter,
             Swc4jAstTsSatisfiesExpr satisfiesExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        compiler.getExpressionProcessor().generate(code, classWriter, satisfiesExpr.getExpr(), returnTypeInfo);
+        ISwc4jAstExpr expr = satisfiesExpr.getExpr();
+        if (LiteralUtils.isContextual(expr) && !LiteralTypeUtils.isFitting(
+                compiler, expr, compiler.getTypeResolver().toValueType(satisfiesExpr.getTypeAnn()))) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), satisfiesExpr,
+                    "The expression does not satisfy the type "
+                            + AstUtils.getSourceText(compiler, satisfiesExpr.getTypeAnn()));
+        }
+        boolean isTyped = returnTypeInfo != null
+                && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
+        if (isTyped || !LiteralUtils.isContextual(expr)) {
+            compiler.getExpressionProcessor().generate(code, classWriter, expr, returnTypeInfo);
+        } else {
+            GenericTypeInfo.ElementType type = inferElementType(satisfiesExpr);
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type.type(), type.genericTypeInfo());
+        }
     }
+
+    /**
+     * Infer the type of an expression, for which the declared type is the context.
+     *
+     * @param satisfiesExpr the expression
+     * @return the type
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public GenericTypeInfo.ElementType inferElementType(Swc4jAstTsSatisfiesExpr satisfiesExpr)
+            throws Swc4jByteCodeCompilerException {
+        ISwc4jAstExpr expr = AstUtils.stripParentheses(satisfiesExpr.getExpr());
+        if (!LiteralUtils.isContextual(expr)) {
+            return compiler.getTypeResolver().inferElementType(expr);
+        }
+        GenericTypeInfo.ElementType declaredType =
+                compiler.getTypeResolver().toValueType(satisfiesExpr.getTypeAnn());
+        // The parameters of a function get their types from the declared type
+        boolean isFunction = expr instanceof Swc4jAstArrowExpr || expr instanceof Swc4jAstFnExpr;
+        return isFunction ? declaredType : LiteralTypeUtils.getSatisfiedType(
+                compiler, compiler.getTypeResolver().inferElementType(expr), declaredType);
+    }
+
 }

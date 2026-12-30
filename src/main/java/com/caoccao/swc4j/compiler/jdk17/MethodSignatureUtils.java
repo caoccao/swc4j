@@ -71,14 +71,18 @@ public final class MethodSignatureUtils {
         List<String> paramTypes = new ArrayList<>();
         List<GenericTypeInfo> paramTypeInfos = new ArrayList<>();
         Set<Integer> defaultParameters = new TreeSet<>();
+        Set<Integer> nullableDefaults = new TreeSet<>();
         List<Integer> overloadCounts = new ArrayList<>();
         for (int i = 0; i < pats.size(); i++) {
             ISwc4jAstPat pat = pats.get(i);
-            if (typeResolver.isOmittable(pat)) {
+            if (typeResolver.isOmittable(pats, i)) {
                 overloadCounts.add(i);
             }
-            if (pat instanceof Swc4jAstAssignPat) {
+            if (pat instanceof Swc4jAstAssignPat assignPat) {
                 defaultParameters.add(i);
+                if (typeResolver.isNullable(typeResolver.getTypeAnn(assignPat.getLeft()))) {
+                    nullableDefaults.add(i);
+                }
             }
             GenericTypeInfo.ElementType paramType = typeResolver.extractParameterElementType(pat);
             paramTypes.add(paramType.type());
@@ -92,7 +96,7 @@ public final class MethodSignatureUtils {
         methodInfos.add(new MethodInfo(jvmName, fullDescriptor, returnDescriptor, isStatic, isVarArgs, isAbstract, access,
                 new MethodInfo.Signature(null, isReturningThis, returnTypeInfo.genericTypeInfo(),
                         Collections.unmodifiableList(paramTypeInfos), defaultParameters, methodTypeParams,
-                        getTypeGuard(compiler, pats, returnType))));
+                        getTypeGuard(compiler, pats, returnType), nullableDefaults)));
         for (int count : overloadCounts) {
             methodInfos.add(new MethodInfo(
                     jvmName, "(" + String.join("", paramTypes.subList(0, count)) + ")" + returnDescriptor,
@@ -104,7 +108,16 @@ public final class MethodSignatureUtils {
         return methodInfos;
     }
 
-    private static MethodInfo.TypeGuard getTypeGuard(
+    /**
+     * Get the type that the result true of a function gives to one of its parameters.
+     *
+     * @param compiler   the compiler
+     * @param pats       the parameters
+     * @param returnType the annotation of the result
+     * @return the type guard or null if the result is no type predicate
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static MethodInfo.TypeGuard getTypeGuard(
             ByteCodeCompiler compiler, List<? extends ISwc4jAstPat> pats, Optional<Swc4jAstTsTypeAnn> returnType)
             throws Swc4jByteCodeCompilerException {
         if (returnType.isPresent() && returnType.get().getTypeAnn() instanceof Swc4jAstTsTypePredicate typePredicate

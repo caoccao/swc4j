@@ -33,6 +33,8 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArrayStaticApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -66,7 +68,7 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
      */
     public static GenericTypeInfo toElementTypeInfo(ByteCodeCompiler compiler, GenericTypeInfo.ElementType elementType) {
         if (elementType == null || elementType.type() == null || ConstantJavaType.ABBR_VOID.equals(elementType.type())
-                || ArithmeticUtils.isErased(compiler, elementType.type())) {
+                || ArithmeticUtils.isUnknown(compiler, elementType)) {
             return null;
         }
         String primitiveType = TypeConversionUtils.getPrimitiveType(elementType.type());
@@ -84,6 +86,8 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
         String targetType = returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         GenericTypeInfo genericTypeInfo = returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo();
         List<Optional<Swc4jAstExprOrSpread>> elems = arrayLit.getElems();
+        // A literal next to elements with a type gets their type
+        GenericTypeInfo.ElementType contextType = genericTypeInfo != null ? null : inferContextType(arrayLit);
         if (TypeConversionUtils.isArrayDescriptor(targetType)) {
             generateJavaArray(code, classWriter, arrayLit, new GenericTypeInfo.ElementType(
                     TypeConversionUtils.getArrayElementType(targetType),
@@ -121,8 +125,9 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
                 continue;
             } else {
                 compiler.getExpressionProcessor().generateElement(code, classWriter, elem.getExpr(),
-                        genericTypeInfo == null || !genericTypeInfo.isArray()
-                                ? null : genericTypeInfo.getElementType(i));
+                        genericTypeInfo != null && genericTypeInfo.isArray() ? genericTypeInfo.getElementType(i)
+                                : contextType != null && LiteralUtils.isContextual(elem.getExpr())
+                                && LiteralTypeUtils.isFitting(compiler, elem.getExpr(), contextType) ? contextType : null);
             }
             code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_ARRAYLIST,
                     ConstantJavaMethod.METHOD_ADD, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
@@ -161,6 +166,29 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
     }
 
     /**
+     * Infer the common type of all elements that have a type of their own, which excludes literals.
+     */
+    private GenericTypeInfo.ElementType inferContextType(Swc4jAstArrayLit arrayLit) throws Swc4jByteCodeCompilerException {
+        TypeResolver typeResolver = compiler.getTypeResolver();
+        List<Swc4jAstExprOrSpread> elems = arrayLit.getElems().stream().flatMap(Optional::stream).toList();
+        if (elems.stream().noneMatch(elem -> elem.getSpread().isEmpty() && LiteralUtils.isContextual(elem.getExpr()))) {
+            return null;
+        }
+        GenericTypeInfo.ElementType contextType = null;
+        for (Swc4jAstExprOrSpread elem : elems) {
+            GenericTypeInfo.ElementType type = LiteralUtils.isContextual(elem.getExpr())
+                    ? null : typeResolver.inferElementType(elem.getExpr());
+            if (type != null && elem.getSpread().isPresent()) {
+                type = IterationUtils.getSpreadType(compiler, type);
+            }
+            if (type != null && type.type() != null) {
+                contextType = typeResolver.getCommonType(contextType, type);
+            }
+        }
+        return contextType == null || ArithmeticUtils.isUnknown(compiler, contextType) ? null : contextType;
+    }
+
+    /**
      * Infer the type of the elements of a literal. The type of integers is not known, because the list can get fractions
      * later.
      *
@@ -171,18 +199,23 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
         TypeResolver typeResolver = compiler.getTypeResolver();
         GenericTypeInfo.ElementType elementType = null;
         try {
+            GenericTypeInfo.ElementType contextType = inferContextType(arrayLit);
             for (Optional<Swc4jAstExprOrSpread> elem : arrayLit.getElems()) {
                 if (elem.isEmpty()) {
                     continue;
                 }
-                GenericTypeInfo.ElementType type = typeResolver.inferElementType(elem.get().getExpr());
+                boolean isContextual = contextType != null && elem.get().getSpread().isEmpty()
+                        && LiteralUtils.isContextual(elem.get().getExpr())
+                        && LiteralTypeUtils.isFitting(compiler, elem.get().getExpr(), contextType);
+                GenericTypeInfo.ElementType type = isContextual
+                        ? contextType : typeResolver.inferElementType(elem.get().getExpr());
                 if (elem.get().getSpread().isPresent()) {
                     type = IterationUtils.getSpreadType(compiler, type);
                 }
                 if (type.type() == null) {
                     continue;
                 }
-                if (ConstantJavaType.ABBR_VOID.equals(type.type()) || ArithmeticUtils.isErased(compiler, type.type())
+                if (ConstantJavaType.ABBR_VOID.equals(type.type()) || ArithmeticUtils.isUnknown(compiler, type)
                         || elementType != null && isCharacter(type) != isCharacter(elementType)) {
                     return null;
                 }

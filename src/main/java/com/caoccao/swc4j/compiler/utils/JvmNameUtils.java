@@ -23,6 +23,14 @@ import com.caoccao.swc4j.utils.StringUtils;
  */
 public final class JvmNameUtils {
     /**
+     * The start of the name of the field that holds the getter of an object literal.
+     */
+    public static final String GETTER_PREFIX = "get ";
+    /**
+     * The start of the name of the field that holds the setter of an object literal.
+     */
+    public static final String SETTER_PREFIX = "set ";
+    /**
      * The characters that a class file does not allow in the name of a method or a field, and the backslash.
      */
     private static final String FORBIDDEN_CHARACTERS = "/.;[<>\\";
@@ -72,6 +80,17 @@ public final class JvmNameUtils {
             }
         }
         return encodedName.toString();
+    }
+
+    /**
+     * Get the name of an accessor if another member has its usual name.
+     *
+     * @param name     the name of the property
+     * @param isGetter true for the method that reads the property
+     * @return the name in the class file
+     */
+    public static String getDistinctAccessorName(String name, boolean isGetter) {
+        return (isGetter ? "get$" : "set$") + encode(name);
     }
 
     /**

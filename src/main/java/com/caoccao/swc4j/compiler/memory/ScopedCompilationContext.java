@@ -66,6 +66,15 @@ public final class ScopedCompilationContext {
     }
 
     /**
+     * Continue with a context that was left before.
+     *
+     * @param context the context
+     */
+    public void enterScope(CompilationContext context) {
+        scopeStack.push(context);
+    }
+
+    /**
      * Exits the current scope (typically after finishing a nested compilation unit).
      * The global scope is never removed.
      *

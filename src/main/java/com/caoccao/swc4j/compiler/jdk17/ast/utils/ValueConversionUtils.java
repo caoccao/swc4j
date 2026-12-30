@@ -16,7 +16,10 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
@@ -106,6 +109,22 @@ public final class ValueConversionUtils {
                     TypeConversionUtils.descriptorToInternalName(fromType), ConstantJavaMethod.METHOD_GET_VALUE,
                     "()" + enumValueType));
             convert(compiler, code, classWriter, ast, enumValueType, toType);
+            return;
+        }
+        String targetValueType = CodeBuilder.TYPE_NULL.equals(fromType) ? null : getEnumValueType(compiler, toType);
+        boolean isEnumValue = ConstantJavaType.ABBR_INTEGER.equals(targetValueType)
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(fromType));
+        if (isEnumValue || targetValueType != null && ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
+            if (isEnumValue && isCombination(ast)) {
+                throw new Swc4jByteCodeCompilerException(
+                        compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,
+                        "Type " + getTypeName(compiler, fromType) + " cannot be converted to "
+                                + getTypeName(compiler, toType)
+                                + ", because a combination of flags is no member of the enum. "
+                                + "Declare its type as int or number");
+            }
+            convert(compiler, code, classWriter, ast, fromType, ConstantJavaType.LJAVA_LANG_OBJECT);
+            generateEnumConversion(code, classWriter, toType);
             return;
         }
         boolean isConverted;
@@ -220,7 +239,10 @@ public final class ValueConversionUtils {
             convertElement(compiler, code, classWriter, ast, toType);
             return true;
         }
-        if (isArrayConversion(compiler, fromType, toType)) {
+        if (isArrayConversion(compiler, fromType, toType) || ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)
+                && (TypeConversionUtils.isArrayDescriptor(toType) || ConstantJavaType.LJAVA_UTIL_LIST.equals(toType)
+                || ConstantJavaType.LJAVA_UTIL_ARRAYLIST.equals(toType))) {
+            // The value of an unknown type can also be the other kind of array
             generateArrayConversion(code, classWriter, toType);
             return true;
         }
@@ -234,24 +256,27 @@ public final class ValueConversionUtils {
                 || !isOpenType(compiler, fromType) && !isOpenType(compiler, toType))) {
             return false;
         }
+        if (isAdapterPossible(compiler, fromType, toType)) {
+            generateUnwrapping(code, classWriter);
+        }
         code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));
         return true;
     }
 
     private static void generateArrayConversion(CodeBuilder code, ClassWriter classWriter, String toType) {
         var cp = classWriter.getConstantPool();
+        int targetClass = cp.addClass(TypeConversionUtils.toInternalName(toType));
         if (TypeConversionUtils.isArrayDescriptor(toType)) {
-            code.iconst(0);
-            CodeGeneratorUtils.newArray(code, classWriter, TypeConversionUtils.getArrayElementType(toType));
+            code.ldc(targetClass);
             code.invokestatic(cp.addMethodRef(
                     ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
-                    "toArray", "(Ljava/util/List;Ljava/lang/Object;)Ljava/lang/Object;"));
-            code.checkcast(cp.addClass(TypeConversionUtils.toInternalName(toType)));
+                    "toArray", "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"));
         } else {
             code.invokestatic(cp.addMethodRef(
                     ConstantJavaType.COM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_ARRAY_STATIC_API_UTILS,
-                    "ofArray", "(Ljava/lang/Object;)Ljava/util/ArrayList;"));
+                    "ofArray", ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
         }
+        code.checkcast(targetClass);
     }
 
     /**
@@ -266,8 +291,37 @@ public final class ValueConversionUtils {
     public static void generateCast(
             ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, String fromType, String toType) {
         if (!TypeConversionUtils.isPrimitiveType(toType) && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
+            JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
+            if (isAdapterPossible(compiler, fromType, toType) || fromInfo != null && fromInfo.isInterface()) {
+                generateUnwrapping(code, classWriter);
+            }
             code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));
         }
+    }
+
+    /**
+     * Convert the value on the stack to the member of an enum of the program.
+     *
+     * @param code        the code builder
+     * @param classWriter the class writer
+     * @param toType      the type descriptor of the enum
+     */
+    public static void generateEnumConversion(CodeBuilder code, ClassWriter classWriter, String toType) {
+        var cp = classWriter.getConstantPool();
+        int enumClass = cp.addClass(TypeConversionUtils.descriptorToInternalName(toType));
+        code.ldc(enumClass);
+        code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "toEnumMember",
+                "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"));
+        code.checkcast(enumClass);
+    }
+
+    /**
+     * Replace an adapter on the stack by the object that it stands for.
+     */
+    private static void generateUnwrapping(CodeBuilder code, ClassWriter classWriter) {
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "unwrap",
+                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
     }
 
     private static JavaTypeInfo getDeclaredType(ByteCodeCompiler compiler, String type) {
@@ -300,7 +354,20 @@ public final class ValueConversionUtils {
     }
 
     /**
-     * Can the elements of a list be copied to a Java array, or the other way round.
+     * Can a value be an adapter although the wanted type is the one of the object that the adapter stands for.
+     */
+    private static boolean isAdapterPossible(ByteCodeCompiler compiler, String fromType, String toType) {
+        JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
+        JavaTypeInfo toInfo = getDeclaredType(compiler, toType);
+        return fromInfo != null && fromInfo.isInterface() && (toInfo == null || !toInfo.isInterface())
+                || ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType) && (toInfo != null && !toInfo.isInterface()
+                || ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(toType)
+                || ConstantJavaType.LJAVA_UTIL_MAP.equals(toType));
+    }
+
+    /**
+     * Can the elements of a list be copied to a Java array, or the other way round. The elements of an array of numbers can
+     * also be copied to an array of objects.
      *
      * @param compiler the compiler
      * @param fromType the type of the value
@@ -308,6 +375,14 @@ public final class ValueConversionUtils {
      * @return true : yes, false : no
      */
     public static boolean isArrayConversion(ByteCodeCompiler compiler, String fromType, String toType) {
+        if (TypeConversionUtils.isArrayDescriptor(fromType) && TypeConversionUtils.isArrayDescriptor(toType)) {
+            String fromElementType = TypeConversionUtils.getArrayElementType(fromType);
+            String toElementType = TypeConversionUtils.getArrayElementType(toType);
+            return TypeConversionUtils.isPrimitiveType(fromElementType)
+                    && !TypeConversionUtils.isPrimitiveType(toElementType)
+                    && ClassHierarchyUtils.isAssignable(
+                    compiler, TypeConversionUtils.getWrapperType(fromElementType), toElementType);
+        }
         return TypeConversionUtils.isArrayDescriptor(toType)
                 ? ClassHierarchyUtils.isAssignable(compiler, fromType, ConstantJavaType.LJAVA_UTIL_LIST)
                 : TypeConversionUtils.isArrayDescriptor(fromType)
@@ -324,6 +399,15 @@ public final class ValueConversionUtils {
         return fromInfo != null && !fromInfo.isInterface() && isToInterface
                 || getDeclaredType(compiler, toType) != null
                 && ClassHierarchyUtils.isAssignable(compiler, fromType, ConstantJavaType.LJAVA_UTIL_LIST);
+    }
+
+    private static boolean isCombination(ISwc4jAst ast) {
+        ISwc4jAst innerAst = ast instanceof ISwc4jAstExpr expr ? AstUtils.stripParentheses(expr) : ast;
+        return innerAst instanceof Swc4jAstBinExpr binExpr && ArithmeticUtils.isBitwise(binExpr.getOp())
+                || innerAst instanceof Swc4jAstAssignExpr assignExpr && switch (assignExpr.getOp()) {
+            case BitAndAssign, BitOrAssign, BitXorAssign, LShiftAssign, RShiftAssign, ZeroFillRShiftAssign -> true;
+            default -> false;
+        };
     }
 
     /**

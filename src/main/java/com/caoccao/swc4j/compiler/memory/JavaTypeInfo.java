@@ -88,6 +88,7 @@ public final class JavaTypeInfo {
      */
     private boolean exported = true;
     private boolean imported;
+    private GenericTypeInfo indexTypeInfo;
 
     /**
      * Constructs a JavaTypeInfo for a class type.
@@ -242,6 +243,15 @@ public final class JavaTypeInfo {
      */
     public Map<String, FieldInfo> getFields() {
         return fields;
+    }
+
+    /**
+     * Get the types of the members that the index signature of a class allows.
+     *
+     * @return the types of the keys and the values, or null if the class has no index signature
+     */
+    public GenericTypeInfo getIndexTypeInfo() {
+        return indexTypeInfo;
     }
 
     /**
@@ -567,6 +577,15 @@ public final class JavaTypeInfo {
      */
     public void setImported(boolean imported) {
         this.imported = imported;
+    }
+
+    /**
+     * Set the types of the members that the index signature of a class allows.
+     *
+     * @param indexTypeInfo the types of the keys and the values
+     */
+    public void setIndexTypeInfo(GenericTypeInfo indexTypeInfo) {
+        this.indexTypeInfo = indexTypeInfo;
     }
 
     /**

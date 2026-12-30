@@ -18,16 +18,22 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
+import com.caoccao.swc4j.ast.miscs.Swc4jAstSwitchCase;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBreakStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstContinueStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstReturnStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstSwitchStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstThrowStmt;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
+
+import java.util.List;
 
 /**
  * Utility class for control flow analysis.
@@ -53,6 +59,14 @@ public final class ControlFlowUtils {
         boolean isConsLeft = isLeft(compiler, ifStmt.getCons());
         boolean isAltLeft = ifStmt.getAlt().isPresent() && isLeft(compiler, ifStmt.getAlt().get());
         return isConsLeft == isAltLeft ? null : isAltLeft;
+    }
+
+    /**
+     * Can a statement of a switch statement end the switch statement.
+     */
+    private static boolean hasBreak(ISwc4jAst ast) {
+        return ast instanceof Swc4jAstBreakStmt || !(ast instanceof ISwc4jAstExpr)
+                && ast.getChildNodes().stream().anyMatch(ControlFlowUtils::hasBreak);
     }
 
     /**
@@ -90,6 +104,49 @@ public final class ControlFlowUtils {
                     && isLeft(compiler, ifStmt.getCons()) && isLeft(compiler, ifStmt.getAlt().get());
         }
         return stmt instanceof Swc4jAstReturnStmt || stmt instanceof Swc4jAstThrowStmt
-                || stmt instanceof Swc4jAstBreakStmt || stmt instanceof Swc4jAstContinueStmt;
+                || stmt instanceof Swc4jAstBreakStmt || stmt instanceof Swc4jAstContinueStmt
+                || stmt instanceof Swc4jAstExprStmt exprStmt
+                && compiler.getCallExpressionProcessor().isReturningNever(exprStmt.getExpr());
+    }
+
+    /**
+     * Do statements always leave the block that contains them.
+     *
+     * @param compiler the compiler
+     * @param stmts    the statements
+     * @return true : yes, false : no
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static boolean isLeft(ByteCodeCompiler compiler, List<ISwc4jAstStmt> stmts)
+            throws Swc4jByteCodeCompilerException {
+        for (ISwc4jAstStmt stmt : stmts) {
+            if (isLeft(compiler, stmt)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Do all clauses of a switch statement leave the function or a loop around it, so that the statements after it only run
+     * if no label has the value.
+     *
+     * @param compiler   the compiler
+     * @param switchStmt the switch statement
+     * @return true : yes, false : no
+     * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
+     */
+    public static boolean isLeftByAllClauses(ByteCodeCompiler compiler, Swc4jAstSwitchStmt switchStmt)
+            throws Swc4jByteCodeCompilerException {
+        List<Swc4jAstSwitchCase> cases = switchStmt.getCases();
+        for (int i = 0; i < cases.size(); i++) {
+            List<ISwc4jAstStmt> stmts = cases.get(i).getCons();
+            boolean isContinued = stmts.isEmpty() && i < cases.size() - 1;
+            if (cases.get(i).getTest().isEmpty() || !isContinued && !isLeft(compiler, stmts)
+                    || stmts.stream().anyMatch(ControlFlowUtils::hasBreak)) {
+                return false;
+            }
+        }
+        return !cases.isEmpty();
     }
 }

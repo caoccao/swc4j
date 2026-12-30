@@ -139,6 +139,20 @@ public final class InferredTypeRegistry {
     }
 
     /**
+     * Turn a variable or a field that starts with a member of an enum into a number, because the program calculates with
+     * it.
+     *
+     * @param declaration the declaration or null if the type was declared
+     * @param valueType   the type of the values of the enum
+     */
+    public void widenEnum(ISwc4jAst declaration, String valueType) {
+        if (declaration != null && !types.containsKey(declaration)) {
+            types.put(declaration, valueType);
+            changed = true;
+        }
+    }
+
+    /**
      * An assignment of a value to a variable or a field.
      */
     private record Assignment(ISwc4jAst declaration, String type, String valueType) {

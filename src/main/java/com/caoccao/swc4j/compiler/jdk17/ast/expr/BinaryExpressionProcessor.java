@@ -137,9 +137,8 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
             ClassWriter classWriter,
             Swc4jAstBinExpr binExpr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
-        String leftType = compiler.getTypeResolver().inferTypeFromExpr(binExpr.getLeft());
-        String rightType = compiler.getTypeResolver().inferTypeFromExpr(binExpr.getRight());
-        String resultType = ArithmeticUtils.getResultType(compiler, binExpr.getOp(), leftType, rightType);
+        String resultType =
+                ArithmeticUtils.getResultType(compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight());
         // A value of an unknown type is a string if the surroundings want a string
         boolean isString = ConstantJavaType.LJAVA_LANG_STRING.equals(resultType)
                 || ConstantJavaType.LJAVA_LANG_OBJECT.equals(resultType)
@@ -506,9 +505,8 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                         && !TypeConversionUtils.isPrimitiveType(String.valueOf(type.type())) ? leftType : type;
             }
             default -> {
-                return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(compiler, binExpr.getOp(),
-                        typeResolver.inferTypeFromExpr(binExpr.getLeft()),
-                        typeResolver.inferTypeFromExpr(binExpr.getRight())), null);
+                return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(
+                        compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight()), null);
             }
         }
     }

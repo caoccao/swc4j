@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.utils.json;
 
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AdaptedValue;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.EnumValue;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.FunctionApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ObjectApiUtils;
 
 import java.lang.reflect.Array;
@@ -36,6 +37,7 @@ public final class DefaultJsonProvider implements JsonProvider {
     public static final DefaultJsonProvider INSTANCE = new DefaultJsonProvider();
 
     private static final int MAX_DEPTH = 512;
+    private static final String METHOD_TO_JSON = "toJSON";
 
     private DefaultJsonProvider() {
     }
@@ -65,6 +67,8 @@ public final class DefaultJsonProvider implements JsonProvider {
         Map<String, Object> entries = new LinkedHashMap<>();
         ObjectApiUtils.getKeys(map).forEach(key -> entries.put(key, null));
         map.forEach((key, value) -> entries.put(ObjectApiUtils.toText(key), value));
+        // JSON has no functions
+        entries.values().removeIf(FunctionApiUtils::isFunction);
         return entries.entrySet();
     }
 
@@ -391,6 +395,31 @@ public final class DefaultJsonProvider implements JsonProvider {
         visited.remove(list);
     }
 
+    /**
+     * Write an instance of a class as an object with its public properties. The class can have a method toJSON(), whose
+     * result replaces the instance.
+     */
+    private static void writeInstance(
+            StringBuilder sb, Object value, String indent, String currentIndent,
+            Object resolvedReplacer, IdentityHashMap<Object, Boolean> visited, int depth) {
+        if (FunctionApiUtils.isFunction(value)) {
+            sb.append("null");
+            return;
+        }
+        if (visited.containsKey(value)) {
+            throw new RuntimeException("Converting circular structure to JSON");
+        }
+        visited.put(value, Boolean.TRUE);
+        if (ObjectApiUtils.getMember(value, METHOD_TO_JSON) != null) {
+            writeValue(sb, FunctionApiUtils.callMember(value, METHOD_TO_JSON, new Object[0]),
+                    indent, currentIndent, resolvedReplacer, visited, depth + 1);
+        } else {
+            writeObject(sb, ObjectApiUtils.getMembers(value),
+                    indent, currentIndent, resolvedReplacer, visited, depth);
+        }
+        visited.remove(value);
+    }
+
     @SuppressWarnings("unchecked")
     private static void writeObject(
             StringBuilder sb, Map<?, ?> map, String indent, String currentIndent,
@@ -409,7 +438,7 @@ public final class DefaultJsonProvider implements JsonProvider {
         if (resolvedReplacer instanceof Set<?> replacerSet) {
             for (Object keyObj : replacerSet) {
                 String key = (String) keyObj;
-                if (!map.containsKey(key)) {
+                if (!map.containsKey(key) || FunctionApiUtils.isFunction(map.get(key))) {
                     continue;
                 }
                 Object value = map.get(key);
@@ -603,7 +632,7 @@ public final class DefaultJsonProvider implements JsonProvider {
             writeArray(sb, list, indent, currentIndent, resolvedReplacer, visited, depth);
             return;
         }
-        sb.append("{}");
+        writeInstance(sb, value, indent, currentIndent, resolvedReplacer, visited, depth);
     }
 
     @Override

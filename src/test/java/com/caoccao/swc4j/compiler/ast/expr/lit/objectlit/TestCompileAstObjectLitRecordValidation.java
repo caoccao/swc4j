@@ -21,6 +21,8 @@ import com.caoccao.swc4j.compiler.JdkVersion;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
@@ -273,22 +275,18 @@ public class TestCompileAstObjectLitRecordValidation extends BaseTestCompileSuit
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testRecordSpreadKeyTypeMismatch(JdkVersion jdkVersion) {
-        Throwable exception = catchThrowable(() -> {
-            getCompiler(jdkVersion).compile("""
-                    namespace com {
-                      export class A {
-                        test() {
-                          const source: Record<number, string> = {1: "one"}
-                          const obj: Record<string, string> = {...source}
-                          return obj
-                        }
-                      }
-                    }""");
-        });
-        assertThat(exception).isInstanceOf(Exception.class);
-        String causeMessage = exception.getMessage();
-        assertThat(causeMessage).as("Expected spread key type mismatch error, got: " + causeMessage).contains("incompatible key type");
+    public void testRecordSpreadConvertsKeys(JdkVersion jdkVersion) throws Exception {
+        // As in JavaScript, the keys of an object are strings
+        assertThat((Object) getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test() {
+                      const source: Record<number, string> = {1: "one"}
+                      const obj: Record<string, string> = {...source}
+                      return obj
+                    }
+                  }
+                }""").createInstanceRunner("com.A").invoke("test")).isEqualTo(Map.of("1", "one"));
     }
 
     @ParameterizedTest

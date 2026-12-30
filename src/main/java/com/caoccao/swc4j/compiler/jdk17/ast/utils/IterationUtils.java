@@ -56,7 +56,10 @@ public final class IterationUtils {
         ElementType iterableType = compiler.getTypeResolver().inferElementType(forOfStmt.getRight());
         // A loop with a single variable gets the entry of the map itself
         if (getIterationType(compiler, iterableType.type()) == IterationType.MAP && !isPattern(forOfStmt.getLeft())) {
-            return new ElementType(ConstantJavaType.LJAVA_UTIL_MAP_ENTRY, null);
+            GenericTypeInfo typeInfo = compiler.getMemberResolver().getCollectionTypeInfo(iterableType);
+            return new ElementType(ConstantJavaType.LJAVA_UTIL_MAP_ENTRY, typeInfo == null || !typeInfo.isRecord() ? null
+                    : GenericTypeInfo.ofClass(List.of(
+                    new ElementType(typeInfo.getKeyType(), null), typeInfo.getElementType())));
         }
         ElementType elementType = getSpreadType(compiler, iterableType);
         if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(elementType.type())
@@ -109,7 +112,7 @@ public final class IterationUtils {
         if (iterationType == IterationType.STRING) {
             return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
         }
-        GenericTypeInfo genericTypeInfo = type.genericTypeInfo();
+        GenericTypeInfo genericTypeInfo = compiler.getMemberResolver().getCollectionTypeInfo(type);
         ElementType elementType = genericTypeInfo == null ? null : genericTypeInfo.getElementType();
         if (iterationType == IterationType.ARRAY) {
             return new ElementType(TypeConversionUtils.getArrayElementType(type.type()),

@@ -1299,6 +1299,105 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testVariablesDeclaredAfterFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const g = () => h();
+                  const h = () => 5;
+                  return g()
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const get = () => x;
+                  let x = 1;
+                  x = 2;
+                  return get()
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): boolean {
+                  const isEven = (n: int) => n === 0 || isOdd(n-1);
+                  const isOdd = (n: int) => n !== 0 && isEven(n-1);
+                  return isEven(4)
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const get = () => o.v;
+                  const o = {v: 3};
+                  return get() as int
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const g = () => h(3);
+                  const k = 2;
+                  const h = (n: number): number => n/k;
+                  const even = (n: number): boolean => n === 0?true: odd(n-1);
+                  const odd = (n: number): boolean => n === 0?false: even(n-1);
+                  return [g(), even(7), odd(7)]
+                }""")).hasToString("[1.5, false, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const log: Array<string> = [];
+                  const start = () => {
+                    log.push("s");
+                    stop()
+                  };
+                  const stop = () => {
+                    log.push("e"+cnt)
+                  };
+                  let cnt = 0;
+                  cnt++;
+                  start();
+                  return log.join()
+                }""")).isEqualTo("s,e1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const a = () => b();
+                  const b = () => c();
+                  const c = () => 7;
+                  return a()
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const a = () => b()+1;
+                  const k = 3;
+                  const b = () => k*2;
+                  return a()
+                }""")).isEqualTo(7);
+        assertNotCompilable(jdkVersion, """
+                export function f(): Object {
+                  const a = () => b();
+                  const b = () => a();
+                  return a()
+                }""", "The type of the result of a cannot be inferred, because it depends on a function that depends on it");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): Object {
+                  const a = (n: int) => n>0?b(n-1): 0;
+                  const b = (n: int) => n>0?c(n-1): 1;
+                  const c = (n: int) => a(n);
+                  return a(5)
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                export function f(): int {
+                  const g = () => x+1;
+                  const {x} = {x: 4};
+                  return g() as int
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  run(): string {
+                    const g = () => this.n+h();
+                    const h = () => "!";
+                    return g()
+                  }
+                  n: string = "q"
+                }
+                export function f(): string {
+                  return new A().run()
+                }""")).isEqualTo("q!");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testVariablesOfLoopIterations(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { IntSupplier } from "java.util.function";

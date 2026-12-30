@@ -74,6 +74,67 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testClassesOfParentClassLoader(JdkVersion jdkVersion) throws Exception {
+        ClassLoader parentClassLoader = compile(jdkVersion, """
+                namespace acme {
+                  export class Item {
+                    n: int = 1
+                  }
+                  export class Order {
+                    total: int = 1
+                  }
+                  export function f(): int {
+                    return new Order().total
+                  }
+                }""", false).getClass("acme.Order").getClassLoader();
+        // The classes of the program have the same names as the ones of the application, but other members
+        Map<String, Integer> programs = Map.of("""
+                namespace acme {
+                  export class Order {
+                    total: int = 5
+                    price(): int {
+                      return this.total
+                    }
+                  }
+                  export function f(): int {
+                    return new Order().price()
+                  }
+                }""", 5, """
+                namespace acme {
+                  export class Order {
+                    total: int = 6
+                    price(): int {
+                      return this.total
+                    }
+                  }
+                  export class Big extends Order {
+                  }
+                  export function f(): int {
+                    return new Big().price()
+                  }
+                }""", 6, """
+                namespace acme {
+                  export interface Item {
+                    n: int
+                  }
+                  export class Pen implements Item {
+                    n: int = 7
+                  }
+                  export function f(): int {
+                    const i: Item = new Pen()
+                    return i.n
+                  }
+                }""", 7);
+        for (Map.Entry<String, Integer> entry : programs.entrySet()) {
+            ByteCodeRunner byteCodeRunner = ByteCodeCompiler.of(ByteCodeCompilerOptions.builder()
+                    .jdkVersion(jdkVersion).parentClassLoader(parentClassLoader).build()).compile(entry.getKey());
+            Object result = byteCodeRunner.createStaticRunner("acme.$").invoke("f");
+            Assertions.assertThat(result).as(entry.getKey()).isEqualTo(entry.getValue());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCodeLength(JdkVersion jdkVersion) throws Exception {
         String template = "export function f(): int { let i: int = 0; %s return i }";
         // Every statement has 4 bytes, and a method cannot have more than 65,535
@@ -380,6 +441,189 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                   }
                   return i;
                 }""".formatted(longBody))).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLoopsAtStartOfFunctions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(n: int): int {
+                  while (n>0) {
+                    const half = n/2;
+                    n--
+                  }
+                  return n
+                }
+                export function f(): int {
+                  return g(3)
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function take(q: Array<string>): string {
+                  while (q.length>1) {
+                    const x = q.shift()!;
+                    q.push(x+"");
+                    if (x === "a")return q.join("")
+                  }
+                  return ""
+                }
+                export function f(): string {
+                  return take(["a", "b"])
+                }""")).isEqualTo("ba");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Queue {
+                  jobs: Array<() => void> = [];
+                  run(): void {
+                    while (this.jobs.length>0) {
+                      const job = this.jobs.shift()!;
+                      job()
+                    }
+                  }
+                }
+                export function f(): int {
+                  let n: int = 0;
+                  const q = new Queue();
+                  q.jobs.push(() => {
+                    n += 1
+                  });
+                  q.jobs.push(() => {
+                    n += 2
+                  });
+                  q.run();
+                  return n
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function sum(l: Array<int>, i: int): int {
+                  for (;i<l.length;i++) {
+                    const x: int = l[i];
+                    l[0] = l[0]+x
+                  }
+                  return l[0]
+                }
+                export function f(): int {
+                  return sum([1, 2, 3], 1)
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(n: int): int {
+                  do {
+                    const s = "a";
+                    n--
+                  } while (n>0);
+                  return n
+                }
+                export function f(): int {
+                  return g(3)
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const g = (n: int): int => {
+                  while (n>0) {
+                    const s = "a";
+                    n--
+                  }
+                  return n
+                };
+                export function f(): int {
+                  return g(3)
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(n: int): int {
+                  while (true) {
+                    for (const x of [1, 2]) {
+                      n++;
+                      if (n>2)return n
+                    }
+                  }
+                }
+                export function f(): int {
+                  return g(0)
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class T {
+                  static n: int = 3;
+                  static m: int = 0;
+                  static add(): void {
+                    while (T.n>0) {
+                      const q: int = T.n;
+                      T.n--;
+                      T.m += q
+                    }
+                  }
+                }
+                export function f(): int {
+                  T.add();
+                  return T.m
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(q: Array<number>): number {
+                  while (q.length>1) {
+                    const a = q.shift()!, b = q.shift()!;
+                    q.push(a+b)
+                  }
+                  return q[0]
+                }
+                export function f(): Object {
+                  return g([1, 2, 3, 4.5])
+                }""")).isEqualTo(10.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(n: number): string {
+                  for (;;) {
+                    const s = "x"+n;
+                    try {
+                      if (n>2)return s;
+                      n++
+                    } finally {
+                      n++
+                    }
+                  }
+                }
+                export function f(): Object {
+                  return g(0)
+                }""")).isEqualTo("x4");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(s: string): string {
+                  do {
+                    const c = s[0];
+                    if (c === " ")s = s.slice(1);
+                    else return s
+                  } while (true)
+                }
+                export function f(): Object {
+                  return g("  ab")
+                }""")).isEqualTo("ab");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function gcd(a: number, b: number): number {
+                  while (b) {
+                    const t = b;
+                    b = a%b;
+                    a = t
+                  }
+                  return a
+                }
+                export function f(): Object {
+                  return [gcd(12, 18), gcd(7, 3)]
+                }""")).hasToString("[6.0, 1.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function bs(a: Array<number>, x: number): number {
+                  let lo = 0, hi = a.length-1;
+                  while (lo <= hi) {
+                    const m = (lo+hi)>>1;
+                    if (a[m] === x)return m;
+                    if (a[m]<x)lo = m+1;
+                    else hi = m-1
+                  }
+                  return -1
+                }
+                function bs2(a: Array<number>, x: number, lo: number, hi: number): number {
+                  while (lo <= hi) {
+                    const m = (lo+hi)>>>1;
+                    if (a[m] === x)return m;
+                    if (a[m]<x)lo = m+1;
+                    else hi = m-1
+                  }
+                  return ~lo
+                }
+                export function f(): Object {
+                  return [bs([1, 3, 5, 7], 5), bs([1], 2), bs2([1, 3, 5], 4, 0, 2), bs2([1, 3, 5], 3, 0, 2)]
+                }""")).hasToString("[2.0, -1.0, -3.0, 1.0]");
     }
 
     @ParameterizedTest

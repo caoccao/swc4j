@@ -152,6 +152,8 @@ public class LocalVariableTable {
             LocalVariable.Details details) {
         int holderIndex = needsHolder ? allocateTemporary(ConstantJavaType.ARRAY_PREFIX + type) : -1;
         LocalVariable localVariable = new LocalVariable(name, type, index, mutable, holderIndex, details);
+        // The variable of a rest parameter is a list, but the slot starts with an array
+        typesByIndex.put(index, type);
         scopes.get(scopes.size() - 1).put(name, localVariable);
         declaredVariables.put(declaration, localVariable);
         version++;

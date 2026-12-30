@@ -707,17 +707,17 @@ public final class ArrayListApiUtils {
     }
 
     /**
-     * JavaScript's Array.sort.
+     * JavaScript's Array.sort. The comparison is not called for undefined and empty elements, which are the last ones.
      *
      * @param list     the list
      * @param callback the comparison, or null for the default order
      * @return the list
      */
     public static List<Object> sort(List<Object> list, BiFunction<Object, Object, Object> callback) {
-        list.sort(callback == null ? defaultComparator() : (left, right) -> {
+        list.sort(callback == null ? defaultComparator() : Comparator.nullsLast((left, right) -> {
             Object result = callback.apply(left, right);
             return result == null ? 0 : (int) Math.signum(((Number) result).doubleValue());
-        });
+        }));
         return list;
     }
 

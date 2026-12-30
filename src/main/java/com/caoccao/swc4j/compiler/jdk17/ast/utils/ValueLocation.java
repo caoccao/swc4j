@@ -208,6 +208,10 @@ public abstract class ValueLocation {
         }
         if (ast instanceof Swc4jAstMemberExpr memberExpr && !(memberExpr.getProp() instanceof Swc4jAstComputedPropName)) {
             List<Object> receiver = getReference(compiler, memberExpr.getObj());
+            if (receiver == null) {
+                String className = getClassReference(compiler, memberExpr.getObj());
+                receiver = className == null ? null : List.of("class " + className);
+            }
             if (receiver != null) {
                 List<Object> reference = new ArrayList<>(receiver);
                 reference.add(getMemberName(compiler, memberExpr));
@@ -370,10 +374,30 @@ public abstract class ValueLocation {
             // A string can be the name of a property such as length
             return ArithmeticUtils.isErased(compiler, keyType) || ConstantJavaType.LJAVA_LANG_STRING.equals(keyType)
                     ? new EntryLocation(compiler, ast, receiver, GenericTypeInfo.ElementType.OBJECT, keyExpr, name)
-                    : new ListElementLocation(compiler, ast, receiver, objTypeInfo, keyExpr);
+                    : new ListElementLocation(
+                    compiler, ast, receiver, memberResolver.getCollectionTypeInfo(objElementType), keyExpr);
         }
         if (ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_UTIL_MAP)) {
-            return new EntryLocation(compiler, ast, receiver, objElementType, keyExpr, name);
+            return new EntryLocation(compiler, ast, receiver,
+                    objElementType.withTypeInfo(memberResolver.getCollectionTypeInfo(objElementType)), keyExpr, name);
+        }
+        if (name != null && keyExpr == null) {
+            OptionalMethodLocation location =
+                    OptionalMethodLocation.of(compiler, ast, receiver, owner, name, objElementType);
+            if (location != null) {
+                return location;
+            }
+        }
+        if (isLength
+                && ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, objType))) {
+            return new LengthLocation(compiler, ast, receiver, objType);
+        }
+        GenericTypeInfo indexTypeInfo =
+                name != null && name.startsWith("#") ? null : memberResolver.findIndexTypeInfo(owner);
+        if (indexTypeInfo != null) {
+            // The runtime helper looks for a declared member first
+            return new EntryLocation(compiler, ast, receiver,
+                    new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, indexTypeInfo), keyExpr, name);
         }
         MemberResolver.ResolvedProperty indexProperty =
                 name != null && name.startsWith("#") ? null : memberResolver.findProperty(owner, JavaTypeInfo.INDEX_PROPERTY);
@@ -659,6 +683,64 @@ public abstract class ValueLocation {
         return false;
     }
 
+    /**
+     * An optional method of an interface, whose value is null if the object does not have it.
+     */
+    private static final class OptionalMethodLocation extends ReceiverLocation {
+        private final String name;
+
+        private OptionalMethodLocation(
+                ByteCodeCompiler compiler,
+                ISwc4jAst ast,
+                CodePart receiver,
+                String name,
+                GenericTypeInfo.ElementType elementType) {
+            super(compiler, ast, receiver, elementType);
+            this.name = name;
+        }
+
+        private static OptionalMethodLocation of(
+                ByteCodeCompiler compiler,
+                ISwc4jAst ast,
+                CodePart receiver,
+                String owner,
+                String name,
+                GenericTypeInfo.ElementType objType) throws Swc4jByteCodeCompilerException {
+            JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+            if (typeInfo == null || !typeInfo.isDeclaredInTypeScript() || !typeInfo.isInterface()) {
+                return null;
+            }
+            for (MemberResolver.ResolvedMethod method : compiler.getMemberResolver().getMethods(owner, name)) {
+                JavaTypeInfo ownerTypeInfo =
+                        compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
+                if (ownerTypeInfo != null && ownerTypeInfo.isOptionalMethod(method.methodInfo())) {
+                    return new OptionalMethodLocation(compiler, ast, receiver, name,
+                            compiler.getFunctionTypeResolver().getFunctionType(method.methodInfo())
+                                    .substitute(compiler.getMemberResolver().getTypeArguments(objType, method.owner())));
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public void checkAssignable() throws Swc4jByteCodeCompilerException {
+            throw getException(compiler, ast, "Cannot assign to the method " + name + ". Declare it as a property");
+        }
+
+        @Override
+        public void generateLoad(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
+            code.ldc(classWriter.getConstantPool().addString(name));
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    OBJECT_API_UTILS, "getMember", OBJECT_OBJECT__OBJECT));
+            convertLoadedValue(code, classWriter, ConstantJavaType.LJAVA_LANG_OBJECT);
+        }
+
+        @Override
+        public void generateStore(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
+            checkAssignable();
+        }
+    }
+
     private static final class ArrayElementLocation extends ReceiverLocation {
         private final ISwc4jAstExpr keyExpr;
         private final String storedType;
@@ -761,7 +843,7 @@ public abstract class ValueLocation {
                 GenericTypeInfo.ElementType objType,
                 ISwc4jAstExpr keyExpr,
                 String name) throws Swc4jByteCodeCompilerException {
-            super(compiler, ast, receiver, getEntryType(compiler, ast, objType, name));
+            super(compiler, ast, receiver, getEntryType(compiler, ast, objType, keyExpr, name));
             this.keyExpr = keyExpr;
             this.name = name;
             GenericTypeInfo objTypeInfo = objType.genericTypeInfo();
@@ -774,13 +856,23 @@ public abstract class ValueLocation {
         }
 
         private static GenericTypeInfo.ElementType getEntryType(
-                ByteCodeCompiler compiler, ISwc4jAst ast, GenericTypeInfo.ElementType objType, String name)
-                throws Swc4jByteCodeCompilerException {
+                ByteCodeCompiler compiler,
+                ISwc4jAst ast,
+                GenericTypeInfo.ElementType objType,
+                ISwc4jAstExpr keyExpr,
+                String name) throws Swc4jByteCodeCompilerException {
             GenericTypeInfo objTypeInfo = objType.genericTypeInfo();
             if (objTypeInfo == null) {
                 return GenericTypeInfo.ElementType.OBJECT;
             }
             Map<String, GenericTypeInfo.ElementType> members = objTypeInfo.getMembers();
+            GenericTypeInfo.ElementType keyType = name != null || keyExpr == null || objTypeInfo.isRecord()
+                    ? null : compiler.getTypeResolver().inferElementType(keyExpr);
+            if (keyType != null && keyType.genericTypeInfo() != null) {
+                // The type of the key names the members
+                GenericTypeInfo.ElementType indexedType = compiler.getTypeResolver().getIndexedType(objType, keyType);
+                return new GenericTypeInfo.ElementType(indexedType.getBoxedType(), indexedType.genericTypeInfo());
+            }
             GenericTypeInfo.ElementType entryType = members != null ? members.get(name)
                     : objTypeInfo.isRecord() ? objTypeInfo.getElementType() : null;
             if (entryType == null && members == null && name != null
@@ -1011,17 +1103,24 @@ public abstract class ValueLocation {
             if (TypeConversionUtils.isArrayDescriptor(objType)) {
                 throw getException(compiler, ast, "Cannot set length on Java array - array size is fixed");
             }
-            if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
+            if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)
+                    || ValueConversionUtils.getEnumValueType(compiler, objType) != null) {
                 throw getException(compiler, ast, "Cannot set the length of a string");
             }
         }
 
         @Override
-        public void generateLoad(CodeBuilder code, ClassWriter classWriter) {
+        public void generateLoad(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
             var cp = classWriter.getConstantPool();
+            boolean isEnum = ValueConversionUtils.getEnumValueType(compiler, objType) != null;
+            if (isEnum) {
+                // A member of an enum is used like its value
+                ValueConversionUtils.convert(
+                        compiler, code, classWriter, ast, objType, ConstantJavaType.LJAVA_LANG_STRING);
+            }
             if (TypeConversionUtils.isArrayDescriptor(objType)) {
                 code.arraylength();
-            } else if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
+            } else if (isEnum || ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
                 code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
                         ConstantJavaMethod.METHOD_LENGTH, ConstantJavaDescriptor.__I));
             } else {

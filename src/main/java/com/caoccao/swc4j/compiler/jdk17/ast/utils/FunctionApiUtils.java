@@ -17,9 +17,14 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
+
+import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -44,6 +49,9 @@ public final class FunctionApiUtils {
      * @return the result, which is null if the function returns nothing
      */
     public static Object call(Object function, Object[] args) {
+        if (function instanceof MethodValue methodValue) {
+            return callMember(methodValue.object(), methodValue.name(), args);
+        }
         Method method = function == null ? null : FUNCTION_METHODS.get(function.getClass()).orElse(null);
         if (method == null) {
             throw function == null ? new NullPointerException("Cannot call null")
@@ -65,12 +73,28 @@ public final class FunctionApiUtils {
             return call(object, args);
         }
         if (object != null) {
-            Method method = MemberApiUtils.findMethod(object.getClass(), name, args.length);
-            if (method != null) {
-                return invoke(object, method, args);
+            // An overload for less arguments calculates the default values of the others
+            for (int count = args.length; count >= 0 && (count == args.length || args[count] == null); count--) {
+                boolean isLast = count == 0 || args[count - 1] != null;
+                Method method = MemberApiUtils.findMethod(object.getClass(), name, count);
+                if (method != null && (isLast || MemberApiUtils.findMethod(object.getClass(), name, count - 1) == null)) {
+                    return invokeWithDefaults(object, method, name, Arrays.copyOf(args, count));
+                }
             }
         }
         return call(ObjectApiUtils.getMember(object, name), args);
+    }
+
+    /**
+     * Call an optional method of an object.
+     *
+     * @param object the object, which can be the function itself
+     * @param name   the name of the method
+     * @param args   the arguments
+     * @return the result, which is null if the object has no such method
+     */
+    public static Object callOptionalMember(Object object, String name, Object[] args) {
+        return isFunction(object) || ObjectApiUtils.getMember(object, name) != null ? callMember(object, name, args) : null;
     }
 
     private static Method findFunctionMethod(Class<?> clazz) {
@@ -120,6 +144,33 @@ public final class FunctionApiUtils {
         } catch (IllegalAccessException e) {
             throw new ClassCastException("Cannot call " + method + ": " + e.getMessage());
         }
+    }
+
+    /**
+     * Call a method. An undefined argument before other ones selects the default value of its parameter.
+     */
+    private static Object invokeWithDefaults(Object object, Method method, String name, Object[] args) {
+        Class<?>[] types = method.getParameterTypes();
+        int maskCount = DefaultMaskUtils.getMaskCount(types.length);
+        Method defaultMethod = Arrays.stream(args).noneMatch(Objects::isNull) || method.isVarArgs() ? null
+                : MemberApiUtils.findSyntheticMethod(object.getClass(),
+                DefaultMaskUtils.getMaskedName(JvmNameUtils.encode(name)), types.length + maskCount);
+        if (defaultMethod == null) {
+            return invoke(object, method, args);
+        }
+        Object[] maskedArgs = Arrays.copyOf(args, types.length + maskCount);
+        int[] masks = new int[maskCount];
+        for (int i = 0; i < args.length; i++) {
+            if (args[i] == null) {
+                masks[i / DefaultMaskUtils.MASK_SIZE] |= DefaultMaskUtils.getBit(i);
+                // The value is not used
+                maskedArgs[i] = Array.get(Array.newInstance(types[i], 1), 0);
+            }
+        }
+        for (int i = 0; i < maskCount; i++) {
+            maskedArgs[types.length + i] = masks[i];
+        }
+        return invoke(object, defaultMethod, maskedArgs);
     }
 
     /**

@@ -33,6 +33,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
+import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.PropertyInfo;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -67,10 +68,11 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry()
                 .resolveByInternalName(classWriter.getClassName());
         PropertyInfo propertyInfo = typeInfo.getProperty(name);
-        return kind == Swc4jAstMethodKind.Setter ? JvmNameUtils.getSetterName(name)
-                // If the type could not be collected, the generation reports the error
-                : propertyInfo == null || propertyInfo.getter() == null ? JvmNameUtils.getGetterName(name, false)
-                : propertyInfo.getter().methodName();
+        boolean isSetter = kind == Swc4jAstMethodKind.Setter;
+        MethodInfo accessor = propertyInfo == null ? null : isSetter ? propertyInfo.setter() : propertyInfo.getter();
+        // If the type could not be collected, the generation reports the error
+        return accessor != null ? accessor.methodName()
+                : isSetter ? JvmNameUtils.getSetterName(name) : JvmNameUtils.getGetterName(name, false);
     }
 
     /**
@@ -110,12 +112,15 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
             return;
         }
         String propertyName = AstUtils.extractPropertyName(classMethod.getKey());
-        String name = classMethod.getKind() == Swc4jAstMethodKind.Method ? JvmNameUtils.encode(propertyName)
+        String name = classMethod.getKind() == Swc4jAstMethodKind.Method ? ClassCollector.getMethodName(compiler,
+                compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(classWriter.getClassName()),
+                propertyName, classMethod.getFunction().getParams().size())
                 : getAccessorName(compiler, classWriter, propertyName, classMethod.getKind());
         int accessFlags = MemberAccess.of(classMethod.getAccessibility()).getAccessFlag()
                 | (classMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0)
                 | (classMethod.isAbstract() ? MethodGenerationUtils.ACC_ABSTRACT : 0);
         MethodGenerationUtils.generateFunction(compiler, classWriter, classMethod.getFunction(), accessFlags, name,
-                getDeclaredFunctions(classMethod.getParent(Swc4jAstClass.class).orElse(null), name), classMethod);
+                getDeclaredFunctions(classMethod.getParent(Swc4jAstClass.class).orElse(null),
+                        JvmNameUtils.encode(propertyName)), classMethod);
     }
 }
