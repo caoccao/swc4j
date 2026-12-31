@@ -3063,6 +3063,53 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInheritedOptionalProperties(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Box<T> { x?: T }
+                interface TextBox extends Box<string> { x?: string }
+                class Empty implements TextBox {}
+                function f() {
+                  const text: TextBox = new Empty();
+                  const box: Box<string> = text;
+                  const missing = box.x === undefined && !("x" in text);
+                  box.x = "a";
+                  const first = text.x;
+                  const present = "x" in text;
+                  text.x = "b";
+                  return [missing, first, box.x, present];
+                }""")).hasToString("[true, a, b, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Box<T> { x?: T }
+                interface TextBox extends Box<string> { x?: string }
+                class Empty implements Box<string>, TextBox {}
+                function f() {
+                  const text: TextBox = new Empty();
+                  const box: Box<string> = text;
+                  box.x = "ok";
+                  return text.x;
+                }""")).isEqualTo("ok");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Base { x?: any }
+                interface Derived extends Base { x?: string }
+                function f() {
+                  const d: Derived = {};
+                  const b: Base = d;
+                  b.x = "ok";
+                  return d.x;
+                }""")).isEqualTo("ok");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Box<T> { x?: T }
+                interface Task extends Box<int> { (): int; x?: int }
+                function f() {
+                  const task: Task = () => 1;
+                  const box: Box<int> = task;
+                  box.x = 2;
+                  return task() + (task.x ?? 0);
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInterfaceBounds(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface Ent {

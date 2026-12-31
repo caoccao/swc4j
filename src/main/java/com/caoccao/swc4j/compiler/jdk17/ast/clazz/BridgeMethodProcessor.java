@@ -424,7 +424,7 @@ public final class BridgeMethodProcessor {
         generateErrorAccessors(classWriter, ast, typeInfo);
         Map<String, InheritedMethod> methods = new LinkedHashMap<>();
         collectMethods(ast, internalName, methods, new HashSet<>());
-        Set<String> optionalFields = new HashSet<>();
+        Map<String, String> optionalFieldTypes = new HashMap<>();
         // A method with the same descriptor overrides exactly this inherited one
         Set<String> inheritedKeys = new HashSet<>();
         Map<String, InheritedMethod> inheritedMethods = new LinkedHashMap<>();
@@ -497,7 +497,7 @@ public final class BridgeMethodProcessor {
                 // Inherit Object's implementation only after looking for a declared implementation or bridge.
                 continue;
             } else if (method.isOptional && method.propertyName != null) {
-                generateOptionalProperty(classWriter, ast, method, optionalFields);
+                generateOptionalProperty(classWriter, ast, method, optionalFieldTypes);
             } else if (method.isOptional && implementations.stream().anyMatch(candidate ->
                     compiler.getInterfaceAdapterResolver().narrowsParameters(methodInfo, candidate))) {
                 throw getException(ast, "The implementation of " + method.name + " narrows a numeric argument");
@@ -866,10 +866,10 @@ public final class BridgeMethodProcessor {
         Map<String, InheritedMethod> methods = new LinkedHashMap<>();
         collectMethods(ast, interfaceName, methods, new HashSet<>());
         generateDefaultOverloads(classWriter, ast, interfaceName);
-        Set<String> optionalFields = new HashSet<>();
+        Map<String, String> optionalFieldTypes = new HashMap<>();
         for (InheritedMethod method : methods.values()) {
             if (method.isOptional && method.propertyName != null) {
-                generateOptionalProperty(classWriter, ast, method, optionalFields);
+                generateOptionalProperty(classWriter, ast, method, optionalFieldTypes);
             } else if (method.isOptional) {
                 generateErrorMethod(classWriter, ast, method.methodInfo, method.name + " is not a function");
             }
@@ -878,26 +878,29 @@ public final class BridgeMethodProcessor {
 
     /**
      * Generate an accessor of an optional property that a class does not mention. The value has a field of its own, because
-     * the program can assign it later.
+     * the program can assign it later. Inherited accessors can have different descriptors after erasure, but all
+     * of them must reference the same field with its declared descriptor.
      */
     private void generateOptionalProperty(
-            ClassWriter classWriter, ISwc4jAst ast, InheritedMethod method, Set<String> optionalFields)
+            ClassWriter classWriter, ISwc4jAst ast, InheritedMethod method, Map<String, String> optionalFieldTypes)
             throws Swc4jByteCodeCompilerException {
         MethodInfo methodInfo = method.methodInfo;
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
-        String type = paramTypes.isEmpty() ? methodInfo.returnType() : paramTypes.get(0);
+        String accessorType = paramTypes.isEmpty() ? methodInfo.returnType() : paramTypes.get(0);
         String fieldName = JvmNameUtils.encode(method.propertyName);
-        if (optionalFields.add(fieldName)) {
-            classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC, fieldName, type);
-        }
-        int fieldRef = classWriter.getConstantPool().addFieldRef(classWriter.getClassName(), fieldName, type);
+        String fieldType = optionalFieldTypes.computeIfAbsent(fieldName, name -> {
+            classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC, name, accessorType);
+            return accessorType;
+        });
+        int fieldRef = classWriter.getConstantPool().addFieldRef(classWriter.getClassName(), fieldName, fieldType);
         CodeBuilder code = new CodeBuilder();
         code.aload(0);
         if (paramTypes.isEmpty()) {
             code.getfield(fieldRef);
-            code.areturn();
+            ForwardingUtils.generateReturn(compiler, code, classWriter, ast, fieldType, accessorType);
         } else {
-            CodeGeneratorUtils.loadParameter(code, 1, type);
+            CodeGeneratorUtils.loadParameter(code, 1, accessorType);
+            ValueConversionUtils.convert(compiler, code, classWriter, ast, accessorType, fieldType);
             code.putfield(fieldRef);
             code.aload(0);
             code.ldc(classWriter.getConstantPool().addString(method.propertyName));
