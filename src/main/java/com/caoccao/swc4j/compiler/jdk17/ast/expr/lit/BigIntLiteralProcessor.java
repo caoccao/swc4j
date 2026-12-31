@@ -158,8 +158,11 @@ public final class BigIntLiteralProcessor extends BaseAstProcessor<Swc4jAstBigIn
     /**
      * Get the signed BigInteger value from a Swc4jAstBigInt node.
      * Applies the sign field to the value.
+     *
+     * @param bigInt the literal
+     * @return the signed integer
      */
-    private BigInteger getSignedValue(Swc4jAstBigInt bigInt) {
+    public BigInteger getSignedValue(Swc4jAstBigInt bigInt) {
         BigInteger value = bigInt.getValue();
         if (bigInt.getSign() == Swc4jAstBigIntSign.Minus) {
             return value.negate();

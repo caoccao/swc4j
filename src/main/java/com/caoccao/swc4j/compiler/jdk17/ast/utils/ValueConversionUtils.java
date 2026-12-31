@@ -64,7 +64,16 @@ public final class ValueConversionUtils {
         return true;
     }
 
-    private static void checkMembers(ByteCodeCompiler compiler, ISwc4jAst ast, String fromType, String toType)
+    /**
+     * Check the source type at an assignment to an interface before type erasure.
+     *
+     * @param compiler the compiler
+     * @param ast      the value being converted
+     * @param fromType the source descriptor
+     * @param toType   the target descriptor
+     * @throws Swc4jByteCodeCompilerException if a required member is missing or incompatible
+     */
+    public static void checkMembers(ByteCodeCompiler compiler, ISwc4jAst ast, String fromType, String toType)
             throws Swc4jByteCodeCompilerException {
         boolean isFunction = compiler.getFunctionTypeResolver().isPureFunctionType(fromType);
         String missingMember = !isFunction && getDeclaredType(compiler, fromType) == null
@@ -253,7 +262,9 @@ public final class ValueConversionUtils {
         }
         InterfaceAdapterResolver interfaceAdapterResolver = compiler.getInterfaceAdapterResolver();
         if (interfaceAdapterResolver.isAdaptable(fromType, toType)) {
-            checkMembers(compiler, ast, fromType, toType);
+            if (!ClassHierarchyUtils.isAssignable(compiler, toType, fromType)) {
+                checkMembers(compiler, ast, fromType, toType);
+            }
             interfaceAdapterResolver.generateAdaptation(code, classWriter, ast, toType);
             return true;
         }

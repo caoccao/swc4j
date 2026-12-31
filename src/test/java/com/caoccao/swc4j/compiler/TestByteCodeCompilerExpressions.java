@@ -141,6 +141,25 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAssertedAssignmentTargets(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const counts: Record<string, number> = { a: 5 };
+                  counts["a"]!++;
+                  counts.a! += 1;
+                  return counts;
+                }""")).hasToString("{a=7.0}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5;
+                  (x as number)++;
+                  (x as number) *= 2;
+                  return x;
+                }""")).isEqualTo(12.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testAssignmentsAsValues(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {

@@ -16,7 +16,6 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
-import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.*;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
@@ -229,16 +228,6 @@ public final class TsInterfaceCollector {
                 compiler.getMemory().getScopedSourceCode().getSourceCode(), ast, message);
     }
 
-    private String getPropertyName(ISwc4jAstExpr key) throws Swc4jByteCodeCompilerException {
-        String name = key instanceof Swc4jAstIdent ident ? ident.getSym()
-                : key instanceof ISwc4jAstPropName propName ? AstUtils.extractPropertyName(propName) : null;
-        if (name == null) {
-            throw getException(key, "The name of an interface member has to be a constant: "
-                    + AstUtils.getSourceText(compiler, key));
-        }
-        return name;
-    }
-
     private GenericTypeInfo.ElementType mapType(Optional<Swc4jAstTsTypeAnn> typeAnn, boolean isOptional)
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
@@ -289,18 +278,18 @@ public final class TsInterfaceCollector {
             throws Swc4jByteCodeCompilerException {
         for (ISwc4jAstTsTypeElement element : interfaceDecl.getBody().getBody()) {
             if (element instanceof Swc4jAstTsPropertySignature property) {
-                String name = getPropertyName(property.getKey());
+                String name = AstUtils.extractSignatureName(compiler, property.getKey());
                 processGetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
                 if (!property.isReadonly()) {
                     processSetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
                 }
             } else if (element instanceof Swc4jAstTsMethodSignature method) {
-                processSignature(getPropertyName(method.getKey()), method.getTypeParams(), method.getParams(),
+                processSignature(AstUtils.extractSignatureName(compiler, method.getKey()), method.getTypeParams(), method.getParams(),
                         method.getTypeAnn(), ConstantJavaType.ABBR_VOID, method.isOptional(), typeInfo);
             } else if (element instanceof Swc4jAstTsGetterSignature getter) {
-                processGetter(getPropertyName(getter.getKey()), getter.getTypeAnn(), false, typeInfo);
+                processGetter(AstUtils.extractSignatureName(compiler, getter.getKey()), getter.getTypeAnn(), false, typeInfo);
             } else if (element instanceof Swc4jAstTsSetterSignature setter) {
-                processSetter(getPropertyName(setter.getKey()), compiler.getTypeResolver().getTypeAnn(
+                processSetter(AstUtils.extractSignatureName(compiler, setter.getKey()), compiler.getTypeResolver().getTypeAnn(
                         (ISwc4jAstPat) setter.getParam()), false, typeInfo);
             } else if (element instanceof Swc4jAstTsIndexSignature indexSignature) {
                 processIndexSignature(indexSignature, typeInfo);

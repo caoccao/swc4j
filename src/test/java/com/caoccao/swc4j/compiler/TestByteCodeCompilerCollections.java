@@ -592,6 +592,42 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testEnumRecordKeys(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Color {
+                  Red = "red",
+                  Blue = "blue",
+                }
+                function f() {
+                  const prices: Record<Color, number> = { [Color.Red]: 5, [Color.Blue]: 7 };
+                  let sum = 0;
+                  for (const c in prices) sum += prices[c as Color];
+                  return sum;
+                }""")).isEqualTo(12.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Day {
+                  Mon,
+                  Tue,
+                }
+                function f() {
+                  const hours: Record<Day, number> = { [Day.Mon]: 5, [Day.Tue]: 7 };
+                  const copy = { ...hours };
+                  return copy[Day.Mon] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Color {
+                  Red = "red",
+                  Blue = "blue",
+                }
+                function f() {
+                  const prices: Record<Color, number> = { [Color.Red]: 5, [Color.Blue]: 7 };
+                  const { [Color.Red]: r, ...rest } = prices;
+                  return ["red" in prices, prices["red" as Color], JSON.stringify(rest)];
+                }""")).hasToString("[true, 5.0, {\"blue\":7}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testFlattenDuringIteration(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function f() {
@@ -962,6 +998,40 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMemberTypesOfCopies(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Config {
+                  a: number;
+                  tags?: Array<string>;
+                }
+                function f() {
+                  const c = JSON.parse('{"a":5}') as Config;
+                  const copy = { ...c };
+                  return [c.a / 2, copy.a / 2];
+                }""")).hasToString("[2.5, 2.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Point {
+                  x: number = 5;
+                  name = "p";
+                }
+                function f() {
+                  const c = { ...new Point() };
+                  return c.name.toUpperCase();
+                }""")).isEqualTo("P");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Item {
+                  n: number;
+                  tags: Array<string>;
+                }
+                function f() {
+                  const i: Item = { n: 5, tags: ["q"] };
+                  const { n, ...rest } = i;
+                  return rest.tags.map((t) => t.toUpperCase());
+                }""")).hasToString("[Q]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testMembersOfListsWithIn(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function f() {
@@ -1158,6 +1228,33 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
                   };
                   return [o[1], JSON.stringify(o), p["2"], JSON.stringify(p), q[3], "1" in p, 2 in q]
                 }""")).hasToString("[a, {\"1\":\"a\",\"2\":\"b\",\"x\":\"y\"}, b, {\"1\":\"a\",\"2\":\"b\",\"z\":\"q\"}, c, true, true]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNumericKeysOfOrdinaryObjects(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const names = JSON.parse('{"1":"one","2":"two"}') as Record<number, string>;
+                  return [names[1], 2 in names];
+                }""")).hasToString("[one, true]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const NAMES = { 1: "one", 2: "two" };
+                function label(m: Record<number, string>, k: number) {
+                  return m[k] ?? "?";
+                }
+                function f() {
+                  return [label(NAMES, 1), label(NAMES, 3)];
+                }""")).hasToString("[one, ?]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const scores = JSON.parse('{}') as Record<number, number>;
+                  scores[1] = 5;
+                  const hasKey = 1 in scores;
+                  const half = scores[1] / 2;
+                  delete scores[1];
+                  return [hasKey, half, 1 in scores];
+                }""")).hasToString("[true, 2.5, false]");
     }
 
     @ParameterizedTest

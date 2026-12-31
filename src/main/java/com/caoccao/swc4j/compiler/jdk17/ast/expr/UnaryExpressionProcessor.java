@@ -139,7 +139,9 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                             ? null : genericTypeInfo.getMembers() != null
                             ? ConstantJavaType.LJAVA_LANG_STRING : genericTypeInfo.getKeyType());
                 }
-                if (isMap && (genericTypeInfo != null || keyExpr == null)) {
+                if (isMap && (genericTypeInfo != null || keyExpr == null)
+                        && (genericTypeInfo == null || !genericTypeInfo.isRecord()
+                        || ConstantJavaType.LJAVA_LANG_STRING.equals(genericTypeInfo.getKeyType()))) {
                     code.invokeinterface(cp.addInterfaceMethodRef(ConstantJavaType.JAVA_UTIL_MAP,
                             ConstantJavaMethod.METHOD_REMOVE,
                             ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT), 2);

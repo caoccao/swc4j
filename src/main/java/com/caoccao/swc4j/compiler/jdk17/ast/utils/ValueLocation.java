@@ -197,7 +197,7 @@ public abstract class ValueLocation {
             throws Swc4jByteCodeCompilerException {
         return !(memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName)
                 ? getMemberName(compiler, memberExpr)
-                : LiteralUtils.getConstant(compiler, computedPropName.getExpr()) instanceof String name ? name : null;
+                : AstUtils.getConstantName(compiler, computedPropName.getExpr());
     }
 
     private static Swc4jByteCodeCompilerException getException(ByteCodeCompiler compiler, ISwc4jAst ast, String message) {
@@ -359,13 +359,16 @@ public abstract class ValueLocation {
                 : narrow(compiler, memberExpr, ofStaticMember(compiler, memberExpr, classInternalName, name));
     }
 
-    private static ValueLocation ofMember(
+    static ValueLocation ofMember(
             ByteCodeCompiler compiler,
             ISwc4jAst ast,
             GenericTypeInfo.ElementType objElementType,
             String name,
             ISwc4jAstExpr keyExpr,
             CodePart receiver) throws Swc4jByteCodeCompilerException {
+        if (name == null && keyExpr != null) {
+            name = AstUtils.getConstantName(compiler, keyExpr);
+        }
         String objType = objElementType.type();
         GenericTypeInfo objTypeInfo = objElementType.genericTypeInfo();
         boolean isLength = ConstantJavaMethod.METHOD_LENGTH.equals(name);
@@ -407,6 +410,9 @@ public abstract class ValueLocation {
             }
             MemberResolver.ResolvedProperty property = memberResolver.findProperty(owner, name);
             if (property != null) {
+                if (property.propertyInfo().getter() == null) {
+                    memberResolver.checkPendingMember(owner, name);
+                }
                 return PropertyLocation.of(compiler, ast, receiver, property, name, objElementType);
             }
             if (ErrorApiUtils.getPropertyType(name) != null
@@ -471,6 +477,13 @@ public abstract class ValueLocation {
         }
         MemberResolver.ResolvedProperty indexProperty =
                 name != null && name.startsWith("#") ? null : memberResolver.findProperty(owner, JavaTypeInfo.INDEX_PROPERTY);
+        if (indexProperty == null && keyExpr != null) {
+            var members = compiler.getTypeResolver().getMemberTypes(objElementType, true);
+            if (name == null ? !members.isEmpty() : members.containsKey(name)) {
+                return new EntryLocation(compiler, ast, receiver, GenericTypeInfo.ElementType.OBJECT.withTypeInfo(
+                        GenericTypeInfo.ofObject(members, () -> members)), keyExpr, name);
+            }
+        }
         return indexProperty == null ? null
                 : new IndexedPropertyLocation(compiler, ast, receiver, indexProperty, objElementType, keyExpr, name);
     }
@@ -511,6 +524,9 @@ public abstract class ValueLocation {
             return new StaticFieldLocation(compiler, ast, field, name);
         }
         MemberResolver.ResolvedProperty property = memberResolver.findProperty(owner, name);
+        if (property == null || property.propertyInfo().getter() == null) {
+            memberResolver.checkPendingMember(owner, name);
+        }
         return property == null ? null : PropertyLocation.of(compiler, ast, null, property, name, null);
     }
 
@@ -558,12 +574,35 @@ public abstract class ValueLocation {
      */
     public static ValueLocation ofTarget(ByteCodeCompiler compiler, ISwc4jAst ast)
             throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType asserted = null;
+        while (true) {
+            if (ast instanceof Swc4jAstParenExpr paren) {
+                ast = paren.getExpr();
+            } else if (ast instanceof Swc4jAstTsNonNullExpr assertion) {
+                ast = assertion.getExpr();
+            } else if (ast instanceof Swc4jAstTsAsExpr assertion) {
+                if (asserted == null) {
+                    asserted = compiler.getTypeResolver().toValueType(assertion.getTypeAnn());
+                }
+                ast = assertion.getExpr();
+            } else if (ast instanceof Swc4jAstTsTypeAssertion assertion) {
+                if (asserted == null) {
+                    asserted = compiler.getTypeResolver().toValueType(assertion.getTypeAnn());
+                }
+                ast = assertion.getExpr();
+            } else if (ast instanceof Swc4jAstTsSatisfiesExpr assertion) {
+                ast = assertion.getExpr();
+            } else {
+                break;
+            }
+        }
         ValueLocation location = of(compiler, ast);
-        ISwc4jAst innerAst = ast instanceof ISwc4jAstExpr expr ? AstUtils.stripParentheses(expr) : ast;
-        if (innerAst instanceof Swc4jAstMemberExpr memberExpr && getClassReference(compiler, memberExpr.getObj()) == null) {
+        if (ast instanceof Swc4jAstMemberExpr memberExpr && getClassReference(compiler, memberExpr.getObj()) == null) {
             checkWritable(compiler, memberExpr);
         }
-        return location instanceof NarrowedLocation narrowedLocation ? narrowedLocation.location : location;
+        ValueLocation target = location instanceof NarrowedLocation narrowed ? narrowed.location : location;
+        return target == null || asserted == null || !ArithmeticUtils.isErased(compiler, target.getType())
+                ? target : new NarrowedLocation(target, asserted);
     }
 
     private static ValueLocation ofVariable(ByteCodeCompiler compiler, ISwc4jAst ast, String name)
@@ -946,7 +985,10 @@ public abstract class ValueLocation {
             GenericTypeInfo objTypeInfo = objType.genericTypeInfo();
             Map<String, GenericTypeInfo.ElementType> members = objTypeInfo == null ? null : objTypeInfo.getMembers();
             isErased = objTypeInfo == null || !objTypeInfo.isRecord() && (members == null || !members.containsKey(name));
-            isMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType.type());
+            // Numeric records may be views of JSON objects with string keys.
+            isMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType.type())
+                    && (objTypeInfo == null || !objTypeInfo.isRecord()
+                    || ConstantJavaType.LJAVA_LANG_STRING.equals(objTypeInfo.getKeyType()));
             // The runtime helper knows the kind of the object, and the keys of objects are strings
             keyType = !isMap ? null : members != null ? ConstantJavaType.LJAVA_LANG_STRING
                     : objTypeInfo == null ? null : objTypeInfo.getKeyType();
@@ -970,7 +1012,7 @@ public abstract class ValueLocation {
                 GenericTypeInfo.ElementType indexedType = compiler.getTypeResolver().getIndexedType(objType, keyType);
                 return new GenericTypeInfo.ElementType(indexedType.getBoxedType(), indexedType.genericTypeInfo());
             }
-            GenericTypeInfo.ElementType entryType = members != null ? members.get(name)
+            GenericTypeInfo.ElementType entryType = members != null ? name == null ? null : members.get(name)
                     : objTypeInfo.isRecord() ? objTypeInfo.getElementType() : null;
             if (entryType == null && members == null && name != null
                     && objTypeInfo.getKind() == GenericTypeInfo.Kind.UNION) {

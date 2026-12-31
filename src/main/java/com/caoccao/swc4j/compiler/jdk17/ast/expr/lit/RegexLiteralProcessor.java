@@ -55,16 +55,11 @@ public final class RegexLiteralProcessor extends BaseAstProcessor<Swc4jAstRegex>
      */
     private int convertFlags(Swc4jAstRegex regex, String jsFlags) throws Swc4jByteCodeCompilerException {
         int javaFlags = 0;
-        boolean hasUnicodeFlag = jsFlags.contains("u");
 
         for (char flag : jsFlags.toCharArray()) {
             switch (flag) {
                 case 'i':
-                    javaFlags |= Pattern.CASE_INSENSITIVE;
-                    // With 'u', also need UNICODE_CASE for proper Unicode case folding
-                    if (hasUnicodeFlag) {
-                        javaFlags |= Pattern.UNICODE_CASE;
-                    }
+                    javaFlags |= Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
                     break;
                 case 'm':
                     javaFlags |= Pattern.MULTILINE;

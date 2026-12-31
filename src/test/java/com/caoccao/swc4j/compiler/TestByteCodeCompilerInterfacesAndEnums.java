@@ -1335,6 +1335,116 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testComputedInterfaceInitializers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface State {
+                  count: number;
+                  name: string;
+                }
+                function update(s: State, key: string, value: any): State {
+                  return { ...s, [key]: value };
+                }
+                function f() {
+                  return update({ count: 1, name: "x" }, "count", 5).count / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface State {
+                  count: number;
+                  name: string;
+                }
+                const KEY = "name";
+                function f() {
+                  const s: State = { count: 1, name: "x" };
+                  const t: State = { ...s, [KEY]: "zz" };
+                  return t.name;
+                }""")).isEqualTo("zz");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testComputedMemberAccess(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Settings {
+                  width: number;
+                  height: number;
+                }
+                function set<K extends keyof Settings>(s: Settings, k: K, v: Settings[K]) {
+                  s[k] = v;
+                }
+                function f() {
+                  const s: Settings = { width: 5, height: 7 };
+                  set(s, "width", 9);
+                  return s.width / 2;
+                }""")).isEqualTo(4.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Point {
+                  x = 1.5;
+                  y = 2.5;
+                }
+                function f() {
+                  const p = new Point();
+                  const r: Array<any> = [];
+                  for (const k in p) r.push(k, p[k as keyof Point]);
+                  return r;
+                }""")).hasToString("[x, 1.5, y, 2.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Settings {
+                  width: number;
+                }
+                function f() {
+                  const s: Settings = { width: 5 };
+                  const key = "width";
+                  const { [key]: w } = s;
+                  return w / 2;
+                }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstantMemberNames(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Kind {
+                  A = "a",
+                  B = "b",
+                }
+                type Values = { [Kind.A]: number; [Kind.B]: string };
+                function f() {
+                  const v: Values = { [Kind.A]: 5, [Kind.B]: "q" };
+                  return [v[Kind.A] / 2, v[Kind.B].length];
+                }""")).hasToString("[2.5, 1.0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Kind {
+                  A = "a",
+                }
+                interface Values {
+                  [Kind.A]: number;
+                }
+                function f() {
+                  const v: Values = { [Kind.A]: 7 };
+                  return v.a / 2;
+                }""")).isEqualTo(3.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const NAME = "title";
+                class Page {
+                  [NAME] = "z";
+                }
+                function f() {
+                  return new Page().title;
+                }""")).isEqualTo("z");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const KEY = "value";
+                interface Row { [KEY]: number; }
+                type Data = { [KEY]: number };
+                class Calc { [KEY](x: number) { return x / 2; } }
+                function f() {
+                  const x: Row = { [KEY]: 5 };
+                  const y: Data = { [KEY]: 7 };
+                  return [x.value / 2, y.value / 2, new Calc().value(9)];
+                }""")).hasToString("[2.5, 3.5, 4.5]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstantsOfJavaEnumsAsCaseLabels(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import {TimeUnit} from 'java.util.concurrent';
@@ -1345,6 +1455,40 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   }
                   return 0
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultOverloadsWithDifferentResults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const out: Array<string> = [];
+                interface Logger {
+                  log(m: string, level?: any): void;
+                }
+                class Console implements Logger {
+                  log(m: string, level: any = "info") {
+                    return out.push(level + ": " + m);
+                  }
+                }
+                function f() {
+                  const l: Logger = new Console();
+                  l.log("a");
+                  l.log("b", "warn");
+                  return out;
+                }""")).hasToString("[info: a, warn: b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  g(a?: string | null): any;
+                }
+                class C implements I {
+                  g(a: string | null = "d") {
+                    return a + "!";
+                  }
+                }
+                function f() {
+                  const i: I = new C();
+                  return [i.g(), i.g(null)];
+                }""")).hasToString("[d!, null!]");
     }
 
     @ParameterizedTest
@@ -2761,6 +2905,57 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   p.name = "Y";
                   return c.name + " " + p.name;
                 }""")).isInstanceOf(JsTypeError.class);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInterfaceBounds(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ent {
+                  id: number;
+                }
+                interface User extends Ent {
+                  name: string;
+                }
+                function same<T extends Ent>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  const u: User = { id: 1, name: "a" };
+                  return same(u).name;
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ent {
+                  id: number;
+                }
+                interface User extends Ent {
+                  name: string;
+                }
+                class Repo<T extends Ent> {
+                  rows: Array<T> = [];
+                  find(id: number): T | undefined {
+                    return this.rows.find((r) => r.id === id);
+                  }
+                }
+                function f() {
+                  const r = new Repo<User>();
+                  r.rows.push({ id: 1, name: "a" });
+                  return r.find(1)?.name;
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ent {
+                  id: number;
+                }
+                interface User extends Ent {
+                  name: string;
+                }
+                function isUser(e: Ent): e is User {
+                  return "name" in e;
+                }
+                function f() {
+                  const xs: Array<Ent> = [{ id: 1, name: "a" } as User, { id: 2 }];
+                  return xs.map((x) => isUser(x) ? x.name : "#" + x.id);
+                }""")).hasToString("[a, #2]");
     }
 
     @ParameterizedTest

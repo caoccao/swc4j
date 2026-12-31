@@ -46,6 +46,8 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 
@@ -165,7 +167,7 @@ public final class PatternExtractionUtils {
                 if (elem.isPresent()) {
                     boolean isRest = elem.get() instanceof Swc4jAstRestPat;
                     declare(compiler, isRest ? ((Swc4jAstRestPat) elem.get()).getArg() : elem.get(),
-                            isRest ? getRestType(arrayType, false) : getDefaultedType(compiler, getArrayElementType(
+                            isRest ? getRestType(compiler, arrayType, null) : getDefaultedType(compiler, getArrayElementType(
                                     compiler, arrayType, i, isAnnotated(compiler, pat)), elem.get(), Optional.empty()), kind);
                 }
             }
@@ -173,7 +175,7 @@ public final class PatternExtractionUtils {
             ElementType objectType = getPatternType(compiler, pat, sourceType);
             for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
                 if (prop instanceof Swc4jAstRestPat restPat) {
-                    declare(compiler, restPat.getArg(), getRestType(objectType, true), kind);
+                    declare(compiler, restPat.getArg(), getRestType(compiler, objectType, objectPat), kind);
                 } else {
                     Property property = Property.of(compiler, prop);
                     GenericTypeInfo.ElementType propertyType =
@@ -220,7 +222,7 @@ public final class PatternExtractionUtils {
                 if (pat instanceof Swc4jAstRestPat restPat) {
                     code.invokestatic(cp.addMethodRef(
                             ARRAY_LIST_API_UTILS, "rest", "(Ljava/util/List;I)Ljava/util/ArrayList;"));
-                    generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(arrayType, false), kind);
+                    generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(compiler, arrayType, null), kind);
                 } else {
                     // An element that does not exist is undefined
                     code.invokestatic(cp.addMethodRef(
@@ -354,7 +356,7 @@ public final class PatternExtractionUtils {
         for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
             if (prop instanceof Swc4jAstRestPat restPat) {
                 generateObjectRest(code, classWriter, objectSlot, keySlots);
-                generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(objectType, true), kind);
+                generateElement(compiler, code, classWriter, restPat.getArg(), getRestType(compiler, objectType, objectPat), kind);
                 continue;
             }
             Property property = Property.of(compiler, prop);
@@ -515,7 +517,7 @@ public final class PatternExtractionUtils {
         ISwc4jAstPat target = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : pat;
         ISwc4jAstExpr expr = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getRight() : defaultExpr.orElse(null);
         if (expr == null || !(target instanceof Swc4jAstBindingIdent) || isAnnotated(compiler, target)
-                || OBJECT.equals(type) || LiteralUtils.isConvertible(compiler, expr, type.type())) {
+                || OBJECT.equals(type) || type.genericTypeInfo() != null || LiteralUtils.isConvertible(compiler, expr, type.type())) {
             return type;
         }
         try {
@@ -538,8 +540,8 @@ public final class PatternExtractionUtils {
     private static ValueLocation getLocation(
             ByteCodeCompiler compiler, ElementType type, Property property, ValueLocation.CodePart receiver)
             throws Swc4jByteCodeCompilerException {
-        ValueLocation location = property.name == null ? null
-                : ValueLocation.ofProperty(compiler, property.ast, type, property.name, receiver);
+        ValueLocation location = ValueLocation.ofMember(
+                compiler, property.ast, type, property.name, property.keyExpr, receiver);
         if (location == null) {
             throw getException(compiler, property.ast, "The type " + TypeConversionUtils.descriptorToTypeName(type.type())
                     + " has no property " + (property.name == null ? "with a calculated name" : property.name));
@@ -580,13 +582,30 @@ public final class PatternExtractionUtils {
      * Get the type of a rest element, which has the remaining elements of an array or the remaining entries of an
      * object.
      */
-    private static ElementType getRestType(ElementType sourceType, boolean isObject) {
-        GenericTypeInfo genericTypeInfo = sourceType.genericTypeInfo();
-        return new ElementType(
-                isObject ? ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP : ConstantJavaType.LJAVA_UTIL_ARRAYLIST,
-                genericTypeInfo == null || genericTypeInfo.isTuple()
-                        || (isObject ? !genericTypeInfo.isRecord() && genericTypeInfo.getMembers() == null
-                        : !genericTypeInfo.isArray()) ? null : genericTypeInfo);
+    private static ElementType getRestType(
+            ByteCodeCompiler compiler, ElementType sourceType, Swc4jAstObjectPat objectPat)
+            throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo typeInfo = sourceType.genericTypeInfo();
+        if (objectPat == null) {
+            return new ElementType(ConstantJavaType.LJAVA_UTIL_ARRAYLIST,
+                    typeInfo != null && typeInfo.isArray() && !typeInfo.isTuple() ? typeInfo : null);
+        }
+        if (typeInfo == null || !typeInfo.isRecord()) {
+            TypeResolver resolver = compiler.getTypeResolver();
+            var members = new LinkedHashMap<>(resolver.getMemberTypes(sourceType, false));
+            typeInfo = null;
+            if (!members.isEmpty()) {
+                for (ISwc4jAstObjectPatProp prop : objectPat.getProps()) {
+                    if (!(prop instanceof Swc4jAstRestPat)) {
+                        members.remove(Property.of(compiler, prop).name);
+                    }
+                }
+                var optional = new HashSet<>(resolver.getOptionalMembers(sourceType));
+                optional.retainAll(members.keySet());
+                typeInfo = GenericTypeInfo.ofObject(List.of(members, optional), () -> members, () -> optional);
+            }
+        }
+        return new ElementType(ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, typeInfo);
     }
 
     /**

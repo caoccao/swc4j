@@ -757,14 +757,36 @@ public final class ArrayListApiUtils {
      */
     public static List<Object> sort(List<Object> list, BiFunction<Object, Object, Object> callback) {
         List<Object> snapshot = new ArrayList<>(list);
-        snapshot.sort(callback == null ? defaultComparator() : Comparator.nullsLast((left, right) -> {
+        Comparator<Object> comparator = callback == null ? defaultComparator() : Comparator.nullsLast((left, right) -> {
             Object result = callback.apply(left, right);
             return result == null ? 0 : (int) Math.signum(((Number) result).doubleValue());
-        }));
+        });
+        if (callback == null) {
+            snapshot.sort(comparator);
+        } else {
+            mergeSort(snapshot, new ArrayList<>(snapshot), comparator, 0, snapshot.size());
+        }
         for (int i = 0; i < snapshot.size(); i++) {
             set(list, i, snapshot.get(i));
         }
         return list;
+    }
+
+    /** A stable merge tolerates callbacks that do not define a total order. */
+    private static void mergeSort(
+            List<Object> values, List<Object> buffer, Comparator<Object> comparator, int start, int end) {
+        if (end - start < 2) {
+            return;
+        }
+        int middle = (start + end) >>> 1;
+        mergeSort(buffer, values, comparator, start, middle);
+        mergeSort(buffer, values, comparator, middle, end);
+        int left = start;
+        int right = middle;
+        for (int i = start; i < end; i++) {
+            boolean takeLeft = right == end || left < middle && comparator.compare(buffer.get(left), buffer.get(right)) <= 0;
+            values.set(i, buffer.get(takeLeft ? left++ : right++));
+        }
     }
 
     /**

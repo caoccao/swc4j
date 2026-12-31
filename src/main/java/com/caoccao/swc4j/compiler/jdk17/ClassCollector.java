@@ -21,6 +21,7 @@ import com.caoccao.swc4j.ast.enums.Swc4jAstMethodKind;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
 import com.caoccao.swc4j.ast.interfaces.*;
+import com.caoccao.swc4j.ast.pat.Swc4jAstAssignPat;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.pat.Swc4jAstRestPat;
 import com.caoccao.swc4j.ast.stmt.*;
@@ -36,9 +37,11 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -206,6 +209,7 @@ public final class ClassCollector {
      */
     public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
         accessorNameResolver.clear();
+        collectedMethodInfos.clear();
         declaredCounts.clear();
         var registry = compiler.getMemory().getScopedJavaTypeRegistry();
         List<ClassInfo> classInfos = new ArrayList<>();
@@ -234,7 +238,46 @@ public final class ClassCollector {
                         JvmNameUtils.encode(name), true, false, MemberAccess.PUBLIC, Swc4jAstMethodKind.Method));
             }
         }
+        collectModuleValues(pendingMembers);
+        compiler.getTsInterfaceCollector().collect(declarations);
         collectMembers(classInfos, pendingMembers);
+    }
+
+    /**
+     * Resolve the module values that member annotations can query before collecting interfaces and classes.
+     * Retry dependent values with provisional function signatures, then infer the functions again once all
+     * classes are available.
+     */
+    private void collectModuleValues(List<PendingMember> pendingMembers) {
+        List<PendingMember> variables = new ArrayList<>(pendingMembers.stream()
+                .filter(member -> member instanceof VariableInfo).toList());
+        Map<PendingMember, Swc4jByteCodeCompilerException> errors = new IdentityHashMap<>();
+        while (variables.removeIf(member -> collectPendingMember(member, errors))) {
+            // A variable can refer to a later declaration.
+        }
+        if (!variables.isEmpty()) {
+            // A queried constant can itself be the result of a top-level function.
+            for (PendingMember member : pendingMembers) {
+                if (member instanceof ClassMethodInfo method && method.function.getBody().isPresent()) {
+                    method.classInfo.typeInfo.getPendingMethods().add(method.name);
+                    variables.add(member);
+                }
+            }
+            while (variables.removeIf(member -> collectPendingMember(member, errors))) {
+                // Retry the dependent constants as their functions become available.
+            }
+            for (PendingMember member : pendingMembers) {
+                if (member instanceof ClassMethodInfo method) {
+                    method.classInfo.typeInfo.getPendingMethods().remove(method.name);
+                    List<MethodInfo> signatures = collectedMethodInfos.remove(method);
+                    if (signatures != null) {
+                        method.classInfo.typeInfo.getMethods().get(method.name).removeAll(signatures);
+                    }
+                }
+            }
+            declaredCounts.clear();
+            compiler.getMemory().getDefaultTypes().clear();
+        }
     }
 
     /**
@@ -329,6 +372,7 @@ public final class ClassCollector {
             if (member instanceof Swc4jAstClassProp classProp) {
                 publicNames.add(getMemberName(classProp.getKey()));
             } else if (member instanceof Swc4jAstConstructor constructor) {
+                compiler.getVariableAnalyzer().inferParameterTypes(getConstructorPats(constructor));
                 for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
                     if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
                         publicNames.add(compiler.getTypeResolver().extractParameterName(pat));
@@ -469,6 +513,7 @@ public final class ClassCollector {
         CompilationContext context = compiler.getMemory().getCompilationContext();
         context.pushTypeParameterScope(
                 method.function.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null));
+        inferNumericDefaults(method);
         compiler.getVariableAnalyzer().analyzeParameters(method.function);
         ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver()
                 .analyzeReturnType(method.function, method.function.getBody().orElse(null));
@@ -514,6 +559,38 @@ public final class ClassCollector {
         overloads.add(declaredCounts.merge(typeInfo.getInternalName() + "." + key, 1, Integer::sum) - 1,
                 methodInfos.get(0));
         overloads.addAll(methodInfos.subList(1, methodInfos.size()));
+    }
+
+    /**
+     * An implemented signature can require a fractional parameter even when its default is an integer literal.
+     * Without an unambiguous signature, infer the type of the initializer as for a local variable.
+     */
+    private void inferNumericDefaults(ClassMethodInfo method) {
+        if (method.isStatic || method.kind != Swc4jAstMethodKind.Method) {
+            return;
+        }
+        List<Swc4jAstParam> params = method.function.getParams();
+        for (int i = 0; i < params.size(); i++) {
+            if (!(params.get(i).getPat() instanceof Swc4jAstAssignPat pat)
+                    || compiler.getTypeResolver().getTypeAnn(pat.getLeft()).isPresent()
+                    || ConstantUtils.getNumber(pat.getRight()) == null) {
+                continue;
+            }
+            int index = i;
+            List<String> types = method.classInfo.typeInfo.getParentTypeInfos().stream()
+                    .filter(JavaTypeInfo::isInterface)
+                    .flatMap(parent -> compiler.getMemberResolver().getMethods(parent.getInternalName(), method.name).stream())
+                    .map(MemberResolver.ResolvedMethod::methodInfo)
+                    .filter(info -> !info.isStatic() && !info.isDefaultOverload())
+                    .map(info -> ScoreUtils.parseParameterDescriptors(info.descriptor()))
+                    .filter(descriptors -> descriptors.size() == params.size())
+                    .map(descriptors -> TypeConversionUtils.getPrimitiveType(descriptors.get(index)))
+                    .distinct().toList();
+            if (types.equals(List.of(ConstantJavaType.ABBR_DOUBLE))) {
+                compiler.getMemory().getDefaultTypes().put(pat,
+                        new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_DOUBLE, null));
+            }
+        }
     }
 
     private void collectParents(ClassInfo classInfo) throws Swc4jByteCodeCompilerException {
@@ -628,7 +705,8 @@ public final class ClassCollector {
             for (PendingMember member : inferredMembers) {
                 Object type = getMemberType(member);
                 if (!collectPendingMember(member, errors)) {
-                    throw errors.get(member);
+                    throw errors.getOrDefault(member, getException(member.getAst(),
+                            "The type of " + member.name() + " cannot be inferred. Add a type annotation"));
                 }
                 isChanged |= !type.equals(getMemberType(member));
             }
@@ -696,7 +774,8 @@ public final class ClassCollector {
             boolean isSubType = !TypeConversionUtils.isPrimitiveType(descriptor)
                     && !TypeConversionUtils.isPrimitiveType(inheritedDescriptor)
                     && ClassHierarchyUtils.isAssignable(compiler, descriptor, inheritedDescriptor);
-            if (!isSubType && !isWidening(field.fieldInfo(), descriptor)) {
+            if (!isSubType && !inheritedDescriptor.equals(TypeConversionUtils.getWrapperType(descriptor))
+                    && !isWidening(field.fieldInfo(), descriptor)) {
                 throw getException(ast, "The type " + TypeConversionUtils.descriptorToTypeName(descriptor)
                         + " of the field " + name + " does not fit its type "
                         + TypeConversionUtils.descriptorToTypeName(inheritedDescriptor) + " in the superclass "
@@ -724,7 +803,7 @@ public final class ClassCollector {
     }
 
     private String getMemberName(ISwc4jAstPropName propName) throws Swc4jByteCodeCompilerException {
-        String name = AstUtils.extractPropertyName(propName);
+        String name = AstUtils.extractPropertyName(compiler, propName);
         if (name == null) {
             throw getException(propName, "The name of a class member has to be a constant: "
                     + AstUtils.getSourceText(compiler, propName));

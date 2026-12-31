@@ -77,7 +77,7 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
         code.newInstance(classWriter.getConstantPool().addClass(internalName));
         code.dup();
         CallUtils.generateCall(compiler, code, classWriter, newExpr, args, constructor,
-                compiler.getMemberResolver().getTypeArguments(inferElementType(newExpr), internalName));
+                compiler.getMemberResolver().getConstructorTypeArguments(inferElementType(newExpr), internalName));
     }
 
     /**

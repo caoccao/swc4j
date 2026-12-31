@@ -104,12 +104,13 @@ final class AccessorNameResolver {
      *
      * @param typeInfo the class
      * @param clazz    the declaration
+     * @throws Swc4jByteCodeCompilerException if a computed key cannot be resolved
      */
-    void addClass(JavaTypeInfo typeInfo, Swc4jAstClass clazz) {
+    void addClass(JavaTypeInfo typeInfo, Swc4jAstClass clazz) throws Swc4jByteCodeCompilerException {
         Group group = getGroup(typeInfo);
         for (ISwc4jAstClassMember member : clazz.getBody()) {
             if (member instanceof Swc4jAstClassMethod classMethod && !classMethod.isStatic()) {
-                String name = AstUtils.extractPropertyName(classMethod.getKey());
+                String name = AstUtils.extractPropertyName(compiler, classMethod.getKey());
                 if (name != null && classMethod.getKind() == Swc4jAstMethodKind.Method) {
                     addMethod(group, name,
                             classMethod.getFunction().getParams().stream().map(Swc4jAstParam::getPat).toList());
@@ -117,7 +118,7 @@ final class AccessorNameResolver {
                     group.members.add(name);
                 }
             } else if (member instanceof Swc4jAstClassProp classProp && !classProp.isStatic()) {
-                group.members.add(String.valueOf(AstUtils.extractPropertyName(classProp.getKey())));
+                group.members.add(String.valueOf(AstUtils.extractPropertyName(compiler, classProp.getKey())));
             } else if (member instanceof Swc4jAstConstructor constructor) {
                 for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
                     if (param instanceof Swc4jAstTsParamProp tsParamProp

@@ -73,7 +73,8 @@ final class MemberApiUtils {
      * @return the adapter
      */
     static Object adapt(Object object, Class<?> type) {
-        return Proxy.newProxyInstance(type.getClassLoader(), FunctionApiUtils.isFunction(object)
+        ClassLoader loader = type.getClassLoader() == null ? AdaptedValue.class.getClassLoader() : type.getClassLoader();
+        return Proxy.newProxyInstance(loader, FunctionApiUtils.isFunction(object)
                         ? new Class<?>[]{type, AdaptedValue.class, FunctionValue.class}
                         : new Class<?>[]{type, AdaptedValue.class},
                 new InterfaceInvocationHandler(object));

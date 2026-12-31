@@ -78,17 +78,20 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
     /**
      * Get the methods with a body that a class declares for a name in the class file.
      *
+     * @param compiler the compiler
      * @param clazz the class
      * @param name  the name in the class file
      * @return the functions
+     * @throws Swc4jByteCodeCompilerException if a method name cannot be resolved
      */
-    static List<Swc4jAstFunction> getDeclaredFunctions(Swc4jAstClass clazz, String name) {
+    static List<Swc4jAstFunction> getDeclaredFunctions(ByteCodeCompiler compiler, Swc4jAstClass clazz, String name)
+            throws Swc4jByteCodeCompilerException {
         List<Swc4jAstFunction> functions = new ArrayList<>();
         if (clazz != null) {
             for (ISwc4jAstClassMember member : clazz.getBody()) {
                 if (member instanceof Swc4jAstClassMethod classMethod
                         && classMethod.getKind() == Swc4jAstMethodKind.Method
-                        && name.equals(JvmNameUtils.encode(AstUtils.extractPropertyName(classMethod.getKey())))) {
+                        && name.equals(JvmNameUtils.encode(AstUtils.extractPropertyName(compiler, classMethod.getKey())))) {
                     functions.add(classMethod.getFunction());
                 } else if (member instanceof Swc4jAstPrivateMethod privateMethod
                         && privateMethod.getKind() == Swc4jAstMethodKind.Method
@@ -111,7 +114,7 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
         if (classMethod.getFunction().getBody().isEmpty() && !classMethod.isAbstract()) {
             return;
         }
-        String propertyName = AstUtils.extractPropertyName(classMethod.getKey());
+        String propertyName = AstUtils.extractPropertyName(compiler, classMethod.getKey());
         String name = classMethod.getKind() == Swc4jAstMethodKind.Method
                 ? compiler.getMemory().getScopedJavaTypeRegistry()
                 .resolveByInternalName(classWriter.getClassName()).getJvmName(classMethod)
@@ -120,7 +123,7 @@ public final class ClassMethodProcessor extends BaseAstProcessor<Swc4jAstClassMe
                 | (classMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0)
                 | (classMethod.isAbstract() ? MethodGenerationUtils.ACC_ABSTRACT : 0);
         MethodGenerationUtils.generateFunction(compiler, classWriter, classMethod.getFunction(), accessFlags, name,
-                getDeclaredFunctions(classMethod.getParent(Swc4jAstClass.class).orElse(null),
+                getDeclaredFunctions(compiler, classMethod.getParent(Swc4jAstClass.class).orElse(null),
                         JvmNameUtils.encode(propertyName)), classMethod);
     }
 }

@@ -180,11 +180,7 @@ public final class VariableAnalyzer {
      */
     public int[] analyzeParameters(Swc4jAstFunction function) throws Swc4jByteCodeCompilerException {
         List<ISwc4jAstPat> pats = function.getParams().stream().map(Swc4jAstParam::getPat).toList();
-        List<GenericTypeInfo.ElementType> types = new ArrayList<>();
-        for (ISwc4jAstPat pat : pats) {
-            types.add(compiler.getTypeResolver().extractParameterElementType(pat));
-        }
-        return analyzeParameters(pats, types);
+        return analyzeParameters(pats, inferParameterTypes(pats));
     }
 
     private void analyzeStatement(ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
@@ -195,6 +191,11 @@ public final class VariableAnalyzer {
 
     private void analyzeStatementByType(ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
         LocalVariableTable localVariableTable = getLocalVariableTable();
+        if (stmt instanceof Swc4jAstFnDecl || stmt instanceof Swc4jAstClassDecl) {
+            throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), stmt,
+                    stmt instanceof Swc4jAstFnDecl ? "Functions inside of functions are not supported. Use an arrow function"
+                            : "Classes inside of functions are not supported. Move the declaration out of the function");
+        }
         if (stmt instanceof Swc4jAstVarDecl varDecl) {
             analyzeVarDecl(varDecl);
         } else if (stmt instanceof Swc4jAstReturnStmt returnStmt) {
@@ -627,6 +628,43 @@ public final class VariableAnalyzer {
             throws Swc4jByteCodeCompilerException {
         List<GenericTypeInfo.ElementType> types = new ArrayList<>();
         analyzeVariableDeclarations(functionBody.getStmts(), types);
+        return types;
+    }
+
+    /**
+     * Infer defaults from left to right before allocating the consecutive JVM parameter slots.
+     *
+     * @param pats the parameter patterns
+     * @return their types
+     * @throws Swc4jByteCodeCompilerException if a parameter cannot be resolved
+     */
+    public List<GenericTypeInfo.ElementType> inferParameterTypes(List<ISwc4jAstPat> pats)
+            throws Swc4jByteCodeCompilerException {
+        TypeResolver resolver = compiler.getTypeResolver();
+        List<GenericTypeInfo.ElementType> types = new ArrayList<>();
+        boolean hasDefaults = pats.stream().anyMatch(pat -> pat instanceof Swc4jAstAssignPat assignPat
+                && resolver.getTypeAnn(assignPat.getLeft()).isEmpty());
+        CompilationContext outer = getContext();
+        if (hasDefaults) {
+            CompilationContext context = compiler.getMemory().pushCompilationContext(outer.isStaticContext());
+            context.enterNestedFunction(outer, outer.getCurrentClassInternalName(), outer.isStaticContext());
+            context.getLocalVariableTable().setScopes(outer.getLocalVariableTable().getScopes());
+            context.getLocalVariableTable().enterScope();
+            context.getCapturedVariables().putAll(outer.getCapturedVariables());
+        }
+        try {
+            for (ISwc4jAstPat pat : pats) {
+                GenericTypeInfo.ElementType type = resolver.extractParameterElementType(pat);
+                types.add(type);
+                if (hasDefaults) {
+                    analyzeParameter(pat, type, getLocalVariableTable().allocateTemporary(type.type()));
+                }
+            }
+        } finally {
+            if (hasDefaults) {
+                compiler.getMemory().popCompilationContext();
+            }
+        }
         return types;
     }
 

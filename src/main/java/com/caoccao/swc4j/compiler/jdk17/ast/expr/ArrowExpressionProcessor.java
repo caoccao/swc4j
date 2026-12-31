@@ -97,6 +97,12 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             var registry = compiler.getMemory().getScopedFunctionalInterfaceRegistry();
             List<String> targetParamTypes = registry.getParamTypes(targetType);
             GenericTypeInfo functionTypeInfo = getFunctionTypeInfo(arrowExpr, targetType, targetTypeInfo);
+            boolean unpack = targetParamTypes != null && !params.isEmpty()
+                    && !(params.get(params.size() - 1) instanceof Swc4jAstRestPat)
+                    && registry.getSamMethodInfo(TypeConversionUtils.descriptorToInternalName(targetType)).isVarArgs();
+            if (params.stream().anyMatch(param -> param instanceof Swc4jAstAssignPat)) {
+                compiler.getVariableAnalyzer().inferParameterTypes(params);
+            }
             List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
             List<String> interfaceParamTypes = new ArrayList<>();
             for (int i = 0; i < params.size(); i++) {
@@ -106,7 +112,13 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 boolean isAnnotated = compiler.getTypeResolver().getTypeAnn(
                         param instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : param).isPresent();
                 if (!isAnnotated && !(param instanceof Swc4jAstRestPat)) {
-                    paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
+                    if (unpack && i >= targetParamTypes.size() - 1) {
+                        String arrayType = targetParamTypes.get(targetParamTypes.size() - 1);
+                        paramType = new GenericTypeInfo.ElementType(TypeConversionUtils.getWrapperType(
+                                TypeConversionUtils.getArrayElementType(arrayType)), null);
+                    } else {
+                        paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
+                    }
                 }
                 paramTypes.add(paramType);
                 // An omitted argument has to be distinguishable from every value
@@ -120,7 +132,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     !params.isEmpty() && params.get(params.size() - 1) instanceof Swc4jAstRestPat);
             String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceType);
             SamMethodInfo samInfo = registry.getSamMethodInfo(interfaceName);
-            if (samInfo.paramTypes().size() < params.size()) {
+            if (!unpack && samInfo.paramTypes().size() < params.size()) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), arrowExpr, "The arrow function has "
                         + params.size() + " parameters, but " + interfaceName.replace('/', '.') + " passes "
                         + samInfo.paramTypes().size());
@@ -454,10 +466,14 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         VariableAnalyzer variableAnalyzer = compiler.getVariableAnalyzer();
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
-        List<String> slotTypes = typeInfo.samInfo().paramTypes();
+        List<String> slotTypes = new ArrayList<>(typeInfo.samInfo().paramTypes());
         // The slots of the parameters are consecutive, so converted values and holders follow all of them
         int[] slots = slotTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         localVariableTable.setParameters();
+        if (typeInfo.samInfo().isVarArgs() && params.size() >= slots.length
+                && !(params.get(params.size() - 1) instanceof Swc4jAstRestPat)) {
+            slots = ForwardingUtils.unpackRest(code, classWriter, localVariableTable, slotTypes, slots, params.size());
+        }
         int[] variableSlots = slots.clone();
         for (int i = 0; i < params.size(); i++) {
             GenericTypeInfo.ElementType type = typeInfo.paramTypes().get(i);

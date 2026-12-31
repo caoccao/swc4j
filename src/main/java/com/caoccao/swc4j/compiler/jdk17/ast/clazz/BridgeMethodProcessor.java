@@ -578,6 +578,15 @@ public final class BridgeMethodProcessor {
         if (ClassHierarchyUtils.isInterface(compiler, method.owner)) {
             MethodInfo overload = method.methodInfo;
             if (!classWriter.isInterface() && !classWriter.hasMethod(overload.methodName(), overload.descriptor())) {
+                // Forward the short signature directly, before the interface fills omitted arguments with null.
+                Optional<MethodInfo> target = findImplementation(overload, getImplementations(
+                        typeInfo.getInternalName(), method.name).stream().filter(candidate ->
+                        candidate.isVarArgs() || candidate.isDefaultOverload()
+                                && candidate.getParameterDescriptor().equals(overload.getParameterDescriptor())));
+                if (target.isPresent() && !getKey(target.get()).equals(getKey(overload))) {
+                    generateBridgeMethod(classWriter, ast, overload, target.get());
+                    return true;
+                }
                 MemberResolver.ResolvedField field = compiler.getMemberResolver().findField(typeInfo.getInternalName(), method.name);
                 if (field != null && !field.fieldInfo().isStatic() && getFunctionInfo(field.fieldInfo().descriptor()) != null) {
                     generateDefaultOverload(compiler, classWriter, ast, overload, false, field);

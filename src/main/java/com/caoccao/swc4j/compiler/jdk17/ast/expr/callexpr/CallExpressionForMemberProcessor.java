@@ -377,7 +377,8 @@ public final class CallExpressionForMemberProcessor {
             return arrayProcessor;
         }
         return switch (receiverType) {
-            case ConstantJavaType.LJAVA_UTIL_ARRAYLIST, ConstantJavaType.LJAVA_UTIL_LIST -> arrayListProcessor;
+            case ConstantJavaType.LJAVA_UTIL_ARRAYLIST, ConstantJavaType.LJAVA_UTIL_LIST,
+                 ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY -> arrayListProcessor;
             case ConstantJavaType.LJAVA_LANG_STRING -> stringProcessor;
             default -> null;
         };

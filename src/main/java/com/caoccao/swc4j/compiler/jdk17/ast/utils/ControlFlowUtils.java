@@ -64,7 +64,7 @@ public final class ControlFlowUtils {
     /**
      * Can a statement of a switch statement end the switch statement.
      */
-    private static boolean hasBreak(ISwc4jAst ast) {
+    static boolean hasBreak(ISwc4jAst ast) {
         return ast instanceof Swc4jAstBreakStmt || !(ast instanceof ISwc4jAstExpr)
                 && ast.getChildNodes().stream().anyMatch(ControlFlowUtils::hasBreak);
     }

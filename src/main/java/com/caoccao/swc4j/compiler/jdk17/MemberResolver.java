@@ -455,6 +455,9 @@ public final class MemberResolver {
      * information of the type itself if it is no Java class with elements
      */
     public GenericTypeInfo getCollectionTypeInfo(GenericTypeInfo.ElementType type) {
+        if (ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY.equals(type.type())) {
+            return GenericTypeInfo.ofArray(new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_STRING, null));
+        }
         boolean isMap = type.isKind(GenericTypeInfo.Kind.CLASS)
                 && ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_UTIL_MAP);
         if (!isMap && !(type.isKind(GenericTypeInfo.Kind.CLASS)
@@ -669,6 +672,28 @@ public final class MemberResolver {
                 : getTypeArguments(TypeConversionUtils.descriptorToInternalName(receiverType.type()),
                 typeArguments, owner, new HashSet<>());
         return result == null ? Map.of() : result;
+    }
+
+    /**
+     * Include the type variables of the superclass that declared an inherited constructor.
+     *
+     * @param type the constructed type
+     * @param owner the internal class name
+     * @return the substitutions for the constructor
+     */
+    public Map<Object, GenericTypeInfo.ElementType> getConstructorTypeArguments(
+            GenericTypeInfo.ElementType type, String owner) {
+        Map<Object, GenericTypeInfo.ElementType> arguments = new HashMap<>(getTypeArguments(type, owner));
+        JavaTypeInfo info = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+        while (info != null && info.isDeclaredInTypeScript() && !info.isInterface()) {
+            owner = ClassHierarchyUtils.getSuperClass(compiler, owner);
+            if (owner == null) {
+                break;
+            }
+            arguments.putAll(getTypeArguments(type, owner));
+            info = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+        }
+        return arguments;
     }
 
     private Map<Object, GenericTypeInfo.ElementType> getTypeArguments(

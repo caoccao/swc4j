@@ -29,13 +29,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Tests for tagged template literal caching optimization.
  * Verifies that template String[] arrays are cached as static final fields
- * and that identical templates share the same cached field (deduplication).
+ * and that separate template sites keep distinct identities.
  */
 public class TestCompileAstTaggedTplCaching extends BaseTestCompileSuite {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testTemplateCacheDeduplication(JdkVersion jdkVersion) throws Exception {
+    public void testTemplateCacheBySite(JdkVersion jdkVersion) throws Exception {
         var runner = getCompiler(jdkVersion).compile("""
                 namespace com {
                   export class A {
@@ -56,20 +56,12 @@ public class TestCompileAstTaggedTplCaching extends BaseTestCompileSuite {
         String result = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(result).isEqualTo("prefix A suffix|prefix B suffix");
 
-        // Both methods use the same quasis ("prefix ", " suffix")
-        // so they should share the same cached field $tpl$0
         Class<?> clazz = runner.getClass("com.A");
-        Field tpl0 = clazz.getDeclaredField("$tpl$0");
-        assertThat(tpl0).isNotNull();
-
-        // There should be no $tpl$1 field since deduplication should have occurred
-        try {
-            clazz.getDeclaredField("$tpl$1");
-            // If we get here, deduplication didn't work
-            assertThat(false).as("Expected $tpl$1 to not exist due to deduplication").isTrue();
-        } catch (NoSuchFieldException e) {
-            // Expected - deduplication worked correctly
-        }
+        Field first = clazz.getDeclaredField("$tpl$0");
+        Field second = clazz.getDeclaredField("$tpl$1");
+        first.setAccessible(true);
+        second.setAccessible(true);
+        assertThat(first.get(null)).isNotSameAs(second.get(null));
     }
 
     @ParameterizedTest

@@ -26,6 +26,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
+import com.caoccao.swc4j.compiler.jdk17.ast.expr.CallExpressionProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -67,7 +68,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
         }
         // The function gets an interface with exactly its types, then it is an arrow function like any other
         GenericTypeInfo.ElementType functionType = compiler.getTypeResolver().inferElementType(arrowExpr);
-        if (AstUtils.extractFunctionExpr((ISwc4jAstExpr) callExpr.getCallee()) != null) {
+        if (AstUtils.extractFunctionExpr((ISwc4jAstExpr) CallExpressionProcessor.getCallee(callExpr)) != null) {
             compiler.getMemory().getCompilationContext().pushCaptureThisOverride(false);
         }
         compiler.getArrowExpressionProcessor().generate(code, classWriter, arrowExpr,
@@ -76,7 +77,7 @@ public final class CallExpressionForIIFEProcessor extends BaseAstProcessor<Swc4j
     }
 
     private Swc4jAstArrowExpr getArrowExpr(Swc4jAstCallExpr callExpr) throws Swc4jByteCodeCompilerException {
-        ISwc4jAstExpr callee = (ISwc4jAstExpr) callExpr.getCallee();
+        ISwc4jAstExpr callee = (ISwc4jAstExpr) CallExpressionProcessor.getCallee(callExpr);
         Swc4jAstArrowExpr arrowExpr = AstUtils.extractArrowExpr(callee);
         if (arrowExpr != null) {
             return arrowExpr;

@@ -33,7 +33,6 @@ import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
@@ -42,6 +41,7 @@ import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Generator for tagged template literals.
@@ -54,8 +54,7 @@ import java.util.List;
  * where {@code $tpl$0} is a cached static final String[] field initialized in {@code <clinit>}.
  * <p>
  * Template caching improves performance by creating the quasis String[] once at class
- * load time instead of on every method invocation. Identical quasis arrays within the
- * same class are deduplicated to share the same cached field.
+ * load time instead of on every method invocation. Each source site has its own identity.
  */
 public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4jAstTaggedTpl> {
     private static final String TEMPLATE_STRINGS_ARRAY =
@@ -73,42 +72,60 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
     /**
      * Find the tag function, whose first parameter takes the strings of the template.
      */
-    private MemberResolver.ResolvedMethod findTagFunction(Swc4jAstTaggedTpl taggedTpl) throws Swc4jByteCodeCompilerException {
+    private Tag findTagFunction(Swc4jAstTaggedTpl taggedTpl) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr tag = taggedTpl.getTag();
         List<Argument> args = new ArrayList<>();
         args.add(Argument.ofType(TEMPLATE_STRINGS_ARRAY));
         for (ISwc4jAstExpr expr : taggedTpl.getTpl().getExprs()) {
             args.add(CallUtils.inferArgument(compiler, expr));
         }
-        String name;
-        if (tag instanceof Swc4jAstMemberExpr memberExpr) {
-            name = compiler.getTypeResolver().extractMemberExprPropName(memberExpr);
-        } else if (tag instanceof Swc4jAstIdent ident) {
-            name = ident.getSym();
-        } else {
-            throw new Swc4jByteCodeCompilerException(getSourceCode(), taggedTpl,
-                    "The tag of a template has to be a function or a method: " + AstUtils.getSourceText(compiler, tag));
-        }
-        for (String stringsType : List.of(TEMPLATE_STRINGS_ARRAY, ConstantJavaType.ARRAY_LJAVA_LANG_STRING)) {
-            args.set(0, Argument.ofType(stringsType));
-            MemberResolver.ResolvedMethod method;
-            if (tag instanceof Swc4jAstMemberExpr memberExpr) {
-                String receiverType = ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null
-                        ? null : compiler.getTypeResolver().inferTypeFromExpr(memberExpr.getObj());
-                String memberName = memberExpr.getProp() instanceof Swc4jAstPrivateName
-                        ? MemberResolver.getPrivateName(name) : name;
-                method = compiler.getMemberResolver().findMethod(
-                        taggedTpl, getOwner(taggedTpl, memberExpr), memberName, args, receiverType);
-            } else {
-                method = CallUtils.findFunction(compiler, taggedTpl, name, args);
+        String name = tag instanceof Swc4jAstMemberExpr memberExpr
+                ? compiler.getTypeResolver().extractMemberExprPropName(memberExpr)
+                : tag instanceof Swc4jAstIdent ident ? ident.getSym() : null;
+        if (name != null && (tag instanceof Swc4jAstMemberExpr || compiler.getTypeResolver().getVariableType(name) == null)) {
+            for (String stringsType : List.of(TEMPLATE_STRINGS_ARRAY, ConstantJavaType.ARRAY_LJAVA_LANG_STRING,
+                    ConstantJavaType.LJAVA_UTIL_LIST)) {
+                args.set(0, Argument.ofType(stringsType));
+                MemberResolver.ResolvedMethod method;
+                GenericTypeInfo.ElementType receiver = null;
+                if (tag instanceof Swc4jAstMemberExpr memberExpr) {
+                    if (ValueLocation.getClassReference(compiler, memberExpr.getObj()) == null) {
+                        receiver = compiler.getTypeResolver().inferElementType(memberExpr.getObj());
+                    }
+                    String memberName = memberExpr.getProp() instanceof Swc4jAstPrivateName
+                            ? MemberResolver.getPrivateName(name) : name;
+                    method = compiler.getMemberResolver().findMethod(taggedTpl, getOwner(taggedTpl, memberExpr),
+                            memberName, args, receiver == null ? null : receiver.type());
+                } else {
+                    method = CallUtils.findFunction(compiler, taggedTpl, name, args);
+                }
+                if (method != null && acceptsTemplate(method.methodInfo())) {
+                    return new Tag(method, args, CallUtils.getTypeArguments(
+                            compiler, receiver, method, taggedTpl.getTypeParams(), args), null);
+                }
             }
-            if (method != null && stringsType.equals(
-                    ScoreUtils.parseParameterDescriptors(method.methodInfo().descriptor()).get(0))) {
-                return method;
+        }
+        GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(tag);
+        String owner = TypeConversionUtils.isObjectDescriptor(type.type())
+                ? TypeConversionUtils.descriptorToInternalName(type.type()) : null;
+        var sam = owner == null ? null : compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(owner);
+        if (sam != null) {
+            MethodInfo method = new MethodInfo(sam.methodName(), sam.methodDescriptor(), sam.returnType(), false, sam.isVarArgs());
+            if (acceptsTemplate(method) && (sam.isVarArgs() ? args.size() >= sam.paramTypes().size() - 1
+                    : args.size() == sam.paramTypes().size())) {
+                return new Tag(new MemberResolver.ResolvedMethod(owner, method, true), args, Map.of(), type);
             }
         }
         throw new Swc4jByteCodeCompilerException(getSourceCode(), taggedTpl,
-                "Tag function not found: " + name + " with argument types " + args);
+                "Tag function not found: " + AstUtils.getSourceText(compiler, tag) + " with argument types " + args);
+    }
+
+    private boolean acceptsTemplate(MethodInfo method) {
+        List<String> types = ScoreUtils.parseParameterDescriptors(method.descriptor());
+        return !types.isEmpty() && (ConstantJavaType.ARRAY_LJAVA_LANG_STRING.equals(types.get(0))
+                || ConstantJavaType.LJAVA_UTIL_LIST.equals(types.get(0))
+                || ConstantJavaType.LJAVA_LANG_OBJECT.equals(types.get(0))
+                || TEMPLATE_STRINGS_ARRAY.equals(types.get(0)));
     }
 
     @Override
@@ -118,10 +135,12 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
             Swc4jAstTaggedTpl taggedTpl,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
-        List<ISwc4jAstExpr> exprs = taggedTpl.getTpl().getExprs();
-        MemberResolver.ResolvedMethod method = findTagFunction(taggedTpl);
+        Tag tag = findTagFunction(taggedTpl);
+        MemberResolver.ResolvedMethod method = tag.method;
         MethodInfo methodInfo = method.methodInfo();
-        if (!methodInfo.isStatic()) {
+        if (tag.function != null) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, taggedTpl.getTag(), tag.function.type());
+        } else if (!methodInfo.isStatic()) {
             Swc4jAstMemberExpr memberExpr = (Swc4jAstMemberExpr) taggedTpl.getTag();
             if (ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), taggedTpl,
@@ -130,22 +149,13 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
             compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), null);
         }
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
-        boolean isRaw = TEMPLATE_STRINGS_ARRAY.equals(paramTypes.get(0));
+        boolean isRaw = !ConstantJavaType.ARRAY_LJAVA_LANG_STRING.equals(paramTypes.get(0));
         // The class around the template has the fields, also if the template is in an arrow function
         code.getstatic(cp.addFieldRef(
                 compiler.getMemory().getCompilationContext().getLexicalClassInternalName(),
-                registerQuasisInCache(taggedTpl.getTpl().getQuasis()) + (isRaw ? "$raw" : ""),
-                paramTypes.get(0)));
-        int fixedCount = paramTypes.size() - (methodInfo.isVarArgs() ? 2 : 1);
-        for (int i = 0; i < fixedCount; i++) {
-            compiler.getExpressionProcessor().generateValue(code, classWriter, exprs.get(i), paramTypes.get(i + 1));
-        }
-        if (methodInfo.isVarArgs()) {
-            CodeGeneratorUtils.generateVarargsArray(compiler, code, classWriter,
-                    exprs, fixedCount,
-                    TypeConversionUtils.getArrayElementType(paramTypes.get(paramTypes.size() - 1)));
-        }
-        CallUtils.generateInvocation(compiler, code, classWriter, taggedTpl, method);
+                registerQuasisInCache(taggedTpl) + (isRaw ? "$raw" : ""),
+                isRaw ? TEMPLATE_STRINGS_ARRAY : ConstantJavaType.ARRAY_LJAVA_LANG_STRING));
+        CallUtils.generateCall(compiler, code, classWriter, taggedTpl, tag.args, method, tag.types);
     }
 
     private String getOwner(Swc4jAstTaggedTpl taggedTpl, Swc4jAstMemberExpr memberExpr) throws Swc4jByteCodeCompilerException {
@@ -170,16 +180,19 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
      */
     public GenericTypeInfo.ElementType inferElementType(Swc4jAstTaggedTpl taggedTpl)
             throws Swc4jByteCodeCompilerException {
-        return findTagFunction(taggedTpl).methodInfo().getReturnElementType();
+        Tag tag = findTagFunction(taggedTpl);
+        return tag.function == null ? tag.method.methodInfo().getReturnElementType().substitute(tag.types)
+                : compiler.getCallExpressionProcessor().getFunctionalInterfaceProcessor().getReturnElementType(tag.function);
     }
 
     /**
      * Extract cooked and raw strings from quasis and register in the cache.
      *
-     * @param quasis the list of template quasis elements
+     * @param site the template site
      * @return the cache field name
      */
-    private String registerQuasisInCache(List<Swc4jAstTplElement> quasis) {
+    private String registerQuasisInCache(Swc4jAstTaggedTpl site) {
+        List<Swc4jAstTplElement> quasis = site.getTpl().getQuasis();
         // Extract cooked and raw strings
         List<String> cookedStrings = new ArrayList<>(quasis.size());
         List<String> rawStrings = new ArrayList<>(quasis.size());
@@ -190,6 +203,10 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
 
         // Get or create cached field in the current scope
         return compiler.getMemory().getScopedTemplateCacheRegistry()
-                .getOrCreateCache(cookedStrings, rawStrings);
+                .getOrCreateCache(site, cookedStrings, rawStrings);
+    }
+
+    private record Tag(MemberResolver.ResolvedMethod method, List<Argument> args,
+                       Map<Object, GenericTypeInfo.ElementType> types, GenericTypeInfo.ElementType function) {
     }
 }

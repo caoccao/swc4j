@@ -42,6 +42,28 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testFunctionValuesAsTags(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const count = (s: TemplateStringsArray, ...v: Array<number>) => v.length;
+                function f() {
+                  return count`${1}${2}`;
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const sql = { raw: (s: TemplateStringsArray, v: number) => s[0] + v / 2 };
+                function f() {
+                  return sql.raw`x${5}`;
+                }""")).isEqualTo("x2.5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function join(s: Array<string>, ...v: Array<any>) {
+                  return s.join("|");
+                }
+                function f() {
+                  return join`a${1}bc`;
+                }""")).isEqualTo("a|bc");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testHooksInJson(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class C {
@@ -399,6 +421,20 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNegativePaddingLengths(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const width: number = -Infinity;
+                  return "abc".padStart(width, "x");
+                }""")).isEqualTo("abc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return "abc".padEnd(-2147483648);
+                }""")).isEqualTo("abc");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNumbers(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): string {
@@ -551,6 +587,67 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testStringPositionConversions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return "hello".slice(1.5);
+                }""")).isEqualTo("ello");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const n: number = NaN;
+                  return "a,b,a".lastIndexOf("a", n);
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const n: number = Infinity;
+                  return "a,b".split(",", n);
+                }""")).hasToString("[]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTemplateIdentityAndTypeArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function id(s: TemplateStringsArray) {
+                  return s;
+                }
+                function same() {
+                  return id`x`;
+                }
+                function f() {
+                  return [same() === same(), id`x` === id`x`];
+                }""")).hasToString("[true, false]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function list<T>(s: TemplateStringsArray, ...v: Array<T>): Array<T> {
+                  return v;
+                }
+                function f() {
+                  const r = list<number>`${5}${7}`;
+                  return r[0] / 2;
+                }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTemplateListMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function html(s: TemplateStringsArray, ...v: Array<any>) {
+                  return s.reduce((all, part, i) => all + part + (i < v.length ? v[i] : ""), "");
+                }
+                function f() {
+                  return html`a${1}b${"x"}c`;
+                }""")).isEqualTo("a1bxc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function tag(s: TemplateStringsArray, ...v: Array<any>) {
+                  return s.map((x) => x.toUpperCase()).slice(1);
+                }
+                function f() {
+                  return tag`a${1}b`;
+                }""")).hasToString("[B]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testTextOfErrors(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): string {
@@ -602,5 +699,18 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
                   }
                   return r
                 }""")).isEqualTo("fRRangeError: a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUnicodeCaseInsensitivePatterns(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return ["É".search(/é/i), "ÄB".search(/[à-ý]b/i)];
+                }""")).hasToString("[0, 0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return "Привет МИР".match(/мир/i)?.[0];
+                }""")).isEqualTo("МИР");
     }
 }

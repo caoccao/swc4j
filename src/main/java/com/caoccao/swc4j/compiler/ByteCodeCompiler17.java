@@ -24,6 +24,7 @@ import com.caoccao.swc4j.ast.stmt.Swc4jAstFnDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsEnumDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
 import com.caoccao.swc4j.compiler.jdk17.DeclarationCollector;
+import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.memory.InferredTypeRegistry;
 import com.caoccao.swc4j.compiler.memory.JavaType;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -57,7 +58,6 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         registerTypes(declarations);
         typeAliasCollector.collect(declarations);
         functionDeclarationProcessor.collect(declarations);
-        tsInterfaceCollector.collect(declarations);
         classCollector.collect(declarations);
         return declarations;
     }
@@ -105,6 +105,8 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
             try {
                 compileOnce(code, program);
                 isCompleted = !inferredTypes.isChanged();
+            } catch (PendingTypeException e) {
+                throw new Swc4jByteCodeCompilerException(code, program, e.getMessage() + ". Add a type annotation");
             } catch (Swc4jByteCodeCompilerException e) {
                 // The error can come from a variable whose type is too narrow
                 if (!inferredTypes.isChanged()) {

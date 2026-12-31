@@ -494,6 +494,7 @@ public final class ObjectApiUtils {
      * @return the key, or the positive zero for the negative one
      */
     public static Object normalizeKey(Object key) {
+        key = toValue(key);
         return key instanceof Double number && number == 0 ? (Object) 0.0
                 : key instanceof Float floatNumber && floatNumber == 0 ? (Object) 0.0F : key;
     }

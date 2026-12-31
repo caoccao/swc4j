@@ -28,7 +28,9 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
+import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.List;
@@ -177,8 +179,8 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
                 checkNoRegularExpression(call);
                 generateSeparator(code, classWriter, args);
                 // Without a limit, the result has all parts
-                generateIntArgument(code, classWriter, args, 1, -1);
-                invokeHelper(code, classWriter, methodName, ConstantJavaType.LJAVA_LANG_STRING + "I",
+                generatePosition(code, classWriter, args, -1);
+                invokeHelper(code, classWriter, methodName, ConstantJavaType.LJAVA_LANG_STRING + "D",
                         ConstantJavaType.LJAVA_UTIL_ARRAYLIST);
                 usedCount = 2;
             }
@@ -225,6 +227,25 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
         invokeHelper(code, classWriter, methodName, type, getReturnType(call.receiverType(), methodName));
     }
 
+    private void generatePosition(CodeBuilder code, ClassWriter writer, List<Swc4jAstExprOrSpread> args, int fallback)
+            throws Swc4jByteCodeCompilerException {
+        if (isMissing(args, 1)) {
+            CodeGeneratorUtils.loadInt(code, writer, fallback);
+            code.i2d();
+        } else {
+            ISwc4jAstExpr expr = args.get(1).getExpr();
+            String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
+            if (TypeConversionUtils.isPrimitiveType(type)) {
+                compiler.getExpressionProcessor().generateValue(code, writer, expr, ConstantJavaType.ABBR_DOUBLE);
+            } else {
+                compiler.getExpressionProcessor().generateValue(code, writer, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
+                CodeGeneratorUtils.loadInt(code, writer, fallback);
+                code.invokestatic(writer.getConstantPool().addMethodRef(
+                        "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "toDouble", "(Ljava/lang/Object;I)D"));
+            }
+        }
+    }
+
     /**
      * Generate a search with an optional position.
      *
@@ -243,8 +264,13 @@ public final class CallExpressionForStringProcessor extends BaseApiCallProcessor
             return 0;
         }
         generateStringArgument(code, classWriter, call.args(), 0, null);
-        generateIntArgument(code, classWriter, call.args(), 1, defaultPosition);
-        invokeHelper(code, classWriter, call.methodName(), ConstantJavaType.LJAVA_LANG_STRING + "I", returnType);
+        if (ConstantJavaMethod.METHOD_LAST_INDEX_OF.equals(call.methodName())) {
+            generatePosition(code, classWriter, call.args(), defaultPosition);
+            invokeHelper(code, classWriter, call.methodName(), ConstantJavaType.LJAVA_LANG_STRING + "D", returnType);
+        } else {
+            generateIntArgument(code, classWriter, call.args(), 1, defaultPosition);
+            invokeHelper(code, classWriter, call.methodName(), ConstantJavaType.LJAVA_LANG_STRING + "I", returnType);
+        }
         return 2;
     }
 

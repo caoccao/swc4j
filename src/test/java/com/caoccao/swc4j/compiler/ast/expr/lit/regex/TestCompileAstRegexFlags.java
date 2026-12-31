@@ -66,7 +66,7 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("abc");
-        assertThat(pattern.flags()).isEqualTo(Pattern.CASE_INSENSITIVE);
+        assertThat(pattern.flags()).isEqualTo(Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     @ParameterizedTest
@@ -100,7 +100,7 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         // Order should not matter: msi = ims
-        int expected = Pattern.MULTILINE | Pattern.DOTALL | Pattern.CASE_INSENSITIVE;
+        int expected = Pattern.MULTILINE | Pattern.DOTALL | Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
         assertThat(pattern.flags()).isEqualTo(expected);
     }
 
@@ -171,7 +171,7 @@ public class TestCompileAstRegexFlags extends BaseTestCompileSuite {
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("pattern");
         // g is ignored, i=2, m=8 → 10
-        int expected = Pattern.CASE_INSENSITIVE | Pattern.MULTILINE;
+        int expected = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.MULTILINE;
         assertThat(pattern.flags()).isEqualTo(expected);
     }
 

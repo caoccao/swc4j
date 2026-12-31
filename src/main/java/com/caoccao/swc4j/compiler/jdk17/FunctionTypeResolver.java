@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
@@ -217,6 +218,24 @@ public final class FunctionTypeResolver {
     private MemberResolver.ResolvedMethod findReferencedMethod(
             FunctionReference reference, ScopedFunctionalInterfaceRegistry.SamMethodInfo samInfo)
             throws Swc4jByteCodeCompilerException {
+        if (samInfo.isVarArgs()) {
+            int fixed = samInfo.paramTypes().size() - 1;
+            String element = TypeConversionUtils.getArrayElementType(samInfo.paramTypes().get(fixed));
+            for (var candidate : reference.methods()) {
+                var target = candidate.methodInfo();
+                if (target.isVarArgs() || target.isDefaultOverload()) {
+                    continue;
+                }
+                List<String> expanded = new ArrayList<>(samInfo.paramTypes().subList(0, fixed));
+                int count = ScoreUtils.parseParameterDescriptors(target.descriptor()).size();
+                while (expanded.size() < count) {
+                    expanded.add(element);
+                }
+                if (ForwardingUtils.isForwardable(compiler, expanded, samInfo.returnType(), target)) {
+                    return candidate;
+                }
+            }
+        }
         for (int count = samInfo.paramTypes().size(); count >= 0; count--) {
             List<String> paramTypes = samInfo.paramTypes().subList(0, count);
             MemberResolver.ResolvedMethod method = compiler.getMemberResolver().findMethod(
@@ -597,6 +616,10 @@ public final class FunctionTypeResolver {
         }
         if (expr instanceof Swc4jAstFnExpr fnExpr) {
             return fnExpr.getFunction().getParams().size();
+        }
+        if (expr instanceof Swc4jAstCondExpr condition) {
+            return Math.max(getParameterCount(AstUtils.stripParentheses(condition.getCons())),
+                    getParameterCount(AstUtils.stripParentheses(condition.getAlt())));
         }
         return findReference(expr).methods().stream().filter(method -> !method.methodInfo().isDefaultOverload())
                 .mapToInt(method -> ScoreUtils

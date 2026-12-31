@@ -215,6 +215,7 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             Swc4jAstAssignExpr assignExpr,
             ValueLocation location) throws Swc4jByteCodeCompilerException {
         String type = location.getType();
+        compiler.getTypeResolver().contextualize(assignExpr.getRight(), location.getGenericTypeInfo());
         String rightType = compiler.getTypeResolver().inferTypeFromExpr(assignExpr.getRight());
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(type) && rightType != null
                 && TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(rightType))) {

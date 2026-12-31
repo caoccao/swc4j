@@ -56,8 +56,11 @@ public final class InferredTypeRegistry {
                     ? primitiveType : TypeConversionUtils.getWrapperType(primitiveType);
         }
         // Only the program knows whether the number has a fraction
-        return ConstantJavaType.LJAVA_LANG_OBJECT.equals(valueType) || ConstantJavaType.LJAVA_LANG_NUMBER.equals(valueType)
-                ? ConstantJavaType.LJAVA_LANG_OBJECT : type;
+        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(valueType) || ConstantJavaType.LJAVA_LANG_NUMBER.equals(valueType)) {
+            return ConstantJavaType.ABBR_DOUBLE.equals(TypeConversionUtils.getPrimitiveType(type))
+                    ? type : ConstantJavaType.LJAVA_LANG_OBJECT;
+        }
+        return type;
     }
 
     /**

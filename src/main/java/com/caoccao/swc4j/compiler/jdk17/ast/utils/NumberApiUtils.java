@@ -608,6 +608,27 @@ public final class NumberApiUtils {
     }
 
     /**
+     * Apply the number alternative of a union to a dynamically typed value.
+     *
+     * @param value the value being stored
+     * @return the number as a double, or the original value for a bigint or a nonnumeric value
+     */
+    public static Object widenNumber(Object value) {
+        return value instanceof Number number && !(number instanceof java.math.BigInteger) ? number.doubleValue() : value;
+    }
+
+    /**
+     * Preserve fractions and non-finite values until the built-in applies its own conversion.
+     *
+     * @param value        the argument
+     * @param defaultValue the fallback for a missing argument
+     * @return the numeric argument or its fallback
+     */
+    public static double toDouble(Object value, int defaultValue) {
+        return value == null ? defaultValue : toNumber(value).doubleValue();
+    }
+
+    /**
      * Convert a number.
      *
      * @param value the number or null

@@ -16,8 +16,11 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
+import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -54,6 +57,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.*;
 
 /**
@@ -331,8 +335,8 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
                     generateIntSwitch(code, labels, jumps, defaultJumps);
             case ConstantJavaType.ABBR_LONG, ConstantJavaType.ABBR_FLOAT, ConstantJavaType.ABBR_DOUBLE ->
                     generateComparisons(code, classWriter, type, labels, jumps, defaultJumps);
-            case ConstantJavaType.LJAVA_LANG_STRING ->
-                    generateStringSwitch(code, classWriter, labels, jumps, defaultJumps);
+            case ConstantJavaType.LJAVA_LANG_STRING, ConstantJavaType.LJAVA_MATH_BIGINTEGER ->
+                    generateHashSwitch(code, classWriter, type, labels, jumps, defaultJumps);
             default -> {
                 // The other types with labels are enums
                 if (ArithmeticUtils.isErased(compiler, type)) {
@@ -393,31 +397,37 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
     /**
      * Switch on the hash code of the string first, then compare it with the labels that have the hash code.
      */
-    private void generateStringSwitch(
+    private void generateHashSwitch(
             CodeBuilder code,
             ClassWriter classWriter,
+            String type,
             Map<Object, Integer> labels,
             List<List<Jump>> jumps,
             List<Jump> defaultJumps) {
         var cp = classWriter.getConstantPool();
         int slot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
-                .allocateTemporary(ConstantJavaType.LJAVA_LANG_STRING);
+                .allocateTemporary(type);
+        String owner = TypeConversionUtils.descriptorToInternalName(type);
         code.astore(slot);
-        Map<Integer, List<String>> labelsByHashCode = new TreeMap<>();
+        Map<Integer, List<Object>> labelsByHashCode = new TreeMap<>();
         for (Object label : labels.keySet()) {
-            labelsByHashCode.computeIfAbsent(label.hashCode(), key -> new ArrayList<>()).add((String) label);
+            labelsByHashCode.computeIfAbsent(label.hashCode(), key -> new ArrayList<>()).add(label);
         }
         Map<Integer, List<Jump>> hashCodeJumps = new TreeMap<>();
         labelsByHashCode.keySet().forEach(hashCode -> hashCodeJumps.put(hashCode, new ArrayList<>()));
         code.aload(slot);
-        code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING, "hashCode", ConstantJavaDescriptor.__I));
+        code.invokevirtual(cp.addMethodRef(owner, "hashCode", ConstantJavaDescriptor.__I));
         generateSwitchInstruction(code, hashCodeJumps, defaultJumps);
-        for (Map.Entry<Integer, List<String>> entry : labelsByHashCode.entrySet()) {
+        for (Map.Entry<Integer, List<Object>> entry : labelsByHashCode.entrySet()) {
             patch(code, hashCodeJumps.get(entry.getKey()));
-            for (String label : entry.getValue()) {
+            for (Object label : entry.getValue()) {
                 code.aload(slot);
-                code.ldc(cp.addString(label));
-                code.invokevirtual(cp.addMethodRef(ConstantJavaType.JAVA_LANG_STRING,
+                if (label instanceof BigInteger number) {
+                    compiler.getBigIntLiteralProcessor().generateValue(code, classWriter, number, null);
+                } else {
+                    code.ldc(cp.addString((String) label));
+                }
+                code.invokevirtual(cp.addMethodRef(owner,
                         ConstantJavaMethod.METHOD_EQUALS, ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
                 jumps.get(labels.get(label)).add(new Jump(code.getCurrentOffset(), Jump.BRANCH));
                 code.ifne(0);
@@ -504,6 +514,14 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         }
         if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
             return NULL_LABEL;
+        }
+        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) {
+            boolean negative = expr instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Minus;
+            if ((negative ? AstUtils.stripParentheses(((Swc4jAstUnaryExpr) expr).getArg()) : expr)
+                    instanceof Swc4jAstBigInt literal) {
+                BigInteger value = compiler.getBigIntLiteralProcessor().getSignedValue(literal);
+                return negative ? value.negate() : value;
+            }
         }
         EnumMember enumMember = getEnumMember(expr);
         Object constant = enumMember != null ? null : LiteralUtils.getConstant(compiler, expr);

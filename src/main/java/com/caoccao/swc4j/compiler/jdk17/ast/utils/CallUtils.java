@@ -45,7 +45,6 @@ import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.JavaGenericsUtils;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
-import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.memory.CapturedVariable;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
@@ -221,8 +220,10 @@ public final class CallUtils {
             String arrayType = paramTypes.get(paramTypes.size() - 1);
             Argument lastArg = args.size() == paramTypes.size() ? args.get(args.size() - 1) : null;
             // An argument that fits the array type stands for the whole array
+            JavaTypeInfo owner = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
             boolean isArrayPassed = lastArg != null && (lastArg.isNull()
-                    || ClassHierarchyUtils.isAssignable(compiler, lastArg.type(), arrayType)
+                    ? owner == null || !owner.isDeclaredInTypeScript()
+                    : ClassHierarchyUtils.isAssignable(compiler, lastArg.type(), arrayType)
                     || !compiler.getMemberResolver().isConvertible(
                     lastArg.type(), TypeConversionUtils.getArrayElementType(arrayType))
                     && LiteralUtils.isConvertible(compiler, lastArg.expr(), arrayType));
@@ -247,6 +248,10 @@ public final class CallUtils {
             code.istore(maskSlots[i]);
         }
         for (int i = 0; i < fixedCount; i++) {
+            if (args.get(i).expr() == null) {
+                // A template tag already has its cached strings on the stack.
+                continue;
+            }
             GenericTypeInfo.ElementType paramType =
                     new GenericTypeInfo.ElementType(paramTypes.get(i), methodInfo.signature().getParameterTypeInfo(i));
             if (Argument.TYPE_UNDEFINED.equals(args.get(i).type())
@@ -662,8 +667,7 @@ public final class CallUtils {
     public static Argument inferArgument(ByteCodeCompiler compiler, ISwc4jAstExpr argExpr)
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = AstUtils.stripParentheses(argExpr);
-        if (expr instanceof Swc4jAstArrowExpr || expr instanceof Swc4jAstFnExpr
-                || compiler.getFunctionTypeResolver().findReference(expr) != null) {
+        if (isFunctionLiteral(expr) || compiler.getFunctionTypeResolver().findReference(expr) != null) {
             return new Argument(expr, Argument.TYPE_FUNCTION);
         }
         if (compiler.getTypeResolver().isUndefined(expr)) {
@@ -673,6 +677,13 @@ public final class CallUtils {
         GenericTypeInfo info = argument.genericTypeInfo();
         return new Argument(expr, argument.type() == null ? CodeBuilder.TYPE_NULL : argument.type(),
                 info != null && info.isUndefinedOnly() || isVoid(expr));
+    }
+
+    private static boolean isFunctionLiteral(ISwc4jAstExpr expr) {
+        ISwc4jAstExpr value = AstUtils.stripParentheses(expr);
+        return value instanceof Swc4jAstArrowExpr || value instanceof Swc4jAstFnExpr
+                || value instanceof Swc4jAstCondExpr condition
+                && isFunctionLiteral(condition.getCons()) && isFunctionLiteral(condition.getAlt());
     }
 
     private static boolean isVoid(ISwc4jAstExpr expr) {
@@ -769,18 +780,32 @@ public final class CallUtils {
                         GenericTypeInfo.ElementType returnType = compiler.getArrowExpressionProcessor()
                                 .inferReturnType(arg.expr(), paramType.substitute(knownTypes));
                         if (returnType == null) {
-                            returnType = compiler.getFunctionTypeResolver().getFunctionTypeInfo(
-                                    compiler.getTypeResolver().inferElementType(arg.expr())).getReturnType();
+                            GenericTypeInfo callback = compiler.getFunctionTypeResolver().getFunctionTypeInfo(
+                                    compiler.getTypeResolver().inferElementType(arg.expr()));
+                            if (callback == null) {
+                                continue;
+                            }
+                            returnType = callback.getReturnType();
                         }
                         GenericTypeInfo functionTypeInfo =
                                 compiler.getFunctionTypeResolver().getFunctionTypeInfo(paramType);
                         if (functionTypeInfo != null) {
+                            if (AstUtils.stripParentheses(arg.expr()) instanceof Swc4jAstArrowExpr arrow) {
+                                List<GenericTypeInfo.ElementType> parameters = functionTypeInfo.getParameterTypes();
+                                for (int j = 0; j < Math.min(parameters.size(), arrow.getParams().size()); j++) {
+                                    var pat = arrow.getParams().get(j);
+                                    if (compiler.getTypeResolver().getTypeAnn(pat).isPresent()) {
+                                        unify(compiler, typeParams, parameters.get(j),
+                                                compiler.getTypeResolver().extractParameterElementType(pat), result, false);
+                                    }
+                                }
+                            }
                             unify(compiler, typeParams, functionTypeInfo.getReturnType(), returnType, result, true);
                         }
                     } else {
                         unify(compiler, typeParams, paramType, inferLiteralType(compiler, arg.expr()), result, true);
                     }
-                } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+                } catch (Swc4jByteCodeCompilerException e) {
                     // The error is reported when the argument is generated
                 }
             }
@@ -831,6 +856,17 @@ public final class CallUtils {
             GenericTypeInfo.ElementType type,
             Map<Object, GenericTypeInfo.ElementType> result,
             boolean isValue) {
+        unify(compiler, typeParams, paramType, type, result, isValue, new HashSet<>());
+    }
+
+    private static void unify(
+            ByteCodeCompiler compiler,
+            List<?> typeParams,
+            GenericTypeInfo.ElementType paramType,
+            GenericTypeInfo.ElementType type,
+            Map<Object, GenericTypeInfo.ElementType> result,
+            boolean isValue,
+            Set<List<GenericTypeInfo.ElementType>> visited) {
         GenericTypeInfo paramTypeInfo = paramType.genericTypeInfo();
         if (paramTypeInfo == null || type.type() == null || ConstantJavaType.ABBR_VOID.equals(type.type())) {
             return;
@@ -849,23 +885,42 @@ public final class CallUtils {
             }
             return;
         }
+        // A recursive alias can lead back to the same pair through a member, a tuple or a list.
+        if (!visited.add(List.of(paramType, type))) {
+            return;
+        }
+        if (paramTypeInfo.getMembers() != null && !ArithmeticUtils.isUnknown(compiler, type)) {
+            paramTypeInfo.getMembers().forEach((name, member) -> {
+                GenericTypeInfo.ElementType actual = compiler.getTypeResolver().getMemberType(type, name);
+                if (actual != null && member.genericTypeInfo() != null) {
+                    unify(compiler, typeParams, member, actual, result, false, visited);
+                }
+            });
+            return;
+        }
         if (paramTypeInfo.getKind() == GenericTypeInfo.Kind.CLASS) {
-            unifyClass(compiler, typeParams, paramType, type, result);
+            unifyClass(compiler, typeParams, paramType, type, result, visited);
             return;
         }
         GenericTypeInfo typeInfo = compiler.getMemberResolver().getCollectionTypeInfo(type);
         if (typeInfo == null) {
             if (paramTypeInfo.isArray() && TypeConversionUtils.isArrayDescriptor(type.type())) {
                 unify(compiler, typeParams, paramTypeInfo.getElementType(), new GenericTypeInfo.ElementType(
-                        TypeConversionUtils.getArrayElementType(type.type()), null), result, false);
+                        TypeConversionUtils.getArrayElementType(type.type()), null), result, false, visited);
+            }
+            return;
+        }
+        if (paramTypeInfo.isTuple() && typeInfo.isTuple()) {
+            for (int i = 0; i < Math.min(paramTypeInfo.getElementTypes().size(), typeInfo.getElementTypes().size()); i++) {
+                unify(compiler, typeParams, paramTypeInfo.getElementType(i), typeInfo.getElementType(i), result, false, visited);
             }
             return;
         }
         boolean isContainer = paramTypeInfo.isArray() && typeInfo.isArray() || paramTypeInfo.isRecord() && typeInfo.isRecord();
         if (isContainer && paramTypeInfo.getElementType() != null && typeInfo.getElementType() != null) {
-            unify(compiler, typeParams, paramTypeInfo.getElementType(), typeInfo.getElementType(), result, false);
+            unify(compiler, typeParams, paramTypeInfo.getElementType(), typeInfo.getElementType(), result, false, visited);
         } else if (paramTypeInfo.getReturnType() != null && typeInfo.getReturnType() != null) {
-            unify(compiler, typeParams, paramTypeInfo.getReturnType(), typeInfo.getReturnType(), result, true);
+            unify(compiler, typeParams, paramTypeInfo.getReturnType(), typeInfo.getReturnType(), result, true, visited);
         }
     }
 
@@ -877,7 +932,8 @@ public final class CallUtils {
             List<?> typeParams,
             GenericTypeInfo.ElementType paramType,
             GenericTypeInfo.ElementType type,
-            Map<Object, GenericTypeInfo.ElementType> result) {
+            Map<Object, GenericTypeInfo.ElementType> result,
+            Set<List<GenericTypeInfo.ElementType>> visited) {
         List<GenericTypeInfo.ElementType> paramTypeArguments = paramType.genericTypeInfo().getElementTypes();
         GenericTypeInfo typeInfo = type.genericTypeInfo();
         List<GenericTypeInfo.ElementType> typeArguments = List.of();
@@ -896,7 +952,7 @@ public final class CallUtils {
                     .map(typeParam -> types.getOrDefault(typeParam, GenericTypeInfo.ElementType.OBJECT)).toList();
         }
         for (int i = 0; i < Math.min(paramTypeArguments.size(), typeArguments.size()); i++) {
-            unify(compiler, typeParams, paramTypeArguments.get(i), typeArguments.get(i), result, false);
+            unify(compiler, typeParams, paramTypeArguments.get(i), typeArguments.get(i), result, false, visited);
         }
     }
 }

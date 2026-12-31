@@ -135,8 +135,9 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
                 compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(internalName));
     }
 
-    private void generateAbstractAccessors(ClassWriter classWriter, Swc4jAstClassProp classProp, JavaTypeInfo typeInfo) {
-        PropertyInfo propertyInfo = typeInfo.getProperty(AstUtils.extractPropertyName(classProp.getKey()));
+    private void generateAbstractAccessors(ClassWriter classWriter, Swc4jAstClassProp classProp, JavaTypeInfo typeInfo)
+            throws Swc4jByteCodeCompilerException {
+        PropertyInfo propertyInfo = typeInfo.getProperty(AstUtils.extractPropertyName(compiler, classProp.getKey()));
         for (MethodInfo methodInfo : Arrays.asList(propertyInfo.getter(), propertyInfo.setter())) {
             if (methodInfo != null) {
                 classWriter.addAbstractMethod(MethodGenerationUtils.ACC_ABSTRACT | methodInfo.access().getAccessFlag(),
@@ -452,7 +453,7 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
                 continue;
             }
             FieldInfo fieldInfo = member instanceof Swc4jAstClassProp classProp
-                    ? typeInfo.getField(AstUtils.extractPropertyName(classProp.getKey()))
+                    ? typeInfo.getField(AstUtils.extractPropertyName(compiler, classProp.getKey()))
                     : member instanceof Swc4jAstPrivateProp privateProp
                     ? typeInfo.getField(MemberResolver.getPrivateName(privateProp.getKey().getName())) : null;
             if (fieldInfo != null && fieldInfo.isStatic() && fieldInfo.initializer().isPresent()) {

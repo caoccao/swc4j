@@ -40,7 +40,6 @@ import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
-import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -643,7 +642,8 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 code.aload(instanceSlot);
                 ISwc4jAstExpr value;
                 if (prop instanceof Swc4jAstKeyValueProp pair) {
-                    generateKey(code, classWriter, pair.getKey(), false, index.getKeyType());
+                    generateKey(code, classWriter, pair.getKey(), index == null,
+                            index == null ? ConstantJavaType.LJAVA_LANG_STRING : index.getKeyType());
                     value = pair.getValue();
                 } else {
                     Swc4jAstIdent ident = (Swc4jAstIdent) prop;
@@ -651,7 +651,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                     code.ldc(cp.addString(ident.getSym()));
                     value = ident;
                 }
-                compiler.getExpressionProcessor().generateElement(code, classWriter, value, index.getElementType());
+                compiler.getExpressionProcessor().generateElement(code, classWriter, value, index == null ? null : index.getElementType());
                 code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "setMember",
                         "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"));
                 continue;
@@ -913,7 +913,12 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 addSpreadMembers(spreadElement, interfaceTypes, members);
                 continue;
             }
-            String name = AstUtils.extractMemberName(prop);
+            String name = prop instanceof Swc4jAstKeyValueProp pair
+                    ? AstUtils.extractPropertyName(compiler, pair.getKey()) : AstUtils.extractMemberName(prop);
+            if (name == null && prop instanceof Swc4jAstKeyValueProp && mapType == null) {
+                // Apply the computed entry in source order after creating the declared members.
+                continue;
+            }
             GenericTypeInfo.ElementType type = name == null ? null : getMemberType(prop, interfaceTypes, name);
             if (type == null && mapType != null) {
                 type = mapType.genericTypeInfo().getElementType();
@@ -1187,19 +1192,21 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         TypeResolver typeResolver = compiler.getTypeResolver();
         Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>();
         Set<String> numberNames = new HashSet<>();
+        Set<String> optional = new HashSet<>();
         GenericTypeInfo recordTypeInfo = null;
         boolean isRecord = true;
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
-            String name = prop instanceof Swc4jAstKeyValueProp keyValueProp
-                    ? AstUtils.extractPropertyName(keyValueProp.getKey())
-                    : prop instanceof Swc4jAstIdent ident ? ident.getSym() : null;
+            String name = null;
             ISwc4jAstExpr expr = prop instanceof Swc4jAstKeyValueProp keyValueProp ? keyValueProp.getValue()
                     : prop instanceof Swc4jAstIdent ident ? ident
                     : prop instanceof Swc4jAstSpreadElement spreadElement ? spreadElement.getExpr() : null;
             GenericTypeInfo.ElementType type;
             try {
+                name = prop instanceof Swc4jAstKeyValueProp keyValueProp
+                        ? AstUtils.extractPropertyName(compiler, keyValueProp.getKey())
+                        : prop instanceof Swc4jAstIdent ident ? ident.getSym() : null;
                 type = expr == null ? GenericTypeInfo.ElementType.OBJECT : typeResolver.inferElementType(expr);
-            } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+            } catch (Swc4jByteCodeCompilerException e) {
                 // The error is reported when the member is generated
                 type = GenericTypeInfo.ElementType.OBJECT;
             }
@@ -1211,13 +1218,18 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                     continue;
                 }
                 isRecord = false;
-                if (typeInfo != null && typeInfo.getMembers() != null) {
-                    members.putAll(typeInfo.getMembers());
-                    numberNames.removeAll(typeInfo.getMembers().keySet());
+                Map<String, GenericTypeInfo.ElementType> spread = typeResolver.getMemberTypes(type, false);
+                if (!spread.isEmpty() || typeInfo != null && typeInfo.getMembers() != null) {
+                    members.putAll(spread);
+                    numberNames.removeAll(spread.keySet());
+                    optional.removeAll(spread.keySet());
+                    optional.addAll(typeResolver.getOptionalMembers(type));
+                    optional.retainAll(members.keySet());
                 } else {
                     // The members of the other object can replace the ones before it
                     members.clear();
                     numberNames.clear();
+                    optional.clear();
                 }
                 continue;
             }
@@ -1226,6 +1238,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 isRecord = false;
                 members.clear();
                 numberNames.clear();
+                optional.clear();
                 continue;
             }
             isRecord &= recordTypeInfo != null && isRecordValue(recordTypeInfo, type);
@@ -1235,12 +1248,13 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             members.put(name, isKnown ? new GenericTypeInfo.ElementType(type.getBoxedType(), type.withoutLiterals())
                     : GenericTypeInfo.ElementType.OBJECT);
             numberNames.remove(name);
+            optional.remove(name);
             if (!isKnown && isNumeric(type.type())) {
                 numberNames.add(name);
             }
         }
         return recordTypeInfo != null && isRecord ? recordTypeInfo : GenericTypeInfo.ofObject(
-                List.of(objectLit, members), () -> members).withNumberNames(numberNames);
+                List.of(objectLit, members, optional), () -> members, () -> optional).withNumberNames(numberNames);
     }
 
     /**

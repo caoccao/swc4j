@@ -512,9 +512,7 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
-    public void testEdgeCase30UnionTypesIgnored(JdkVersion jdkVersion) throws Exception {
-        // Edge case 30: Union types (number | string) compile but validation is not enforced
-        // Note: Current implementation parses union types but treats them permissively (like Object)
+    public void testEdgeCase30UnionTypes(JdkVersion jdkVersion) throws Exception {
         var runner = getCompiler(jdkVersion).compile("""
                 namespace com {
                   export class A {
@@ -529,8 +527,7 @@ public class TestCompileAstObjectLitEdgeCases extends BaseTestCompileSuite {
                   }
                 }""");
         var result = (LinkedHashMap<?, ?>) runner.createInstanceRunner("com.A").invoke("test");
-        // Union types are treated permissively - mixed types allowed
-        assertThat(result).isEqualTo(Map.of("a", 1, "b", "hello", "c", 3.14));
+        assertThat(result).isEqualTo(Map.of("a", 1.0D, "b", "hello", "c", 3.14));
     }
 
     @ParameterizedTest

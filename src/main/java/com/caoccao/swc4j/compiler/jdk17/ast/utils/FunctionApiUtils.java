@@ -162,6 +162,17 @@ public final class FunctionApiUtils {
         omitArguments(function, arguments);
     }
 
+    /**
+     * Get one argument from a rest array, including primitive arrays.
+     *
+     * @param args  the rest array
+     * @param index the zero-based parameter index
+     * @return the boxed argument or null if omitted
+     */
+    public static Object getArgument(Object args, int index) {
+        return args == null || index >= Array.getLength(args) ? null : Array.get(args, index);
+    }
+
     private static Method findFunctionMethod(Class<?> clazz) {
         boolean isFunction = FunctionValue.class.isAssignableFrom(clazz) || clazz.isHidden();
         for (Class<?> type = clazz; type != null; type = type.getSuperclass()) {

@@ -338,6 +338,17 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInconsistentSortComparator(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const l: Array<{ key: number }> = [];
+                  for (let i = 0; i < 64; i++) l.push({ key: (i * 7) % 5 });
+                  return l.toSorted((a, b) => a.key > b.key ? 1 : -1).map((x) => x.key).join("");
+                }""")).isEqualTo("0000000000000111111111111122222222222223333333333334444444444444");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testJsonCollectionValues(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import { ArrayList } from "java.util";

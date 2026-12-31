@@ -17,7 +17,9 @@
 package com.caoccao.swc4j.compiler.memory;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Stack;
 
 /**
@@ -32,7 +34,7 @@ import java.util.Stack;
  * every invocation. This registry enables caching the String[] as a static final
  * field, so it's created once at class load time and reused.
  * <p>
- * The registry supports deduplication of identical quasis arrays within the same class.
+ * Generated code caches each template by its source site. The overloads without a site use the text as the key.
  */
 public final class ScopedTemplateCacheRegistry {
     private final Stack<ClassTemplateCaches> scopeStack;
@@ -120,6 +122,22 @@ public final class ScopedTemplateCacheRegistry {
     }
 
     /**
+     * Cache one template per source site, including when a method emits the same site more than once.
+     *
+     * @param site the tagged template
+     * @param cooked the processed strings
+     * @param raw the source strings
+     * @return the name of the field
+     */
+    public String getOrCreateCache(Object site, List<String> cooked, List<String> raw) {
+        if (scopeStack.isEmpty()) {
+            throw new IllegalStateException("No active template cache scope. Call enterScope() first.");
+        }
+        ClassTemplateCaches scope = scopeStack.peek();
+        return scope.sites.computeIfAbsent(site, key -> scope.add(cooked, raw));
+    }
+
+    /**
      * Gets the current scope depth.
      *
      * @return the number of scopes (0 = no active scope)
@@ -142,6 +160,7 @@ public final class ScopedTemplateCacheRegistry {
      */
     private static class ClassTemplateCaches {
         private final List<TemplateCacheEntry> caches;
+        private final Map<Object, String> sites = new IdentityHashMap<>();
         private int counter;
 
         /**
@@ -175,7 +194,10 @@ public final class ScopedTemplateCacheRegistry {
                     return entry.fieldName();
                 }
             }
-            // Create new cache entry
+            return add(cooked, raw);
+        }
+
+        private String add(List<String> cooked, List<String> raw) {
             String fieldName = "$tpl$" + counter++;
             caches.add(new TemplateCacheEntry(fieldName, new ArrayList<>(cooked), new ArrayList<>(raw)));
             return fieldName;

@@ -61,6 +61,6 @@ public final class PrivateMethodProcessor extends BaseAstProcessor<Swc4jAstPriva
         int accessFlags = MemberAccess.PRIVATE.getAccessFlag()
                 | (privateMethod.isStatic() ? MethodGenerationUtils.ACC_STATIC : 0);
         MethodGenerationUtils.generateFunction(compiler, classWriter, privateMethod.getFunction(), accessFlags, name,
-                ClassMethodProcessor.getDeclaredFunctions(clazz, name), privateMethod);
+                ClassMethodProcessor.getDeclaredFunctions(compiler, clazz, name), privateMethod);
     }
 }

@@ -25,7 +25,6 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
-import com.caoccao.swc4j.compiler.jdk17.PendingTypeException;
 import com.caoccao.swc4j.compiler.jdk17.ReturnTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.TypeResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
@@ -293,7 +292,7 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
                 }
                 elementType = typeResolver.getCommonType(elementType, type);
             }
-        } catch (Swc4jByteCodeCompilerException | PendingTypeException e) {
+        } catch (Swc4jByteCodeCompilerException e) {
             // The error is reported when the element is generated
             return null;
         }

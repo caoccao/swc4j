@@ -60,11 +60,15 @@ public final class ForwardingUtils {
             MethodInfo methodInfo,
             MethodInfo target,
             Invocation invocation) throws Swc4jByteCodeCompilerException {
-        List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<String> paramTypes = new ArrayList<>(ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()));
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
         int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         List<String> targetTypes = ScoreUtils.parseParameterDescriptors(target.descriptor());
+        if (methodInfo.isVarArgs() && !target.isVarArgs() && targetTypes.size() >= paramTypes.size()
+                && !targetTypes.get(paramTypes.size() - 1).equals(paramTypes.get(paramTypes.size() - 1))) {
+            slots = unpackRest(code, classWriter, localVariableTable, paramTypes, slots, targetTypes.size());
+        }
         int fixedCount = getFixedCount(compiler, paramTypes, target);
         // The instance of a function knows if the caller omits an argument whose parameter can also be null
         boolean isOmissionPossible = target.isStatic() && !target.signature().nullableDefaults().isEmpty();
@@ -124,6 +128,35 @@ public final class ForwardingUtils {
         invocation.generate(isMasked ? CallUtils.generateDefaultMasks(
                 code, classWriter, target, new int[maskSlots.length], maskSlots) : target);
         generateReturn(compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
+    }
+
+    /**
+     * Read individual arguments of a fixed-arity implementation from a rest array.
+     *
+     * @param code the method body
+     * @param classWriter the generated class
+     * @param locals the local variables
+     * @param types the slot types, updated with the unpacked arguments
+     * @param slots the parameter slots
+     * @param count the number of parameters in the implementation
+     * @return the slots with the individual arguments
+     */
+    public static int[] unpackRest(CodeBuilder code, ClassWriter classWriter, LocalVariableTable locals,
+                                   List<String> types, int[] slots, int count) {
+        int start = slots.length - 1;
+        int[] expanded = java.util.Arrays.copyOf(slots, count);
+        types.remove(start);
+        for (int i = start; i < count; i++) {
+            types.add(ConstantJavaType.LJAVA_LANG_OBJECT);
+            expanded[i] = locals.allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+            code.aload(slots[start]);
+            CodeGeneratorUtils.loadInt(code, classWriter, i - start);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
+                    "getArgument", "(Ljava/lang/Object;I)Ljava/lang/Object;"));
+            code.astore(expanded[i]);
+        }
+        return expanded;
     }
 
     /** Test one omission bit, including parameters beyond the first word. */

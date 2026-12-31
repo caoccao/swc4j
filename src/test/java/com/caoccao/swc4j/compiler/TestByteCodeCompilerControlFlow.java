@@ -24,6 +24,36 @@ import org.junit.jupiter.params.provider.EnumSource;
  * Tests for jumps, try statements and resources in compiled programs.
  */
 public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testBigIntSwitch(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function name(n: bigint) {
+                  switch (n) {
+                    case 1n:
+                      return "one";
+                    case 2n:
+                      return "two";
+                    default:
+                      return "many";
+                  }
+                }
+                function f() {
+                  return [name(1n), name(2n), name(3n)];
+                }""")).hasToString("[one, two, many]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function match(x: bigint) {
+                  switch (x) {
+                    case -1n: return 1;
+                    case 1n: return 2;
+                    case 4294967266n: return 3;
+                    default: return 4;
+                  }
+                }
+                function f() { return [match(-1n), match(1n), match(4294967266n)]; }""")).hasToString("[1, 2, 3]");
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testCatchTypes(JdkVersion jdkVersion) throws Exception {
@@ -375,6 +405,61 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return [n(E.A), n(E.B), n(E.C)]
                 }""")).hasToString("[a, b, c]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGuardsAtLoopAndTryExits(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Nested = string | Array<Nested>;
+                function text(x: Nested) {
+                  while (typeof x !== "string") x = x[0];
+                  return x.toUpperCase();
+                }
+                function f() {
+                  return text([["a"]]);
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | number) {
+                  while (true) {
+                    if (typeof x === "number") break;
+                    x = x.length;
+                  }
+                  return x / 2;
+                }
+                function f() {
+                  return g("abc");
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Node1 {
+                  parent: Node1 | null = null;
+                }
+                class Root extends Node1 {
+                  title = "z";
+                }
+                function title(n: Node1): string {
+                  while (!(n instanceof Root)) {
+                    if (!n.parent) return "none";
+                    n = n.parent;
+                  }
+                  return n.title.toUpperCase();
+                }
+                function f() {
+                  const n = new Node1();
+                  n.parent = new Root();
+                  return title(n);
+                }""")).isEqualTo("Z");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | Array<string>) {
+                  try {
+                    if (typeof x !== "string") return x.length;
+                  } finally {
+                  }
+                  return x.toUpperCase();
+                }
+                function f() {
+                  return g("a");
+                }""")).isEqualTo("A");
     }
 
     @ParameterizedTest

@@ -211,6 +211,9 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             ISwc4jAstExpr expr,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         boolean hasTarget = returnTypeInfo != null && returnTypeInfo.type() != ReturnType.VOID;
+        if (hasTarget) {
+            compiler.getTypeResolver().contextualize(expr, returnTypeInfo.genericTypeInfo());
+        }
         if (hasTarget && TypeGuardUtils.enterValue(
                 compiler, expr, TypeConversionUtils.getReturnDescriptor(returnTypeInfo))) {
             String type = generateConverted(code, classWriter, expr, returnTypeInfo);
@@ -281,7 +284,30 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                 compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, expr, targetType);
                 return targetType;
             }
+            if (!type.equals(targetType) && ClassHierarchyUtils.isAssignable(compiler, targetType, type)
+                    && compiler.getInterfaceAdapterResolver().isAdaptable(type, targetType)) {
+                ValueConversionUtils.checkMembers(compiler, expr, type, targetType);
+            }
             checkMembers(expr, type, targetType);
+        }
+        if (hasTarget && returnTypeInfo.genericTypeInfo() != null
+                && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.UNION
+                && (ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)
+                || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type)))) {
+            // A number stored in a heterogeneous union retains its declared arithmetic after erasure.
+            var alternatives = returnTypeInfo.genericTypeInfo().getElementTypes();
+            if (alternatives.stream().anyMatch(t -> ConstantJavaType.ABBR_DOUBLE.equals(t.type()))
+                    && alternatives.stream().noneMatch(t -> !ConstantJavaType.ABBR_DOUBLE.equals(t.type())
+                    && TypeConversionUtils.isNumericPrimitive(t.type()))) {
+                if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)) {
+                    code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                            "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "widenNumber",
+                            "(Ljava/lang/Object;)Ljava/lang/Object;"));
+                } else {
+                    ValueConversionUtils.convert(compiler, code, classWriter, expr, type, ConstantJavaType.LJAVA_LANG_DOUBLE);
+                    type = ConstantJavaType.LJAVA_LANG_DOUBLE;
+                }
+            }
         }
         ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);
         return targetType;
@@ -342,6 +368,7 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
             generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
             return;
         }
+        compiler.getTypeResolver().contextualize(expr, elementType.genericTypeInfo());
         String targetType = elementType.getBoxedType();
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
         boolean isFunction = innerExpr instanceof Swc4jAstArrowExpr || innerExpr instanceof Swc4jAstFnExpr;

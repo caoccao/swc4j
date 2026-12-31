@@ -26,7 +26,11 @@ import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.*;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsGetterSignature;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsMethodSignature;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsPropertySignature;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsQualifiedName;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsSetterSignature;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
@@ -167,6 +171,38 @@ public final class AstUtils {
     }
 
     /**
+     * Resolve a computed key when its value is a constant or an enum member.
+     *
+     * @param compiler the compiler
+     * @param key the property name
+     * @return the name or null for a dynamic key
+     * @throws Swc4jByteCodeCompilerException if the expression is invalid
+     */
+    public static String extractPropertyName(ByteCodeCompiler compiler, ISwc4jAstPropName key)
+            throws Swc4jByteCodeCompilerException {
+        String name = extractPropertyName(key);
+        if (name == null && key instanceof Swc4jAstComputedPropName computed) {
+            return getConstantName(compiler, computed.getExpr());
+        }
+        return name;
+    }
+
+    /**
+     * Resolve a property key without evaluating a dynamic expression.
+     *
+     * @param compiler the compiler
+     * @param expr     the key expression
+     * @return the string representation of a constant name, or null for a dynamic key
+     * @throws Swc4jByteCodeCompilerException if the expression is invalid
+     */
+    public static String getConstantName(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        Object value = TypeGuardUtils.getValue(compiler, LiteralUtils.getConstant(compiler, expr));
+        return value instanceof String name ? name
+                : value instanceof java.math.BigDecimal number ? number.toPlainString() : null;
+    }
+
+    /**
      * Get the name of a member of an interface or an object type.
      *
      * @param compiler the compiler
@@ -176,7 +212,13 @@ public final class AstUtils {
      */
     public static String extractSignatureName(ByteCodeCompiler compiler, ISwc4jAstExpr key)
             throws Swc4jByteCodeCompilerException {
-        String name = key instanceof Swc4jAstIdent ident ? ident.getSym()
+        ISwc4jAst parent = key.getParent();
+        boolean computed = parent instanceof Swc4jAstTsPropertySignature property && property.isComputed()
+                || parent instanceof Swc4jAstTsMethodSignature method && method.isComputed()
+                || parent instanceof Swc4jAstTsGetterSignature getter && getter.isComputed()
+                || parent instanceof Swc4jAstTsSetterSignature setter && setter.isComputed();
+        String name = computed ? getConstantName(compiler, key)
+                : key instanceof Swc4jAstIdent ident ? ident.getSym()
                 : key instanceof ISwc4jAstPropName propName ? extractPropertyName(propName) : null;
         if (name == null) {
             throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), key,

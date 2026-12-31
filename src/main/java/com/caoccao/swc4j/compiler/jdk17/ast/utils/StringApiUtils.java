@@ -307,6 +307,18 @@ public final class StringApiUtils {
     }
 
     /**
+     * Search from a numeric position, starting at the end of the string for NaN.
+     *
+     * @param str       the string
+     * @param search    the substring
+     * @param fromIndex the position to start at
+     * @return the index of the last match or -1
+     */
+    public static int lastIndexOf(String str, String search, double fromIndex) {
+        return lastIndexOf(str, search, Double.isNaN(fromIndex) ? str.length() : (int) fromIndex);
+    }
+
+    /**
      * JavaScript's String.match.
      *
      * @param str      the source string
@@ -379,7 +391,7 @@ public final class StringApiUtils {
      * @return the padded string
      */
     public static String padEnd(String str, int targetLength, String padString) {
-        return str + getPadding(targetLength - str.length(), padString);
+        return str + getPadding(Math.max(0, targetLength) - str.length(), padString);
     }
 
     /**
@@ -392,7 +404,7 @@ public final class StringApiUtils {
      * @return the padded string
      */
     public static String padStart(String str, int targetLength, String padString) {
-        return getPadding(targetLength - str.length(), padString) + str;
+        return getPadding(Math.max(0, targetLength) - str.length(), padString) + str;
     }
 
     /**
@@ -557,6 +569,11 @@ public final class StringApiUtils {
      * @param limit     the maximum number of parts, a negative one is no limit
      * @return the parts
      */
+    public static ArrayList<String> split(String str, String separator, double limit) {
+        return split(str, separator, NumberApiUtils.toInt32(limit));
+    }
+
+    /** Split with an unsigned 32-bit limit. */
     public static ArrayList<String> split(String str, String separator, int limit) {
         ArrayList<String> result = new ArrayList<>();
         if (str == null || limit == 0) {

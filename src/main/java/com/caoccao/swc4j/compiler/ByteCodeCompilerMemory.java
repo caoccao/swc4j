@@ -46,6 +46,7 @@ public final class ByteCodeCompilerMemory {
      */
     private final Set<String> classNames = new HashSet<>();
     private final Map<String, ClassWriter> classWriters = new HashMap<>();
+    private final Map<ISwc4jAst, GenericTypeInfo.ElementType> defaultTypes = new IdentityHashMap<>();
     private final Map<String, String> functionAdapterNames = new HashMap<>();
     /**
      * The generated functional interfaces by their method descriptors, so that equal function types are one type.
@@ -113,6 +114,7 @@ public final class ByteCodeCompilerMemory {
     private void clearFile() {
         assignmentAnalyzers.clear();
         callbackTypes.clear();
+        defaultTypes.clear();
         typeAliasTypes.clear();
         classExprInfos.clear();
         classWriters.clear();
@@ -183,6 +185,15 @@ public final class ByteCodeCompilerMemory {
      */
     public Map<ISwc4jAst, GenericTypeInfo> getCallbackTypes() {
         return callbackTypes;
+    }
+
+    /**
+     * Get the types inferred from defaults in the scope of the preceding parameters.
+     *
+     * @return the types by parameter
+     */
+    public Map<ISwc4jAst, GenericTypeInfo.ElementType> getDefaultTypes() {
+        return defaultTypes;
     }
 
     /**

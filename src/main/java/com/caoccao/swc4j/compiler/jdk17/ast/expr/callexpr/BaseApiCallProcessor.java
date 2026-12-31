@@ -128,7 +128,8 @@ abstract class BaseApiCallProcessor {
         boolean isNullable = type != null && !TypeConversionUtils.isPrimitiveType(type)
                 && (ArithmeticUtils.isErased(compiler, type)
                 || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type)));
-        if (ConstantJavaType.ABBR_LONG.equals(type)) {
+        if (ConstantJavaType.ABBR_LONG.equals(type) || ConstantJavaType.ABBR_DOUBLE.equals(type)
+                || ConstantJavaType.ABBR_FLOAT.equals(type)) {
             compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.ABBR_DOUBLE);
             code.d2i();
         } else if (isNullable) {

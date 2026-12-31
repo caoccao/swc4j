@@ -63,7 +63,7 @@ public class TestCompileAstRegexEdgeCases extends BaseTestCompileSuite {
         Pattern pattern = runner.createInstanceRunner("com.A").invoke("test");
         assertThat(pattern).isNotNull();
         assertThat(pattern.pattern()).isEqualTo("pattern");
-        assertThat(pattern.flags()).isEqualTo(Pattern.CASE_INSENSITIVE);
+        assertThat(pattern.flags()).isEqualTo(Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     @ParameterizedTest

@@ -43,12 +43,14 @@ import com.caoccao.swc4j.ast.miscs.Swc4jAstOptCall;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstSwitchCase;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstBlockStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstBreakStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstDoWhileStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstExprStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForInStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForOfStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstForStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstIfStmt;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstLabeledStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstReturnStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstSwitchStmt;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTryStmt;
@@ -282,6 +284,11 @@ public final class TypeGuardUtils {
             boolean isEqual,
             Map<List<Object>, TypeNarrowing.NarrowedType> types) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (AstUtils.stripParentheses(otherExpr) instanceof Swc4jAstIdent ident
+                && compiler.getTypeResolver().getVariableType(ident.getSym()) == null) {
+            // A loop's initializer is no longer in scope when its exit guards are collected.
+            return;
+        }
         Object value = LiteralUtils.getConstant(compiler, otherExpr);
         if (value == null) {
             return;
@@ -309,6 +316,54 @@ public final class TypeGuardUtils {
         if (innerExpr instanceof Swc4jAstMemberExpr memberExpr) {
             // The object is one of the types whose member can have the value
             addMemberTypes(compiler, memberExpr, filter, types);
+        }
+    }
+
+    /**
+     * Collect guards on paths that reach a break. A null result means no path continues to the next statement.
+     */
+    private static Map<List<Object>, TypeNarrowing.NarrowedType> collectExits(
+            ByteCodeCompiler compiler, ISwc4jAstStmt stmt, Map<List<Object>, TypeNarrowing.NarrowedType> types,
+            List<Map<List<Object>, TypeNarrowing.NarrowedType>> exits) throws Swc4jByteCodeCompilerException {
+        if (stmt instanceof Swc4jAstBlockStmt block) {
+            for (ISwc4jAstStmt child : block.getStmts()) {
+                types = collectExits(compiler, child, types, exits);
+                if (types == null) {
+                    break;
+                }
+            }
+            return types;
+        }
+        if (stmt instanceof Swc4jAstBreakStmt) {
+            exits.add(types);
+            return null;
+        }
+        if (stmt instanceof Swc4jAstIfStmt branch) {
+            forgetChanges(compiler, branch.getTest(), types);
+            var yes = new HashMap<>(types);
+            collect(compiler, branch.getTest(), true, yes);
+            collect(compiler, branch.getTest(), false, types);
+            var left = collectExits(compiler, branch.getCons(), yes, exits);
+            var right = branch.getAlt().isEmpty() ? types : collectExits(compiler, branch.getAlt().get(), types, exits);
+            return left == null ? right : right == null ? left : join(compiler, left, right);
+        }
+        if (ControlFlowUtils.hasBreak(stmt)) {
+            // A nested control structure may also leave the enclosing statement.
+            exits.add(Map.of());
+        }
+        if (ControlFlowUtils.isLeft(compiler, List.of(stmt))) {
+            return null;
+        }
+        forgetChanges(compiler, stmt, types);
+        return types;
+    }
+
+    private static void forgetChanges(
+            ByteCodeCompiler compiler, ISwc4jAst ast, Map<List<Object>, TypeNarrowing.NarrowedType> types) {
+        if (!types.isEmpty()) {
+            var hidden = getHiddenChanges(compiler, ast);
+            types.entrySet().removeIf(entry -> isAssigned(compiler, ast, entry.getValue().path())
+                    || hidden.test(entry.getKey(), entry.getValue().path()));
         }
     }
 
@@ -427,6 +482,42 @@ public final class TypeGuardUtils {
                         path -> isAssigned(compiler, stmt, path));
             }
             return isLeft;
+        }
+        ISwc4jAstStmt body = stmt instanceof Swc4jAstWhileStmt loop ? loop.getBody()
+                : stmt instanceof Swc4jAstDoWhileStmt loop ? loop.getBody()
+                : stmt instanceof Swc4jAstForStmt loop ? loop.getBody()
+                : stmt instanceof Swc4jAstLabeledStmt labeled ? labeled.getBody()
+                : stmt instanceof Swc4jAstTryStmt attempt && attempt.getHandler().isEmpty() ? attempt.getBlock() : null;
+        if (body != null) {
+            ISwc4jAstExpr condition = stmt instanceof Swc4jAstWhileStmt loop ? loop.getTest()
+                    : stmt instanceof Swc4jAstDoWhileStmt loop ? loop.getTest()
+                    : stmt instanceof Swc4jAstForStmt loop ? loop.getTest().orElse(null) : null;
+            boolean isLoop = !(stmt instanceof Swc4jAstLabeledStmt || stmt instanceof Swc4jAstTryStmt);
+            if (isLoop && !ControlFlowUtils.hasBreak(body)) {
+                if (condition == null) {
+                    return false;
+                }
+                // The last evaluation follows the assignments in the body.
+                enter(compiler, condition, false);
+                return true;
+            }
+            enter(compiler, types -> {
+                List<Map<List<Object>, TypeNarrowing.NarrowedType>> exits = new ArrayList<>();
+                if (condition != null && !Boolean.TRUE.equals(LiteralUtils.getConstant(condition))) {
+                    Map<List<Object>, TypeNarrowing.NarrowedType> normal = new HashMap<>();
+                    collect(compiler, condition, false, normal);
+                    exits.add(normal);
+                }
+                var fallThrough = collectExits(compiler, body, new HashMap<>(), exits);
+                if (!isLoop && fallThrough != null) {
+                    exits.add(fallThrough);
+                }
+                exits.stream().reduce((a, b) -> join(compiler, a, b)).ifPresent(types::putAll);
+                if (stmt instanceof Swc4jAstTryStmt attempt && attempt.getFinalizer().isPresent()) {
+                    forgetChanges(compiler, attempt.getFinalizer().get(), types);
+                }
+            }, path -> false);
+            return true;
         }
         Boolean outcome = ControlFlowUtils.getOutcomeAfter(compiler, stmt);
         ISwc4jAstExpr testExpr = null;
@@ -823,6 +914,14 @@ public final class TypeGuardUtils {
      * Does a statement assign a member with the name of one of the members of a reference.
      */
     private static boolean isMemberAssigned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        if (ast instanceof Swc4jAstCallExpr call && call.getCallee() instanceof Swc4jAstMemberExpr member
+                && path.stream().skip(1).anyMatch(name -> !name.isEmpty() && name.chars().allMatch(Character::isDigit))) {
+            String name = compiler.getTypeResolver().extractMemberExprPropName(member);
+            if (name != null && Set.of("copyWithin", "fill", "pop", "push", "reverse", "shift", "sort", "splice",
+                    "unshift").contains(name)) {
+                return true;
+            }
+        }
         ISwc4jAst target = getAssignedTarget(ast);
         return target != null && writesMember(compiler, target, path)
                 || ast.getChildNodes().stream().anyMatch(child -> isMemberAssigned(compiler, child, path));

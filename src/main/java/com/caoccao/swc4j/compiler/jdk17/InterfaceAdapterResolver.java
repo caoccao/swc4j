@@ -24,6 +24,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.*;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.ForwardingUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
@@ -285,7 +286,7 @@ public final class InterfaceAdapterResolver {
         compiler.getMemory().pushCompilationContext(false);
         try {
             for (Member member : getMembers(toType).values()) {
-                generateMember(adapterWriter, ast, member);
+                generateMember(adapterWriter, ast, member, compiler.getFunctionTypeResolver().isPureFunctionType(toType));
             }
         } finally {
             compiler.getMemory().popCompilationContext();
@@ -328,7 +329,7 @@ public final class InterfaceAdapterResolver {
         }
     }
 
-    private void generateMember(ClassWriter adapterWriter, ISwc4jAst ast, Member member)
+    private void generateMember(ClassWriter adapterWriter, ISwc4jAst ast, Member member, boolean isFunction)
             throws Swc4jByteCodeCompilerException {
         var cp = adapterWriter.getConstantPool();
         MethodInfo methodInfo = member.methodInfo;
@@ -339,6 +340,12 @@ public final class InterfaceAdapterResolver {
         LocalVariableTable localVariableTable = compiler.getMemory().getCompilationContext().getLocalVariableTable();
         CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, adapterWriter);
         int[] slots = paramTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
+        int omissions = -1;
+        if (isFunction && !member.isAccessor) {
+            omissions = localVariableTable.allocateTemporary("Ljava/util/BitSet;");
+            ForwardingUtils.generateOmittedArguments(code, adapterWriter);
+            code.astore(omissions);
+        }
         code.aload(0);
         code.getfield(cp.addFieldRef(
                 adapterWriter.getClassName(), FIELD_OBJECT, ConstantJavaType.LJAVA_LANG_OBJECT));
@@ -364,6 +371,12 @@ public final class InterfaceAdapterResolver {
                     code.dup();
                     List<Integer> presentBranches = List.of(code.getCurrentOffset());
                     code.ifnonnull(0);
+                    if (omissions >= 0) {
+                        ForwardingUtils.generateOmissionCheck(code, adapterWriter, omissions, i);
+                        int present = code.getCurrentOffset();
+                        code.ifeq(0);
+                        presentBranches = List.of(presentBranches.get(0), present);
+                    }
                     code.pop();
                     code.getstatic(cp.addFieldRef(FUNCTION_API_UTILS, "OMITTED", ConstantJavaType.LJAVA_LANG_OBJECT));
                     CodeGeneratorUtils.patchBranches(code, presentBranches);
