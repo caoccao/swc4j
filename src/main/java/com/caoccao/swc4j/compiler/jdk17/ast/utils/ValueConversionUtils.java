@@ -27,6 +27,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.FunctionTypeResolver;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.InterfaceAdapterResolver;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -78,6 +79,13 @@ public final class ValueConversionUtils {
         boolean isFunction = compiler.getFunctionTypeResolver().isPureFunctionType(fromType);
         String missingMember = !isFunction && getDeclaredType(compiler, fromType) == null
                 ? null : compiler.getInterfaceAdapterResolver().findMissingMember(fromType, toType);
+        if (missingMember != null && ast instanceof ISwc4jAstExpr expr) {
+            var value = compiler.getTypeResolver().inferElementType(expr);
+            if (value.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+                missingMember = compiler.getInterfaceAdapterResolver().findMissingMember(
+                        compiler.getTypeResolver().toVisibleType(value).genericTypeInfo(), toType);
+            }
+        }
         if (missingMember != null) {
             String typeName = TypeConversionUtils.descriptorToTypeName(toType);
             throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), ast,

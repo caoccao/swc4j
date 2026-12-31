@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.memory;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
@@ -61,7 +62,7 @@ public final class JavaTypeInfo {
     private final Map<String, FieldInfo> fields;
     private final String internalName;
     // Source overloads have no JVM methods. Preserve their order separately from default-argument overloads.
-    private final Map<String, Map<ISwc4jAst, List<MethodInfo>>> declaredOverloads = new HashMap<>();
+    private final Map<String, Map<Swc4jAstFunction, List<MethodInfo>>> declaredOverloads = new HashMap<>();
     private final Map<String, List<MethodInfo>> methods;
     /**
      * The methods of an interface that a class does not need to implement.
@@ -93,6 +94,7 @@ public final class JavaTypeInfo {
      */
     private boolean exported = true;
     private boolean imported;
+    private boolean pendingDeclarations;
     private GenericTypeInfo indexTypeInfo;
 
     /**
@@ -289,11 +291,30 @@ public final class JavaTypeInfo {
     }
 
     /**
+     * Are the member names or the arguments of a parent unresolved?
+     *
+     * @return whether the declaration is incomplete
+     */
+    public boolean hasPendingDeclarations() {
+        return pendingDeclarations;
+    }
+
+    /**
+     * Has this parent been resolved, even when it takes no type arguments?
+     *
+     * @param internalName the internal name of the parent
+     * @return whether its arguments have been recorded
+     */
+    public boolean hasParentTypeArguments(String internalName) {
+        return parentTypeArguments.containsKey(internalName);
+    }
+
+    /**
      * Get the TypeScript overload declarations, including pending signatures in source order.
      *
      * @return the overloads grouped by method name and declaration
      */
-    public Map<String, Map<ISwc4jAst, List<MethodInfo>>> getDeclaredOverloads() {
+    public Map<String, Map<Swc4jAstFunction, List<MethodInfo>>> getDeclaredOverloads() {
         return declaredOverloads;
     }
 
@@ -536,7 +557,7 @@ public final class JavaTypeInfo {
      * @return true : yes, false : no
      */
     public boolean isPendingMethod(String name) {
-        return pendingMethods.contains(name);
+        return pendingDeclarations || pendingMethods.contains(name);
     }
 
     /**
@@ -556,6 +577,15 @@ public final class JavaTypeInfo {
      */
     public void setAbstract(boolean abstractClass) {
         this.abstractClass = abstractClass;
+    }
+
+    /**
+     * Mark the interval before member names and inherited members have been registered.
+     *
+     * @param pendingDeclarations whether a missing member can still be declared
+     */
+    public void setPendingDeclarations(boolean pendingDeclarations) {
+        this.pendingDeclarations = pendingDeclarations;
     }
 
     /**

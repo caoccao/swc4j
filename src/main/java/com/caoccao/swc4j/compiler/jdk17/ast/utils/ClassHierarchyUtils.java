@@ -56,7 +56,6 @@ public final class ClassHierarchyUtils {
                 pendingTypes.addAll(getSuperTypes(compiler, superType));
             }
         }
-        HeritageUtils.checkAncestors(compiler, ast, typeInfo, new HashMap<>(), Map.of());
     }
 
     /**

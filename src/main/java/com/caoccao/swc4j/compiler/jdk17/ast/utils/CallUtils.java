@@ -30,6 +30,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsAsExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
@@ -336,7 +337,9 @@ public final class CallUtils {
         }
         String actual = method.methodInfo().returnType();
         String declaredType = getReturnType(method, typeArguments).type();
-        if (!declaredType.equals(actual)) {
+        if (ConstantJavaType.ABBR_VOID.equals(actual) && !declaredType.equals(actual)) {
+            code.aconst_null();
+        } else if (!declaredType.equals(actual)) {
             ValueConversionUtils.convertElement(compiler, code, classWriter, ast, actual, declaredType);
         }
     }
@@ -537,7 +540,7 @@ public final class CallUtils {
                 .getMethodsByJvmName(method.owner(), methodInfo.methodName())) {
             MethodInfo fullMethodInfo = fullMethod.methodInfo();
             if (fullMethodInfo.descriptor().equals(methodInfo.signature().fullDescriptor())) {
-                return new MemberResolver.ResolvedMethod(method.owner(), fullMethodInfo, method.isInterface());
+                return new MemberResolver.ResolvedMethod(method.owner(), fullMethodInfo, method.isInterface(), method.declaration());
             }
         }
         return method;
@@ -760,7 +763,7 @@ public final class CallUtils {
             List<?> typeParams,
             MethodInfo methodInfo,
             List<Argument> args,
-            Map<Object, GenericTypeInfo.ElementType> typeArguments) {
+            Map<Object, GenericTypeInfo.ElementType> typeArguments) throws Swc4jByteCodeCompilerException {
         Map<Object, GenericTypeInfo.ElementType> result = new HashMap<>();
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         // The types of the parameters of a function come from the other arguments
@@ -817,6 +820,7 @@ public final class CallUtils {
                 }
             }
         }
+        HeritageUtils.applyDefaults(compiler, typeParams, result);
         return result;
     }
 
@@ -862,15 +866,52 @@ public final class CallUtils {
                 ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(index)));
     }
 
+    private static boolean hasConstraint(GenericTypeInfo.ElementType parameter) {
+        return parameter != null && parameter.genericTypeInfo() != null
+                && parameter.genericTypeInfo().getVariable() instanceof Swc4jAstTsTypeParam variable
+                && variable.getConstraint().isPresent();
+    }
+
+    /** Contextualize only literal numeric fields, preserving members beyond the constraint. */
+    private static GenericTypeInfo.ElementType applyNumericConstraint(
+            ByteCodeCompiler compiler, GenericTypeInfo.ElementType parameter, GenericTypeInfo.ElementType value) {
+        if (!hasConstraint(parameter) || value == null || value.genericTypeInfo() == null
+                || value.genericTypeInfo().getMembers() == null) {
+            return value;
+        }
+        var actual = value.genericTypeInfo().getMembers();
+        var compared = value.genericTypeInfo().getComparedMembers();
+        var members = new HashMap<>(actual);
+        compiler.getTypeResolver().getMemberTypes(parameter, true).forEach((name, required) -> {
+            var member = compared.get(name);
+            if (member != null && member.type() != null && !member.type().equals(required.type())
+                    && (ConstantJavaType.LJAVA_LANG_NUMBER.equals(member.type()) && ArithmeticUtils.isFloatingPoint(required.type())
+                    || compiler.getMemberResolver().isNumericWidening(member.type(), required.type()))) {
+                members.put(name, required);
+            }
+        });
+        return members.equals(actual) ? value : value.withTypeInfo(GenericTypeInfo.ofObject(
+                members, () -> members, value.genericTypeInfo()::getOptionalMembers));
+    }
+
+    private static boolean needsElementInference(GenericTypeInfo info, Swc4jAstArrayLit list) {
+        if (info == null || info.getVariable() != null || !info.isArray()
+                || list.getElems().stream().anyMatch(item -> item.isPresent() && item.get().getSpread().isPresent())) {
+            return false;
+        }
+        var element = info.getElementType();
+        return info.isTuple() || element != null && element.isKind(GenericTypeInfo.Kind.TUPLE)
+                || hasConstraint(element) && list.getElems().stream().allMatch(item -> item.isPresent()
+                && AstUtils.stripParentheses(item.get().getExpr()) instanceof Swc4jAstObjectLit);
+    }
+
     /** Match a list literal before inference combines its positions into one element type. */
     private static void unifyArgument(
             ByteCodeCompiler compiler, List<?> typeParams, GenericTypeInfo.ElementType parameter,
             ISwc4jAstExpr expr, Map<Object, GenericTypeInfo.ElementType> result) throws Swc4jByteCodeCompilerException {
         GenericTypeInfo info = parameter.genericTypeInfo();
-        if (info != null && info.getVariable() == null && info.isArray()
-                && (info.isTuple() || info.getElementType() != null && info.getElementType().isKind(GenericTypeInfo.Kind.TUPLE))
-                && AstUtils.stripParentheses(expr) instanceof Swc4jAstArrayLit list
-                && list.getElems().stream().noneMatch(item -> item.isPresent() && item.get().getSpread().isPresent())) {
+        var literal = AstUtils.stripParentheses(expr);
+        if (literal instanceof Swc4jAstArrayLit list && needsElementInference(info, list)) {
             for (int i = 0; i < list.getElems().size(); i++) {
                 var item = list.getElems().get(i);
                 GenericTypeInfo.ElementType element = info.getElementType(i);
@@ -880,7 +921,11 @@ public final class CallUtils {
             }
             return;
         }
-        unify(compiler, typeParams, parameter, inferLiteralType(compiler, expr), result, true);
+        var actual = inferLiteralType(compiler, expr);
+        if (literal instanceof Swc4jAstObjectLit) {
+            actual = applyNumericConstraint(compiler, parameter, actual);
+        }
+        unify(compiler, typeParams, parameter, actual, result, true);
     }
 
     private static void unify(

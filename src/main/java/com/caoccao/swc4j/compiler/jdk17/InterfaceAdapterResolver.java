@@ -143,7 +143,7 @@ public final class InterfaceAdapterResolver {
             } else {
                 GenericTypeInfo.ElementType type = compiler.getTypeResolver().getMemberType(
                         new GenericTypeInfo.ElementType(fromType, null), member.name);
-                isFound = type != null && isCallable(type);
+                isFound = type != null && isCallable(type, methodInfo);
                 for (MemberResolver.ResolvedMethod candidate
                         : compiler.getMemberResolver().getMethods(owner, member.name)) {
                     isFound |= isFittingMethod(candidate.methodInfo(), methodInfo, visitedTypes)
@@ -386,6 +386,10 @@ public final class InterfaceAdapterResolver {
         }
         boolean isVoid = ConstantJavaType.ABBR_VOID.equals(returnType);
         if (!member.isAccessor) {
+            if (isFunction && methodInfo.isVarArgs()) {
+                code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, "expandRest",
+                        "([Ljava/lang/Object;)[Ljava/lang/Object;"));
+            }
             code.ldc(cp.addString(methodInfo.descriptor()));
             code.invokestatic(cp.addMethodRef(FUNCTION_API_UTILS, "callMember",
                     "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"));
@@ -481,7 +485,18 @@ public final class InterfaceAdapterResolver {
     /**
      * Can the value of a property be called, or is its type only known at runtime.
      */
-    private boolean isCallable(GenericTypeInfo.ElementType type) {
+    private boolean isCallable(GenericTypeInfo.ElementType type, MethodInfo method) {
+        var function = compiler.getFunctionTypeResolver().getFunctionTypeInfo(type);
+        if (function != null) {
+            var parameters = function.getParameterTypes();
+            var arguments = ScoreUtils.parseParameterDescriptors(method.descriptor());
+            for (int i = 0; i < Math.min(arguments.size(), parameters.size()); i++) {
+                if (narrowsNumber(arguments.get(i), method.signature().getParameterTypeInfo(i),
+                        parameters.get(i).type(), parameters.get(i).genericTypeInfo())) {
+                    return false;
+                }
+            }
+        }
         return compiler.getFunctionTypeResolver().isFunctionType(type.type())
                 || ArithmeticUtils.isErased(compiler, type.type())
                 && !ConstantJavaType.LJAVA_LANG_NUMBER.equals(type.type()) && (type.genericTypeInfo() == null
@@ -503,7 +518,7 @@ public final class InterfaceAdapterResolver {
      */
     private boolean isFitting(GenericTypeInfo.ElementType type, Member member) throws Swc4jByteCodeCompilerException {
         if (!member.isAccessor) {
-            return isCallable(type);
+            return isCallable(type, member.methodInfo);
         }
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(member.methodInfo.descriptor());
         String memberType = paramTypes.isEmpty() ? member.methodInfo.returnType() : paramTypes.get(0);
@@ -539,22 +554,42 @@ public final class InterfaceAdapterResolver {
         return true;
     }
 
+    private boolean narrowsNumber(String source, GenericTypeInfo sourceInfo, String target, GenericTypeInfo targetInfo) {
+        // Lists share a JVM descriptor even when the adapter would pass a double to an integer element.
+        if (sourceInfo != null && targetInfo != null && sourceInfo.isArray() && targetInfo.isArray()) {
+            var from = sourceInfo.getElementType();
+            var to = targetInfo.getElementType();
+            if (from != null && to != null) {
+                source = from.type();
+                target = to.type();
+            }
+        }
+        return TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(source))
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(target))
+                && !compiler.getMemberResolver().isNumericWidening(source, target);
+    }
+
     private boolean isFittingMethod(MethodInfo candidate, MethodInfo methodInfo, Set<List<String>> visitedTypes)
             throws Swc4jByteCodeCompilerException {
         if (candidate.isStatic() || candidate.access() != MemberAccess.PUBLIC) {
             return false;
         }
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
+        List<String> candidateTypes = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
+        for (int i = 0; i < Math.min(paramTypes.size(), candidateTypes.size()); i++) {
+            if (narrowsNumber(paramTypes.get(i), methodInfo.signature().getParameterTypeInfo(i),
+                    candidateTypes.get(i), candidate.signature().getParameterTypeInfo(i))) {
+                return false;
+            }
+        }
         if (ForwardingUtils.isForwardable(compiler, paramTypes, methodInfo.returnType(), candidate)) {
             return true;
         }
-        List<String> candidateTypes = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
         if (candidate.isVarArgs() || candidateTypes.size() > paramTypes.size()
                 || candidate.isDefaultOverload() && candidateTypes.size() < paramTypes.size()) {
             return false;
         }
         for (int i = 0; i < candidateTypes.size(); i++) {
-            // The adapter converts the arguments at runtime
             if (!isFitting(paramTypes.get(i), candidateTypes.get(i), visitedTypes)
                     && !isFitting(candidateTypes.get(i), paramTypes.get(i), visitedTypes)) {
                 return false;

@@ -319,6 +319,19 @@ public final class TypeGuardUtils {
         }
     }
 
+    /** A condition checked in the body can refer to names that are out of scope at the exit. */
+    private static void collectExit(
+            ByteCodeCompiler compiler, ISwc4jAstExpr condition, boolean outcome,
+            Map<List<Object>, TypeNarrowing.NarrowedType> types) {
+        Map<List<Object>, TypeNarrowing.NarrowedType> guards = new HashMap<>();
+        try {
+            collect(compiler, condition, outcome, guards);
+            types.putAll(guards);
+        } catch (Swc4jByteCodeCompilerException ignored) {
+            // The body was checked in its own scope. Do not retain partial guards from this path.
+        }
+    }
+
     /**
      * Collect guards on paths that reach a break. A null result means no path continues to the next statement.
      */
@@ -341,8 +354,8 @@ public final class TypeGuardUtils {
         if (stmt instanceof Swc4jAstIfStmt branch) {
             forgetChanges(compiler, branch.getTest(), types);
             var yes = new HashMap<>(types);
-            collect(compiler, branch.getTest(), true, yes);
-            collect(compiler, branch.getTest(), false, types);
+            collectExit(compiler, branch.getTest(), true, yes);
+            collectExit(compiler, branch.getTest(), false, types);
             var left = collectExits(compiler, branch.getCons(), yes, exits);
             var right = branch.getAlt().isEmpty() ? types : collectExits(compiler, branch.getAlt().get(), types, exits);
             return left == null ? right : right == null ? left : join(compiler, left, right);
@@ -505,7 +518,7 @@ public final class TypeGuardUtils {
                     return false;
                 }
                 // The last evaluation follows the assignments in the body.
-                enter(compiler, condition, false, path -> declares(compiler, stmt, path)
+                enter(compiler, types -> collectExit(compiler, condition, false, types), path -> declares(compiler, stmt, path)
                         || isAssigned(compiler, condition, path));
                 return true;
             }
@@ -513,7 +526,7 @@ public final class TypeGuardUtils {
                 List<Map<List<Object>, TypeNarrowing.NarrowedType>> exits = new ArrayList<>();
                 if (condition != null && !Boolean.TRUE.equals(LiteralUtils.getConstant(condition))) {
                     Map<List<Object>, TypeNarrowing.NarrowedType> normal = new HashMap<>();
-                    collect(compiler, condition, false, normal);
+                    collectExit(compiler, condition, false, normal);
                     exits.add(normal);
                 }
                 var fallThrough = collectExits(compiler, body, new HashMap<>(), exits);
@@ -1085,6 +1098,9 @@ public final class TypeGuardUtils {
         if (!outcome) {
             return !isUnion ? null : select(compiler, type,
                     unionType -> !ClassHierarchyUtils.isAssignable(compiler, unionType.getBoxedType(), targetDescriptor));
+        }
+        if (targetType.isKind(GenericTypeInfo.Kind.INTERSECTION) || targetType.isKind(GenericTypeInfo.Kind.OBJECT)) {
+            return targetType;
         }
         if (ClassHierarchyUtils.isAssignable(compiler, type.type(), targetDescriptor)) {
             return null;

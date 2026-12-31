@@ -622,9 +622,9 @@ final class MemberApiUtils {
         Property property = findProperty(object.getClass(), name);
         try {
             if (property.setter != null) {
-                property.setter.invoke(object, convert(value, property.setter.getParameterTypes()[0]));
+                property.setter.invoke(object, convertProperty(name, value, property.setter.getParameterTypes()[0]));
             } else if (property.field != null && !Modifier.isFinal(property.field.getModifiers())) {
-                property.field.set(object, convert(value, property.field.getType()));
+                property.field.set(object, convertProperty(name, value, property.field.getType()));
             } else {
                 return false;
             }
@@ -637,6 +637,17 @@ final class MemberApiUtils {
         } catch (InvocationTargetException e) {
             throw MemberApiUtils.<RuntimeException>throwUnchecked(e.getCause());
         }
+    }
+
+    /** An adapter can expose a wider writable type. Check the actual value at the write. */
+    private static Object convertProperty(String name, Object value, Class<?> type) {
+        Object converted = convert(value, type);
+        if (value instanceof Number number && converted instanceof Number result && value != converted
+                && !NumberApiUtils.isEqual(number, result)) {
+            throw FunctionApiUtils.getTypeError("The value " + number + " cannot be stored in " + name
+                    + " without losing precision");
+        }
+        return converted;
     }
 
     @SuppressWarnings("unchecked")

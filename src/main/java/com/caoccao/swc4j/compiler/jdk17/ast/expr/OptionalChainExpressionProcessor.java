@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsNonNullExpr;
@@ -137,6 +138,10 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
             }
             callProcessor.getMemberProcessor().generate(
                     code, classWriter, optChainExpr, memberExpr, args, optCall.getTypeArgs(), null, true);
+        } else if (callee instanceof Swc4jAstIdent ident && compiler.getTypeResolver().getVariableType(ident.getSym()) == null
+                && CallUtils.getFunctionOwner(compiler, ident.getSym()) != null) {
+            // A declared function is always present. Use the same overload as a direct call.
+            callProcessor.generateCall(code, classWriter, optChainExpr, callee, args, optCall.getTypeArgs(), null);
         } else {
             GenericTypeInfo.ElementType functionType = compiler.getTypeResolver().inferElementType(callee);
             if (callProcessor.getFunctionalInterfaceProcessor().getReturnType(functionType.type()) == null) {

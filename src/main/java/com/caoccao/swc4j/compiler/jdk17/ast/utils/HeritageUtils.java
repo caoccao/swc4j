@@ -45,7 +45,7 @@ public final class HeritageUtils {
      * @param parentTypeInfo the parent
      * @throws Swc4jByteCodeCompilerException if the type cannot have the parent
      */
-    public static void addInterface(
+    public static void registerInterface(
             ByteCodeCompiler compiler, JavaTypeInfo typeInfo, Swc4jAstTsExprWithTypeArgs expr, JavaTypeInfo parentTypeInfo)
             throws Swc4jByteCodeCompilerException {
         String parentName = parentTypeInfo.getInternalName();
@@ -56,13 +56,30 @@ public final class HeritageUtils {
             throw getException(compiler, expr, "The interface " + clazz.getName() + " is sealed and does not permit "
                     + typeInfo.getAlias() + " as a subtype");
         }
+        if (typeInfo.getParentTypeInfos().stream().noneMatch(parent -> parent.getInternalName().equals(parentName))) {
+            typeInfo.addParentTypeInfo(parentTypeInfo);
+        }
+    }
+
+    /**
+     * Resolve the type arguments once the declarations used by the parent are available.
+     *
+     * @param compiler       the compiler
+     * @param typeInfo       the class or the interface
+     * @param expr           the name of the parent with its type arguments
+     * @param parentTypeInfo the parent
+     * @throws Swc4jByteCodeCompilerException if the type cannot have the parent
+     */
+    public static void setInterfaceArguments(
+            ByteCodeCompiler compiler, JavaTypeInfo typeInfo, Swc4jAstTsExprWithTypeArgs expr, JavaTypeInfo parentTypeInfo)
+            throws Swc4jByteCodeCompilerException {
+        String parentName = parentTypeInfo.getInternalName();
         checkTypeArguments(compiler, expr, parentTypeInfo, expr.getTypeArgs().map(typeArgs ->
                 typeArgs.getParams()).orElse(List.of()));
         List<GenericTypeInfo.ElementType> typeArguments =
                 complete(compiler, expr, parentTypeInfo,
                         compiler.getTypeResolver().toTypeArguments(expr.getTypeArgs()));
-        if (typeInfo.getParentTypeInfos().stream().noneMatch(parent -> parent.getInternalName().equals(parentName))) {
-            typeInfo.addParentTypeInfo(parentTypeInfo);
+        if (!typeInfo.hasParentTypeArguments(parentName)) {
             typeInfo.setParentTypeArguments(parentName, typeArguments);
         } else if (!typeArguments.equals(typeInfo.getParentTypeArguments(parentName))) {
             throw getException(compiler, expr, "The type " + typeInfo.getAlias() + " cannot have the parent "
@@ -117,6 +134,45 @@ public final class HeritageUtils {
                 : complete(compiler, ast, typeInfo.getTypeParams(), supplied);
     }
 
+    /**
+     * Fill the gaps left by inference. A default can refer to an earlier inferred or defaulted type.
+     *
+     * @param compiler the compiler
+     * @param parameters the declared type parameters
+     * @param inferred the inferred types, updated with missing defaults
+     * @throws Swc4jByteCodeCompilerException if the default cannot be resolved
+     */
+    public static void applyDefaults(ByteCodeCompiler compiler, List<?> parameters,
+                                     Map<Object, GenericTypeInfo.ElementType> inferred) throws Swc4jByteCodeCompilerException {
+        if (parameters.stream().noneMatch(p -> p instanceof Swc4jAstTsTypeParam param
+                && param.getDefault().isPresent() && !inferred.containsKey(param))) {
+            return;
+        }
+        TypeParameterScope scope = new TypeParameterScope();
+        for (Object parameter : parameters) {
+            if (parameter instanceof Swc4jAstTsTypeParam param) {
+                scope.addTypeParameter(param.getName().getSym(), null);
+            }
+        }
+        var context = compiler.getMemory().getCompilationContext();
+        context.pushTypeParameterScope(scope);
+        try {
+            for (Object parameter : parameters) {
+                if (parameter instanceof Swc4jAstTsTypeParam param) {
+                    String name = param.getName().getSym();
+                    if (!inferred.containsKey(param) && param.getDefault().isPresent()) {
+                        inferred.put(param, compiler.getTypeResolver().resolveDefault(param));
+                    }
+                    if (inferred.containsKey(param)) {
+                        scope.setTypeArgument(name, inferred.get(param));
+                    }
+                }
+            }
+        } finally {
+            context.popTypeParameterScope();
+        }
+    }
+
     /** Expand defaults in declaration order. An absent argument list retains raw or inferred types. */
     public static List<GenericTypeInfo.ElementType> complete(
             ByteCodeCompiler compiler, ISwc4jAst ast, List<?> parameters, List<GenericTypeInfo.ElementType> supplied)
@@ -144,7 +200,7 @@ public final class HeritageUtils {
                     throw getException(compiler, ast, "Missing type argument " + (i + 1));
                 }
                 if (i >= types.size()) {
-                    types.add(compiler.getTypeResolver().toElementType(param.getDefault().get()));
+                    types.add(compiler.getTypeResolver().resolveDefault(param));
                 }
                 scope.setTypeArgument(param.getName().getSym(), types.get(i));
             }

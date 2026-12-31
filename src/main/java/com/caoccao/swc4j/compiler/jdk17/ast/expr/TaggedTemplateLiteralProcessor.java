@@ -181,7 +181,7 @@ public final class TaggedTemplateLiteralProcessor extends BaseAstProcessor<Swc4j
     public GenericTypeInfo.ElementType inferElementType(Swc4jAstTaggedTpl taggedTpl)
             throws Swc4jByteCodeCompilerException {
         Tag tag = findTagFunction(taggedTpl);
-        return tag.function == null ? tag.method.methodInfo().getReturnElementType().substitute(tag.types)
+        return tag.function == null ? CallUtils.getReturnType(tag.method, tag.types)
                 : compiler.getCallExpressionProcessor().getFunctionalInterfaceProcessor().getReturnElementType(tag.function);
     }
 

@@ -328,8 +328,10 @@ public abstract class ValueLocation {
         if (objType.type() == null) {
             return null;
         }
-        for (GenericTypeInfo.ElementType type : objType.isKind(GenericTypeInfo.Kind.INTERSECTION)
-                ? objType.genericTypeInfo().getElementTypes() : List.of(objType)) {
+        var visible = ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType.type())
+                ? compiler.getTypeResolver().toVisibleType(objType) : objType;
+        for (GenericTypeInfo.ElementType type : visible.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                ? visible.genericTypeInfo().getElementTypes() : List.of(visible)) {
             ValueLocation location = ofMember(
                     compiler, memberExpr, type, getMemberName(compiler, memberExpr),
                     memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName

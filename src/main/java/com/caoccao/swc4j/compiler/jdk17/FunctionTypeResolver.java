@@ -208,7 +208,11 @@ public final class FunctionTypeResolver {
         }
         List<MemberResolver.ResolvedMethod> methods = compiler.getMemberResolver().getMethods(owner, name).stream()
                 .filter(method -> method.methodInfo().isStatic()).toList();
-        return methods.isEmpty() ? null : new FunctionReference(innerExpr, owner, name, methods);
+        if (methods.isEmpty()) {
+            compiler.getMemberResolver().checkPendingMember(owner, name);
+            return null;
+        }
+        return new FunctionReference(innerExpr, owner, name, methods);
     }
 
     /**
@@ -662,12 +666,18 @@ public final class FunctionTypeResolver {
      * Check an annotated callback parameter against the argument supplied at the call site.
      *
      * @param ast the callback or the annotated parameter
-     * @param source the descriptor of the value supplied by the caller
+     * @param value the value type supplied by the caller
      * @param target the descriptor of the declared parameter
      * @throws Swc4jByteCodeCompilerException if the conversion would narrow or reject the argument
      */
-    public void checkCallbackParameter(ISwc4jAst ast, String source, String target)
+    public void checkCallbackParameter(ISwc4jAst ast, GenericTypeInfo.ElementType value, String target)
             throws Swc4jByteCodeCompilerException {
+        String source = value.type();
+        var adapter = compiler.getInterfaceAdapterResolver();
+        if (source != null && ClassHierarchyUtils.isAssignable(compiler, source, ConstantJavaType.LJAVA_UTIL_MAP)
+                && adapter.isAdaptable(source, target) && adapter.findMissingMember(value.genericTypeInfo(), target) == null) {
+            return;
+        }
         if (source != null && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(source)
                 && !ConstantJavaType.LJAVA_LANG_NUMBER.equals(source)
                 && !compiler.getMemberResolver().isConvertible(source, target)

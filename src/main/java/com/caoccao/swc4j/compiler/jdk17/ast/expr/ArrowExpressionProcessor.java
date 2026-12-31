@@ -117,7 +117,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                             ? null : functionTypeInfo.getParameterTypes().get(start).genericTypeInfo();
                     if (isAnnotated && !(param instanceof Swc4jAstRestPat)) {
                         compiler.getFunctionTypeResolver().checkCallbackParameter(
-                                param, TypeConversionUtils.getArrayElementType(arrayType), paramType.type());
+                                param, new GenericTypeInfo.ElementType(TypeConversionUtils.getArrayElementType(arrayType), null),
+                                paramType.type());
                     } else if (!isAnnotated && param instanceof Swc4jAstRestPat) {
                         paramType = new GenericTypeInfo.ElementType(arrayType, arrayInfo);
                     } else if (!isAnnotated) {
@@ -130,7 +131,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 } else if (isAnnotated && functionTypeInfo != null && i < functionTypeInfo.getParameterTypes().size()
                         && !(param instanceof Swc4jAstRestPat)) {
                     compiler.getFunctionTypeResolver().checkCallbackParameter(
-                            param, functionTypeInfo.getParameterTypes().get(i).type(), paramType.type());
+                            param, functionTypeInfo.getParameterTypes().get(i), paramType.type());
                 }
                 paramTypes.add(paramType);
                 // An omitted argument has to be distinguishable from every value

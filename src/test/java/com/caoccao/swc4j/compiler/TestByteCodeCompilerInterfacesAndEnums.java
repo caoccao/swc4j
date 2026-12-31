@@ -2956,6 +2956,43 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInheritedObjectMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  id: int;
+                  toString(): String;
+                }
+                class Item implements Printable {
+                  id: int = 1;
+                }
+                function f() {
+                  const item: Printable = new Item();
+                  return item.id;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  id: int;
+                  toString(): String;
+                }
+                function show(item: Printable): String {
+                  return item.toString();
+                }
+                function f() {
+                  return show({ id: 1 });
+                }""")).isEqualTo("[object Object]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  id: int;
+                  toString?(): String;
+                }
+                function f() {
+                  const item: Printable = { id: 1 };
+                  return "item " + item;
+                }""")).isEqualTo("item [object Object]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testInterfaceBounds(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface Ent {
@@ -3558,6 +3595,80 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   let a: A = { a: 1 };
                   return JSON.stringify(a);
                 }""")).isEqualTo("{\"a\":1}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNarrowingInInterfaceAdapters(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                interface Sensor {
+                  show(value: double): String;
+                }
+                class Meter {
+                  show(value: int): String {
+                    return "value " + value;
+                  }
+                }
+                function f() {
+                  const sensor: Sensor = new Meter();
+                  return sensor.show(2.5);
+                }""",
+                "Type Meter cannot be converted to Sensor");
+        assertNotCompilable(jdkVersion, """
+                interface Store {
+                  find(id: long): String;
+                }
+                class Cache {
+                  find(id: int): String {
+                    return "id " + id;
+                  }
+                }
+                function load(store: Store): String {
+                  return store.find(3000000000);
+                }
+                function f() {
+                  return load(new Cache());
+                }""",
+                "Method not found: load with argument types [Cache]");
+        assertNotCompilable(jdkVersion, """
+                interface Scale {
+                  apply(value: double): double;
+                }
+                class Fixed {
+                  apply = (value: int): double => value;
+                }
+                function f() {
+                  const scale: Scale = new Fixed();
+                  return scale.apply(2.5);
+                }""",
+                "Type Fixed cannot be converted to Scale");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface Size {
+                  width: double;
+                }
+                class Box {
+                  width: int = 1;
+                }
+                function f() {
+                  const size: Size = new Box();
+                  size.width = 2.5;
+                  return size.width;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("without losing precision");
+        assertNotCompilable(jdkVersion, """
+                interface Series { first(xs: Array<double>): double; }
+                class IntSeries { first(xs: Array<int>): int { return xs[0]; } }
+                function f() {
+                  const series: Series = new IntSeries();
+                  return series.first([2.5]);
+                }""", "Type IntSeries cannot be converted to Series");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Size { width: double; }
+                class Box { width: int = 1; }
+                function f() {
+                  const size: Size = new Box();
+                  size.width = 5;
+                  return size.width;
+                }""")).isEqualTo(5D);
     }
 
     @ParameterizedTest

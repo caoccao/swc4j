@@ -563,6 +563,48 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDynamicPatternDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const options: any = JSON.parse('{"page":2.5,"size":"10"}');
+                  const { page = 1, size = 20, sort = "id" } = options;
+                  return [page, size, sort];
+                }""")).hasToString("[2.5, 10, id]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const file: any = { bytes: 3000000000 };
+                  const { bytes = 0 } = file;
+                  return bytes;
+                }""")).isEqualTo(3000000000L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function describe({ width = 1, label = "none" }: any): String {
+                  return label + ":" + width;
+                }
+                function f() {
+                  return [describe({}), describe({ width: 2.5 }), describe({ width: "100%" })];
+                }""")).hasToString("[none:1, none:2.5, none:100%]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const cells: Array<Object> = ["a", 2.5];
+                  const [first = 0, second = 0, third = 0] = cells;
+                  return [first, second, third];
+                }""")).hasToString("[a, 2.5, 0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const style: Record<String, Object> = { margin: "auto" };
+                  const { margin = 0, padding = 4 } = style;
+                  return [margin, padding];
+                }""")).hasToString("[auto, 4]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const flags: any = { debug: true };
+                  const { debug = 0, ...rest } = flags;
+                  return [debug, rest];
+                }""")).hasToString("[true, {}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDynamicStringSubscripts(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function f() {

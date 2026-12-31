@@ -305,6 +305,11 @@ public final class PatternExtractionUtils {
         }
         if (defaultExpr.isPresent()) {
             generateDefaultValue(compiler, code, classWriter, defaultExpr.get(), elementType);
+            if (OBJECT.equals(elementType) && ArithmeticUtils.isFloatingPoint(
+                    compiler.getTypeResolver().inferTypeFromExpr(defaultExpr.get()))) {
+                code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                        OBJECT_API_UTILS, "widenInteger", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+            }
         }
         ValueConversionUtils.convertElement(compiler, code, classWriter, pat, elementType.type());
         generateElement(compiler, code, classWriter, pat, elementType, kind);
@@ -347,8 +352,8 @@ public final class PatternExtractionUtils {
         }
         ElementType objectType = getPatternType(compiler, objectPat, sourceType);
         // The runtime helper reads the members of maps and of instances
-        boolean isMap = isMap(compiler, type);
-        boolean isTypedMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)
+        boolean isMap = isMap(compiler, objectType.type());
+        boolean isTypedMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(objectType.type())
                 && objectType.genericTypeInfo() != null && !objectType.genericTypeInfo().isRecord();
         int objectSlot = localVariableTable.allocateTemporary(type);
         code.astore(objectSlot);
@@ -517,12 +522,6 @@ public final class PatternExtractionUtils {
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstPat target = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : pat;
         ISwc4jAstExpr expr = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getRight() : defaultExpr.orElse(null);
-        if (expr != null && OBJECT.equals(type) && target instanceof Swc4jAstBindingIdent && !isAnnotated(compiler, target)) {
-            ElementType defaultType = compiler.getTypeResolver().inferElementType(expr);
-            if (TypeConversionUtils.isNumericPrimitive(defaultType.type())) {
-                return new ElementType(defaultType.getBoxedType(), null);
-            }
-        }
         if (expr == null || !(target instanceof Swc4jAstBindingIdent) || isAnnotated(compiler, target)
                 || OBJECT.equals(type) || type.genericTypeInfo() != null || LiteralUtils.isConvertible(compiler, expr, type.type())) {
             return type;
@@ -563,7 +562,8 @@ public final class PatternExtractionUtils {
     private static ElementType getPatternType(ByteCodeCompiler compiler, ISwc4jAstPat pat, ElementType sourceType)
             throws Swc4jByteCodeCompilerException {
         ElementType patternType = getSourceType(compiler, pat, sourceType);
-        return ArithmeticUtils.isUnknown(compiler, patternType) ? sourceType : patternType;
+        return compiler.getTypeResolver().toVisibleType(
+                ArithmeticUtils.isUnknown(compiler, patternType) ? sourceType : patternType);
     }
 
     private static ElementType getPropertyType(

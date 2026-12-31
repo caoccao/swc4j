@@ -281,7 +281,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         }
         for (Map.Entry<String, List<MethodInfo>> entry : typeInfo.getMethods().entrySet()) {
             if (!names.contains(entry.getKey()) && entry.getValue().stream().anyMatch(methodInfo ->
-                    methodInfo.isAbstract() && !accessors.contains(methodInfo)
+                    methodInfo.isAbstract() && !methodInfo.isObjectMethod() && !accessors.contains(methodInfo)
                             && !typeInfo.isOptionalMethod(methodInfo))) {
                 return entry.getKey();
             }
@@ -516,6 +516,12 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             CodeBuilder code, ClassWriter classWriter, Swc4jAstObjectLit objectLit, GenericTypeInfo.ElementType targetType)
             throws Swc4jByteCodeCompilerException {
         ElementTypes interfaceTypes = ElementTypes.of(targetType);
+        for (var part : interfaceTypes.types()) {
+            if (!isInstanceType(part.type())) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit,
+                        "An object literal cannot be converted to " + TypeConversionUtils.descriptorToTypeName(part.type()));
+            }
+        }
         GenericTypeInfo.ElementType mapType = getMapType(interfaceTypes);
         if (mapType != null && !hasFunctionMember(objectLit) && getInterfaceInfos(interfaceTypes).stream()
                 .allMatch(type -> getMemberNames(type).isEmpty())) {
@@ -588,9 +594,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V, objectLit, null);
         compiler.getMemory().pushCompilationContext(false);
         try {
-            if (members.stream().noneMatch(member -> "toString".equals(member.name))
-                    && typeInfo.getParentTypeInfos().stream().noneMatch(parent ->
-                    parent.getMethods().containsKey("toString"))) {
+            if (members.stream().noneMatch(member -> "toString".equals(member.name))) {
                 CodeBuilder text = new CodeBuilder();
                 text.ldc(instanceWriter.getConstantPool().addString("[object Object]"));
                 text.areturn();
@@ -1045,7 +1049,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             accessors.add(propertyInfo.setter());
         });
         interfaceInfo.getMethods().forEach((name, methodInfos) -> {
-            if (methodInfos.stream().anyMatch(methodInfo -> methodInfo.isAbstract() && !accessors.contains(methodInfo))) {
+            if (methodInfos.stream().anyMatch(methodInfo -> methodInfo.isAbstract() && !methodInfo.isObjectMethod() && !accessors.contains(methodInfo))) {
                 names.add(name);
             }
         });

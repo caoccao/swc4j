@@ -78,6 +78,20 @@ public record MethodInfo(
     }
 
     /**
+     * Check for a method that every class inherits from Object.
+     *
+     * @return true for the public equality, hashing and text methods
+     */
+    public boolean isObjectMethod() {
+        return switch (methodName) {
+            case "toString" -> descriptor.equals("()Ljava/lang/String;");
+            case "hashCode" -> descriptor.equals("()I");
+            case "equals" -> descriptor.equals("(Ljava/lang/Object;)Z");
+            default -> false;
+        };
+    }
+
+    /**
      * Get the parameter types of the descriptor.
      *
      * @return the parameter types including the parentheses

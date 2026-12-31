@@ -621,7 +621,7 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
                 var types = signature.getParameterTypes();
                 int fixed = sam != null && sam.isVarArgs() ? types.size() - 1 : types.size();
                 for (int i = 0; i < Math.min(fixed, paramTypes.size()); i++) {
-                    resolver.checkCallbackParameter(callback, paramTypes.get(i).type(), types.get(i).type());
+                    resolver.checkCallbackParameter(callback, paramTypes.get(i), types.get(i).type());
                 }
             }
         }

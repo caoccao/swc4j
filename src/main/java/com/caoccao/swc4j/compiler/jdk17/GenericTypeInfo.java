@@ -831,6 +831,15 @@ public final class GenericTypeInfo {
         }
 
         /**
+         * A null-only function gives no result type to a neighboring function literal.
+         *
+         * @return true if the only result is null
+         */
+        public boolean returnsOnlyNull() {
+            return isKind(Kind.FUNCTION) && NULL_RESULT.equals(genericTypeInfo.getReturnType());
+        }
+
+        /**
          * Replace the type parameters by type arguments.
          *
          * @param typeArguments the type arguments by the identity of the type parameter

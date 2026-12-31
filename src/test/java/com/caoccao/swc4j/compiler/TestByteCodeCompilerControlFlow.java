@@ -75,6 +75,119 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testBreakConditionsWithLocalVariables(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { BufferedReader, StringReader } from "java.io";
+                function f() {
+                  const reader = new BufferedReader(new StringReader("a\\nb\\nend\\nc"));
+                  const lines: Array<String> = [];
+                  for (;;) {
+                    const line = reader.readLine();
+                    if (line === null || line.equals("end")) break;
+                    lines.push(line);
+                  }
+                  return lines;
+                }""")).hasToString("[a, b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function isPrime(n: int): boolean {
+                  for (let i = 2; i * i <= n; i++) if (n % i === 0) return false;
+                  return n > 1;
+                }
+                function f() {
+                  let found = 0;
+                  for (let i = 90; i < 200; i++) {
+                    if (isPrime(i)) {
+                      found = i;
+                      break;
+                    }
+                  }
+                  return found;
+                }""")).isEqualTo(97);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function find(list: Array<int>, x: int): int {
+                  let low = 0;
+                  let high = list.length - 1;
+                  let result = -1;
+                  while (low <= high) {
+                    const middle = (low + high) >> 1;
+                    if (list[middle] === x) {
+                      result = middle;
+                      break;
+                    }
+                    if (list[middle] < x) low = middle + 1;
+                    else high = middle - 1;
+                  }
+                  return result;
+                }
+                function f() {
+                  return [find([1, 3, 5, 7], 5), find([1, 3], 2)];
+                }""")).hasToString("[2, -1]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const seen: Record<String, boolean> = {};
+                  let n = 7;
+                  let steps = 0;
+                  while (true) {
+                    const key = `${n}`;
+                    if (seen[key]) break;
+                    seen[key] = true;
+                    n = n % 2 === 0 ? n / 2 : n * 3 + 1;
+                    steps++;
+                  }
+                  return steps;
+                }""")).isEqualTo(17);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Step = { kind: "go"; by: int } | { kind: "stop" };
+                function f() {
+                  const steps: Array<Step> = [{ kind: "go", by: 2 }, { kind: "go", by: 3 }, { kind: "stop" }, {
+                    kind: "go",
+                    by: 9,
+                  }];
+                  let sum = 0;
+                  let i = 0;
+                  do {
+                    const step = steps[i++];
+                    if (step.kind === "stop") break;
+                    sum += step.by;
+                  } while (i < steps.length);
+                  return sum;
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class WordScanner {
+                  private pos: int = 0;
+                  constructor(private readonly text: String) {}
+                  private isEnd(c: String): boolean {
+                    return c === ";";
+                  }
+                  word(): String {
+                    let word = "";
+                    while (this.pos < this.text.length) {
+                      const c = this.text.charAt(this.pos++);
+                      if (this.isEnd(c)) break;
+                      word += c;
+                    }
+                    return word;
+                  }
+                }
+                function f() {
+                  const s = new WordScanner("ab;cd");
+                  return [s.word(), s.word()];
+                }""")).hasToString("[ab, cd]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const found: Array<String> = [];
+                  search: {
+                    const key = "b";
+                    const names: Record<String, int> = { a: 1 };
+                    if (names[key] === 1) break search;
+                    found.push("missing " + key);
+                  }
+                  return found;
+                }""")).hasToString("[missing b]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCatchTypes(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -358,6 +471,93 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                     default: return 0;
                   }
                 }""", "Switch case value must be a constant int");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstantExpressionsInSwitchLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const LOW: int = 1;
+                const HIGH: int = LOW + 1;
+                function name(level: int): String {
+                  switch (level) {
+                    case LOW:
+                      return "low";
+                    case HIGH:
+                      return "high";
+                    default:
+                      return "?";
+                  }
+                }
+                function f() {
+                  return [name(1), name(2), name(3)];
+                }""")).hasToString("[low, high, ?]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Role {
+                  static readonly PREFIX: String = "role.";
+                  static readonly ADMIN: String = Role.PREFIX + "admin";
+                  static readonly USER: String = `${Role.PREFIX}user`;
+                }
+                function level(role: String): int {
+                  switch (role) {
+                    case Role.ADMIN:
+                      return 2;
+                    case Role.USER:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }
+                function f() {
+                  return [level("role.admin"), level("role.user"), level("x")];
+                }""")).hasToString("[2, 1, 0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum Color {
+                  Red = 1,
+                  Green = 2,
+                }
+                const DEFAULT: Color = Color.Red;
+                function name(color: Color): String {
+                  switch (color) {
+                    case DEFAULT:
+                      return "default";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [name(Color.Red), name(Color.Green)];
+                }""")).hasToString("[default, other]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const LIMIT: int = 5;
+                function side(value: int): String {
+                  switch (value) {
+                    case LIMIT:
+                      return "right";
+                    case -LIMIT:
+                      return "left";
+                    default:
+                      return "middle";
+                  }
+                }
+                function f() {
+                  return [side(5), side(-5), side(0)];
+                }""")).hasToString("[right, left, middle]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const CODES = { http: { ok: 200, missing: 404 } } as const;
+                function text(code: int): String {
+                  switch (code) {
+                    case CODES.http.ok:
+                      return "ok";
+                    case CODES.http.missing:
+                      return "missing";
+                    default:
+                      return "?";
+                  }
+                }
+                function f() {
+                  return [text(200), text(404)];
+                }""")).hasToString("[ok, missing]");
     }
 
     @ParameterizedTest

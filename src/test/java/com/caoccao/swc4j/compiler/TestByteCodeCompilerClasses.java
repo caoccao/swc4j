@@ -28,6 +28,134 @@ import java.util.Arrays;
  * Tests for classes, members and the resolution of names in compiled programs.
  */
 public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstructorDefaultsFromDeclarations(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let last: int = 0;
+                function nextId(): int {
+                  return ++last;
+                }
+                class User {
+                  constructor(public name: String, public id = nextId()) {}
+                }
+                function f() {
+                  return [new User("a").id, new User("b").id, new User("c", 9).id];
+                }""")).hasToString("[1, 2, 9]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Logger {
+                  static create(): Logger {
+                    return new Logger();
+                  }
+                  lines: Array<String> = [];
+                  log(text: String): void {
+                    this.lines.push(text);
+                  }
+                }
+                class Service {
+                  constructor(private readonly logger = Logger.create()) {}
+                  run(): int {
+                    this.logger.log("start");
+                    return this.logger.lines.length;
+                  }
+                }
+                function f() {
+                  return new Service().run();
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Settings {
+                  static readonly DEFAULT = new Settings(3);
+                  constructor(readonly retries: int) {}
+                }
+                class Client {
+                  constructor(readonly settings = Settings.DEFAULT) {}
+                }
+                function f() {
+                  return new Client().settings.retries + 1;
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function defaultRate(): double {
+                  return 5;
+                }
+                class Price {
+                  readonly total: double;
+                  constructor(net: double, rate = defaultRate()) {
+                    this.total = net * rate / 2;
+                  }
+                }
+                function f() {
+                  return [new Price(1).total, new Price(1, 3).total];
+                }""")).hasToString("[2.5, 1.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Base {
+                  constructor(protected readonly seed = start()) {}
+                }
+                class Child extends Base {
+                  next(): int {
+                    return this.seed + 1;
+                  }
+                }
+                function start() {
+                  return 7;
+                }
+                function f() {
+                  return new Child().next();
+                }""")).isEqualTo(8);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstructorParameterTypeQueries(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function load() {
+                  return { port: 80, host: "local" };
+                }
+                const CONFIG = load();
+                class Server {
+                  constructor(readonly config: typeof CONFIG) {}
+                }
+                function f() {
+                  return new Server({ port: 1, host: "remote" }).config.host.toUpperCase();
+                }""")).isEqualTo("REMOTE");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Product {
+                  price: double = 5;
+                }
+                class Offer {
+                  constructor(readonly price: Product["price"]) {}
+                }
+                function f() {
+                  return new Offer(3).price / 2;
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function parse(text: String): int {
+                  return text.length;
+                }
+                class TextReader {
+                  constructor(private readonly parser: typeof parse) {}
+                  read(text: String): int {
+                    return this.parser(text);
+                  }
+                }
+                function f() {
+                  return new TextReader(parse).read("abc") + new TextReader((t) => 1).read("");
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function parse(text: String): int {
+                  return text.length;
+                }
+                class TextReader {
+                  constructor(private readonly parser = parse) {}
+                  read(text: String): int {
+                    return this.parser(text);
+                  }
+                }
+                function f() {
+                  return new TextReader().read("abc") + new TextReader((t) => 1).read("");
+                }""")).isEqualTo(4);
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testDefaultArgumentsAndOverloads(JdkVersion jdkVersion) throws Exception {
@@ -304,6 +432,93 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                   const s: Shape = new Square();
                   return s.scale(5);
                 }""")).isEqualTo("square 5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDependentMemberAndParentTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Product {
+                  price: double = 5;
+                }
+                abstract class Item {
+                  abstract cost: Product["price"];
+                }
+                class Book extends Item {
+                  cost: Product["price"] = 3;
+                }
+                function f() {
+                  const item: Item = new Book();
+                  return item.cost / 2;
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Product {
+                  price: double = 5;
+                }
+                class Store<T> {
+                  protected readonly items: Array<T> = [];
+                  add(item: T): this {
+                    this.items.push(item);
+                    return this;
+                  }
+                  first(): T {
+                    return this.items[0];
+                  }
+                }
+                class Prices extends Store<Product["price"]> {
+                  half(): double {
+                    return this.first() / 2;
+                  }
+                }
+                function f() {
+                  return new Prices().add(3).half();
+                }""")).isEqualTo(1.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function rate() {
+                  return 2.5;
+                }
+                const RATE = rate();
+                interface Convert<T> {
+                  to(value: T): T;
+                }
+                class Half implements Convert<typeof RATE> {
+                  to(value: typeof RATE): typeof RATE {
+                    return value / 2;
+                  }
+                }
+                function f() {
+                  const c: Convert<double> = new Half();
+                  return c.to(5);
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Product {
+                  price: double = 5;
+                }
+                class PriceList {
+                  [name: String]: Product["price"];
+                }
+                function f() {
+                  const list = new PriceList();
+                  list["a"] = 5;
+                  return list["a"] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function rate() { return 2.5; }
+                const RATE = rate();
+                interface Base<T> { ratio: T; }
+                interface Item extends Base<typeof RATE> { id: int; }
+                function f() {
+                  const item: Item = { ratio: 5, id: 1 };
+                  return item.ratio / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Product { ratio = 2.5; }
+                interface Parent<T> { price: T; }
+                interface Leaf extends Parent<Product["ratio"]> {}
+                function f() {
+                  const item: Leaf = { price: 5 };
+                  return item.price / 2;
+                }""")).isEqualTo(2.5D);
     }
 
     @ParameterizedTest

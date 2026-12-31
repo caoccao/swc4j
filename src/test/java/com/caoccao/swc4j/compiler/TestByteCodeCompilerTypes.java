@@ -417,6 +417,36 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCircularTypeDependencies(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface TreeNode<C = TreeNode> {
+                  id: int;
+                  child?: C;
+                }
+                function f() {
+                  const node: TreeNode = { id: 5 };
+                  return node.id;
+                }""",
+                "The default type of C refers to itself");
+        assertNotCompilable(jdkVersion, """
+                function pick<T extends U, U extends T>(first: T, second: U): T {
+                  return first;
+                }
+                function f() {
+                  return pick(1, 2);
+                }""",
+                "Circular constraint on type parameter T");
+        assertNotCompilable(jdkVersion, """
+                type Row = { value: Row["value"] };
+                function f() {
+                  const row: Row = { value: 5 };
+                  return row.value;
+                }""",
+                "Circular indexed access type");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testComputedAccessWithInferredKeys(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class Node1 {
@@ -749,6 +779,40 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testContextualNumbersInConstrainedLiterals(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Options = { ratio: double };
+                function normalize<T extends Options>(options: T): T {
+                  return options;
+                }
+                function f() {
+                  return normalize({ ratio: 5, name: "a" }).ratio / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape {
+                  side: double;
+                }
+                class Holder<T extends Shape> {
+                  constructor(readonly shape: T) {}
+                }
+                function f() {
+                  return new Holder({ side: 5 }).shape.side / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Options = { ratio: double };
+                function first<T extends Options>(list: Array<T>): T {
+                  return list[0];
+                }
+                function f() {
+                  return first([{ ratio: 5 }]).ratio / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T extends { ratio: double }>(xs: Array<T>): T { return xs[0]; }
+                function f() { return first([{ ratio: 5 }, { ratio: 7 }]).ratio / 2; }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDeclaredPatternDefaults(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface X {
@@ -863,6 +927,60 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   let b: B = { v: 5 };
                   return b.v / 2;
                 }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultsAfterTypeArgumentInference(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Store<T = double> {
+                  value: T | null = null;
+                  set(value: T): this {
+                    this.value = value;
+                    return this;
+                  }
+                }
+                function f() {
+                  const store = new Store();
+                  return store.set(5).value! / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Queue<T = String> {
+                  items: Array<T> = [];
+                  add(item: T): this {
+                    this.items.push(item);
+                    return this;
+                  }
+                }
+                function f() {
+                  return new Queue().add("a").items[0].toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Table<K = String, V = double> {
+                  readonly rows: Record<String, V> = {};
+                  put(key: String, value: V): this {
+                    this.rows[key] = value;
+                    return this;
+                  }
+                }
+                class Report {
+                  table = new Table();
+                  half(): double {
+                    return this.table.put("a", 5).rows["a"] / 2;
+                  }
+                }
+                function f() {
+                  return new Report().half();
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function create<T = String>(...items: T[]): Array<T> {
+                  return [...items];
+                }
+                function f() {
+                  const names = create();
+                  names.push("a");
+                  return names[0].toUpperCase();
+                }""")).isEqualTo("A");
     }
 
     @ParameterizedTest
@@ -2312,6 +2430,119 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInterfaceIntersectionMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                const show = ({ id, name }: Entity) => `${id}: ${name}`;
+                function f() {
+                  return show({ id: 1, name: "a" });
+                }""")).isEqualTo("1: a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                class User implements HasId, Named {
+                  constructor(public id: int, public name: String) {}
+                }
+                function f() {
+                  const list: Array<Entity> = [new User(2, "b"), new User(1, "a")];
+                  return list.sort((a, b) => a.id - b.id).map(({ name }) => name);
+                }""")).hasToString("[a, b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                function get<K extends keyof Entity>(entity: Entity, key: K): Entity[K] {
+                  return entity[key];
+                }
+                function f() {
+                  return get({ id: 1, name: "a" }, "name").toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                function withId(entity: Entity, id: int): Entity {
+                  return { ...entity, id };
+                }
+                function f() {
+                  const e = withId({ id: 1, name: "a" }, 5);
+                  return e.name + e.id;
+                }""")).isEqualTo("a5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                interface Dated {
+                  year: int;
+                }
+                type Entity = HasId & Named;
+                type Audited = Entity & Dated;
+                function f() {
+                  const a: Audited = { id: 1, name: "a", year: 2026 };
+                  return a.name + a.year;
+                }""")).isEqualTo("a2026");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                interface Titled {
+                  name: String;
+                }
+                function title(item: Titled): String {
+                  return item.name.toUpperCase();
+                }
+                function f() {
+                  const entity: HasId & Named = { id: 1, name: "a" };
+                  return title(entity);
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                function isNamed(item: HasId): item is HasId & Named {
+                  return "name" in item;
+                }
+                class User implements HasId, Named {
+                  constructor(public id: int, public name: String) {}
+                }
+                function f() {
+                  const list: Array<HasId> = [{ id: 1 }, new User(2, "b")];
+                  let names = "";
+                  for (const item of list) if (isNamed(item)) names += item.name;
+                  return names;
+                }""")).isEqualTo("b");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testIntersectionTypes(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface A1 {
@@ -2768,6 +2999,25 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return new T().pick(true)
                 }""")).isEqualTo("none");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLiteralWithClassIntersection(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class Item {
+                  name: String = "a";
+                }
+                interface Rated {
+                  ratio: double;
+                }
+                function rate<T extends Item>(item: T): Rated & T {
+                  return { ...item, ratio: 5 } as Rated & T;
+                }
+                function f() {
+                  return rate(new Item()).ratio / 2;
+                }""",
+                "An object literal cannot be converted to Item");
     }
 
     @ParameterizedTest
@@ -3252,6 +3502,37 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNumericKeyTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Names = Record<int, String>;
+                function get(names: Names, id: keyof Names): String {
+                  return names[id];
+                }
+                function f() {
+                  return get({ 1: "a", 2: "b" }, 2);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Names {
+                  [id: int]: String;
+                }
+                function get(names: Names, id: keyof Names): String {
+                  return names[id];
+                }
+                function f() {
+                  return get({ 1: "a", 2: "b" }, 2);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get<T, K extends keyof T>(source: T, key: K): T[K] {
+                  return source[key];
+                }
+                function f() {
+                  const names: Record<int, String> = { 1: "a" };
+                  return [get(names, 1), get({ x: "b" }, "x")];
+                }""")).hasToString("[a, b]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testObjectTypeLiterals(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 type P = {x: number;y: number};
@@ -3442,6 +3723,66 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOpenIntersectionMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function half<T>(item: T & { ratio: double }): double {
+                  return item.ratio / 2;
+                }
+                function f() {
+                  return half({ name: "a", ratio: 5 });
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Aged {
+                  age: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                function describe<T extends Named>(item: T & { age: int }): String {
+                  return item.name.toUpperCase() + (item.age + 1);
+                }
+                function f() {
+                  return describe({ name: "a", age: 5 });
+                }""")).isEqualTo("A6");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Point {
+                  x: int;
+                }
+                function total<T extends Point>(points: Array<T & { y: int }>): int {
+                  let sum = 0;
+                  for (const p of points) sum += p.x * p.y;
+                  return sum;
+                }
+                function f() {
+                  return total([{ x: 1, y: 2 }, { x: 3, y: 4 }]);
+                }""")).isEqualTo(14);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Rated {
+                  ratio: double;
+                }
+                function half<T>(item: Rated & T): double {
+                  return item.ratio / 2;
+                }
+                function f() {
+                  return half({ name: "a", ratio: 5 });
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: String;
+                }
+                interface Rated {
+                  ratio: double;
+                }
+                function show<T extends Named>({ name, ratio }: T & Rated): String {
+                  return name + ratio / 2;
+                }
+                function f() {
+                  return show({ name: "a", ratio: 5 });
+                }""")).isEqualTo("a2.5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testQualifiedTypeQueries(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 const config = { db: { host: "h", port: 80 } };
@@ -3484,6 +3825,105 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 function f() {
                   return apply(Math2.inc);
                 }""")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testQueriesOnInstanceMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Formatter {
+                  format(value: int): String {
+                    return "n" + value;
+                  }
+                }
+                const formatter = new Formatter();
+                type Format = typeof formatter.format;
+                function f() {
+                  const format: Format = (value) => "x" + value;
+                  return format(1);
+                }""")).isEqualTo("x1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Api {
+                  load(name: String): String;
+                }
+                const api: Api = { load: (name) => "file " + name };
+                function run(load: typeof api.load): String {
+                  return load("a");
+                }
+                function f() {
+                  return run((name) => name.toUpperCase());
+                }""")).isEqualTo("A");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testQueriesOnPendingMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Settings {
+                  constructor(public ratio: double) {}
+                }
+                const SETTINGS = new Settings(5);
+                const RATIO = SETTINGS.ratio;
+                class Meter {
+                  ratio(): typeof RATIO {
+                    return 5;
+                  }
+                }
+                function f() {
+                  return new Meter().ratio() / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Settings {
+                  ratio: double;
+                }
+                const SETTINGS: Settings = { ratio: 5 };
+                const RATIO = SETTINGS.ratio;
+                function ratio(): typeof RATIO {
+                  return 5;
+                }
+                function f() {
+                  return ratio() / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Base {
+                  ratio: double = 5;
+                }
+                class Settings extends Base {}
+                const SETTINGS = new Settings();
+                const DEFAULTS = { ratio: SETTINGS.ratio };
+                interface Options {
+                  values: typeof DEFAULTS;
+                }
+                function f() {
+                  const options: Options = { values: { ratio: 5 } };
+                  return options.values.ratio / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Offer {
+                  price: Product["price"];
+                }
+                class Product {
+                  constructor(public price: double) {}
+                }
+                function f() {
+                  const offer: Offer = { price: 5 };
+                  return offer.price / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Box<T> {
+                  constructor(private readonly value: T) {}
+                  get(): T {
+                    return this.value;
+                  }
+                }
+                const DEFAULTS = { ratio: new Box(2.5).get() };
+                type Ratio = (typeof DEFAULTS)["ratio"];
+                class Meter {
+                  ratio: Ratio = 5;
+                }
+                function f() {
+                  return new Meter().ratio / 2;
+                }""")).isEqualTo(2.5D);
     }
 
     @ParameterizedTest

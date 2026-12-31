@@ -34,7 +34,7 @@ This feature provides a compiler that:
 - String literals as member names, and the return type `this`
 - Index signatures, e.g. `[k: string]: any`, which allow members that the class does not declare
 - Access modifiers (`public`, `private`, `protected`)
-- Generics. The class files use type erasure, but the compiler knows the type arguments, e.g. `new Box<number>(1).get()` is a `double`, also if they are inferred from the arguments. This includes Java classes such as `HashMap<string, number>`. An explicit type argument list can omit trailing parameters with defaults. Multiple paths to the same parent must agree on the expanded arguments
+- Generics. The class files use type erasure, but the compiler knows the type arguments, e.g. `new Box<number>(1).get()` is a `double`, also if they are inferred from the arguments. This includes Java classes such as `HashMap<string, number>`. An explicit type argument list can omit trailing parameters with defaults. Calls and constructors apply defaults in declaration order to each type parameter left open by inference. Multiple paths to the same parent must agree on the expanded arguments
 - Extend Java standard library classes (e.g., `java.util.ArrayList`, `java.lang.Exception`), whose protected members the class and its arrow functions can use
 - Named and anonymous class expressions. A class that uses the variables around it can only be instantiated directly, e.g. `new (class { ... })()`
 - Cross-namespace class instantiation with qualified names (`new com.math.Adder()`)
@@ -44,7 +44,7 @@ This feature provides a compiler that:
 - Method parameters with type annotations
 - Default and optional parameters (compiled to method overloads). An unannotated numeric parameter can take its type from a matching inherited signature. Otherwise its default value determines the type. When no other type is specified, `n = 2` gives `int` and `n = 2.0` gives `number`. With `n = 2`, even `n += 1.5` stores an integer. Use `n: number = 2` to accept fractions or keep fractional results. A default value can use the parameters before it, and `undefined` selects it, also if a variable is only `undefined` at runtime, and in calls of functions in variables. `null` only selects it if the type of the parameter does not contain `null`. A parameter with a default value can precede required ones. A declared overload wins over a compiled one
 - Rest parameters, which are lists unless they are declared as a Java array such as `...a: int[]`, and destructured parameters
-- For TypeScript overload declarations followed by one implementation, the first matching declaration supplies the callback parameter types and the result type. A call must match a declaration.
+- For TypeScript overload declarations followed by one implementation, the first matching declaration supplies the callback parameter types and the result type. A call must match a declaration. Matching includes object members, unions, list elements and `null`. If an argument of type `any` leaves multiple declarations possible, the compiler uses the result type of the implementation. Optional calls, `super` calls and tagged templates follow the same rules.
 - For methods with separate implementations the compiler tries conversions without boxing first, then with boxing, then rest parameters. If the type of an argument is only known at runtime and several overloads fit, the call is an error and needs a cast
 - Variables and constants at the top level or in a namespace (compiled to static fields of the class `$`)
 - Recursion and mutual recursion, also without a return type if one `return` does not depend on the function itself
@@ -55,11 +55,11 @@ This feature provides a compiler that:
 **Type System:**
 - Type inference for variables and expressions, including the members of objects, the elements of lists and the results of functions
 - Type guards: `instanceof`, `typeof`, `in`, `Array.isArray()`, the comparison with a literal member of a union, a member that is `true` or `false`, functions with the result `x is T` or `asserts x is T`, and their combinations. They work in `if`, `switch`, conditional expressions and loops, after a branch that ends with `return`, `throw` or the call of a function with the result `never`, and in a constant such as `const isText = typeof x === "string"`, also if another constant has its value. A variable has the narrowed type until it is assigned. If a function that is called in between or another name of the same object can have changed a value, operators, conditions and conversions to the declared type use the value that it has at runtime
-- Union and intersection types. A method that all types of a union have can be called. `T | null` and `T | undefined` have the type `T`, or its wrapper type for a primitive. The object type in `string & { __brand: "id" }` is only a mark
+- Union and intersection types. A method that all types of a union have can be called. `T | null` and `T | undefined` have the type `T`, or its wrapper type for a primitive. The object type in `string & { __brand: "id" }` is only a mark. An intersection of interfaces exposes the members of all its parts and keeps the first interface in the JVM signature. An object literal cannot implement a class through an intersection cast.
 - Explicit type annotations with Java types
 - Primitive types and wrapper types (boxing/unboxing)
 - Type aliases (`type MyInt = int`, also for arrays, functions and with type parameters, or via `typeAliasMap`)
-- `keyof T`, `T[K]`, `typeof x`, qualified queries such as `typeof config.db` and members of an enum as types. An integer index type such as `int` selects the element type of a tuple.
+- `keyof T`, `T[K]`, `typeof x`, qualified queries such as `typeof config.db` and members of an enum as types. An integer index type such as `int` selects the element type of a tuple. Numeric records and index signatures keep their key type. The JVM represents an unresolved generic `keyof T` as `Object` so that callers can pass numbers or strings.
 - Import Java types with `import { ArrayList } from 'java.util'` or `import { ArrayList as List } from 'java.util'`. Default imports and `import *` are not supported
 - `as` type assertions, `as const`, whose lists and objects cannot be changed, and `satisfies`, which checks a value and gives types to the elements and the parameters of a literal. In a union, the type that fits the literal decides
 
@@ -67,7 +67,7 @@ This feature provides a compiler that:
 - `if` / `else if` / `else`
 - `while` and `do-while` loops
 - `for` loops (C-style, `for-in`, `for-of`). `for-of` accepts every `Iterable`, maps, arrays and strings
-- `switch` statements with numbers, `bigint` values, strings, booleans, enum members, `null` and the constants of Java enums, also with labels of several types. Labels must be constant. Typed constants, static readonly fields with constant initializers, properties of `as const` objects and Java compile-time constants are supported. All clauses share one scope. If the clauses cover all members of an enum or a union, including `null` if the type contains it, and leave the function, no `return` is necessary after them
+- `switch` statements with numbers, `bigint` values, strings, booleans, enum members, `null` and the constants of Java enums, also with labels of several types. Labels must be constant. They can use typed constants, static readonly fields with constant initializers, nested properties of `as const` objects and Java compile-time constants. Supported constant expressions include addition, subtraction, multiplication, bitwise operations, string concatenation and template literals. All clauses share one scope. If the clauses cover all members of an enum or a union, including `null` if the type contains it, and leave the function, no `return` is necessary after them
 - `try` / `catch` / `finally`. The type of a `catch` clause is a `Throwable`, `any` or `unknown`
 - `break` and `continue`, also with several labels
 - `throw`
@@ -373,7 +373,8 @@ Specialized processors for each AST node type:
 - In a union such as `string | number`, numeric values are stored as doubles. An explicitly integral alternative preserves integer arithmetic
 - Values whose type is not known have the type `Object`. The compiler converts them where a type is known, e.g. `let x: int = a[0]`, and calculates with their types at runtime, e.g. in `a[0] += 2`. Their members are the entries of a map, the elements of a list, or public fields and accessors
 - A list that is assigned to a Java array such as `int[]` is copied, and a Java array that is assigned to a list as well
-- An object that has the members of an interface of the program can be used as this interface, although its class does not implement it. The generated adapter changes the object itself, and it is equal to it. The arguments and the results of its methods are adapted, too, a method can have fewer parameters than the one of the interface, and the arguments select an overload at runtime. If a member is missing or no method fits, this is an error at compile time for a class, and the value `undefined` for a map. A cast back to the class gives the object itself, and a cast to another interface checks the object at runtime
+- An object that has the members of an interface of the program can be used as this interface, although its class does not implement it. The generated adapter changes the object itself, and it is equal to it. The arguments and the results of its methods are adapted, too, a method can have fewer parameters than the one of the interface, and the arguments select an overload at runtime. If a member is missing or no method fits, this is an error at compile time for a class, and the value `undefined` for a map. A cast back to the class gives the object itself, and a cast to another interface checks the object at runtime.
+- A method or function property cannot accept a narrower numeric argument than its interface allows. Writing through an adapter to a narrower numeric property raises a `TypeError` if conversion would lose precision. For example, an `int` field exposed as `double` accepts `5` and rejects `2.5`.
 - String concatenation via `StringBuilder`
 
 **Text:** Template literals, `+`, `join()` and `toString()` write values as JavaScript does. A `double` without a fraction has no `.0`, the elements of a list are joined with commas, and an object literal is `[object Object]`. Other Java objects have the text of `toString()`.
@@ -408,6 +409,8 @@ See the [Bytecode Compiler tutorials](tutorials/README.md) for a progressive gui
 ## Troubleshooting
 
 ### Swc4jByteCodeCompilerException
+
+A circular type parameter default, constraint, indexed access or computed name can depend on its own result. Break the cycle by supplying a concrete type or a constant value.
 
 If you get a compilation exception:
 - **"Unresolved type"** or **"cannot be found"**: Import the type with `import { X } from 'java.pkg'` or register it in `typeAliasMap`

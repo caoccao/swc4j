@@ -16,7 +16,10 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.swc4j.ast.enums.Swc4jAstTsKeywordTypeKind;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsKeywordType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
@@ -417,8 +420,20 @@ public final class MemberResolver {
             return method;
         }
         // Only a declared signature is visible to the caller. The implementation supplies the JVM descriptor.
+        // An erased argument can select different signatures at runtime. Keep the implementation result
+        // when there is no unique declaration for such a call.
+        boolean dynamic = false;
+        for (Argument arg : args) {
+            if (arg.expr() != null && ConstantJavaType.LJAVA_LANG_OBJECT.equals(arg.type())
+                    && ArithmeticUtils.isUnknown(compiler, compiler.getTypeResolver().inferElementType(arg.expr()))) {
+                dynamic = true;
+                break;
+            }
+        }
+        ResolvedMethod selected = null;
         boolean hasDeclarations = false;
-        for (var overloads : declarations.values()) {
+        for (var declaration : declarations.entrySet()) {
+            var overloads = declaration.getValue();
             if (overloads.isEmpty()) {
                 throw new PendingTypeException(name);
             }
@@ -427,10 +442,19 @@ public final class MemberResolver {
                     continue;
                 }
                 hasDeclarations = true;
-                if (getPhase(signature, args) != PHASE_NONE && acceptsLiterals(signature, args)) {
-                    return new ResolvedMethod(method.owner(), method.methodInfo(), method.isInterface(), signature);
+                if (getPhase(signature, args) != PHASE_NONE && acceptsArguments(declaration.getKey(), signature, args)) {
+                    if (selected != null) {
+                        return method;
+                    }
+                    selected = new ResolvedMethod(method.owner(), method.methodInfo(), method.isInterface(), signature);
+                    if (!dynamic) {
+                        return selected;
+                    }
                 }
             }
+        }
+        if (selected != null) {
+            return selected;
         }
         if (hasDeclarations) {
             throw getException(ast, "No overload of " + name + " accepts these arguments");
@@ -438,13 +462,34 @@ public final class MemberResolver {
         return method;
     }
 
-    private boolean acceptsLiterals(MethodInfo signature, List<Argument> args) throws Swc4jByteCodeCompilerException {
+    private boolean acceptsArguments(Swc4jAstFunction declaration, MethodInfo signature, List<Argument> args)
+            throws Swc4jByteCodeCompilerException {
         List<String> types = ScoreUtils.parseParameterDescriptors(signature.descriptor());
         for (int i = 0; i < Math.min(args.size(), types.size()); i++) {
             GenericTypeInfo info = signature.signature().getParameterTypeInfo(i);
-            if (args.get(i).expr() != null && info != null && info.getLiterals() != null
-                    && !LiteralTypeUtils.isFitting(compiler, args.get(i).expr(),
-                    new GenericTypeInfo.ElementType(types.get(i), info))) {
+            Argument arg = args.get(i);
+            if (arg.expr() == null || signature.isVarArgs() && i == types.size() - 1) {
+                continue;
+            }
+            // The JVM descriptor alone cannot distinguish null, object and any.
+            var annotation = compiler.getTypeResolver().getTypeAnn(declaration.getParams().get(i).getPat());
+            if (arg.isNull() && !compiler.getTypeResolver().isNullable(annotation)
+                    && (info == null || !info.isNullable())) {
+                return false;
+            }
+            if (annotation.isPresent() && annotation.get().getTypeAnn() instanceof Swc4jAstTsKeywordType keyword
+                    && keyword.getKind() == Swc4jAstTsKeywordTypeKind.TsObjectKeyword
+                    && (ConstantJavaType.LJAVA_LANG_STRING.equals(arg.type())
+                    || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(arg.type())
+                    || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(arg.type())))) {
+                return false;
+            }
+            if (info == null || info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
+                continue;
+            }
+            var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
+            if (parameter.equals(GenericTypeInfo.ElementType.NULL_RESULT) ? !arg.isNull()
+                    : !LiteralTypeUtils.isFitting(compiler, arg.expr(), parameter)) {
                 return false;
             }
         }
@@ -525,6 +570,9 @@ public final class MemberResolver {
     public List<MethodInfo> getConstructors(String owner) {
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
         if (typeInfo != null && typeInfo.isDeclaredInTypeScript()) {
+            if (typeInfo.isPendingMethod(ConstantJavaMethod.METHOD_INIT)) {
+                throw new PendingTypeException(ConstantJavaMethod.METHOD_INIT);
+            }
             return typeInfo.getMethodOverloads(ConstantJavaMethod.METHOD_INIT);
         }
         List<MethodInfo> constructors = new ArrayList<>();
@@ -875,6 +923,13 @@ public final class MemberResolver {
         if (TypeConversionUtils.isPrimitiveType(arg.type())
                 || !interfaceAdapterResolver.isAdaptable(arg.type(), paramType)) {
             return false;
+        }
+        if (arg.expr() != null) {
+            var value = compiler.getTypeResolver().inferElementType(arg.expr());
+            if (value.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+                return interfaceAdapterResolver.findMissingMember(
+                        compiler.getTypeResolver().toVisibleType(value).genericTypeInfo(), paramType) == null;
+            }
         }
         boolean isMap = ClassHierarchyUtils.isAssignable(compiler, arg.type(), ConstantJavaType.LJAVA_UTIL_MAP);
         return isMap ? arg.expr() == null || interfaceAdapterResolver.findMissingMember(

@@ -247,15 +247,14 @@ public final class ClassCollector {
                         JvmNameUtils.encode(name), true, false, MemberAccess.PUBLIC, Swc4jAstMethodKind.Method));
             }
         }
-        // A type query can precede the class or function that it reads. Advertise the names before
-        // evaluating initializers, so an unavailable result is retried rather than inferred as Object.
+        // A module initializer can query a member before even the parent types are known.
         for (ClassInfo info : classInfos) {
-            for (var member : info.clazz.getBody()) {
-                String name = member instanceof Swc4jAstClassProp field ? AstUtils.extractPropertyName(field.getKey())
-                        : member instanceof Swc4jAstClassMethod method ? AstUtils.extractPropertyName(method.getKey()) : null;
-                if (name != null) {
-                    info.typeInfo.getPendingMethods().add(name);
-                }
+            info.typeInfo.setPendingDeclarations(true);
+        }
+        for (var declaration : declarations) {
+            if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl iface && !iface.isDeclare()) {
+                registry.resolveByInternalName(declaration.getQualifiedName(iface.getId().getSym()).replace('.', '/'))
+                        .setPendingDeclarations(true);
             }
         }
         for (PendingMember member : pendingMembers) {
@@ -300,28 +299,58 @@ public final class ClassCollector {
         classInfo.typeInfo.addProperty(name, new PropertyInfo(getter, setter));
     }
 
-    private void collectConstructors(ClassInfo classInfo, Map<String, ClassInfo> pendingClasses)
+    /** Retry a declaration in its class context when a type query needs a later declaration. */
+    private void deferIfPending(
+            ClassInfo owner, List<PendingMember> members, ISwc4jAst ast, List<String> names, Action action)
             throws Swc4jByteCodeCompilerException {
-        if (pendingClasses.remove(classInfo.typeInfo.getInternalName()) == null) {
-            return;
+        try {
+            action.run();
+        } catch (PendingTypeException pending) {
+            members.add(new DeferredMember(owner, ast, names, action));
         }
-        // An implicit constructor has the parameters of the superclass constructor, so the superclass is first
-        String superClass = ClassHierarchyUtils.getSuperClass(compiler, classInfo.typeInfo.getInternalName());
-        ClassInfo superClassInfo = pendingClasses.get(superClass);
-        if (superClassInfo != null) {
-            collectConstructors(superClassInfo, pendingClasses);
-        }
-        List<MethodInfo> constructors = new ArrayList<>();
-        inClass(classInfo, () -> {
-            for (ISwc4jAstClassMember member : classInfo.clazz.getBody()) {
-                if (member instanceof Swc4jAstConstructor constructor && constructor.getBody().isPresent()) {
-                    constructors.addAll(MethodSignatureUtils.getSignatures(compiler, ConstantJavaMethod.METHOD_INIT, getConstructorPats(constructor),
-                            compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID),
-                            false, false, MemberAccess.of(constructor.getAccessibility()), false, Optional.empty(),
-                            Optional.empty()));
-                }
+    }
+
+    private void registerParameterProperties(
+            ClassInfo classInfo, Swc4jAstConstructor constructor, List<PendingMember> pendingMembers)
+            throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo typeInfo = classInfo.typeInfo;
+        List<String> names = new ArrayList<>();
+        for (var param : constructor.getParams()) {
+            if (param instanceof Swc4jAstTsParamProp property && property.getParam() instanceof ISwc4jAstPat pat) {
+                names.add(compiler.getTypeResolver().extractParameterName(pat));
             }
-        });
+        }
+        if (!names.isEmpty()) {
+            deferIfPending(classInfo, pendingMembers, constructor, names, () -> {
+                compiler.getVariableAnalyzer().inferParameterTypes(getConstructorPats(constructor));
+                for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
+                    if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
+                        String name = compiler.getTypeResolver().extractParameterName(pat);
+                        if (name != null && !name.isEmpty() && typeInfo.getField(name) == null) {
+                            GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pat);
+                            typeInfo.addField(name, new FieldInfo(
+                                    JvmNameUtils.encode(name), type.type(), false,
+                                    Optional.empty(), MemberAccess.of(tsParamProp.getAccessibility()),
+                                    tsParamProp.isReadonly(), type.genericTypeInfo(), null,
+                                    findInheritedField(tsParamProp, typeInfo, name, type.type())));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    private void collectConstructors(ClassInfo classInfo) throws Swc4jByteCodeCompilerException {
+        String superClass = ClassHierarchyUtils.getSuperClass(compiler, classInfo.typeInfo.getInternalName());
+        List<MethodInfo> constructors = new ArrayList<>();
+        for (ISwc4jAstClassMember member : classInfo.clazz.getBody()) {
+            if (member instanceof Swc4jAstConstructor constructor && constructor.getBody().isPresent()) {
+                constructors.addAll(MethodSignatureUtils.getSignatures(compiler, ConstantJavaMethod.METHOD_INIT, getConstructorPats(constructor),
+                        compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID),
+                        false, false, MemberAccess.of(constructor.getAccessibility()), false, Optional.empty(),
+                        Optional.empty()));
+            }
+        }
         if (constructors.isEmpty()) {
             for (MethodInfo superConstructor : compiler.getMemberResolver().getConstructors(superClass)) {
                 if (superConstructor.access() != MemberAccess.PRIVATE) {
@@ -372,7 +401,6 @@ public final class ClassCollector {
             if (member instanceof Swc4jAstClassProp classProp) {
                 publicNames.add(getMemberName(classProp.getKey()));
             } else if (member instanceof Swc4jAstConstructor constructor) {
-                compiler.getVariableAnalyzer().inferParameterTypes(getConstructorPats(constructor));
                 for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
                     if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
                         publicNames.add(compiler.getTypeResolver().extractParameterName(pat));
@@ -386,7 +414,8 @@ public final class ClassCollector {
                 String name = getMemberName(classProp.getKey());
                 checkDuplicateField(classProp, typeInfo, name);
                 if (classProp.isAbstract()) {
-                    collectAbstractProperty(classInfo, classProp, name);
+                    deferIfPending(classInfo, pendingMembers, classProp, List.of(name),
+                            () -> collectAbstractProperty(classInfo, classProp, name));
                     continue;
                 }
                 addField(classInfo, pendingMembers, classProp, name, JvmNameUtils.encode(name), classProp.getTypeAnn(),
@@ -399,25 +428,16 @@ public final class ClassCollector {
                         getJvmName(name, publicNames), privateProp.getTypeAnn(), privateProp.getValue(),
                         privateProp.isStatic(), privateProp.isOptional(), MemberAccess.PRIVATE, privateProp.isReadonly());
             } else if (member instanceof Swc4jAstConstructor constructor) {
-                for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
-                    if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
-                        String name = compiler.getTypeResolver().extractParameterName(pat);
-                        if (name != null && !name.isEmpty() && typeInfo.getField(name) == null) {
-                            GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pat);
-                            typeInfo.addField(name, new FieldInfo(
-                                    JvmNameUtils.encode(name), type.type(), false,
-                                    Optional.empty(), MemberAccess.of(tsParamProp.getAccessibility()),
-                                    tsParamProp.isReadonly(), type.genericTypeInfo(), null,
-                                    findInheritedField(tsParamProp, typeInfo, name, type.type())));
-                        }
-                    }
-                }
+                // Resolve parameter properties and signatures together once their dependencies are ready.
+                registerParameterProperties(classInfo, constructor, pendingMembers);
             } else if (member instanceof Swc4jAstTsIndexSignature indexSignature) {
                 if (indexSignature.isStatic() || !(indexSignature.getParams().get(0) instanceof ISwc4jAstPat pat)) {
                     throw getException(member, "Static index signatures are not supported");
                 }
-                typeInfo.setIndexTypeInfo(GenericTypeInfo.ofRecord(compiler.getTypeResolver().extractParameterType(pat),
-                        compiler.getTypeResolver().toValueType(indexSignature.getTypeAnn())));
+                deferIfPending(classInfo, pendingMembers, indexSignature, List.of(JavaTypeInfo.INDEX_PROPERTY),
+                        () -> typeInfo.setIndexTypeInfo(GenericTypeInfo.ofRecord(
+                                compiler.getTypeResolver().extractParameterType(pat),
+                                compiler.getTypeResolver().toValueType(indexSignature.getTypeAnn()))));
             } else if (member instanceof Swc4jAstAutoAccessor) {
                 throw getException(member, "Auto accessors are not supported. Declare a field or a getter and a setter");
             }
@@ -448,7 +468,7 @@ public final class ClassCollector {
                 .forEach(classInfo -> classInfo.clazz.getTypeParams().ifPresent(
                 typeParams -> classInfo.typeInfo.getTypeParams().addAll(typeParams.getParams())));
         for (ClassInfo classInfo : classInfos) {
-            inClass(classInfo, () -> collectParents(classInfo));
+            inClass(classInfo, () -> collectParents(classInfo, pendingMembers));
         }
         for (ClassInfo classInfo : classInfos) {
             ClassHierarchyUtils.checkHierarchy(compiler, classInfo.clazz, classInfo.typeInfo);
@@ -463,12 +483,9 @@ public final class ClassCollector {
         for (ClassInfo classInfo : classInfos) {
             collectFieldsInOrder(classInfo, pendingFields, pendingMembers);
         }
-        Map<String, ClassInfo> pendingClasses = new LinkedHashMap<>();
         for (ClassInfo classInfo : classInfos) {
-            pendingClasses.put(classInfo.typeInfo.getInternalName(), classInfo);
-        }
-        for (ClassInfo classInfo : classInfos) {
-            collectConstructors(classInfo, pendingClasses);
+            pendingMembers.add(new DeferredMember(classInfo, classInfo.clazz, List.of(ConstantJavaMethod.METHOD_INIT),
+                    () -> collectConstructors(classInfo)));
         }
         for (ClassInfo classInfo : classInfos) {
             Set<String> publicNames = getMethodNames(classInfo.clazz);
@@ -501,7 +518,7 @@ public final class ClassCollector {
             }
         }
         // The field placeholders and the actual pending method list now take over.
-        classInfos.forEach(info -> info.typeInfo.getPendingMethods().clear());
+        classInfos.forEach(info -> info.typeInfo.setPendingDeclarations(false));
         pendingMembers.stream().filter(member -> member instanceof ClassMethodInfo method && method.classInfo.clazz == null)
                 .forEach(member -> member.classInfo().typeInfo.getPendingMethods().clear());
         // Preserve source order even when a signature has to wait for a later declaration.
@@ -512,6 +529,9 @@ public final class ClassCollector {
             }
         }
         collectPendingMembers(pendingMembers);
+        for (ClassInfo classInfo : classInfos) {
+            HeritageUtils.checkAncestors(compiler, classInfo.clazz, classInfo.typeInfo, new HashMap<>(), Map.of());
+        }
     }
 
     /**
@@ -625,7 +645,7 @@ public final class ClassCollector {
         }
     }
 
-    private void collectParents(ClassInfo classInfo) throws Swc4jByteCodeCompilerException {
+    private void collectParents(ClassInfo classInfo, List<PendingMember> pendingMembers) throws Swc4jByteCodeCompilerException {
         JavaTypeInfo typeInfo = classInfo.typeInfo;
         typeInfo.setAbstract(classInfo.clazz.isAbstract());
         if (classInfo.clazz.getSuperClass().isPresent()) {
@@ -645,9 +665,10 @@ public final class ClassCollector {
             typeInfo.addParentTypeInfo(superTypeInfo);
             HeritageUtils.checkTypeArguments(compiler, superClassExpr, superTypeInfo, classInfo.clazz.getSuperTypeParams()
                     .map(Swc4jAstTsTypeParamInstantiation::getParams).orElse(List.of()));
-            typeInfo.setParentTypeArguments(superTypeInfo.getInternalName(),
-                    HeritageUtils.complete(compiler, superClassExpr, superTypeInfo,
-                            compiler.getTypeResolver().toTypeArguments(classInfo.clazz.getSuperTypeParams())));
+            deferIfPending(classInfo, pendingMembers, superClassExpr, List.of(superTypeInfo.getInternalName()),
+                    () -> typeInfo.setParentTypeArguments(superTypeInfo.getInternalName(),
+                            HeritageUtils.complete(compiler, superClassExpr, superTypeInfo,
+                                    compiler.getTypeResolver().toTypeArguments(classInfo.clazz.getSuperTypeParams()))));
         }
         for (Swc4jAstTsExprWithTypeArgs implementsExpr : classInfo.clazz.getImplements()) {
             JavaTypeInfo interfaceTypeInfo = resolveParentTypeInfo(implementsExpr.getExpr());
@@ -655,7 +676,9 @@ public final class ClassCollector {
                 throw getException(implementsExpr, "Class " + typeInfo.getAlias() + " cannot implement "
                         + interfaceTypeInfo.getAlias() + ", because it is not an interface");
             }
-            HeritageUtils.addInterface(compiler, typeInfo, implementsExpr, interfaceTypeInfo);
+            HeritageUtils.registerInterface(compiler, typeInfo, implementsExpr, interfaceTypeInfo);
+            deferIfPending(classInfo, pendingMembers, implementsExpr, List.of(interfaceTypeInfo.getInternalName()),
+                    () -> HeritageUtils.setInterfaceArguments(compiler, typeInfo, implementsExpr, interfaceTypeInfo));
         }
     }
 
@@ -678,7 +701,10 @@ public final class ClassCollector {
                         member.classInfo().typeInfo.getCapturedVariables().forEach(
                                 captured -> context.getCapturedVariables().put(captured.name(), captured));
                     }
-                    if (member instanceof ClassMethodInfo method) {
+                    if (member instanceof DeferredMember deferred) {
+                        deferred.action.run();
+                        deferred.names.forEach(deferred.classInfo.typeInfo.getPendingMethods()::remove);
+                    } else if (member instanceof ClassMethodInfo method) {
                         collectMethod(method);
                     } else if (member instanceof ClassFieldInfo field) {
                         collectField(field);
@@ -702,7 +728,7 @@ public final class ClassCollector {
     /** Resolving one signature can unblock another even when the interface itself is still incomplete. */
     private static int countPendingMembers(List<PendingMember> members) {
         return members.stream().mapToInt(member ->
-                member instanceof InterfaceInfo info ? 1 + info.pending.elements().size() : 1).sum();
+                member instanceof InterfaceInfo info ? 1 + info.pending.remaining() : 1).sum();
     }
 
     /**
@@ -713,6 +739,8 @@ public final class ClassCollector {
         for (PendingMember member : members) {
             if (member instanceof ClassMethodInfo method) {
                 method.classInfo.typeInfo.getPendingMethods().add(method.name);
+            } else if (member instanceof DeferredMember deferred) {
+                deferred.classInfo.typeInfo.getPendingMethods().addAll(deferred.names);
             }
         }
         List<PendingMember> pendingMembers = new ArrayList<>(members);
@@ -966,7 +994,7 @@ public final class ClassCollector {
     /**
      * A member whose type can depend on other members.
      */
-    private sealed interface PendingMember permits ClassFieldInfo, ClassMethodInfo, InterfaceInfo, VariableInfo {
+    private sealed interface PendingMember permits ClassFieldInfo, ClassMethodInfo, DeferredMember, InterfaceInfo, VariableInfo {
         ClassInfo classInfo();
 
         ISwc4jAst getAst();
@@ -1024,6 +1052,29 @@ public final class ClassCollector {
         @Override
         public boolean isAnnotated() {
             return function.getReturnType().isPresent() || kind == Swc4jAstMethodKind.Setter;
+        }
+    }
+
+    private record DeferredMember(ClassInfo classInfo, ISwc4jAst ast, List<String> names, Action action)
+            implements PendingMember {
+        @Override
+        public ISwc4jAst getAst() {
+            return ast;
+        }
+
+        @Override
+        public boolean isAnnotated() {
+            return true;
+        }
+
+        @Override
+        public boolean isStatic() {
+            return false;
+        }
+
+        @Override
+        public String name() {
+            return names.get(0);
         }
     }
 

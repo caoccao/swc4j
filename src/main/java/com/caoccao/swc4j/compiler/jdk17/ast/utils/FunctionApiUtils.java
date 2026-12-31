@@ -191,6 +191,23 @@ public final class FunctionApiUtils {
         return result;
     }
 
+    /**
+     * Expand the last, packed array of an adapter call before forwarding it to a function.
+     *
+     * @param args the fixed arguments and the rest array
+     * @return the arguments in source order
+     */
+    public static Object[] expandRest(Object[] args) {
+        int fixed = args.length - 1;
+        Object tail = args[fixed];
+        int length = tail == null || tail == OMITTED ? 0 : Array.getLength(tail);
+        Object[] expanded = Arrays.copyOf(args, fixed + length);
+        for (int i = 0; i < length; i++) {
+            expanded[fixed + i] = Array.get(tail, i);
+        }
+        return expanded;
+    }
+
     private static Method findFunctionMethod(Class<?> clazz) {
         boolean isFunction = FunctionValue.class.isAssignableFrom(clazz) || clazz.isHidden();
         for (Class<?> type = clazz; type != null; type = type.getSuperclass()) {

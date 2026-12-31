@@ -484,6 +484,9 @@ public final class BridgeMethodProcessor {
                 // The property can be optional, but the class has it
                 generateErrorMethod(classWriter, ast, methodInfo, "Cannot set property " + method.propertyName + " of "
                         + TypeConversionUtils.descriptorToTypeName("L" + internalName + ";") + " which has only a getter");
+            } else if (methodInfo.isObjectMethod()) {
+                // Inherit Object's implementation only after looking for a declared implementation or bridge.
+                continue;
             } else if (method.isOptional && method.propertyName != null) {
                 generateOptionalProperty(classWriter, ast, method, optionalFields);
             } else if (method.isOptional) {

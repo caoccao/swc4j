@@ -256,7 +256,8 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
                 contextType = typeResolver.getCommonType(contextType, type);
             }
         }
-        return contextType == null || ArithmeticUtils.isUnknown(compiler, contextType) ? null : contextType;
+        return contextType == null || contextType.returnsOnlyNull() || ArithmeticUtils.isUnknown(compiler, contextType)
+                ? null : contextType;
     }
 
     /**

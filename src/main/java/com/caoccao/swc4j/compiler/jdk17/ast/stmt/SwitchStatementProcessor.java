@@ -472,8 +472,8 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      *
      * @return the member, or null if the label is something else
      */
-    private EnumMember getEnumMember(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
-        if (!(LiteralUtils.getConstant(compiler, expr) instanceof GenericTypeInfo.EnumMember member)) {
+    private EnumMember getEnumMember(Object constant) {
+        if (!(constant instanceof GenericTypeInfo.EnumMember member)) {
             return null;
         }
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
@@ -515,8 +515,9 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
             return NULL_LABEL;
         }
-        EnumMember enumMember = getEnumMember(expr);
-        Object constant = enumMember != null ? null : LiteralUtils.getConstantValue(compiler, expr);
+        Object labelValue = LiteralUtils.getCaseConstant(compiler, expr);
+        EnumMember enumMember = getEnumMember(labelValue);
+        Object constant = enumMember == null ? labelValue : null;
         if (constant instanceof BigInteger && ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) {
             return constant;
         }
@@ -608,8 +609,8 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      * Are two labels different members of an enum, which can have the same value. The first clause gets it then.
      */
     private boolean isOtherEnumMember(ISwc4jAstExpr expr, ISwc4jAstExpr otherExpr) throws Swc4jByteCodeCompilerException {
-        EnumMember enumMember = getEnumMember(expr);
-        EnumMember otherEnumMember = getEnumMember(otherExpr);
+        EnumMember enumMember = getEnumMember(LiteralUtils.getCaseConstant(compiler, expr));
+        EnumMember otherEnumMember = getEnumMember(LiteralUtils.getCaseConstant(compiler, otherExpr));
         return enumMember != null && otherEnumMember != null && !enumMember.equals(otherEnumMember);
     }
 

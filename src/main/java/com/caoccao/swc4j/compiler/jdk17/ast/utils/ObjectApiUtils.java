@@ -35,6 +35,19 @@ public final class ObjectApiUtils {
      */
     private static final long MAX_INDEX = 4294967294L;
 
+    /**
+     * Widen an integer in a pattern with a floating-point default, leaving other dynamic values intact.
+     *
+     * @param value the extracted value
+     * @return the widened or original value
+     */
+    public static Object widenInteger(Object value) {
+        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+            return ((Number) value).doubleValue();
+        }
+        return value;
+    }
+
     private ObjectApiUtils() {
     }
 

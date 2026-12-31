@@ -88,7 +88,7 @@ public final class CallExpressionForSuperMethodProcessor extends BaseAstProcesso
             throw new Swc4jByteCodeCompilerException(getSourceCode(), callExpr,
                     "Abstract method '" + methodName + "' of " + owner.replace('/', '.') + " cannot be called by super");
         }
-        return new MemberResolver.ResolvedMethod(owner, method.methodInfo(), !owner.equals(superClass));
+        return new MemberResolver.ResolvedMethod(owner, method.methodInfo(), !owner.equals(superClass), method.declaration());
     }
 
     @Override

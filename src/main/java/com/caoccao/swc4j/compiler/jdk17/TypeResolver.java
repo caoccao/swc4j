@@ -21,7 +21,6 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
-import com.caoccao.swc4j.ast.enums.Swc4jAstTsKeywordTypeKind;
 import com.caoccao.swc4j.ast.enums.Swc4jAstTsTypeOperatorOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.*;
@@ -56,6 +55,7 @@ import com.caoccao.swc4j.compiler.memory.MemberAccess;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.memory.ScopedJavaTypeRegistry;
 import com.caoccao.swc4j.compiler.memory.ScopedTypeAliasRegistry;
+import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -89,6 +89,9 @@ public final class TypeResolver {
     private final Set<ScopedTypeAliasRegistry.TypeAlias> resolvingTypeAliases =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<Swc4jAstTsTypeParam> resolvingBounds = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<ISwc4jAstExpr> resolvingConstants = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Swc4jAstTsTypeParam> resolvingDefaults = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Swc4jAstTsIndexedAccessType> resolvingIndexes = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<ISwc4jAstTsType> resolvingErasure = Collections.newSetFromMap(new IdentityHashMap<>());
     private boolean hasPendingTypes;
     private boolean hasRecursiveTypeAlias;
@@ -1022,6 +1025,13 @@ public final class TypeResolver {
 
     private Map<String, GenericTypeInfo.ElementType> getPropertyTypes(
             GenericTypeInfo.ElementType elementType, PropertyKind kind) {
+        if (elementType.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+            Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>();
+            for (var part : elementType.genericTypeInfo().getElementTypes()) {
+                members.putAll(getPropertyTypes(part, kind));
+            }
+            return members;
+        }
         if (elementType.genericTypeInfo() != null && elementType.genericTypeInfo().getMembers() != null) {
             return elementType.genericTypeInfo().getMembers();
         }
@@ -1384,7 +1394,7 @@ public final class TypeResolver {
     public GenericTypeInfo.ElementType inferCommonType(Alternative alternative1, Alternative alternative2)
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type1 = inferAlternative(alternative1);
-        if (type1 != null) {
+        if (type1 != null && !type1.returnsOnlyNull()) {
             contextualize(alternative2.expr, type1.genericTypeInfo());
         }
         GenericTypeInfo.ElementType type2 = inferAlternative(alternative2);
@@ -1412,6 +1422,7 @@ public final class TypeResolver {
             GenericTypeInfo.ElementType type = isContextual1 ? type2 : type1;
             if (type.type() != null && !TypeConversionUtils.isPrimitiveType(type.type())
                     && !ArithmeticUtils.isUnknown(compiler, type)
+                    && !type.returnsOnlyNull()
                     && LiteralTypeUtils.isFitting(compiler, isContextual1 ? expr1 : expr2, type)) {
                 return type;
             }
@@ -1800,7 +1811,11 @@ public final class TypeResolver {
                     value instanceof BigDecimal number ? number.stripTrailingZeros() : value));
         }
         if (tsType instanceof Swc4jAstTsKeywordType keywordType) {
-            return keywordType.getKind() == Swc4jAstTsKeywordTypeKind.TsNeverKeyword ? GenericTypeInfo.NEVER : null;
+            return switch (keywordType.getKind()) {
+                case TsNeverKeyword -> GenericTypeInfo.NEVER;
+                case TsNullKeyword -> GenericTypeInfo.ElementType.NULL_RESULT.genericTypeInfo();
+                default -> null;
+            };
         }
         if (tsType instanceof Swc4jAstTsIndexedAccessType indexedAccessType) {
             return resolveIndexedAccessType(indexedAccessType).genericTypeInfo();
@@ -1834,8 +1849,12 @@ public final class TypeResolver {
         List<GenericTypeInfo.ElementType> elementTypes = new ArrayList<>();
         for (ISwc4jAstTsType tsType : getIntersectionTypes(intersectionType)) {
             GenericTypeInfo.ElementType elementType = toElementType(tsType);
-            if (!elementTypes.contains(elementType)) {
-                elementTypes.add(elementType);
+            List<GenericTypeInfo.ElementType> parts = elementType.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                    ? elementType.genericTypeInfo().getElementTypes() : List.of(elementType);
+            for (var part : parts) {
+                if (!elementTypes.contains(part)) {
+                    elementTypes.add(part);
+                }
             }
         }
         if (elementTypes.size() < 2) {
@@ -1871,6 +1890,18 @@ public final class TypeResolver {
                     .map(variant -> first ? intersect(variant, right) : intersect(left, variant)).toList()));
         }
         return GenericTypeInfo.ElementType.OBJECT.withTypeInfo(getIntersectionMembers(types));
+    }
+
+    /**
+     * Expose all known members of an intersection while retaining its original type for substitution.
+     *
+     * @param type the type of the receiver
+     * @return the structural type used to read its properties
+     */
+    public GenericTypeInfo.ElementType toVisibleType(GenericTypeInfo.ElementType type) {
+        return type.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                ? GenericTypeInfo.ElementType.OBJECT.withTypeInfo(getIntersectionMembers(type.genericTypeInfo().getElementTypes()))
+                : type;
     }
 
     private GenericTypeInfo getIntersectionMembers(List<GenericTypeInfo.ElementType> elementTypes) {
@@ -2104,7 +2135,15 @@ public final class TypeResolver {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), constraint.get(),
                         "The type parameter " + typeName + " has a constraint that refers to itself");
             }
-            if (constraint.isEmpty() || !resolvingErasure.add(constraint.get())) {
+            if (constraint.isEmpty()) {
+                return ConstantJavaType.LJAVA_LANG_OBJECT;
+            }
+            if (!resolvingErasure.add(constraint.get())) {
+                if (constraint.get() instanceof Swc4jAstTsTypeRef ref
+                        && context.isTypeParameter(AstUtils.extractQualifiedName(ref.getTypeName()))) {
+                    throw new Swc4jByteCodeCompilerException(getSourceCode(), ast,
+                            "Circular constraint on type parameter " + typeName);
+                }
                 return ConstantJavaType.LJAVA_LANG_OBJECT;
             }
             try {
@@ -2172,6 +2211,25 @@ public final class TypeResolver {
             Swc4jAstTsTypeOperator typeOperator) throws Swc4jByteCodeCompilerException {
         return switch (typeOperator.getOp()) {
             case KeyOf -> {
+                var owner = toElementType(typeOperator.getTypeAnn());
+                GenericTypeInfo info = owner.genericTypeInfo();
+                if (info != null && info.getVariable() != null) {
+                    yield ConstantJavaType.LJAVA_LANG_OBJECT;
+                }
+                if (info != null && info.isRecord()) {
+                    yield info.getKeyType();
+                }
+                if (TypeConversionUtils.isObjectDescriptor(owner.type())) {
+                    var type = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                            TypeConversionUtils.descriptorToInternalName(owner.type()));
+                    if (type != null && type.getIndexTypeInfo() != null) {
+                        yield type.getIndexTypeInfo().getKeyType();
+                    }
+                    var index = type == null ? null : type.getProperty(JavaTypeInfo.INDEX_PROPERTY);
+                    if (index != null && index.getter() != null) {
+                        yield ScoreUtils.parseParameterDescriptors(index.getter().descriptor()).get(0);
+                    }
+                }
                 GenericTypeInfo keys = getKeyTypeInfo(typeOperator);
                 yield keys != null && keys.getLiterals().stream().anyMatch(BigDecimal.class::isInstance)
                         ? ConstantJavaType.LJAVA_LANG_OBJECT : ConstantJavaType.LJAVA_LANG_STRING;
@@ -2202,7 +2260,13 @@ public final class TypeResolver {
         for (int i = 1; i < parts.length; i++) {
             expr = Swc4jAstMemberExpr.create(expr, Swc4jAstIdentName.create(parts[i]));
         }
-        return inferElementType(expr);
+        var value = inferElementType(expr);
+        if (ArithmeticUtils.isUnknown(compiler, value) && expr instanceof Swc4jAstMemberExpr member
+                && resolveClass(qualified.substring(0, qualified.lastIndexOf('.'))) == null) {
+            var receiver = inferElementType(member.getObj());
+            return getMemberTypes(receiver, true).getOrDefault(parts[parts.length - 1], value);
+        }
+        return value;
     }
 
     private String mapTypeQueryToDescriptor(
@@ -2365,7 +2429,57 @@ public final class TypeResolver {
         return typeInfo;
     }
 
+    /**
+     * Resolve a computed name, guarding nested lookups through a constant initializer.
+     *
+     * @param expr the expression used as the name
+     * @return the constant value or null for a dynamic key
+     * @throws Swc4jByteCodeCompilerException if the expression depends on itself
+     */
+    public Object resolveConstant(ISwc4jAstExpr expr) throws Swc4jByteCodeCompilerException {
+        if (!resolvingConstants.add(expr)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "Circular constant initializer");
+        }
+        try {
+            return LiteralUtils.evaluateConstant(compiler, expr, null);
+        } finally {
+            resolvingConstants.remove(expr);
+        }
+    }
+
+    /**
+     * Resolve a default type argument in the current type parameter scope.
+     *
+     * @param parameter the parameter with a default
+     * @return its default argument
+     * @throws Swc4jByteCodeCompilerException if the default depends on itself
+     */
+    public GenericTypeInfo.ElementType resolveDefault(Swc4jAstTsTypeParam parameter)
+            throws Swc4jByteCodeCompilerException {
+        if (!resolvingDefaults.add(parameter)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), parameter,
+                    "The default type of " + parameter.getName().getSym() + " refers to itself");
+        }
+        try {
+            return toElementType(parameter.getDefault().orElseThrow());
+        } finally {
+            resolvingDefaults.remove(parameter);
+        }
+    }
+
     private GenericTypeInfo.ElementType resolveIndexedAccessType(Swc4jAstTsIndexedAccessType indexedAccessType)
+            throws Swc4jByteCodeCompilerException {
+        if (!resolvingIndexes.add(indexedAccessType)) {
+            throw new Swc4jByteCodeCompilerException(getSourceCode(), indexedAccessType, "Circular indexed access type");
+        }
+        try {
+            return getIndexedAccessType(indexedAccessType);
+        } finally {
+            resolvingIndexes.remove(indexedAccessType);
+        }
+    }
+
+    private GenericTypeInfo.ElementType getIndexedAccessType(Swc4jAstTsIndexedAccessType indexedAccessType)
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType objectType = toElementType(indexedAccessType.getObjType());
         GenericTypeInfo genericTypeInfo = objectType.genericTypeInfo();

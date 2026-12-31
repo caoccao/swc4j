@@ -37,6 +37,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -174,11 +175,11 @@ public final class TsInterfaceCollector {
             var iterator = ordered.iterator();
             while (iterator.hasNext()) {
                 var entry = iterator.next();
-                int count = entry.elements.size();
+                int count = entry.remaining();
                 if (collectPending(entry)) {
                     iterator.remove();
                     progress = true;
-                } else if (entry.elements.size() < count) {
+                } else if (entry.remaining() < count) {
                     progress = true;
                 }
             }
@@ -259,7 +260,8 @@ public final class TsInterfaceCollector {
                     }
                     elements.put(element, name);
                 }
-                ordered.add(new PendingInterface(declaration, owner, elements));
+                owner.setPendingDeclarations(!decl.getExtends().isEmpty());
+                ordered.add(new PendingInterface(declaration, owner, new ArrayList<>(decl.getExtends()), elements));
             });
         }
     }
@@ -284,6 +286,20 @@ public final class TsInterfaceCollector {
     boolean collectPending(PendingInterface entry) throws Swc4jByteCodeCompilerException {
         collectInterface(entry.declaration, (Swc4jAstTsInterfaceDecl) entry.declaration.decl(), entry.typeInfo,
                 (decl, typeInfo) -> {
+                    var parents = entry.parents.iterator();
+                    while (parents.hasNext()) {
+                        var parent = parents.next();
+                        try {
+                            var name = AstUtils.extractQualifiedName(parent.getExpr());
+                            HeritageUtils.setInterfaceArguments(compiler, typeInfo, parent,
+                                    compiler.getTypeResolver().resolveClass(parent, name));
+                            parents.remove();
+                        } catch (PendingTypeException ignored) {
+                            // A parent argument can refer to a field or a module constant.
+                        }
+                    }
+                    typeInfo.setPendingDeclarations(!entry.parents.isEmpty()
+                            || typeInfo.getParentTypeInfos().stream().anyMatch(JavaTypeInfo::hasPendingDeclarations));
                     var iterator = entry.elements.entrySet().iterator();
                     while (iterator.hasNext()) {
                         var element = iterator.next();
@@ -296,16 +312,20 @@ public final class TsInterfaceCollector {
                         }
                     }
                 });
-        if (!entry.elements.isEmpty() || entry.typeInfo.getParentTypeInfos().stream()
+        if (entry.remaining() != 0 || entry.typeInfo.hasPendingDeclarations() || entry.typeInfo.getParentTypeInfos().stream()
                 .anyMatch(parent -> !parent.getPendingMethods().isEmpty())) {
             return false;
         }
+        HeritageUtils.checkAncestors(compiler, entry.declaration.decl(), entry.typeInfo, new HashMap<>(), Map.of());
         registerFunctionalInterface(entry.typeInfo);
         return true;
     }
 
     record PendingInterface(DeclarationCollector.Declaration declaration, JavaTypeInfo typeInfo,
-                            Map<ISwc4jAstTsTypeElement, String> elements) {
+                            List<Swc4jAstTsExprWithTypeArgs> parents, Map<ISwc4jAstTsTypeElement, String> elements) {
+        int remaining() {
+            return parents.size() + elements.size();
+        }
     }
 
     private Swc4jByteCodeCompilerException getException(ISwc4jAst ast, String message) {
@@ -395,7 +415,7 @@ public final class TsInterfaceCollector {
                 throw getException(extendsExpr, "Interface " + typeInfo.getAlias() + " cannot extend "
                         + parentTypeInfo.getAlias() + ", because it is not an interface");
             }
-            HeritageUtils.addInterface(compiler, typeInfo, extendsExpr, parentTypeInfo);
+            HeritageUtils.registerInterface(compiler, typeInfo, extendsExpr, parentTypeInfo);
         }
     }
 

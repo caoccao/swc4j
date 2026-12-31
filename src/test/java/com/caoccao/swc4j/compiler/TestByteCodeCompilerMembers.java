@@ -326,6 +326,20 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCircularComputedName(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                const KEY: String = "id"[KEY];
+                class Row {
+                  [KEY]: int = 5;
+                }
+                function f() {
+                  return new Row().id;
+                }""",
+                "Circular constant initializer");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testClassExpressions(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function a(): int {
