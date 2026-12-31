@@ -515,6 +515,51 @@ public final class LiteralTypeUtils {
         return isFittingType(compiler, type, targetType, new HashSet<>());
     }
 
+    /** A consumer can handle a subtype of its argument. Check both private storage and
+     * public signatures, reversing the direction inside a callback parameter. */
+    private static boolean onlyConsumes(ByteCodeCompiler compiler, String descriptor, int index) {
+        var owner = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                TypeConversionUtils.descriptorToInternalName(descriptor));
+        if (owner == null || index >= owner.getTypeParams().size()) {
+            return false;
+        }
+        var variable = owner.getTypeParams().get(index);
+        boolean consumed = false;
+        for (var field : owner.getFields().values()) {
+            if (!field.isStatic() && produces(field.genericTypeInfo(), variable, true)) {
+                return false;
+            }
+        }
+        for (var methods : owner.getMethods().values()) {
+            for (var method : methods) {
+                if (method.isStatic() || method.isDefaultOverload() || method.methodName().startsWith("<")) {
+                    continue;
+                }
+                if (produces(method.signature().returnTypeInfo(), variable, true)) {
+                    return false;
+                }
+                for (var parameter : method.signature().parameterTypeInfo()) {
+                    if (produces(parameter, variable, false)) {
+                        return false;
+                    }
+                    consumed |= produces(parameter, variable, true);
+                }
+            }
+        }
+        return consumed;
+    }
+
+    private static boolean produces(GenericTypeInfo info, Object variable, boolean output) {
+        if (info == null) {
+            return false;
+        }
+        if (info.getVariable() == null && info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
+            return produces(info.getReturnType().genericTypeInfo(), variable, output)
+                    || info.getParameterTypes().stream().anyMatch(type -> produces(type.genericTypeInfo(), variable, !output));
+        }
+        return output && info.getVariables().contains(variable);
+    }
+
     private static boolean isFittingType(
             ByteCodeCompiler compiler,
             GenericTypeInfo.ElementType type,
@@ -554,7 +599,7 @@ public final class LiteralTypeUtils {
             return true;
         }
         if (GenericTypeInfo.repeatsObjects(type, targetType, comparedTypes)) {
-            return GenericTypeInfo.sameArguments(type, targetType);
+            return true;
         }
         if (type.type() == null || type.equals(targetType) || !comparedTypes.add(List.of(type, targetType))) {
             return true;
@@ -588,6 +633,11 @@ public final class LiteralTypeUtils {
                     return false;
                 }
             }
+            int required = typeInfo.getRequiredParameterCount();
+            if (parameters.size() > arguments.size() && required >= 0 && required <= arguments.size()) {
+                return ConstantJavaType.ABBR_VOID.equals(targetTypeInfo.getReturnType().type())
+                        || isFittingType(compiler, typeInfo.getReturnType(), targetTypeInfo.getReturnType(), comparedTypes);
+            }
         }
         if (targetMembers != null) {
             var available = members == null ? compiler.getTypeResolver().getMemberTypes(type, true) : members;
@@ -616,7 +666,8 @@ public final class LiteralTypeUtils {
                         compiler, available.get(name), entry.getValue(), new HashSet<>(comparedTypes));
             });
         }
-        if (members != null && (ConstantJavaType.LJAVA_LANG_STRING.equals(targetType.type())
+        if (members != null && (ValueConversionUtils.getEnumValueType(compiler, targetType.type()) != null
+                || ConstantJavaType.LJAVA_LANG_STRING.equals(targetType.type())
                 || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(targetType.type()))
                 || targetTypeInfo != null && targetTypeInfo.isArray())) {
             return false;
@@ -634,19 +685,45 @@ public final class LiteralTypeUtils {
             }
             var to = targetTypeInfo.getElementTypes();
             for (int i = 0; i < Math.min(from.size(), to.size()); i++) {
-                if (!isFittingType(compiler, from.get(i), to.get(i), comparedTypes)) {
+                if (!isFittingType(compiler, from.get(i), to.get(i), new HashSet<>(comparedTypes))
+                        && !(onlyConsumes(compiler, targetType.type(), i)
+                        && isFittingType(compiler, to.get(i), from.get(i), new HashSet<>(comparedTypes)))) {
                     return false;
+                }
+            }
+        }
+        if (compiler.getObjectLiteralProcessor().isInstanceType(targetType.type())
+                && !ClassHierarchyUtils.isAssignable(compiler, type.type(), targetType.type())
+                && !compiler.getFunctionTypeResolver().isPureFunctionType(targetType.type())) {
+            var available = compiler.getTypeResolver().getMemberTypes(type, true);
+            var optional = compiler.getTypeResolver().getOptionalMembers(targetType);
+            if (!available.isEmpty() || type.isKind(GenericTypeInfo.Kind.RECORD)) {
+                for (var entry : compiler.getTypeResolver().getMemberTypes(targetType, true).entrySet()) {
+                    var member = available.get(entry.getKey());
+                    if (member == null ? !optional.contains(entry.getKey()) && !inheritedText(entry.getKey(), entry.getValue())
+                            : !isFittingType(compiler, member, entry.getValue(), new HashSet<>(comparedTypes))) {
+                        return false;
+                    }
                 }
             }
         }
         if (typeInfo != null && targetTypeInfo != null && typeInfo.isRecord() && targetTypeInfo.isRecord()
                 && (!Objects.equals(typeInfo.getKeyType(), targetTypeInfo.getKeyType())
+                && !(ConstantJavaType.LJAVA_LANG_STRING.equals(targetTypeInfo.getKeyType())
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(typeInfo.getKeyType())))
                 || !isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes))) {
             return false;
         }
         if (typeInfo != null && targetTypeInfo != null && typeInfo.isArray() && targetTypeInfo.isArray()
                 && typeInfo.getElementType() != null && targetTypeInfo.getElementType() != null) {
             return isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes);
+        }
+        if (targetType.isKind(GenericTypeInfo.Kind.RECORD) && ValueConversionUtils.isRecordSource(compiler, type.type())) {
+            return type.isKind(GenericTypeInfo.Kind.INTERSECTION) && typeInfo.getElementTypes().stream()
+                    .anyMatch(part -> part.isKind(GenericTypeInfo.Kind.RECORD)
+                            && isFittingType(compiler, part, targetType, new HashSet<>(comparedTypes)))
+                    || ConstantJavaType.LJAVA_LANG_STRING.equals(targetTypeInfo.getKeyType())
+                    && ArithmeticUtils.isUnknown(compiler, targetTypeInfo.getElementType());
         }
         if (members != null && targetTypeInfo != null && targetTypeInfo.isRecord()) {
             return members.values().stream().allMatch(

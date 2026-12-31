@@ -111,6 +111,14 @@ public final class TypeParameterScope {
         return typeArguments;
     }
 
+    /** Include unbound parameters in the identity of a lazy type literal so substitution changes its key. */
+    public Map<String, GenericTypeInfo.ElementType> getTypeBindings() {
+        var bindings = new HashMap<>(typeArguments);
+        typeParams.forEach((name, parameter) -> bindings.putIfAbsent(name,
+                GenericTypeInfo.ElementType.OBJECT.withTypeInfo(GenericTypeInfo.ofVariable(parameter, () -> null))));
+        return bindings;
+    }
+
     /**
      * Get the declaration of a type parameter.
      *

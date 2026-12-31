@@ -149,6 +149,10 @@ public final class ValueConversionUtils {
             isConverted = false;
         } else if (CodeBuilder.TYPE_NULL.equals(fromType)) {
             isConverted = !TypeConversionUtils.isPrimitiveType(toType);
+        } else if (TypeConversionUtils.isPrimitiveType(fromType) && compiler.getInterfaceAdapterResolver().isObjectInterface(toType)) {
+            box(compiler, code, classWriter, fromType, ConstantJavaType.LJAVA_LANG_OBJECT);
+            compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, ast, toType);
+            isConverted = true;
         } else if (TypeConversionUtils.isPrimitiveType(fromType)) {
             isConverted = TypeConversionUtils.isPrimitiveType(toType)
                     ? convertPrimitive(code, fromType, toType)
@@ -211,7 +215,12 @@ public final class ValueConversionUtils {
             ISwc4jAst ast,
             String fromType,
             String toType) throws Swc4jByteCodeCompilerException {
-        if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
+        if (ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(fromType) && isRecordSource(compiler, toType)
+                && !compiler.getObjectLiteralProcessor().isInstanceType(toType)) {
+            // Recover a concrete type argument from the record view used by its erased bound.
+            generateUnwrapping(code, classWriter);
+            code.checkcast(classWriter.getConstantPool().addClass(TypeConversionUtils.toInternalName(toType)));
+        } else if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType)) {
             convertElement(compiler, code, classWriter, ast, toType);
         } else {
             convert(compiler, code, classWriter, ast, fromType, toType);
@@ -237,6 +246,11 @@ public final class ValueConversionUtils {
             String fromType,
             String toType) throws Swc4jByteCodeCompilerException {
         if (ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
+            return true;
+        }
+        if (ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(toType)
+                && (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType) || isRecordSource(compiler, fromType))) {
+            generateRecordView(code, classWriter);
             return true;
         }
         FunctionTypeResolver functionTypeResolver = compiler.getFunctionTypeResolver();
@@ -325,6 +339,11 @@ public final class ValueConversionUtils {
             String fromType,
             String toType) throws Swc4jByteCodeCompilerException {
         if (!TypeConversionUtils.isPrimitiveType(toType) && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
+            if (ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(toType)
+                    && (ConstantJavaType.LJAVA_LANG_OBJECT.equals(fromType) || isRecordSource(compiler, fromType))) {
+                generateRecordView(code, classWriter);
+                return;
+            }
             JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
             JavaTypeInfo toInfo = getDeclaredType(compiler, toType);
             if (fromInfo != null && toInfo != null && toInfo.isInterface()) {
@@ -371,6 +390,18 @@ public final class ValueConversionUtils {
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "toValue",
                 ConstantJavaDescriptor.LJAVA_LANG_OBJECT__LJAVA_LANG_OBJECT));
+    }
+
+    private static void generateRecordView(CodeBuilder code, ClassWriter classWriter) {
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "asRecord",
+                "(Ljava/lang/Object;)Ljava/util/LinkedHashMap;"));
+    }
+
+    /** Can this class expose program properties through a record view? */
+    public static boolean isRecordSource(ByteCodeCompiler compiler, String type) {
+        var info = getDeclaredType(compiler, type);
+        return info != null && !info.isEnum() && !info.isFunction();
     }
 
     private static JavaTypeInfo getDeclaredType(ByteCodeCompiler compiler, String type) {

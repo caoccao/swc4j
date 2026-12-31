@@ -168,6 +168,26 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDefaultFunctionsCapturingLaterParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function run(action: () => int = () => count, count: int = 5): int {
+                  return action() + count;
+                }
+                function f() {
+                  return [run(), run(() => 1), run(undefined, 2)];
+                }""")).isEqualTo(List.of(10, 6, 4));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const run = (action: () => int = () => count, count: int = 5) => action();
+                function inferred(action = () => count, count: int = 6) { return action(); }
+                function f() { return [run(), inferred()]; }""")).isEqualTo(List.of(5, 6));
+        assertNotCompilable(jdkVersion, """
+                function run(value: int = count, count: int = 5) { return value; }
+                function f() { return run(); }""",
+                "Unresolved identifier: count");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testFunctionTypes(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { Function } from "java.util.function";

@@ -441,12 +441,21 @@ public final class BridgeMethodProcessor {
             collectMethods(ast, superType, inheritedMethods, new HashSet<>(Set.of(internalName)));
         }
         collectMethods(ast, ConstantJavaType.JAVA_LANG_OBJECT, inheritedMethods, new HashSet<>(Set.of(internalName)));
-        inheritedMethods.values().stream().filter(method -> !method.methodInfo.isDefaultOverload())
+        // An abstract contract is not a second concrete overload of the superclass.
+        inheritedMethods.values().stream().filter(method -> !method.methodInfo.isDefaultOverload() && !method.methodInfo.isAbstract())
                 .forEach(method -> inheritedKeys.add(getKey(method.methodInfo)));
         for (Map.Entry<String, InheritedMethod> entry : methods.entrySet()) {
             InheritedMethod method = entry.getValue();
             MethodInfo methodInfo = method.methodInfo;
             addSourceName(classWriter, methodInfo, method.name, method.propertyName, false);
+            // The body of a method with shared defaults lives in the masked entry. Override that
+            // entry even when JVM dispatch already handles the ordinary descriptor.
+            InheritedMethod base = inheritedMethods.get(entry.getKey());
+            if (method.owner.equals(internalName) && !methodInfo.isAbstract() && !methodInfo.isStatic()
+                    && !methodInfo.isDefaultOverload() && !methodInfo.hasMaskedOverload() && base != null
+                    && !base.methodInfo.isAbstract() && !base.methodInfo.isDefaultOverload()) {
+                generateMaskedBridgeMethod(classWriter, ast, base.methodInfo, methodInfo);
+            }
             if (method.owner.equals(internalName) || method.isFinal) {
                 continue;
             }
@@ -797,8 +806,8 @@ public final class BridgeMethodProcessor {
     }
 
     /**
-     * Generate the overload with masks of an inherited method whose parameters have default values. The method that
-     * overrides it decides about undefined arguments, although its descriptor is another one.
+     * Forward the inherited entry with default argument masks to the overriding method.
+     * The ordinary descriptors may coincide even when only the base method has defaults.
      */
     private void generateMaskedBridgeMethod(
             ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, MethodInfo implementation)
@@ -808,13 +817,6 @@ public final class BridgeMethodProcessor {
         if (!methodInfo.hasMaskedOverload() || methodInfo.isVarArgs() || implementation.isVarArgs()) {
             return;
         }
-        for (int index : methodInfo.signature().defaultParameters()) {
-            if (index < types.size() && TypeConversionUtils.isPrimitiveType(types.get(index))
-                    && !implementation.hasMaskedOverload()) {
-                // The method always needs a value, which is the default value of the inherited method
-                return;
-            }
-        }
         CodeBuilder code = createCodeBuilder(classWriter);
         LocalVariableTable localVariableTable =
                 compiler.getMemory().getCompilationContext().getLocalVariableTable();
@@ -822,6 +824,38 @@ public final class BridgeMethodProcessor {
         int[] maskSlots = new int[DefaultMaskUtils.getMaskCount(paramTypes.size())];
         for (int i = 0; i < maskSlots.length; i++) {
             maskSlots[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        }
+        String maskedName = DefaultMaskUtils.getMaskedName(methodInfo.methodName());
+        String maskedDescriptor = methodInfo.descriptor().replace(")",
+                DefaultMaskUtils.getMaskedParameters(false, paramTypes.size()) + ")");
+        if (!implementation.hasMaskedOverload()) {
+            // A required primitive has no representation for undefined. Only defer to the
+            // inherited defaults if that particular argument was omitted.
+            List<Integer> omitted = new ArrayList<>();
+            for (int index : methodInfo.signature().defaultParameters()) {
+                if (index < types.size() && TypeConversionUtils.isPrimitiveType(types.get(index))) {
+                    code.iload(maskSlots[index / DefaultMaskUtils.MASK_SIZE]);
+                    CodeGeneratorUtils.loadInt(code, classWriter, DefaultMaskUtils.getBit(index));
+                    code.iand();
+                    omitted.add(code.getCurrentOffset());
+                    code.ifne(0);
+                }
+            }
+            if (!omitted.isEmpty()) {
+                var present = CodeGeneratorUtils.generateGoto(code);
+                CodeGeneratorUtils.patchBranches(code, omitted);
+                code.aload(0);
+                for (int i = 0; i < slots.length; i++) {
+                    CodeGeneratorUtils.loadParameter(code, slots[i], paramTypes.get(i));
+                }
+                for (int slot : maskSlots) {
+                    code.iload(slot);
+                }
+                code.invokespecial(classWriter.getConstantPool().addMethodRef(
+                        ClassHierarchyUtils.getSuperClass(compiler, classWriter.getClassName()), maskedName, maskedDescriptor));
+                CodeGeneratorUtils.generateReturn(code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
+                CodeGeneratorUtils.patchBranches(code, present);
+            }
         }
         code.aload(0);
         for (int i = 0; i < types.size(); i++) {
@@ -851,8 +885,7 @@ public final class BridgeMethodProcessor {
                 compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
                 methodInfo.access().getAccessFlag() | ACC_BRIDGE_SYNTHETIC,
-                DefaultMaskUtils.getMaskedName(methodInfo.methodName()), methodInfo.descriptor().replace(")",
-                        DefaultMaskUtils.getMaskedParameters(false, paramTypes.size()) + ")"), ast);
+                maskedName, maskedDescriptor, ast);
     }
 
     /**

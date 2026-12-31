@@ -40,10 +40,16 @@ public final class ObjectApiUtils {
         return new IndexedRecord(owner);
     }
 
-    /** Expose the backing map of an intersection while retaining its named properties. */
+    /** Expose an object's indexed storage or a live view of its public properties. */
     public static LinkedHashMap<?, ?> asRecord(Object value) {
         Object object = unwrap(value);
-        return (LinkedHashMap<?, ?>) (object instanceof IndexedValue indexed ? indexed.swc4j$getIndexedMembers() : object);
+        if (object instanceof IndexedValue indexed) {
+            return (LinkedHashMap<?, ?>) indexed.swc4j$getIndexedMembers();
+        }
+        if (object != null && MemberApiUtils.isDeclaredInTypeScript(object.getClass())) {
+            return new IndexedRecord(object);
+        }
+        return (LinkedHashMap<?, ?>) object;
     }
 
     /** Check an integer store through an erased or wider property before changing its field. */
@@ -735,6 +741,12 @@ public final class ObjectApiUtils {
         return toText(value, List.of());
     }
 
+    /** Delegate an adapter's equals method to the actual object behind both interface views. */
+    public static boolean equalsAdapted(Object left, Object right) {
+        Object value = unwrap(right);
+        return left instanceof Map<?, ?> || left instanceof List<?> ? left == value : left.equals(value);
+    }
+
     private static String toText(Object value, List<Object> outerLists) {
         Object object = unwrap(value);
         if (object instanceof Double number) {
@@ -749,13 +761,14 @@ public final class ObjectApiUtils {
         if (object != null && (object instanceof List<?> || object.getClass().isArray())) {
             return toText(object, ",", outerLists);
         }
-        if (object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord)) {
-            Map<?, ?> members = (Map<?, ?>) object;
-            if (!members.containsKey("toString")) {
-                return "[object Object]";
-            }
+        boolean literal = object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord);
+        if (literal && !((Map<?, ?>) object).containsKey("toString")) {
+            return "[object Object]";
+        }
+        if (literal || object != null && MemberApiUtils.isDeclaredInTypeScript(object.getClass())
+                && MemberApiUtils.isDeclared(object, "toString")) {
             for (String name : List.of("toString", "valueOf")) {
-                Object method = members.get(name);
+                Object method = getMember(object, name);
                 if (FunctionApiUtils.isFunction(method)) {
                     Object result = FunctionApiUtils.call(method, new Object[0]);
                     if (result == null || result instanceof String || result instanceof Number
@@ -846,10 +859,15 @@ public final class ObjectApiUtils {
      * positions in the map, but the object itself owns their values.
      */
     private static final class IndexedRecord extends LinkedHashMap<Object, Object> implements AdaptedValue {
-        private final IndexedValue owner;
+        private final Object owner;
 
-        private IndexedRecord(IndexedValue owner) {
+        private IndexedRecord(Object owner) {
             this.owner = owner;
+            if (!(owner instanceof IndexedValue)) {
+                for (String name : MemberApiUtils.getNames(owner)) {
+                    super.put(name, null);
+                }
+            }
         }
 
         @Override

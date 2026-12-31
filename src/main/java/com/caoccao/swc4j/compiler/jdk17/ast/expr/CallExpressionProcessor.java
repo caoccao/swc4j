@@ -382,13 +382,13 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
     }
 
     /**
-     * Check if the callee is a method of a JavaScript object that no variable and no class hides.
+     * Check if the callee is a method of a JavaScript object that no variable, class or namespace hides.
      */
     private boolean isStaticCall(ISwc4jAst callee, String objectName) throws Swc4jByteCodeCompilerException {
         return callee instanceof Swc4jAstMemberExpr memberExpr && memberExpr.getObj() instanceof Swc4jAstIdent ident
                 && objectName.equals(ident.getSym())
                 && compiler.getTypeResolver().getVariableType(objectName) == null
-                && compiler.getTypeResolver().resolveClass(objectName) == null;
+                && ValueLocation.getClassReference(compiler, ident) == null;
     }
 
     private boolean isStaticMethod(ISwc4jAst callee, String methodName) {

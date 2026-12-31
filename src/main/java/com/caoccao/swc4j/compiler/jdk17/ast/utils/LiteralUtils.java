@@ -149,6 +149,9 @@ public final class LiteralUtils {
         }
         values.put(expr, null);
         Object value = evaluateConstant(compiler, expr, values);
+        if (value instanceof BigDecimal number && (expr instanceof Swc4jAstIdent || expr instanceof Swc4jAstMemberExpr)) {
+            value = convertNumber(number, primitiveType(compiler, expr), false);
+        }
         values.put(expr, value);
         return value;
     }
@@ -237,10 +240,22 @@ public final class LiteralUtils {
             }
         }
         MemberResolver.ResolvedField field = null;
+        // Look up a const object's selected property, then evaluate it in the same scope as
+        // the object's initializer, even when the caller shadows names used by the property.
+        ISwc4jAstExpr property = null;
+        if (expr instanceof Swc4jAstMemberExpr member && ValueLocation.getClassReference(compiler, member.getObj()) == null) {
+            property = getConstantProperty(compiler, member);
+            if (property == null) {
+                return null;
+            }
+            while (expr instanceof Swc4jAstMemberExpr part) {
+                expr = part.getObj();
+            }
+        }
         if (expr instanceof Swc4jAstIdent ident) {
             var context = compiler.getMemory().getCompilationContext();
             if (context.getInferredType(ident.getSym(), null) != null) {
-                var init = context.getVariableDetails(ident.getSym()).constantExpr();
+                var init = property == null ? context.getVariableDetails(ident.getSym()).constantExpr() : property;
                 if (init == null) {
                     return null;
                 }
@@ -263,9 +278,6 @@ public final class LiteralUtils {
             String owner = ValueLocation.getClassReference(compiler, member.getObj());
             if (name != null && owner != null) {
                 field = compiler.getMemberResolver().findField(owner, name);
-            } else if (name != null) {
-                var property = getConstantProperty(compiler, member);
-                return property == null ? null : getConstantValue(compiler, property, values);
             }
         }
         if (field == null || !field.fieldInfo().isStatic() || !field.fieldInfo().isReadonly()) {
@@ -279,7 +291,7 @@ public final class LiteralUtils {
             memory.getScopedPackage().enterPackage(separator < 0 ? "" : owner.substring(0, separator).replace('/', '.'));
             memory.pushCompilationContext(true);
             try {
-                return getConstantValue(compiler, field.fieldInfo().initializer().get(), values);
+                return getConstantValue(compiler, property == null ? field.fieldInfo().initializer().get() : property, values);
             } finally {
                 memory.popCompilationContext();
                 memory.getScopedPackage().exitScope();

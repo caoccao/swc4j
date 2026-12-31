@@ -99,15 +99,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             GenericTypeInfo functionTypeInfo = getFunctionTypeInfo(arrowExpr, targetType, targetTypeInfo);
             boolean unpack = targetParamTypes != null && !params.isEmpty()
                     && registry.getSamMethodInfo(TypeConversionUtils.descriptorToInternalName(targetType)).isVarArgs();
-            if (params.stream().anyMatch(param -> param instanceof Swc4jAstAssignPat)) {
-                compiler.getVariableAnalyzer().inferParameterTypes(params);
-            }
-            List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
-            List<String> interfaceParamTypes = new ArrayList<>();
-            for (int i = 0; i < params.size(); i++) {
+            List<GenericTypeInfo.ElementType> paramTypes = compiler.getVariableAnalyzer().inferParameterTypes(params, (i, paramType) -> {
                 ISwc4jAstPat param = params.get(i);
-                GenericTypeInfo.ElementType paramType =
-                        compiler.getTypeResolver().extractParameterElementType(param);
                 boolean isAnnotated = compiler.getTypeResolver().getTypeAnn(
                         param instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : param).isPresent();
                 if (unpack && i >= targetParamTypes.size() - 1) {
@@ -133,7 +126,12 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     compiler.getFunctionTypeResolver().checkCallbackParameter(
                             param, functionTypeInfo.getParameterTypes().get(i), paramType);
                 }
-                paramTypes.add(paramType);
+                return paramType;
+            });
+            List<String> interfaceParamTypes = new ArrayList<>();
+            for (int i = 0; i < params.size(); i++) {
+                var param = params.get(i);
+                var paramType = paramTypes.get(i);
                 // An omitted argument has to be distinguishable from every value
                 interfaceParamTypes.add(param instanceof Swc4jAstAssignPat
                         ? TypeConversionUtils.getWrapperType(paramType.type()) : paramType.type());
@@ -142,7 +140,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             String interfaceType = targetParamTypes != null ? targetType
                     : compiler.getFunctionTypeResolver().getInterfaceDescriptor(
                     interfaceParamTypes, TypeConversionUtils.getReturnDescriptor(returnInfo),
-                    !params.isEmpty() && params.get(params.size() - 1) instanceof Swc4jAstRestPat);
+                    !params.isEmpty() && params.get(params.size() - 1) instanceof Swc4jAstRestPat,
+                    compiler.getTypeResolver().getRequiredParameterCount(params));
             String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceType);
             SamMethodInfo samInfo = registry.getSamMethodInfo(interfaceName);
             if (!unpack && samInfo.paramTypes().size() < params.size()) {
@@ -510,6 +509,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             }
             variableAnalyzer.analyzeParameter(params.get(i), type, variableSlots[i]);
         }
+        MethodGenerationUtils.prepareParameterHolders(compiler, code, classWriter, params);
         // Null is a value of some parameters, so only the caller knows that it omits the argument
         int omissionSlot = -1;
         if (params.stream().anyMatch(this::isNullableDefault)) {

@@ -434,7 +434,12 @@ public final class TypeResolver {
                             && !accessors.contains(methodInfo)).toList();
             if (declaredMethodInfos.size() == 1) {
                 try {
-                    types.putIfAbsent(name, compiler.getFunctionTypeResolver().getFunctionType(declaredMethodInfos.get(0)));
+                    MethodInfo method = declaredMethodInfos.get(0);
+                    var function = compiler.getFunctionTypeResolver().getFunctionType(method);
+                    int required = methodInfos.stream().filter(other -> method.descriptor().equals(other.signature().fullDescriptor()))
+                            .mapToInt(other -> ScoreUtils.parseParameterDescriptors(other.descriptor()).size())
+                            .min().orElse(function.genericTypeInfo().getParameterTypes().size());
+                    types.putIfAbsent(name, function.withTypeInfo(function.genericTypeInfo().withRequiredParameterCount(required)));
                 } catch (Swc4jByteCodeCompilerException e) {
                     throw TypeResolver.<RuntimeException>throwUnchecked(e);
                 }
@@ -850,7 +855,7 @@ public final class TypeResolver {
                         slots.add(required >= 0 && i >= required ? parameter.getBoxedType() : parameter.type());
                     }
                     String descriptor = compiler.getFunctionTypeResolver().getInterfaceDescriptor(
-                            slots, result.type(), sam != null && sam.isVarArgs());
+                            slots, result.type(), sam != null && sam.isVarArgs(), required);
                     return new GenericTypeInfo.ElementType(descriptor,
                             GenericTypeInfo.ofFunction(first.getParameterTypes(), result).withRequiredParameterCount(required));
                 } catch (Swc4jByteCodeCompilerException e) {
@@ -859,7 +864,8 @@ public final class TypeResolver {
             }
         }
         String type = getCommonType(type1.type(), type2.type());
-        if ((type1.isKind(GenericTypeInfo.Kind.UNION) || type2.isKind(GenericTypeInfo.Kind.UNION))
+        if ((type1.isKind(GenericTypeInfo.Kind.UNION) || type2.isKind(GenericTypeInfo.Kind.UNION)
+                || isObjectShape(type1) && isObjectShape(type2))
                 && ConstantJavaType.LJAVA_LANG_OBJECT.equals(type) && type1.type() != null && type2.type() != null
                 && !ArithmeticUtils.isUnknown(compiler, type1) && !ArithmeticUtils.isUnknown(compiler, type2)) {
             return getUnionType(type1, type2);
@@ -1200,8 +1206,12 @@ public final class TypeResolver {
                 compiler.getMemory().getCompilationContext().getTypeParameterScopes());
     }
 
+    private boolean isObjectShape(GenericTypeInfo.ElementType type) {
+        return type.isKind(GenericTypeInfo.Kind.OBJECT) || ValueConversionUtils.isRecordSource(compiler, type.type());
+    }
+
     /**
-     * Get the union of two types, of which one is a union already. A number does not add another type of numbers.
+     * Get the union of two types. A number does not add another type of numbers.
      */
     private GenericTypeInfo.ElementType getUnionType(
             GenericTypeInfo.ElementType type1, GenericTypeInfo.ElementType type2) {
@@ -2278,7 +2288,7 @@ public final class TypeResolver {
             String name = TypeConversionUtils.descriptorToInternalName(owner.type());
             JavaTypeInfo info = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(name);
             if (info != null) {
-                if (info.getIndexTypeInfo() != null || keys.contains(JavaTypeInfo.INDEX_PROPERTY)) {
+                if (compiler.getMemberResolver().findIndexTypeInfo(name) != null || keys.contains(JavaTypeInfo.INDEX_PROPERTY)) {
                     return null;
                 }
                 if (!info.getEnumValues().isEmpty()) {
@@ -2593,16 +2603,24 @@ public final class TypeResolver {
         while (keyType instanceof Swc4jAstTsParenthesizedType paren) {
             keyType = paren.getTypeAnn();
         }
-        if (alias != null && keyType instanceof Swc4jAstTsLitType literal) {
-            String name = literal.getLit() instanceof Swc4jAstStr str ? str.getValue()
-                    : literal.getLit() instanceof Swc4jAstNumber number
-                    ? BigDecimal.valueOf(number.getValue()).stripTrailingZeros().toPlainString() : null;
-            if (name != null) {
+        if (alias != null) {
+            // Resolve only the requested properties. Resolving the whole alias here may revisit this very index.
+            var keys = toElementType(keyType).genericTypeInfo();
+            if (keys != null && keys.getLiterals() != null) {
                 var ref = (Swc4jAstTsTypeRef) indexedAccessType.getObjType();
-                var member = inTypeAlias(alias, ref.getTypeParams().orElse(null), () ->
-                        getTypeLiteralMembers((Swc4jAstTsTypeLit) alias.type(), name).get(name));
-                if (member != null) {
-                    return member;
+                GenericTypeInfo.ElementType result = null;
+                for (Object key : keys.getLiterals()) {
+                    String name = key instanceof BigDecimal number ? number.stripTrailingZeros().toPlainString() : key.toString();
+                    var member = inTypeAlias(alias, ref.getTypeParams().orElse(null), () ->
+                            getTypeLiteralMembers((Swc4jAstTsTypeLit) alias.type(), name).get(name));
+                    if (member == null) {
+                        result = null;
+                        break;
+                    }
+                    result = getCommonType(result, member);
+                }
+                if (result != null) {
+                    return result;
                 }
             }
         }
@@ -2732,10 +2750,10 @@ public final class TypeResolver {
             GenericTypeInfo.ElementType returnType = typeAnn.isEmpty()
                     ? new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_VOID, null)
                     : toElementType(typeAnn.get().getTypeAnn());
+            int required = getRequiredParameterCount(params.stream().map(ISwc4jAstPat.class::cast).toList());
             return new GenericTypeInfo.ElementType(compiler.getFunctionTypeResolver().getInterfaceDescriptor(
-                    paramTypes.stream().map(GenericTypeInfo.ElementType::type).toList(), returnType.type(), isVarArgs),
-                    GenericTypeInfo.ofFunction(paramTypes, returnType).withRequiredParameterCount(
-                            getRequiredParameterCount(params.stream().map(ISwc4jAstPat.class::cast).toList())));
+                    paramTypes.stream().map(GenericTypeInfo.ElementType::type).toList(), returnType.type(), isVarArgs, required),
+                    GenericTypeInfo.ofFunction(paramTypes, returnType).withRequiredParameterCount(required));
         } finally {
             if (typeParameterScope != null && !typeParameterScope.isEmpty()) {
                 context.popTypeParameterScope();
@@ -2848,7 +2866,7 @@ public final class TypeResolver {
     private record TypeScope(String packageName, List<TypeParameterScope> typeParameterScopes) {
         private Map<String, GenericTypeInfo.ElementType> getTypeArguments() {
             Map<String, GenericTypeInfo.ElementType> typeArguments = new HashMap<>();
-            typeParameterScopes.forEach(scope -> typeArguments.putAll(scope.getTypeArguments()));
+            typeParameterScopes.forEach(scope -> typeArguments.putAll(scope.getTypeBindings()));
             return typeArguments;
         }
     }

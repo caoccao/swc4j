@@ -242,12 +242,14 @@ public final class InterfaceAdapterResolver {
         code.instanceof_(interfaceClass);
         castBranches.add(code.getCurrentOffset());
         code.ifne(0);
-        code.aload(0);
-        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, isLengthInterface(toType) ? "hasLength" : "isAdaptable",
-                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
-        // The cast reports a value without members
-        castBranches.add(code.getCurrentOffset());
-        code.ifeq(0);
+        if (!isObjectInterface(toType)) {
+            code.aload(0);
+            code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, isLengthInterface(toType) ? "hasLength" : "isAdaptable",
+                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z));
+            // The cast reports a value without members
+            castBranches.add(code.getCurrentOffset());
+            code.ifeq(0);
+        }
         code.aload(0);
         code.ldc(interfaceClass);
         code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "checkMembers", "(Ljava/lang/Object;Ljava/lang/Class;)V"));
@@ -330,7 +332,7 @@ public final class InterfaceAdapterResolver {
                 adapterWriter, ast, "swc4j$getAdaptedValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, null, null);
         generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_EQUALS,
                 ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z,
-                "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "isEqual");
+                OBJECT_API_UTILS, "equalsAdapted");
         generateObjectMethod(adapterWriter, ast, "hashCode", ConstantJavaDescriptor.__I,
                 ConstantJavaType.JAVA_UTIL_OBJECTS, "hashCode");
         generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_TO_STRING,
@@ -482,6 +484,9 @@ public final class InterfaceAdapterResolver {
     public boolean isAdaptable(String fromType, String toType) {
         JavaTypeInfo toInfo = getDeclaredType(toType);
         boolean isInterface = toInfo != null && toInfo.isInterface();
+        if (isObjectInterface(toType)) {
+            return true;
+        }
         if (isInterface && isWithLength(fromType)) {
             return isLengthInterface(toType);
         }
@@ -678,6 +683,14 @@ public final class InterfaceAdapterResolver {
         return ConstantJavaType.ABBR_VOID.equals(methodInfo.returnType())
                 || !ConstantJavaType.ABBR_VOID.equals(candidate.returnType())
                 && isFitting(candidate.returnType(), methodInfo.returnType(), visitedTypes);
+    }
+
+    /** Whether all required members are provided by Object, even on boxed primitives. */
+    public boolean isObjectInterface(String type) {
+        var info = getDeclaredType(type);
+        return info != null && info.isInterface() && !info.isFunction()
+                && info.getMethods().values().stream().flatMap(List::stream).anyMatch(MethodInfo::isObjectMethod)
+                && getMembers(type).values().stream().allMatch(Member::isOptional);
     }
 
     /**

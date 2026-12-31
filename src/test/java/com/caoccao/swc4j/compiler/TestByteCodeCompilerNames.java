@@ -447,6 +447,34 @@ public class TestByteCodeCompilerNames extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNamespacesAndFunctionsShadowingJavaNames(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace Number {
+                  export const max: int = 5;
+                  export function clamp(value: int): int {
+                    return value > max ? max : value;
+                  }
+                }
+                function f() {
+                  return [Number.clamp(9), Number.clamp(2)];
+                }""")).isEqualTo(java.util.List.of(5, 2));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function equals(value: int): boolean {
+                  return value === 1;
+                }
+                function f() {
+                  return [1, 2].map(equals);
+                }""")).isEqualTo(java.util.List.of(true, false));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace JSON { export function say(value: String) { return value; } }
+                function f() { return JSON.say("Joe"); }""")).isEqualTo("Joe");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace Array { export function pick() { return "ok"; } }
+                function f() { return Array.pick(); }""")).isEqualTo("ok");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNestedJavaClasses(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 import {Map} from 'java.util';

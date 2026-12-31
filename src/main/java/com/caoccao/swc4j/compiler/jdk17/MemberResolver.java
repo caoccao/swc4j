@@ -18,6 +18,8 @@ package com.caoccao.swc4j.compiler.jdk17;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
 import com.caoccao.swc4j.ast.enums.Swc4jAstTsKeywordTypeKind;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstSuperPropExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsKeywordType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
@@ -410,11 +412,40 @@ public final class MemberResolver {
     public ResolvedMethod findMethod(
             ISwc4jAst ast, String owner, String name, List<Argument> args, String receiverType)
             throws Swc4jByteCodeCompilerException {
-        ResolvedMethod method = select(ast, getMethods(owner, name), name, args, receiverType);
+        return findMethod(ast, getMethods(owner, name), name, args, receiverType);
+    }
+
+    /** Resolve calls and references against their candidate set, retaining declared overload checks. */
+    ResolvedMethod findMethod(ISwc4jAst ast, List<ResolvedMethod> methods, String name, List<Argument> args, String receiverType)
+            throws Swc4jByteCodeCompilerException {
+        ResolvedMethod method = select(ast, methods, name, args, receiverType);
+        if (method != null && method.methodInfo().isAbstract() && ast instanceof Swc4jAstCallExpr call
+                && call.getCallee() instanceof Swc4jAstSuperPropExpr) {
+            var implementation = select(ast, methods.stream().filter(candidate -> !candidate.methodInfo().isAbstract()).toList(),
+                    name, args, receiverType);
+            if (implementation != null) {
+                method = implementation;
+            }
+        }
         if (method == null) {
             return null;
         }
         JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
+        if (typeInfo != null && typeInfo.isInterface()) {
+            // An interface has no implementation signature. Dispatch to the actual descriptor of
+            // the matching declaration, including overloads whose erased parameters coincide.
+            String params = method.methodInfo().getParameterDescriptor();
+            var signatures = typeInfo.getMethodOverloads(name).stream()
+                    .filter(signature -> signature.getParameterDescriptor().equals(params)).toList();
+            if (signatures.size() > 1) {
+                for (MethodInfo signature : signatures) {
+                    if (matchArguments(null, signature, args) != ArgumentMatch.NONE) {
+                        return new ResolvedMethod(method.owner(), signature, true);
+                    }
+                }
+                throw getException(ast, "No overload of " + name + " accepts these arguments");
+            }
+        }
         var declarations = typeInfo == null ? null : typeInfo.getDeclaredOverloads().get(name);
         if (declarations == null) {
             return method;
@@ -448,14 +479,22 @@ public final class MemberResolver {
                     continue;
                 }
                 hasDeclarations = true;
-                if (getPhase(signature, args) != PHASE_NONE && acceptsArguments(declaration.getKey(), signature, args)) {
-                    if (selected != null) {
-                        return method;
-                    }
+                if (getPhase(signature, args) == PHASE_NONE) {
+                    continue;
+                }
+                ArgumentMatch match = matchArguments(declaration.getKey(), signature, args);
+                if (match == ArgumentMatch.NONE) {
+                    continue;
+                }
+                dynamic |= match == ArgumentMatch.DYNAMIC;
+                if (dynamic && selected != null) {
+                    return method;
+                }
+                if (selected == null || match == ArgumentMatch.EXACT) {
                     selected = new ResolvedMethod(method.owner(), method.methodInfo(), method.isInterface(), signature);
-                    if (!dynamic) {
-                        return selected;
-                    }
+                }
+                if (!dynamic && match == ArgumentMatch.EXACT) {
+                    return selected;
                 }
             }
         }
@@ -468,11 +507,36 @@ public final class MemberResolver {
         return method;
     }
 
+    /** Prefer a declaration that has the same optional members and record keys, and
+     * avoid unboxing a possibly null argument when a boxed overload is available. */
+    private boolean needsFallback(Argument arg, GenericTypeInfo.ElementType parameter)
+            throws Swc4jByteCodeCompilerException {
+        if (arg.isNull() || Argument.TYPE_FUNCTION.equals(arg.type())) {
+            return false;
+        }
+        if (TypeConversionUtils.isPrimitiveType(parameter.type()) && !TypeConversionUtils.isPrimitiveType(arg.type())
+                && TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(arg.type()))) {
+            return true;
+        }
+        var optional = compiler.getTypeResolver().getOptionalMembers(parameter);
+        if (optional.isEmpty() && !parameter.isKind(GenericTypeInfo.Kind.RECORD)) {
+            return false;
+        }
+        var actual = compiler.getTypeResolver().inferElementType(arg.expr());
+        return actual.isKind(GenericTypeInfo.Kind.RECORD) && parameter.isKind(GenericTypeInfo.Kind.RECORD)
+                && !Objects.equals(actual.genericTypeInfo().getKeyType(), parameter.genericTypeInfo().getKeyType())
+                || !optional.isEmpty() && !compiler.getTypeResolver().getMemberTypes(actual, true).keySet().containsAll(optional);
+    }
+
     /** Unknown nested values can leave several erased overloads applicable. */
     private boolean hasUnknownArgument(GenericTypeInfo.ElementType type, Set<Object> seen) {
         var info = type.genericTypeInfo();
         if (ArithmeticUtils.isUnknown(compiler, type) || info != null && (info.getVariable() != null || info.isNullable())) {
             return true;
+        }
+        if (ValueConversionUtils.isRecordSource(compiler, type.type())) {
+            return seen.add(type.type()) && compiler.getTypeResolver().getMemberTypes(type, true).values().stream()
+                    .anyMatch(member -> hasUnknownArgument(member, seen));
         }
         if (info == null || !seen.add(info.getTraversalKey())) {
             return false;
@@ -480,12 +544,20 @@ public final class MemberResolver {
         if (info.getMembers() != null) {
             return info.getMembers().values().stream().anyMatch(member -> hasUnknownArgument(member, seen));
         }
+        if (type.isKind(GenericTypeInfo.Kind.FUNCTION)) {
+            return hasUnknownArgument(info.getReturnType(), seen);
+        }
         return (info.isArray() || info.isRecord() || type.isKind(GenericTypeInfo.Kind.CLASS))
                 && info.getElementTypes().stream().anyMatch(element -> hasUnknownArgument(element, seen));
     }
 
-    private boolean acceptsArguments(Swc4jAstFunction declaration, MethodInfo signature, List<Argument> args)
+    private enum ArgumentMatch {
+        NONE, FALLBACK, EXACT, DYNAMIC
+    }
+
+    private ArgumentMatch matchArguments(Swc4jAstFunction declaration, MethodInfo signature, List<Argument> args)
             throws Swc4jByteCodeCompilerException {
+        ArgumentMatch match = ArgumentMatch.EXACT;
         List<String> types = ScoreUtils.parseParameterDescriptors(signature.descriptor());
         for (int i = 0; i < args.size() && (i < types.size() || signature.isVarArgs()); i++) {
             int index = Math.min(i, types.size() - 1);
@@ -497,49 +569,69 @@ public final class MemberResolver {
             if (signature.isVarArgs() && i >= types.size() - 1) {
                 if (info != null && info.getElementType() != null
                         && !LiteralTypeUtils.isFitting(compiler, arg.expr(), info.getElementType())) {
-                    return false;
+                    return ArgumentMatch.NONE;
                 }
                 continue;
             }
             // The JVM descriptor alone cannot distinguish null, object and any.
-            var annotation = compiler.getTypeResolver().getTypeAnn(declaration.getParams().get(i).getPat());
-            if (arg.isNull() && !compiler.getTypeResolver().acceptsNullish(
+            var annotation = compiler.getTypeResolver().getTypeAnn(declaration == null ? null : declaration.getParams().get(i).getPat());
+            if (declaration != null && arg.isNull() && !compiler.getTypeResolver().acceptsNullish(
                     annotation, Argument.TYPE_UNDEFINED.equals(arg.type()))
                     && (info == null || !info.isNullable())) {
-                return false;
+                return ArgumentMatch.NONE;
             }
             if (annotation.isPresent() && annotation.get().getTypeAnn() instanceof Swc4jAstTsKeywordType keyword
                     && keyword.getKind() == Swc4jAstTsKeywordTypeKind.TsObjectKeyword
                     && (ConstantJavaType.LJAVA_LANG_STRING.equals(arg.type())
                     || ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(arg.type())
                     || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(arg.type())))) {
-                return false;
+                return ArgumentMatch.NONE;
+            }
+            var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
+            if (match == ArgumentMatch.EXACT && needsFallback(arg, parameter)) {
+                match = ArgumentMatch.FALLBACK;
             }
             if (info == null) {
                 if (!arg.isNull() && !Argument.TYPE_FUNCTION.equals(arg.type())) {
                     var actual = compiler.getTypeResolver().inferElementType(arg.expr());
-                    if (actual.isKind(GenericTypeInfo.Kind.UNION) && !LiteralTypeUtils.isFittingType(
-                            compiler, actual, new GenericTypeInfo.ElementType(types.get(i), null))) {
-                        return false;
+                    if ((actual.isKind(GenericTypeInfo.Kind.UNION) || actual.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                            || actual.genericTypeInfo() != null && (actual.genericTypeInfo().getMembers() != null
+                            || actual.genericTypeInfo().isRecord()))
+                            && !LiteralTypeUtils.isFittingType(compiler, actual, parameter)) {
+                        return ArgumentMatch.NONE;
                     }
                 }
                 continue;
             }
-            var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
             if (info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
-                var result = compiler.getArrowExpressionProcessor().inferReturnType(arg.expr(), parameter);
+                if (!Argument.TYPE_FUNCTION.equals(arg.type()) && !arg.isNull()) {
+                    var actual = compiler.getTypeResolver().inferElementType(arg.expr());
+                    if (actual.genericTypeInfo() != null && actual.genericTypeInfo().getMembers() != null) {
+                        return ArgumentMatch.NONE;
+                    }
+                }
+                GenericTypeInfo.ElementType result;
+                try {
+                    result = compiler.getArrowExpressionProcessor().inferReturnType(arg.expr(), parameter);
+                } catch (Swc4jByteCodeCompilerException mismatch) {
+                    // A callback annotation or its body may only fit a later contextual signature.
+                    return ArgumentMatch.NONE;
+                }
+                if (result != null && hasUnknownArgument(result, new HashSet<>())) {
+                    match = ArgumentMatch.DYNAMIC;
+                }
                 if (result != null && !ConstantJavaType.ABBR_VOID.equals(info.getReturnType().type())
                         && !LiteralTypeUtils.isFittingType(compiler, result, info.getReturnType())) {
-                    return false;
+                    return ArgumentMatch.NONE;
                 }
                 continue;
             }
             if (parameter.equals(GenericTypeInfo.ElementType.NULL_RESULT) ? !arg.isNull()
                     : !LiteralTypeUtils.isFitting(compiler, arg.expr(), parameter)) {
-                return false;
+                return ArgumentMatch.NONE;
             }
         }
-        return true;
+        return match;
     }
 
     private ResolvedProperty findProperty(String owner, String name, Set<String> visited) {
@@ -978,10 +1070,17 @@ public final class MemberResolver {
      * an object with the members of an interface.
      */
     private boolean isFitting(Argument arg, String paramType) throws Swc4jByteCodeCompilerException {
+        if (ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(paramType)
+                && ValueConversionUtils.isRecordSource(compiler, arg.type())) {
+            return true;
+        }
         if (ValueConversionUtils.isArrayConversion(compiler, arg.type(), paramType)) {
             return true;
         }
         InterfaceAdapterResolver interfaceAdapterResolver = compiler.getInterfaceAdapterResolver();
+        if (interfaceAdapterResolver.isObjectInterface(paramType)) {
+            return true;
+        }
         if (TypeConversionUtils.isPrimitiveType(arg.type())
                 || !interfaceAdapterResolver.isAdaptable(arg.type(), paramType)) {
             return false;

@@ -243,8 +243,14 @@ public final class ScopedFunctionalInterfaceRegistry {
      */
     public void register(String interfaceInternalName, String methodName,
                          List<String> paramTypes, String returnType, boolean isVarArgs) {
+        register(interfaceInternalName, methodName, paramTypes, returnType, isVarArgs, paramTypes.size());
+    }
+
+    /** Register a generated function type with its minimum arity before JVM erasure. */
+    public void register(String interfaceInternalName, String methodName, List<String> paramTypes,
+                         String returnType, boolean isVarArgs, int required) {
         scopeStack.peek().put(interfaceInternalName, new SamMethodInfo(methodName, List.copyOf(paramTypes), returnType,
-                "(" + String.join("", paramTypes) + ")" + returnType, isVarArgs));
+                "(" + String.join("", paramTypes) + ")" + returnType, isVarArgs, required));
     }
 
     private SamMethodInfo resolveSamMethodInfo(String interfaceInternalName) {
@@ -300,9 +306,15 @@ public final class ScopedFunctionalInterfaceRegistry {
      * @param returnType       return type descriptor
      * @param methodDescriptor full method descriptor
      * @param isVarArgs        true if the last parameter is a rest parameter
+     * @param required         the required parameter count
      */
     public record SamMethodInfo(String methodName, List<String> paramTypes, String returnType,
-                                String methodDescriptor, boolean isVarArgs) {
+                                String methodDescriptor, boolean isVarArgs, int required) {
+        /** A regular Java SAM has no optional fixed parameters. */
+        public SamMethodInfo(String methodName, List<String> paramTypes, String returnType,
+                             String methodDescriptor, boolean isVarArgs) {
+            this(methodName, paramTypes, returnType, methodDescriptor, isVarArgs, paramTypes.size());
+        }
     }
 
 }

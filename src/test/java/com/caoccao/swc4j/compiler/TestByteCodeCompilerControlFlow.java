@@ -645,6 +645,40 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testConstantObjectLabelsInDeclarationScope(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const LIMIT = 10;
+                const LEVELS = { high: LIMIT } as const;
+                function check(value: int): String {
+                  const LIMIT = 99;
+                  switch (value) {
+                    case LEVELS.high:
+                      return "high";
+                    default:
+                      return "other " + LIMIT;
+                  }
+                }
+                function f() {
+                  return [check(10), check(99)];
+                }""")).isEqualTo(java.util.List.of("high", "other 99"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const PREFIX = "user";
+                const KEYS = { name: `${PREFIX}.name` } as const;
+                function read(key: String, PREFIX: String): String {
+                  switch (key) {
+                    case KEYS.name:
+                      return "found";
+                    default:
+                      return PREFIX;
+                  }
+                }
+                function f() {
+                  return [read("user.name", "x"), read("x.name", "x")];
+                }""")).isEqualTo(java.util.List.of("found", "x"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCopiesOfFinallyBlocks(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): Object {
@@ -816,6 +850,21 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return [n(E.A), n(E.B), n(E.C)]
                 }""")).hasToString("[a, b, c]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFloatRoundingInConstantLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const START: float = 16777217;
+                function f() {
+                  switch (START | 0) {
+                    case START | 0:
+                      return "same";
+                    default:
+                      return "different";
+                  }
+                }""")).isEqualTo("same");
     }
 
     @ParameterizedTest

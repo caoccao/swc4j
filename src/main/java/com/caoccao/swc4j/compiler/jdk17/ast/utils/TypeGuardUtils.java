@@ -508,7 +508,8 @@ public final class TypeGuardUtils {
             if (key != null && object.isKind(GenericTypeInfo.Kind.OBJECT)
                     && (object.genericTypeInfo().getOptionalMembers().contains(key)
                     || !object.genericTypeInfo().hasDeclaredMembers() && !object.genericTypeInfo().getMembers().containsKey(key))) {
-                var updated = withMember(object, key, compiler.getTypeResolver().inferElementType(assignment.getRight()));
+                var updated = withMember(object, key, object.genericTypeInfo().getMembers().containsKey(key)
+                        ? null : compiler.getTypeResolver().inferElementType(assignment.getRight()));
                 enter(compiler, types -> add(compiler, id, updated, types), path -> false);
                 return true;
             }
@@ -1154,7 +1155,8 @@ public final class TypeGuardUtils {
         var known = members;
         if (!type.isKind(GenericTypeInfo.Kind.UNION) && !required.isEmpty() && required.entrySet().stream().allMatch(entry -> {
             var actual = known.get(entry.getKey());
-            return actual != null && actual.getBoxedType().equals(entry.getValue().getBoxedType())
+            return actual != null && !resolver.getOptionalMembers(type).contains(entry.getKey())
+                    && actual.getBoxedType().equals(entry.getValue().getBoxedType())
                     && Objects.equals(actual.genericTypeInfo(), entry.getValue().genericTypeInfo());
         })) {
             return type;
@@ -1181,7 +1183,9 @@ public final class TypeGuardUtils {
                     unionType -> !ClassHierarchyUtils.isAssignable(compiler, unionType.getBoxedType(), targetDescriptor));
         }
         if (targetType.isKind(GenericTypeInfo.Kind.INTERSECTION) || targetType.isKind(GenericTypeInfo.Kind.OBJECT)
-                || !isUnion && compiler.getObjectLiteralProcessor().isInstanceType(targetDescriptor)) {
+                || compiler.getObjectLiteralProcessor().isInstanceType(targetDescriptor) && (!isUnion
+                || type.genericTypeInfo().getElementTypes().stream().noneMatch(part ->
+                ClassHierarchyUtils.isAssignable(compiler, part.getBoxedType(), targetDescriptor)))) {
             return narrowObject(compiler, type, targetType);
         }
         if (ClassHierarchyUtils.isAssignable(compiler, type.type(), targetDescriptor)) {

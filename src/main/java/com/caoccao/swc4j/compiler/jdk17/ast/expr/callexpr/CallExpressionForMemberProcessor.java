@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.expr.callexpr;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstPrivateName;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstAssignExpr;
@@ -571,6 +572,20 @@ public final class CallExpressionForMemberProcessor {
                 || ConstantJavaType.ABBR_VOID.equals(receiverType)) {
             throw getException(memberExpr, "Method '" + memberName + "' cannot be called on type "
                     + (receiverType == null ? "null" : TypeConversionUtils.descriptorToTypeName(receiverType)));
+        }
+        // Source properties take precedence over methods inherited from Object or the backing map.
+        var info = receiver.genericTypeInfo();
+        String declaredOwner = TypeConversionUtils.isObjectDescriptor(receiverType)
+                ? TypeConversionUtils.descriptorToInternalName(receiverType) : null;
+        var declared = declaredOwner == null ? null : compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(declaredOwner);
+        if (info != null && (info.getMembers() != null && info.getMembers().containsKey(memberName)
+                || info.isRecord() && memberExpr.getProp() instanceof Swc4jAstComputedPropName)
+                || declared != null && declared.isDeclaredInTypeScript() && (memberResolver.findProperty(declaredOwner, memberName) != null
+                || memberResolver.findField(declaredOwner, memberName) != null)) {
+            ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr, receiver));
+            if (location != null && !location.isOptionalMethod()) {
+                return MemberCall.ofLocation(receiver, name, location);
+            }
         }
         BaseApiCallProcessor apiProcessor = getApiProcessor(receiverType);
         MemberCall apiCall = new MemberCall(receiverType,

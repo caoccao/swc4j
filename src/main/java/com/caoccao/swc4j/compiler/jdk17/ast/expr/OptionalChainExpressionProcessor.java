@@ -138,6 +138,11 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
         var location = memberExpr == null ? null : ValueLocation.of(compiler, memberExpr);
         boolean optionalMethod = location != null && location.isOptionalMethod();
         boolean isMethod = memberExpr != null && (optionalMethod || !isFunctionField(memberExpr));
+        if (!isMethod && memberExpr != null && args.isEmpty() && !optChainExpr.isOptional()
+                && "toString".equals(compiler.getTypeResolver().extractMemberExprPropName(memberExpr))) {
+            // value?.toString() may use the inherited conversion even without a function property.
+            isMethod = true;
+        }
         if (!isMethod && memberExpr != null && memberExpr.getProp() instanceof Swc4jAstComputedPropName
                 && compiler.getTypeResolver().extractMemberExprPropName(memberExpr) != null) {
             // A bracket lookup can also yield a bound function. Only a declared overload needs

@@ -1735,6 +1735,33 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDeletionOfNamedInterfaceProperties(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Settings {
+                  size: int;
+                  depth?: int;
+                }
+                function f() {
+                  const settings: Settings = { size: 1, depth: 2 };
+                  delete settings.depth;
+                  return ["depth" in settings, JSON.stringify(settings)];
+                }""",
+                "The members of settings cannot be deleted");
+        assertNotCompilable(jdkVersion, """
+                interface Settings {
+                  size: int;
+                  depth?: int;
+                }
+                function f() {
+                  const settings: Settings & Record<string, int> = { size: 1, depth: 2 };
+                  delete settings.depth;
+                  return ["depth" in settings, JSON.stringify(settings)];
+                }""",
+                "Cannot delete interface property depth");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testEnumConstants(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 enum E {
@@ -2308,6 +2335,46 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                 function f() {
                   return g(E.A, S.X) + g(E.C, S.Z) + (E.A === E.B) + [E.A].indexOf(E.B);
                 }""")).isEqualTo("bycdtrue0");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testEqualityThroughStructuralViews(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Equatable {
+                  equals(other: any): boolean;
+                }
+                class Money {
+                  constructor(readonly cents: int) {}
+                  equals(other: any): boolean {
+                    return other instanceof Money && other.cents === this.cents;
+                  }
+                }
+                function same(a: Equatable, b: Equatable): boolean {
+                  return a.equals(b);
+                }
+                function f() {
+                  return [same(new Money(1), new Money(1)), same(new Money(1), new Money(2))];
+                }""")).isEqualTo(List.of(true, false));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Equatable<T> {
+                  equals(other: T): boolean;
+                }
+                class Version {
+                  constructor(readonly major: int) {}
+                  equals(other: Version): boolean {
+                    return other.major === this.major;
+                  }
+                }
+                function has<T extends Equatable<T>>(list: Array<T>, item: T): boolean {
+                  return list.some((entry) => entry.equals(item));
+                }
+                function f() {
+                  return [
+                    has([new Version(1), new Version(2)], new Version(2)),
+                    has([new Version(1)], new Version(3)),
+                  ];
+                }""")).isEqualTo(List.of(true, false));
     }
 
     @ParameterizedTest
@@ -3345,6 +3412,28 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                 export function f(): Object {
                   return [longest("abc", "de").toUpperCase(), longest([1, 2], [3])[0], longest({length: 5, k: "q"}, {length: 3, k: "z"}).k]
                 }""")).hasToString("[ABC, 1, q]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLiteralOverloadsOfInterfaceMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Row {
+                  get(key: "id"): int;
+                  get(key: "name"): String;
+                }
+                class Data implements Row {
+                  get(key: "id"): int;
+                  get(key: "name"): String;
+                  get(key: String): any {
+                    return key === "id" ? 1 : "n";
+                  }
+                }
+                function f() {
+                  const data = new Data();
+                  const row: Row = data;
+                  return [data.get("name").toUpperCase(), row.get("id") + 1, row.get("name").toUpperCase()];
+                }""")).isEqualTo(List.of("N", 2, "N"));
     }
 
     @ParameterizedTest
@@ -4738,6 +4827,36 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOverlappingPropertiesInIntersections(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Input {
+                  value: String | int;
+                }
+                interface Checked {
+                  value: int;
+                }
+                function next(input: Input & Checked): int {
+                  return input.value + 1;
+                }
+                function f() {
+                  return next({ value: 1 });
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Input {
+                  id: String | int;
+                  name: String;
+                }
+                interface Known {
+                  id: int;
+                }
+                function f() {
+                  const list: Array<Input & Known> = [{ id: 4, name: "a" }];
+                  return list.map((item) => item.id + item.name.length).join();
+                }""")).isEqualTo("5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOverloadedMethodSpreads(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface P {
@@ -6113,6 +6232,31 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   }
                   return 0
                 }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTextConversionThroughStructuralViews(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Text = { toString(): String };
+                function show(value: Text | null): String {
+                  return value?.toString() ?? "none";
+                }
+                function f() {
+                  const list = [1, 2];
+                  const box = { size: 1 };
+                  return [show(null), show(list), show(box)];
+                }""")).isEqualTo(List.of("none", "1,2", "[object Object]"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Text {
+                  toString(): String;
+                }
+                function show(value: Text): String {
+                  return value.toString();
+                }
+                function f() {
+                  return [show(5), show("a")];
+                }""")).isEqualTo(List.of("5", "a"));
     }
 
     @ParameterizedTest

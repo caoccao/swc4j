@@ -84,7 +84,7 @@ public final class ForwardingUtils {
             }
         }
         int fixedCount = getFixedCount(compiler, paramTypes, target);
-        if (fixedCount > paramTypes.size()) {
+        if (fixedCount > paramTypes.size() && !target.isStatic()) {
             // A shorter overload can omit trailing defaulted parameters of a function field.
             code.dup();
             CodeGeneratorUtils.loadInt(code, classWriter, paramTypes.size());
@@ -109,7 +109,7 @@ public final class ForwardingUtils {
             code.astore(omissionSlot);
         }
         boolean isMasked = target.hasMaskedOverload() && IntStream.range(0, fixedCount).anyMatch(
-                i -> isUndefinedPossible(paramTypes.get(i), target, i)
+                i -> i >= paramTypes.size() || isUndefinedPossible(paramTypes.get(i), target, i)
                         || isOmissionPossible && isNullableDefault(paramTypes.get(i), target, i));
         int[] maskSlots = new int[isMasked ? DefaultMaskUtils.getMaskCount(targetTypes.size()) : 0];
         for (int i = 0; i < maskSlots.length; i++) {
@@ -119,6 +119,13 @@ public final class ForwardingUtils {
         }
         for (int i = 0; i < fixedCount; i++) {
             List<Integer> endBranches = List.of();
+            if (i >= paramTypes.size()) {
+                CodeGeneratorUtils.loadDefaultValue(code, targetTypes.get(i));
+                if (target.signature().defaultParameters().contains(i)) {
+                    CallUtils.generateMaskBit(code, classWriter, maskSlots, i);
+                }
+                continue;
+            }
             boolean isNullable = isOmissionPossible && isNullableDefault(paramTypes.get(i), target, i);
             if (isNullable || isUndefinedPossible(paramTypes.get(i), target, i)) {
                 code.aload(slots[i]);

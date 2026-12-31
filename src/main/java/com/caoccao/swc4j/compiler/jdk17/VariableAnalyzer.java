@@ -21,6 +21,7 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstFunctionBody;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstParam;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstForHead;
@@ -654,6 +655,12 @@ public final class VariableAnalyzer {
      */
     public List<GenericTypeInfo.ElementType> inferParameterTypes(List<ISwc4jAstPat> pats)
             throws Swc4jByteCodeCompilerException {
+        return inferParameterTypes(pats, (index, type) -> type);
+    }
+
+    /** Resolve each parameter in the scope of its predecessors, including their contextual types. */
+    public List<GenericTypeInfo.ElementType> inferParameterTypes(List<ISwc4jAstPat> pats, ParameterContext contextual)
+            throws Swc4jByteCodeCompilerException {
         TypeResolver resolver = compiler.getTypeResolver();
         List<GenericTypeInfo.ElementType> types = new ArrayList<>();
         boolean hasDefaults = pats.stream().anyMatch(pat -> pat instanceof Swc4jAstAssignPat
@@ -668,7 +675,10 @@ public final class VariableAnalyzer {
         }
         try {
             for (ISwc4jAstPat pat : pats) {
-                GenericTypeInfo.ElementType type = resolver.extractParameterElementType(pat);
+                if (hasParameterQuery(pat)) {
+                    compiler.getMemory().getDefaultTypes().remove(pat);
+                }
+                GenericTypeInfo.ElementType type = contextual.resolve(types.size(), inferParameterType(pats, types.size()));
                 types.add(type);
                 if (hasParameterQuery(pat)) {
                     compiler.getMemory().getDefaultTypes().put(pat, type);
@@ -684,6 +694,45 @@ public final class VariableAnalyzer {
             }
         }
         return types;
+    }
+
+    /** Allow an unannotated function default to infer its result from later captured parameters.
+     * Eager defaults still see only the parameters already initialized. */
+    private GenericTypeInfo.ElementType inferParameterType(List<ISwc4jAstPat> pats, int index)
+            throws Swc4jByteCodeCompilerException {
+        var resolver = compiler.getTypeResolver();
+        var pat = pats.get(index);
+        if (pat instanceof Swc4jAstAssignPat assign && resolver.getTypeAnn(assign.getLeft()).isEmpty()
+                && !compiler.getMemory().getDefaultTypes().containsKey(pat)) {
+            var expr = AstUtils.stripParentheses(assign.getRight());
+            var captured = expr instanceof Swc4jAstArrowExpr arrow
+                    ? BindingAnalyzer.findFreeNames(arrow.getParams(), arrow.getBody())
+                    : expr instanceof Swc4jAstFnExpr fn ? BindingAnalyzer.findFreeNames(
+                    fn.getFunction().getParams(), fn.getFunction().getBody().orElse(null)) : Set.<String>of();
+            if (!captured.isEmpty()) {
+                var locals = getLocalVariableTable();
+                locals.enterScope();
+                try {
+                    for (int i = index + 1; i < pats.size(); i++) {
+                        var later = pats.get(i);
+                        if (getParameterPattern(later) instanceof Swc4jAstBindingIdent id && captured.contains(id.getId().getSym())) {
+                            var type = inferParameterType(pats, i);
+                            analyzeParameter(later, type, locals.allocateTemporary(type.type()));
+                        }
+                    }
+                    return resolver.extractParameterElementType(pat);
+                } finally {
+                    locals.exitScope();
+                }
+            }
+        }
+        return resolver.extractParameterElementType(pat);
+    }
+
+    /** Applies a callback signature before the next parameter's type queries are resolved. */
+    @FunctionalInterface
+    public interface ParameterContext {
+        GenericTypeInfo.ElementType resolve(int index, GenericTypeInfo.ElementType type) throws Swc4jByteCodeCompilerException;
     }
 
     private boolean hasParameterQuery(ISwc4jAstPat pat) {

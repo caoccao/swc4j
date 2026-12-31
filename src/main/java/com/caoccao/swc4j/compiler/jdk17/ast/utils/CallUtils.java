@@ -1106,7 +1106,7 @@ public final class CallUtils {
                 var actual = compiler.getTypeResolver().getMemberTypes(type, true);
                 expected.forEach((name, member) -> {
                     if (actual.containsKey(name)) {
-                        unify(compiler, typeParams, member, actual.get(name), result, false, visited);
+                        unify(compiler, typeParams, member, actual.get(name), result, false, new HashSet<>(visited));
                     }
                 });
                 return;

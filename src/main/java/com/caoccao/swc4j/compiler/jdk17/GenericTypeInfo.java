@@ -35,6 +35,7 @@ public final class GenericTypeInfo {
      * The information of the type never, whose expressions do not end normally.
      */
     public static final GenericTypeInfo NEVER = new GenericTypeInfo(Kind.NEVER, null, Kind.NEVER, List::of, null);
+    private static final int MAX_DECLARATION_EXPANSIONS = 4;
     private final Lazy<List<ElementType>> elementTypes;
     private final int hash;
     private final Object key;
@@ -267,31 +268,51 @@ public final class GenericTypeInfo {
     record ObjectKey(Object declaration, Map<String, ElementType> arguments) {
     }
 
-    /**
-     * Find a repeated pair of object declarations on this path. An expanding alias such as
-     * Node&lt;T[]&gt; never repeats the complete instantiated type.
-     */
-    public static boolean repeatsObjects(ElementType left, ElementType right, Set<List<ElementType>> path) {
-        if (left.genericTypeInfo() == null || !(left.genericTypeInfo().key instanceof ObjectKey a)
-                || right.genericTypeInfo() == null || !(right.genericTypeInfo().key instanceof ObjectKey b)) {
-            return false;
+    private static Object getDeclaration(ElementType type) {
+        GenericTypeInfo info = type.genericTypeInfo();
+        if (info == null) {
+            return null;
         }
-        for (var pair : path) {
-            var first = pair.get(0).genericTypeInfo();
-            var second = pair.get(1).genericTypeInfo();
-            if (first != null && first.key instanceof ObjectKey x && a.declaration() == x.declaration()
-                    && second != null && second.key instanceof ObjectKey y && b.declaration() == y.declaration()) {
+        return info.key instanceof ObjectKey object ? object.declaration()
+                : info.kind == Kind.CLASS && !info.getElementTypes().isEmpty() ? type.type() : null;
+    }
+
+    /** Explicit nesting such as {@code Box<Box<T>>} shrinks as we visit its arguments. */
+    private static boolean hasNestedArgument(ElementType outer, ElementType inner, Object declaration) {
+        GenericTypeInfo info = outer.genericTypeInfo();
+        Collection<ElementType> arguments = info.key instanceof ObjectKey object
+                ? object.arguments().values() : info.getElementTypes();
+        for (ElementType argument : arguments) {
+            if (inner.equals(argument) || declaration.equals(getDeclaration(argument)) && hasNestedArgument(argument, inner, declaration)) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Compare substitutions when two recursive shapes return to the same declarations. */
-    public static boolean sameArguments(ElementType left, ElementType right) {
-        var a = (ObjectKey) left.genericTypeInfo().key;
-        var b = (ObjectKey) right.genericTypeInfo().key;
-        return new ArrayList<>(a.arguments().values()).equals(new ArrayList<>(b.arguments().values()));
+    /**
+     * Bound expansion of recursive declarations such as Node&lt;T[]&gt; whose instantiated types never repeat.
+     * Exact pairs are handled by the caller's visited set. Allow several substitutions so nested parameters
+     * can contribute to inference before cutting off the recursive branch.
+     */
+    public static boolean repeatsObjects(ElementType left, ElementType right, Set<List<ElementType>> path) {
+        if (path.size() < MAX_DECLARATION_EXPANSIONS) {
+            return false;
+        }
+        Object a = getDeclaration(left);
+        Object b = getDeclaration(right);
+        if (a == null || b == null) {
+            return false;
+        }
+        int depth = 0;
+        for (var pair : path) {
+            if (a.equals(getDeclaration(pair.get(0))) && b.equals(getDeclaration(pair.get(1)))
+                    && !hasNestedArgument(pair.get(0), left, a) && !hasNestedArgument(pair.get(1), right, b)
+                    && ++depth == MAX_DECLARATION_EXPANSIONS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes, Set<Object> activeObjects) {
@@ -649,7 +670,8 @@ public final class GenericTypeInfo {
         if (kind == Kind.UNION) {
             List<ElementType> types = elementTypes.get();
             GenericTypeInfo typeInfo = types.isEmpty() ? null : types.get(0).genericTypeInfo();
-            return typeInfo != null && types.stream().allMatch(type -> typeInfo.equals(type.genericTypeInfo()))
+            return typeInfo != null && types.stream().allMatch(type -> typeInfo.equals(type.genericTypeInfo())
+                    && (typeInfo.kind != Kind.CLASS || type.type().equals(types.get(0).type())))
                     ? typeInfo.resolve() : this;
         }
         return this;

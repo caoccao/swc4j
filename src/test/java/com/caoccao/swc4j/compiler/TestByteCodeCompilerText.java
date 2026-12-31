@@ -27,6 +27,22 @@ import java.util.List;
  * Tests for the text of numbers, lists, objects and errors in compiled programs.
  */
 public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testComputedTemplateArrayProperties(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function tag(strings: TemplateStringsArray, ...values: Array<any>): String {
+                  return strings["length"] + ":" + values["length"];
+                }
+                function f() {
+                  return tag`a${1}b`;
+                }""")).isEqualTo("2:1");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function tag(strings: TemplateStringsArray, ...values: any[]) { return strings["raw"][1]; }
+                function f() { return tag`a${1}b`; }""")).isEqualTo("b");
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testEnumMembersInText(JdkVersion jdkVersion) throws Exception {

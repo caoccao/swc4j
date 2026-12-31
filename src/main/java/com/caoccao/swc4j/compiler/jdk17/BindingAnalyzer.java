@@ -275,8 +275,11 @@ public final class BindingAnalyzer {
 
     private void visitFunction(List<? extends ISwc4jAst> params, ISwc4jAst body, Scope parent, int depth) {
         Scope scope = new Scope(parent, depth);
-        params.forEach(param -> declare(scope, param, false, true));
-        params.forEach(param -> visitPatternValues(param, scope));
+        params.forEach(param -> declare(scope, param, false, false));
+        for (var param : params) {
+            visitPatternValues(param, scope);
+            forEachDeclaration(param, id -> scope.findBinding(id.getId().getSym()).isInitialized = true);
+        }
         List<? extends ISwc4jAst> stmts = body instanceof Swc4jAstFunctionBody functionBody ? functionBody.getStmts()
                 : body instanceof Swc4jAstBlockStmt blockStmt ? blockStmt.getStmts() : null;
         if (stmts != null) {

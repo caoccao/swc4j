@@ -423,11 +423,27 @@ public final class MethodGenerationUtils {
                 pat -> !(pat instanceof Swc4jAstBindingIdent) || compiler.getMemory().getCompilationContext().isSharedDeclaration(pat));
     }
 
+    /** Allocate cells before an earlier default captures a later binding. Store its value only
+     * when parameter initialization reaches the declaration in source order. */
+    public static void prepareParameterHolders(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter writer,
+                                               List<ISwc4jAstPat> pats) {
+        var context = compiler.getMemory().getCompilationContext();
+        for (var pat : pats) {
+            if (VariableAnalyzer.getParameterPattern(pat) instanceof Swc4jAstBindingIdent id && context.isEarlyDeclaration(id)) {
+                var local = context.getLocalVariableTable().getVariable(id.getId().getSym());
+                code.iconst(1);
+                CodeGeneratorUtils.newArray(code, writer, local.type());
+                code.astore(local.holderIndex());
+            }
+        }
+    }
+
     /** Bind each parameter once, in source order, before evaluating the next initializer. */
     public static void initializeParameters(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter writer,
                                             List<ISwc4jAstPat> pats, List<GenericTypeInfo.ElementType> types,
                                             int[] slots, int[] masks, boolean overridable)
             throws Swc4jByteCodeCompilerException {
+        prepareParameterHolders(compiler, code, writer, pats);
         for (int i = 0; i < slots.length; i++) {
             var pat = pats.get(i);
             var type = types.get(i);
@@ -692,7 +708,10 @@ public final class MethodGenerationUtils {
                 ValueConversionUtils.convert(compiler, code, classWriter, pat, type.type(), localVariable.type());
                 code.astore(slot);
             }
-            if (localVariable.needsHolder()) {
+            if (compiler.getMemory().getCompilationContext().isEarlyDeclaration(bindingIdent)) {
+                CodeGeneratorUtils.loadParameter(code, slot, localVariable.type());
+                VariableUtils.storeInHolder(compiler, code, classWriter, bindingIdent, localVariable.name(), localVariable.type());
+            } else if (localVariable.needsHolder()) {
                 VariableUtils.wrapInHolder(code, classWriter, localVariable);
             }
         } else {

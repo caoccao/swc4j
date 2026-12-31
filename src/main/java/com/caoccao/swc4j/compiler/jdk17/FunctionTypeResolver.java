@@ -34,6 +34,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ForwardingUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.MethodGenerationUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.JavaType;
@@ -236,12 +237,15 @@ public final class FunctionTypeResolver {
         for (int count = samInfo.paramTypes().size(); count >= 0; count--) {
             List<String> paramTypes = samInfo.paramTypes().subList(0, count);
             MemberResolver.ResolvedMethod method = compiler.getMemberResolver().findMethod(
-                    reference.expr(), reference.owner(), reference.name(),
+                    reference.expr(), reference.methods(), reference.name(),
                     paramTypes.stream().map(Argument::ofType).toList(), null);
             if (method != null && method.methodInfo().isStatic()
                     && (count == samInfo.paramTypes().size() || !method.methodInfo().isDefaultOverload())
                     && ForwardingUtils.isForwardable(compiler, paramTypes, samInfo.returnType(), method.methodInfo())) {
-                return method;
+                var full = CallUtils.getFullMethod(compiler, method);
+                return full.methodInfo().hasMaskedOverload() && !full.methodInfo().isVarArgs()
+                        && full.methodInfo().signature().defaultParameters().stream().anyMatch(i ->
+                        i < paramTypes.size() && !TypeConversionUtils.isPrimitiveType(paramTypes.get(i))) ? full : method;
             }
         }
         return null;
@@ -495,6 +499,10 @@ public final class FunctionTypeResolver {
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public GenericTypeInfo.ElementType getFunctionType(MethodInfo methodInfo) throws Swc4jByteCodeCompilerException {
+        return getFunctionType(methodInfo, -1);
+    }
+
+    private GenericTypeInfo.ElementType getFunctionType(MethodInfo methodInfo, int required) throws Swc4jByteCodeCompilerException {
         List<String> types = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         List<GenericTypeInfo.ElementType> paramTypes = new ArrayList<>();
         for (int i = 0; i < types.size(); i++) {
@@ -502,8 +510,8 @@ public final class FunctionTypeResolver {
                     types.get(i), methodInfo.signature().getParameterTypeInfo(i)));
         }
         return new GenericTypeInfo.ElementType(
-                getInterfaceDescriptor(types, methodInfo.returnType(), methodInfo.isVarArgs()),
-                GenericTypeInfo.ofFunction(paramTypes, methodInfo.getReturnElementType()));
+                getInterfaceDescriptor(types, methodInfo.returnType(), methodInfo.isVarArgs(), required),
+                GenericTypeInfo.ofFunction(paramTypes, methodInfo.getReturnElementType()).withRequiredParameterCount(required));
     }
 
     /**
@@ -553,15 +561,22 @@ public final class FunctionTypeResolver {
      */
     public String getInterfaceDescriptor(List<String> paramTypes, String returnType, boolean isVarArgs)
             throws Swc4jByteCodeCompilerException {
+        return getInterfaceDescriptor(paramTypes, returnType, isVarArgs, paramTypes.size());
+    }
+
+    /** Keep optional and required parameters distinct even when their JVM descriptors coincide. */
+    public String getInterfaceDescriptor(List<String> paramTypes, String returnType, boolean isVarArgs, int required)
+            throws Swc4jByteCodeCompilerException {
+        boolean optional = required >= 0 && required < paramTypes.size() - (isVarArgs ? 1 : 0);
         var registry = compiler.getMemory().getScopedFunctionalInterfaceRegistry();
         String methodDescriptor = "(" + String.join("", paramTypes) + ")" + returnType;
         String javaInterface = getJavaInterface(paramTypes, returnType);
-        if (javaInterface != null
+        if (!optional && javaInterface != null
                 && registry.getSamMethodInfo(javaInterface).methodDescriptor().equals(methodDescriptor)) {
             return "L" + javaInterface + ";";
         }
         var interfaceNames = compiler.getMemory().getFunctionInterfaceNames();
-        String key = methodDescriptor + (isVarArgs ? "..." : "");
+        String key = methodDescriptor + (isVarArgs ? "..." : "") + (optional ? "?" + required : "");
         String interfaceName = interfaceNames.get(key);
         if (interfaceName == null) {
             String currentClass = compiler.getMemory().getCompilationContext().getLexicalClassInternalName();
@@ -583,7 +598,7 @@ public final class FunctionTypeResolver {
                 interfaceWriter.addInterface(javaInterface);
             }
             compiler.getMemory().getScopedJavaTypeRegistry().registerClass(interfaceName, typeInfo);
-            registry.register(interfaceName, METHOD_CALL, paramTypes, returnType, isVarArgs);
+            registry.register(interfaceName, METHOD_CALL, paramTypes, returnType, isVarArgs, optional ? required : paramTypes.size());
             if (javaInterface != null) {
                 String name = interfaceName;
                 generateMethod(interfaceWriter, null, toMethodInfo(registry.getSamMethodInfo(javaInterface)), methodInfo,
@@ -650,9 +665,8 @@ public final class FunctionTypeResolver {
             // An omitted argument has to be distinguishable from every value
             types.set(index, TypeConversionUtils.getWrapperType(types.get(index)));
         }
-        GenericTypeInfo.ElementType functionType = getFunctionType(methodInfo.withDescriptor(
-                "(" + String.join("", types) + ")" + methodInfo.returnType()));
-        return functionType.withTypeInfo(functionType.genericTypeInfo().withRequiredParameterCount(requiredCount));
+        return getFunctionType(methodInfo.withDescriptor(
+                "(" + String.join("", types) + ")" + methodInfo.returnType()), requiredCount);
     }
 
     /**
@@ -675,6 +689,10 @@ public final class FunctionTypeResolver {
             }
             throw getException(ast, "The callback parameter of type " + TypeConversionUtils.descriptorToTypeName(target)
                     + " cannot accept " + TypeConversionUtils.descriptorToTypeName(source));
+        }
+        if (parameter.isKind(GenericTypeInfo.Kind.RECORD)
+                && LiteralTypeUtils.isFittingType(compiler, value, parameter)) {
+            return;
         }
         if (source != null && ClassHierarchyUtils.isAssignable(compiler, source, ConstantJavaType.LJAVA_UTIL_MAP)
                 && adapter.isAdaptable(source, target) && adapter.findMissingMember(value.genericTypeInfo(), target) == null) {
@@ -709,7 +727,21 @@ public final class FunctionTypeResolver {
         var fromInfo = toInfo == null ? null : getSamInfo(getFunctionInterface(fromType));
         return fromInfo != null && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)
                 && (toInfo.isVarArgs() && acceptsRest(toInfo, toMethodInfo(fromInfo))
-                || ForwardingUtils.isForwardable(compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo)));
+                || ForwardingUtils.isForwardable(compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo))
+                || canOmitTrailingParameters(fromInfo, toInfo));
+    }
+
+    private boolean canOmitTrailingParameters(ScopedFunctionalInterfaceRegistry.SamMethodInfo from,
+                                              ScopedFunctionalInterfaceRegistry.SamMethodInfo to) {
+        int count = to.paramTypes().size();
+        if (from.required() < 0 || count < from.required() || count >= from.paramTypes().size() || from.isVarArgs()) {
+            return false;
+        }
+        var omitted = from.paramTypes().subList(count, from.paramTypes().size());
+        var parameters = new ArrayList<>(to.paramTypes());
+        parameters.addAll(omitted);
+        return omitted.stream().noneMatch(TypeConversionUtils::isPrimitiveType)
+                && ForwardingUtils.isForwardable(compiler, parameters, to.returnType(), toMethodInfo(from));
     }
 
     /** Test the same expanded argument sequence that the forwarding method will unpack. */

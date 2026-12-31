@@ -403,10 +403,22 @@ public final class ClassCollector {
             if (member instanceof Swc4jAstClassProp classProp) {
                 publicNames.add(getMemberName(classProp.getKey()));
             } else if (member instanceof Swc4jAstConstructor constructor) {
+                if (constructor.getBody().isEmpty()) {
+                    if (classInfo.clazz.getBody().stream().noneMatch(other ->
+                            other instanceof Swc4jAstConstructor implementation && implementation.getBody().isPresent())) {
+                        throw getException(constructor, "A constructor requires an implementation");
+                    }
+                    if (constructor.getParams().stream().anyMatch(Swc4jAstTsParamProp.class::isInstance)) {
+                        throw getException(constructor, "Only the constructor implementation can declare parameter properties");
+                    }
+                }
                 for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
                     if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
                         // Reserve the field before ordinary fields, even if its type depends on a later declaration.
                         String name = compiler.getTypeResolver().extractParameterName(pat);
+                        if (name == null) {
+                            throw getException(tsParamProp, "A parameter property requires an identifier");
+                        }
                         publicNames.add(name);
                         checkDuplicateField(tsParamProp, classInfo.typeInfo, name);
                         classInfo.typeInfo.addField(name, new FieldInfo(JvmNameUtils.encode(name), null, false,

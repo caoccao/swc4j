@@ -529,7 +529,9 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         ElementTypes interfaceTypes = ElementTypes.of(targetType);
         for (var part : interfaceTypes.types()) {
             if (!part.isKind(GenericTypeInfo.Kind.RECORD) && !(TypeConversionUtils.isObjectDescriptor(part.type())
-                    && ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(part.type())))) {
+                    && ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(part.type()))
+                    && compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(
+                    TypeConversionUtils.descriptorToInternalName(part.type())) != null)) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit,
                         "An object literal cannot be converted to " + TypeConversionUtils.descriptorToTypeName(part.type()));
             }
@@ -1082,6 +1084,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     private GenericTypeInfo.ElementType getMemberType(ISwc4jAst ast, ElementTypes interfaceTypes, String name)
             throws Swc4jByteCodeCompilerException {
         MemberResolver memberResolver = compiler.getMemberResolver();
+        List<GenericTypeInfo.ElementType> properties = new ArrayList<>();
         for (GenericTypeInfo.ElementType interfaceType : interfaceTypes.types) {
             String internalName = TypeConversionUtils.descriptorToInternalName(interfaceType.type());
             MemberResolver.ResolvedProperty property = memberResolver.findProperty(internalName, name);
@@ -1095,8 +1098,9 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 GenericTypeInfo.ElementType memberType =
                         type.substitute(memberResolver.getTypeArguments(interfaceType, property.owner()));
                 // The field has the type of the class file, and its content has the type of the type argument
-                return memberType.type().equals(type.type()) ? memberType
-                        : new GenericTypeInfo.ElementType(memberType.getBoxedType(), memberType.genericTypeInfo());
+                properties.add(memberType.type().equals(type.type()) ? memberType
+                        : new GenericTypeInfo.ElementType(memberType.getBoxedType(), memberType.genericTypeInfo()));
+                continue;
             }
             List<MemberResolver.ResolvedMethod> methods = memberResolver.getMethods(internalName, name).stream()
                     .filter(method -> method.methodInfo().isAbstract()).toList();
@@ -1125,7 +1129,12 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                         .substitute(memberResolver.getTypeArguments(interfaceType, methods.get(0).owner()));
             }
         }
-        return null;
+        if (properties.isEmpty()) {
+            return null;
+        }
+        // One backing field must satisfy every getter and setter of the intersection.
+        return properties.stream().filter(candidate -> properties.stream().allMatch(other ->
+                LiteralTypeUtils.isFittingType(compiler, candidate, other))).findFirst().orElse(properties.get(0));
     }
 
     private Swc4jByteCodeCompilerException getMismatchException(
@@ -1298,11 +1307,24 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 continue;
             }
             if (name == null) {
-                // The calculated key can replace any of the members before it
+                // A computed write does not remove any spread properties. For a finite key
+                // domain only the listed members can take the new value.
                 isRecord = false;
-                members.clear();
-                numberNames.clear();
-                optional.clear();
+                if (prop instanceof Swc4jAstKeyValueProp pair && pair.getKey() instanceof Swc4jAstComputedPropName computed) {
+                    try {
+                        var keys = typeResolver.inferElementType(computed.getExpr()).genericTypeInfo();
+                        if (keys != null && keys.getLiterals() != null) {
+                            for (Object key : keys.getLiterals()) {
+                                String property = key.toString();
+                                if (members.containsKey(property)) {
+                                    members.put(property, typeResolver.getCommonType(members.get(property), type));
+                                }
+                            }
+                        }
+                    } catch (Swc4jByteCodeCompilerException ignored) {
+                        // Key generation reports the error.
+                    }
+                }
                 continue;
             }
             isRecord &= recordTypeInfo != null && isRecordValue(recordTypeInfo, type);

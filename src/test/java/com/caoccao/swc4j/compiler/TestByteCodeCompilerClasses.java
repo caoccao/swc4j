@@ -1905,6 +1905,36 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInvalidConstructorAndIntersectionDeclarations(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class User {
+                  constructor(public id: int);
+                }
+                function f() {
+                  return 1;
+                }""",
+                "A constructor requires an implementation");
+        assertNotCompilable(jdkVersion, """
+                class User {
+                  constructor(public { id }: { id: int } = { id: 1 }) {}
+                }
+                function f() {
+                  return 1;
+                }""",
+                "A parameter property requires an identifier");
+        assertNotCompilable(jdkVersion, """
+                interface Sized {
+                  size: int;
+                }
+                function f() {
+                  const list: Sized & Array<int> = { size: 1 };
+                  return list.size;
+                }""",
+                "An object literal cannot be converted to List");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testJavaInterop(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 namespace n {
@@ -2515,6 +2545,153 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class).invoke(null, 1, 2)).isEqualTo(123L);
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class, long.class).invoke(null, 1, 2, 9L)).isEqualTo(129L);
         assertNotCompilable(jdkVersion, "export function f(x?: int, y: int): int { return y }");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverridesOfBoxedInterfaceParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Counter {
+                  next(step?: int): String;
+                }
+                class Base implements Counter {
+                  next(step: int = 1): String {
+                    return "base " + step;
+                  }
+                }
+                class Sub extends Base {
+                  next(step?: int): String {
+                    return "sub " + (step ?? 5);
+                  }
+                }
+                function f() {
+                  const sub = new Sub();
+                  const base: Base = sub;
+                  const counter: Counter = sub;
+                  return [sub.next(4), base.next(4), counter.next(4), base.next()];
+                }""")).isEqualTo(java.util.List.of("sub 4", "sub 4", "sub 4", "sub 5"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Task {
+                  abstract run(times?: int): String;
+                }
+                class Print extends Task {
+                  run(times: int = 1): String {
+                    return "print " + times;
+                  }
+                }
+                class Quiet extends Print {
+                  run(times?: int): String {
+                    return "quiet " + (times ?? 0);
+                  }
+                }
+                function f() {
+                  const tasks: Array<Print> = [new Print(), new Quiet()];
+                  return tasks.map((task) => task.run(2));
+                }""")).isEqualTo(java.util.List.of("print 2", "quiet 2"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Sink<T> {
+                  write(value: T, times?: int): String;
+                }
+                class Plain<T> implements Sink<T> {
+                  write(value: T, times: int = 3): String {
+                    return "plain";
+                  }
+                }
+                class Marked extends Plain<{ id: int }> {
+                  write(value?: { id: int }, times?: int): String {
+                    return "marked " + value!.id;
+                  }
+                }
+                function f() {
+                  return new Marked().write({ id: 3 }, 1);
+                }""")).isEqualTo("marked 3");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Counter {
+                  next(step?: int): String;
+                }
+                class Base implements Counter {
+                  next(step: int = 1): String {
+                    return "base " + step;
+                  }
+                }
+                class Sub extends Base {
+                  next(step?: int): String {
+                    return "sub, " + super.next(step);
+                  }
+                }
+                function f() {
+                  return [new Sub().next(4), new Sub().next()];
+                }""")).isEqualTo(java.util.List.of("sub, base 4", "sub, base 1"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverridesOfSharedDefaultEntries(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Options = { name: String };
+                class Base {
+                  greet({ name }: Options = { name: "?" }): String {
+                    return "base " + name;
+                  }
+                }
+                class Sub extends Base {
+                  greet(options: Options): String {
+                    return "sub " + options.name;
+                  }
+                }
+                function f() {
+                  const greeter: Base = new Sub();
+                  const list: Array<Options> = [{ name: "a" }];
+                  return [greeter.greet({ name: "a" }), greeter.greet(list[0])];
+                }""")).isEqualTo(java.util.List.of("sub a", "sub a"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Shape {
+                  scale({ by }: { by: int } = { by: 1 }): int {
+                    return by;
+                  }
+                }
+                class Square extends Shape {
+                  scale({ by }: { by: int }): int {
+                    return by * by;
+                  }
+                }
+                function resize(shape: Shape, options?: { by: int }): int {
+                  return shape.scale(options ?? { by: 7 });
+                }
+                function f() {
+                  return [resize(new Square(), { by: 3 }), resize(new Square()), resize(new Shape())];
+                }""")).isEqualTo(java.util.List.of(9, 49, 7));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Settings {
+                  size?: { width: int };
+                }
+                class Panel {
+                  draw({ width }: { width: int } = { width: 10 }): String {
+                    return "panel " + width;
+                  }
+                }
+                class Dialog extends Panel {
+                  draw(size?: { width: int }): String {
+                    return "dialog " + (size?.width ?? 0);
+                  }
+                }
+                function f() {
+                  const settings: Settings = { size: { width: 5 } };
+                  const panels: Array<Panel> = [new Panel(), new Dialog()];
+                  return panels.map((panel) => panel.draw(settings.size));
+                }""")).isEqualTo(java.util.List.of("panel 5", "dialog 5"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Base {
+                  scale(n: int = 1, next: () => int = () => ++n): int { return next(); }
+                }
+                class Square extends Base {
+                  scale(n: int, next: () => int): int { return n * n; }
+                }
+                function f() {
+                  const shape: Base = new Square();
+                  const values = [3];
+                  return shape.scale(values[0], () => 2);
+                }""")).isEqualTo(9);
     }
 
     @ParameterizedTest

@@ -62,7 +62,10 @@ public final class CastUtils {
         boolean isNumber = type != null
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type))
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(targetType));
-        if (isNumber) {
+        if (target.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+            String actual = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
+            ValueConversionUtils.convert(compiler, code, classWriter, expr, actual, targetType);
+        } else if (isNumber) {
             // The explicit cast can lose a part of the number, which no other conversion of a literal does
             type = compiler.getExpressionProcessor().generateValue(code, classWriter, expr, null);
             ValueConversionUtils.convert(compiler, code, classWriter, expr, type, targetType);

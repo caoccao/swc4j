@@ -182,7 +182,8 @@ public abstract class ValueLocation {
             return null;
         }
         JavaTypeInfo typeInfo = compiler.getTypeResolver().resolveClass(qualifiedName);
-        return typeInfo == null ? getNamespaceClass(compiler, qualifiedName) : typeInfo.getInternalName();
+        String namespace = typeInfo == null || !typeInfo.isDeclaredInTypeScript() ? getNamespaceClass(compiler, qualifiedName) : null;
+        return namespace != null || typeInfo == null ? namespace : typeInfo.getInternalName();
     }
 
     /**
@@ -416,7 +417,9 @@ public abstract class ValueLocation {
         }
         String owner = TypeConversionUtils.descriptorToInternalName(objType);
         MemberResolver memberResolver = compiler.getMemberResolver();
-        if (name != null && (keyExpr == null || !isKeyed(compiler, objType))) {
+        if (name != null && (keyExpr == null || !isKeyed(compiler, objType)
+                || (isLength || "raw".equals(name))
+                && ConstantJavaType.LCOM_CAOCCAO_SWC4J_COMPILER_JDK17_AST_UTILS_TEMPLATE_STRINGS_ARRAY.equals(objType))) {
             MemberResolver.ResolvedField field = memberResolver.findAccessibleField(ast, owner, name, objType);
             if (field != null) {
                 if (field.fieldInfo().isStatic()) {

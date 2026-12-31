@@ -125,9 +125,13 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                 isIndexed = true;
                 for (var part : elementType.genericTypeInfo().getElementTypes()) {
                     if (name != null && !part.isKind(GenericTypeInfo.Kind.RECORD)
-                            && compiler.getTypeResolver().hasMember(part, name)
-                            && !compiler.getTypeResolver().getOptionalMembers(part).contains(name)) {
-                        throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete required property " + name);
+                            && compiler.getTypeResolver().hasMember(part, name)) {
+                        if (!compiler.getTypeResolver().getOptionalMembers(part).contains(name)) {
+                            throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete required property " + name);
+                        }
+                        if (compiler.getObjectLiteralProcessor().isInstanceType(part.type())) {
+                            throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete interface property " + name);
+                        }
                     }
                 }
             }

@@ -247,6 +247,17 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                 return targetType;
             }
         }
+        if (hasTarget && AstUtils.stripParentheses(expr) instanceof Swc4jAstObjectLit && returnTypeInfo.genericTypeInfo() != null
+                && returnTypeInfo.genericTypeInfo().getKind() == GenericTypeInfo.Kind.OBJECT
+                && compiler.getObjectLiteralProcessor().isInstanceType(TypeConversionUtils.getReturnDescriptor(returnTypeInfo))) {
+            // A callback inferred a concrete object shape, but its erased result is the bound.
+            // Keep the full literal behind the interface view so inference and execution agree.
+            String target = TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
+            String actual = generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP,
+                    returnTypeInfo.genericTypeInfo());
+            ValueConversionUtils.convert(compiler, code, classWriter, expr, actual, target);
+            return target;
+        }
         if (hasTarget && generateInstance(code, classWriter, expr, returnTypeInfo)) {
             return TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         }
@@ -295,7 +306,8 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                 boolean mismatch = (required.isKind(GenericTypeInfo.Kind.CLASS) && !required.genericTypeInfo().getElementTypes().isEmpty()
                         && TypeConversionUtils.isObjectDescriptor(type)
                         || value.isKind(GenericTypeInfo.Kind.ARRAY) && required.isKind(GenericTypeInfo.Kind.ARRAY)
-                        || value.isKind(GenericTypeInfo.Kind.RECORD) && required.isKind(GenericTypeInfo.Kind.RECORD))
+                        || required.isKind(GenericTypeInfo.Kind.RECORD) && (value.isKind(GenericTypeInfo.Kind.RECORD)
+                        || ValueConversionUtils.isRecordSource(compiler, value.type())))
                         && !LiteralTypeUtils.isFittingType(compiler, value, required);
                 if (required.isKind(GenericTypeInfo.Kind.ARRAY) && value.genericTypeInfo() == null
                         && expr instanceof Swc4jAstIdent id && compiler.getMemory().getCompilationContext()
@@ -308,6 +320,7 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                 }
             } else if (required.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
                 var value = compiler.getTypeResolver().inferElementType(expr);
+                String source = value.type() == null ? type : value.type();
                 for (var part : required.genericTypeInfo().getElementTypes()) {
                     if (part.isKind(GenericTypeInfo.Kind.RECORD)) {
                         continue;
@@ -321,23 +334,17 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                     }
                     if (TypeConversionUtils.isObjectDescriptor(part.type())
                             && !ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(part.type()))
-                            && !ClassHierarchyUtils.isAssignable(compiler, type, part.type())
+                            && !ClassHierarchyUtils.isAssignable(compiler, source, part.type())
                             && !isIntersection(expr, part.type()) && !ArithmeticUtils.isUnknown(compiler, value)) {
                         throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "The value must extend "
                                 + TypeConversionUtils.descriptorToTypeName(part.type()));
                     }
                     if (compiler.getObjectLiteralProcessor().isInstanceType(part.type())
-                            && !ClassHierarchyUtils.isAssignable(compiler, type, part.type())) {
-                        ValueConversionUtils.checkMembers(compiler, expr, type, part.type());
+                            && !ClassHierarchyUtils.isAssignable(compiler, source, part.type())) {
+                        ValueConversionUtils.checkMembers(compiler, expr, source, part.type());
                     }
                 }
             }
-        }
-        if (hasTarget && ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(targetType) && isIntersection(expr, targetType)) {
-            code.invokestatic(classWriter.getConstantPool().addMethodRef(
-                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "asRecord",
-                    "(Ljava/lang/Object;)Ljava/util/LinkedHashMap;"));
-            return targetType;
         }
         if (hasTarget && compiler.getObjectLiteralProcessor().isInstanceType(targetType)) {
             if (isIntersection(expr, targetType)) {

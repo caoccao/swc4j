@@ -651,6 +651,95 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testFunctionPropertiesNamedLikeMapMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const store = {
+                  get: (key: String) => "value of " + key,
+                  remove: (key: String) => "removed " + key,
+                };
+                function f() {
+                  return [store.get("a"), store.remove("a"), store.get("b")];
+                }""")).isEqualTo(java.util.List.of("value of a", "removed a", "value of b"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const items = ["a", "b"];
+                  const cart = { size: () => items.length, isEmpty: () => items.length === 0, total: 5 };
+                  items.pop();
+                  items.pop();
+                  return [cart.size(), cart.isEmpty(), cart.total];
+                }""")).isEqualTo(java.util.List.of(0, true, 5));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let cleared = 0;
+                  const cache = {
+                    clear: () => {
+                      cleared++;
+                    },
+                    name: "c",
+                  };
+                  cache.clear();
+                  return [cleared, cache.name];
+                }""")).isEqualTo(java.util.List.of(1, "c"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const actions: Record<string, (id: int) => String> = {
+                  remove: (id) => "remove " + id,
+                  put: (id) => "put " + id,
+                };
+                function f() {
+                  return [actions["put"](1), actions["remove"](2)];
+                }""")).isEqualTo(java.util.List.of("put 1", "remove 2"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFunctionPropertiesNamedLikeObjectMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Entity = { id: int; hashCode: () => int; equals: (other: int) => boolean };
+                function f() {
+                  const entity: Entity = { id: 4, hashCode: () => 40, equals: (other) => other === 4 };
+                  return [entity.hashCode() === 40, entity.equals(4), entity.equals(5)];
+                }""")).isEqualTo(java.util.List.of(true, true, false));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Monitor {
+                  wait: (time: int) => int;
+                  notify: () => String;
+                }
+                function f() {
+                  const monitor: Monitor = { wait: (time) => time + 1, notify: () => "done" };
+                  return [monitor.wait(1), monitor.notify()];
+                }""")).isEqualTo(java.util.List.of(2, "done"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Compare {
+                  equals?: (value: int) => String;
+                }
+                function test(compare: Compare) {
+                  return compare.equals?.(1);
+                }
+                function f() {
+                  return [test({}), test({ equals: (value) => "equals " + value })];
+                }""")).isEqualTo(java.util.Arrays.asList(null, "equals 1"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Queue {
+                  wait?: (time: int) => int;
+                }
+                function pause(queue: Queue): int {
+                  return queue.wait?.(1) ?? 0;
+                }
+                function f() {
+                  return [pause({}), pause({ wait: (time) => time + 1 })];
+                }""")).isEqualTo(java.util.List.of(0, 2));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  toString: () => String;
+                }
+                function f() {
+                  const named: Named = { toString: () => "name" };
+                  return [named.toString() === "name", `${named}` === "name"];
+                }""")).isEqualTo(java.util.List.of(true, true));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testFunctionsInFields(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface P {
