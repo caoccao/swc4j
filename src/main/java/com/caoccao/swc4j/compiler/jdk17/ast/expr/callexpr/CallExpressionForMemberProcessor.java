@@ -334,7 +334,8 @@ public final class CallExpressionForMemberProcessor {
         } else if (call.method != null) {
             ValueConversionUtils.generateCast(compiler, code, classWriter, ast, call.valueType, call.receiver.type());
             var cp = classWriter.getConstantPool();
-            if (call.method.isInterface() && compiler.getObjectLiteralProcessor().isInstanceType(call.receiver.type())) {
+            if (call.method.isInterface() && !call.method.methodInfo().isObjectMethod()
+                    && compiler.getObjectLiteralProcessor().isInstanceType(call.receiver.type())) {
                 int receiverClass = cp.addClass(TypeConversionUtils.descriptorToInternalName(call.receiver.type()));
                 code.ldc(cp.addString(call.methodName));
                 code.ldc(receiverClass);

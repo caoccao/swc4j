@@ -254,12 +254,19 @@ public final class GenericTypeInfo {
                 traits.isNullable, true, traits.requiredParameterCount, traits.restIndex, traits.numberNames, traits.undefinedOnly));
     }
 
-    private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes) {
+    record ObjectKey(Object declaration, Map<String, ElementType> arguments) {
+    }
+
+    private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes, Set<Object> activeObjects) {
         if (!visitedTypes.add(this)) {
             return;
         }
         if (kind == Kind.VARIABLE) {
             variables.add(key);
+            return;
+        }
+        // An alias may recurse with different type arguments on every level.
+        if (key instanceof ObjectKey object && !activeObjects.add(object.declaration())) {
             return;
         }
         List<ElementType> types = new ArrayList<>(elementTypes.get());
@@ -270,8 +277,11 @@ public final class GenericTypeInfo {
         }
         for (ElementType type : types) {
             if (type.genericTypeInfo() != null) {
-                type.genericTypeInfo().collectVariables(variables, visitedTypes);
+                type.genericTypeInfo().collectVariables(variables, visitedTypes, activeObjects);
             }
+        }
+        if (key instanceof ObjectKey object) {
+            activeObjects.remove(object.declaration());
         }
     }
 
@@ -512,7 +522,7 @@ public final class GenericTypeInfo {
      */
     public Set<Object> getVariables() {
         Set<Object> variables = new LinkedHashSet<>();
-        collectVariables(variables, Collections.newSetFromMap(new IdentityHashMap<>()));
+        collectVariables(variables, new HashSet<>(), new HashSet<>());
         return variables;
     }
 

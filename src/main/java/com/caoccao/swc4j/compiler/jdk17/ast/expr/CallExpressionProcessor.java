@@ -151,7 +151,7 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
                 && !isStaticCall(callee, ConstantJavaType.TYPE_ALIAS_JSON)) {
             method = memberProcessor.findMethod(callExpr, memberExpr, callExpr.getArgs());
         }
-        return method == null ? null : method.methodInfo().signature().typeGuard();
+        return method == null ? null : CallUtils.getFullMethod(compiler, method).methodInfo().signature().typeGuard();
     }
 
     @Override

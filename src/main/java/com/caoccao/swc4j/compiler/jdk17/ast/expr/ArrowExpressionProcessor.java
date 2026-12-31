@@ -118,7 +118,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     if (isAnnotated && !(param instanceof Swc4jAstRestPat)) {
                         compiler.getFunctionTypeResolver().checkCallbackParameter(
                                 param, new GenericTypeInfo.ElementType(TypeConversionUtils.getArrayElementType(arrayType), null),
-                                paramType.type());
+                                paramType);
                     } else if (!isAnnotated && param instanceof Swc4jAstRestPat) {
                         paramType = new GenericTypeInfo.ElementType(arrayType, arrayInfo);
                     } else if (!isAnnotated) {
@@ -131,7 +131,7 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                 } else if (isAnnotated && functionTypeInfo != null && i < functionTypeInfo.getParameterTypes().size()
                         && !(param instanceof Swc4jAstRestPat)) {
                     compiler.getFunctionTypeResolver().checkCallbackParameter(
-                            param, functionTypeInfo.getParameterTypes().get(i), paramType.type());
+                            param, functionTypeInfo.getParameterTypes().get(i), paramType);
                 }
                 paramTypes.add(paramType);
                 // An omitted argument has to be distinguishable from every value
@@ -635,7 +635,8 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                     : new GenericTypeInfo.ElementType(type.getBoxedType(), type.genericTypeInfo());
         }
         GenericTypeInfo typeInfo = types == null || index >= types.size() ? null : types.get(index).genericTypeInfo();
-        return slotType == null ? new GenericTypeInfo.ElementType(paramType.type(), typeInfo)
+        return slotType == null && typeInfo == null ? paramType
+                : slotType == null ? new GenericTypeInfo.ElementType(paramType.type(), typeInfo)
                 : new GenericTypeInfo.ElementType(slotType, typeInfo);
     }
 

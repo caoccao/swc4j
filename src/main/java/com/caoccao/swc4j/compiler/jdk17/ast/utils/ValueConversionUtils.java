@@ -327,8 +327,8 @@ public final class ValueConversionUtils {
         if (!TypeConversionUtils.isPrimitiveType(toType) && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)) {
             JavaTypeInfo fromInfo = getDeclaredType(compiler, fromType);
             JavaTypeInfo toInfo = getDeclaredType(compiler, toType);
-            if (fromInfo != null && fromInfo.isInterface() && toInfo != null && toInfo.isInterface()) {
-                // The object has the members of both interfaces, although its class does not have to implement them
+            if (fromInfo != null && toInfo != null && toInfo.isInterface()) {
+                // A class or interface in an intersection need not explicitly implement its other interfaces.
                 compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, ast, toType);
                 return;
             }

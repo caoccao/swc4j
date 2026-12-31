@@ -223,19 +223,12 @@ public final class FunctionTypeResolver {
             FunctionReference reference, ScopedFunctionalInterfaceRegistry.SamMethodInfo samInfo)
             throws Swc4jByteCodeCompilerException {
         if (samInfo.isVarArgs()) {
-            int fixed = samInfo.paramTypes().size() - 1;
-            String element = TypeConversionUtils.getArrayElementType(samInfo.paramTypes().get(fixed));
             for (var candidate : reference.methods()) {
                 var target = candidate.methodInfo();
                 if (target.isVarArgs() || target.isDefaultOverload()) {
                     continue;
                 }
-                List<String> expanded = new ArrayList<>(samInfo.paramTypes().subList(0, fixed));
-                int count = ScoreUtils.parseParameterDescriptors(target.descriptor()).size();
-                while (expanded.size() < count) {
-                    expanded.add(element);
-                }
-                if (ForwardingUtils.isForwardable(compiler, expanded, samInfo.returnType(), target)) {
+                if (acceptsRest(samInfo, target)) {
                     return candidate;
                 }
             }
@@ -667,13 +660,22 @@ public final class FunctionTypeResolver {
      *
      * @param ast the callback or the annotated parameter
      * @param value the value type supplied by the caller
-     * @param target the descriptor of the declared parameter
+     * @param parameter the declared parameter including its nested types
      * @throws Swc4jByteCodeCompilerException if the conversion would narrow or reject the argument
      */
-    public void checkCallbackParameter(ISwc4jAst ast, GenericTypeInfo.ElementType value, String target)
+    public void checkCallbackParameter(ISwc4jAst ast, GenericTypeInfo.ElementType value, GenericTypeInfo.ElementType parameter)
             throws Swc4jByteCodeCompilerException {
         String source = value.type();
+        String target = parameter.type();
         var adapter = compiler.getInterfaceAdapterResolver();
+        if (adapter.narrowsNumber(value, parameter)) {
+            if (source.equals(target)) {
+                throw getException(ast, "The callback parameter narrows a numeric type inside "
+                        + TypeConversionUtils.descriptorToTypeName(target));
+            }
+            throw getException(ast, "The callback parameter of type " + TypeConversionUtils.descriptorToTypeName(target)
+                    + " cannot accept " + TypeConversionUtils.descriptorToTypeName(source));
+        }
         if (source != null && ClassHierarchyUtils.isAssignable(compiler, source, ConstantJavaType.LJAVA_UTIL_MAP)
                 && adapter.isAdaptable(source, target) && adapter.findMissingMember(value.genericTypeInfo(), target) == null) {
             return;
@@ -706,8 +708,20 @@ public final class FunctionTypeResolver {
         var toInfo = getSamInfo(toType);
         var fromInfo = toInfo == null ? null : getSamInfo(getFunctionInterface(fromType));
         return fromInfo != null && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)
-                && ForwardingUtils.isForwardable(
-                compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo));
+                && (toInfo.isVarArgs() && !fromInfo.isVarArgs() && acceptsRest(toInfo, toMethodInfo(fromInfo))
+                || ForwardingUtils.isForwardable(compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo)));
+    }
+
+    /** Test the same expanded argument sequence that the forwarding method will unpack. */
+    private boolean acceptsRest(ScopedFunctionalInterfaceRegistry.SamMethodInfo sam, MethodInfo target) {
+        int fixed = sam.paramTypes().size() - 1;
+        String element = TypeConversionUtils.getArrayElementType(sam.paramTypes().get(fixed));
+        List<String> expanded = new ArrayList<>(sam.paramTypes().subList(0, fixed));
+        int count = ScoreUtils.parseParameterDescriptors(target.descriptor()).size();
+        while (expanded.size() < count) {
+            expanded.add(element);
+        }
+        return ForwardingUtils.isForwardable(compiler, expanded, sam.returnType(), target);
     }
 
     /**

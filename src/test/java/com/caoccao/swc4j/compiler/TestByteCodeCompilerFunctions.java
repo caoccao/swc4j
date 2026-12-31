@@ -112,6 +112,38 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testArrowDefaultTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const shout = (names = ["anyone"]) => names.map((name) => name.toUpperCase());
+                function f() {
+                  return [shout(), shout(["b"])];
+                }""")).hasToString("[[ANYONE], [B]]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const greet = (user = { name: "nobody", age: 1 }) => user.name.toUpperCase() + user.age;
+                function f() {
+                  return [greet(), greet({ name: "a", age: 2 })];
+                }""")).hasToString("[NOBODY1, A2]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const half = (values = [1.5]) => values[0] / 2;
+                function f() {
+                  return [half(), half([5])];
+                }""")).hasToString("[0.75, 2.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const middle = (low: double, range = { low, high: low + 1 }) => (range.low + range.high) / 2;
+                function f() {
+                  return [middle(1), middle(1, { low: 2, high: 5 })];
+                }""")).hasToString("[1.5, 3.5]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Text {
+                  readonly first = (words = ["none"]) => words[0].toUpperCase();
+                }
+                function f() {
+                  return new Text().first(["b"]);
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testBoxedArguments(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function g(x: int): String {
@@ -247,6 +279,36 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   const g = b ? (x: number) => 1 : (x: number) => 2.5;
                   return g(1);
                 }""")).isEqualTo(1.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCommonFunctionArity(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function operation(name: String) {
+                  switch (name) {
+                    case "inc":
+                      return (n: int) => n + 1;
+                    case "twice":
+                      return (n: int) => n * 2;
+                    default:
+                      return () => 0;
+                  }
+                }
+                function f() {
+                  return [operation("inc")(3), operation("twice")(3), operation("?")(1)];
+                }""")).hasToString("[4, 6, 0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const done: boolean = false;
+                  const next = done ? () => 0 : (n: int) => n + 1;
+                  return next(1);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const STEPS = [() => 5, (n: int) => n + 1];
+                function f() {
+                  return [STEPS[0](7), STEPS[1](1)];
+                }""")).hasToString("[5, 2]");
     }
 
     @ParameterizedTest
@@ -905,6 +967,35 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testFunctionConstantsWithRestTargets(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const subtract = (a: int, b: int) => a - b;
+                function call(callback: (...values: Array<int>) => int): int {
+                  return callback(5, 3);
+                }
+                function f() {
+                  return call(subtract);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Handler = (...values: Array<any>) => any;
+                const shout = (text: String) => text + "!";
+                function emit(handler: Handler) {
+                  return handler("a");
+                }
+                function f() {
+                  return emit(shout);
+                }""")).isEqualTo("a!");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Operation = { run: (...values: Array<int>) => int };
+                function f() {
+                  const add = (a: int, b: int) => a + b;
+                  const operation: Operation = { run: add };
+                  return operation.run(1, 2);
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testFunctionReferences(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function g(h: (x: int) => int): int {
@@ -990,6 +1081,46 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   const g: Op = (x) => x * 2;
                   return g(2.5);
                 }""")).isEqualTo(5.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFunctionValuesAsTypeArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function log<T>(callback: T, names: Array<String>, name: String): T {
+                  names.push(name);
+                  return callback;
+                }
+                function f() {
+                  const names: Array<String> = [];
+                  const inc = log((n: int) => n + 1, names, "inc");
+                  return [inc(1), names];
+                }""")).hasToString("[2, [inc]]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function pair<A, B>(a: A, b: B): [A, B] {
+                  return [a, b];
+                }
+                function f() {
+                  const [value, twice] = pair(4, (n: int) => n * 2);
+                  return twice(value);
+                }""")).isEqualTo(8);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Box<T> {
+                  constructor(readonly value: T) {}
+                }
+                function shout(text: String) {
+                  return text.toUpperCase();
+                }
+                function f() {
+                  return new Box(shout).value("a");
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function orElse<T>(value: T | null, other: T): T {
+                  return value ?? other;
+                }
+                function f() {
+                  return orElse(null, (n: int) => n + 1)(1);
+                }""")).isEqualTo(2);
     }
 
     @ParameterizedTest
@@ -1123,6 +1254,30 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   return h(7.5);
                 }""",
                 "No overload of half can be used");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInferredClosureResultAfterLoop(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function count(value: int | String) {
+                  while (typeof value === "string") value = value.length;
+                  const twice = () => value * 2;
+                  return twice();
+                }
+                function f() {
+                  return count("abc");
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Parser {
+                  depth(value: Array<int> | int) {
+                    while (Array.isArray(value)) value = value[0];
+                    return (() => value + 1)();
+                  }
+                }
+                function f() {
+                  return new Parser().depth([4]);
+                }""")).isEqualTo(5);
     }
 
     @ParameterizedTest
@@ -1599,6 +1754,23 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOptionalOverloadByConstantKey(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Parser {
+                  parse(value: int): int;
+                  parse(value: String): String;
+                  parse(value: any): any {
+                    return value;
+                  }
+                }
+                function f() {
+                  const parser = new Parser();
+                  return parser["parse"]?.(1) + 1;
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOptionalParametersForwardedToRest(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface I {
@@ -1687,6 +1859,90 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 function tag(x: null): String;
                 function tag(x: any): any { return x == null ? "a" : 1; }
                 function f() { return tag(null).toUpperCase(); }""")).isEqualTo("A");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadArgumentTypesBeforeErasure(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Square = { side: int };
+                function area(shape: Square): int;
+                function area(shape: String): String;
+                function area(shape: any): any {
+                  return typeof shape === "string" ? shape : shape.side * shape.side;
+                }
+                function f() {
+                  return area("circle").toUpperCase();
+                }""")).isEqualTo("CIRCLE");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function show(value: int | String): int;
+                function show(value: boolean): String;
+                function show(value: any): any {
+                  return typeof value === "boolean" ? "b" : 1;
+                }
+                function test(value: int | String): int {
+                  return show(value) + 1;
+                }
+                function f() {
+                  return [test(1), test("a")];
+                }""")).hasToString("[2, 2]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Circle = { kind: "circle"; radius: int };
+                type Box = { kind: "box"; width: int };
+                function measure(value: String): String;
+                function measure(value: Circle | Box): int;
+                function measure(value: any): any {
+                  return typeof value === "string" ? value : value.kind === "circle" ? value.radius : value.width;
+                }
+                function size(shape: Circle | Box): int {
+                  return measure(shape) + 1;
+                }
+                function f() {
+                  return [size({ kind: "circle", radius: 1 }), size({ kind: "box", width: 2 })];
+                }""")).hasToString("[2, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Name = String | null;
+                function show(value: int): int;
+                function show(value: Name): String;
+                function show(value: any): any {
+                  return value === null ? "none" : value;
+                }
+                function f() {
+                  return show(null).toUpperCase();
+                }""")).isEqualTo("NONE");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function join(list: Array<String>): String;
+                function join(list: Array<int>): int;
+                function join(list: any): any {
+                  return typeof list[0] === "string" ? "text" : list.length;
+                }
+                function f() {
+                  const sizes = [1, 2];
+                  return join(sizes) + 1;
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first(map: Record<String, String>): String;
+                function first(map: Record<String, int>): int;
+                function first(map: any): any {
+                  return map["a"];
+                }
+                function f() {
+                  const sizes: Record<String, int> = { a: 5 };
+                  return first(sizes) + 1;
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function read(value: int): int;
+                function read(value: String): String;
+                function read(value: any): any {
+                  return value;
+                }
+                function same<T>(value: T): T {
+                  return value;
+                }
+                function f() {
+                  const json: any = JSON.parse('{"name":"a"}');
+                  return read(same(json.name));
+                }""")).isEqualTo("a");
     }
 
     @ParameterizedTest
@@ -2107,6 +2363,50 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testReturnVoidExpressionInCallback(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let total = 0;
+                function add(value: int): void {
+                  total += value;
+                }
+                function f() {
+                  [1, 2].forEach((value) => {
+                    return add(value);
+                  });
+                  return total;
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Sum {
+                  private total = 0;
+                  add(value: int): void {
+                    this.total += value;
+                  }
+                  addAll(values: Array<int>): int {
+                    values.forEach((value) => {
+                      if (value < 0) return;
+                      return this.add(value);
+                    });
+                    return this.total;
+                  }
+                }
+                function f() {
+                  return new Sum().addAll([1, -5, 2]);
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let text = "";
+                function log(value: String): void {
+                  text += value;
+                }
+                function f() {
+                  ["a", "b"].forEach(function (value) {
+                    return log(value);
+                  });
+                  return text;
+                }""")).isEqualTo("ab");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testSingleMissingRestElement(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function count(...xs: Array<any>) {
@@ -2505,5 +2805,62 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   h(() => g());
                   return 1
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testWideningToBoxedNumbers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function scale(value: double, factor?: double): double {
+                  return value * (factor ?? 1);
+                }
+                function f() {
+                  const list = ["a", "b"];
+                  return scale(1.5, list.length);
+                }""")).isEqualTo(3.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Account {
+                  constructor(readonly limit: double | null) {}
+                  get half(): double {
+                    return (this.limit ?? 0) / 2;
+                  }
+                }
+                function f() {
+                  const limit: int = 5;
+                  return new Account(limit).half;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Options = { ratio?: double };
+                function f() {
+                  const width: int = 5;
+                  const options: Options = { ratio: width };
+                  return options.ratio! / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Meter {
+                  add(value: double | null): double;
+                }
+                function f() {
+                  const meter: Meter = { add: (value) => (value ?? 0) / 2 };
+                  const count: int = 5;
+                  return meter.add(count);
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function wait(ms: long | null): long {
+                  return ms === null ? 0 : ms + 1;
+                }
+                function f() {
+                  const seconds: int = 2;
+                  return wait(seconds * 1000);
+                }""")).isEqualTo(2001L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function half(value: double | null): double {
+                  return value === null ? 0 : value / 2;
+                }
+                function f() {
+                  let sum = 0.0;
+                  for (let i = 0; i < 4; i++) sum += half(i);
+                  return sum;
+                }""")).isEqualTo(3.0D);
     }
 }

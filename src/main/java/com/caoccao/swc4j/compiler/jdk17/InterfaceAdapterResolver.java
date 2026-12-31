@@ -55,6 +55,7 @@ public final class InterfaceAdapterResolver {
      */
     private final Set<List<String>> comparedTypes = new HashSet<>();
     private final ByteCodeCompiler compiler;
+    private List<PendingAdapter> pendingAdapters;
 
     /**
      * Instantiates a new interface adapter resolver.
@@ -63,6 +64,22 @@ public final class InterfaceAdapterResolver {
      */
     public InterfaceAdapterResolver(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+    }
+
+    /** Inference can request an adapter before its interface has any members. */
+    void beginCollection() {
+        pendingAdapters = new ArrayList<>();
+    }
+
+    /** Emit each requested adapter once all its inherited signatures are available. */
+    void endCollection(boolean complete) throws Swc4jByteCodeCompilerException {
+        List<PendingAdapter> adapters = pendingAdapters;
+        pendingAdapters = null;
+        if (complete) {
+            for (PendingAdapter adapter : adapters) {
+                generateClass(adapter.name, adapter.writer, adapter.ast, adapter.type);
+            }
+        }
     }
 
     /**
@@ -150,7 +167,9 @@ public final class InterfaceAdapterResolver {
                             && (member.javaOwner == null || fitsJavaContract(toType, member.javaOwner, methodInfo, candidate.methodInfo()));
                 }
             }
-            if (!isFound && !member.isOptional) {
+            if (!isFound && (!member.isOptional || !member.isAccessor
+                    && compiler.getTypeResolver().getMemberTypes(
+                    new GenericTypeInfo.ElementType(fromType, null), true).containsKey(member.name))) {
                 return member.name;
             }
         }
@@ -264,7 +283,11 @@ public final class InterfaceAdapterResolver {
         if (className == null) {
             className = compiler.getMemory().getUniqueClassName(prefix + "$Adapter$");
             compiler.getMemory().getFunctionAdapterNames().put(key, className);
-            generateClass(className, classWriter, ast, toType);
+            if (pendingAdapters == null) {
+                generateClass(className, classWriter, ast, toType);
+            } else {
+                pendingAdapters.add(new PendingAdapter(className, classWriter, ast, toType));
+            }
         }
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 className, METHOD_ADAPT, "(Ljava/lang/Object;)" + toType));
@@ -305,22 +328,13 @@ public final class InterfaceAdapterResolver {
         generateAdaptMethod(adapterWriter, ast, toType);
         generateObjectMethod(
                 adapterWriter, ast, "swc4j$getAdaptedValue", ConstantJavaDescriptor.__LJAVA_LANG_OBJECT, null, null);
-        // The interface can declare these methods itself
-        Set<String> declaredMethods = getMembers(toType).keySet();
-        if (!declaredMethods.contains(ConstantJavaMethod.METHOD_EQUALS + ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z)) {
-            generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_EQUALS,
-                    ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z,
-                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "isEqual");
-        }
-        if (!declaredMethods.contains("hashCode" + ConstantJavaDescriptor.__I)) {
-            generateObjectMethod(adapterWriter, ast, "hashCode", ConstantJavaDescriptor.__I,
-                    ConstantJavaType.JAVA_UTIL_OBJECTS, "hashCode");
-        }
-        if (!declaredMethods.contains(ConstantJavaMethod.METHOD_TO_STRING + ConstantJavaDescriptor.__LJAVA_LANG_STRING)) {
-            generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_TO_STRING,
-                    ConstantJavaDescriptor.__LJAVA_LANG_STRING,
-                    ConstantJavaType.JAVA_LANG_STRING, ConstantJavaMethod.METHOD_VALUE_OF);
-        }
+        generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_EQUALS,
+                ConstantJavaDescriptor.LJAVA_LANG_OBJECT__Z,
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumberApiUtils", "isEqual");
+        generateObjectMethod(adapterWriter, ast, "hashCode", ConstantJavaDescriptor.__I,
+                ConstantJavaType.JAVA_UTIL_OBJECTS, "hashCode");
+        generateObjectMethod(adapterWriter, ast, ConstantJavaMethod.METHOD_TO_STRING,
+                ConstantJavaDescriptor.__LJAVA_LANG_STRING, OBJECT_API_UTILS, "toText");
         try {
             compiler.getMemory().addByteCode(className, adapterWriter.toByteArray(), ast);
         } catch (IOException | IllegalStateException e) {
@@ -453,6 +467,8 @@ public final class InterfaceAdapterResolver {
                     samInfo.methodName(), new MethodInfo(samInfo.methodName(), samInfo.methodDescriptor(),
                     samInfo.returnType(), false, samInfo.isVarArgs()), false, false));
         }
+        // The adapter provides Object methods even when the interface redeclares them.
+        members.values().removeIf(member -> member.methodInfo.isObjectMethod());
         return members;
     }
 
@@ -555,18 +571,63 @@ public final class InterfaceAdapterResolver {
     }
 
     private boolean narrowsNumber(String source, GenericTypeInfo sourceInfo, String target, GenericTypeInfo targetInfo) {
-        // Lists share a JVM descriptor even when the adapter would pass a double to an integer element.
-        if (sourceInfo != null && targetInfo != null && sourceInfo.isArray() && targetInfo.isArray()) {
-            var from = sourceInfo.getElementType();
-            var to = targetInfo.getElementType();
-            if (from != null && to != null) {
-                source = from.type();
-                target = to.type();
+        return narrowsNumber(new GenericTypeInfo.ElementType(source, sourceInfo),
+                new GenericTypeInfo.ElementType(target, targetInfo));
+    }
+
+    /** Check numbers before the member or its nested types are erased by the JVM. */
+    public boolean narrowsNumber(GenericTypeInfo.ElementType from, GenericTypeInfo.ElementType to) {
+        return narrowsNumber(from, to, new HashSet<>());
+    }
+
+    private boolean narrowsNumber(GenericTypeInfo.ElementType from, GenericTypeInfo.ElementType to,
+                                  Set<List<GenericTypeInfo.ElementType>> seen) {
+        if (from == null || to == null || from.type() == null || to.type() == null
+                || from.equals(to) || !seen.add(List.of(from, to))) {
+            return false;
+        }
+        var source = from.genericTypeInfo();
+        var target = to.genericTypeInfo();
+        if (from.isKind(GenericTypeInfo.Kind.UNION)) {
+            return source.getElementTypes().stream().anyMatch(part -> narrowsNumber(part, to, seen));
+        }
+        if (to.isKind(GenericTypeInfo.Kind.UNION)) {
+            return target.getElementTypes().stream().noneMatch(part -> LiteralTypeUtils.isFittingType(compiler, from, part))
+                    && target.getElementTypes().stream().anyMatch(part -> narrowsNumber(from, part, seen));
+        }
+        if (TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(from.type()))
+                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(to.type()))) {
+            return !compiler.getMemberResolver().isNumericWidening(from.type(), to.type());
+        }
+        if (source != null && target != null) {
+            if (source.isArray() && target.isArray() || source.isRecord() && target.isRecord()) {
+                return narrowsNumber(source.getElementType(), target.getElementType(), seen);
+            }
+            if (source.getReturnType() != null && target.getReturnType() != null) {
+                return narrowsNumber(source.getReturnType(), target.getReturnType(), seen);
+            }
+            if (source.getMembers() != null && target.getMembers() != null) {
+                for (var entry : target.getMembers().entrySet()) {
+                    if (narrowsNumber(source.getMembers().get(entry.getKey()), entry.getValue(), seen)) {
+                        return true;
+                    }
+                }
             }
         }
-        return TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(source))
-                && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(target))
-                && !compiler.getMemberResolver().isNumericWidening(source, target);
+        return false;
+    }
+
+    /** Check the argument types even if both methods have the same erased descriptor. */
+    public boolean narrowsParameters(MethodInfo method, MethodInfo implementation) {
+        var parameters = ScoreUtils.parseParameterDescriptors(method.descriptor());
+        var targets = ScoreUtils.parseParameterDescriptors(implementation.descriptor());
+        for (int i = 0; i < Math.min(parameters.size(), targets.size()); i++) {
+            if (narrowsNumber(parameters.get(i), method.signature().getParameterTypeInfo(i),
+                    targets.get(i), implementation.signature().getParameterTypeInfo(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isFittingMethod(MethodInfo candidate, MethodInfo methodInfo, Set<List<String>> visitedTypes)
@@ -576,11 +637,8 @@ public final class InterfaceAdapterResolver {
         }
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         List<String> candidateTypes = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
-        for (int i = 0; i < Math.min(paramTypes.size(), candidateTypes.size()); i++) {
-            if (narrowsNumber(paramTypes.get(i), methodInfo.signature().getParameterTypeInfo(i),
-                    candidateTypes.get(i), candidate.signature().getParameterTypeInfo(i))) {
-                return false;
-            }
+        if (narrowsParameters(methodInfo, candidate)) {
+            return false;
         }
         if (ForwardingUtils.isForwardable(compiler, paramTypes, methodInfo.returnType(), candidate)) {
             return true;
@@ -657,6 +715,9 @@ public final class InterfaceAdapterResolver {
                 || ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, type))
                 || TypeConversionUtils.isArrayDescriptor(type)
                 || ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST);
+    }
+
+    private record PendingAdapter(String name, ClassWriter writer, ISwc4jAst ast, String type) {
     }
 
     private record Member(String name, MethodInfo methodInfo, boolean isAccessor, boolean isOptional, String javaOwner) {

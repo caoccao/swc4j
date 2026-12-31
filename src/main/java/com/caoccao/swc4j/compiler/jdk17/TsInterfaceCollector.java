@@ -254,7 +254,7 @@ public final class TsInterfaceCollector {
             collectInterface(declaration, (Swc4jAstTsInterfaceDecl) declaration.decl(), typeInfo, (decl, owner) -> {
                 var elements = new LinkedHashMap<ISwc4jAstTsTypeElement, String>();
                 for (var element : decl.getBody().getBody()) {
-                    String name = getMemberName(element);
+                    String name = AstUtils.extractSignatureName(compiler, element);
                     if (name != null) {
                         owner.getPendingMethods().add(name);
                     }
@@ -264,22 +264,6 @@ public final class TsInterfaceCollector {
                 ordered.add(new PendingInterface(declaration, owner, new ArrayList<>(decl.getExtends()), elements));
             });
         }
-    }
-
-    private String getMemberName(ISwc4jAstTsTypeElement element) throws Swc4jByteCodeCompilerException {
-        if (element instanceof Swc4jAstTsMethodSignature method) {
-            return AstUtils.extractSignatureName(compiler, method.getKey());
-        }
-        if (element instanceof Swc4jAstTsPropertySignature property) {
-            return AstUtils.extractSignatureName(compiler, property.getKey());
-        }
-        if (element instanceof Swc4jAstTsGetterSignature getter) {
-            return AstUtils.extractSignatureName(compiler, getter.getKey());
-        }
-        if (element instanceof Swc4jAstTsSetterSignature setter) {
-            return AstUtils.extractSignatureName(compiler, setter.getKey());
-        }
-        return null;
     }
 
     /** Retry only the signatures whose dependencies were unavailable in an earlier round. */

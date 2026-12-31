@@ -278,6 +278,26 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
         if (ConstantJavaType.ABBR_VOID.equals(targetType) || CodeBuilder.TYPE_NULL.equals(targetType)) {
             return type;
         }
+        if (hasTarget && returnTypeInfo.genericTypeInfo() != null
+                && returnTypeInfo.genericTypeInfo().getVariable() == null && !LiteralUtils.isContextual(expr)
+                && !CodeBuilder.TYPE_NULL.equals(type)) {
+            var required = returnTypeInfo.toElementType();
+            if (required.isKind(GenericTypeInfo.Kind.OBJECT)) {
+                var value = compiler.getTypeResolver().inferElementType(expr);
+                if (!LiteralTypeUtils.isFittingType(compiler, value, required)) {
+                    throw new Swc4jByteCodeCompilerException(getSourceCode(), expr,
+                            "The members of " + TypeConversionUtils.descriptorToTypeName(type)
+                                    + " do not fit the required object type");
+                }
+            } else if (required.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+                for (var part : required.genericTypeInfo().getElementTypes()) {
+                    if (compiler.getObjectLiteralProcessor().isInstanceType(part.type())
+                            && !ClassHierarchyUtils.isAssignable(compiler, type, part.type())) {
+                        ValueConversionUtils.checkMembers(compiler, expr, type, part.type());
+                    }
+                }
+            }
+        }
         if (hasTarget && compiler.getObjectLiteralProcessor().isInstanceType(targetType)) {
             if (isIntersection(expr, targetType)) {
                 // The object has the members of all types of an intersection, but the class file only knows the first one

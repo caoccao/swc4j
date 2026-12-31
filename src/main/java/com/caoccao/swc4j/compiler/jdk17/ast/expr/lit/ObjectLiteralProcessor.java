@@ -517,7 +517,8 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             throws Swc4jByteCodeCompilerException {
         ElementTypes interfaceTypes = ElementTypes.of(targetType);
         for (var part : interfaceTypes.types()) {
-            if (!isInstanceType(part.type())) {
+            if (!part.isKind(GenericTypeInfo.Kind.RECORD) && !(TypeConversionUtils.isObjectDescriptor(part.type())
+                    && ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(part.type())))) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit,
                         "An object literal cannot be converted to " + TypeConversionUtils.descriptorToTypeName(part.type()));
             }
@@ -559,6 +560,9 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         ClassWriter instanceWriter = new ClassWriter(className, ConstantJavaType.JAVA_LANG_OBJECT);
         instanceWriter.setAccessFlags(INSTANCE_ACCESS_FLAGS);
         for (GenericTypeInfo.ElementType interfaceType : interfaceTypes.types) {
+            if (interfaceType.isKind(GenericTypeInfo.Kind.RECORD)) {
+                continue;
+            }
             String interfaceName = TypeConversionUtils.descriptorToInternalName(interfaceType.type());
             typeInfo.addParentTypeInfo(
                     compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(interfaceName));
@@ -1010,7 +1014,8 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     }
 
     private List<JavaTypeInfo> getInterfaceInfos(ElementTypes interfaceTypes) {
-        return interfaceTypes.types.stream().map(type -> compiler.getMemory().getScopedJavaTypeRegistry()
+        return interfaceTypes.types.stream().filter(type -> !type.isKind(GenericTypeInfo.Kind.RECORD))
+                .map(type -> compiler.getMemory().getScopedJavaTypeRegistry()
                 .resolveByInternalName(TypeConversionUtils.descriptorToInternalName(type.type()))).toList();
     }
 
@@ -1022,6 +1027,9 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     private GenericTypeInfo.ElementType getMapType(ElementTypes interfaceTypes) throws Swc4jByteCodeCompilerException {
         MemberResolver resolver = compiler.getMemberResolver();
         for (GenericTypeInfo.ElementType type : interfaceTypes.types) {
+            if (type.isKind(GenericTypeInfo.Kind.RECORD)) {
+                return type;
+            }
             var property = resolver.findProperty(TypeConversionUtils.descriptorToInternalName(type.type()), JavaTypeInfo.INDEX_PROPERTY);
             if (property != null) {
                 MethodInfo getter = property.propertyInfo().getter();
@@ -1081,6 +1089,15 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             }
             List<MemberResolver.ResolvedMethod> methods = memberResolver.getMethods(internalName, name).stream()
                     .filter(method -> method.methodInfo().isAbstract()).toList();
+            if (methods.size() > 1) {
+                // A single implementation supplies all signatures. The bridges convert each call.
+                ISwc4jAstExpr value = ast instanceof Swc4jAstMethodProp method ? Swc4jAstFnExpr.create(method.getFunction())
+                        : ast instanceof Swc4jAstKeyValueProp pair ? pair.getValue()
+                        : ast instanceof Swc4jAstIdent id ? id : null;
+                if (value != null) {
+                    return compiler.getTypeResolver().inferElementType(value);
+                }
+            }
             if (methods.size() == 1) {
                 return compiler.getFunctionTypeResolver().getFunctionType(methods.get(0).methodInfo())
                         .substitute(memberResolver.getTypeArguments(interfaceType, methods.get(0).owner()));
@@ -1206,6 +1223,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>();
         Set<String> numberNames = new HashSet<>();
         Set<String> optional = new HashSet<>();
+        List<GenericTypeInfo.ElementType> parts = new ArrayList<>();
         GenericTypeInfo recordTypeInfo = null;
         boolean isRecord = true;
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
@@ -1225,6 +1243,17 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             }
             if (prop instanceof Swc4jAstSpreadElement) {
                 GenericTypeInfo typeInfo = type.genericTypeInfo();
+                if (typeInfo != null && typeInfo.getVariable() != null) {
+                    if (!members.isEmpty()) {
+                        parts.add(spreadMembers(members, optional, numberNames));
+                        members.clear();
+                        optional.clear();
+                        numberNames.clear();
+                    }
+                    parts.add(type);
+                    isRecord = false;
+                    continue;
+                }
                 if (typeInfo != null && typeInfo.isRecord()
                         && (recordTypeInfo == null || recordTypeInfo.equals(typeInfo))) {
                     recordTypeInfo = typeInfo;
@@ -1266,8 +1295,21 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 numberNames.add(name);
             }
         }
+        if (!parts.isEmpty()) {
+            parts.add(spreadMembers(members, optional, numberNames));
+            return GenericTypeInfo.ofIntersection(parts, typeResolver::intersect);
+        }
         return recordTypeInfo != null && isRecord ? recordTypeInfo : GenericTypeInfo.ofObject(
                 List.of(objectLit, members, optional), () -> members, () -> optional).withNumberNames(numberNames);
+    }
+
+    /** Snapshot the literal members between generic spreads in source order. */
+    private GenericTypeInfo.ElementType spreadMembers(Map<String, GenericTypeInfo.ElementType> members,
+                                                      Set<String> optional, Set<String> numbers) {
+        var fields = new LinkedHashMap<>(members);
+        var names = Set.copyOf(optional);
+        return GenericTypeInfo.ElementType.OBJECT.withTypeInfo(
+                GenericTypeInfo.ofObject(fields, () -> fields, () -> names).withNumberNames(Set.copyOf(numbers)));
     }
 
     /**

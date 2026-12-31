@@ -964,6 +964,76 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAdaptersWithFunctionConstants(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface User {
+                  name: String;
+                  age: int;
+                }
+                const show = (user: User): String => user.name + user.age;
+                function f() {
+                  const users = [{ name: "a", age: 30 }, { name: "b", age: 20 }];
+                  return users.map(show);
+                }""")).hasToString("[a30, b20]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface User {
+                  name: String;
+                }
+                const isAdmin = (user: User): boolean => user.name === "root";
+                function greet(user: User): String {
+                  return "hi " + user.name;
+                }
+                function f() {
+                  const user = { name: "a" };
+                  return greet(user);
+                }""")).isEqualTo("hi a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Named {
+                  name: String;
+                }
+                const length: (item: Named) => int = (item) => item.name.length;
+                class Person {
+                  constructor(readonly name: String) {}
+                }
+                function f() {
+                  const people: Array<Named> = [new Person("abc")];
+                  return people[0].name;
+                }""")).isEqualTo("abc");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Tree {
+                  value: int;
+                  children: Array<Tree>;
+                }
+                const sum = (tree: Tree): int =>
+                  tree.value + tree.children.reduce((total, child) => total + sum(child), 0);
+                function f() {
+                  return sum(JSON.parse('{"value":1,"children":[{"value":2,"children":[]}]}') as Tree);
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Event {
+                  name: String;
+                }
+                const HANDLERS: Record<String, (event: Event) => String> = { text: (event) => event.name };
+                function f() {
+                  const event = { name: "open" };
+                  return HANDLERS["text"](event);
+                }""")).isEqualTo("open");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Point {
+                  x: double;
+                  y: double;
+                }
+                const distance = (a: Point, b: Point): double =>
+                  (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+                function f() {
+                  const start = { x: 0, y: 0 };
+                  const end = { x: 3, y: 4 };
+                  return distance(start, end);
+                }""")).isEqualTo(25.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testAssertedObjectLiterals(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface O {
@@ -3755,6 +3825,99 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNumericParametersOfStructuralMethods(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                interface Meter {
+                  measure(options: { width: double }): double;
+                }
+                class IntMeter {
+                  measure(options: { width: int }): double {
+                    return options.width / 2.0;
+                  }
+                }
+                function f() {
+                  const meter: Meter = new IntMeter();
+                  return meter.measure({ width: 2.5 });
+                }""",
+                "Type IntMeter cannot be converted to Meter");
+        assertNotCompilable(jdkVersion, """
+                interface Meter {
+                  measure(sizes: Record<String, double>): double;
+                }
+                function f() {
+                  const meter: Meter = { measure: (sizes: Record<String, int>) => sizes["a"] / 2.0 };
+                  return meter.measure({ a: 2.5 });
+                }""",
+                "The callback parameter narrows a numeric type inside LinkedHashMap");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface Precise {
+                  half(value: double): double;
+                }
+                interface Rough {
+                  half(value: int): double;
+                }
+                class Calculator implements Rough {
+                  half(value: int): double {
+                    return value / 2.0;
+                  }
+                }
+                function f() {
+                  const rough: Rough = new Calculator();
+                  const precise: Precise = rough;
+                  return precise.half(2.5);
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("without losing precision");
+        assertNotCompilable(jdkVersion, """
+                type Precise = { half(value: double): double };
+                class Calculator {
+                  half(value: int): double {
+                    return value / 2.0;
+                  }
+                }
+                function f() {
+                  const precise: Precise = new Calculator();
+                  return precise.half(2.5);
+                }""",
+                "The members of Calculator do not fit the required object type");
+        assertNotCompilable(jdkVersion, """
+                interface Precise {
+                  half?(value: double): double;
+                }
+                class Calculator {
+                  half(value: int): double {
+                    return value / 2.0;
+                  }
+                }
+                function f() {
+                  const precise: Precise = new Calculator();
+                  return precise.half!(2.5);
+                }""",
+                "Type Calculator cannot be converted to Precise");
+        assertNotCompilable(jdkVersion, """
+                interface Meter { read(x: { n: double }): double; }
+                class IntMeter implements Meter {
+                  read(x: { n: int }): double {
+                    return x.n / 2.0;
+                  }
+                }
+                function f() {
+                  const meter: Meter = new IntMeter();
+                  return meter.read({ n: 2.5 });
+                }""", "its parameters narrow a numeric argument");
+        assertNotCompilable(jdkVersion, """
+                interface Meter { read?(n: double): double; }
+                class IntMeter implements Meter {
+                  read(n: int): double {
+                    return n / 2.0;
+                  }
+                }
+                function f() {
+                  const meter: Meter = new IntMeter();
+                  return meter.read!(2.5);
+                }""", "The implementation of read narrows a numeric argument");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testObjectLiteralsForInterfaces(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface P {
@@ -3873,6 +4036,58 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   const p: P = {l: [1]};
                   return p.l[0]/2
                 }""")).isEqualTo(0.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testObjectTextAndStructuralMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Point = { x: int; toString(): String };
+                function f() {
+                  const point: Point = { x: 1, toString: () => "P1" };
+                  return [point.toString(), `${point}`, "" + point];
+                }""")).hasToString("[P1, P1, P1]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const NOTHING = { size: 0, toString: () => "nothing" };
+                function f() {
+                  return NOTHING.toString() + NOTHING.size;
+                }""")).isEqualTo("nothing0");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  id: int;
+                  toString(): String;
+                }
+                class Item {
+                  id: int = 1;
+                }
+                function f() {
+                  const item: Printable = new Item();
+                  return item.id;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  id: int;
+                  toString?(): String;
+                }
+                class Item {
+                  id: int = 1;
+                }
+                function f() {
+                  const item: Printable = new Item();
+                  return item.toString!().length > 0;
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Printable {
+                  x: int;
+                  toString(): String;
+                }
+                function show(value: Printable): String {
+                  return value.toString();
+                }
+                function f() {
+                  const point = { x: 1 };
+                  return show(point);
+                }""")).isEqualTo("[object Object]");
     }
 
     @ParameterizedTest
@@ -4302,6 +4517,46 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOverloadedObjectMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Parser {
+                  parse(value: int): int;
+                  parse(value: String): String;
+                }
+                function f() {
+                  const parser: Parser = { parse: (value: any): any => value };
+                  return [parser.parse(1) + 1, parser.parse("a").toUpperCase()];
+                }""")).hasToString("[2, A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Adder {
+                  add(a: int): int;
+                  add(a: int, b: int): int;
+                }
+                function f() {
+                  const adder: Adder = {
+                    add(a: int, b: int = 10) {
+                      return a + b;
+                    },
+                  };
+                  return [adder.add(1), adder.add(1, 2)];
+                }""")).hasToString("[11, 3]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Parser = { parse(value: int): int; parse(value: String): String };
+                class Echo {
+                  parse(value: int): int;
+                  parse(value: String): String;
+                  parse(value: any): any {
+                    return value;
+                  }
+                }
+                function f() {
+                  const parser: Parser = new Echo();
+                  return [parser.parse(1) + 1, parser.parse("a").toUpperCase()];
+                }""")).hasToString("[2, A]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testReadonlyFieldsForProperties(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
                 interface P {
@@ -4330,6 +4585,58 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   return p.x;
                 }"""))
                 .isInstanceOf(JsTypeError.class).hasMessage("Cannot assign to read only property x of B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testReflectedFloatingPointWrites(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Position {
+                  x: double;
+                }
+                class Sprite {
+                  x: float = 0 as float;
+                }
+                function move(position: Position, x: double): boolean {
+                  position.x = x;
+                  return position.x > 0.09;
+                }
+                function f() {
+                  return move(new Sprite(), 0.1);
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Sprite {
+                  x: float = 0 as float;
+                  y: double = 0;
+                }
+                function f() {
+                  const sprite: any = new Sprite();
+                  sprite.x = 0.7;
+                  sprite.y = 0.7;
+                  return sprite.y;
+                }""")).isEqualTo(0.7D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Total {
+                  value: double = 0;
+                }
+                function f() {
+                  const total: any = new Total();
+                  const large: long = 9007199254740993;
+                  total.value = large;
+                  return total.value > 1;
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Sprite {
+                  x: float = 0 as float;
+                }
+                function set(target: any, name: String, value: double): void {
+                  target[name] = value;
+                }
+                function f() {
+                  const sprite = new Sprite();
+                  set(sprite, "x", 1 / 3.0);
+                  return sprite.x > 0.3;
+                }""")).isEqualTo(true);
     }
 
     @ParameterizedTest
@@ -5138,6 +5445,79 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   }
                   return 0
                 }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTypeAliasParents(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Shape = { name: String; area(): int };
+                class Square implements Shape {
+                  name = "square";
+                  constructor(private side: int) {}
+                  area() {
+                    return this.side * this.side;
+                  }
+                }
+                function f() {
+                  const square = new Square(3);
+                  return square.name + square.area();
+                }""")).isEqualTo("square9");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Options = { width: int };
+                interface BoxOptions extends Options {
+                  height: int;
+                }
+                function area(options: BoxOptions): int {
+                  return options.width * options.height;
+                }
+                function f() {
+                  return area({ width: 2, height: 3 });
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                interface Admin extends Entity {
+                  level: int;
+                }
+                function show(admin: Admin): String {
+                  return admin.id + admin.name + admin.level;
+                }
+                function f() {
+                  return show({ id: 1, name: "a", level: 2 });
+                }""")).isEqualTo("1a2");
+        assertNotCompilable(jdkVersion, """
+                interface HasId {
+                  id: int;
+                }
+                interface Named {
+                  name: String;
+                }
+                type Entity = HasId & Named;
+                class User implements Entity {
+                  id = 1;
+                }
+                function f() {
+                  return new User().id;
+                }""",
+                "Class User is not abstract and does not implement getName(): String of Named");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace Models {
+                  export type HasId<T> = { id: T };
+                  export namespace Public {
+                    export class Item implements HasId<String> {
+                      id = "book";
+                    }
+                  }
+                }
+                function f() {
+                  return new Models.Public.Item().id;
+                }""")).isEqualTo("book");
     }
 
     @ParameterizedTest

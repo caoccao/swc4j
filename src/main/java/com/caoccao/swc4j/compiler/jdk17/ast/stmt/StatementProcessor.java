@@ -234,6 +234,10 @@ public final class StatementProcessor extends BaseAstProcessor<ISwc4jAstStmt> {
         } else if (isVoid) {
             // The value of a void function is evaluated for its side effects
             compiler.getExpressionProcessor().generateDiscarded(code, classWriter, returnStmt.getArg().get());
+        } else if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(returnType)
+                && ConstantJavaType.ABBR_VOID.equals(compiler.getTypeResolver().inferTypeFromExpr(returnStmt.getArg().get()))) {
+            compiler.getExpressionProcessor().generateDiscarded(code, classWriter, returnStmt.getArg().get());
+            code.aconst_null();
         } else {
             compiler.getExpressionProcessor().generate(code, classWriter, returnStmt.getArg().get(), returnTypeInfo);
         }

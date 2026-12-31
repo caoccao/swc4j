@@ -324,9 +324,18 @@ public final class BridgeMethodProcessor {
             return null;
         }
         MethodInfo functionInfo = getFunctionInfo(field.fieldInfo().descriptor());
-        return functionInfo != null && ForwardingUtils.isForwardable(compiler,
-                ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()), methodInfo.returnType(), functionInfo)
-                ? field : null;
+        if (functionInfo == null) {
+            return null;
+        }
+        var arguments = new ArrayList<>(ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()));
+        var parameters = ScoreUtils.parseParameterDescriptors(functionInfo.descriptor());
+        var signature = field.fieldInfo().genericTypeInfo();
+        if (!functionInfo.isVarArgs() && arguments.size() < parameters.size() && signature != null
+                && signature.getRequiredParameterCount() >= 0 && arguments.size() >= signature.getRequiredParameterCount()
+                && parameters.subList(arguments.size(), parameters.size()).stream().noneMatch(TypeConversionUtils::isPrimitiveType)) {
+            arguments.addAll(parameters.subList(arguments.size(), parameters.size()));
+        }
+        return ForwardingUtils.isForwardable(compiler, arguments, methodInfo.returnType(), functionInfo) ? field : null;
     }
 
     /**
@@ -484,11 +493,14 @@ public final class BridgeMethodProcessor {
                 // The property can be optional, but the class has it
                 generateErrorMethod(classWriter, ast, methodInfo, "Cannot set property " + method.propertyName + " of "
                         + TypeConversionUtils.descriptorToTypeName("L" + internalName + ";") + " which has only a getter");
-            } else if (methodInfo.isObjectMethod()) {
+            } else if (methodInfo.isObjectMethod() && ClassHierarchyUtils.isInterface(compiler, method.owner)) {
                 // Inherit Object's implementation only after looking for a declared implementation or bridge.
                 continue;
             } else if (method.isOptional && method.propertyName != null) {
                 generateOptionalProperty(classWriter, ast, method, optionalFields);
+            } else if (method.isOptional && implementations.stream().anyMatch(candidate ->
+                    compiler.getInterfaceAdapterResolver().narrowsParameters(methodInfo, candidate))) {
+                throw getException(ast, "The implementation of " + method.name + " narrows a numeric argument");
             } else if (method.isOptional) {
                 // The runtime knows by the synthetic method that the object does not have the member
                 generateErrorMethod(classWriter, ast, methodInfo, method.name + " is not a function");
@@ -942,6 +954,9 @@ public final class BridgeMethodProcessor {
         if (methodInfo.access() != MemberAccess.PUBLIC && inheritedMethod.access() == MemberAccess.PUBLIC
                 || methodInfo.access() == MemberAccess.PRIVATE) {
             return "its access is weaker";
+        }
+        if (compiler.getInterfaceAdapterResolver().narrowsParameters(inheritedMethod, methodInfo)) {
+            return "its parameters narrow a numeric argument";
         }
         String type = methodInfo.returnType();
         String inheritedType = inheritedMethod.returnType();

@@ -35,6 +35,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
@@ -48,6 +49,7 @@ import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.math.BigInteger;
 import java.math.BigDecimal;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -59,6 +61,8 @@ import java.util.Set;
  * expected decides.
  */
 public final class LiteralUtils {
+    /** A null switch label, distinct from an expression that could not be folded. */
+    public static final Object NULL_CONSTANT = new Object();
     private LiteralUtils() {
     }
 
@@ -175,6 +179,9 @@ public final class LiteralUtils {
             return value;
         }
         if (values != null) {
+            if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
+                return NULL_CONSTANT;
+            }
             if (expr instanceof Swc4jAstTsAsExpr cast) {
                 return getConstantValue(compiler, cast.getExpr(), values);
             }
@@ -191,6 +198,16 @@ public final class LiteralUtils {
             }
             if (expr instanceof Swc4jAstUnaryExpr unary) {
                 Object operand = TypeGuardUtils.getValue(compiler, getConstantValue(compiler, unary.getArg(), values));
+                if (operand instanceof Boolean flag && unary.getOp() == Swc4jAstUnaryOp.Bang) {
+                    return !flag;
+                }
+                if (operand instanceof BigInteger integer) {
+                    return switch (unary.getOp()) {
+                        case Minus -> integer.negate();
+                        case Tilde -> integer.not();
+                        default -> null;
+                    };
+                }
                 if (operand instanceof BigDecimal number) {
                     return switch (unary.getOp()) {
                         case Plus -> number;
@@ -252,7 +269,8 @@ public final class LiteralUtils {
     }
 
     private static String constantText(Object value) {
-        return value instanceof BigDecimal number ? JsNumberUtils.toString(number.doubleValue()) : value.toString();
+        return value == NULL_CONSTANT ? "null"
+                : value instanceof BigDecimal number ? JsNumberUtils.toString(number.doubleValue()) : value.toString();
     }
 
     private static Object foldBinary(ByteCodeCompiler compiler, Swc4jAstBinExpr binary, Object left, Object right)
@@ -262,6 +280,17 @@ public final class LiteralUtils {
         }
         if (binary.getOp() == Swc4jAstBinaryOp.Add && (left instanceof String || right instanceof String)) {
             return constantText(left) + constantText(right);
+        }
+        if (left instanceof BigInteger a && right instanceof BigInteger b) {
+            return switch (binary.getOp()) {
+                case Add -> a.add(b);
+                case Sub -> a.subtract(b);
+                case Mul -> a.multiply(b);
+                case BitAnd -> a.and(b);
+                case BitOr -> a.or(b);
+                case BitXor -> a.xor(b);
+                default -> null;
+            };
         }
         if (!(left instanceof BigDecimal a && right instanceof BigDecimal b)) {
             return null;

@@ -33,6 +33,7 @@ import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstPat;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsIntersectionType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParenthesizedType;
@@ -764,7 +765,7 @@ public final class CallUtils {
             MethodInfo methodInfo,
             List<Argument> args,
             Map<Object, GenericTypeInfo.ElementType> typeArguments) throws Swc4jByteCodeCompilerException {
-        Map<Object, GenericTypeInfo.ElementType> result = new HashMap<>();
+        Inference result = new Inference(new HashMap<>(), new HashMap<>());
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         // The types of the parameters of a function come from the other arguments
         for (boolean isFunction : new boolean[]{false, true}) {
@@ -786,7 +787,7 @@ public final class CallUtils {
                 try {
                     if (isFunction) {
                         Map<Object, GenericTypeInfo.ElementType> knownTypes = new HashMap<>(typeArguments);
-                        knownTypes.putAll(result);
+                        knownTypes.putAll(result.types);
                         GenericTypeInfo.ElementType returnType = compiler.getArrowExpressionProcessor()
                                 .inferReturnType(arg.expr(), paramType.substitute(knownTypes));
                         if (returnType == null) {
@@ -800,17 +801,22 @@ public final class CallUtils {
                         GenericTypeInfo functionTypeInfo =
                                 compiler.getFunctionTypeResolver().getFunctionTypeInfo(paramType);
                         if (functionTypeInfo != null) {
-                            if (AstUtils.stripParentheses(arg.expr()) instanceof Swc4jAstArrowExpr arrow) {
-                                List<GenericTypeInfo.ElementType> parameters = functionTypeInfo.getParameterTypes();
-                                for (int j = 0; j < Math.min(parameters.size(), arrow.getParams().size()); j++) {
-                                    var pat = arrow.getParams().get(j);
-                                    if (compiler.getTypeResolver().getTypeAnn(pat).isPresent()) {
-                                        unify(compiler, typeParams, parameters.get(j),
-                                                compiler.getTypeResolver().extractParameterElementType(pat), result, false);
-                                    }
+                            var expression = AstUtils.stripParentheses(arg.expr());
+                            var parameters = functionTypeInfo.getParameterTypes();
+                            var patterns = expression instanceof Swc4jAstArrowExpr arrow ? arrow.getParams()
+                                    : expression instanceof Swc4jAstFnExpr fn ? fn.getFunction().getParams().stream()
+                                    .map(param -> param.getPat()).toList() : List.<ISwc4jAstPat>of();
+                            for (int j = 0; j < Math.min(parameters.size(), patterns.size()); j++) {
+                                    var pat = patterns.get(j);
+                                if (compiler.getTypeResolver().getTypeAnn(pat).isPresent()) {
+                                    unify(compiler, typeParams, parameters.get(j),
+                                            compiler.getTypeResolver().extractParameterElementType(pat), result, false);
                                 }
                             }
-                            unify(compiler, typeParams, functionTypeInfo.getReturnType(), returnType, result, true);
+                            var target = functionTypeInfo.getReturnType();
+                            unify(compiler, typeParams, target, applyNumericConstraint(compiler, target, returnType), result, true);
+                        } else if (paramType.genericTypeInfo() != null && paramType.genericTypeInfo().getVariable() != null) {
+                            unify(compiler, typeParams, paramType, compiler.getTypeResolver().inferElementType(arg.expr()), result, true);
                         }
                     } else {
                         unifyArgument(compiler, typeParams, paramType, arg.expr(), result);
@@ -820,8 +826,13 @@ public final class CallUtils {
                 }
             }
         }
-        HeritageUtils.applyDefaults(compiler, typeParams, result);
-        return result;
+        HeritageUtils.applyDefaults(compiler, typeParams, result.types, result.integers);
+        return result.types;
+    }
+
+    /** Integer arguments are provisional until the other arguments and numeric defaults are known. */
+    private record Inference(Map<Object, GenericTypeInfo.ElementType> types,
+                             Map<Object, GenericTypeInfo.ElementType> integers) {
     }
 
     /**
@@ -875,23 +886,52 @@ public final class CallUtils {
     /** Contextualize only literal numeric fields, preserving members beyond the constraint. */
     private static GenericTypeInfo.ElementType applyNumericConstraint(
             ByteCodeCompiler compiler, GenericTypeInfo.ElementType parameter, GenericTypeInfo.ElementType value) {
-        if (!hasConstraint(parameter) || value == null || value.genericTypeInfo() == null
-                || value.genericTypeInfo().getMembers() == null) {
+        return hasConstraint(parameter) ? contextualizeNumbers(compiler, parameter, value, new HashSet<>()) : value;
+    }
+
+    private static GenericTypeInfo.ElementType contextualizeNumbers(
+            ByteCodeCompiler compiler, GenericTypeInfo.ElementType expected, GenericTypeInfo.ElementType value,
+            Set<List<GenericTypeInfo.ElementType>> active) {
+        if (value == null || expected == null || expected.genericTypeInfo() == null
+                || !active.add(List.of(expected, value))) {
             return value;
         }
-        var actual = value.genericTypeInfo().getMembers();
-        var compared = value.genericTypeInfo().getComparedMembers();
-        var members = new HashMap<>(actual);
-        compiler.getTypeResolver().getMemberTypes(parameter, true).forEach((name, required) -> {
-            var member = compared.get(name);
-            if (member != null && member.type() != null && !member.type().equals(required.type())
-                    && (ConstantJavaType.LJAVA_LANG_NUMBER.equals(member.type()) && ArithmeticUtils.isFloatingPoint(required.type())
-                    || compiler.getMemberResolver().isNumericWidening(member.type(), required.type()))) {
-                members.put(name, required);
+        try {
+            var constraint = expected.genericTypeInfo();
+            var info = value.genericTypeInfo();
+            if (value.isKind(GenericTypeInfo.Kind.UNION)) {
+                return info.getElementTypes().stream().map(part -> contextualizeNumbers(compiler, expected, part, active))
+                        .reduce(compiler.getTypeResolver()::getCommonType).orElse(value);
             }
-        });
-        return members.equals(actual) ? value : value.withTypeInfo(GenericTypeInfo.ofObject(
-                members, () -> members, value.genericTypeInfo()::getOptionalMembers));
+            if (constraint.isArray() && constraint.getElementType() != null) {
+                var item = info == null ? null : info.getElementType();
+                var required = constraint.getElementType();
+                var converted = item == null && compiler.getMemberResolver().isNumericWidening(
+                        ConstantJavaType.ABBR_INTEGER, required.type()) ? required
+                        : contextualizeNumbers(compiler, required, item, active);
+                return converted == item ? value : value.withTypeInfo(GenericTypeInfo.ofArray(converted));
+            }
+            if (info == null || info.getMembers() == null) {
+                return value;
+            }
+            var actual = info.getMembers();
+            var compared = info.getComparedMembers();
+            var members = new HashMap<>(actual);
+            var expectedMembers = compiler.getTypeResolver().getMemberTypes(expected, true);
+            actual.forEach((name, member) -> {
+                var required = constraint.isRecord() ? constraint.getElementType() : expectedMembers.get(name);
+                if (required != null && ConstantJavaType.LJAVA_LANG_NUMBER.equals(compared.get(name).type())
+                        && compiler.getMemberResolver().isNumericWidening(ConstantJavaType.ABBR_INTEGER, required.type())) {
+                    members.put(name, required);
+                } else {
+                    members.put(name, contextualizeNumbers(compiler, required, member, active));
+                }
+            });
+            return members.equals(actual) ? value : value.withTypeInfo(GenericTypeInfo.ofObject(
+                    members, () -> members, info::getOptionalMembers));
+        } finally {
+            active.remove(List.of(expected, value));
+        }
     }
 
     private static boolean needsElementInference(GenericTypeInfo info, Swc4jAstArrayLit list) {
@@ -900,7 +940,9 @@ public final class CallUtils {
             return false;
         }
         var element = info.getElementType();
-        return info.isTuple() || element != null && element.isKind(GenericTypeInfo.Kind.TUPLE)
+        return info.isTuple() || element != null && (element.isKind(GenericTypeInfo.Kind.TUPLE)
+                || element.genericTypeInfo() != null && element.genericTypeInfo().getVariable() instanceof Swc4jAstTsTypeParam param
+                && param.getDefault().isPresent())
                 || hasConstraint(element) && list.getElems().stream().allMatch(item -> item.isPresent()
                 && AstUtils.stripParentheses(item.get().getExpr()) instanceof Swc4jAstObjectLit);
     }
@@ -908,7 +950,7 @@ public final class CallUtils {
     /** Match a list literal before inference combines its positions into one element type. */
     private static void unifyArgument(
             ByteCodeCompiler compiler, List<?> typeParams, GenericTypeInfo.ElementType parameter,
-            ISwc4jAstExpr expr, Map<Object, GenericTypeInfo.ElementType> result) throws Swc4jByteCodeCompilerException {
+            ISwc4jAstExpr expr, Inference result) throws Swc4jByteCodeCompilerException {
         GenericTypeInfo info = parameter.genericTypeInfo();
         var literal = AstUtils.stripParentheses(expr);
         if (literal instanceof Swc4jAstArrayLit list && needsElementInference(info, list)) {
@@ -922,7 +964,7 @@ public final class CallUtils {
             return;
         }
         var actual = inferLiteralType(compiler, expr);
-        if (literal instanceof Swc4jAstObjectLit) {
+        if (literal instanceof Swc4jAstObjectLit || literal instanceof Swc4jAstArrayLit || literal instanceof Swc4jAstCondExpr) {
             actual = applyNumericConstraint(compiler, parameter, actual);
         }
         unify(compiler, typeParams, parameter, actual, result, true);
@@ -933,7 +975,7 @@ public final class CallUtils {
             List<?> typeParams,
             GenericTypeInfo.ElementType paramType,
             GenericTypeInfo.ElementType type,
-            Map<Object, GenericTypeInfo.ElementType> result,
+            Inference result,
             boolean isValue) {
         unify(compiler, typeParams, paramType, type, result, isValue, new HashSet<>());
     }
@@ -943,7 +985,7 @@ public final class CallUtils {
             List<?> typeParams,
             GenericTypeInfo.ElementType paramType,
             GenericTypeInfo.ElementType type,
-            Map<Object, GenericTypeInfo.ElementType> result,
+            Inference result,
             boolean isValue,
             Set<List<GenericTypeInfo.ElementType>> visited) {
         GenericTypeInfo paramTypeInfo = paramType.genericTypeInfo();
@@ -956,9 +998,11 @@ public final class CallUtils {
             // Java has no numbers without a type
             boolean isInteger = TypeConversionUtils.isNumericPrimitive(primitiveType)
                     && !ArithmeticUtils.isFloatingPoint(primitiveType) && !(variable instanceof TypeVariable<?>);
-            if (typeParams.stream().anyMatch(typeParam -> typeParam == variable) && !(isValue && isInteger)
+            if (isValue && isInteger && variable instanceof Swc4jAstTsTypeParam param && param.getDefault().isPresent()) {
+                result.integers.put(variable, new GenericTypeInfo.ElementType(type.getBoxedType(), null));
+            } else if (typeParams.stream().anyMatch(typeParam -> typeParam == variable) && !(isValue && isInteger)
                     && !ArithmeticUtils.isUnknown(compiler, type)) {
-                result.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(),
+                result.types.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(),
                                 isNameOfMember(variable) ? type.genericTypeInfo() : type.withoutLiterals()),
                         (type1, type2) -> compiler.getTypeResolver().getCommonType(type1, type2));
             }
@@ -968,19 +1012,19 @@ public final class CallUtils {
         if (!visited.add(List.of(paramType, type))) {
             return;
         }
-        if (paramTypeInfo.getMembers() != null && !ArithmeticUtils.isUnknown(compiler, type)) {
-            paramTypeInfo.getMembers().forEach((name, member) -> {
-                GenericTypeInfo.ElementType actual = compiler.getTypeResolver().getMemberType(type, name);
-                if (actual != null && member.genericTypeInfo() != null) {
-                    unify(compiler, typeParams, member, actual, result, false, visited);
+        if (paramTypeInfo.getMembers() != null && !ArithmeticUtils.isUnknown(compiler, type)
+                || paramTypeInfo.isRecord() && type.genericTypeInfo() != null && type.genericTypeInfo().getMembers() != null) {
+            var compared = type.genericTypeInfo() == null ? null : type.genericTypeInfo().getComparedMembers();
+            var members = compared == null ? compiler.getTypeResolver().getMemberTypes(type, true) : compared;
+            members.forEach((name, actual) -> {
+                var member = paramTypeInfo.isRecord() ? paramTypeInfo.getElementType() : paramTypeInfo.getMembers().get(name);
+                if (member != null && member.genericTypeInfo() != null) {
+                    boolean integer = ConstantJavaType.LJAVA_LANG_NUMBER.equals(actual.type());
+                    unify(compiler, typeParams, member, integer
+                            ? new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null) : actual,
+                            result, integer, visited);
                 }
             });
-            return;
-        }
-        if (paramTypeInfo.isRecord() && type.genericTypeInfo() != null && type.genericTypeInfo().getMembers() != null) {
-            for (var member : type.genericTypeInfo().getMembers().values()) {
-                unify(compiler, typeParams, paramTypeInfo.getElementType(), member, result, false, visited);
-            }
             return;
         }
         if (paramTypeInfo.getKind() == GenericTypeInfo.Kind.CLASS) {
@@ -989,6 +1033,16 @@ public final class CallUtils {
         }
         GenericTypeInfo typeInfo = compiler.getMemberResolver().getCollectionTypeInfo(type);
         if (typeInfo == null) {
+            if (paramTypeInfo.isArray() && paramTypeInfo.getElementType() != null
+                    && ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_UTIL_LIST)) {
+                // A mutable list of integers has no fixed element type. An unknown element is
+                // still an argument, so do not cast its values to an unrelated default.
+                var item = paramTypeInfo.getElementType().genericTypeInfo();
+                if (item != null && item.getVariable() instanceof Swc4jAstTsTypeParam param
+                        && param.getDefault().isPresent() && typeParams.contains(param)) {
+                    result.types.putIfAbsent(param, GenericTypeInfo.ElementType.OBJECT);
+                }
+            }
             if (paramTypeInfo.isArray() && TypeConversionUtils.isArrayDescriptor(type.type())) {
                 unify(compiler, typeParams, paramTypeInfo.getElementType(), new GenericTypeInfo.ElementType(
                         TypeConversionUtils.getArrayElementType(type.type()), null), result, false, visited);
@@ -1017,7 +1071,7 @@ public final class CallUtils {
             List<?> typeParams,
             GenericTypeInfo.ElementType paramType,
             GenericTypeInfo.ElementType type,
-            Map<Object, GenericTypeInfo.ElementType> result,
+            Inference result,
             Set<List<GenericTypeInfo.ElementType>> visited) {
         List<GenericTypeInfo.ElementType> paramTypeArguments = paramType.genericTypeInfo().getElementTypes();
         GenericTypeInfo typeInfo = type.genericTypeInfo();

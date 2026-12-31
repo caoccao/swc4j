@@ -28,6 +28,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -70,6 +71,23 @@ public final class ForwardingUtils {
             slots = unpackRest(code, classWriter, localVariableTable, paramTypes, slots, targetTypes.size());
         }
         int fixedCount = getFixedCount(compiler, paramTypes, target);
+        if (fixedCount > paramTypes.size()) {
+            // A shorter overload can omit trailing defaulted parameters of a function field.
+            code.dup();
+            CodeGeneratorUtils.loadInt(code, classWriter, paramTypes.size());
+            CodeGeneratorUtils.loadInt(code, classWriter, fixedCount);
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
+                    "omitTrailingArguments", "(Ljava/lang/Object;II)V"));
+            slots = Arrays.copyOf(slots, fixedCount);
+            while (paramTypes.size() < fixedCount) {
+                int index = paramTypes.size();
+                paramTypes.add(targetTypes.get(index));
+                slots[index] = localVariableTable.allocateTemporary(targetTypes.get(index));
+                code.aconst_null();
+                code.astore(slots[index]);
+            }
+        }
         // The instance of a function knows if the caller omits an argument whose parameter can also be null
         boolean isOmissionPossible = target.isStatic() && !target.signature().nullableDefaults().isEmpty();
         int omissionSlot = !isOmissionPossible ? -1 : localVariableTable.allocateTemporary("Ljava/util/BitSet;");

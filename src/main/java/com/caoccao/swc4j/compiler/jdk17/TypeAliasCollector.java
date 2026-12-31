@@ -17,11 +17,20 @@
 
 package com.caoccao.swc4j.compiler.jdk17;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsEntityName;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsTypeElement;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsTypeAliasDecl;
+import com.caoccao.swc4j.ast.ts.*;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.memory.ScopedTypeAliasRegistry;
 
-import java.util.List;
+import java.util.*;
 
 /**
  * Registers the type aliases of the program. They are resolved when they are used, so their order does not matter.
@@ -36,6 +45,101 @@ public final class TypeAliasCollector {
      */
     public TypeAliasCollector(ByteCodeCompiler compiler) {
         this.compiler = compiler;
+    }
+
+    /**
+     * Give an alias a JVM interface when a parent list or several signatures need one.
+     * Other aliases keep their normal structural representation.
+     *
+     * @param declarations the declarations, updated before type registration
+     */
+    public void materializeInterfaces(List<DeclarationCollector.Declaration> declarations) {
+        Map<String, Integer> aliases = new HashMap<>();
+        Set<String> names = new HashSet<>();
+        Queue<String> pending = new ArrayDeque<>();
+        for (int i = 0; i < declarations.size(); i++) {
+            var declaration = declarations.get(i);
+            if (declaration.decl() instanceof Swc4jAstTsTypeAliasDecl alias) {
+                String name = declaration.getQualifiedName(alias.getId().getSym());
+                aliases.put(name, i);
+                names.add(name);
+                if (alias.getTypeAnn() instanceof Swc4jAstTsTypeLit literal) {
+                    Set<String> methods = new HashSet<>();
+                    for (var member : literal.getMembers()) {
+                        if (member instanceof Swc4jAstTsMethodSignature method && method.getKey() instanceof Swc4jAstIdent id
+                                && !methods.add(id.getSym())) {
+                            pending.add(name);
+                        }
+                    }
+                }
+            } else if (declaration.decl() instanceof Swc4jAstClassDecl clazz) {
+                names.add(declaration.getQualifiedName(clazz.getIdent().getSym()));
+            } else if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl iface) {
+                names.add(declaration.getQualifiedName(iface.getId().getSym()));
+            }
+        }
+        for (var declaration : declarations) {
+            if (declaration.decl() instanceof Swc4jAstClassDecl clazz) {
+                addParents(declaration, clazz.getClazz().getImplements(), names, pending);
+            } else if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl iface) {
+                addParents(declaration, iface.getExtends(), names, pending);
+            }
+        }
+        while (!pending.isEmpty()) {
+            Integer index = aliases.remove(pending.remove());
+            if (index == null) {
+                continue;
+            }
+            var declaration = declarations.get(index);
+            var alias = (Swc4jAstTsTypeAliasDecl) declaration.decl();
+            var parts = alias.getTypeAnn() instanceof Swc4jAstTsIntersectionType intersection
+                    ? intersection.getTypes() : List.of(alias.getTypeAnn());
+            if (parts.stream().anyMatch(part -> !(part instanceof Swc4jAstTsTypeLit || part instanceof Swc4jAstTsTypeRef))) {
+                continue;
+            }
+            List<ISwc4jAstTsTypeElement> members = new ArrayList<>();
+            List<Swc4jAstTsExprWithTypeArgs> parents = new ArrayList<>();
+            for (var part : parts) {
+                if (part instanceof Swc4jAstTsTypeLit literal) {
+                    members.addAll(literal.getMembers());
+                } else if (part instanceof Swc4jAstTsTypeRef ref) {
+                    parents.add(new Swc4jAstTsExprWithTypeArgs(asExpression(ref.getTypeName()),
+                            ref.getTypeParams().orElse(null), ref.getSpan()));
+                }
+            }
+            addParents(declaration, parents, names, pending);
+            var iface = new Swc4jAstTsInterfaceDecl(alias.getId(), false, alias.getTypeParams().orElse(null),
+                    parents, new Swc4jAstTsInterfaceBody(members, alias.getSpan()), alias.getSpan());
+            declarations.set(index, new DeclarationCollector.Declaration(
+                    iface, declaration.packageName(), declaration.isExported()));
+        }
+    }
+
+    private void addParents(DeclarationCollector.Declaration declaration, List<Swc4jAstTsExprWithTypeArgs> parents,
+                            Set<String> names, Queue<String> pending) {
+        for (var parent : parents) {
+            String name = AstUtils.extractQualifiedName(parent.getExpr());
+            String namespace = declaration.packageName();
+            while (name != null) {
+                String fullName = namespace.isEmpty() ? name : namespace + "." + name;
+                if (names.contains(fullName)) {
+                    pending.add(fullName);
+                    break;
+                }
+                if (namespace.isEmpty()) {
+                    break;
+                }
+                namespace = namespace.substring(0, Math.max(0, namespace.lastIndexOf('.')));
+            }
+        }
+    }
+
+    private ISwc4jAstExpr asExpression(ISwc4jAstTsEntityName name) {
+        if (name instanceof Swc4jAstIdent id) {
+            return id;
+        }
+        var qualified = (Swc4jAstTsQualifiedName) name;
+        return new Swc4jAstMemberExpr(asExpression(qualified.getLeft()), qualified.getRight(), qualified.getSpan());
     }
 
     /**

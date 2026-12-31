@@ -397,7 +397,7 @@ public final class ObjectApiUtils {
                 && !FunctionApiUtils.isFunction(object) && MemberApiUtils.isDeclaredInTypeScript(type)) {
             for (var method : type.getMethods()) {
                 var member = MemberApiUtils.getSourceName(method);
-                if (Modifier.isAbstract(method.getModifiers()) && !member.isIndex()
+                if (Modifier.isAbstract(method.getModifiers()) && !FunctionApiUtils.isObjectMethod(method) && !member.isIndex()
                         && !member.isOptional() && !hasMember(member.name(), object)) {
                     throw FunctionApiUtils.getTypeError(object.getClass().getName() + " lacks required member "
                             + member.name() + " of " + type.getName());
@@ -733,7 +733,12 @@ public final class ObjectApiUtils {
         if (object != null && (object instanceof List<?> || object.getClass().isArray())) {
             return toText(object, ",", outerLists);
         }
-        return object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord) ? "[object Object]" : String.valueOf(object);
+        if (object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord)) {
+            Object method = ((Map<?, ?>) object).get("toString");
+            return FunctionApiUtils.isFunction(method)
+                    ? String.valueOf(FunctionApiUtils.call(method, new Object[0])) : "[object Object]";
+        }
+        return String.valueOf(object);
     }
 
     /**

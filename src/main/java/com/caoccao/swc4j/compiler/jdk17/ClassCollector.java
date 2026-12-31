@@ -68,6 +68,7 @@ public final class ClassCollector {
      * that a declared method wins.
      */
     private final Map<String, Integer> declaredCounts = new HashMap<>();
+    private final Map<Swc4jAstFunction, ReturnTypeInfo> returnTypes = new IdentityHashMap<>();
 
     /**
      * Instantiates a new class collector.
@@ -213,7 +214,21 @@ public final class ClassCollector {
      * @throws Swc4jByteCodeCompilerException if the type of a member cannot be resolved or a class is not valid
      */
     public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+        InterfaceAdapterResolver adapters = compiler.getInterfaceAdapterResolver();
+        adapters.beginCollection();
+        boolean complete = false;
+        try {
+            collectDeclarations(declarations);
+            complete = true;
+        } finally {
+            adapters.endCollection(complete);
+        }
+    }
+
+    private void collectDeclarations(List<DeclarationCollector.Declaration> declarations)
+            throws Swc4jByteCodeCompilerException {
         accessorNameResolver.clear();
+        returnTypes.clear();
         collectedMethodInfos.clear();
         declaredCounts.clear();
         var registry = compiler.getMemory().getScopedJavaTypeRegistry();
@@ -310,33 +325,17 @@ public final class ClassCollector {
         }
     }
 
-    private void registerParameterProperties(
-            ClassInfo classInfo, Swc4jAstConstructor constructor, List<PendingMember> pendingMembers)
+    /** Resolve the fields in the same scope as the signature, including earlier parameters and captures. */
+    private void collectParameterProperties(JavaTypeInfo typeInfo, Swc4jAstConstructor constructor)
             throws Swc4jByteCodeCompilerException {
-        JavaTypeInfo typeInfo = classInfo.typeInfo;
-        List<String> names = new ArrayList<>();
         for (var param : constructor.getParams()) {
             if (param instanceof Swc4jAstTsParamProp property && property.getParam() instanceof ISwc4jAstPat pat) {
-                names.add(compiler.getTypeResolver().extractParameterName(pat));
+                String name = compiler.getTypeResolver().extractParameterName(pat);
+                GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pat);
+                typeInfo.addField(name, new FieldInfo(JvmNameUtils.encode(name), type.type(), false, Optional.empty(),
+                        MemberAccess.of(property.getAccessibility()), property.isReadonly(), type.genericTypeInfo(),
+                        null, findInheritedField(property, typeInfo, name, type.type())));
             }
-        }
-        if (!names.isEmpty()) {
-            deferIfPending(classInfo, pendingMembers, constructor, names, () -> {
-                compiler.getVariableAnalyzer().inferParameterTypes(getConstructorPats(constructor));
-                for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
-                    if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
-                        String name = compiler.getTypeResolver().extractParameterName(pat);
-                        if (name != null && !name.isEmpty() && typeInfo.getField(name) == null) {
-                            GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pat);
-                            typeInfo.addField(name, new FieldInfo(
-                                    JvmNameUtils.encode(name), type.type(), false,
-                                    Optional.empty(), MemberAccess.of(tsParamProp.getAccessibility()),
-                                    tsParamProp.isReadonly(), type.genericTypeInfo(), null,
-                                    findInheritedField(tsParamProp, typeInfo, name, type.type())));
-                        }
-                    }
-                }
-            });
         }
     }
 
@@ -345,7 +344,10 @@ public final class ClassCollector {
         List<MethodInfo> constructors = new ArrayList<>();
         for (ISwc4jAstClassMember member : classInfo.clazz.getBody()) {
             if (member instanceof Swc4jAstConstructor constructor && constructor.getBody().isPresent()) {
-                constructors.addAll(MethodSignatureUtils.getSignatures(compiler, ConstantJavaMethod.METHOD_INIT, getConstructorPats(constructor),
+                List<ISwc4jAstPat> pats = getConstructorPats(constructor);
+                compiler.getVariableAnalyzer().inferParameterTypes(pats);
+                collectParameterProperties(classInfo.typeInfo, constructor);
+                constructors.addAll(MethodSignatureUtils.getSignatures(compiler, ConstantJavaMethod.METHOD_INIT, pats,
                         compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID),
                         false, false, MemberAccess.of(constructor.getAccessibility()), false, Optional.empty(),
                         Optional.empty()));
@@ -403,7 +405,13 @@ public final class ClassCollector {
             } else if (member instanceof Swc4jAstConstructor constructor) {
                 for (ISwc4jAstParamOrTsParamProp param : constructor.getParams()) {
                     if (param instanceof Swc4jAstTsParamProp tsParamProp && tsParamProp.getParam() instanceof ISwc4jAstPat pat) {
-                        publicNames.add(compiler.getTypeResolver().extractParameterName(pat));
+                        // Reserve the field before ordinary fields, even if its type depends on a later declaration.
+                        String name = compiler.getTypeResolver().extractParameterName(pat);
+                        publicNames.add(name);
+                        checkDuplicateField(tsParamProp, classInfo.typeInfo, name);
+                        classInfo.typeInfo.addField(name, new FieldInfo(JvmNameUtils.encode(name), null, false,
+                                Optional.empty(), MemberAccess.of(tsParamProp.getAccessibility()),
+                                tsParamProp.isReadonly(), null, null, null));
                     }
                 }
             }
@@ -427,9 +435,6 @@ public final class ClassCollector {
                 addField(classInfo, pendingMembers, privateProp, MemberResolver.getPrivateName(name),
                         getJvmName(name, publicNames), privateProp.getTypeAnn(), privateProp.getValue(),
                         privateProp.isStatic(), privateProp.isOptional(), MemberAccess.PRIVATE, privateProp.isReadonly());
-            } else if (member instanceof Swc4jAstConstructor constructor) {
-                // Resolve parameter properties and signatures together once their dependencies are ready.
-                registerParameterProperties(classInfo, constructor, pendingMembers);
             } else if (member instanceof Swc4jAstTsIndexSignature indexSignature) {
                 if (indexSignature.isStatic() || !(indexSignature.getParams().get(0) instanceof ISwc4jAstPat pat)) {
                     throw getException(member, "Static index signatures are not supported");
@@ -542,6 +547,8 @@ public final class ClassCollector {
         context.pushTypeParameterScope(
                 method.function.getTypeParams().map(TypeParameterScope::fromDecl).orElse(null));
         inferNumericDefaults(method);
+        method.function.getBody().ifPresent(body -> context.setSharedDeclarations(
+                BindingAnalyzer.findSharedDeclarations(method.function.getParams(), body)));
         compiler.getVariableAnalyzer().analyzeParameters(method.function);
         ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver()
                 .analyzeReturnType(method.function, method.function.getBody().orElse(null));
@@ -555,6 +562,7 @@ public final class ClassCollector {
                     method.classInfo.typeInfo, method.name, JvmNameUtils.getSetterName(method.name), false);
             returnTypeInfo = compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(ConstantJavaType.ABBR_VOID);
         }
+        returnTypes.put(method.function, returnTypeInfo);
         List<MethodInfo> methodInfos = MethodSignatureUtils.getSignatures(
                 compiler, jvmName, pats, returnTypeInfo, method.isStatic, method.isAbstract, method.access,
                 !method.isStatic && isReturningThis(method.function), method.function.getTypeParams(),
@@ -858,6 +866,16 @@ public final class ClassCollector {
         // The constructor of the subclass sets the field, too
         ownerTypeInfo.addRedeclaredField(field.getStoredField().fieldInfo().name());
         return field;
+    }
+
+    /**
+     * Get the result type that callers use for this method.
+     *
+     * @param function the declaration
+     * @return the collected type or null for a function generated outside collection
+     */
+    public ReturnTypeInfo getReturnType(Swc4jAstFunction function) {
+        return returnTypes.get(function);
     }
 
     private List<ISwc4jAstPat> getConstructorPats(Swc4jAstConstructor constructor) throws Swc4jByteCodeCompilerException {

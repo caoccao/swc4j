@@ -310,7 +310,10 @@ public final class MethodGenerationUtils {
                 context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(function.getParams(), functionBody));
             }
             int[] slots = compiler.getVariableAnalyzer().analyzeParameters(function);
-            ReturnTypeInfo returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
+            ReturnTypeInfo returnTypeInfo = compiler.getClassCollector().getReturnType(function);
+            if (returnTypeInfo == null) {
+                returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
+            }
             String descriptor = getDescriptor(compiler, pats, returnTypeInfo);
             if (functionBody == null) {
                 addAbstractMethod(compiler, classWriter, getAccessFlags(accessFlags, pats), name, descriptor, ast);

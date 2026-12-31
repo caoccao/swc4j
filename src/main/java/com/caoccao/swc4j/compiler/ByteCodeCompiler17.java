@@ -55,6 +55,7 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
         importDeclProcessor.processImports(nodes);
         List<DeclarationCollector.Declaration> declarations = DeclarationCollector.collect(
                 memory.getScopedSourceCode().getSourceCode(), nodes, options.packagePrefix());
+        typeAliasCollector.materializeInterfaces(declarations);
         registerTypes(declarations);
         typeAliasCollector.collect(declarations);
         functionDeclarationProcessor.collect(declarations);

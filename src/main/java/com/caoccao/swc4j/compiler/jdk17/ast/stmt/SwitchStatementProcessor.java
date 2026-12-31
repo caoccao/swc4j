@@ -516,6 +516,9 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             return NULL_LABEL;
         }
         Object labelValue = LiteralUtils.getCaseConstant(compiler, expr);
+        if (labelValue == LiteralUtils.NULL_CONSTANT) {
+            return NULL_LABEL;
+        }
         EnumMember enumMember = getEnumMember(labelValue);
         Object constant = enumMember == null ? labelValue : null;
         if (constant instanceof BigInteger && ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) {

@@ -329,9 +329,18 @@ public abstract class ValueLocation {
             return null;
         }
         var visible = ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType.type())
+                || memberExpr.getProp() instanceof Swc4jAstComputedPropName && getMemberName(compiler, memberExpr) == null
                 ? compiler.getTypeResolver().toVisibleType(objType) : objType;
         for (GenericTypeInfo.ElementType type : visible.isKind(GenericTypeInfo.Kind.INTERSECTION)
                 ? visible.genericTypeInfo().getElementTypes() : List.of(visible)) {
+            if (visible.isKind(GenericTypeInfo.Kind.INTERSECTION) && type.isKind(GenericTypeInfo.Kind.RECORD)) {
+                // A generated instance stores its index entries separately from the declared fields.
+                return narrow(compiler, memberExpr, new EntryLocation(compiler, memberExpr,
+                        (code, writer) -> compiler.getExpressionProcessor().generateValue(code, writer, memberExpr.getObj(), objType.type()),
+                        GenericTypeInfo.ElementType.OBJECT.withTypeInfo(type.genericTypeInfo()),
+                        memberExpr.getProp() instanceof Swc4jAstComputedPropName key ? key.getExpr() : null,
+                        getMemberName(compiler, memberExpr)));
+            }
             ValueLocation location = ofMember(
                     compiler, memberExpr, type, getMemberName(compiler, memberExpr),
                     memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName
@@ -485,7 +494,11 @@ public abstract class ValueLocation {
                 for (Object key : keys.getLiterals()) {
                     String candidate = String.valueOf(key);
                     memberResolver.findAccessibleField(ast, owner, candidate, objType);
-                    memberResolver.checkPendingMember(owner, candidate);
+                    // A key union can include the method currently being inferred. Its result cannot
+                    // refine a read of several different members until all of them have a type.
+                    if (keys.getLiterals().size() == 1) {
+                        memberResolver.checkPendingMember(owner, candidate);
+                    }
                 }
             }
             var members = compiler.getTypeResolver().getMemberTypes(objElementType, true);

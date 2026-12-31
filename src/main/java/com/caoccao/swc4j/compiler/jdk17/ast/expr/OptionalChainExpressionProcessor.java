@@ -128,6 +128,13 @@ public final class OptionalChainExpressionProcessor extends BaseAstProcessor<Swc
             return type;
         }
         boolean isMethod = memberExpr != null && !isFunctionField(memberExpr);
+        if (!isMethod && memberExpr != null && memberExpr.getProp() instanceof Swc4jAstComputedPropName
+                && compiler.getTypeResolver().extractMemberExprPropName(memberExpr) != null) {
+            // A bracket lookup can also yield a bound function. Only a declared overload needs
+            // the direct call path, which converts the implementation result to the selected type.
+            var method = callProcessor.getMemberProcessor().findMethod(optChainExpr, memberExpr, args);
+            isMethod = method != null && method.declaration() != method.methodInfo();
+        }
         if (isMethod && ValueLocation.getClassReference(compiler, memberExpr.getObj()) != null) {
             callProcessor.generateCall(code, classWriter, optChainExpr, memberExpr, args, optCall.getTypeArgs(), null);
         } else if (isMethod) {

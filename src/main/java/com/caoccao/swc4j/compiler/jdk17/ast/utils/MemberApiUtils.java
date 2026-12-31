@@ -134,17 +134,18 @@ final class MemberApiUtils {
      */
     static Object[] convertArguments(Method method, Object[] args) {
         Class<?>[] types = method.getParameterTypes();
+        String argument = "an argument of " + method.getName();
         Object[] result = new Object[types.length];
         for (int i = 0; i < types.length; i++) {
             if (method.isVarArgs() && i == types.length - 1
                     && !(args.length == types.length && types[i].isInstance(args[i]))) {
                 Object array = Array.newInstance(types[i].getComponentType(), Math.max(0, args.length - i));
                 for (int j = i; j < args.length; j++) {
-                    Array.set(array, j - i, convert(args[j], types[i].getComponentType()));
+                    Array.set(array, j - i, convertChecked(argument, args[j], types[i].getComponentType()));
                 }
                 result[i] = array;
             } else {
-                result[i] = i < args.length ? convert(args[i], types[i]) : null;
+                result[i] = i < args.length ? convertChecked(argument, args[i], types[i]) : null;
             }
         }
         return result;
@@ -622,9 +623,9 @@ final class MemberApiUtils {
         Property property = findProperty(object.getClass(), name);
         try {
             if (property.setter != null) {
-                property.setter.invoke(object, convertProperty(name, value, property.setter.getParameterTypes()[0]));
+                property.setter.invoke(object, convertChecked(name, value, property.setter.getParameterTypes()[0]));
             } else if (property.field != null && !Modifier.isFinal(property.field.getModifiers())) {
-                property.field.set(object, convertProperty(name, value, property.field.getType()));
+                property.field.set(object, convertChecked(name, value, property.field.getType()));
             } else {
                 return false;
             }
@@ -639,10 +640,11 @@ final class MemberApiUtils {
         }
     }
 
-    /** An adapter can expose a wider writable type. Check the actual value at the write. */
-    private static Object convertProperty(String name, Object value, Class<?> type) {
+    /** A reflected argument or write must fit the actual integer type of the member. */
+    private static Object convertChecked(String name, Object value, Class<?> type) {
         Object converted = convert(value, type);
         if (value instanceof Number number && converted instanceof Number result && value != converted
+                && type != float.class && type != Float.class && type != double.class && type != Double.class
                 && !NumberApiUtils.isEqual(number, result)) {
             throw FunctionApiUtils.getTypeError("The value " + number + " cannot be stored in " + name
                     + " without losing precision");

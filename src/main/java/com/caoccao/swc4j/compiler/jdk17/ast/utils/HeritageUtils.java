@@ -140,10 +140,12 @@ public final class HeritageUtils {
      * @param compiler the compiler
      * @param parameters the declared type parameters
      * @param inferred the inferred types, updated with missing defaults
+     * @param integers integer arguments that can still widen to a numeric default
      * @throws Swc4jByteCodeCompilerException if the default cannot be resolved
      */
     public static void applyDefaults(ByteCodeCompiler compiler, List<?> parameters,
-                                     Map<Object, GenericTypeInfo.ElementType> inferred) throws Swc4jByteCodeCompilerException {
+                                     Map<Object, GenericTypeInfo.ElementType> inferred,
+                                     Map<Object, GenericTypeInfo.ElementType> integers) throws Swc4jByteCodeCompilerException {
         if (parameters.stream().noneMatch(p -> p instanceof Swc4jAstTsTypeParam param
                 && param.getDefault().isPresent() && !inferred.containsKey(param))) {
             return;
@@ -161,7 +163,11 @@ public final class HeritageUtils {
                 if (parameter instanceof Swc4jAstTsTypeParam param) {
                     String name = param.getName().getSym();
                     if (!inferred.containsKey(param) && param.getDefault().isPresent()) {
-                        inferred.put(param, compiler.getTypeResolver().resolveDefault(param));
+                        var fallback = compiler.getTypeResolver().resolveDefault(param);
+                        var integer = integers.get(param);
+                        inferred.put(param, integer == null || ArithmeticUtils.isUnknown(compiler, fallback)
+                                || compiler.getMemberResolver().isNumericWidening(integer.type(), fallback.type())
+                                ? fallback : integer);
                     }
                     if (inferred.containsKey(param)) {
                         scope.setTypeArgument(name, inferred.get(param));

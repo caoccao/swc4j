@@ -44,6 +44,31 @@ public final class AstUtils {
     }
 
     /**
+     * Read a member name without evaluating its type, including in recursive type literals.
+     *
+     * @param compiler the compiler
+     * @param element the member declaration
+     * @return the name or null for an unnamed signature
+     * @throws Swc4jByteCodeCompilerException if a computed name is not constant
+     */
+    public static String extractSignatureName(ByteCodeCompiler compiler, ISwc4jAstTsTypeElement element)
+            throws Swc4jByteCodeCompilerException {
+        if (element instanceof Swc4jAstTsMethodSignature method) {
+            return extractSignatureName(compiler, method.getKey());
+        }
+        if (element instanceof Swc4jAstTsPropertySignature property) {
+            return extractSignatureName(compiler, property.getKey());
+        }
+        if (element instanceof Swc4jAstTsGetterSignature getter) {
+            return extractSignatureName(compiler, getter.getKey());
+        }
+        if (element instanceof Swc4jAstTsSetterSignature setter) {
+            return extractSignatureName(compiler, setter.getKey());
+        }
+        return null;
+    }
+
+    /**
      * Extracts an arrow expression from possibly parenthesized expression.
      *
      * @param expr the expression to unwrap

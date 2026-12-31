@@ -38,6 +38,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -389,7 +390,8 @@ public final class LiteralTypeUtils {
                     return true;
                 }
             }
-            return false;
+            return !LiteralUtils.isContextual(innerExpr)
+                    && isFittingType(compiler, compiler.getTypeResolver().inferElementType(innerExpr), type);
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit) {
             return isFittingObject(compiler, objectLit, type);
@@ -538,11 +540,50 @@ public final class LiteralTypeUtils {
         Map<String, GenericTypeInfo.ElementType> members = typeInfo == null ? null : typeInfo.getComparedMembers();
         Map<String, GenericTypeInfo.ElementType> targetMembers =
                 targetTypeInfo == null ? null : targetTypeInfo.getComparedMembers();
+        if (type.isKind(GenericTypeInfo.Kind.FUNCTION) && targetType.isKind(GenericTypeInfo.Kind.FUNCTION)) {
+            var parameters = typeInfo.getParameterTypes();
+            var arguments = targetTypeInfo.getParameterTypes();
+            for (int i = 0; i < Math.min(arguments.size(), parameters.size()); i++) {
+                if (compiler.getInterfaceAdapterResolver().narrowsNumber(arguments.get(i), parameters.get(i))) {
+                    return false;
+                }
+            }
+        }
         if (targetMembers != null) {
-            return members == null ? !TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(type.type()))
-                    : targetMembers.entrySet().stream().allMatch(entry -> members.containsKey(entry.getKey())
-                    ? isFittingType(compiler, members.get(entry.getKey()), entry.getValue(), comparedTypes)
+            var available = members == null ? compiler.getTypeResolver().getMemberTypes(type, true) : members;
+            if (members == null && (ConstantJavaType.LJAVA_LANG_STRING.equals(type.type())
+                    || TypeConversionUtils.isArrayDescriptor(type.type())
+                    || ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_UTIL_LIST))) {
+                available.put("length", new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null));
+            }
+            if (members == null && ClassHierarchyUtils.isAssignable(compiler, type.type(), ConstantJavaType.LJAVA_LANG_THROWABLE)) {
+                var text = new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_STRING, null);
+                available.put("name", text);
+                available.put("message", text);
+            }
+            return (targetMembers.isEmpty() || !Collections.disjoint(available.keySet(), targetMembers.keySet()))
+                    && targetMembers.entrySet().stream().allMatch(entry -> available.containsKey(entry.getKey())
+                    ? isFittingType(compiler, available.get(entry.getKey()), entry.getValue(), comparedTypes)
                     : targetTypeInfo.getOptionalMembers().contains(entry.getKey()));
+        }
+        if (members != null && (ConstantJavaType.LJAVA_LANG_STRING.equals(targetType.type())
+                || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(targetType.type()))
+                || targetTypeInfo != null && targetTypeInfo.isArray())) {
+            return false;
+        }
+        if (type.isKind(GenericTypeInfo.Kind.CLASS) && targetType.isKind(GenericTypeInfo.Kind.CLASS)
+                && type.type().equals(targetType.type())) {
+            var from = typeInfo.getElementTypes();
+            var to = targetTypeInfo.getElementTypes();
+            for (int i = 0; i < Math.min(from.size(), to.size()); i++) {
+                if (!isFittingType(compiler, from.get(i), to.get(i), comparedTypes)) {
+                    return false;
+                }
+            }
+        }
+        if (typeInfo != null && targetTypeInfo != null && typeInfo.isRecord() && targetTypeInfo.isRecord()
+                && !isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes)) {
+            return false;
         }
         if (typeInfo != null && targetTypeInfo != null && typeInfo.isArray() && targetTypeInfo.isArray()
                 && typeInfo.getElementType() != null && targetTypeInfo.getElementType() != null) {

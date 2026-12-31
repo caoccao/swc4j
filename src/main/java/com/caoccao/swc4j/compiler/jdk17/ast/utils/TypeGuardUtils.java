@@ -29,6 +29,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstParenExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTaggedTpl;
 import com.caoccao.swc4j.ast.expr.Swc4jAstThisExpr;
@@ -823,7 +824,7 @@ public final class TypeGuardUtils {
         if (ast == expr) {
             return false;
         }
-        if ((getAssignedTarget(ast) != null || ast instanceof Swc4jAstCallExpr)
+        if ((getAssignedTarget(ast) != null || ast instanceof Swc4jAstCallExpr || ast instanceof Swc4jAstOptCall)
                 && isRunningBetween(ast, expr, use) && getHiddenChanges(compiler, ast).test(reference, path)) {
             return true;
         }
@@ -935,7 +936,12 @@ public final class TypeGuardUtils {
      * Does a statement assign a member with the name of one of the members of a reference.
      */
     private static boolean isMemberAssigned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
-        if (ast instanceof Swc4jAstCallExpr call && call.getCallee() instanceof Swc4jAstMemberExpr member
+        ISwc4jAst callee = ast instanceof Swc4jAstCallExpr call ? call.getCallee()
+                : ast instanceof Swc4jAstOptCall call ? call.getCallee() : null;
+        if (callee instanceof Swc4jAstOptChainExpr chain) {
+            callee = chain.getBase();
+        }
+        if (callee instanceof Swc4jAstMemberExpr member
                 && path.stream().skip(1).anyMatch(name -> !name.isEmpty() && name.chars().allMatch(Character::isDigit))) {
             String name = compiler.getTypeResolver().extractMemberExprPropName(member);
             if (name != null && Set.of("copyWithin", "fill", "pop", "push", "reverse", "shift", "sort", "splice",
@@ -1085,6 +1091,30 @@ public final class TypeGuardUtils {
         return types;
     }
 
+    /** Preserve members already known by a predicate or by the element type of a filtered list. */
+    public static GenericTypeInfo.ElementType narrowObject(
+            ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, GenericTypeInfo.ElementType target) {
+        if (type == null || type.isKind(GenericTypeInfo.Kind.UNION)
+                || !target.isKind(GenericTypeInfo.Kind.OBJECT) && !target.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+            return target;
+        }
+        var members = compiler.getTypeResolver().getMemberTypes(type, true);
+        if (members.isEmpty()) {
+            return target;
+        }
+        var required = compiler.getTypeResolver().getMemberTypes(target, true);
+        if (required.entrySet().stream().allMatch(entry -> {
+            var actual = members.get(entry.getKey());
+            return actual != null && actual.getBoxedType().equals(entry.getValue().getBoxedType())
+                    && Objects.equals(actual.genericTypeInfo(), entry.getValue().genericTypeInfo());
+        })) {
+            return type;
+        }
+        var combined = new LinkedHashMap<>(members);
+        combined.putAll(required);
+        return GenericTypeInfo.ElementType.OBJECT.withTypeInfo(GenericTypeInfo.ofObject(combined, () -> combined));
+    }
+
     private static GenericTypeInfo.ElementType narrowToClass(
             ByteCodeCompiler compiler,
             GenericTypeInfo.ElementType type,
@@ -1100,7 +1130,7 @@ public final class TypeGuardUtils {
                     unionType -> !ClassHierarchyUtils.isAssignable(compiler, unionType.getBoxedType(), targetDescriptor));
         }
         if (targetType.isKind(GenericTypeInfo.Kind.INTERSECTION) || targetType.isKind(GenericTypeInfo.Kind.OBJECT)) {
-            return targetType;
+            return narrowObject(compiler, type, targetType);
         }
         if (ClassHierarchyUtils.isAssignable(compiler, type.type(), targetDescriptor)) {
             return null;

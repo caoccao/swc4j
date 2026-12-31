@@ -424,8 +424,14 @@ public final class MemberResolver {
         // when there is no unique declaration for such a call.
         boolean dynamic = false;
         for (Argument arg : args) {
-            if (arg.expr() != null && ConstantJavaType.LJAVA_LANG_OBJECT.equals(arg.type())
-                    && ArithmeticUtils.isUnknown(compiler, compiler.getTypeResolver().inferElementType(arg.expr()))) {
+            if (arg.expr() == null || Argument.TYPE_FUNCTION.equals(arg.type()) || arg.isNull()) {
+                continue;
+            }
+            var actual = compiler.getTypeResolver().inferElementType(arg.expr());
+            var info = actual.genericTypeInfo();
+            if (ArithmeticUtils.isUnknown(compiler, actual) || info != null && info.getVariable() != null
+                    || ClassHierarchyUtils.isAssignable(compiler, arg.type(), ConstantJavaType.LJAVA_UTIL_LIST)
+                    && (info == null || info.getElementType() == null)) {
                 dynamic = true;
                 break;
             }
@@ -473,7 +479,8 @@ public final class MemberResolver {
             }
             // The JVM descriptor alone cannot distinguish null, object and any.
             var annotation = compiler.getTypeResolver().getTypeAnn(declaration.getParams().get(i).getPat());
-            if (arg.isNull() && !compiler.getTypeResolver().isNullable(annotation)
+            if (arg.isNull() && !compiler.getTypeResolver().acceptsNullish(
+                    annotation, Argument.TYPE_UNDEFINED.equals(arg.type()))
                     && (info == null || !info.isNullable())) {
                 return false;
             }
@@ -484,7 +491,17 @@ public final class MemberResolver {
                     || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(arg.type())))) {
                 return false;
             }
-            if (info == null || info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
+            if (info == null) {
+                if (!arg.isNull() && !Argument.TYPE_FUNCTION.equals(arg.type())) {
+                    var actual = compiler.getTypeResolver().inferElementType(arg.expr());
+                    if (actual.isKind(GenericTypeInfo.Kind.UNION) && !LiteralTypeUtils.isFittingType(
+                            compiler, actual, new GenericTypeInfo.ElementType(types.get(i), null))) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if (info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
                 continue;
             }
             var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
@@ -853,6 +870,15 @@ public final class MemberResolver {
         }
         if (isPrimitiveArgument && isPrimitiveParameter) {
             return isWidening(argType, paramType) ? PHASE_STRICT : PHASE_NONE;
+        }
+        if (!isPrimitiveParameter) {
+            String from = TypeConversionUtils.getPrimitiveType(argType);
+            String to = TypeConversionUtils.getPrimitiveType(paramType);
+            if (!from.equals(to) && TypeConversionUtils.isNumericPrimitive(from)
+                    && TypeConversionUtils.isNumericPrimitive(to) && isWidening(from, to)) {
+                // Prefer exact boxing and the ordinary Java conversions.
+                return PHASE_LITERAL;
+            }
         }
         if (isPrimitiveArgument) {
             return !ConstantJavaType.ABBR_VOID.equals(argType) && ClassHierarchyUtils.isAssignable(

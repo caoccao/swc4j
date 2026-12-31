@@ -31,6 +31,139 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAbstractObjectMethods(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                abstract class Shape {
+                  abstract toString(): String;
+                }
+                class Square extends Shape {}
+                function f() {
+                  return `${new Square()}`.length > 0;
+                }""",
+                "Class Square is not abstract and does not implement toString(): String of Shape");
+        assertNotCompilable(jdkVersion, """
+                abstract class Key {
+                  abstract equals(other: any): boolean;
+                }
+                class Id extends Key {
+                  constructor(readonly value: int) {
+                    super();
+                  }
+                }
+                function f() {
+                  return new Id(1).equals(new Id(1));
+                }""",
+                "Class Id is not abstract and does not implement equals(Object): boolean of Key");
+        assertNotCompilable(jdkVersion, """
+                abstract class Key {
+                  abstract hashCode(): int;
+                }
+                class Id extends Key {}
+                function f() {
+                  const key: Key = new Id();
+                  return key.hashCode() === key.hashCode();
+                }""",
+                "Class Id is not abstract and does not implement hashCode(): int of Key");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCapturedConstructorDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function label(prefix: String): String {
+                  return new (class {
+                    constructor(readonly text = prefix + "!") {}
+                  })().text;
+                }
+                function f() {
+                  return label("a");
+                }""")).isEqualTo("a!");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const step = 5;
+                  return new (class {
+                    constructor(public value = step) {}
+                    next(): int {
+                      return this.value + step;
+                    }
+                  })(1).next();
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return ["a", "b"].map((name) =>
+                    new (class {
+                      constructor(readonly value = name) {}
+                    })().value.toUpperCase()
+                  );
+                }""")).hasToString("[A, B]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstructorDefaultsAfterEarlierParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Range {
+                  private from: int;
+                  private to: int;
+                  constructor(from: int, to = from + 10) {
+                    this.from = from;
+                    this.to = to;
+                  }
+                  size(): int {
+                    return this.to - this.from;
+                  }
+                }
+                function f() {
+                  return [new Range(1).size(), new Range(1, 5).size()];
+                }""")).hasToString("[10, 4]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class NotFound extends Error {
+                  constructor(name: String, message = name + " not found") {
+                    super(message);
+                  }
+                }
+                function f() {
+                  try {
+                    throw new NotFound("a");
+                  } catch (e) {
+                    return (e as Error).message;
+                  }
+                }""")).isEqualTo("a not found");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Area {
+                  readonly value: int;
+                  constructor({ width, height }: { width: int; height: int }, value = width * height) {
+                    this.value = value;
+                  }
+                }
+                function f() {
+                  return new Area({ width: 2, height: 3 }).value;
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Shape {
+                  readonly sides: int;
+                  constructor(names: Array<String>, sides = names.length) {
+                    this.sides = sides;
+                  }
+                }
+                class Square extends Shape {}
+                function f() {
+                  return new Square(["a", "b"]).sides;
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Label {
+                  readonly text: String;
+                  constructor(name: String, text = name.toUpperCase()) {
+                    this.text = text;
+                  }
+                }
+                function f() {
+                  return new Label("a").text;
+                }""")).isEqualTo("A");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstructorDefaultsFromDeclarations(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 let last: int = 0;
@@ -432,6 +565,125 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                   const s: Shape = new Square();
                   return s.scale(5);
                 }""")).isEqualTo("square 5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDeferredParameterPropertyOverrides(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Entity {
+                  constructor(readonly id: int, readonly createdAt = now()) {}
+                  describe(): String {
+                    return "#" + this.id;
+                  }
+                }
+                function now() {
+                  return 5;
+                }
+                class User extends Entity {
+                  constructor(readonly id: int) {
+                    super(0);
+                  }
+                }
+                function f() {
+                  return new User(7).describe();
+                }""")).isEqualTo("#7");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Base {
+                  constructor(protected name = defaultName()) {}
+                  rename(name: String): void {
+                    this.name = name;
+                  }
+                }
+                function defaultName() {
+                  return "base";
+                }
+                class Sub extends Base {
+                  protected name: String = "sub";
+                  get(): String {
+                    return this.name;
+                  }
+                }
+                function f() {
+                  const sub = new Sub();
+                  sub.rename("b");
+                  return sub.get();
+                }""")).isEqualTo("b");
+        assertNotCompilable(jdkVersion, """
+                class Item {
+                  constructor(readonly at = now()) {}
+                  at() {
+                    return 1;
+                  }
+                }
+                function now() {
+                  return 5;
+                }
+                function f() {
+                  return 1;
+                }""",
+                "Duplicate member at in Item: a field and a method have the same name");
+        assertNotCompilable(jdkVersion, """
+                class Base {
+                  constructor(public value: int, private at = now()) {}
+                }
+                function now() {
+                  return 5;
+                }
+                class Sub extends Base {
+                  constructor(public value: String) {
+                    super(1);
+                  }
+                }
+                function f() {
+                  return 1;
+                }""",
+                "The type String of the field value does not fit its type int in the superclass Base");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Base {
+                  constructor(protected name = defaultName()) {}
+                  rename(name: String): void {
+                    this.name = name;
+                  }
+                }
+                function defaultName() {
+                  return "base";
+                }
+                class Greeter extends Base {
+                  constructor(protected name: String) {
+                    super(name);
+                  }
+                  greet(): String {
+                    return "hi " + this.name;
+                  }
+                }
+                function f() {
+                  const greeter = new Greeter("a");
+                  greeter.rename("b");
+                  return greeter.greet();
+                }""")).isEqualTo("hi b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Counter {
+                  constructor(protected count = start()) {}
+                  increase(): void {
+                    this.count += 1;
+                  }
+                }
+                function start() {
+                  return 1;
+                }
+                class Clicks extends Counter {
+                  constructor(protected count: int) {
+                    super(count);
+                  }
+                  click(): int {
+                    this.increase();
+                    return this.count;
+                  }
+                }
+                function f() {
+                  return new Clicks(4).click();
+                }""")).isEqualTo(5);
     }
 
     @ParameterizedTest
@@ -2263,6 +2515,40 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class).invoke(null, 1, 2)).isEqualTo(123L);
         Assertions.assertThat(clazz.getMethod("f", int.class, int.class, long.class).invoke(null, 1, 2, 9L)).isEqualTo(129L);
         assertNotCompilable(jdkVersion, "export function f(x?: int, y: int): int { return y }");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testParameterPropertyOrder(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class User {
+                  active = true;
+                  constructor(public id: int) {}
+                }
+                function f() {
+                  return JSON.stringify(new User(1));
+                }""")).isEqualTo("{\"id\":1,\"active\":true}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class User {
+                  constructor(public id = nextId()) {}
+                  active = true;
+                }
+                function nextId() {
+                  return 7;
+                }
+                function f() {
+                  return JSON.stringify(new User());
+                }""")).isEqualTo("{\"id\":7,\"active\":true}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class User {
+                  active = true;
+                  constructor(public id: int, public name: String) {}
+                }
+                function f() {
+                  const names: Array<String> = [];
+                  for (const name in new User(1, "a")) names.push(name);
+                  return names;
+                }""")).hasToString("[id, name, active]");
     }
 
     @ParameterizedTest

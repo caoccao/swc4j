@@ -366,6 +366,54 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testComputedSwitchConstants(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const NONE: String | null = null;
+                function show(value: String | null): String {
+                  switch (value) {
+                    case NONE:
+                      return "none";
+                    case "a":
+                      return "first";
+                  }
+                  return "other";
+                }
+                function f() {
+                  return [show(null), show("a"), show("b")];
+                }""")).hasToString("[none, first, other]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const LIMIT: bigint = 5n;
+                function show(value: bigint): String {
+                  switch (value) {
+                    case LIMIT:
+                      return "max";
+                    case -LIMIT:
+                      return "min";
+                    case LIMIT + 1n:
+                      return "over";
+                  }
+                  return "-";
+                }
+                function f() {
+                  return [show(5n), show(-5n), show(6n)];
+                }""")).hasToString("[max, min, over]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const DEBUG = true;
+                function show(value: boolean): String {
+                  switch (value) {
+                    case DEBUG:
+                      return "same";
+                    case !DEBUG:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [show(true), show(false)];
+                }""")).hasToString("[same, other]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstantCaseLabels(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 const MAX: int = 5;
@@ -1451,6 +1499,20 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                   }
                   return n
                 }""")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOptionalMutatingCalls(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const list: Array<String | int> = ["a", 2];
+                  if (typeof list[0] === "string") {
+                    list?.shift();
+                    return list[0];
+                  }
+                  return 0;
+                }""")).isEqualTo(2);
     }
 
     @ParameterizedTest

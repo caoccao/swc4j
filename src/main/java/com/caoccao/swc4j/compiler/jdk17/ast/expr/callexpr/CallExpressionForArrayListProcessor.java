@@ -40,6 +40,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.IterationUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.TypeGuardUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.memory.MethodInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
@@ -438,7 +439,8 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
                     compiler, fnExpr.getFunction().getParams().stream().map(Swc4jAstParam::getPat).toList(),
                     fnExpr.getFunction().getReturnType());
         }
-        return typeGuard == null || typeGuard.index() != 0 || typeGuard.isAsserted() ? null : typeGuard.elementType();
+        return typeGuard == null || typeGuard.index() != 0 || typeGuard.isAsserted() ? null
+                : TypeGuardUtils.narrowObject(compiler, getElementType(call), typeGuard.elementType());
     }
 
     @Override
@@ -621,7 +623,7 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
                 var types = signature.getParameterTypes();
                 int fixed = sam != null && sam.isVarArgs() ? types.size() - 1 : types.size();
                 for (int i = 0; i < Math.min(fixed, paramTypes.size()); i++) {
-                    resolver.checkCallbackParameter(callback, paramTypes.get(i), types.get(i).type());
+                    resolver.checkCallbackParameter(callback, paramTypes.get(i), types.get(i));
                 }
             }
         }
